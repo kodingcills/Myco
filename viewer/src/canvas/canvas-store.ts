@@ -935,7 +935,16 @@ export const useCanvasStore = create<CanvasStoreState>((set, get) => ({
         nextOv.takeoverActive = undefined;
         nextOv.takeoverResolvedAs = undefined;
       }
+      // Approving the merge hold where autoplay paused for it resumes playback, as Fork does at
+      // the 0:30 failure pause. It resumes time only; it records no gate and touches no other node.
+      const nextPlaying =
+        id === "merge" && resolution === "approved" && s.timelineT === MERGE_HOLD_SEC
+          ? true
+          : s.playing;
       return {
+        playing: nextPlaying,
+        playbackSessionId:
+          nextPlaying !== s.playing ? s.playbackSessionId + 1 : s.playbackSessionId,
         playbackEventSeq: nextSeq,
         nodeOverrides: {
           ...s.nodeOverrides,

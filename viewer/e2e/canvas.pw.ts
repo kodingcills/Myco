@@ -426,11 +426,24 @@ test("automated assertions: bounds, font >= 12px serif, zero borders, Reject/Und
       stageWidth: groupBox?.worldW ?? 0,
     };
   });
-  expect(statusMetrics.height).toBeLessThanOrEqual(30);
-  expect(statusMetrics.scrollHeight).toBeLessThanOrEqual(32);
-  expect(statusMetrics.zoomLevel).toBe("card");
-  expect(statusMetrics.zoom).toBe(1);
-  expect(statusMetrics.stageWidth).toBeLessThanOrEqual(320);
+  // Issue 1111: the bottom bar is the canvas-only 44px token and stays one line; the default
+  // camera fits the whole graph, which at 1024x700 is the Group level (screen-space labels).
+  expect(statusMetrics.height).toBe(tokens.layout.canvasStatusBar);
+  expect(statusMetrics.scrollHeight).toBeLessThanOrEqual(tokens.layout.canvasStatusBar + 2);
+  expect(statusMetrics.scrollWidth).toBeLessThanOrEqual(statusMetrics.clientWidth);
+  expect(statusMetrics.zoomLevel).toBe("group");
+  expect(statusMetrics.zoom).toBeLessThanOrEqual(0.5);
+  // Below 1440 the stage still lays out in one column: read its width at Card zoom.
+  await page.evaluate(() => window.__MYCO_CANVAS__?.setCamera(0, 0, 1));
+  await page.waitForTimeout(80);
+  const cardStageWidth = await page.evaluate(
+    () =>
+      window.__MYCO_CANVAS__
+        ?.getHitBoxes()
+        .find((b) => b.kind === "group" && b.id === "group-extract")?.worldW ?? 0,
+  );
+  expect(cardStageWidth).toBeGreaterThan(0);
+  expect(cardStageWidth).toBeLessThanOrEqual(320);
 
   // Verify token font-size/line-height pairs on DOM (excluding verbatim .proto-picker)
   const allowedPairs = new Set(
@@ -604,7 +617,11 @@ test("gate integrity: paused Answer, Reject/Undo scrub, and late-time Fork never
   await openCanvas(page, "t=50&fork=1&sel=merge");
   await page.evaluate(() => window.__MYCO_CANVAS__?.setTimelineT(59, false));
   await page.waitForTimeout(80);
+  // Merge waits on every extract (issue 1111): answer soylent and let one tick record the fork
+  // and soylent gates before the 59.1 tick that records merge's gate.
+  await answerSoylentInFocus(page);
   await page.locator("[data-canvas-card-actions]").getByRole("button", { name: "Approve" }).click();
+  await page.evaluate(() => window.__MYCO_CANVAS__?.advancePlaybackTo(59.05));
   await page.evaluate(() => window.__MYCO_CANVAS__?.advancePlaybackTo(59.1));
   await page.waitForTimeout(80);
   const at591 = await page.evaluate(() => {
@@ -701,8 +718,8 @@ test("gate integrity: paused Answer, Reject/Undo scrub, and late-time Fork never
   });
   expect(runningHoverStrokes.length).toBeGreaterThan(0);
   for (const stroke of runningHoverStrokes) {
-    expect(stroke).toBe(tokens.color.text.primary.toLowerCase());
-    expect(stroke).not.toBe(tokens.color.verdict.verified.fg.toLowerCase());
+    expect(stroke).toBe(tokens.color.canvas.text.primary.toLowerCase());
+    expect(stroke).not.toBe(tokens.color.canvas.verdict.verified.toLowerCase());
   }
 
   // Positive control: verified extract-umbrella-f1 hover connector paints Verified green.
@@ -729,7 +746,7 @@ test("gate integrity: paused Answer, Reject/Undo scrub, and late-time Fork never
   });
   expect(verifiedHoverStrokes.length).toBeGreaterThan(0);
   for (const stroke of verifiedHoverStrokes) {
-    expect(stroke).toBe(tokens.color.verdict.verified.fg.toLowerCase());
+    expect(stroke).toBe(tokens.color.canvas.verdict.verified.toLowerCase());
   }
   strokeOffline();
   await strokePage.close();
@@ -740,7 +757,10 @@ test("gate integrity: paused Answer, Reject/Undo scrub, and late-time Fork never
   await openCanvas(page, "t=50&fork=1&sel=merge&case=ceiling1");
   await page.evaluate(() => window.__MYCO_CANVAS__?.setTimelineT(59.95, false));
   await page.waitForTimeout(80);
+  // Merge waits on every extract (issue 1111): soylent answered, upstream gates on 59.98.
+  await answerSoylentInFocus(page);
   await page.locator("[data-canvas-card-actions]").getByRole("button", { name: "Approve" }).click();
+  await page.evaluate(() => window.__MYCO_CANVAS__?.advancePlaybackTo(59.98));
   await page.evaluate(() => window.__MYCO_CANVAS__?.advancePlaybackTo(60.05));
   await page.waitForTimeout(80);
 
@@ -795,6 +815,9 @@ test("gate integrity: paused Answer, Reject/Undo scrub, and late-time Fork never
   await openCanvas(page, "t=50&fork=1&sel=merge&case=ceiling2");
   await page.evaluate(() => window.__MYCO_CANVAS__?.setTimelineT(59.995, false));
   await page.waitForTimeout(80);
+  // Soylent answered first (issue 1111): real frames then record soylent and fork, merge, and
+  // final-check gates on three separate ceiling frames before playback stops.
+  await answerSoylentInFocus(page);
   await page.locator("[data-canvas-card-actions]").getByRole("button", { name: "Approve" }).click();
   await page.locator("[data-canvas-status]").getByRole("button", { name: "Play" }).click();
   await expect

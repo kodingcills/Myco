@@ -289,10 +289,8 @@ test("palette screenshots: idle, live, needs-you, verified and failed at 1440, 1
       .click();
     await page.keyboard.press("Escape");
     await settle(page);
-    await page
-      .locator("[data-canvas-card-actions]")
-      .getByRole("button", { name: "Approve" })
-      .click();
+    // Below 1440 the fit camera shows the Group level, so approve from the needs-you strip.
+    await page.locator("[data-canvas-needs-you]").getByRole("button", { name: "Approve" }).click();
     await page.evaluate(() => window.__MYCO_CANVAS__!.setTimelineT(53.5, true));
     await expect(page.locator("[data-canvas-header] [data-run-state]")).toHaveAttribute(
       "data-run-state",

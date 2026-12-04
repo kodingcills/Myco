@@ -86,15 +86,15 @@ export function sourceConfidenceFor(source: SensingSource): SensingConfidence {
 export function sourceBadgeText(source: SensingSource): string {
   switch (source) {
     case "app-api":
-      return "From the app";
+      return "From app";
     case "a11y":
-      return "From the screen reader tree";
+      return "From screen tree";
     case "file":
-      return "From the saved file";
+      return "From saved file";
     case "ocr":
-      return "Read from text, estimate";
+      return "Text, estimated";
     case "pixels":
-      return "Read from pixels, estimate";
+      return "Pixels, estimated";
   }
 }
 

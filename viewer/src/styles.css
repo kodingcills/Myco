@@ -1468,8 +1468,22 @@
   color: var(--color-text-primary);
 }
 
+/* Inside a card (itself inside the stage frame) actions are text buttons, never a third filled
+   box: the primary action is accent text, the others secondary text. */
 [data-canvas-card-actions] [data-canvas-btn] {
   padding-inline: var(--spacing-1);
+  background-color: transparent;
+  color: var(--color-text-secondary);
+}
+
+[data-canvas-card-actions] [data-canvas-btn][data-primary="true"] {
+  background-color: transparent;
+  color: var(--color-canvas-accent);
+  font-weight: 600;
+}
+
+[data-canvas-card-actions]:empty {
+  display: none;
 }
 
 [data-canvas-segmented] [data-canvas-btn] {

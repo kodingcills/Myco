@@ -629,8 +629,17 @@ export function renderCanvasWorld(params: {
         count: sf.tallies.verified,
         fg: color.verdict.verified.fg,
       });
-    if (sf.tallies.failed > 0)
-      tallyParts.push({ glyph: "x", count: sf.tallies.failed, fg: color.verdict.failed.fg });
+    if (sf.tallies.failed > 0) {
+      // Failures that were all replaced by verified retries are history: grey, not red.
+      const liveFailure = snapshot.nodes.some(
+        (n) => n.stageGroup === "extract" && n.status === "failed" && !n.supersededBy,
+      );
+      tallyParts.push({
+        glyph: "x",
+        count: sf.tallies.failed,
+        fg: liveFailure ? color.verdict.failed.fg : color.verdict.retired.fg,
+      });
+    }
     if (sf.tallies.asks > 0)
       tallyParts.push({ glyph: "help", count: sf.tallies.asks, fg: color.text.primary });
     if (sf.tallies.hold > 0)
@@ -1029,13 +1038,9 @@ function drawNodeChip(params: {
     ctx.fillText(st.word, x + pad + 14, r1Y);
     const stateW = 14 + ctx.measureText(st.word).width;
 
-    setCanvasFont(ctx, FONT_DATA);
-    const deskW = ctx.measureText(desktopLabel(node.desktopId)).width;
-    ctx.fillStyle = color.text.tertiary;
-    ctx.fillText(desktopLabel(node.desktopId), x + w - pad - deskW, r1Y);
-
+    // No desktop on a queued chip: the node name gets the whole row and never truncates.
     const nameX = x + pad + stateW + space["2"];
-    const maxNameW = x + w - pad - deskW - space["2"] - nameX;
+    const maxNameW = x + w - pad - nameX;
     setCanvasFont(ctx, FONT_BODY_STRONG);
     ctx.fillStyle = color.text.secondary;
     ctx.fillText(truncateEnd(ctx, node.name, maxNameW), nameX, r1Y);
@@ -1420,13 +1425,19 @@ function drawNodeCard(params: {
   ctx.fillStyle = color.border.default;
   ctx.fillRect(x + pad, laneY, innerW, 1);
 
-  // Small 3x8 ticks on the lane in text.tertiary, placed clear of checkpoint beads and labels
+  // Checkpoint beads sit at the lane's ends (first left, last right-aligned) with their plain
+  // labels measured, so the 3x8 action ticks fill only the gap between them and never overlap.
   const cpCount = node.checkpoints.length;
+  setCanvasFont(ctx, FONT_DATA);
+  const beadLabelW = node.checkpoints.map((cp) => ctx.measureText(cp.label).width);
+  const beadX = node.checkpoints.map((_, i) =>
+    i === 0 || cpCount === 1 ? x + pad + 5 : x + w - pad - beadLabelW[i]! - space["1"] - 10,
+  );
   if (node.actions.length > 0) {
     ctx.fillStyle = color.text.tertiary;
     const count = Math.min(6, node.actions.length);
-    const spanStart = x + pad + 44;
-    const spanEnd = cpCount > 1 ? x + pad + 114 : x + w - pad - 12;
+    const spanStart = x + pad + 10 + space["1"] + (beadLabelW[0] ?? 0) + space["3"];
+    const spanEnd = cpCount > 1 ? beadX[cpCount - 1]! - 5 - space["3"] : x + w - pad - 12;
     const span = Math.max(16, spanEnd - spanStart);
     for (let i = 0; i < count; i++) {
       const tickX = Math.round(spanStart + ((i + 0.5) / count) * span);
@@ -1437,7 +1448,7 @@ function drawNodeCard(params: {
   // Checkpoint beads: 10px circles + label ("cp1") 4px to the right
   for (let i = 0; i < cpCount; i++) {
     const cp = node.checkpoints[i]!;
-    const bx = cpCount === 1 ? x + pad + 5 : x + pad + 5 + i * 124;
+    const bx = beadX[i]!;
     ctx.save();
     if (cp.status === "verified") {
       ctx.beginPath();
