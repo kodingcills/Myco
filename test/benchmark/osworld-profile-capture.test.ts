@@ -473,6 +473,53 @@ describe.runIf(hasPython)(
       expect(closing.constants.closeTimeoutS).toBe(30);
       expect(d.seconds).toBeGreaterThanOrEqual(2);
       expect(d.closeRequests.length).toBeGreaterThan(1);
+      // Round 2, B4: and not much longer: the wait is bounded above by the deadline (2 s here)
+      // plus one poll and a small margin for the hook's own work.
+      expect(d.seconds).toBeLessThanOrEqual(2 + 2);
+    });
+
+    it("round 2, B4: pgrep itself failing (exit 2 or 3) is a fault (SERVER_ANSWER_INVALID), never 'not running': before the close and while waiting for LibreOffice to exit, nothing is copied and the gate is never asked", () => {
+      for (const name of [
+        "pgrepFails2",
+        "pgrepFails3",
+        "pgrepFailsAfterClose2",
+        "pgrepFailsAfterClose3",
+      ]) {
+        const d = closing[name] as Closing;
+        expect(d.raised, name).toBe("StateNotCaptured");
+        expect(d.cause, name).toEqual(["CaptureFault", "SERVER_ANSWER_INVALID"]);
+        expect(d.timeline, name).not.toContain("copy");
+        expect(d.copiedFrom, name).toEqual([]);
+        expect(d.copy, name).toBeNull();
+        expect(d.gateCalls, name).toBe(0);
+        expect(d.decision, name).toBeNull();
+        expect(d.envActions, name).toEqual([]);
+        expect(d.launches, name).toEqual([]);
+      }
+      // Before the close: no close request at all; after it: exactly the one that started it.
+      expect((closing.pgrepFails2 as Closing).closeRequests).toEqual([]);
+      expect((closing.pgrepFailsAfterClose2 as Closing).closeRequests).toEqual([CLOSE_REQUEST]);
+    });
+
+    it("round 2, B4: the reopen waits for Impress's window, not only its process: with the window 1 s after the process, the capture keeps asking wmctrl until the window is listed, and only then returns", () => {
+      const d = closing.reopenWindowLate as Closing;
+      expect(d.raised).toBeNull();
+      expect(d.gate).toEqual(VERIFIED);
+      const t = d.timeline;
+      const afterLaunch = t.slice(t.indexOf("launch"));
+      // The process came up first, the window in a separate, later step.
+      expect(afterLaunch.indexOf("running")).toBeGreaterThan(0);
+      expect(afterLaunch.indexOf("up")).toBeGreaterThan(afterLaunch.indexOf("running"));
+      // While only the process was up, wmctrl was asked and listed no Impress window ...
+      const between = afterLaunch.slice(afterLaunch.indexOf("running"), afterLaunch.indexOf("up"));
+      expect(between).toContain("wmctrl:no");
+      // ... and the capture's last question was the one that saw the window.
+      const asked = afterLaunch.filter((e) => e.startsWith("wmctrl:"));
+      expect(asked.at(-1)).toBe("wmctrl:yes");
+      expect(afterLaunch.lastIndexOf("wmctrl:yes")).toBeGreaterThan(afterLaunch.indexOf("up"));
+      expect(d.windowAfter).toBe(true);
+      // It took the window's second, not just the process's 0.2 s.
+      expect(d.seconds).toBeGreaterThanOrEqual(1.2);
     });
 
     it("#1122: every other close or reopen failure is a harness fault too, never an agent outcome and never a verdict", () => {

@@ -116,6 +116,11 @@ class FakeOffice:
     the close never ends it. A launch brings it back with an Impress window after
     ``launch_delay`` seconds, unless ``launch_works`` is False. ``status`` overrides a route's
     HTTP status.
+
+    Round 2, B4: ``pgrep_code`` overrides ``pgrep``'s exit code (2 or 3: pgrep itself failed).
+    With ``window_delay`` the process is up first ("running") and its Impress window only that
+    much later ("up"), and each ``wmctrl -l`` answer is in the timeline ("wmctrl:no",
+    "wmctrl:yes").
     """
 
     def __init__(self, name):
@@ -129,6 +134,8 @@ class FakeOffice:
         self.closing = False
         self.launch_delay = 0.2
         self.launch_works = True
+        self.pgrep_code = None
+        self.window_delay = None
         self.status = {}
         self.requests = []
         self.lock = threading.Lock()
@@ -147,8 +154,19 @@ class FakeOffice:
 
     def _up(self):
         with self.lock:
-            self.running = self.window = True
             self.pending = None
+            if self.window_delay is not None:
+                # The process first, its window later (B4): two separate steps.
+                self.running = True
+                TIMELINE.append((self.name, "running"))
+                threading.Timer(self.window_delay, self._window).start()
+                return
+            self.running = self.window = True
+            TIMELINE.append((self.name, "up"))
+
+    def _window(self):
+        with self.lock:
+            self.window = True
             TIMELINE.append((self.name, "up"))
 
     def handle(self, route, body):
@@ -160,16 +178,22 @@ class FakeOffice:
             if command == ["pgrep", "-x", "soffice.bin"]:
                 code = 0 if self.running else 1
                 out = "4242\n" if self.running else ""
+                if self.pgrep_code is not None:
+                    code, out = self.pgrep_code, ""
             elif command == ["wmctrl", "-l"]:
                 code = 0
                 out = ("0x01000003  0 desktop Untitled 1 - LibreOffice Impress\n"
                        if self.window else "")
+                if self.window_delay is not None:
+                    TIMELINE.append((self.name, "wmctrl:yes" if self.window else "wmctrl:no"))
             else:
                 code, out = 127, ""
             return 200, json.dumps({"status": "success", "output": out, "error": "",
                                     "returncode": code}).encode()
         if route == "/setup/close_window":
             TIMELINE.append((self.name, "close-request"))
+            if getattr(self, "pgrep_code_after_close", None) is not None:
+                self.pgrep_code = self.pgrep_code_after_close
             with self.lock:
                 if self.running and not self.hold and not self.closing:
                     self.closing = True
@@ -675,6 +699,18 @@ _trial, closing["serverDown"] = close_case(
 # Impress does not come back after the reopen: a harness fault.
 _trial, closing["reopenTimeout"] = close_case(
     "close-reopen-timeout", setup=lambda t, o: setattr(o, "launch_works", False))
+# Round 2, B4: pgrep itself failing (exit 2: a syntax error, 3: a fatal error) is a fault, never
+# "not running": before the close, and while waiting for LibreOffice to exit after it.
+for _code in (2, 3):
+    _trial, closing["pgrepFails%d" % _code] = close_case(
+        "close-pgrep-%d" % _code, setup=lambda t, o, c=_code: setattr(o, "pgrep_code", c))
+    _trial, closing["pgrepFailsAfterClose%d" % _code] = close_case(
+        "close-pgrep-after-%d" % _code,
+        setup=lambda t, o, c=_code: setattr(o, "pgrep_code_after_close", c))
+# Round 2, B4: the reopen waits for Impress's window, not only for its process: here the process
+# is up 0.2 s after the launch and its window 1.0 s after that.
+_trial, closing["reopenWindowLate"] = close_case(
+    "close-window-late", setup=lambda t, o: setattr(o, "window_delay", 1.0))
 # Not running at the DONE (the agent closed it itself): nothing is closed or reopened.
 _trial = Trial(SLIDES, "close-not-running")
 GUESTS.set_profile(_trial.container, PROFILES[SLIDES]["verified"])

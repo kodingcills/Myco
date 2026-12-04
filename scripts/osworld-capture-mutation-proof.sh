@@ -183,6 +183,12 @@ run_mutant B2d-not-json-body-not-a-code "$F" '    except (TypeError, ValueError)
         return None' '    except ZeroDivisionError:
         return None' "$TC"
 run_mutant B2e-capture-call-not-allowed "$F" '    ("/execute", {"command": ["wmctrl", "-l"], "shell": False}),' '    ("/execute", {"command": ["wmctrl", "-lx"], "shell": False}),' "$TC"
+# Round 2, B4: the capture's own guards on the close and the reopen.
+run_mutant G1-pgrep-failure-is-not-running "$C" '    if code not in (0, 1):' '    if False:' "$TC"
+run_mutant G2-close-wait-unbounded-above "$C" '        if clock() >= deadline:
+            raise CaptureFault("CLOSE_TIMEOUT")' '        if clock() >= deadline + 6:
+            raise CaptureFault("CLOSE_TIMEOUT")' "$TC"
+run_mutant G3-reopen-ignores-window "$C" '        if libreoffice_running(base) and impress_window_open(base):' '        if libreoffice_running(base):' "$TC"
 # Round 2, N2: the default HTTP client bounds the whole answer, not each socket read.
 run_mutant N2a-per-read-timeout-only "$F" '        timer.start()' '        pass' "$TC"
 run_mutant N2b-expired-answer-returned "$F" '        if expired.is_set() or time.monotonic() > deadline:
