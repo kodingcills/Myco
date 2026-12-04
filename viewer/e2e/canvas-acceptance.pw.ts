@@ -2,6 +2,7 @@ import { mkdir } from "node:fs/promises";
 import { join } from "node:path";
 import { type Browser, expect, type Page, test } from "@playwright/test";
 import tokens from "../../docs/design/tokens.json" with { type: "json" };
+import { generalSansDir, generalSansProof, routeGeneralSans } from "./general-sans-route.ts";
 import { checkOffline, html, screenshotDir } from "./support.ts";
 
 // Headless acceptance tests for issue 1111 round 1: the trust bug, fit to window, the bottom
@@ -22,6 +23,32 @@ async function newPage(browser: Browser, width: number, height = 900) {
     (globalThis as Record<string, unknown>).__MYCO_ASSERT_CANVAS_FONT__ = true;
   });
   const offline = checkOffline(page);
+  return { context, page, offline };
+}
+
+/**
+ * Like `newPage`, but when MYCO_GENERAL_SANS_DIR is set the page is online with Fontshare served
+ * from that local folder, so screenshots and the font audit see real General Sans. Without the
+ * variable it is the offline page above (system sans fallback). The returned check asserts that
+ * nothing but the two Fontshare hosts was requested, and that every font request was local.
+ */
+async function newFontPage(browser: Browser, width: number, height = 900) {
+  if (!generalSansDir) return newPage(browser, width, height);
+  const context = await browser.newContext({
+    offline: false,
+    reducedMotion: "reduce",
+    viewport: { width, height },
+    deviceScaleFactor: 1,
+  });
+  const route = await routeGeneralSans(context);
+  const page = await context.newPage();
+  await page.addInitScript(() => {
+    (globalThis as Record<string, unknown>).__MYCO_ASSERT_CANVAS_FONT__ = true;
+  });
+  const offline = () => {
+    expect(route.unexpected).toEqual([]);
+    expect(route.served.length).toBeGreaterThan(0);
+  };
   return { context, page, offline };
 }
 
@@ -341,9 +368,10 @@ test("font and case audit: every visible text node is General Sans or its system
   expect(canvasFamily.startsWith('"General Sans"')).toBe(true);
   expect(canvasFamily).not.toMatch(/mono|serif"|Serif/);
   for (const width of WIDTHS) {
-    const { context, page, offline } = await newPage(browser, width);
+    const { context, page, offline } = await newFontPage(browser, width);
     // Failed umbrella in Focus with its error code expanded, then the run menu popover.
     await openCanvas(page, "t=30&focus=extract-umbrella");
+    await expectGeneralSansRendered(page, `audit ${width}`);
     const details = page.locator("[data-error-details]");
     await expect(details).toHaveCount(1);
     await expect(details).not.toHaveAttribute("open", "");
@@ -375,6 +403,21 @@ test("font and case audit: every visible text node is General Sans or its system
     await context.close();
   }
 });
+
+/**
+ * With MYCO_GENERAL_SANS_DIR set, prove General Sans really rendered (faces loaded, the font check
+ * passes, the stylesheet link is present) and print the proof. Offline runs skip this: they render
+ * the system sans fallback by design.
+ */
+async function expectGeneralSansRendered(page: Page, label: string) {
+  if (!generalSansDir) return;
+  const proof = await generalSansProof(page);
+  process.stdout.write(`GENERAL_SANS_PROOF ${label} ${JSON.stringify(proof)}\n`);
+  expect(proof.linked, label).toBe(true);
+  expect(proof.check, label).toBe(true);
+  expect(proof.faces.filter((f) => f.endsWith("loaded")).length, label).toBeGreaterThanOrEqual(2);
+  expect(proof.computedFamily, label).toBe(tokens.font.family.canvas);
+}
 
 async function auditText(page: Page, canvasFamily: string) {
   return page.evaluate((family) => {
@@ -415,8 +458,12 @@ test("palette screenshots: idle, live, needs-you, verified and failed at 1440, 1
   test.setTimeout(180_000);
   await mkdir(shotDir, { recursive: true });
   for (const width of [1440, 1280, 1024] as const) {
-    const { context, page, offline } = await newPage(browser, width);
-    const shot = (name: string) => page.screenshot({ path: join(shotDir, `${name}-${width}.png`) });
+    const { context, page, offline } = await newFontPage(browser, width);
+    const shot = async (name: string) => {
+      await expectGeneralSansRendered(page, `${name}-${width}`);
+      await settle(page);
+      await page.screenshot({ path: join(shotDir, `${name}-${width}.png`) });
+    };
 
     await openCanvas(page, "t=0");
     await shot("idle");

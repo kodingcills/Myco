@@ -2,6 +2,7 @@ import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { expect, type Page, test } from "@playwright/test";
 import tokens from "../../docs/design/tokens.json" with { type: "json" };
+import { generalSansDir, generalSansProof, routeGeneralSans } from "./general-sans-route.ts";
 import { checkOffline, html, screenshotDir } from "./support.ts";
 
 const mod = process.platform === "darwin" ? "Meta" : "Control";
@@ -50,6 +51,16 @@ async function answerSoylentInFocus(page: Page) {
 
 async function shotCanvas(page: Page, name: string) {
   await mkdir(canvasShotDir, { recursive: true });
+  if (generalSansDir) {
+    // Screenshot runs with the local Fontshare folder must show real General Sans.
+    const proof = await generalSansProof(page);
+    process.stdout.write(`GENERAL_SANS_PROOF ${name} ${JSON.stringify(proof)}\n`);
+    expect(proof.check && proof.linked, name).toBe(true);
+    expect(proof.faces.filter((f) => f.endsWith("loaded")).length, name).toBeGreaterThanOrEqual(2);
+    await page.evaluate(
+      () => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))),
+    );
+  }
   await page.screenshot({ path: join(canvasShotDir, `${name}.png`) });
 }
 
@@ -1390,14 +1401,22 @@ test("captures all 13 screenshots (1440x900@2x, reducedMotion OFF), 1280/1024 re
   browser,
 }) => {
   test.setTimeout(90_000);
+  // Screenshot run: with MYCO_GENERAL_SANS_DIR set, Fontshare is served from that local folder so
+  // the committed shots show real General Sans (lead ruling, round 2). Otherwise fully offline.
   const context = await browser.newContext({
-    offline: true,
+    offline: !generalSansDir,
     reducedMotion: "no-preference",
     viewport: { width: 1440, height: 900 },
     deviceScaleFactor: 2,
   });
+  const fontRoute = await routeGeneralSans(context);
   const page = await context.newPage();
-  const offline = checkOffline(page);
+  const offline = generalSansDir
+    ? () => {
+        expect(fontRoute.unexpected).toEqual([]);
+        expect(fontRoute.served.length).toBeGreaterThan(0);
+      }
+    : checkOffline(page);
 
   // 1. Load
   await openCanvas(page);
