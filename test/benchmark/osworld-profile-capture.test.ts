@@ -396,10 +396,14 @@ describe.runIf(hasPython)(
       windowAfter: boolean;
       copyHasSlidePane: boolean | null;
     };
-    const closing = report.closing as Record<string, Closing> & {
-      onDisk: { hasSlidePane: boolean };
-      constants: Record<string, unknown>;
-    };
+    const closing = report.closing as Record<string, Closing> &
+      Record<
+        "slidePane" | "closeTimeout" | "notRunning" | "refusedThenFixed" | "refusedThenFixed2",
+        Closing
+      > & {
+        onDisk: { hasSlidePane: boolean };
+        constants: Record<string, unknown>;
+      };
     const CLOSE_REQUEST = { window_name: "LibreOffice", strict: false, by_class: false };
     const REOPEN = { command: ["libreoffice", "--impress"], shell: false };
 

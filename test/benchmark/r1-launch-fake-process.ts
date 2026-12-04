@@ -16,4 +16,7 @@ process.exitCode = patchedRunner(work).run({
     [DESKTOP_LEDGER_ENV]: process.env[DESKTOP_LEDGER_ENV] ?? "",
     [RUN_STAMP_ENV]: process.env[RUN_STAMP_ENV] ?? "",
   },
+  // The bound is the parent's (spawnRunner already applies it to this process); the fake
+  // runner starts no process of its own, so nothing here reads it.
+  timeoutS: Number.POSITIVE_INFINITY,
 });
