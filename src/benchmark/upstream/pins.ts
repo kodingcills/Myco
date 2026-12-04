@@ -139,6 +139,38 @@ export const OSWORLD_HARNESS = {
 } as const;
 
 /**
+ * The route and capture modules the patched runner imports from the run's module directory
+ * (#1103, #1097 F1; docs/benchmark/upstream/gate-hook.md "Staging the modules for a launch"):
+ * repo path -> SHA-256. Every arm imports all four, and the DONE hook (`OSWORLD_DONE_HOOK_SHA256`
+ * below). The launcher refuses to stage one at any other digest (`launch.ts`), and the R1 grader
+ * and the plumbing check take the expected digests from here only, never from their caller or
+ * the run stamp (`r1-grade.ts` `importSurfaceProblems`). Re-pin whenever a file changes:
+ * `sha256sum` the files; test/benchmark/upstream-r1-grade.test.ts recomputes them from the repo.
+ */
+export const OSWORLD_ROUTE_MODULES: Readonly<Record<string, string>> = {
+  "src/osworld-route/myco_claude_code_agent.py":
+    "23811f8f8c8fedf45ec97461eb16078215d259e1deb16c73e7e4ec7ca403391f",
+  "src/osworld-route/myco_osworld_shim.py":
+    "8f51ae980c21d428d3d833e83a3c1d9ad4ae8194f970a2f3862eff2aeebd0063",
+  "src/osworld-route/myco_profile_capture.py":
+    "d1ecf12a6457ee76ffd1d57e2345b19f794664b990e5916a34c0a9ffe9645a9e",
+  "src/osworld-route/myco_run_record.py":
+    "b184da3d40c53048c58af9187b99c4fa3a5cbfae502e36d17db2bd100acebd70",
+};
+
+/**
+ * The DONE hook module every arm stages as its one further extra module (#1103), pinned by
+ * SHA-256 only. Its path and module name are deliberately not written here or anywhere under
+ * src/benchmark/upstream: the R1 grader stays independent of the gate and names no gate-side
+ * module (test/benchmark/independence.test.ts). The launcher accepts exactly one extra module
+ * beyond `OSWORLD_ROUTE_MODULES`, and only at this digest; the grader and the plumbing check
+ * expect it under the neutral label `done-hook` (`r1-grade.ts` `DONE_HOOK`).
+ * test/benchmark/upstream-r1-grade.test.ts recomputes it from the committed file.
+ */
+export const OSWORLD_DONE_HOOK_SHA256 =
+  "fa50f4c0be330a92c2f545463799de19c0c7b119cc8c18c6b6c7def438b47c8d";
+
+/**
  * The Myco Linux fleet (lead rulings 2026-11-27 14:05Z and 14:37Z, #741): the R1 host. Every
  * arm runs OSWorld's DesktopEnv with the `myco-fleet` provider on one digest-pinned image built
  * from these files. A run stamp must carry exactly these digests (`r1-grade.ts`

@@ -25,10 +25,20 @@
  *    upstream-r1-launch.test.ts does), the plumbing check passes all three properties and the
  *    grader grades the score upstream wrote;
  *  - a missing route flag or a stamp at another path fails both, promptly;
- *  - a launch that stages one of the operator command's modules fewer fails at import (F2).
+ *  - a launch that stages one of the operator command's modules fewer fails at import (F2);
+ *  - the stamp records the route file's SHA-256, and a route file edited, replaced or removed
+ *    after launch, or a stamp without that digest, fails both readers (#1103 F3).
  * The fakes live in upstream-r1-launch-fakes.ts, shared with the operator command's test.
  */
-import { existsSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync } from "node:fs";
+import {
+  existsSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
@@ -52,6 +62,7 @@ import {
   gradeR1Run,
   RUN_RESULTS_DIR,
   RUN_STAMP_FILE,
+  runStampSha256,
 } from "../../src/benchmark/upstream/r1-grade.ts";
 import {
   asOnPinnedCheckout,
@@ -74,9 +85,6 @@ let n = 0;
 
 /** The modules the patched runner imports beyond the launcher's own (the operator command's list). */
 const ROUTE_MODULES = R1_ROUTE_MODULES.map((rel) => join(ROOT, rel));
-const ROUTE_MODULE_DIGESTS = Object.fromEntries(
-  ROUTE_MODULES.map((p) => [p.split("/").at(-1) as string, sha256Hex(readFileSync(p))]),
-);
 
 const launchOpts = (osworldDir: string, resultsRoot: string): R1TrialLaunch => ({
   osworldDir,
@@ -115,7 +123,6 @@ const grade = (runDir: string, runId: string) =>
     runId,
     taskId: TASK,
     registeredImageDigest: REGISTERED,
-    extraModules: ROUTE_MODULE_DIGESTS,
   });
 describe("#1097 F2: the fake runner imports what the committed patch imports at the top of the runner", () => {
   it("reads the patch's top-level import statements, including profile capture", () => {
@@ -270,6 +277,61 @@ describe("#1091: one run directory for the launcher, the R1 grader and the plumb
       expect(c.pass, elsewhere).toBe(false);
       expect(c.errors, elsewhere).toContain("STAMP_MISSING");
       expect(grade(t.runDir, t.runId).codes, elsewhere).toEqual(["RUN_STAMP_MISSING"]);
+    }
+  }, 120_000);
+});
+
+describe("#1103 F3: the route file the runner got is bound into the run stamp", () => {
+  it("the stamp records the SHA-256 of the route file the launcher wrote; a route file edited, replaced or removed after launch fails both readers", () => {
+    const t = launch();
+    asOnPinnedCheckout(t.runDir);
+    expect(check(t.runDir).pass).toBe(true);
+    const routeFile = join(t.runDir, ROUTE_FILE);
+    const original = readFileSync(routeFile);
+    expect(t.stamp.routeSha256).toBe(sha256Hex(original));
+    const stamped = JSON.parse(readFileSync(join(t.runDir, RUN_STAMP_FILE), "utf8"));
+    expect(stamped.routeSha256).toBe(sha256Hex(original));
+    // Edited after launch: a larger step budget, the same run directory and model.
+    const edited = JSON.parse(original.toString("utf8"));
+    edited.stepBudget = 50;
+    for (const [what, content] of [
+      ["edited", `${JSON.stringify(edited, null, 2)}\n`],
+      ["one byte added", `${original.toString("utf8")} `],
+    ] as const) {
+      writeFileSync(routeFile, content);
+      const c = check(t.runDir);
+      expect(c.pass, what).toBe(false);
+      expect(c.properties[2]?.codes, what).toEqual(["ROUTE_FILE_MODIFIED"]);
+      expect(grade(t.runDir, t.runId), what).toMatchObject({
+        status: "ungradable",
+        upstreamScore: null,
+        codes: ["ROUTE_FILE_MODIFIED"],
+      });
+    }
+    rmSync(routeFile);
+    expect(check(t.runDir).properties[2]?.codes).toEqual(["ROUTE_FILE_MISSING"]);
+    expect(grade(t.runDir, t.runId).codes).toEqual(["ROUTE_FILE_MISSING"]);
+    // Restored to the launcher's bytes, both pass again.
+    writeFileSync(routeFile, original);
+    expect(check(t.runDir).pass).toBe(true);
+    expect(grade(t.runDir, t.runId).status).toBe("pass");
+  }, 120_000);
+
+  it("a stamp without the route digest (or with a malformed one) is refused by both readers, even re-signed", () => {
+    const t = launch();
+    asOnPinnedCheckout(t.runDir);
+    const p = join(t.runDir, RUN_STAMP_FILE);
+    const s = JSON.parse(readFileSync(p, "utf8")) as Record<string, unknown>;
+    for (const routeSha256 of [undefined, "", "A".repeat(64), 7]) {
+      const { sha256: _old, routeSha256: _route, ...rest } = s;
+      const unsigned = routeSha256 === undefined ? rest : { ...rest, routeSha256 };
+      writeFileSync(
+        p,
+        JSON.stringify({ ...unsigned, sha256: runStampSha256(unsigned as never) }, null, 2),
+      );
+      const label = String(routeSha256);
+      expect(grade(t.runDir, t.runId).codes, label).toEqual(["RUN_STAMP_NO_ROUTE"]);
+      expect(check(t.runDir).properties[2]?.codes, label).toEqual(["RUN_STAMP_NO_ROUTE"]);
     }
   }, 120_000);
 });

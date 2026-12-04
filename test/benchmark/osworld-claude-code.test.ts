@@ -67,7 +67,16 @@ const ROOT = resolve(import.meta.dirname, "..", "..");
 const ADAPTER = join(ROOT, "src/osworld-route");
 const HOOK = join(ROOT, "src/gate-hooks/osworld");
 const work = mkdtempSync(join(tmpdir(), "myco-claude-code-"));
-afterAll(() => rmSync(work, { recursive: true, force: true }));
+// The driver's private temp directory (#1119): it asserts that no `myco-shim-*` relay directory
+// is left in its temp directory. Other test files run the real route in parallel (the plumbing
+// seam, the R1 launch end to end), and their live relay directories in the shared system temp
+// directory failed that assertion under CI's `affected` run. A short name keeps the relay
+// socket path under the macOS limit.
+const driverTmp = mkdtempSync(join(tmpdir(), "mcc-"));
+afterAll(() => {
+  rmSync(work, { recursive: true, force: true });
+  rmSync(driverTmp, { recursive: true, force: true });
+});
 
 type Action = { action_type?: string; command?: string; name?: string; raw_response?: string };
 type FakeEvent = {
@@ -112,7 +121,7 @@ beforeAll(() => {
   const done = spawnSync(
     "python3",
     ["-I", join(ROOT, "test/benchmark/osworld_claude_code_check.py"), ADAPTER, HOOK, work],
-    { encoding: "utf8", timeout: 120_000 },
+    { encoding: "utf8", timeout: 120_000, env: { ...process.env, TMPDIR: driverTmp } },
   );
   expect(done.status, done.stderr).toBe(0);
   R = JSON.parse(readFileSync(join(work, "report.json"), "utf8"));

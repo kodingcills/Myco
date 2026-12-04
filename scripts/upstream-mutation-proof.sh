@@ -597,7 +597,7 @@ run_mutant X4-staged-digest-unchecked "$R" 'else if (staged[name] !== want[name]
 run_mutant X5-unexpected-staged-module-not-named "$R" 'else if (!Object.hasOwn(want, name)) out.push(' 'else if (false) out.push(' "$TL"
 run_mutant X6-missing-staged-module-accepted "$R" 'if (!Object.hasOwn(staged, name)) out.push(' 'if (false) out.push(' "$TL"
 run_mutant X7-import-layout-unchecked "$R" 'if (imports.layout !== IMPORT_LAYOUT) out.push("IMPORT_LAYOUT_MISMATCH");' '' "$TL"
-run_mutant X8-grader-drops-import-codes "$R" 'const before = [...ledger.codes, ...imports];' 'const before = [...ledger.codes];' "$TL"
+run_mutant X8-grader-drops-import-codes "$R" 'const before = [...ledger.codes, ...imports, ...route];' 'const before = [...ledger.codes, ...route];' "$TL"
 run_mutant X9-collision-not-refused "$L" 'if (names.has(name)) throw new LaunchError(`IMPORT_COLLISION:${name}`);' '' "$TL"
 run_mutant X10-runner-directory-not-checked "$L" 'for (const where of ["", runnerDir])' 'for (const where of [""])' "$TL"
 run_mutant X11-startup-modules-not-watched "$L" ', ...STARTUP_MODULES];' '];' "$TL"
@@ -609,7 +609,9 @@ run_mutant X16-subdirectories-not-hashed "$L" 'if (name !== "__pycache__") walk(
 run_mutant X17-pycache-hashed "$L" 'if (name !== "__pycache__") walk(r);' 'walk(r);' "$TL" "$B2T"
 run_mutant X18-extra-module-name-unchecked "$L" 'if (!EXTRA_MODULE.test(name) || staged.has(name))' 'if (staged.has(name))' "$TL" "$B2T"
 run_mutant X19-extra-module-shadows-a-staged-one "$L" 'if (!EXTRA_MODULE.test(name) || staged.has(name))' 'if (!EXTRA_MODULE.test(name))' "$TL" "$B2T"
-run_mutant X20-caller-overrides-pinned-staged-digest "$R" 'want[name] = pin.sha256;' 'want[name] ??= pin.sha256;' "$TL" "$B2T"
+# #1103 re-anchors X20 and Z10: no caller supplies a digest any more, so the override is the
+# stamp's own digest standing in for a pinned staged module's.
+run_mutant X20-caller-overrides-pinned-staged-digest "$R" 'for (const [name, pin] of Object.entries(STAGED_MODULES)) want[name] = pin.sha256;' 'for (const [name, pin] of Object.entries(STAGED_MODULES)) want[name] = typeof staged[name] === "string" ? (staged[name] as string) : pin.sha256;' "$TL" "$B2T"
 run_mutant X21-grade-arm-not-the-stamped-one "$R" '    arm: stamp.arm,' '    arm: "no-gate",' "$TL"
 # #1047 round 3, D2: the two refusal guards the round-2 verifier's mutants Y5 and Y12 removed.
 run_mutant Y5-unbound-ledger-line-accepted "$R" 'if (entry.runStamp !== runStampDigest)' 'if (entry.runStamp != null && entry.runStamp !== runStampDigest)' "$TL"
@@ -635,8 +637,11 @@ run_mutant Z5-results-at-the-run-root "$L" '    join(runDir, RUN_RESULTS_DIR),' 
 run_mutant Z6-grader-reads-the-run-root "$R" 'readExampleFiles(join(runDir, RUN_RESULTS_DIR, dirname(stamp.resultTxt)))' 'readExampleFiles(join(runDir, dirname(stamp.resultTxt)))' "$TL"
 run_mutant Z7-plumbing-reads-another-stamp "$PL" 'export const STAMP_FILE = RUN_STAMP_FILE;' 'export const STAMP_FILE = "harness-stamp.json";' "$TE"
 run_mutant Z8-plumbing-results-elsewhere "$PL" 'export const RESULTS_DIR = RUN_RESULTS_DIR;' 'export const RESULTS_DIR = ".";' "$TPL"
-run_mutant Z9-plumbing-stands-in-any-module "$PL" 'if (/^myco_[a-z0-9_]+\.py$/.test(name) && typeof digest === "string")' 'if (typeof digest === "string")' "$TPL"
-run_mutant Z10-plumbing-stands-in-a-pinned-module "$R" 'want[name] = pin.sha256;' 'want[name] ??= pin.sha256;' "$TPL"
+# #1103 re-anchors Z9 and Z10: the plumbing stand-in is gone, so the mutant puts it back in the
+# grader both readers share (any staged module accepted at its stamped digest; a pinned one).
+run_mutant Z9-plumbing-stands-in-any-module "$R" 'for (const [name, pin] of Object.entries(STAGED_MODULES)) want[name] = pin.sha256;' 'for (const [name, pin] of Object.entries(STAGED_MODULES)) want[name] = pin.sha256;
+  for (const [name, d] of Object.entries(staged)) if (typeof d === "string") want[name] ??= d;' "$TPL"
+run_mutant Z10-plumbing-stands-in-a-pinned-module "$R" 'for (const [name, pin] of Object.entries(STAGED_MODULES)) want[name] = pin.sha256;' 'for (const [name, pin] of Object.entries(STAGED_MODULES)) want[name] = typeof staged[name] === "string" ? (staged[name] as string) : pin.sha256;' "$TPL"
 run_mutant Z11-launcher-route-refusal-ignored "$L" 'if ("refusals" in route) throw new LaunchError("MODEL_ROUTE_INVALID");' '' "$TL"
 run_mutant Z12-plumbing-arm-unchecked "$L" 'if (opts.arm !== PLUMBING_ARM) throw new LaunchError("PLUMBING_ARM_NOT_GATED");' '' "$TL"
 run_mutant Z13-plumbing-plan-files-dropped "$L" '    runFiles = plan.files;' '    runFiles = { [ROUTE_FILE]: plan.files[ROUTE_FILE] as string };' "$TE"
@@ -682,6 +687,46 @@ run_mutant MP4-plan-accepts-other-model "$PL" '  else if (input.modelId !== R1_M
 run_mutant MP5-check-accepts-other-model "$PL" 'if (manifest.modelId !== R1_MODEL.id) errors.push("MODEL_NOT_PREREGISTERED");' '' "$TPL"
 run_mutant MP6-cli-default-not-the-r1-model scripts/osworld-plumbing.ts 'option(rest, "--model") ?? R1_MODEL.id' 'option(rest, "--model") ?? ""' "$TPL"
 run_mutant MP7-launcher-accepts-other-model "$L" 'if (opts.model !== R1_MODEL.id) throw new LaunchError("MODEL_NOT_PREREGISTERED");' '' "$TL"
+
+# #1103 (#1097 F1, F3): the route, DONE hook and capture modules are held to their pins
+# (pins.ts OSWORLD_ROUTE_MODULES and OSWORLD_DONE_HOOK_SHA256) by the launcher, the R1 grader
+# and the plumbing check, never
+# to a caller's or the stamp's digest; the route file's SHA-256 is bound into the run stamp.
+TG=test/benchmark/upstream-r1-grade.test.ts
+run_mutant PD1-grade-uses-caller-module-digest "$R" '  const imports = importSurfaceProblems(stamp.imports);' '  const callerDigests = (expected as { extraModules?: Record<string, string> }).extraModules ?? {};
+  const imports = importSurfaceProblems(stamp.imports).filter(
+    (c) =>
+      !Object.keys(callerDigests).some(
+        (n) =>
+          c === `IMPORT_STAGED_MODIFIED:${n}` &&
+          (stamp.imports.staged as Record<string, string>)[n] === callerDigests[n],
+      ),
+  );' "$TL" "never a digest the caller supplies"
+run_mutant PD2-plumbing-accepts-stamped-route-digest "$R" 'for (const [name, pin] of Object.entries(ROUTE_MODULES)) want[name] = pin.sha256;' 'for (const [name, pin] of Object.entries(ROUTE_MODULES)) want[name] = typeof staged[name] === "string" ? (staged[name] as string) : pin.sha256;' "$TPL" "holds the route, DONE hook and capture modules to their pins"
+run_mutant PD3-route-file-edited-after-launch-accepted "$R" 'return sha256Hex(readFileSync(p)) === stamp.routeSha256 ? [] : ["ROUTE_FILE_MODIFIED"];' 'return [];' "$TE" "route file edited, replaced or removed after launch"
+run_mutant PD4a-launcher-stamps-no-route-digest "$L" '    routeSha256: sha256Hex(routeContent),
+' '' "$TE" "route file edited, replaced or removed after launch"
+run_mutant PD4b-grader-accepts-stamp-without-route-digest "$R" '  if (typeof s.routeSha256 !== "string" || !SHA256.test(s.routeSha256))
+    out.push("RUN_STAMP_NO_ROUTE");
+' '' "$TE" "a stamp without the route digest"
+run_mutant PD5-launcher-stages-module-off-pin "$L" 'if (sha256Hex(bytes) !== pin.sha256) throw new LaunchError(`MODULE_NOT_AT_PIN:${name}`);' '' "$TL" "#1103: refuses an extra module"
+run_mutant PD6-launcher-stages-unpinned-module "$L" '    const pin = Object.hasOwn(ROUTE_MODULES, name) ? ROUTE_MODULES[name] : undefined;' '    const pin = ROUTE_MODULES[name] ?? { sha256: sha256Hex(bytes) };' "$TL" "#1103: refuses an extra module"
+run_mutant PD7-grade-ignores-route-file "$R" 'const before = [...ledger.codes, ...imports, ...route];' 'const before = [...ledger.codes, ...imports];' "$TL" "F3: refuses a run whose route file"
+run_mutant PD8-route-module-pin-wrong "src/benchmark/upstream/pins.ts" '"d1ecf12a6457ee76ffd1d57e2345b19f794664b990e5916a34c0a9ffe9645a9e"' '"01ecf12a6457ee76ffd1d57e2345b19f794664b990e5916a34c0a9ffe9645a9e"' "$TG" "pinned by SHA-256"
+# The DONE hook is pinned by digest only (pins.ts OSWORLD_DONE_HOOK_SHA256, r1-grade.ts
+# DONE_HOOK), so nothing under src/benchmark/upstream names a gate module: exactly one further
+# myco_*.py module, at that digest, in the launcher and in the grader.
+run_mutant PD9a-launcher-stages-hook-off-pin "$L" '      if (sha256Hex(bytes) !== DONE_HOOK.sha256)
+        throw new LaunchError(`MODULE_NOT_AT_PIN:${DONE_HOOK.label}`);
+' '' "$TL" "#1103: refuses an extra module"
+run_mutant PD9b-launcher-stages-a-second-further-module "$L" '      if (hookStaged) throw new LaunchError(`EXTRA_MODULE_NOT_PINNED:${name}`);
+' '' "$TL" "#1103: refuses an extra module"
+run_mutant PD9c-grader-accepts-hook-off-pin "$R" '  else if (staged[hook] !== DONE_HOOK.sha256) out.push(`IMPORT_STAGED_MODIFIED:${DONE_HOOK.label}`);' '' "$TL" "digest-only pin"
+run_mutant PD9d-grader-takes-any-further-module-for-hook "$R" 'const hook = further.find((name) => staged[name] === DONE_HOOK.sha256) ?? offPin;' 'const hook = further[0];' "$TL" "digest-only pin"
+run_mutant PD9e-grader-accepts-a-second-further-module "$R" '    if (name === hook) continue;' '    if (further.includes(name)) continue;' "$TL" "digest-only pin"
+run_mutant PD9f-hook-pin-wrong "src/benchmark/upstream/pins.ts" '"fa50f4c0be330a92c2f545463799de19c0c7b119cc8c18c6b6c7def438b47c8d"' '"0a50f4c0be330a92c2f545463799de19c0c7b119cc8c18c6b6c7def438b47c8d"' "$TG" "pins the DONE hook by digest only"
+run_mutant PD9g-grader-names-the-hook-module "$R" 'const EXTRA_MODULE_NAME = /^myco_[a-z0-9_]+\.py$/;' 'const EXTRA_MODULE_NAME = /^myco_[a-z0-9_]+\.py$/;
+export const HOOK_FILE = "myco_done_gate.py";' test/benchmark/independence.test.ts "names the gate"
 
 # #1117: the runner patch imports the AWS provider only on --provider_name aws. The test drives
 # the patched run_env_tasks from a checkout at the pin, so this mutant needs MYCO_UPSTREAM_OSWORLD
