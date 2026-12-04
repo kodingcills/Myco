@@ -1533,18 +1533,22 @@ export function CanvasApp() {
                   data-canvas-btn
                   data-compact="true"
                   className="type-small"
+                  aria-label="Retry from checkpoint 1"
+                  title="Retry from checkpoint 1"
                   onClick={() => useCanvasStore.getState().retryFromCp1(node.id)}
                 >
-                  Retry from checkpoint 1
+                  Retry
                 </button>
                 <button
                   type="button"
                   data-canvas-btn
                   data-compact="true"
                   className="type-small"
+                  aria-label="Fork from checkpoint 1"
+                  title="Fork from checkpoint 1"
                   onClick={() => useCanvasStore.getState().forkFromCp1(node.id)}
                 >
-                  Fork from checkpoint 1
+                  Fork
                 </button>
                 <button
                   type="button"

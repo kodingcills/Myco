@@ -1259,8 +1259,9 @@ function drawNodeCard(params: {
   // Body
   const bodyTop = y + 52;
   if (node.status === "failed") {
+    // The cause is body text in the primary colour; the red stays an accent (glyph, ring).
     setCanvasFont(ctx, FONT_BODY);
-    ctx.fillStyle = color.verdict.failed.fg;
+    ctx.fillStyle = color.text.primary;
     const lines = wrapLines(ctx, node.causeLine ?? "Checkpoint failed", innerW, 2);
     for (let i = 0; i < lines.length; i++) {
       ctx.fillText(lines[i]!, x + pad, bodyTop + 9 + i * 18);
@@ -1361,11 +1362,12 @@ function drawNodeCard(params: {
     }
 
     // Full-width action lane (y + 118 .. y + 172, height 54): latest action + 2 prior muted
+    // No filled box here: the card already sits inside the stage frame, so a third nested box
+    // would be one too many. A hairline separates the actions from the fields above.
     const actLaneY = y + 118;
     const actLaneH = 54;
-    roundRectPath(ctx, x + pad, actLaneY, innerW, actLaneH, radius.control);
-    ctx.fillStyle = color.bg.surface3;
-    ctx.fill();
+    ctx.fillStyle = color.border.subtle;
+    ctx.fillRect(x + pad, actLaneY, innerW, 1);
 
     const recent = node.actions.slice(-3).reverse();
     const arrival = motionState.actionArrivals.get(node.id);
@@ -1377,8 +1379,8 @@ function drawNodeCard(params: {
       }
     }
 
-    const actInnerX = x + pad + 8;
-    const actInnerW = innerW - 16;
+    const actInnerX = x + pad;
+    const actInnerW = innerW;
     if (recent.length === 0) {
       setCanvasFont(ctx, FONT_SMALL);
       ctx.fillStyle = color.text.tertiary;
