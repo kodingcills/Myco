@@ -2,6 +2,7 @@ import { GitBranch, Hand, ListTree, Pause, Pin, Play, SquareTerminal } from "luc
 import { useEffect, useRef, useState } from "react";
 import type { ScreenBox } from "../../canvas/canvas-renderer.ts";
 import { useCanvasStore } from "../../canvas/canvas-store.ts";
+import { recoveryLocked } from "../../canvas/run-verdict.ts";
 import type { CanvasNode } from "../../canvas/types.ts";
 
 const TOOLBAR_H = 28;
@@ -194,8 +195,11 @@ export function CanvasQuickToolbar({
       pressed: false,
       onClick: () => forkFromCp1(node.id),
     },
-    // A node whose retry or fork is already running, or already replaced, offers no second fork.
-  ].filter((a) => a.id !== "fork" || (!node.replacementRunning && !node.supersededBy));
+  ].filter(
+    (action) =>
+      (action.id !== "fork" || (!node.replacementRunning && !node.supersededBy)) &&
+      (action.id !== "takeover" || isTakeover || !recoveryLocked(node)),
+  );
 
   const activeTip = actions.find((a) => a.id === shownTooltipId && a.id === hoveredId);
 

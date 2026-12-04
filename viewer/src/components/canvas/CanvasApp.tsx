@@ -174,9 +174,8 @@ function NeedsYouGlyph({ status }: { status: NodeStatus }) {
 }
 
 /**
- * After the needs-you strip shows a new item, its action ignores activations for this long, so a
- * double-click, a key repeat or a second Enter aimed at the previous item can never act on the
- * next one (issue 1111 round 2, B1).
+ * Leave time to notice a new strip item. A blocked attempt restarts the window so a burst of
+ * inputs aimed at the previous item cannot outlast the guard.
  */
 export const NEEDS_YOU_GUARD_MS = 500;
 
@@ -195,21 +194,25 @@ function needsYouAction(node: CanvasNode): { label: string; run: () => void } {
 /**
  * One needs-you item. It is keyed by node and status, so every item gets its own button. An
  * activation counts only when it starts with a pointer-down (or a key-down) on this very button,
- * after the guard window has passed since the last strip action. After acting, focus moves to
+ * after the guard window has passed. After acting, focus moves to
  * the strip itself, which is a neutral target, so a second Enter does nothing.
  */
-function NeedsYouItem({
-  node,
-  lastActionAtRef,
-  onActed,
-}: {
-  node: CanvasNode;
-  /** When the operator last acted on any strip item. */
-  lastActionAtRef: { current: number };
-  onActed: () => void;
-}) {
-  const pressedRef = useRef(false);
-  const armed = () => performance.now() - lastActionAtRef.current >= NEEDS_YOU_GUARD_MS;
+function NeedsYouItem({ node, onActed }: { node: CanvasNode; onActed: () => void }) {
+  const guardUntil = useRef(0);
+  const pressedRef = useRef<"pointer" | "keyboard" | null>(null);
+  useLayoutEffect(() => {
+    guardUntil.current = performance.now() + NEEDS_YOU_GUARD_MS;
+  }, []);
+
+  function startPress(input: "pointer" | "keyboard", repeat = false) {
+    const now = performance.now();
+    if (repeat || now < guardUntil.current) {
+      guardUntil.current = now + NEEDS_YOU_GUARD_MS;
+      pressedRef.current = null;
+      return;
+    }
+    pressedRef.current = input;
+  }
   const action = needsYouAction(node);
   return (
     <div data-canvas-needs-item data-needs-you-node={node.id} className="min-w-0">
@@ -237,16 +240,26 @@ function NeedsYouItem({
         data-compact="true"
         data-needs-you-action={node.id}
         className="type-small shrink-0"
-        onPointerDown={() => {
-          pressedRef.current = armed();
+        onPointerDown={(e) => {
+          if (e.isPrimary && e.button === 0) startPress("pointer");
+        }}
+        onPointerCancel={() => {
+          pressedRef.current = null;
         }}
         onKeyDown={(e) => {
-          if (e.key === "Enter" || e.key === " ") pressedRef.current = armed() && !e.repeat;
+          if (e.key === "Enter" || e.key === " ") startPress("keyboard", e.repeat);
         }}
-        onClick={() => {
-          const fresh = pressedRef.current;
-          pressedRef.current = false;
-          if (!fresh || !armed()) return;
+        onBlur={() => {
+          if (pressedRef.current === "keyboard") pressedRef.current = null;
+        }}
+        onClick={(e) => {
+          const input = pressedRef.current;
+          pressedRef.current = null;
+          const now = performance.now();
+          const canAct =
+            input === (e.detail === 0 ? "keyboard" : "pointer") && now >= guardUntil.current;
+          guardUntil.current = now + NEEDS_YOU_GUARD_MS;
+          if (!canAct) return;
           action.run();
           onActed();
         }}
@@ -354,10 +367,6 @@ export function CanvasApp() {
   const lastFitTRef = useRef(0);
   const lastFitSizeRef = useRef({ w: 0, h: 0 });
   const needsYouStripRef = useRef<HTMLElement>(null);
-  // When the operator last acted on the strip. The next item's action ignores activations for
-  // the guard window after that, so the rest of a double-click or a repeated key that was aimed
-  // at the item just acted on can never act on the item that replaced it.
-  const lastStripActionAtRef = useRef(Number.NEGATIVE_INFINITY);
   const frameTimesRef = useRef<number[]>([]);
   const frozenMotionNowRef = useRef<number | null>(null);
 
@@ -1390,9 +1399,7 @@ export function CanvasApp() {
           <NeedsYouItem
             key={needsYouTopKey}
             node={needsYouNodes[0]}
-            lastActionAtRef={lastStripActionAtRef}
             onActed={() => {
-              lastStripActionAtRef.current = performance.now();
               needsYouStripRef.current?.focus({ preventScroll: true });
             }}
           />

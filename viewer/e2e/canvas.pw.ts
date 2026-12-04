@@ -409,6 +409,7 @@ test("automated assertions: bounds, font >= 12px serif, zero borders, Reject/Und
   // Fork creates exactly one new node, and only after user acts
   await openCanvas(page, "t=30");
   const beforeForkCount = await page.evaluate(() => window.__MYCO_CANVAS__?.getState().nodeCount);
+  await page.waitForTimeout(550);
   await page
     .locator("[data-canvas-needs-you]")
     .getByRole("button", { name: "Fork from checkpoint 1" })
@@ -586,6 +587,7 @@ test("gate integrity: paused Answer, Reject/Undo scrub, and late-time Fork never
   // 3. Late-time Fork from checkpoint 1 on extract-umbrella at frozen t=50 (fork=false) spawns Running,
   //    never pre-verified, and keeps extract-umbrella unretired across scrub forward.
   await openCanvas(page, "t=50");
+  await page.waitForTimeout(550);
   await page
     .locator("[data-canvas-needs-you]")
     .getByRole("button", { name: "Fork from checkpoint 1" })
@@ -702,6 +704,7 @@ test("gate integrity: paused Answer, Reject/Undo scrub, and late-time Fork never
   });
 
   await openCanvas(strokePage, "t=50");
+  await strokePage.waitForTimeout(550);
   await strokePage
     .locator("[data-canvas-needs-you]")
     .getByRole("button", { name: "Fork from checkpoint 1" })

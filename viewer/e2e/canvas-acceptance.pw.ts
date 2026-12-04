@@ -11,12 +11,13 @@ import { checkOffline, html, screenshotDir } from "./support.ts";
 const WIDTHS = [1024, 1280, 1440] as const;
 const shotDir = join(screenshotDir, "canvas", "round1");
 
-async function newPage(browser: Browser, width: number, height = 900) {
+async function newPage(browser: Browser, width: number, height = 900, hasTouch = false) {
   const context = await browser.newContext({
     offline: true,
     reducedMotion: "reduce",
     viewport: { width, height },
     deviceScaleFactor: 1,
+    hasTouch,
   });
   const page = await context.newPage();
   await page.addInitScript(() => {
@@ -70,6 +71,14 @@ async function settle(page: Page) {
 
 const state = (page: Page) => page.evaluate(() => window.__MYCO_CANVAS__!.getState());
 
+const stripAction = (page: Page, name: string) =>
+  page.locator("[data-canvas-needs-you]").getByRole("button", { name, exact: true });
+
+async function letStripArm(page: Page, name: string) {
+  await expect(stripAction(page, name)).toBeVisible();
+  await page.waitForTimeout(550);
+}
+
 async function waitForStop(page: Page, t: number, timeout: number) {
   await expect
     .poll(
@@ -107,6 +116,7 @@ test("trust bug: Play from 0:00, Fork from checkpoint 1 at 0:30, Approve at 0:50
 
   // 0:30 — the umbrella extract fails and playback pauses. Fork from checkpoint 1.
   await waitForStop(page, 30, 60_000);
+  await letStripArm(page, "Fork from checkpoint 1");
   await page
     .locator("[data-canvas-needs-you]")
     .getByRole("button", { name: "Fork from checkpoint 1" })
@@ -173,7 +183,136 @@ async function expectDoubleApproveLeavesSoylentOpen(page: Page, label: string) {
   ).toBeVisible();
 }
 
+async function waitForStripSwap(page: Page, node: string) {
+  await page.waitForFunction(
+    (id) =>
+      document.querySelector("[data-needs-you-action]")?.getAttribute("data-needs-you-action") ===
+      id,
+    node,
+  );
+}
+
+async function expectActionAt(page: Page, x: number, y: number, node: string) {
+  expect(
+    await page.evaluate(
+      ({ x, y }) =>
+        document
+          .elementFromPoint(x, y)
+          ?.closest("[data-needs-you-action]")
+          ?.getAttribute("data-needs-you-action"),
+      { x, y },
+    ),
+  ).toBe(node);
+}
+
 for (const width of [1440, 1024] as const) {
+  test(`B1-R: playback appearance and replacement protect the new target (${width})`, async ({
+    browser,
+  }) => {
+    test.setTimeout(45_000);
+    const { context, page, offline } = await newPage(browser, width);
+    // Measure the layout at 0:35, then rewind and play through the real appearance.
+    await openCanvas(page, "t=35&fork=1");
+    const answer = stripAction(page, "Answer");
+    const box = (await answer.boundingBox())!;
+    const y = box.y + box.height / 2;
+    const appearanceX = box.x + box.width / 2;
+    await openCanvas(page, "t=50&fork=1");
+    const approveBox = (await stripAction(page, "Approve").boundingBox())!;
+    await openCanvas(page, "t=34&fork=1");
+    await expect(page.locator("[data-canvas-needs-you]")).toHaveCount(0);
+    expect(
+      await page.evaluate(
+        ({ x, y }) => Boolean(document.elementFromPoint(x, y)?.closest("[data-canvas-stage]")),
+        { x: appearanceX, y },
+      ),
+    ).toBe(true);
+    await page.getByRole("button", { name: "Play demo" }).click();
+    await waitForStripSwap(page, "extract-soylent");
+    const appearedAt = Date.now();
+    await expectActionAt(page, appearanceX, y, "extract-soylent");
+    await page.mouse.click(appearanceX, y);
+    expect(Date.now() - appearedAt).toBeLessThan(300);
+    expect((await state(page)).nodeStatuses["extract-soylent"]).toBe("asks");
+
+    // Playback keeps going. The next hold puts Approve under the old Answer.
+    const oldAnswer = (await answer.boundingBox())!;
+    const left = Math.max(oldAnswer.x, approveBox.x);
+    const right = Math.min(oldAnswer.x + oldAnswer.width, approveBox.x + approveBox.width);
+    const top = Math.max(oldAnswer.y, approveBox.y);
+    const bottom = Math.min(oldAnswer.y + oldAnswer.height, approveBox.y + approveBox.height);
+    expect(right).toBeGreaterThan(left);
+    expect(bottom).toBeGreaterThan(top);
+    const x = (left + right) / 2;
+    const oldY = (top + bottom) / 2;
+    await expectActionAt(page, x, oldY, "extract-soylent");
+    await page.mouse.move(x, oldY);
+    await waitForStripSwap(page, "merge");
+    const swappedAt = Date.now();
+    await expectActionAt(page, x, oldY, "merge");
+    await page.mouse.click(x, oldY);
+    expect(Date.now() - swappedAt).toBeLessThan(300);
+    expect(await state(page)).toMatchObject({
+      timelineT: 50,
+      playing: false,
+      nodeStatuses: { merge: "hold", "extract-soylent": "asks" },
+    });
+    await page.mouse.down();
+    await page.waitForTimeout(550);
+    await page.mouse.up();
+    expect((await state(page)).nodeStatuses.merge).toBe("hold");
+    await letStripArm(page, "Approve");
+    await stripAction(page, "Approve").click();
+    expect((await state(page)).nodeStatuses.merge).not.toBe("hold");
+    expect((await state(page)).nodeStatuses["extract-soylent"]).toBe("asks");
+    offline();
+    await context.close();
+  });
+
+  test(`B1-R: four clicks restart the guard after Approve (${width})`, async ({ browser }) => {
+    const { context, page, offline } = await newPage(browser, width);
+    await openCanvas(page, "t=50&fork=1");
+    await letStripArm(page, "Approve");
+    const box = (await stripAction(page, "Approve").boundingBox())!;
+    const x = box.x + box.width * 0.8;
+    const y = box.y + box.height / 2;
+    await page.mouse.click(x, y);
+    await waitForStripSwap(page, "extract-soylent");
+    await expectActionAt(page, x, y, "extract-soylent");
+    for (let index = 0; index < 3; index++) {
+      await page.waitForTimeout(170);
+      await page.mouse.click(x, y);
+      expect((await state(page)).nodeStatuses["extract-soylent"]).toBe("asks");
+    }
+    await letStripArm(page, "Answer");
+    await stripAction(page, "Answer").click();
+    expect((await state(page)).nodeStatuses["extract-soylent"]).not.toBe("asks");
+    offline();
+    await context.close();
+  });
+
+  test(`B1-R: a key held across the window and an early touch cannot approve (${width})`, async ({
+    browser,
+  }) => {
+    const { context, page, offline } = await newPage(browser, width, 900, true);
+    await openCanvas(page, "t=50&fork=1");
+    const approve = stripAction(page, "Approve");
+    const box = (await approve.boundingBox())!;
+    await page.touchscreen.tap(box.x + box.width / 2, box.y + box.height / 2);
+    expect((await state(page)).nodeStatuses.merge).toBe("hold");
+    await approve.focus();
+    await page.keyboard.down("Space");
+    await page.waitForTimeout(550);
+    await page.keyboard.up("Space");
+    expect((await state(page)).nodeStatuses.merge).toBe("hold");
+    await letStripArm(page, "Approve");
+    await approve.tap();
+    expect((await state(page)).nodeStatuses.merge).not.toBe("hold");
+    expect((await state(page)).nodeStatuses["extract-soylent"]).toBe("asks");
+    offline();
+    await context.close();
+  });
+
   test(`B1 keyboard: Enter twice on the strip's Approve never answers soylent (${width})`, async ({
     browser,
   }) => {
@@ -182,7 +321,7 @@ for (const width of [1440, 1024] as const) {
     await openCanvas(page, "t=50&fork=1");
     const strip = page.locator("[data-canvas-needs-you]");
     const approve = strip.getByRole("button", { name: "Approve" });
-    await expect(approve).toBeVisible();
+    await letStripArm(page, "Approve");
     await approve.focus();
     await page.keyboard.press("Enter");
     await page.keyboard.press("Enter");
@@ -204,6 +343,7 @@ for (const width of [1440, 1024] as const) {
     test.setTimeout(90_000);
     const { context, page, offline } = await newPage(browser, width);
     await openCanvas(page, "t=50&fork=1");
+    await letStripArm(page, "Approve");
     const approve = page
       .locator("[data-canvas-needs-you]")
       .getByRole("button", { name: "Approve" });
@@ -223,6 +363,7 @@ test("B1 control: after the guard window a deliberate click on Answer still work
   const { context, page, offline } = await newPage(browser, 1440);
   await openCanvas(page, "t=50&fork=1");
   const strip = page.locator("[data-canvas-needs-you]");
+  await letStripArm(page, "Approve");
   await strip.getByRole("button", { name: "Approve" }).click();
   await page.waitForTimeout(700);
   await strip.getByRole("button", { name: "Answer" }).click();
@@ -233,7 +374,7 @@ test("B1 control: after the guard window a deliberate click on Answer still work
   await context.close();
 });
 
-test("B2: while a retry or fork runs, Focus, keyboard T and the command menu offer no Take over or Fork", async ({
+test("B2: while recovery runs, Focus, keyboard T, quick actions and the command menu offer no Take over or Fork", async ({
   browser,
 }) => {
   const { context, page, offline } = await newPage(browser, 1440);
@@ -254,11 +395,24 @@ test("B2: while a retry or fork runs, Focus, keyboard T and the command menu off
   await settle(page);
   expect((await state(page)).nodeStatuses["extract-globex"]).toBe("failed");
   await page.keyboard.press("Escape");
-  await openCanvas(page, "t=24&sel=extract-globex");
+  await openCanvas(page, "t=24&sel=extract-globex&zoom=1");
   await page.locator("[data-canvas-stage]").focus();
   await page.keyboard.press("t");
   await settle(page);
   expect((await state(page)).nodeStatuses["extract-globex"]).toBe("failed");
+
+  const stage = (await page.locator("[data-canvas-stage]").boundingBox())!;
+  const globex = await page.evaluate(() =>
+    window
+      .__MYCO_CANVAS__!.getHitBoxes()
+      .find((box) => box.kind === "node" && box.id === "extract-globex"),
+  );
+  expect(globex).toBeDefined();
+  await page.mouse.move(stage.x + globex!.x + globex!.w / 2, stage.y + globex!.y + globex!.h / 2);
+  const toolbar = page.getByRole("toolbar", { name: "Quick actions for extract globex" });
+  await expect(toolbar).toBeVisible();
+  await expect(toolbar.getByRole("button", { name: "Take over" })).toHaveCount(0);
+  await expect(toolbar.getByRole("button", { name: "Fork from checkpoint 1" })).toHaveCount(0);
 
   // Command menu: no second fork of the umbrella while umbrella·f1 runs.
   await openCanvas(page, "t=35&fork=1");
@@ -286,6 +440,7 @@ test("UX 3: an approved merge blocked by soylent's open question says it waits f
 }) => {
   const { context, page, offline } = await newPage(browser, 1440);
   await openCanvas(page, "t=50&fork=1");
+  await letStripArm(page, "Approve");
   await page.locator("[data-canvas-needs-you]").getByRole("button", { name: "Approve" }).click();
   await page.locator("[data-canvas-status]").getByRole("button", { name: "Pause demo" }).click();
   await page.evaluate(() => window.__MYCO_CANVAS__!.setTimelineT(55, false));
@@ -483,6 +638,7 @@ test("palette screenshots: idle, live, needs-you, verified and failed at 1440, 1
     await page.keyboard.press("Escape");
     await settle(page);
     // Below 1440 the fit camera shows the Group level, so approve from the needs-you strip.
+    await letStripArm(page, "Approve");
     await page.locator("[data-canvas-needs-you]").getByRole("button", { name: "Approve" }).click();
     await page.evaluate(() => window.__MYCO_CANVAS__!.setTimelineT(53.5, true));
     await expect(page.locator("[data-canvas-header] [data-run-state]")).toHaveAttribute(
