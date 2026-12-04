@@ -178,7 +178,7 @@ run_mutant C12-provider-call-unstarted "$F" '        if self.ports is None:
 # Round 2, B2: desktop_call sends exactly the four fixed calls and refuses any other body.
 run_mutant B2a-provider-any-body "$F" '        if not desktop_call_allowed(route, body):' '        if not isinstance(body, dict):' "$TC"
 run_mutant B2b-allowed-body-any-route "$F" '        route == allowed_route and seen == _canonical(allowed_body)' '        seen == _canonical(allowed_body)' "$TC"
-run_mutant B2c-allowed-body-loose-equality "$F" '        route == allowed_route and seen == _canonical(allowed_body)' '        route == allowed_route and json.loads(seen) == allowed_body' "$TC"
+run_mutant B2c-allowed-body-loose-equality "$F" '        route == allowed_route and seen == _canonical(allowed_body)' '        route == allowed_route and seen is not None and json.loads(seen) == allowed_body' "$TC"
 run_mutant B2d-not-json-body-not-a-code "$F" '    except (TypeError, ValueError):
         return None' '    except ZeroDivisionError:
         return None' "$TC"

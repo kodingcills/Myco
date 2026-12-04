@@ -754,7 +754,10 @@ _SENT = []
 
 
 def _record_http(m, url, body, timeout):
-    _SENT.append({"method": m, "url": url, "body": body, "timeout": timeout})
+    # A JSON-safe copy (NaN becomes null), so a body sent in error still reaches the report and
+    # the test fails by assertion, not by an unreadable report.
+    safe = json.loads(json.dumps(body, default=repr).replace("NaN", "null"))
+    _SENT.append({"method": m, "url": url, "body": safe, "timeout": timeout})
     return 200, json.dumps(_SENT[-1]).encode()
 
 
@@ -768,6 +771,8 @@ def provider_call(route, body, image=IMAGE):
         return {"returned": _p.desktop_call(image, route, body)[0]}
     except fleet.FleetError as exc:
         return {"fault": str(exc)}
+    except Exception as exc:  # noqa: BLE001 - anything but a code is recorded for the test
+        return {"raised": type(exc).__name__}
 
 
 closing["providerCall"] = {"notStarted": provider_call("/execute", PGREP)}
