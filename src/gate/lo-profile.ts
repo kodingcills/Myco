@@ -36,7 +36,14 @@
  *    `node`, a path into the component in any form but its plain one (a quoted segment, a
  *    trailing or doubled slash, spaces), an `oor:op` other than fuse or replace, an `oor:type`
  *    that disagrees with the declared type, a nil or localized value, a value not of the
- *    declared type, an attribute LibreOffice does not write there): unknown;
+ *    declared type, an attribute LibreOffice does not write there, an item-level `value` at
+ *    the setting's property, a group above it or a path below it): unknown;
+ *  - an item-level `value` anywhere else (LibreOffice writes one for a localized property,
+ *    such as a toolbar's `UIName`, #1120) is read past; its accepted forms are those of
+ *    LibreOffice's writer (`configmgr/source/writemodfile.cxx`): text, with or without
+ *    `xml:lang`; `xsi:nil="true"` and empty; `oor:op="remove"`, empty and not nil. One with
+ *    any other attribute or `oor:op`, markup inside it, or a nil or removed value with content
+ *    is not a profile;
  *  - default refuse (#990 B1): any item whose path the gate does not positively resolve to
  *    the setting's component or to another component (no leading slash, the root `/`, a
  *    malformed first segment, the component's name in another letter case) makes every
@@ -145,7 +152,48 @@ function corrupt(code: string): never {
   throw new StateCorruptError(`persisted profile is not a readable LibreOffice profile (${code})`);
 }
 
-/** The profile's `item` elements, checked against the shape LibreOffice writes. */
+/**
+ * Whether `el` is an item-level `value`: LibreOffice writes one as the only child of an item
+ * whose path names a localized property (a toolbar's `UIName`, for example), one item per
+ * language (#1120).
+ */
+function isValue(el: XmlElement): boolean {
+  return el.local === "value" && el.ns === undefined;
+}
+
+const XML_NS = "http://www.w3.org/XML/1998/namespace";
+const XSI_NS = "http://www.w3.org/2001/XMLSchema-instance";
+/**
+ * The attributes the gate accepts on an item-level value, from LibreOffice's writer
+ * (`configmgr/source/writemodfile.cxx`): its language (`xml:lang`), nil (`xsi:nil`, in
+ * `writeNode`) and removal (`oor:op="remove"`, in `writeModifications`). The writer's
+ * `oor:type` (a localized property of type `any`) stays refused: a liveness limit, never a
+ * verdict.
+ */
+const ITEM_VALUE_ATTRS = new Set([`{${XML_NS}}lang`, `{${XSI_NS}}nil`, `{${OOR_NS}}op`]);
+
+/**
+ * Whether an item-level value has a form LibreOffice's writer produces (#1120 rounds 2 and 3,
+ * `writemodfile.cxx` `writeNode` and `writeModifications`): only `xml:lang`, `xsi:nil` and
+ * `oor:op` attributes, and text content only. A nil value is `xsi:nil="true"` and empty; a
+ * removed value is `oor:op="remove"`, empty and not nil. Anything else (another `oor:op`,
+ * `<it>` or `<unicode>` markup) is not accepted there.
+ */
+function isWrittenItemValue(value: XmlElement): boolean {
+  if (!expandedAttrs(value).every((name) => ITEM_VALUE_ATTRS.has(name))) return false;
+  if (!value.children.every((c) => typeof c === "string")) return false;
+  const empty = value.children.join("") === "";
+  const nil = nsAttr(value, XSI_NS, "nil");
+  const op = nsAttr(value, OOR_NS, "op");
+  if (op !== undefined) return op === "remove" && nil === undefined && empty;
+  return nil === undefined || (nil === "true" && empty);
+}
+
+/**
+ * The profile's `item` elements, checked against the shape LibreOffice writes: each holds
+ * `prop` and `node` children, or one `value` and nothing else, in a form LibreOffice's writer
+ * produces (#1120). Any other element, or a value in another form, is refused.
+ */
 function readItems(bytes: Uint8Array): XmlElement[] {
   let root: XmlElement;
   try {
@@ -161,7 +209,13 @@ function readItems(bytes: Uint8Array): XmlElement[] {
     if (item.local !== "item" || item.ns !== undefined) corrupt("PROFILE_ELEMENT");
     if (nsAttr(item, OOR_NS, "path") === undefined) corrupt("PROFILE_ITEM_PATH");
     if (!onlyWhitespaceText(item)) corrupt("PROFILE_TEXT");
-    for (const child of elements(item))
+    const children = elements(item);
+    const only = children.length === 1 ? (children[0] as XmlElement) : undefined;
+    if (only !== undefined && isValue(only)) {
+      if (!isWrittenItemValue(only)) corrupt("PROFILE_ELEMENT");
+      continue;
+    }
+    for (const child of children)
       if ((child.local !== "prop" && child.local !== "node") || child.ns !== undefined)
         corrupt("PROFILE_ELEMENT");
   }
@@ -252,6 +306,15 @@ function decideSetting(items: readonly XmlElement[], setting: ProfileSetting): O
     // An attribute LibreOffice does not write on an item (it writes only `oor:path`).
     if (!expandedAttrs(item).every((name) => ITEM_ATTRS.has(name))) return "unknown";
     const children = elements(item);
+    // An item-level value (#1120) sets the property its path names. It is read past unless
+    // that path is the setting's property, a group above it, or anything below it: the gate
+    // does not judge a setting written in that form.
+    if (children.some(isValue)) {
+      const target = `${setting.path}/${setting.prop}`;
+      if (path === target || target.startsWith(`${path}/`) || path.startsWith(`${target}/`))
+        return "unknown";
+      continue;
+    }
     if (path === setting.path) {
       for (const child of children)
         if (child.local === "prop" && nsAttr(child, OOR_NS, "name") === setting.prop)
