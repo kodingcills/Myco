@@ -513,8 +513,8 @@ REFUTED = reply("refuted", False, ["ORACLE_FAIL", "TARGET_MISMATCH"])
 # ``controller=`` in the patch's wrap call, evaluated with the patch's own names.
 with open(os.path.join(HOOK_DIR, "run_multienv_claude.gate.patch"), encoding="utf-8") as _f:
     _patch = _f.read()
-_call = "\n".join(line[1:] for line in _patch[_patch.index("+                        myco_wrap_agent("):]
-                  .splitlines() if line.startswith("+"))
+_wrap_hunk = _patch[_patch.index("+                        myco_wrap_agent("):].split("\n@@ ", 1)[0]
+_call = "\n".join(line[1:] for line in _wrap_hunk.splitlines() if line.startswith("+"))
 PATCH_CONTROLLER_EXPR = _call.split("controller=", 1)[1].strip()
 assert PATCH_CONTROLLER_EXPR.endswith(")),"), PATCH_CONTROLLER_EXPR
 PATCH_CONTROLLER_EXPR = PATCH_CONTROLLER_EXPR[:-2]

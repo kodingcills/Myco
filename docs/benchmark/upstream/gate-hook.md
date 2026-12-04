@@ -241,7 +241,7 @@ route that runs a command on the desktop.
 Nothing else changes: not the environment, not the controller, not the loop, not the
 evaluator. All arms run this same patched runner. The patched runner's SHA-256 is pinned
 (`OSWORLD_HARNESS.patchedAgentRunnerSha256`,
-`b9a76b52896ee4f09ed22472f4b42ef01380f4a9a9e9a4b47ed45bf68a825430`), and the R1 grader refuses a
+`c5af0dd5f551788479e6f7f74131c1adfdc1a2846eefe2d191f3f4f694f01c13`), and the R1 grader refuses a
 run whose recorded runner digest is anything else. The CI job checks that the patch applies to
 a fresh pinned clone and produces exactly that digest (`test/benchmark/upstream-r1-grade.test.ts`).
 
@@ -475,6 +475,14 @@ calls the paid API, so it never runs (ruling (a)). The route is the only model r
   the same runner-facing contract: `reset`, `predict(instruction, obs)`, and a `messages`
   list the hook appends its one feedback message to.
 - It drives one headless Claude Code session per episode on the Ultra plan.
+- On SIGTERM or SIGINT (#1130), the route cleans up before handing the signal back to OSWorld.
+  If a signal arrives during spawn, cleanup waits for the child PID. The route sends SIGTERM to
+  the Claude process group in its own session, gives it 250 ms to exit, then sends SIGKILL to any
+  remaining members. It waits up to another 250 ms to reap Claude, within OSWorld's one-second
+  worker shutdown window. Group cleanup also covers the shim if the Claude leader exits first.
+  The worker calls the route's `close()` in its `finally` block, so normal worker exit and episode
+  teardown use the same cleanup. The headless shutdown test
+  checks for surviving processes, and `R13-skip-shutdown-teardown` must fail that assertion.
 - Each `computer` call becomes one OSWorld action in the stock agent's shape, which the loop
   hands to `env.step`. The reply carries the next screenshot.
 - A turn without a tool call is `DONE`, as with `AnthropicAgent`. A refused DONE's feedback

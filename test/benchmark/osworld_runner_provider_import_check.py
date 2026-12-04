@@ -101,7 +101,7 @@ logger.propagate = False
 logger.addHandler(records)
 logger.setLevel(logging.DEBUG)
 
-built = {"desktopEnv": None, "agentRoute": None, "envClosed": False}
+built = {"desktopEnv": None, "agentRoute": None, "agentClosed": False, "envClosed": False}
 
 
 class FakeDesktopEnv:
@@ -119,6 +119,9 @@ class FakeRouteAgent:
     def from_route_file(cls, path):
         built["agentRoute"] = path
         return cls()
+
+    def close(self):
+        built["agentClosed"] = True
 
 
 class FakeStockAgent:
@@ -166,6 +169,7 @@ print(
             "awsEnvPresent": any(k.startswith("AWS_") for k in os.environ),
             "desktopEnv": built["desktopEnv"],
             "agentRoute": built["agentRoute"],
+            "agentClosed": built["agentClosed"],
             "envClosed": built["envClosed"],
             "errors": records.errors,
         }

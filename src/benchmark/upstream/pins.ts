@@ -77,11 +77,12 @@ export const OSWORLD_HARNESS = {
    * SHA-256 of the runner after the documented patch surface (docs/benchmark/upstream/gate-hook.md):
    * the $0 route in place of the stock agent (ruling (a), #954), the DONE gate hook, the arm (b)
    * state capture's profile source (#1092), the `myco-fleet` provider choice and the AWS image
-   * lookup kept to `aws` only (#1117). All three arms run this same patched runner; arms no-gate and
+   * lookup kept to `aws` only (#1117), and the route close on worker exit (#1130). All three arms
+   * run this same patched runner; arms no-gate and
    * self-check bypass the gate by configuration. A run stamp must carry this digest for the
    * runner file and the upstream digest for every other harness file.
    */
-  patchedAgentRunnerSha256: "b9a76b52896ee4f09ed22472f4b42ef01380f4a9a9e9a4b47ed45bf68a825430",
+  patchedAgentRunnerSha256: "c5af0dd5f551788479e6f7f74131c1adfdc1a2846eefe2d191f3f4f694f01c13",
   /**
    * Every harness file a run uses patched, with its patched SHA-256: the runner ($0 route, gate
    * hook and the `myco-fleet` provider choice) and the two files the provider registration patch
@@ -91,7 +92,7 @@ export const OSWORLD_HARNESS = {
    */
   patchedFiles: {
     "scripts/python/run_multienv_claude.py":
-      "b9a76b52896ee4f09ed22472f4b42ef01380f4a9a9e9a4b47ed45bf68a825430",
+      "c5af0dd5f551788479e6f7f74131c1adfdc1a2846eefe2d191f3f4f694f01c13",
     "desktop_env/desktop_env.py":
       "383fc1e64c5aaa22de779645ab7911180878242379413d38fb59e002ed75340d",
     "desktop_env/providers/__init__.py":
@@ -105,7 +106,7 @@ export const OSWORLD_HARNESS = {
    * added, changed, removed or linked) is refused; the upstream CI job recomputes it.
    */
   importSurface: "src/benchmark/upstream/osworld-import-surface.json",
-  importSurfaceSha256: "c1010ed48ebe6e26c609183d864ceaa12bba4088f2ed3144a601e4e12e371050",
+  importSurfaceSha256: "cbfa24d87221736291b8d29407db150050cddbc66882fd3419848d1d66eafb4c",
   /** Providers the patched runner's --provider_name accepts (upstream's six plus the fleet). */
   providers: ["aws", "virtualbox", "vmware", "docker", "azure", "pyromind", "myco-fleet"],
   files: {
@@ -149,7 +150,7 @@ export const OSWORLD_HARNESS = {
  */
 export const OSWORLD_ROUTE_MODULES: Readonly<Record<string, string>> = {
   "src/osworld-route/myco_claude_code_agent.py":
-    "23811f8f8c8fedf45ec97461eb16078215d259e1deb16c73e7e4ec7ca403391f",
+    "fd0fddd430e5850c819edd70f9a01e1d7f3d5b21d7e9042d795c8bb7e76458b6",
   "src/osworld-route/myco_osworld_shim.py":
     "8f51ae980c21d428d3d833e83a3c1d9ad4ae8194f970a2f3862eff2aeebd0063",
   "src/osworld-route/myco_profile_capture.py":
