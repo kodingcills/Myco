@@ -499,7 +499,7 @@ describe.runIf(hasPython)(
       expect(closing.constants.reopenCommand).toEqual(REOPEN.command);
     });
 
-    it("#1122: the capture reaches the desktop's server only through the provider's desktop_call: three fixed routes, a JSON object, a started desktop with a pinned image; an answer outside (status, bytes), no answer or a provider failure is a harness fault", () => {
+    it("#1122: the capture reaches the desktop's server only through the provider's desktop_call; an answer outside (status, bytes), no answer or a provider failure is a harness fault", () => {
       expect(closing.desktopAnswers).toEqual({
         ok: { returned: [200, "{}"] },
         noAnswer: { fault: "SERVER_UNREACHABLE" },
@@ -509,19 +509,83 @@ describe.runIf(hasPython)(
         statusNotInt: { fault: "SERVER_ANSWER_INVALID" },
         overLimit: { length: 1024 * 1024 },
       });
-      expect(closing.providerCall).toEqual({
-        notStarted: { fault: "NOT_STARTED" },
-        otherRoute: { fault: "DESKTOP_ROUTE_INVALID" },
-        notAnObject: { fault: "DESKTOP_BODY_INVALID" },
-        unpinnedImage: { fault: "IMAGE_NOT_DIGEST_PINNED" },
-        sent: {
+    });
+
+    const PGREP = { command: ["pgrep", "-x", "soffice.bin"], shell: false };
+    const WMCTRL = { command: ["wmctrl", "-l"], shell: false };
+    const FOUR_CALLS = [
+      ["/execute", PGREP],
+      ["/execute", WMCTRL],
+      ["/setup/close_window", CLOSE_REQUEST],
+      ["/setup/launch", REOPEN],
+    ];
+
+    it("round 2, B2: desktop_call sends exactly the four fixed calls the capture makes (pgrep -x soffice.bin, wmctrl -l, the close request, the Impress launch), as given, to the started desktop's own controller server", () => {
+      const call = closing.providerCall as Record<string, unknown>;
+      expect(call.calls).toEqual(FOUR_CALLS);
+      expect(call.routes).toEqual(["/execute", "/setup/close_window", "/setup/launch"]);
+      expect(call.sent).toEqual(
+        FOUR_CALLS.map(([route, body]) => ({
           method: "POST",
-          url: "http://127.0.0.1:5001/setup/launch",
-          body: { command: ["x"] },
+          url: `http://127.0.0.1:5001${route}`,
+          body,
           timeout: 10,
-        },
-        routes: ["/execute", "/setup/close_window", "/setup/launch"],
-      });
+        })),
+      );
+      // The capture's own calls (its constants, through its own helpers) are all in that set.
+      expect(call.captureCallsAllowed).toEqual([true, true, true, true]);
+    });
+
+    it("round 2, B2: desktop_call refuses anything else with a code before anything is sent: another route, another command, a shell string, shell true, an extra or missing key, 0 for false, a fixed body on another route", () => {
+      const call = closing.providerCall as Record<string, unknown>;
+      expect(call.notStarted).toEqual({ fault: "NOT_STARTED" });
+      expect(call.otherRoute).toEqual({ fault: "DESKTOP_ROUTE_INVALID" });
+      expect(call.routeNotAString).toEqual({ fault: "DESKTOP_ROUTE_INVALID" });
+      expect(call.notAnObject).toEqual({ fault: "DESKTOP_BODY_INVALID" });
+      expect(call.unpinnedImage).toEqual({ fault: "IMAGE_NOT_DIGEST_PINNED" });
+      const refusals = closing.providerRefusals as unknown as Record<string, unknown>;
+      expect(Object.keys(refusals).sort()).toEqual(
+        [
+          "bodyOnOtherRoute",
+          "closeByClass",
+          "emptyBody",
+          "extraArgument",
+          "extraKey",
+          "launchOnExecute",
+          "launchShellLine",
+          "missingKey",
+          "notJson",
+          "otherCommand",
+          "otherLaunch",
+          "otherWindow",
+          "shellString",
+          "shellTrue",
+          "verifierProbe",
+          "wmctrlClose",
+          "zeroForFalse",
+        ].sort(),
+      );
+      for (const [name, r] of Object.entries(refusals))
+        expect(r, name).toEqual({ fault: "DESKTOP_BODY_INVALID" });
+      // Not one of the refused calls reached the HTTP client.
+      expect(call.sentBeforeAllowed).toBe(0);
+    });
+
+    it("round 2, N2: the provider's real HTTP client bounds the whole answer, not each socket read: a server that trickles its body or its headers a byte at a time is cut off at the deadline (no answer), and a normal answer still comes back", () => {
+      const t = closing.trickle as unknown as Record<
+        string,
+        { status: number; body: string; seconds: number }
+      > & { timeoutS: number };
+      expect(t.timeoutS).toBe(10);
+      for (const mode of ["body", "headers", "noLength"] as const) {
+        expect(t[mode].status, mode).toBe(0);
+        expect(t[mode].body, mode).toBe("");
+        // The lowered 1 s deadline, not the 8 s the server would trickle for.
+        expect(t[mode].seconds, mode).toBeGreaterThanOrEqual(0.9);
+        expect(t[mode].seconds, mode).toBeLessThan(3);
+      }
+      expect(t.ok).toMatchObject({ status: 200, body: "{}" });
+      expect(t.status).toMatchObject({ status: 500, body: "" });
     });
 
     it("#1122: with LibreOffice not running at the DONE the profile on disk is final: it is copied as it is, nothing is closed or reopened", () => {

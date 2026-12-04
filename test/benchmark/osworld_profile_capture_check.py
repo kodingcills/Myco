@@ -32,6 +32,7 @@ import io
 import json
 import os
 import shutil
+import socket
 import stat
 import subprocess
 import sys
@@ -711,24 +712,145 @@ closing["desktopAnswers"] = {
         lambda vm, route, body: (200, b"x" * (capture.RESPONSE_LIMIT + 5)), IMAGE).post(
             "/execute", {})[1])},
 }
-# The provider's own call: only its three routes, only a JSON object, only a started desktop.
-_p = fleet.MycoFleetProvider(http=lambda m, url, body, timeout: (200, json.dumps(
-    {"method": m, "url": url, "body": body, "timeout": timeout}).encode()))
-closing["providerCall"] = {}
-for name, args in {"notStarted": (IMAGE, "/execute", {}),
-                   "otherRoute": (IMAGE, "/run_bash_script", {}),
-                   "notAnObject": (IMAGE, "/execute", ["x"]),
-                   "unpinnedImage": ("fleet:latest", "/execute", {})}.items():
-    if name != "notStarted":
-        _p.ports = (5001, 9222, 8006, 8080)
+# The provider's own call (round 2, B2): exactly the four fixed calls the capture makes, only a
+# started desktop with a pinned image. Every refusal comes before anything is sent.
+_SENT = []
+
+
+def _record_http(m, url, body, timeout):
+    _SENT.append({"method": m, "url": url, "body": body, "timeout": timeout})
+    return 200, json.dumps(_SENT[-1]).encode()
+
+
+_p = fleet.MycoFleetProvider(http=_record_http)
+PGREP = {"command": ["pgrep", "-x", "soffice.bin"], "shell": False}
+WMCTRL = {"command": ["wmctrl", "-l"], "shell": False}
+
+
+def provider_call(route, body, image=IMAGE):
     try:
-        closing["providerCall"][name] = {"returned": _p.desktop_call(*args)[0]}
+        return {"returned": _p.desktop_call(image, route, body)[0]}
     except fleet.FleetError as exc:
-        closing["providerCall"][name] = {"fault": str(exc)}
+        return {"fault": str(exc)}
+
+
+closing["providerCall"] = {"notStarted": provider_call("/execute", PGREP)}
 _p.ports = (5001, 9222, 8006, 8080)
-closing["providerCall"]["sent"] = json.loads(
-    _p.desktop_call(IMAGE, "/setup/launch", {"command": ["x"]})[1])
+closing["providerCall"].update({
+    "otherRoute": provider_call("/run_bash_script", PGREP),
+    "routeNotAString": provider_call(None, PGREP),
+    "notAnObject": provider_call("/execute", ["pgrep", "-x", "soffice.bin"]),
+    "unpinnedImage": provider_call("/execute", PGREP, image="fleet:latest"),
+})
+# Anything but the four fixed bodies, on any route, is DESKTOP_BODY_INVALID. The first is the
+# verifier's round-1 probe, sent as is and answered 200 before this round.
+closing["providerRefusals"] = {name: provider_call(route, body) for name, (route, body) in {
+    "verifierProbe": ("/execute", {"command": "rm -rf ~/.config/libreoffice; echo owned",
+                                   "shell": True}),
+    "launchShellLine": ("/setup/launch", {"command": "any shell line", "shell": True}),
+    "otherCommand": ("/execute", {"command": ["rm", "-rf", "/home/user"], "shell": False}),
+    "shellString": ("/execute", {"command": "pgrep -x soffice.bin", "shell": False}),
+    "shellTrue": ("/execute", {"command": ["pgrep", "-x", "soffice.bin"], "shell": True}),
+    "extraKey": ("/execute", dict(PGREP, timeout=5)),
+    "missingKey": ("/execute", {"command": ["pgrep", "-x", "soffice.bin"]}),
+    "zeroForFalse": ("/execute", {"command": ["pgrep", "-x", "soffice.bin"], "shell": 0}),
+    "extraArgument": ("/execute", {"command": ["pgrep", "-x", "soffice.bin", "-a"],
+                                   "shell": False}),
+    "wmctrlClose": ("/execute", {"command": ["wmctrl", "-c", "LibreOffice"], "shell": False}),
+    "otherLaunch": ("/setup/launch", {"command": ["xterm"], "shell": False}),
+    "otherWindow": ("/setup/close_window", {"window_name": "Terminal", "strict": False,
+                                            "by_class": False}),
+    "closeByClass": ("/setup/close_window", {"window_name": "LibreOffice", "strict": False,
+                                             "by_class": True}),
+    "bodyOnOtherRoute": ("/setup/launch", PGREP),
+    "launchOnExecute": ("/execute", {"command": ["libreoffice", "--impress"], "shell": False}),
+    "emptyBody": ("/execute", {}),
+    "notJson": ("/execute", {"command": ["pgrep", "-x", "soffice.bin"], "shell": float("nan")}),
+}.items()}
+closing["providerCall"]["sentBeforeAllowed"] = len(_SENT)
+# The four the capture makes, each sent once, as given, to the desktop's controller server.
+for route, body in ((r, b) for r, b in fleet.DESKTOP_CALLS):
+    _p.desktop_call(IMAGE, route, json.loads(json.dumps(body)))
+closing["providerCall"]["sent"] = list(_SENT)
+closing["providerCall"]["calls"] = [[r, b] for r, b in fleet.DESKTOP_CALLS]
 closing["providerCall"]["routes"] = list(fleet.DESKTOP_ROUTES)
+# What the capture itself sends is exactly that set (its constants, through its own helpers).
+_capture_bodies = []
+
+
+def _capture_call(vm, route, body):
+    _capture_bodies.append([route, body])
+    if route == "/execute":
+        return 200, json.dumps({"returncode": 1, "output": ""}).encode()
+    return 200, b"ok"
+
+
+_base = capture.Desktop(_capture_call, IMAGE)
+capture.libreoffice_running(_base)
+capture.impress_window_open(_base)
+_base.post("/setup/close_window", capture.CLOSE_REQUEST)
+_base.post("/setup/launch", {"command": list(capture.REOPEN_COMMAND), "shell": False})
+closing["providerCall"]["captureCallsAllowed"] = [
+    fleet.desktop_call_allowed(r, b) for r, b in _capture_bodies]
+
+
+# N2 (round 2): the provider's real HTTP client bounds the whole answer, not each socket read.
+def trickle_server(mode):
+    """A loopback server that answers one byte at a time, every 0.2 s, for about 8 s."""
+    listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(4)
+
+    def serve_one():
+        conn, _ = listener.accept()
+        conn.settimeout(5)
+        try:
+            conn.recv(65536)
+            if mode == "ok":
+                conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}")
+                return
+            if mode == "status":
+                conn.sendall(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 4\r\n\r\nboom")
+                return
+            head = b"HTTP/1.1 200 OK\r\nContent-Length: 40\r\n\r\n"
+            if mode == "body":
+                conn.sendall(head)
+                payload = b"x" * 40
+            elif mode == "noLength":
+                # No length: the answer ends when the server closes, so only the deadline ends it.
+                conn.sendall(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n")
+                payload = b"x" * 40
+            else:
+                payload = head + b"x" * 40
+            for i in range(len(payload)):
+                conn.sendall(payload[i:i + 1])
+                time.sleep(0.2)
+        except OSError:
+            pass
+        finally:
+            conn.close()
+            listener.close()
+
+    threading.Thread(target=serve_one, daemon=True).start()
+    return listener.getsockname()[1]
+
+
+def trickle(mode):
+    provider = fleet.MycoFleetProvider()
+    provider.ports = (trickle_server(mode), 9222, 8006, 8080)
+    t0 = time.monotonic()
+    status, raw = provider.desktop_call(IMAGE, "/execute", PGREP)
+    return {"status": status, "body": raw.decode("utf-8", "replace"),
+            "seconds": round(time.monotonic() - t0, 2)}
+
+
+_call_timeout = fleet.DESKTOP_CALL_TIMEOUT_S
+fleet.DESKTOP_CALL_TIMEOUT_S = 1.0
+closing["trickle"] = {"body": trickle("body"), "headers": trickle("headers"),
+                      "noLength": trickle("noLength"), "ok": trickle("ok"),
+                      "status": trickle("status"),
+                      "timeoutS": _call_timeout}
+fleet.DESKTOP_CALL_TIMEOUT_S = _call_timeout
 report["closing"] = closing
 
 

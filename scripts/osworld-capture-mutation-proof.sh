@@ -170,10 +170,25 @@ run_mutant C9-no-answer-is-an-answer "$C" '        if status == 0:
             raise CaptureFault("SERVER_UNREACHABLE")' '        pass' "$TC"
 run_mutant C10-provider-answer-unchecked "$C" '        if not (isinstance(answer, tuple) and len(answer) == 2 and type(answer[0]) is int
                 and isinstance(answer[1], bytes)):' '        if False:' "$TC"
-run_mutant C11-provider-any-route "$F" '        if route not in DESKTOP_ROUTES:' '        if False:' "$TC"
+run_mutant C11-provider-any-route "$F" '        if not isinstance(route, str) or route not in DESKTOP_ROUTES:' '        if False:' "$TC"
 run_mutant C12-provider-call-unstarted "$F" '        if self.ports is None:
             raise FleetError("NOT_STARTED")
         return self.http(' '        return self.http(' "$TC"
+
+# Round 2, B2: desktop_call sends exactly the four fixed calls and refuses any other body.
+run_mutant B2a-provider-any-body "$F" '        if not desktop_call_allowed(route, body):' '        if not isinstance(body, dict):' "$TC"
+run_mutant B2b-allowed-body-any-route "$F" '        route == allowed_route and seen == _canonical(allowed_body)' '        seen == _canonical(allowed_body)' "$TC"
+run_mutant B2c-allowed-body-loose-equality "$F" '        route == allowed_route and seen == _canonical(allowed_body)' '        route == allowed_route and json.loads(seen) == allowed_body' "$TC"
+run_mutant B2d-not-json-body-not-a-code "$F" '    except (TypeError, ValueError):
+        return None' '    except ZeroDivisionError:
+        return None' "$TC"
+run_mutant B2e-capture-call-not-allowed "$F" '    ("/execute", {"command": ["wmctrl", "-l"], "shell": False}),' '    ("/execute", {"command": ["wmctrl", "-lx"], "shell": False}),' "$TC"
+# Round 2, N2: the default HTTP client bounds the whole answer, not each socket read.
+run_mutant N2a-per-read-timeout-only "$F" '        timer.start()' '        pass' "$TC"
+run_mutant N2b-expired-answer-returned "$F" '        if expired.is_set() or time.monotonic() > deadline:
+            return 0, b""' '        pass' "$TC"
+run_mutant N2c-error-status-body-returned "$F" '        if not 200 <= resp.status < 300:
+            return resp.status, b""' '        pass' "$TC"
 
 after=$(git diff -- src scripts test | sha256sum)
 if [ "$before" != "$after" ]; then

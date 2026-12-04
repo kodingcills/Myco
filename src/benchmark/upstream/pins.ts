@@ -194,13 +194,13 @@ export const MYCO_FLEET = {
     "src/benchmark/upstream/fleet/server.sha256":
       "7310403b5101629194d409b6f36b6bac3cd292bcfef0580a3b0de604aefd7ac1",
     "src/benchmark/upstream/fleet/myco_fleet_provider.py":
-      "bd39e6fbc5479a6ea1bae1751acfb59e5ccfc3a3d7d0b940476e6d5756662b62",
+      "c8431f04c6c4714d2271419ac85f0e33a471b964954544e55def230f7fb12b79",
     "src/benchmark/upstream/fleet/desktop_env_providers.patch":
       "70222e0cc0cda0397958b94e4f7fd0370bcbf98aab463551cdf87eac897b2e7d",
   } as Readonly<Record<string, string>>,
   referenceFiles: {
     "src/benchmark/upstream/fleet/myco_fleet_provider.py":
-      "bd39e6fbc5479a6ea1bae1751acfb59e5ccfc3a3d7d0b940476e6d5756662b62",
+      "c8431f04c6c4714d2271419ac85f0e33a471b964954544e55def230f7fb12b79",
     "src/benchmark/upstream/fleet/utm_reference_provider.py":
       "515cafae189b00b28380e3ad327783928860f2c2b5a82b11ba81ac10469d0150",
     "src/benchmark/upstream/fleet/desktop_env_providers.patch":
