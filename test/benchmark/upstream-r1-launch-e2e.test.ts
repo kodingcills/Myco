@@ -32,15 +32,18 @@
  */
 import {
   existsSync,
+  linkSync,
+  mkdirSync,
   mkdtempSync,
   readdirSync,
   readFileSync,
   renameSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
 import { R1_ROUTE_MODULES } from "../../scripts/r1-launch.ts";
 import { sha256Hex } from "../../src/benchmark/upstream/import.ts";
@@ -59,6 +62,7 @@ import {
 } from "../../src/benchmark/upstream/plumbing.ts";
 import {
   DESKTOP_LEDGER_FILE,
+  DESKTOP_LEDGER_SCHEMA,
   gradeR1Run,
   RUN_RESULTS_DIR,
   RUN_STAMP_FILE,
@@ -316,6 +320,40 @@ describe("#1103 F3: the route file the runner got is bound into the run stamp", 
     expect(check(t.runDir).pass).toBe(true);
     expect(grade(t.runDir, t.runId).status).toBe("pass");
   }, 120_000);
+
+  it.each([
+    ["symlink", symlinkSync],
+    ["hard link", linkSync],
+    ["directory", (_original: string, routeFile: string) => mkdirSync(routeFile)],
+  ] as const)(
+    "refuses a %s in place of the route file in both readers",
+    (_kind, replace) => {
+      // The launcher writes the route and stamp. Stub only the runner's score and desktop ledger.
+      const t = launch(() => 0);
+      const result = join(t.runDir, RUN_RESULTS_DIR, t.stamp.resultTxt);
+      mkdirSync(dirname(result), { recursive: true });
+      writeFileSync(result, "1.0\n");
+      writeFileSync(
+        join(t.runDir, DESKTOP_LEDGER_FILE),
+        `${JSON.stringify({ schema: DESKTOP_LEDGER_SCHEMA, imageDigest: REGISTERED, runStamp: t.stamp.sha256 })}\n`,
+      );
+      asOnPinnedCheckout(t.runDir);
+      expect(check(t.runDir).properties[2]?.pass).toBe(true);
+      expect(grade(t.runDir, t.runId).status).toBe("pass");
+
+      const routeFile = join(t.runDir, ROUTE_FILE);
+      const original = join(t.runDir, "original-route.json");
+      renameSync(routeFile, original);
+      replace(original, routeFile);
+
+      const c = check(t.runDir);
+      const g = grade(t.runDir, t.runId);
+      expect([c.properties[2]?.pass, g.status]).toEqual([false, "ungradable"]);
+      expect(c.properties[2]?.codes).toEqual(["ROUTE_FILE_INVALID"]);
+      expect(g).toMatchObject({ upstreamScore: null, codes: ["ROUTE_FILE_INVALID"] });
+    },
+    120_000,
+  );
 
   it("a stamp without the route digest (or with a malformed one) is refused by both readers, even re-signed", () => {
     const t = launch();
