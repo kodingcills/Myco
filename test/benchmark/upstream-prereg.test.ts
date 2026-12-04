@@ -1171,8 +1171,10 @@ describe("#1122: r1-public-prereg-v2.json (lead ruling 2026-12-04T12:59Z on #112
     expect(V2.version).toBe(2);
     expect(V2.supersedes).toMatchObject({
       path: "docs/benchmark/upstream/r1-public-prereg.json",
-      preregSha256: preregSha256(PREREG),
+      // Not "preregSha256": that key marks run data for the freeze scan (src/capability/prereg-freeze.ts).
+      canonicalSha256: preregSha256(PREREG),
     });
+    expect(Object.keys(V2.supersedes as Obj)).not.toContain("preregSha256");
     const amendment = V2.amendment as Obj;
     expect(amendment).toMatchObject({
       date: "2026-12-04",

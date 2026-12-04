@@ -4,7 +4,7 @@
   "version": 2,
   "supersedes": {
     "path": "docs/benchmark/upstream/r1-public-prereg.json",
-    "preregSha256": "cc4358f53e21b25bfe18531be74ffaa56b59480e63e054948785fa5502946271",
+    "canonicalSha256": "cc4358f53e21b25bfe18531be74ffaa56b59480e63e054948785fa5502946271",
     "note": "Run data exists under the first pre-registration, so it is left byte-identical and this -v2 file carries the change (CLAUDE.md section 6; lead ruling 2026-12-04T12:59Z on #1128). Everything not named in amendment.changes is the first pre-registration's text, unchanged."
   },
   "amendment": {

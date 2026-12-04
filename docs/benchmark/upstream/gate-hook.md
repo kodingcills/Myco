@@ -784,7 +784,7 @@ by the hook (which itself still does no file access):
   refused DONE in arm (b) is still upstream's WAIT but no longer a no-op in the guest, and arm
   (b) now holds a call to the same controller server. Its canonical hash (`preregSha256`, printed
   by `scripts/upstream-prereg-hash.ts`) is
-  `73ba48137ae8f88d689afc92170b3dd815a8d046fb8eacc24ae393757b1bfb2d`.
+  `ec4a8cbd9b83e5f4a20a8a3089cc6f8583b48e485b35480bafa6f9ff71dc7619`.
 - `wrap_agent` binds it to this one trial (task id, run id) with the evidence root taken from
   this trial's own gate command: its one `--evidence-root <absolute dir>`, after `{taskId}` and
   `{runId}` are filled in. A gate command without exactly one absolute `--evidence-root`, or
