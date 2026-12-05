@@ -731,6 +731,8 @@ for _code in (2, 3):
         "close-process-probe-after-%d" % _code,
         setup=lambda t, o, c=_code: setattr(o, "process_probe_code_after_close", c))
 for _name, _reply in (("processProbeStderr", (1, "", "ps: failed")),
+                      ("processProbeFailedWithZombie", (2, "Z\n", "")),
+                      ("processProbeEmptySuccess", (0, "", "")),
                       ("processProbeUnknownState", (0, "Z\n?\n", ""))):
     _trial, closing[_name] = close_case(
         "close-" + _name, setup=lambda t, o, r=_reply: setattr(o, "process_probe_after_close", r))

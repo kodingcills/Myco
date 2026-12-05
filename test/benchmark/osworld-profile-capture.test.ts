@@ -518,6 +518,8 @@ describe.runIf(hasPython)(
         "processProbeFailsAfterClose3",
         "processProbeStderr",
         "processProbeUnknownState",
+        "processProbeFailedWithZombie",
+        "processProbeEmptySuccess",
       ]) {
         const d = closing[name] as Closing;
         expect(d.raised, name).toBe("StateNotCaptured");
