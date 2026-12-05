@@ -1187,11 +1187,14 @@ describe("#1122: r1-public-prereg-v2.json (lead ruling 2026-12-04T12:59Z on #112
     const cited = (V2.rulings as Obj[]).find((r) => r.at === ruling.at);
     expect(cited).toMatchObject({ ref: ruling.ref });
     expect(cited?.summary as string).toContain(THREE_ARG);
-    // Every ruling the first one cites is still cited, in the same order, before the new one.
-    expect((V2.rulings as Obj[]).slice(0, -1)).toEqual(PREREG.rulings);
+    const citations = V2.rulings as Obj[];
+    const n3 = citations.find((r) => String(r.ref).endsWith("#issuecomment-7425019348"));
+    expect(n3?.summary).toContain("IMPRESS_UNSAVED_CLOSE_TIMEOUT");
+    expect(n3?.summary).toContain("Other close timeouts remain harness faults");
+    expect(citations.filter((r) => r !== n3 && r !== cited)).toEqual(PREREG.rulings);
   });
 
-  it("names the three-argument handle, with the four fixed calls desktop_call accepts", () => {
+  it("names the three-argument handle and the five fixed calls desktop_call accepts", () => {
     const modifications = (V2.agentRunner as Obj).modifications as string;
     expect(modifications).toContain(THREE_ARG);
     expect(modifications).not.toContain(`${TWO_ARG} `);
@@ -1200,6 +1203,7 @@ describe("#1122: r1-public-prereg-v2.json (lead ruling 2026-12-04T12:59Z on #112
       "wmctrl -l",
       "close_window",
       "libreoffice --impress",
+      "AT-SPI save-prompt probe",
       "refuses anything else with a code",
       "Arm gate-before-done alone keeps it",
       "ControllerHandle(env.provider.get_ip_address, env.path_to_vm)",
@@ -1213,7 +1217,7 @@ describe("#1122: r1-public-prereg-v2.json (lead ruling 2026-12-04T12:59Z on #112
     expect(assertion).not.toContain(ONLY_SELF_CHECK);
     expect(assertion).toContain("In the self-check arm that WAIT is a no-op in the guest.");
     expect(assertion).toContain(
-      "In the gate arm it is not (#1122, 2026-12-04): every DONE there, refused or accepted, first closes LibreOffice Impress cleanly and starts it again in the guest",
+      "In the gate arm it is not (#1122, 2026-12-04): a successful capture closes LibreOffice Impress cleanly and starts it again in the guest",
     );
     expect(assertion).toContain(
       "Two arms get a call to the same desktop_env/server as env.controller.",
@@ -1243,7 +1247,9 @@ describe("#1122: r1-public-prereg-v2.json (lead ruling 2026-12-04T12:59Z on #112
     delete p.version;
     delete p.supersedes;
     delete p.amendment;
-    p.rulings = (p.rulings as Obj[]).slice(0, -1);
+    p.rulings = (p.rulings as Obj[]).filter(
+      (r) => r.ref !== ruling.ref && !String(r.ref).endsWith("#issuecomment-7425019348"),
+    );
     at(p, "agentRunner").modifications = at(PREREG, "agentRunner").modifications;
     at(p, "actionLayer").assertion = at(PREREG, "actionLayer").assertion;
     at(p, "gateInterception").how = at(PREREG, "gateInterception").how;

@@ -112,8 +112,8 @@ class FakeOffice:
 
     ``pending`` is what LibreOffice holds in memory and writes to the profile only as it shuts
     down: a close request ends it ``exit_delay`` seconds later, after that write (``None``: it
-    writes nothing; ``remove_on_exit``: the profile is gone after it). ``hold`` is a save prompt:
-    the close never ends it. A launch brings it back with an Impress window after
+    writes nothing; ``remove_on_exit``: the profile is gone after it). ``hold`` prevents exit.
+    ``save_prompt`` supplies positive evidence of what blocked the close. A launch brings it back after
     ``launch_delay`` seconds, unless ``launch_works`` is False. ``status`` overrides a route's
     HTTP status.
 
@@ -131,6 +131,7 @@ class FakeOffice:
         self.remove_on_exit = False
         self.exit_delay = 0.6
         self.hold = False
+        self.save_prompt = False
         self.closing = False
         self.launch_delay = 0.2
         self.launch_works = True
@@ -186,6 +187,9 @@ class FakeOffice:
                        if self.window else "")
                 if self.window_delay is not None:
                     TIMELINE.append((self.name, "wmctrl:yes" if self.window else "wmctrl:no"))
+            elif command == ["/usr/bin/timeout", "3s", "/usr/bin/python3", "-c",
+                             fleet.SAVE_PROMPT_SCRIPT]:
+                code, out = 0, "IMPRESS_SAVE_PROMPT\n" if self.save_prompt else ""
             else:
                 code, out = 127, ""
             return 200, json.dumps({"status": "success", "output": out, "error": "",
@@ -453,6 +457,7 @@ class Trial:
         # Which desktops' files this DONE copied (docker cp's source), in order.
         out["copiedFrom"] = [c[1] for c in GUESTS.copies[before:]]
         out["recorded"] = len(self.agent.recorded)
+        out["recordedDecisions"] = list(self.agent.recorded)
         out["envActions"] = list(self.env.received)
         out["evaluations"] = self.env.evaluations
         return out
@@ -683,10 +688,16 @@ GUESTS.offices[_trial.container].pending = PROFILES[SLIDES]["verified"]
 _since = mark(_trial)
 closing["refusedThenFixed2"] = _trial.done()
 closing["refusedThenFixed2"].update(office_view(_trial, _since))
-# A save prompt holds the close: the close times out, a harness fault; nothing is copied, the gate
-# is never asked, nothing is reopened.
+# An unexplained close timeout is a harness fault. A confirmed Impress save prompt refutes DONE.
 _trial, closing["closeTimeout"] = close_case(
     "close-timeout", setup=lambda t, o: setattr(o, "hold", True))
+
+
+def block_on_save_prompt(trial, office):
+    office.hold = office.save_prompt = True
+
+
+_trial, closing["unsavedCloseTimeout"] = close_case("close-unsaved", setup=block_on_save_prompt)
 # LibreOffice closed cleanly but no profile is there afterwards: a harness fault, never STATE_MISSING.
 _trial, closing["missingAfterClose"] = close_case(
     "close-missing", pending=None,
@@ -748,7 +759,7 @@ closing["desktopAnswers"] = {
         lambda vm, route, body: (200, b"x" * (capture.RESPONSE_LIMIT + 5)), IMAGE).post(
             "/execute", {})[1])},
 }
-# The provider's own call (round 2, B2): exactly the four fixed calls the capture makes, only a
+# The provider's own call (round 2, B2): exactly the fixed calls the capture makes, only a
 # started desktop with a pinned image. Every refusal comes before anything is sent.
 _SENT = []
 
@@ -783,7 +794,7 @@ closing["providerCall"].update({
     "notAnObject": provider_call("/execute", ["pgrep", "-x", "soffice.bin"]),
     "unpinnedImage": provider_call("/execute", PGREP, image="fleet:latest"),
 })
-# Anything but the four fixed bodies, on any route, is DESKTOP_BODY_INVALID. The first is the
+# Anything but the fixed bodies, on any route, is DESKTOP_BODY_INVALID. The first is the
 # verifier's round-1 probe, sent as is and answered 200 before this round.
 closing["providerRefusals"] = {name: provider_call(route, body) for name, (route, body) in {
     "verifierProbe": ("/execute", {"command": "rm -rf ~/.config/libreoffice; echo owned",
@@ -809,7 +820,7 @@ closing["providerRefusals"] = {name: provider_call(route, body) for name, (route
     "notJson": ("/execute", {"command": ["pgrep", "-x", "soffice.bin"], "shell": float("nan")}),
 }.items()}
 closing["providerCall"]["sentBeforeAllowed"] = len(_SENT)
-# The four the capture makes, each sent once, as given, to the desktop's controller server.
+# The fixed requests the capture makes and the bodies sent to the controller server.
 for route, body in ((r, b) for r, b in fleet.DESKTOP_CALLS):
     _p.desktop_call(IMAGE, route, json.loads(json.dumps(body)))
 closing["providerCall"]["sent"] = list(_SENT)
@@ -829,6 +840,7 @@ def _capture_call(vm, route, body):
 _base = capture.Desktop(_capture_call, IMAGE)
 capture.libreoffice_running(_base)
 capture.impress_window_open(_base)
+capture.impress_save_prompt_open(_base)
 _base.post("/setup/close_window", capture.CLOSE_REQUEST)
 _base.post("/setup/launch", {"command": list(capture.REOPEN_COMMAND), "shell": False})
 closing["providerCall"]["captureCallsAllowed"] = [

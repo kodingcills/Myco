@@ -41,9 +41,9 @@ Behaviour:
   file over the limit. Anything else (no container, docker failing, an archive that is not one
   member named as asked) raises ``FleetError``: a harness fault, never a guest state.
 * ``desktop_call`` (#1122) posts one JSON body to the desktop's own controller server and
-  returns ``(status, bytes)``, status 0 when no answer came back. It sends only the four fixed
+  returns ``(status, bytes)``, status 0 when no answer came back. It accepts only the fixed
   calls in ``DESKTOP_CALLS`` (``pgrep -x soffice.bin`` and ``wmctrl -l`` on ``/execute``,
-  OSWorld's close_window request for LibreOffice's windows, the R1 Impress tasks' own launch)
+  OSWorld's close_window request, the R1 Impress tasks' launch and the save-prompt probe)
   and refuses any other route or body with a code before anything is sent. The arm (b) capture
   closes LibreOffice through it before copying the profile and starts Impress again after, so
   the route modules hold no network client of their own.
@@ -103,7 +103,35 @@ COPY_TIMEOUT_S = 120
 STDERR_LIMIT = 65536
 # What docker prints when the path does not exist in the container (CLI and daemon wordings).
 COPY_MISSING = re.compile(r"No such container:path|Could not find the file")
-# desktop_call (#1122): exactly the four calls the arm (b) capture makes to the desktop's
+# This fixed probe runs with the controller's desktop D-Bus session. Only a visible modal
+# with LibreOffice's Save / Don't Save / Cancel buttons in an unambiguous Impress session
+# is positive evidence. No document text or window titles leave the guest.
+SAVE_PROMPT_REQUEST = {"command": ["myco-impress-save-prompt"], "shell": False}
+SAVE_PROMPT_SCRIPT = r"""
+import pyatspi as a
+
+def buttons(node, depth):
+    if node.getRole() == a.ROLE_PUSH_BUTTON and node.getState().contains(a.STATE_SHOWING):
+        return {node.name.replace("_", "").replace("’", "'").casefold()}
+    return set().union(*(buttons(child, depth - 1) for child in node)) if depth else set()
+
+for app in a.Registry.getDesktop(0):
+    if app.name.casefold() not in ("soffice", "soffice.bin", "libreoffice"):
+        continue
+    frames = [window for window in app if window.getRole() == a.ROLE_FRAME]
+    if len(frames) != 1 or not frames[0].name.endswith(" - LibreOffice Impress"):
+        continue
+    for window in app:
+        if window.getRole() not in (a.ROLE_DIALOG, a.ROLE_ALERT):
+            continue
+        state = window.getState()
+        if (state.contains(a.STATE_MODAL) and state.contains(a.STATE_SHOWING)
+                and buttons(window, 6) == {"save", "don't save", "cancel"}):
+            print("IMPRESS_SAVE_PROMPT")
+            raise SystemExit(0)
+"""
+
+# desktop_call (#1122): exactly the calls the arm (b) capture makes to the desktop's
 # controller server, and nothing else (round 2, B2): whether LibreOffice runs, the window list,
 # OSWorld's own close_window request for LibreOffice's windows, and the R1 Impress tasks' own
 # launch step. Each body is compared in canonical JSON, so another command, a shell string, an
@@ -111,6 +139,7 @@ COPY_MISSING = re.compile(r"No such container:path|Could not find the file")
 DESKTOP_CALLS = (
     ("/execute", {"command": ["pgrep", "-x", "soffice.bin"], "shell": False}),
     ("/execute", {"command": ["wmctrl", "-l"], "shell": False}),
+    ("/execute", SAVE_PROMPT_REQUEST),
     ("/setup/close_window", {"window_name": "LibreOffice", "strict": False, "by_class": False}),
     ("/setup/launch", {"command": ["libreoffice", "--impress"], "shell": False}),
 )
@@ -189,7 +218,7 @@ def _canonical(value):
 
 
 def desktop_call_allowed(route, body):
-    """True only for exactly one of the four fixed calls in ``DESKTOP_CALLS`` (B2).
+    """True only for exactly one of the fixed calls in ``DESKTOP_CALLS`` (B2).
 
     The body must be a dict whose canonical JSON equals that route's fixed body: no other
     command, no shell string, no extra or missing key, and no value of another JSON type
@@ -522,7 +551,7 @@ class MycoFleetProvider(Provider):
         return guest_archive_file(data, guest_path.rsplit("/", 1)[1], limit)
 
     def desktop_call(self, path_to_vm, route, body):
-        """POST one of four fixed JSON bodies to this provider's desktop server (#1122).
+        """POST a fixed JSON body to this provider's desktop server (#1122, N3).
 
         The arm (b) capture closes LibreOffice and starts Impress again through it
         (src/osworld-route/myco_profile_capture.py), the way OSWorld's own setup and postconfig
@@ -541,6 +570,9 @@ class MycoFleetProvider(Provider):
             raise FleetError("DESKTOP_BODY_INVALID")
         if self.ports is None:
             raise FleetError("NOT_STARTED")
+        if body == SAVE_PROMPT_REQUEST:
+            body = {"command": ["/usr/bin/timeout", "3s", "/usr/bin/python3", "-c",
+                                SAVE_PROMPT_SCRIPT], "shell": False}
         return self.http("POST", "http://127.0.0.1:%d%s" % (self.ports[0], route), body,
                          DESKTOP_CALL_TIMEOUT_S)
 
