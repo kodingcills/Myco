@@ -5,6 +5,7 @@ import { expect, type Page, test } from "@playwright/test";
 import { boot, checkOffline, html, runs, waitForRun } from "./support.ts";
 
 const perfDir = process.env.MYCO_VIEWER_PERF_DIR;
+const encodedFont = /data:font\/woff2;base64,[\w+/=]+/g;
 const sampleCount = 15;
 const scrubMoves = 20;
 type ScrubSample = { update: number; frame: number; commit: number };
@@ -249,6 +250,21 @@ async function measureScrub(page: Page, lastStep: number) {
   return { updates, frames, inspector };
 }
 
+test("bundles only the two offline fonts of the older screens; General Sans is never bundled", async () => {
+  const markup = await readFile(html, "utf8");
+  const css = [...markup.matchAll(/<style\b[^>]*>([\s\S]*?)<\/style>/gi)]
+    .map((match) => match[1])
+    .join("\n");
+  expect([...css.matchAll(encodedFont)]).toHaveLength(2);
+  const families = [...css.matchAll(/@font-face\s*\{([^}]+)\}/g)]
+    .filter(([, rule]) => [...rule!.matchAll(encodedFont)].length > 0)
+    .map(([, rule]) => /font-family:\s*["']?([^;"']+)/.exec(rule!)?.[1]?.trim());
+  expect(families.sort()).toEqual(["Inter Variable", "JetBrains Mono Variable"]);
+  // General Sans redistribution terms are unconfirmed: it loads from Fontshare's stylesheet only.
+  expect(markup).not.toContain("Source Serif");
+  expect(families).not.toContain("General Sans");
+});
+
 test("measure GUI spec §8 on real and generated runs", async ({ browser, context }) => {
   test.skip(!perfDir, "Set MYCO_VIEWER_PERF_DIR to enable benchmarking");
   test.setTimeout(240_000);
@@ -328,7 +344,6 @@ test("measure GUI spec §8 on real and generated runs", async ({ browser, contex
   const css = collect("style");
   expect(js.length).toBeGreaterThan(0);
   expect(css.length).toBeGreaterThan(0);
-  const encodedFont = /data:font\/woff2;base64,[\w+/=]+/g;
   const fonts = [...css.matchAll(encodedFont)].map(([url]) =>
     Buffer.from(url.split(",")[1]!, "base64"),
   );
