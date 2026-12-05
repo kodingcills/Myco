@@ -192,6 +192,24 @@ export function rowClaim(
 }
 
 /**
+ * #572 N4: a live run must not rest on the driver's own `simulated` flag alone. The live
+ * transport (`claudeDriver`, wrapped by `liveVmDriver`) always reports the actuator's state
+ * and the transcript's tool calls, after checking that the two agree (`checkActuatorAccount`),
+ * and `rowClaim` applies the loop policy only when they are present. A report on a live run
+ * without them came from a driver that calls itself live but is not the live transport, and
+ * its claim would skip the loop policy. The runner treats that as a harness bug and never
+ * writes a decided row from it; it is never an agent outcome. Before the trial deadline the
+ * run stops with no row and no gate-check or gate-result file written, and a resume closes the open attempt as a
+ * crash. Once the deadline has passed, the runner's catch records the attempt as a `timeout`
+ * harness fault and re-runs the trial (#929 N2). Null when the report has both.
+ */
+export function liveReportProblem(rep: AgentReport): "no-actuator-state" | "no-tool-calls" | null {
+  if (rep.actuator === undefined) return "no-actuator-state";
+  if (rep.toolCalls === undefined) return "no-tool-calls";
+  return null;
+}
+
+/**
  * One attempt's transport. `runAgent` resolves only after the agent process and its servers
  * exited, or throws `HarnessFault`. `gate` is null for an unregistrable task.
  */
@@ -727,6 +745,16 @@ export async function runPilot(opts: PilotRunOptions): Promise<PilotRunResult> {
         plannerModelId: opts.plannerModelId,
         outputCeiling: null,
       };
+      /** The report a decided row is built from; on a live run, only the live transport's (#572 N4). */
+      const decidedReport = (): AgentReport => {
+        const rep = inner.report();
+        const problem = simulated ? null : liveReportProblem(rep);
+        if (problem !== null)
+          throw new Error(
+            `${trialKey}: a live run's agent report is not the live transport's (${problem}); no row is written`,
+          );
+        return rep;
+      };
       const persistedOf = () => {
         const c = captured as CaptureInput | null;
         const bytes = c?.["persisted/doc.csv"];
@@ -738,7 +766,7 @@ export async function runPilot(opts: PilotRunOptions): Promise<PilotRunResult> {
         if (!reg.ok) {
           await transport.runAgent(plan, null);
           await transport.captureAfterStop();
-          const rep = inner.report();
+          const rep = decidedReport();
           const cost = estimateCost(config.model, rep.usage);
           armRow = label(
             gatedArmRow(
@@ -774,6 +802,9 @@ export async function runPilot(opts: PilotRunOptions): Promise<PilotRunResult> {
           });
           if (outcome.status === "refused")
             throw new Error(`${trialKey}: the launch audit refused the plan inside runGatedTrial`);
+          // #929 N3: the live-report check runs before the gate's files are written, so a refused
+          // live trial leaves neither a plumbing gate check nor a gate result behind.
+          const rep = decidedReport();
           // #756: the plumbing check needs the gate's codes, which the arm row does not carry.
           if (plumbing !== undefined)
             writeFileSync(
@@ -788,7 +819,6 @@ export async function runPilot(opts: PilotRunOptions): Promise<PilotRunResult> {
           const resultPath = join(trialDir, GATE_RESULT_FILE);
           rmSync(resultPath, { force: true, recursive: true });
           writeFileSync(resultPath, resultBytes, { flag: "wx" });
-          const rep = inner.report();
           const cost = estimateCost(config.model, rep.usage);
           armRow = label(
             gatedArmRow(

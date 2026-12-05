@@ -247,6 +247,10 @@ function run(env: Record<string, string>, underSession = true) {
     });
     child.stdout.on("data", () => {});
     child.on("close", (status) => {
+      // #929 item 4: a rare macOS-only exit 127 (a command could not be run) after about
+      // 0.6 s. No case expects 127; print the stderr so the next occurrence names the command.
+      if (status === 127)
+        process.stderr.write(`build-trial-base.sh exited 127; stderr:\n${stderr}\n`);
       const calls = existsSync(log) ? readFileSync(log, "utf8").trim().split("\n") : [];
       resolve({ status, stderr, calls });
     });
