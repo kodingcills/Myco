@@ -49,7 +49,7 @@ the title bar's close button sends; ``desktop_env/server/main.py`` at the pin). 
 uses that same route of the desktop's own controller server, through the provider's
 ``desktop_call``, never a mid-run flush trick:
 
-* it asks whether ``soffice.bin`` runs (``pgrep -x`` through the server's ``/execute``). If not,
+* it checks the process state of each ``soffice.bin`` through the server's ``/execute``. If none are live,
   the profile on disk is already final, and steps 4 and 7 are skipped;
 * otherwise it sends ``close_window`` for every window whose title names LibreOffice, again on
   each poll while ``soffice.bin`` still runs (the Start Center, a second window), and waits at
@@ -155,35 +155,42 @@ class Desktop:
 
 
 def _execute(base, command):
-    """Run one fixed command through the server's ``/execute``: (returncode, output)."""
+    """Run one fixed command through ``/execute``, returning exit status, stdout and stderr."""
     status, raw = base.post("/execute", {"command": command, "shell": False})
     try:
         reply = json.loads(raw.decode("utf-8")) if status == 200 else None
     except ValueError:
         reply = None
     if (not isinstance(reply, dict) or type(reply.get("returncode")) is not int
-            or not isinstance(reply.get("output"), str)):
+            or not isinstance(reply.get("output"), str) or not isinstance(reply.get("error"), str)):
         raise CaptureFault("SERVER_ANSWER_INVALID")
-    return reply["returncode"], reply["output"]
+    return reply["returncode"], reply["output"], reply["error"]
 
 
 def libreoffice_running(base):
-    """True while ``soffice.bin`` runs in the desktop, False once it does not (pgrep's 0 and 1)."""
-    code, _ = _execute(base, ["pgrep", "-x", LIBREOFFICE_PROCESS])
-    if code not in (0, 1):
+    """Check every matching process, including those without a window."""
+    code, output, error = _execute(base, ["ps", "-C", LIBREOFFICE_PROCESS, "-o", "state="])
+    states = output.split()
+    if error:
         raise CaptureFault("SERVER_ANSWER_INVALID")
-    return code == 0
+    if code == 1 and not states:
+        return False  # procps found no matching process
+    if code != 0 or not states or any(not re.fullmatch(r"[DRSITtWXZ]", state) for state in states):
+        raise CaptureFault("SERVER_ANSWER_INVALID")
+    # The fleet can retain a defunct child of PID 1. A zombie has already exited and
+    # cannot write the profile, even though pgrep still returns its PID (#1139).
+    return any(state != "Z" for state in states)
 
 
 def impress_window_open(base):
     """True when the window manager lists a window whose title names LibreOffice Impress."""
-    code, output = _execute(base, ["wmctrl", "-l"])
+    code, output, _ = _execute(base, ["wmctrl", "-l"])
     return code == 0 and any(line.rstrip().endswith(IMPRESS_TITLE)
                              for line in output.splitlines())
 
 
 def impress_save_prompt_open(base):
-    code, output = _execute(base, ["myco-impress-save-prompt"])
+    code, output, _ = _execute(base, ["myco-impress-save-prompt"])
     return code == 0 and output.strip() == "IMPRESS_SAVE_PROMPT"
 
 

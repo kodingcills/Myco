@@ -126,8 +126,9 @@ agent = route.ClaudeCodeAgent.from_route_file(route_file, environ=environ)
 
 
 def no_office(_vm_path, route_name, body):
-    """The provider's desktop call to a desktop with no LibreOffice running: pgrep exits 1."""
-    if route_name == "/execute" and body.get("command", [None])[0] == "pgrep":
+    """The provider's desktop call to a desktop with no matching LibreOffice process."""
+    if route_name == "/execute" and body.get("command") == [
+            "ps", "-C", "soffice.bin", "-o", "state="]:
         return 200, json.dumps({"status": "success", "output": "", "error": "",
                                 "returncode": 1}).encode()
     return 500, b""
