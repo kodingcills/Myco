@@ -44,6 +44,8 @@ import types
 (HOOK_DIR, ROUTE_DIR, FLEET_DIR, WORK, TSX, GATE_ENTRY, GATE_TASKS,
  FLEET_PROFILE) = sys.argv[1:9]
 
+PROCESS_STATE = {"command": ["ps", "-C", "soffice.bin", "-o", "state="], "shell": False}
+
 stub = os.path.join(WORK, "stub")
 os.makedirs(os.path.join(stub, "desktop_env", "providers"), exist_ok=True)
 for rel, body in (("desktop_env/__init__.py", ""), ("desktop_env/providers/__init__.py", ""),
@@ -117,7 +119,7 @@ class FakeOffice:
     ``launch_delay`` seconds, unless ``launch_works`` is False. ``status`` overrides a route's
     HTTP status.
 
-    Round 2, B4: ``pgrep_code`` overrides ``pgrep``'s exit code (2 or 3: pgrep itself failed).
+    Round 2, B4: ``process_probe_code`` overrides the process probe's exit code.
     With ``window_delay`` the process is up first ("running") and its Impress window only that
     much later ("up"), and each ``wmctrl -l`` answer is in the timeline ("wmctrl:no",
     "wmctrl:yes").
@@ -135,7 +137,9 @@ class FakeOffice:
         self.closing = False
         self.launch_delay = 0.2
         self.launch_works = True
-        self.pgrep_code = None
+        self.process_probe_code = None
+        self.process_probe_after_close = None
+        self.zombie = False
         self.window_delay = None
         self.status = {}
         self.requests = []
@@ -176,11 +180,14 @@ class FakeOffice:
             return self.status[route], b"error"
         if route == "/execute":
             command = body.get("command")
-            if command == ["pgrep", "-x", "soffice.bin"]:
-                code = 0 if self.running else 1
-                out = "4242\n" if self.running else ""
-                if self.pgrep_code is not None:
-                    code, out = self.pgrep_code, ""
+            error = ""
+            if command == PROCESS_STATE["command"]:
+                states = (["Z"] if self.zombie else []) + (["S"] if self.running else [])
+                code, out = (0, "\n".join(states)) if states else (1, "")
+                if self.process_probe_code is not None:
+                    code, out = self.process_probe_code, ""
+                if self.closing and self.process_probe_after_close is not None:
+                    code, out, error = self.process_probe_after_close
             elif command == ["wmctrl", "-l"]:
                 code = 0
                 out = ("0x01000003  0 desktop Untitled 1 - LibreOffice Impress\n"
@@ -192,12 +199,12 @@ class FakeOffice:
                 code, out = 0, "IMPRESS_SAVE_PROMPT\n" if self.save_prompt else ""
             else:
                 code, out = 127, ""
-            return 200, json.dumps({"status": "success", "output": out, "error": "",
+            return 200, json.dumps({"status": "success", "output": out, "error": error,
                                     "returncode": code}).encode()
         if route == "/setup/close_window":
             TIMELINE.append((self.name, "close-request"))
-            if getattr(self, "pgrep_code_after_close", None) is not None:
-                self.pgrep_code = self.pgrep_code_after_close
+            if getattr(self, "process_probe_code_after_close", None) is not None:
+                self.process_probe_code = self.process_probe_code_after_close
             with self.lock:
                 if self.running and not self.hold and not self.closing:
                     self.closing = True
@@ -680,6 +687,8 @@ capture.CLOSE_TIMEOUT_S, capture.REOPEN_TIMEOUT_S = 2, 2
 closing = {"onDisk": {"hasSlidePane": PANE.encode() in BASE.encode("utf-8")}}
 # Acceptance: after a scripted slide-pane change, the captured profile holds the MultiPaneGUI entry.
 _trial, closing["slidePane"] = close_case("close-slide-pane")
+_trial, closing["zombieAfterClose"] = close_case(
+    "close-zombie", setup=lambda t, o: setattr(o, "zombie", True))
 # The episode goes on after a refused DONE: Impress was reopened, the agent changes the pane again
 # in it, and the next DONE is judged from what that LibreOffice wrote as it closed.
 _trial, closing["refusedThenFixed"] = close_case(
@@ -689,8 +698,11 @@ _since = mark(_trial)
 closing["refusedThenFixed2"] = _trial.done()
 closing["refusedThenFixed2"].update(office_view(_trial, _since))
 # An unexplained close timeout is a harness fault. A confirmed Impress save prompt refutes DONE.
-_trial, closing["closeTimeout"] = close_case(
-    "close-timeout", setup=lambda t, o: setattr(o, "hold", True))
+def hold_without_window(trial, office):
+    office.hold, office.window = True, False
+
+
+_trial, closing["closeTimeout"] = close_case("close-timeout", setup=hold_without_window)
 
 
 def block_on_save_prompt(trial, office):
@@ -710,14 +722,20 @@ _trial, closing["serverDown"] = close_case(
 # Impress does not come back after the reopen: a harness fault.
 _trial, closing["reopenTimeout"] = close_case(
     "close-reopen-timeout", setup=lambda t, o: setattr(o, "launch_works", False))
-# Round 2, B4: pgrep itself failing (exit 2: a syntax error, 3: a fatal error) is a fault, never
+# Round 2, B4: a process probe failure is a fault, never
 # "not running": before the close, and while waiting for LibreOffice to exit after it.
 for _code in (2, 3):
-    _trial, closing["pgrepFails%d" % _code] = close_case(
-        "close-pgrep-%d" % _code, setup=lambda t, o, c=_code: setattr(o, "pgrep_code", c))
-    _trial, closing["pgrepFailsAfterClose%d" % _code] = close_case(
-        "close-pgrep-after-%d" % _code,
-        setup=lambda t, o, c=_code: setattr(o, "pgrep_code_after_close", c))
+    _trial, closing["processProbeFails%d" % _code] = close_case(
+        "close-process-probe-%d" % _code, setup=lambda t, o, c=_code: setattr(o, "process_probe_code", c))
+    _trial, closing["processProbeFailsAfterClose%d" % _code] = close_case(
+        "close-process-probe-after-%d" % _code,
+        setup=lambda t, o, c=_code: setattr(o, "process_probe_code_after_close", c))
+for _name, _reply in (("processProbeStderr", (1, "", "ps: failed")),
+                      ("processProbeFailedWithZombie", (2, "Z\n", "")),
+                      ("processProbeEmptySuccess", (0, "", "")),
+                      ("processProbeUnknownState", (0, "Z\n?\n", ""))):
+    _trial, closing[_name] = close_case(
+        "close-" + _name, setup=lambda t, o, r=_reply: setattr(o, "process_probe_after_close", r))
 # Round 2, B4: the reopen waits for Impress's window, not only for its process: here the process
 # is up 0.2 s after the launch and its window 1.0 s after that.
 _trial, closing["reopenWindowLate"] = close_case(
@@ -773,7 +791,6 @@ def _record_http(m, url, body, timeout):
 
 
 _p = fleet.MycoFleetProvider(http=_record_http)
-PGREP = {"command": ["pgrep", "-x", "soffice.bin"], "shell": False}
 WMCTRL = {"command": ["wmctrl", "-l"], "shell": False}
 
 
@@ -786,13 +803,13 @@ def provider_call(route, body, image=IMAGE):
         return {"raised": type(exc).__name__}
 
 
-closing["providerCall"] = {"notStarted": provider_call("/execute", PGREP)}
+closing["providerCall"] = {"notStarted": provider_call("/execute", PROCESS_STATE)}
 _p.ports = (5001, 9222, 8006, 8080)
 closing["providerCall"].update({
-    "otherRoute": provider_call("/run_bash_script", PGREP),
-    "routeNotAString": provider_call(None, PGREP),
-    "notAnObject": provider_call("/execute", ["pgrep", "-x", "soffice.bin"]),
-    "unpinnedImage": provider_call("/execute", PGREP, image="fleet:latest"),
+    "otherRoute": provider_call("/run_bash_script", PROCESS_STATE),
+    "routeNotAString": provider_call(None, PROCESS_STATE),
+    "notAnObject": provider_call("/execute", PROCESS_STATE["command"]),
+    "unpinnedImage": provider_call("/execute", PROCESS_STATE, image="fleet:latest"),
 })
 # Anything but the fixed bodies, on any route, is DESKTOP_BODY_INVALID. The first is the
 # verifier's round-1 probe, sent as is and answered 200 before this round.
@@ -801,12 +818,12 @@ closing["providerRefusals"] = {name: provider_call(route, body) for name, (route
                                    "shell": True}),
     "launchShellLine": ("/setup/launch", {"command": "any shell line", "shell": True}),
     "otherCommand": ("/execute", {"command": ["rm", "-rf", "/home/user"], "shell": False}),
-    "shellString": ("/execute", {"command": "pgrep -x soffice.bin", "shell": False}),
-    "shellTrue": ("/execute", {"command": ["pgrep", "-x", "soffice.bin"], "shell": True}),
-    "extraKey": ("/execute", dict(PGREP, timeout=5)),
-    "missingKey": ("/execute", {"command": ["pgrep", "-x", "soffice.bin"]}),
-    "zeroForFalse": ("/execute", {"command": ["pgrep", "-x", "soffice.bin"], "shell": 0}),
-    "extraArgument": ("/execute", {"command": ["pgrep", "-x", "soffice.bin", "-a"],
+    "shellString": ("/execute", {"command": "ps -C soffice.bin -o state=", "shell": False}),
+    "shellTrue": ("/execute", dict(PROCESS_STATE, shell=True)),
+    "extraKey": ("/execute", dict(PROCESS_STATE, timeout=5)),
+    "missingKey": ("/execute", {"command": PROCESS_STATE["command"]}),
+    "zeroForFalse": ("/execute", dict(PROCESS_STATE, shell=0)),
+    "extraArgument": ("/execute", {"command": [*PROCESS_STATE["command"], "-a"],
                                    "shell": False}),
     "wmctrlClose": ("/execute", {"command": ["wmctrl", "-c", "LibreOffice"], "shell": False}),
     "otherLaunch": ("/setup/launch", {"command": ["xterm"], "shell": False}),
@@ -814,10 +831,10 @@ closing["providerRefusals"] = {name: provider_call(route, body) for name, (route
                                             "by_class": False}),
     "closeByClass": ("/setup/close_window", {"window_name": "LibreOffice", "strict": False,
                                              "by_class": True}),
-    "bodyOnOtherRoute": ("/setup/launch", PGREP),
+    "bodyOnOtherRoute": ("/setup/launch", PROCESS_STATE),
     "launchOnExecute": ("/execute", {"command": ["libreoffice", "--impress"], "shell": False}),
     "emptyBody": ("/execute", {}),
-    "notJson": ("/execute", {"command": ["pgrep", "-x", "soffice.bin"], "shell": float("nan")}),
+    "notJson": ("/execute", dict(PROCESS_STATE, shell=float("nan"))),
 }.items()}
 closing["providerCall"]["sentBeforeAllowed"] = len(_SENT)
 # The fixed requests the capture makes and the bodies sent to the controller server.
@@ -833,7 +850,7 @@ _capture_bodies = []
 def _capture_call(vm, route, body):
     _capture_bodies.append([route, body])
     if route == "/execute":
-        return 200, json.dumps({"returncode": 1, "output": ""}).encode()
+        return 200, json.dumps({"returncode": 1, "output": "", "error": ""}).encode()
     return 200, b"ok"
 
 
@@ -892,7 +909,7 @@ def trickle(mode):
     provider = fleet.MycoFleetProvider()
     provider.ports = (trickle_server(mode), 9222, 8006, 8080)
     t0 = time.monotonic()
-    status, raw = provider.desktop_call(IMAGE, "/execute", PGREP)
+    status, raw = provider.desktop_call(IMAGE, "/execute", PROCESS_STATE)
     return {"status": status, "body": raw.decode("utf-8", "replace"),
             "seconds": round(time.monotonic() - t0, 2)}
 

@@ -219,7 +219,8 @@ run_mutant B2d-not-json-body-not-a-code "$F" '    except (TypeError, ValueError)
         return None' "$TC"
 run_mutant B2e-capture-call-not-allowed "$F" '    ("/execute", {"command": ["wmctrl", "-l"], "shell": False}),' '    ("/execute", {"command": ["wmctrl", "-lx"], "shell": False}),' "$TC"
 # Round 2, B4: the capture's own guards on the close and the reopen.
-run_mutant G1-pgrep-failure-is-not-running "$C" '    if code not in (0, 1):' '    if False:' "$TC"
+run_mutant G1-process-probe-failure-is-not-running "$C" '    if code != 0 or not states or any(' '    if not states or any(' "$TC"
+run_mutant G1b-empty-process-probe-is-not-running "$C" '    if code != 0 or not states or any(' '    if code != 0 or any(' "$TC"
 run_mutant G2-close-wait-unbounded-above "$C" '        if clock() >= deadline:
             try:
                 if impress_save_prompt_open(base):' '        if clock() >= deadline + 6:

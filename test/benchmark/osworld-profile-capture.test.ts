@@ -440,6 +440,17 @@ describe.runIf(hasPython)(
       expect(d.windowAfter).toBe(true);
     });
 
+    it("#1139: a defunct soffice.bin alongside live Impress cannot block capture after the live process exits", () => {
+      const d = closing.zombieAfterClose as Closing;
+      expect(d.raised).toBeNull();
+      expect(d.gate).toEqual(VERIFIED);
+      expect(d.copy).toBe(shas[SLIDES]?.verified);
+      expect(d.timeline.indexOf("exited")).toBeGreaterThanOrEqual(0);
+      expect(d.timeline.indexOf("copy")).toBeGreaterThan(d.timeline.indexOf("exited"));
+      expect(d.launches).toEqual([REOPEN]);
+      expect(d.windowAfter).toBe(true);
+    });
+
     it("#1122: after a refused DONE the episode goes on in the reopened Impress, and the next DONE is judged from what that LibreOffice wrote as it closed", () => {
       const first = closing.refusedThenFixed;
       expect(first.gate).toEqual(REFUTED);
@@ -499,12 +510,16 @@ describe.runIf(hasPython)(
       expect(d.windowAfter).toBe(true);
     });
 
-    it("round 2, B4: pgrep itself failing (exit 2 or 3) is a fault (SERVER_ANSWER_INVALID), never 'not running': before the close and while waiting for LibreOffice to exit, nothing is copied and the gate is never asked", () => {
+    it("round 2, B4: a process probe failure is a fault (SERVER_ANSWER_INVALID), never 'not running': before the close and while waiting for LibreOffice to exit, nothing is copied and the gate is never asked", () => {
       for (const name of [
-        "pgrepFails2",
-        "pgrepFails3",
-        "pgrepFailsAfterClose2",
-        "pgrepFailsAfterClose3",
+        "processProbeFails2",
+        "processProbeFails3",
+        "processProbeFailsAfterClose2",
+        "processProbeFailsAfterClose3",
+        "processProbeStderr",
+        "processProbeUnknownState",
+        "processProbeFailedWithZombie",
+        "processProbeEmptySuccess",
       ]) {
         const d = closing[name] as Closing;
         expect(d.raised, name).toBe("StateNotCaptured");
@@ -518,8 +533,10 @@ describe.runIf(hasPython)(
         expect(d.launches, name).toEqual([]);
       }
       // Before the close: no close request at all; after it: exactly the one that started it.
-      expect((closing.pgrepFails2 as Closing).closeRequests).toEqual([]);
-      expect((closing.pgrepFailsAfterClose2 as Closing).closeRequests).toEqual([CLOSE_REQUEST]);
+      expect((closing.processProbeFails2 as Closing).closeRequests).toEqual([]);
+      expect((closing.processProbeFailsAfterClose2 as Closing).closeRequests).toEqual([
+        CLOSE_REQUEST,
+      ]);
     });
 
     it("round 2, B4: the reopen waits for Impress's window, not only its process: with the window 1 s after the process, the capture keeps asking wmctrl until the window is listed, and only then returns", () => {
@@ -579,11 +596,11 @@ describe.runIf(hasPython)(
       });
     });
 
-    const PGREP = { command: ["pgrep", "-x", "soffice.bin"], shell: false };
+    const PROCESS_STATE = { command: ["ps", "-C", "soffice.bin", "-o", "state="], shell: false };
     const WMCTRL = { command: ["wmctrl", "-l"], shell: false };
     const SAVE_PROMPT = { command: ["myco-impress-save-prompt"], shell: false };
     const FIXED_CALLS = [
-      ["/execute", PGREP],
+      ["/execute", PROCESS_STATE],
       ["/execute", WMCTRL],
       ["/execute", SAVE_PROMPT],
       ["/setup/close_window", CLOSE_REQUEST],
