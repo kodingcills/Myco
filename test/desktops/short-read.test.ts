@@ -8,6 +8,7 @@ import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
+import { DEFAULT_SCREEN_VARIANT } from "../../src/desktops/screen-variation.ts";
 
 const shrink = vi.hoisted(() => ({ on: false }));
 
@@ -43,6 +44,7 @@ describe("capture of a file that changes mid-read", () => {
       image: "myco-linux-desktop/1",
       network: "off",
       seed: [{ path: "doc.csv", bytes: Buffer.from("id,qty\nEMP-0001,42\n") }],
+      screen: DEFAULT_SCREEN_VARIANT,
     });
     // Control: an unchanged file is captured whole.
     expect((await backend.capture(h, "doc.csv"))?.size).toBe(19);

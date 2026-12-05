@@ -36,6 +36,7 @@ import {
 import { forbiddenStringsFromFiles, leaksIn, scanForLeaks } from "../../src/dataset/hygiene.ts";
 import { type FleetOutcome, type FleetTrial, runFleet } from "../../src/desktops/fleet.ts";
 import { LocalProcessBackend } from "../../src/desktops/local-process.ts";
+import { DEFAULT_SCREEN_VARIANT } from "../../src/desktops/screen-variation.ts";
 import { parseTranscript } from "../../src/desktops/transcript.ts";
 import { buildRegistry, createGate, fileEvidenceReader } from "../../src/gate/gate.ts";
 import { FIXTURE_COLUMNS, generateFixture } from "../../src/tasks/fixture.ts";
@@ -121,6 +122,7 @@ function trialOf(plan: TrialPlan): FleetTrial {
     capturePath: "doc.csv",
     canary: `canary-${plan.i}-${"q".repeat(12)}-${plan.mode}`,
     timeoutMs: 20_000,
+    screen: DEFAULT_SCREEN_VARIANT,
   };
 }
 

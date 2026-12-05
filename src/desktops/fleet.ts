@@ -9,6 +9,11 @@
  * and `FleetResult.clean` is false. Duplicate trial keys, run ids or canaries refuse the
  * batch before any desktop starts (fail closed).
  *
+ * Screen variation (#903): every trial states its screen variant and every row records it,
+ * with whether the backend applied it. A trial with no valid variant refuses the batch
+ * (`BAD_SPEC`), and so does a non-default variant on a backend that cannot apply it
+ * (`SCREEN_UNSUPPORTED`), both before any desktop starts.
+ *
  * Rows a scripted agent produces here are simulated: they are never evidence of agent
  * capability (capability spec §3.5).
  */
@@ -21,6 +26,11 @@ import {
   type RunResult,
   type SeedFile,
 } from "./backend.ts";
+import {
+  checkScreenVariant,
+  isDefaultScreenVariant,
+  type ScreenVariant,
+} from "./screen-variation.ts";
 
 export const CANARY_FILE = "myco-canary.txt";
 const CANARY = /^[A-Za-z0-9-]{16,128}$/;
@@ -38,6 +48,11 @@ export interface FleetTrial {
   /** Unique per trial; seeded into the desktop and scanned for everywhere else. */
   readonly canary: string;
   readonly timeoutMs: number;
+  /**
+   * The screen variant the trial runs under (#903). Handed to the backend's `create`
+   * explicitly; a planned trial takes it from its plan (`fleetTrialsFromPlan`).
+   */
+  readonly screen: ScreenVariant;
 }
 
 export interface FleetOutcome {
@@ -48,6 +63,14 @@ export interface FleetOutcome {
   readonly isolation: IsolationLevel;
   readonly networkEnforced: boolean;
   readonly image: string;
+  /** The trial's screen variant, recorded on every row, ran or not (#903). */
+  readonly screen: ScreenVariant;
+  /**
+   * Whether the backend configured the desktop to `screen` (`DesktopBackend.appliesScreen`).
+   * False on a row means the desktop ran as the backend always runs it: such a row is never
+   * evidence about screen variation.
+   */
+  readonly screenApplied: boolean;
   readonly run: RunResult | null;
   readonly capture: CapturedBytes | null;
   /** A backend error code, or `ERROR` for anything else; null when the trial ran. */
@@ -78,11 +101,21 @@ export interface FleetOptions {
   readonly now?: () => Date;
 }
 
-function checkTrials(trials: readonly FleetTrial[]): void {
+function checkTrials(backend: DesktopBackend, trials: readonly FleetTrial[]): void {
   const keys = new Set<string>();
   const runs = new Set<string>();
   const canaries = new Set<string>();
   for (const t of trials) {
+    let screen: ScreenVariant;
+    try {
+      screen = checkScreenVariant(t.screen);
+    } catch {
+      throw new DesktopError("BAD_SPEC");
+    }
+    // A backend that cannot apply a variant runs nothing for a batch that asks for one.
+    if (!backend.appliesScreen && !isDefaultScreenVariant(screen)) {
+      throw new DesktopError("SCREEN_UNSUPPORTED");
+    }
     if (keys.has(t.trialKey) || runs.has(t.runId) || canaries.has(t.canary)) {
       throw new DesktopError("BAD_SPEC");
     }
@@ -127,7 +160,7 @@ export async function runFleet(
   if (!Number.isInteger(options.concurrency) || options.concurrency < 1) {
     throw new DesktopError("BAD_SPEC");
   }
-  checkTrials(trials);
+  checkTrials(backend, trials);
   const now = options.now ?? (() => new Date());
   const started = Date.now();
   const outcomes: FleetOutcome[] = new Array(trials.length);
@@ -147,6 +180,7 @@ export async function runFleet(
         image: trial.image,
         network: "off",
         seed: [...trial.seed, { path: CANARY_FILE, bytes: Buffer.from(trial.canary) }],
+        screen: trial.screen,
       });
       alive += 1;
       maxConcurrent = Math.max(maxConcurrent, alive);
@@ -172,6 +206,8 @@ export async function runFleet(
       isolation: backend.isolation,
       networkEnforced: backend.enforcesNetworkOff,
       image: trial.image,
+      screen: trial.screen,
+      screenApplied: backend.appliesScreen,
       run,
       capture,
       error,

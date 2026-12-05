@@ -23,6 +23,7 @@
  * grader or the task generators, so a desktop cannot reach oracle internals.
  */
 import { createHash } from "node:crypto";
+import { checkScreenVariant, type ScreenVariant } from "./screen-variation.ts";
 
 /** The isolation a backend actually provides, recorded in every exported run's provenance. */
 export type IsolationLevel = "process" | "container" | "microvm";
@@ -40,6 +41,7 @@ export const DESKTOP_ERROR_CODES = [
   "BACKEND_MISMATCH",
   "RUN_FAILED",
   "CAPTURE_CHANGED",
+  "SCREEN_UNSUPPORTED",
 ] as const;
 export type DesktopErrorCode = (typeof DESKTOP_ERROR_CODES)[number];
 
@@ -68,6 +70,13 @@ export interface DesktopSpec {
   readonly network: "off";
   /** Files placed in the desktop's home before the agent starts (fixture, task file). */
   readonly seed: readonly SeedFile[];
+  /**
+   * The screen variant this desktop runs under (#903): resolution, DPI scaling, theme and
+   * language (`./screen-variation.ts`). Required, so every desktop states its screen. A
+   * backend that cannot apply a variant (`appliesScreen` false) refuses any non-default one
+   * with `SCREEN_UNSUPPORTED`, so no row claims a variant it did not run under.
+   */
+  readonly screen: ScreenVariant;
 }
 
 export interface DesktopHandle {
@@ -106,6 +115,12 @@ export interface DesktopBackend {
   readonly isolation: IsolationLevel;
   /** True only when the backend itself enforces "no network" (microVM with no NIC, netns). */
   readonly enforcesNetworkOff: boolean;
+  /**
+   * True only when the backend itself configures the desktop's screen to the spec's variant
+   * (all four axes, `linuxScreenParams`). False: the desktop runs as the backend always runs
+   * it, any non-default variant is refused, and rows record `screenApplied: false`.
+   */
+  readonly appliesScreen: boolean;
   create(spec: DesktopSpec): Promise<DesktopHandle>;
   run(handle: DesktopHandle, request: RunRequest): Promise<RunResult>;
   /** The persisted bytes at `path`, or null when nothing is there (never a partial read). */
@@ -151,6 +166,11 @@ export function checkSpec(spec: DesktopSpec): void {
     throw new DesktopError("BAD_SPEC");
   }
   if (typeof spec.image !== "string" || !SAFE_ID.test(spec.image)) {
+    throw new DesktopError("BAD_SPEC");
+  }
+  try {
+    checkScreenVariant(spec.screen);
+  } catch {
     throw new DesktopError("BAD_SPEC");
   }
   if (!Array.isArray(spec.seed)) throw new DesktopError("BAD_SPEC");

@@ -26,12 +26,14 @@ import {
 } from "../../src/desktops/backend.ts";
 import { runFleet } from "../../src/desktops/fleet.ts";
 import { LocalProcessBackend } from "../../src/desktops/local-process.ts";
+import { DEFAULT_SCREEN_VARIANT } from "../../src/desktops/screen-variation.ts";
 
 const spec = (over: Partial<DesktopSpec> = {}): DesktopSpec => ({
   trialKey: "t-1/r-1",
   image: "myco-linux-desktop/1",
   network: "off",
   seed: [{ path: "fixture.csv", bytes: Buffer.from("id,name\nEMP-0001,Ada\n") }],
+  screen: DEFAULT_SCREEN_VARIANT,
   ...over,
 });
 
@@ -272,6 +274,7 @@ describe("fleet guards", () => {
     capturePath: "doc.csv",
     canary: `canary-${k}-abcdefghijklmnop`,
     timeoutMs: 10_000,
+    screen: DEFAULT_SCREEN_VARIANT,
     ...over,
   });
 
