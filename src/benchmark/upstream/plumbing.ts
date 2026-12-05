@@ -423,7 +423,7 @@ function gateFired(
   if (raw === undefined) return ["DECISIONS_UNREADABLE"];
   const codes = new Set<string>();
   const lines = raw.split("\n").filter((l) => l.trim() !== "");
-  if (lines.length === 0) codes.add("NO_GATE_CHECK");
+  let hookRefusals = 0;
   lines.forEach((line, i) => {
     let g: Record<string, unknown>;
     try {
@@ -441,6 +441,18 @@ function gateFired(
     if (g.taskId !== manifest.taskId || g.runId !== manifest.runId || g.arm !== PLUMBING_ARM)
       codes.add("GATE_CHECK_UNBOUND");
     const reasonCodes = g.reasonCodes;
+    if (
+      Array.isArray(reasonCodes) &&
+      reasonCodes.length === 1 &&
+      reasonCodes[0] === "IMPRESS_UNSAVED_CLOSE_TIMEOUT" &&
+      g.verdict === "refuted" &&
+      g.accepted === false &&
+      Object.keys(g).length === 9 // The recorder writes only the nine fields checked here.
+    ) {
+      // The hook returned WAIT before calling the gate. This attempt supplies no decision.
+      hookRefusals++;
+      return;
+    }
     if (!Array.isArray(reasonCodes) || reasonCodes.length === 0) codes.add("GATE_CHECK_NO_CODES");
     else if (reasonCodes.some((c) => typeof c !== "string" || !gate.known.includes(c)))
       codes.add("GATE_CHECK_UNKNOWN_CODE");
@@ -452,6 +464,7 @@ function gateFired(
       codes.add("GATE_CHECK_MALFORMED");
     else if (g.verdict === "uncertain") codes.add("GATE_UNDECIDED");
   });
+  if (hookRefusals === lines.length && codes.size === 0) codes.add("NO_GATE_CHECK");
   return [...codes];
 }
 

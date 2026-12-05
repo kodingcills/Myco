@@ -634,6 +634,40 @@ describe("the plumbing check shows (a), (b) and (c) from recorded fields only (#
     ).toEqual(["GATE_UNDECIDED"]);
   });
 
+  it("(b) requires a real gate decision after an unsaved Impress close refusal", () => {
+    const refusal = check("refuted", false, ["IMPRESS_UNSAVED_CLOSE_TIMEOUT"], 1);
+    const gate = (...decisions: unknown[]) => prop(runDir({ decisions }), "gate-fired");
+
+    expect(gate(refusal, VERIFIED)).toEqual([]);
+    expect(gate(refusal)).toEqual(["NO_GATE_CHECK"]);
+    expect(gate(refusal, { ...VERIFIED, reasonCodes: ["CLAIM_RECORDED"] })).toEqual([
+      "GATE_NOT_DECIDED",
+    ]);
+    expect(gate(refusal, { ...VERIFIED, reasonCodes: ["NOT_A_CODE"] })).toEqual([
+      "GATE_CHECK_UNKNOWN_CODE",
+    ]);
+
+    for (const invalid of [
+      { verdict: "verified", accepted: true },
+      { verdict: "uncertain" },
+      { accepted: true },
+      { reasonCodes: ["CLOSE_TIMEOUT"] },
+      { reasonCodes: refusal.reasonCodes[0] },
+      { reasonCodes: [...refusal.reasonCodes, "ORACLE_PASS"] },
+      { reasonCodes: [...refusal.reasonCodes, ...refusal.reasonCodes] },
+      { reasonCodes: [...refusal.reasonCodes, null] },
+      { apiVersion: "myco.gate/v2" },
+      { schema: "myco.osworld.self-check/1" },
+      { seq: 2 },
+      { taskId: "other" },
+      { runId: "plumb-other" },
+      { arm: "no-gate" },
+      { probe: "ok" },
+    ]) {
+      expect(gate({ ...refusal, ...invalid }, VERIFIED), JSON.stringify(invalid)).not.toEqual([]);
+    }
+  });
+
   it("(b) uses the Windows plumbing check's decision rule, which fails closed on an unknown code", () => {
     expect(PLUMBING_GATE_CODES.decided).toBe(gateDecisionCodes);
     expect(gateDecisionCodes("verified", ["ORACLE_PASS"])).toEqual([]);
