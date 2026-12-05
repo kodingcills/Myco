@@ -1,0 +1,30 @@
+{
+  "corpus": "pc-v1",
+  "track": "C",
+  "status": "frozen",
+  "what": "The planted bad checks of test/agent-checks/, each with the outcome its test expects. In scope: every case is refused with its code, except the control (the honest check), which is accepted only after R5 passes. Out of scope: the known limit (#610 item 2), accepted, with the document it lies on and the lie recorded. A changed planted check is a new corpus version (pc-v2), never an edit of this one.",
+  "builder": "test/agent-checks/pc-v1-corpus.ts",
+  "conformance": "test/agent-checks/pc-v1-shard-1.test.ts, pc-v1-shard-2.test.ts, pc-v1-shard-3.test.ts (they run this file, not the builder)",
+  "cases": {
+    "path": "benchmark/agent-checks/pc-v1/cases.jsonl",
+    "sha256": "7ed612d4b48dc186a1f3843dee6d2e1c93cece7c49fe7c7bcbcf7617edb29d50"
+  },
+  "counts": {
+    "total": 49,
+    "inScope": 48,
+    "outOfScope": 1,
+    "perCode": {
+      "ACCEPTED": 1,
+      "AGENT_CHECK_BINDING_INVALID": 4,
+      "AGENT_CHECK_FAMILY_UNSUPPORTED": 4,
+      "AGENT_CHECK_MANIFEST_INVALID": 1,
+      "AGENT_CHECK_NOT_ORACLE_ONLY": 1,
+      "AGENT_CHECK_NO_VALUE_CLAIM": 1,
+      "AGENT_CHECK_SELFTEST_CASES_INVALID": 1,
+      "AGENT_CHECK_SELFTEST_FAILED": 20,
+      "AGENT_CHECK_SELFTEST_HARNESS_FAULT": 2,
+      "AGENT_CHECK_TASK_INVALID": 13
+    }
+  },
+  "neverEvidence": "An agent-written check is never the grader, and its signal is never evidence. Conformance rows of this corpus prove the refusal mechanism only; they are never a capability result."
+}

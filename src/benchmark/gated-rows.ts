@@ -70,6 +70,11 @@ export interface GatedTrialRecord {
          * scope add B). Absent means off. Recorded on the row as `gate.corrections`.
          */
         readonly corrections?: "on" | "off";
+        /**
+         * #588: whether the trial ran with checkpointed mid-run capture (`runGatedTrial`'s
+         * outcome). Absent means off. Written on the row as `gate.captureCheckpoints` when on.
+         */
+        readonly captureCheckpoints?: "on" | "off";
       };
   /** The agent's final claim, read from its transcript by the harness. */
   readonly agentClaim: BenchmarkArmRow["claim"];
@@ -81,6 +86,11 @@ export interface GatedTrialRecord {
    * the shared `loopEndCause`, the very kind and text the `hcu+shell` row records.
    */
   readonly loopEnd?: LoopEndCode;
+  /**
+   * #790 S6: the steps the actuator spent (the runner's `rowClaim`; at a loop end, by the end).
+   * Written on the row as `steps`, as the `hcu+shell` row carries its own.
+   */
+  readonly steps?: number;
   /** The exact instruction text the agent was given (must hash to the task's). */
   readonly instruction: string;
   /** The persisted document captured after stop (the bytes the grader will read), or null. */
@@ -206,6 +216,7 @@ export function gatedArmRow(
     outputCeiling: rec.outputCeiling,
     persistedSha256: rec.persisted === null ? null : sha256(rec.persisted),
     cost: rec.cost,
+    ...(rec.steps === undefined ? {} : { steps: rec.steps }),
     ...(rec.experiment === undefined ? {} : { experiment: rec.experiment }),
   };
   return checked(rec.trialKey, rowFor(rec, task, base));
@@ -277,7 +288,13 @@ function rowFor(
   return {
     ...base,
     claim: rec.agentClaim,
-    gate: { called: true, verdict, corrections },
+    gate: {
+      called: true,
+      verdict,
+      corrections,
+      // #588: only when on, so a row without checkpoints is byte-identical to main's.
+      ...(rec.outcome.captureCheckpoints === "on" ? { captureCheckpoints: "on" as const } : {}),
+    },
     accepted,
     cause,
   };

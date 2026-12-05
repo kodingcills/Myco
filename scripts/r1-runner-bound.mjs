@@ -1,0 +1,78 @@
+/**
+ * The hard trial bound for one public-R1 runner (#1122 round 2, B3). `spawnRunner` in
+ * scripts/r1-launch.ts starts this file with the operator's node, synchronously, and this file
+ * starts the runner:
+ *
+ *   node scripts/r1-runner-bound.mjs <timeoutS> <graceS> <command> [args...]
+ *
+ * - The runner starts in its own process group (a new session), with this process's stdio,
+ *   working directory and environment, which are the launcher's.
+ * - At `timeoutS` the runner's group is sent SIGTERM (OSWorld's runner then closes its
+ *   desktops). A runner still running `graceS` later is sent SIGKILL, with its whole group, so
+ *   no runner outlives the bound by more than the grace, whatever it does with SIGTERM.
+ * - This process exits with the runner's own code (1 when the runner died from a signal, 127
+ *   when it could not be started, 2 on a usage error). When it stopped the runner at the bound
+ *   it first writes the line `RUNNER_TIMED_OUT` on fd 3, and `spawnRunner` reports the trial as
+ *   timed out from that line alone, whatever the runner exited with (OSWorld's handler exits 0
+ *   after SIGTERM).
+ * - SIGINT, SIGTERM and SIGHUP sent to this process are passed on to the runner's group.
+ *
+ * Plain JavaScript and node builtins only, so the operator's node runs it without a loader.
+ */
+import { spawn } from "node:child_process";
+import { writeSync } from "node:fs";
+
+const RUNNER_TIMED_OUT_LINE = "RUNNER_TIMED_OUT\n";
+const USAGE_EXIT = 2;
+const NOT_STARTED_EXIT = 127;
+
+const [timeoutArg, graceArg, command, ...args] = process.argv.slice(2);
+const timeoutS = Number(timeoutArg);
+const graceS = Number(graceArg);
+// setTimeout fires at once for a delay over 2^31 - 1 ms, so a bound that long is refused too.
+const MAX_DELAY_MS = 2 ** 31 - 1;
+if (
+  !command ||
+  !(timeoutS > 0 && timeoutS * 1000 <= MAX_DELAY_MS) ||
+  !(graceS >= 0 && graceS * 1000 <= MAX_DELAY_MS)
+)
+  process.exit(USAGE_EXIT);
+
+const child = spawn(command, args, { stdio: "inherit", detached: true });
+let timedOut = false;
+let killTimer;
+
+/** Signal the runner's whole group; a group that is already gone is not an error. */
+function signalGroup(signal) {
+  try {
+    process.kill(-child.pid, signal);
+  } catch {
+    // ESRCH: nothing of the runner's group is left to signal.
+  }
+}
+
+const boundTimer = setTimeout(() => {
+  timedOut = true;
+  signalGroup("SIGTERM");
+  killTimer = setTimeout(() => signalGroup("SIGKILL"), graceS * 1000);
+}, timeoutS * 1000);
+
+for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"]) process.on(signal, () => signalGroup(signal));
+
+child.on("error", () => {
+  clearTimeout(boundTimer);
+  process.exit(NOT_STARTED_EXIT);
+});
+
+child.on("exit", (code) => {
+  clearTimeout(boundTimer);
+  clearTimeout(killTimer);
+  if (timedOut) {
+    try {
+      writeSync(3, RUNNER_TIMED_OUT_LINE);
+    } catch {
+      // No fd 3: run by hand, with nobody to report the timeout to.
+    }
+  }
+  process.exit(code ?? 1);
+});

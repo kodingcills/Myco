@@ -20,6 +20,7 @@ import {
   sumUsage,
 } from "../src/baseline/index.ts";
 import type { VerdictStatus } from "../src/core/verify.ts";
+import { isEntryPoint } from "./entry-point.ts";
 
 /** The observation a verdict reason implies. Kept in one place so a new reason
  * makes this fail loudly rather than silently skipping the row. */
@@ -184,7 +185,7 @@ export function replayDirectory(directory: string): ReplayResult[] {
   );
 }
 
-if (import.meta.url === `file://${process.argv[1]}`) {
+if (isEntryPoint(import.meta.url)) {
   const directory = process.argv[2];
   if (!directory) throw new Error("usage: replay-arm-rows.ts <rows-dir> [--json]");
   const results = replayDirectory(directory);

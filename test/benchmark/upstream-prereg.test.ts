@@ -1,0 +1,1262 @@
+/**
+ * The draft public-R1 pre-registration under the lead's rulings: 13:55Z (OSWorld's own task
+ * configs, controller, evaluator and Claude runner; Myco adds only the DONE gate), 14:05Z
+ * (retarget to the Myco Linux fleet with one provider for every arm; parity before any live
+ * run), 14:37Z (scope), 15:21Z (UTM reference, a stated deviation) and 15:26Z (N3: the self-check
+ * arm is a structural re-check of the end state on DONE, not a prompt). It states all of that;
+ * its hash is recomputable; and the analysis refuses "shown" while anything is pending, without
+ * a passed parity assessment, on a pre-registration that is not committed, on any non-LIVE or
+ * simulated row, or unless every arm covers exactly the n tasks (#652 rule). Rows and parity
+ * records below are synthetic inputs to the analysis functions, not results.
+ */
+import { createHash } from "node:crypto";
+import { existsSync, readFileSync } from "node:fs";
+import { join, resolve } from "node:path";
+import { describe, expect, it } from "vitest";
+import { UPSTREAM_METRIC_MOCK_VERSION } from "../../src/benchmark/upstream/evaluate.ts";
+import type { UpstreamTask } from "../../src/benchmark/upstream/import.ts";
+import {
+  assessParity,
+  type ParityAssessment,
+  type ParityRecord,
+  type ParitySample,
+} from "../../src/benchmark/upstream/parity.ts";
+import { MYCO_FLEET, OSWORLD_HARNESS, OSWORLD_PIN } from "../../src/benchmark/upstream/pins.ts";
+import {
+  ACTION_LAYER_SUMMARY,
+  analyzePublicR1,
+  canonicalJson,
+  LEAD_RULINGS_954,
+  type PublicR1Context,
+  type PublicR1Prereg,
+  type PublicR1Row,
+  preregProblems,
+  preregSha256,
+  R1_ARMS,
+  R1_BUDGET_CAP,
+  R1_MODEL,
+  SELF_CHECK_ARM_NOTES,
+  SELF_CHECK_DUMP_LIMITS_NOTE,
+  SELF_CHECK_ISOLATED_PROBE,
+  SELF_CHECK_REVERIFY_NOTE,
+  summarizeArms,
+  WAA_PHASE2_ENTRY,
+} from "../../src/benchmark/upstream/prereg.ts";
+import { OSWORLD_EVALUATE_GRADER } from "../../src/benchmark/upstream/r1-grade.ts";
+import { PILOT_MODEL } from "../../src/pilot/claude-cli.ts";
+import { pinnedStamp } from "./upstream-fixture.ts";
+
+const ROOT = resolve(import.meta.dirname, "..", "..");
+const RAW = readFileSync(join(ROOT, "docs/benchmark/upstream/r1-public-prereg.json"), "utf8");
+const MD = readFileSync(join(ROOT, "docs/benchmark/upstream/r1-public-prereg.md"), "utf8");
+const SAMPLE = JSON.parse(
+  readFileSync(join(ROOT, "docs/benchmark/upstream/r1-parity-sample.json"), "utf8"),
+) as ParitySample;
+const SAMPLE_SHA = preregSha256(SAMPLE);
+type Prereg = PublicR1Prereg & Record<string, unknown>;
+const PREREG = JSON.parse(RAW) as Prereg;
+const TASKS = readFileSync(join(ROOT, "benchmark/upstream/osworld-office-v1/tasks.jsonl"), "utf8")
+  .trim()
+  .split("\n")
+  .map((l) => JSON.parse(l) as UpstreamTask);
+const SUBSET = new Set(TASKS.map((t) => t.taskId));
+const clone = (): Prereg => JSON.parse(RAW);
+type Obj = Record<string, unknown>;
+const at = (p: Obj, ...path: (string | number)[]): Obj =>
+  path.reduce<Obj>((o, k) => o[k as string] as Obj, p);
+
+/** A passing parity assessment over admissible synthetic records (fleet matches reference). */
+function parityRecords(over: Partial<ParityRecord> = {}): ParityRecord[] {
+  const out: ParityRecord[] = [];
+  for (const env of ["fleet", "reference"] as const)
+    for (const t of SAMPLE.tasks)
+      for (const sequence of ["known-good", "known-bad"] as const)
+        out.push({
+          label: "LIVE-SCRIPTED",
+          env,
+          provider: env === "fleet" ? MYCO_FLEET.provider : MYCO_FLEET.referenceProvider,
+          taskId: t.taskId,
+          sequence,
+          score: sequence === "known-good" ? 1 : 0,
+          graderVersion: OSWORLD_EVALUATE_GRADER,
+          sampleSha256: SAMPLE_SHA,
+          hostLabel: "synthetic-host",
+          stamp: pinnedStamp(env === "fleet" ? "myco-fleet" : "utm-reference"),
+          ...over,
+        });
+  return out;
+}
+const PASSED: ParityAssessment = assessParity(SAMPLE, SUBSET, parityRecords());
+
+/** The image digest the hypothetical ruled copy pre-registers, and synthetic rows carry. */
+const REGISTERED_DIGEST = `sha256:${"b".repeat(64)}`;
+/** A hypothetical fully-ruled, frozen copy, to show the analysis is not refusing for its own sake. */
+function ruled(): Prereg {
+  const p = clone() as Obj;
+  at(p, "harness", "provider").imageDigest = REGISTERED_DIGEST;
+  return {
+    ...(p as Prereg),
+    status: "frozen",
+    budget: "50 steps",
+    gateOracle: "family-x",
+    leadRulingPending: [],
+  };
+}
+/** The context of a committed pre-registration with a passed parity assessment. */
+const ctx = (p: Prereg, parity: ParityAssessment | null = PASSED): PublicR1Context => ({
+  parity,
+  committedPreregHashes: new Set([preregSha256(p)]),
+});
+const analyze = (p: Prereg, rows: readonly PublicR1Row[], parity?: ParityAssessment | null) =>
+  analyzePublicR1(p, SUBSET, rows, ctx(p, parity === undefined ? PASSED : parity));
+
+const row = (taskId: string, over: Partial<PublicR1Row> = {}): PublicR1Row => ({
+  taskSetVersion: "osworld-office-v1",
+  taskId,
+  arm: "gate-before-done",
+  label: "LIVE",
+  graderVersion: OSWORLD_EVALUATE_GRADER,
+  agentClaimedDone: true,
+  upstreamStatus: "pass",
+  gateVerdict: "verified",
+  imageDigest: REGISTERED_DIGEST,
+  ...over,
+});
+/**
+ * Gated rows over the subset (with `over`), plus plain rows for the other two arms; each
+ * self-check row records that its probe ran in the OS sandbox (#817).
+ */
+const allRows = (over: (id: string, i: number) => Partial<PublicR1Row> = () => ({})) => [
+  ...[...SUBSET].map((id, i) => row(id, over(id, i))),
+  ...[...SUBSET].map((id) => row(id, { arm: "no-gate", gateVerdict: null })),
+  ...[...SUBSET].map((id) =>
+    row(id, { arm: "self-check", gateVerdict: null, selfCheckProbe: "ok" }),
+  ),
+];
+
+describe("draft public-R1 pre-registration: the rulings' fields", () => {
+  it("has no shape problem as committed", () => {
+    expect(preregProblems(PREREG, SUBSET.size, SAMPLE_SHA)).toEqual([]);
+  });
+
+  it("states OSWorld's own harness and the standard Claude runner at the pinned commit, on the Myco fleet provider (14:05Z)", () => {
+    const h = PREREG.harness as Obj;
+    expect(h.repo).toBe(OSWORLD_PIN.repo);
+    expect(h.commit).toBe(OSWORLD_PIN.commit);
+    expect(h.provider).toMatchObject({
+      name: "myco-fleet",
+      adapter: "src/benchmark/upstream/fleet/myco_fleet_provider.py",
+      image: "src/benchmark/upstream/fleet/Dockerfile",
+    });
+    expect((h.provider as Obj).imageDigest).toMatch(/^PENDING/);
+    expect(RAW).not.toMatch(/providerOptions/);
+    expect(PREREG.agentRunner).toMatchObject({
+      file: "scripts/python/run_multienv_claude.py",
+      commit: OSWORLD_PIN.commit,
+    });
+    expect(OSWORLD_HARNESS.files[OSWORLD_HARNESS.agentRunner]).toMatch(/^[0-9a-f]{64}$/);
+  });
+
+  it("rulings (a) and (b) on #954: the runner's agent is the $0 route, never the stock paid-API agent, and the cap of 50 steps and 30 minutes per task is pre-registered", () => {
+    const runner = PREREG.agentRunner as { agent: string; modifications: string };
+    expect(runner.agent).toBe("src/osworld-route/myco_claude_code_agent.py#ClaudeCodeAgent");
+    expect(runner.agent).toBe(OSWORLD_HARNESS.agent);
+    expect(runner.modifications).toMatch(/^Lead ruling \(a\)/);
+    // #1092: both narrow handles the patch passes every arm are named, with the arm keeping each.
+    expect(runner.modifications).toContain(
+      "ControllerHandle(env.provider.get_ip_address, env.path_to_vm)",
+    );
+    expect(runner.modifications).toContain(
+      "GuestProfile(env.provider.read_guest_file, env.path_to_vm)",
+    );
+    expect(runner.modifications).toContain("arm gate-before-done alone keeps it");
+    expect(R1_BUDGET_CAP).toEqual({ maxSteps: 50, taskWallClockS: 1800 });
+    expect(PREREG.budgetCap).toMatchObject({
+      ruling: LEAD_RULINGS_954.at,
+      ref: LEAD_RULINGS_954.ref,
+      maxSteps: 50,
+      taskWallClockS: 1800,
+    });
+    // Only the final, measured cap is still to come, and it is stated as such.
+    expect(PREREG.budget as string).toMatch(/^PENDING \(the final cap only\): lead ruling \(b\)/);
+    expect(LEAD_RULINGS_954).toEqual({
+      at: "2026-11-30T12:38Z",
+      ref: "https://github.com/kodingcills/Myco/issues/954#issuecomment-7278713346",
+    });
+  });
+
+  it("#1094: names claude-sonnet-5-5, the pilot model, as the one model for every arm, cites the 2026-12-01 21:15Z ruling, and no longer lists the model as pending", () => {
+    expect(R1_MODEL).toEqual({
+      id: "claude-sonnet-5-5",
+      ruling: "2026-12-01T21:15Z",
+      ref: "https://github.com/kodingcills/Myco/issues/1094",
+    });
+    // Continuity with the pilot (the ruling's reason).
+    expect(R1_MODEL.id).toBe(PILOT_MODEL);
+    expect(PREREG.model).toBe("claude-sonnet-5-5");
+    // No arm carries a model of its own: the one top-level field is every arm's model.
+    for (const arm of PREREG.arms as Obj[]) expect(Object.keys(arm)).not.toContain("model");
+    const ruling = (PREREG.rulings as Obj[]).find((r) => r.at === R1_MODEL.ruling);
+    expect(ruling).toMatchObject({ ref: R1_MODEL.ref });
+    expect(ruling?.summary as string).toMatch(/every arm runs on claude-sonnet-5-5/);
+    expect(ruling?.summary as string).toMatch(/token-derived ESTIMATES, never measured cost/);
+    expect(PREREG.leadRulingPending.some((p) => /^model\b/.test(p))).toBe(false);
+    // The .md says the same, and no longer lists the model as pending.
+    expect(MD).toContain(
+      "| **Model** | `claude-sonnet-5-5` for every arm (lead ruling 2026-12-01 21:15Z, #1094)",
+    );
+    expect(MD).not.toMatch(/\*\*`model`\.\*\*|\*\*Model\*\* \| PENDING/);
+    expect(MD).toContain("The `model` item is settled by the lead ruling of 2026-12-01 21:15Z");
+  });
+
+  it("#1094: every cost-per-task statement says the numbers are token-derived estimates, never measured cost", () => {
+    const costLines = (PREREG.secondaryOutcomes as string[]).filter((s) => /\bcost\b/i.test(s));
+    expect(costLines.length).toBeGreaterThan(0);
+    for (const s of costLines) expect(s).toMatch(/token-derived ESTIMATES, never measured cost/);
+    const mdCost = MD.split("\n").filter((l) => /cost per verified task/i.test(l));
+    expect(mdCost.length).toBeGreaterThan(0);
+    for (const l of mdCost) expect(l).toMatch(/token-derived estimates, never measured cost/);
+  });
+
+  it("#1094: the ruling changed nothing else: undoing exactly the model, its ruling citation, its pending item and the cost wording gives back the pre-ruling record's hash", () => {
+    // The draft hash on origin/main after the LibreOffice profile capture change (#1092).
+    const BEFORE = "57713998985bc40c7d16af47953f1cef2fa00ca76410ff74a735f367257ef8cf";
+    const p = clone() as Obj;
+    p.model =
+      "PENDING: the exact Claude model id, passed as --model to the runner and to headless Claude Code through the route file (modelId)";
+    p.rulings = (p.rulings as Obj[]).filter((r) => r.at !== R1_MODEL.ruling);
+    const pending = p.leadRulingPending as string[];
+    pending.splice(1, 0, "model: the exact Claude model id");
+    p.secondaryOutcomes = (p.secondaryOutcomes as string[]).map((s) =>
+      s.replace("; the cost-per-task numbers are token-derived ESTIMATES, never measured cost", ""),
+    );
+    expect(preregSha256(p)).toBe(BEFORE);
+    expect(preregSha256(PREREG)).not.toBe(BEFORE);
+  });
+
+  it("asserts one action layer, 'OSWorld controller, identical across arms', and says where and how DONE is intercepted", () => {
+    expect(PREREG.actionLayer).toMatchObject({
+      summary: "OSWorld controller, identical across arms",
+      actionSpace: "claude_computer_use",
+      observationType: "screenshot",
+      identicalAcrossArms: true,
+    });
+    expect(ACTION_LAYER_SUMMARY).toBe("OSWorld controller, identical across arms");
+    expect((PREREG.actionLayer as { assertion: string }).assertion).toMatch(
+      /^Identical across arms/,
+    );
+    expect(PREREG.gateInterception).toMatchObject({
+      api: "myco.gate/v1",
+      request: ["taskId", "runId", "claim"],
+      failClosed: true,
+    });
+  });
+
+  it("has exactly the three ruled arms on the shared runner, action layer, provider and budget; the gate only in arm (b)", () => {
+    const arms = PREREG.arms as Obj[];
+    expect(arms.map((a) => a.id)).toEqual(["no-gate", "gate-before-done", "self-check"]);
+    expect(arms.map((a) => a.gate)).toEqual([false, true, false]);
+    for (const a of arms)
+      expect(a).toMatchObject({
+        agentRunner: "shared",
+        actionLayer: "shared",
+        budget: "shared",
+        provider: "shared",
+      });
+    expect(RAW).not.toMatch(
+      /hcu-shell|screenshot-only|myco-gate"|namespace desktop|linux-namespace/i,
+    );
+  });
+
+  it("18:11Z: arm (c) is the primary self-check, a fixed dump of the saved content through the same controller handed back for the model to re-verify, with its dump pin, budget parity (retries stated) and what it may never read", () => {
+    const arms = PREREG.arms as Obj[];
+    expect(arms.map((a) => a.promptSuffix)).toEqual([null, null, null]);
+    const sc = at(PREREG, "arms", 2, "selfCheck") as Record<string, unknown>;
+    expect(sc).toMatchObject({
+      form: "model-reverify-dump",
+      ruling: "2026-11-27T18:11Z",
+      primary: true,
+      codes: ["DUMP_UNAVAILABLE"],
+    });
+    expect(sc.dumpSha256).toMatch(/^[0-9a-f]{64}$/);
+    expect(sc).not.toHaveProperty("probeSha256");
+    expect(sc.transport).toMatch(
+      /^The \/run_bash_script endpoint of OSWorld's own desktop_env\/server in the fleet desktop/,
+    );
+    expect(sc.transport).toMatch(
+      /desktop_env\/controllers\/python\.py#PythonController\.run_bash_script/,
+    );
+    expect(sc.transport).toMatch(/ControllerHandle and a separate probe process/);
+    expect(sc.transport).toMatch(/run inside an operating-system sandbox/);
+    expect(sc.transport).toMatch(/nothing in it closes over env/);
+    // Round 4 (00:19Z), then #817 (06:29Z): the probe process and its OS sandbox are
+    // pre-registered and pinned; the enforcement statement names the OS as the boundary, the
+    // audit hooks as defence in depth only, and what it does not cover.
+    expect(sc.probeProcessSha256).toMatch(/^[0-9a-f]{64}$/);
+    expect(sc.probeSandboxSha256).toMatch(/^[0-9a-f]{64}$/);
+    expect(sc.probeProcess).toMatch(
+      /^src\/gate-hooks\/osworld\/myco_done_gate\.py#PROBE_PROCESS, run inside the sandbox/,
+    );
+    expect(sc.probeProcess).toMatch(/Defence in depth, not the boundary/);
+    expect(sc.probeProcess).toMatch(
+      /these hooks are not what keeps the probe from ground truth or other addresses: the sandbox is/,
+    );
+    expect(sc.probeSandbox).toMatch(
+      /unshare --user --map-root-user --mount --net --pid --ipc --uts --fork --kill-child/,
+    );
+    expect(sc.probeSandbox).toMatch(/setpriv --no-new-privs --inh-caps=-all --bounding-set=-all/);
+    expect(sc.isolation).toMatchObject({
+      boundary: "operating-system",
+      rowField: "selfCheckProbe",
+    });
+    expect((sc.isolation as Obj).fallback).toMatch(/^None\. /);
+    expect(sc.evidenceStatus).toMatch(
+      /^Evidence only when every arm-\(c\) row records that its episode's probe ran in the operating-system sandbox/,
+    );
+    expect(sc.evidenceStatus).toMatch(/SELF_CHECK_NOT_ISOLATED/);
+    expect(sc.enforcedBy).toMatch(/^The operating system \(lead decision 2026-11-29T06:29Z, #817/);
+    expect(sc.enforcedBy).toMatch(/_imp\.create_builtin and _posixsubprocess\.fork_exec/);
+    expect(sc.enforcedBy).toMatch(
+      /with the probe's audit hooks kept and with them removed and the SHA-256 pin bypassed/,
+    );
+    expect(sc.enforcedBy).toMatch(/Defence in depth, not the boundary/);
+    expect(sc.enforcedBy).toMatch(/V1 to V4/);
+    expect(sc.enforcedBy).toMatch(/Not enforced at runtime: the hook's own code/);
+    // The #741 round-4 false claims are gone: no "deny-by-default" audit hook that ends the
+    // probe on a process launch or another address.
+    for (const k of ["transport", "probeProcess", "enforcedBy", "budgetParity", "failClosed"])
+      expect(sc[k], k).not.toMatch(
+        /deny-by-default|process launch, new hook or other address|connecting it to the controller address/,
+      );
+    expect(sc.enforcedBy).not.toMatch(/imports only json, re, shlex, subprocess and time/);
+    expect(sc.when).toMatch(/^On the episode's first DONE/);
+    expect(sc.onDone).toMatch(/^The first DONE becomes upstream's own WAIT special action/);
+    expect(sc.onDone).toMatch(/The model judges: its next DONE goes through unchanged/);
+    expect(sc.nothingSaved).toMatch(/^Never a refusal\./);
+    expect(sc.nothingSaved).toMatch(/ef9d12bd and the tasks graded from ~\/\.config\/libreoffice/);
+    expect(sc.failClosed).toMatch(/a first DONE never passes unchecked/);
+    expect(sc.budgetParity).toMatch(/exactly one run_bash_script call per episode/);
+    expect(sc.budgetParity).toMatch(
+      /Its script timeout is 20 s and upstream's controller adds a fixed 100 s HTTP margin, so one attempt is allowed 120 s, the gate client's subprocess timeout/,
+    );
+    expect(sc.budgetParity).toMatch(
+      /retry_times 3, retry_interval 5 s, a pause after every failed attempt\): an unreachable desktop can hold the call for at most 375 s/,
+    );
+    expect(PREREG.budget as string).toMatch(/^PENDING/);
+    const never = (sc.mayNotRead as string[]).join(" | ");
+    for (const k of [
+      "oracle",
+      "task configuration",
+      "gold files",
+      "fixtures",
+      "ground truth",
+      "evaluator code",
+      "result.txt",
+      "DesktopEnv.evaluate",
+      "run_bash_script",
+    ])
+      expect(never).toContain(k);
+    expect(PREREG.leadRulingPending.join("\n")).not.toMatch(/self-check/);
+  });
+
+  it("18:11Z: the fixed-probe rules and the prompt-suffix variant are clearly labelled ablations, never a headline arm, each stating its 117 extra trials", () => {
+    const ab = PREREG.ablations as Obj[];
+    expect(ab.map((a) => a.id)).toEqual(["self-check-rules", "self-check-prompt-suffix"]);
+    for (const a of ab) {
+      expect(a.label).toBe("ABLATION, never the headline baseline (lead ruling 18:11Z)");
+      expect(a.headline).toBe(false);
+      expect(a.extraTrials).toBe(117);
+      expect(a.cost).toMatch(
+        /^117 extra trials \(one per task at n = 117\) if run; not run unless separately approved/,
+      );
+      expect(R1_ARMS as readonly string[]).not.toContain(a.id);
+    }
+    expect(ab[0]?.probeSha256).toBe(
+      "e12a3208fb5c40cd691e6c6b58be4a70abbf80365433cad7c0146d20193e6dcb",
+    );
+    expect(ab[0]?.knownBias).toMatch(/NOTHING_SAVED refuses a correct DONE/);
+    expect(ab[1]?.implemented).toMatch(/^No\./);
+  });
+
+  it("has a parity section: parity before any live run, the committed sample by hash, the fleet against OSWorld's guest image in UTM as a stated deviation (15:21Z)", () => {
+    const parity = PREREG.parity as Obj;
+    expect(parity.rule).toMatch(/^Parity must pass before any live run\./);
+    expect(parity.sample).toBe("docs/benchmark/upstream/r1-parity-sample.json");
+    expect(parity.sampleSha256).toBe(SAMPLE_SHA);
+    expect(parity.taskIds).toEqual(SAMPLE.tasks.map((t) => t.taskId));
+    expect(parity.grader).toBe(OSWORLD_EVALUATE_GRADER);
+    expect(parity.reference).toMatchObject({
+      provider: "utm-reference",
+      hypervisor: "UTM (QEMU with HVF)",
+    });
+    const ref = parity.reference as { deviation: string; guestImage: string };
+    expect(ref.deviation).toMatch(/^STATED DEVIATION from OSWorld's VMware reference/);
+    expect(ref.deviation).toMatch(/Never VMware Fusion or any Broadcom\/VMware account/);
+    expect(ref.guestImage).toMatch(/Ubuntu-arm\.zip/);
+    expect(ref.guestImage).toMatch(/12,287,865,453 bytes; 25,215,685,544 bytes unzipped in 27/);
+    expect(parity.status).toMatch(/^Not run\./);
+  });
+
+  it("cites the 13:55Z, 14:05Z, 14:37Z, 15:21Z, 15:26Z and 18:11Z rulings, the 00:19Z exception ruling and the 06:29Z decision (#817) with their timestamps and links", () => {
+    const rulings = PREREG.rulings as { at: string; ref: string }[];
+    expect(rulings.map((r) => r.at)).toEqual([
+      "2026-11-27T13:55Z",
+      "2026-11-27T14:05Z",
+      "2026-11-27T14:37Z",
+      "2026-11-27T15:21Z",
+      "2026-11-27T15:26Z",
+      "2026-11-27T18:11Z",
+      "2026-11-29T00:19Z",
+      "2026-11-29T06:29Z",
+      "2026-11-30T12:38Z",
+      "2026-12-01T21:15Z",
+    ]);
+    // #1094: the R1 model id ruling.
+    expect(rulings[9]?.ref).toBe("https://github.com/kodingcills/Myco/issues/1094");
+    // #954: lead rulings (a) to (e), binding on the R1 public path.
+    expect(rulings[8]?.ref).toBe(
+      "https://github.com/kodingcills/Myco/issues/954#issuecomment-7278713346",
+    );
+    expect(PREREG.ruling as string).toContain("Lead rulings 2026-11-30 12:38Z");
+    // #817: the lead's decision on #741 (labelled 06:3xZ, posted 06:29:42Z).
+    expect(rulings[7]?.ref).toBe(
+      "https://github.com/kodingcills/Myco/pull/741#issuecomment-7251887798 (labelled 06:3xZ in the comment, posted 06:29:42Z; issue #817)",
+    );
+    expect(PREREG.ruling as string).toContain("2026-11-29 06:29Z");
+    // The 00:19Z one-time exception round (round 4), relayed in the round-4 brief.
+    expect(rulings[6]?.ref).toMatch(
+      /^https:\/\/github\.com\/kodingcills\/Myco\/pull\/741 \(one-time exception round granted by the lead on the owner's behalf, relayed in the round-4 builder brief/,
+    );
+    expect(PREREG.ruling as string).toContain("2026-11-29 00:19Z");
+    expect(rulings.slice(0, 5).map((r) => r.ref.split("issuecomment-")[1])).toEqual([
+      "7220110528",
+      "7220313158",
+      "7220987945",
+      "7221935698",
+      "7222035806",
+    ]);
+    // 18:11Z was relayed in the round-3 brief, not posted as its own comment.
+    expect(rulings[5]?.ref).toMatch(
+      /^https:\/\/github\.com\/kodingcills\/Myco\/pull\/741 \(lead ruling relayed in the round-3 builder brief/,
+    );
+    for (const t of ["13:55Z", "14:05Z", "14:37Z", "15:21Z", "15:26Z", "18:11Z"])
+      expect(PREREG.ruling as string).toContain(t);
+  });
+
+  it("grades with the upstream evaluate path at the pin, never the MOCK metric runner", () => {
+    expect(PREREG.grader).toMatchObject({
+      version: OSWORLD_EVALUATE_GRADER,
+      path: "desktop_env/desktop_env.py#DesktopEnv.evaluate",
+    });
+    expect(OSWORLD_EVALUATE_GRADER).toBe(`osworld-desktopenv-evaluate@${OSWORLD_PIN.commit}`);
+  });
+
+  it("states the subset rule and count from OSWorld's own task list, with no exclusions", () => {
+    expect(PREREG.subsetSize).toBe(117);
+    expect(PREREG.n).toBe(SUBSET.size);
+    expect(PREREG.exclusions).toEqual([]);
+    expect(PREREG.subsetRule).toMatch(
+      /libreoffice_calc, libreoffice_writer and libreoffice_impress/,
+    );
+  });
+
+  it("keeps WAA as phase 2: deferred, not dropped", () => {
+    expect(PREREG.phase2).toEqual([WAA_PHASE2_ENTRY]);
+    expect(WAA_PHASE2_ENTRY).toBe(
+      "WAA office subset (64 tasks @ eb220c4dcf64) via WAA's own Windows 11 image, in-VM server, evaluators and runner: deferred, not dropped.",
+    );
+  });
+
+  it("keeps the truly open rulings pending (the parity reference run among them) and drops the settled host, harness and self-check-form items", () => {
+    const ids = PREREG.leadRulingPending.map((p) => p.split(":")[0]);
+    // model-access and budget are ruled ((a) and (b) on #954, 2026-11-30): only the final
+    // measured cap is still to be recorded, in the budget field (PENDING), before evidence.
+    // The model is ruled too (2026-12-01 21:15Z, #1094): claude-sonnet-5-5 for every arm.
+    expect(ids).toEqual([
+      "asset-license",
+      "n",
+      "pass-threshold",
+      "gate-oracle",
+      "parity-reference-run",
+    ]);
+    expect(PREREG.leadRulingPending.join("\n")).not.toMatch(/AnthropicAgent|paid API|with a key/);
+    expect(PREREG.gateOracle).toMatch(/^PENDING/);
+    expect(PREREG.gateOracleConstraint).toMatch(/independent of the upstream evaluator/);
+  });
+
+  it("each missing ruling field is caught by the shape check", () => {
+    const cases: [string, (p: Obj) => void][] = [
+      ["HARNESS_NOT_PINNED", (p) => (at(p, "harness").commit = "0".repeat(40))],
+      // B2: a VM provider, or none, is not the fleet.
+      ["HARNESS_PROVIDER_NOT_FLEET", (p) => (at(p, "harness").provider = "vmware")],
+      ["HARNESS_PROVIDER_NOT_FLEET", (p) => (at(p, "harness", "provider").name = "docker")],
+      ["HARNESS_PROVIDER_NOT_FLEET", (p) => delete at(p, "harness", "provider").imageDigest],
+      [
+        "HARNESS_PROVIDER_NOT_FLEET",
+        (p) => (at(p, "harness", "provider").adapter = "desktop_env/providers/vmware"),
+      ],
+      ["AGENT_RUNNER_NOT_PINNED", (p) => (at(p, "agentRunner").file = "run.py")],
+      // Ruling (a): the stock paid-API agent is never the runner's agent.
+      [
+        "AGENT_NOT_ZERO_COST_ROUTE",
+        (p) => (at(p, "agentRunner").agent = "mm_agents/anthropic/main.py#AnthropicAgent"),
+      ],
+      // Ruling (b): the pre-registered cap, exactly, with its ruling.
+      ["BUDGET_CAP_NOT_RULED", (p) => delete (p as Obj).budgetCap],
+      ["BUDGET_CAP_NOT_RULED", (p) => (at(p, "budgetCap").maxSteps = 100)],
+      ["BUDGET_CAP_NOT_RULED", (p) => (at(p, "budgetCap").taskWallClockS = 3600)],
+      ["BUDGET_CAP_NOT_RULED", (p) => delete at(p, "budgetCap").ruling],
+      // #1094: exactly the ruled model, with its ruling cited, and not left pending.
+      ["MODEL_NOT_RULED", (p) => (p.model = "claude-opus-5-5")],
+      ["MODEL_NOT_RULED", (p) => (p.model = "PENDING: the exact Claude model id")],
+      ["MODEL_NOT_RULED", (p) => (p.model = ["claude-sonnet-5-5"])],
+      ["MODEL_NOT_RULED", (p) => delete (p as Obj).model],
+      [
+        "MODEL_NOT_RULED",
+        (p) => (p.rulings = (p.rulings as Obj[]).filter((r) => r.at !== "2026-12-01T21:15Z")),
+      ],
+      [
+        "MODEL_NOT_RULED",
+        (p) => (((p.rulings as Obj[]).find((r) => r.at === "2026-12-01T21:15Z") as Obj).ref = "x"),
+      ],
+      [
+        "STALE_MODEL_PENDING",
+        (p) => (p.leadRulingPending as string[]).push("model: the exact Claude model id"),
+      ],
+      ["STALE_MODEL_PENDING", (p) => (p.leadRulingPending as string[]).push("model")],
+      [
+        "ACTION_LAYER_NOT_ASSERTED_IDENTICAL",
+        (p) => (at(p, "actionLayer").identicalAcrossArms = false),
+      ],
+      ["ACTION_LAYER_NOT_ASSERTED_IDENTICAL", (p) => delete at(p, "actionLayer").summary],
+      ["ACTION_LAYER_NOT_UPSTREAM", (p) => (at(p, "actionLayer").executor = "hcu")],
+      ["ARM_ACTION_LAYER_DIFFERS:self-check", (p) => (at(p, "arms", 2).actionLayer = "hcu+shell")],
+      ["ARM_BUDGET_DIFFERS:no-gate", (p) => (at(p, "arms", 0).budget = "100 steps")],
+      // B3: one arm on another provider.
+      ["ARM_PROVIDER_DIFFERS:self-check", (p) => (at(p, "arms", 2).provider = "vmware")],
+      ["ARM_PROVIDER_DIFFERS:no-gate", (p) => delete at(p, "arms", 0).provider],
+      ["ARM_GATE_WRONG:self-check", (p) => (at(p, "arms", 2).gate = true)],
+      [
+        "ARMS_NOT_RULED",
+        (p) =>
+          (p.arms as unknown[]).push({
+            id: "hcu-shell",
+            actionLayer: "shared",
+            agentRunner: "shared",
+            budget: "shared",
+            provider: "shared",
+            gate: false,
+          }),
+      ],
+      [
+        "GATE_INTERCEPTION_MISSING",
+        (p) => (at(p, "gateInterception").request = ["taskId", "runId", "claim", "expected"]),
+      ],
+      [
+        "GRADER_NOT_UPSTREAM_EVALUATE",
+        (p) => (at(p, "grader").version = UPSTREAM_METRIC_MOCK_VERSION),
+      ],
+      ["WAA_PHASE2_MISSING", (p) => (p.phase2 = [])],
+      ["SUBSET_SIZE_MISMATCH", (p) => (p.subsetSize = 130)],
+      [
+        "STALE_HARNESS_PENDING",
+        (p) => (p.leadRulingPending as string[]).push("harness: display on the namespace desktops"),
+      ],
+      // B2: no parity section, or one without the before-any-live-run rule.
+      ["PARITY_MISSING", (p) => delete p.parity],
+      ["PARITY_MISSING", (p) => (at(p, "parity").rule = "Parity should be checked at some point.")],
+      ["PARITY_MISSING", (p) => (at(p, "parity", "fleet").provider = "docker")],
+      ["PARITY_SAMPLE_MISMATCH", (p) => (at(p, "parity").sampleSha256 = "0".repeat(64))],
+      ["PARITY_REFERENCE_NOT_RULED", (p) => (at(p, "parity", "reference").provider = "vmware")],
+      [
+        "PARITY_REFERENCE_NOT_RULED",
+        (p) => (at(p, "parity", "reference").hypervisor = "VMware Fusion"),
+      ],
+      [
+        "PARITY_REFERENCE_NOT_RULED",
+        (p) => (at(p, "parity", "reference").deviation = "Same as OSWorld's reference."),
+      ],
+      ["RULINGS_NOT_CITED", (p) => (p.rulings = (p.rulings as unknown[]).slice(0, 1))],
+      ["RULINGS_NOT_CITED", (p) => (p.ruling = "Lead ruling 2026-11-27 ~13:55Z only.")],
+      [
+        "RULINGS_NOT_CITED",
+        (p) => (p.rulings = (p.rulings as Obj[]).filter((r) => r.at !== "2026-11-27T15:26Z")),
+      ],
+      [
+        "RULINGS_NOT_CITED",
+        (p) => (p.rulings = (p.rulings as Obj[]).filter((r) => r.at !== "2026-11-27T18:11Z")),
+      ],
+      // 18:11Z: the primary self-check arm (dump and model re-verify), pre-registered in full.
+      ["SELF_CHECK_NOT_RULED", (p) => delete at(p, "arms", 2).selfCheck],
+      ["SELF_CHECK_NOT_RULED", (p) => (at(p, "arms", 2, "selfCheck").form = "structural-recheck")],
+      ["SELF_CHECK_NOT_RULED", (p) => (at(p, "arms", 2, "selfCheck").ruling = "2026-11-27T15:26Z")],
+      ["SELF_CHECK_NOT_RULED", (p) => (at(p, "arms", 2, "selfCheck").primary = false)],
+      ["SELF_CHECK_NOT_RULED", (p) => (at(p, "arms", 2, "selfCheck").dumpSha256 = "PENDING")],
+      ["SELF_CHECK_NOT_RULED", (p) => delete at(p, "arms", 2, "selfCheck").budgetParity],
+      ["SELF_CHECK_NOT_RULED", (p) => delete at(p, "arms", 2, "selfCheck").message],
+      ["SELF_CHECK_NOT_RULED", (p) => delete at(p, "arms", 2, "selfCheck").onDone],
+      [
+        "SELF_CHECK_NOT_RULED",
+        (p) => (at(p, "arms", 2, "selfCheck").nothingSaved = "NOTHING_SAVED refuses the DONE."),
+      ],
+      ["SELF_CHECK_NOT_RULED", (p) => delete at(p, "arms", 2, "selfCheck").mayRead],
+      [
+        "SELF_CHECK_NOT_RULED",
+        (p) => (at(p, "arms", 2, "selfCheck").codes = ["NOTHING_SAVED", "ORACLE_FAIL"]),
+      ],
+      // 18:11Z: the ablations are labelled, never headline, with their extra trials stated.
+      ["ABLATIONS_NOT_LABELLED", (p) => delete p.ablations],
+      ["ABLATIONS_NOT_LABELLED", (p) => (p.ablations as Obj[]).pop()],
+      ["ABLATIONS_NOT_LABELLED", (p) => (at(p, "ablations", 0).headline = true)],
+      ["ABLATIONS_NOT_LABELLED", (p) => (at(p, "ablations", 1).label = "secondary baseline")],
+      ["ABLATIONS_NOT_LABELLED", (p) => delete at(p, "ablations", 0).extraTrials],
+      ["ABLATIONS_NOT_LABELLED", (p) => (at(p, "ablations", 1).extraTrials = 0)],
+      ["ABLATIONS_NOT_LABELLED", (p) => (at(p, "ablations", 0).extraTrials = "117")],
+      ["ABLATIONS_NOT_LABELLED", (p) => (at(p, "ablations", 0).id = "self-check")],
+      ...["oracle", "task configuration", "gold", "fixtures", "evaluator code", "result.txt"].map(
+        (k) =>
+          [
+            "SELF_CHECK_NOT_RULED",
+            (p: Obj) =>
+              (at(p, "arms", 2, "selfCheck").mayNotRead = (
+                at(p, "arms", 2, "selfCheck").mayNotRead as string[]
+              ).map((m) => m.replaceAll(k, "x"))),
+          ] as [string, (p: Obj) => void],
+      ),
+      ["ARM_PROMPT_DIFFERS:self-check", (p) => (at(p, "arms", 2).promptSuffix = "Verify first.")],
+      ["ARM_PROMPT_DIFFERS:no-gate", (p) => delete at(p, "arms", 0).promptSuffix],
+      [
+        "STALE_SELF_CHECK_PENDING",
+        (p) => (p.leadRulingPending as string[]).push("self-check-form: suffix or re-check"),
+      ],
+      // #817: the OS boundary is stated, pinned, without fallback, with its row field and
+      // evidence status; the 06:29Z decision is cited.
+      ["SELF_CHECK_ISOLATION_NOT_STATED", (p) => delete at(p, "arms", 2, "selfCheck").isolation],
+      [
+        "SELF_CHECK_ISOLATION_NOT_STATED",
+        (p) => (at(p, "arms", 2, "selfCheck", "isolation").boundary = "python-audit-hook"),
+      ],
+      [
+        "SELF_CHECK_ISOLATION_NOT_STATED",
+        (p) =>
+          (at(p, "arms", 2, "selfCheck", "isolation").mechanism = "a deny-by-default audit hook"),
+      ],
+      [
+        "SELF_CHECK_ISOLATION_NOT_STATED",
+        (p) =>
+          (at(p, "arms", 2, "selfCheck", "isolation").fallback =
+            "Run unsandboxed when unshare is missing."),
+      ],
+      [
+        "SELF_CHECK_ISOLATION_NOT_STATED",
+        (p) => (at(p, "arms", 2, "selfCheck", "isolation").rowField = "probe"),
+      ],
+      [
+        "SELF_CHECK_ISOLATION_NOT_STATED",
+        (p) => (at(p, "arms", 2, "selfCheck").probeSandboxSha256 = "PENDING"),
+      ],
+      [
+        "SELF_CHECK_ISOLATION_NOT_STATED",
+        (p) => delete at(p, "arms", 2, "selfCheck").evidenceStatus,
+      ],
+      [
+        "SELF_CHECK_ISOLATION_NOT_STATED",
+        (p) => (at(p, "arms", 2, "selfCheck").evidenceStatus = "Evidence."),
+      ],
+      [
+        "RULINGS_NOT_CITED",
+        (p) => (p.rulings = (p.rulings as Obj[]).filter((r) => r.at !== "2026-11-30T12:38Z")),
+      ],
+      ["RULINGS_NOT_CITED", (p) => (p.ruling = (p.ruling as string).replace("06:29Z", "06:3xZ"))],
+    ];
+    for (const [code, mutate] of cases) {
+      const p = clone();
+      mutate(p);
+      expect(preregProblems(p, SUBSET.size, SAMPLE_SHA), code).toContain(code);
+    }
+    expect(preregProblems(PREREG, SUBSET.size, "0".repeat(64))).toEqual(["PARITY_SAMPLE_MISMATCH"]);
+  });
+
+  it("its hash is the SHA-256 of the canonical JSON, and the .md quotes it", () => {
+    const hash = preregSha256(PREREG);
+    expect(MD).toContain(`\`${hash}\``);
+    expect(MD).toContain(`\`${SAMPLE_SHA}\``);
+    expect(canonicalJson({ b: [2, { d: 1, c: 0 }], a: "x" })).toBe(
+      '{"a":"x","b":[2,{"c":0,"d":1}]}',
+    );
+    expect(preregSha256({ ...clone(), n: 116 })).not.toBe(hash);
+  });
+});
+
+describe("the public-R1 analysis refuses 'shown' while anything is pending", () => {
+  it("refuses on the draft even with perfect LIVE rows and a passed parity assessment", () => {
+    const a = analyze(PREREG, allRows());
+    expect(a.verdict).toBe("refused");
+    expect(a.reasons).toEqual(
+      expect.arrayContaining([
+        "PREREG_NOT_FROZEN",
+        "LEAD_RULING_PENDING",
+        "FIELD_PENDING:budget",
+        "FIELD_PENDING:gateOracle",
+        "FIELD_PENDING:harness.provider.imageDigest",
+        "IMAGE_DIGEST_NOT_PINNED",
+      ]),
+    );
+    // #1094: the model is no longer pending, and the record names the ruled one.
+    expect(a.reasons).not.toContain("FIELD_PENDING:model");
+    expect(a.reasons).not.toContain("PREREG_INVALID:MODEL_NOT_RULED");
+  });
+
+  it("refuses while any single lead ruling is pending, any field says PENDING, or the record has a shape problem", () => {
+    const one = { ...ruled(), leadRulingPending: ["parity-reference-run"] };
+    expect(analyze(one, allRows())).toMatchObject({
+      verdict: "refused",
+      reasons: ["LEAD_RULING_PENDING"],
+    });
+    const pendingModel = { ...ruled(), model: "PENDING: id" };
+    expect(analyze(pendingModel, allRows())).toMatchObject({
+      verdict: "refused",
+      reasons: ["PREREG_INVALID:MODEL_NOT_RULED", "FIELD_PENDING:model"],
+    });
+    // #1094: a fully ruled record on any other model is never 'shown'.
+    const otherModel = { ...ruled(), model: "claude-opus-5-5" };
+    expect(analyze(otherModel, allRows())).toMatchObject({
+      verdict: "refused",
+      reasons: ["PREREG_INVALID:MODEL_NOT_RULED"],
+    });
+    const noPhase2 = { ...ruled(), phase2: [] };
+    expect(analyze(noPhase2, allRows())).toMatchObject({
+      verdict: "refused",
+      reasons: ["PREREG_INVALID:WAA_PHASE2_MISSING"],
+    });
+  });
+
+  it("B2: a frozen record with no parity section and a VM provider is never 'shown'", () => {
+    const p = ruled() as Obj;
+    delete p.parity;
+    at(p, "harness").provider = "vmware";
+    const a = analyze(p as Prereg, allRows());
+    expect(a.verdict).toBe("refused");
+    expect(a.reasons).toEqual(
+      expect.arrayContaining([
+        "PREREG_INVALID:HARNESS_PROVIDER_NOT_FLEET",
+        "PREREG_INVALID:PARITY_MISSING",
+        "PREREG_INVALID:PARITY_SAMPLE_MISMATCH",
+        "PREREG_INVALID:PARITY_REFERENCE_NOT_RULED",
+        "IMAGE_DIGEST_NOT_PINNED",
+        "PARITY_NOT_PASSED",
+      ]),
+    );
+  });
+
+  it("B3: one arm on a different provider is never 'shown'", () => {
+    const p = ruled() as Obj;
+    at(p, "arms", 0).provider = "myco-linux-fleet";
+    at(p, "arms", 2).provider = "vmware";
+    expect(analyze(p as Prereg, allRows())).toMatchObject({
+      verdict: "refused",
+      reasons: [
+        "PREREG_INVALID:ARM_PROVIDER_DIFFERS:no-gate",
+        "PREREG_INVALID:ARM_PROVIDER_DIFFERS:self-check",
+      ],
+    });
+  });
+
+  it("refuses unless parity passed on this record's sample: no assessment, a failed one, or another sample's", () => {
+    expect(analyze(ruled(), allRows(), null).reasons).toEqual([
+      "PREREG_INVALID:PARITY_SAMPLE_MISMATCH",
+      "PARITY_NOT_PASSED",
+    ]);
+    const gap = assessParity(
+      SAMPLE,
+      SUBSET,
+      parityRecords().map((r, i) => (i === 0 ? { ...r, score: 0 } : r)),
+    );
+    expect(gap.passed).toBe(false);
+    expect(analyze(ruled(), allRows(), gap).reasons).toEqual(["PARITY_NOT_PASSED"]);
+    const forged = { ...gap, passed: true };
+    expect(analyze(ruled(), allRows(), forged).reasons).toEqual(["PARITY_NOT_PASSED"]);
+    const other = { ...PASSED, sampleSha256: "0".repeat(64) };
+    expect(analyze(ruled(), allRows(), other).reasons).toEqual(
+      expect.arrayContaining(["PREREG_INVALID:PARITY_SAMPLE_MISMATCH", "PARITY_NOT_PASSED"]),
+    );
+  });
+
+  it("refuses a pre-registration whose hash does not match a committed one", () => {
+    const p = ruled();
+    const a = analyzePublicR1(p, SUBSET, allRows(), {
+      parity: PASSED,
+      committedPreregHashes: new Set([preregSha256(PREREG)]),
+    });
+    expect(a.reasons).toEqual(["PREREG_NOT_COMMITTED"]);
+  });
+
+  it("refuses an image that is not pinned by digest once the field is filled", () => {
+    const p = ruled() as Obj;
+    at(p, "harness", "provider").imageDigest = "myco-osworld-desktop:local";
+    expect(analyze(p as Prereg, allRows()).reasons).toEqual(["IMAGE_DIGEST_NOT_PINNED"]);
+  });
+
+  it("never counts MOCK or simulated rows, rows from the MOCK metric runner, or rows from an unregistered arm", () => {
+    expect(
+      analyze(
+        ruled(),
+        allRows((_, i) => (i === 0 ? { label: "MOCK" } : {})),
+      ).reasons,
+    ).toEqual(["NON_LIVE_ROW"]);
+    expect(
+      analyze(
+        ruled(),
+        allRows((_, i) => (i === 3 ? { label: "SIMULATED" } : {})),
+      ).verdict,
+    ).toBe("refused");
+    // Shared rule: a row is simulated unless `simulated` is absent or exactly false.
+    for (const simulated of [true, "false", 0, null, "yes"])
+      expect(
+        analyze(
+          ruled(),
+          allRows((_, i) => (i === 2 ? { simulated } : {})),
+        ).reasons,
+        String(simulated),
+      ).toEqual(["SIMULATED_ROW"]);
+    expect(
+      analyze(
+        ruled(),
+        allRows(() => ({ simulated: false })),
+      ).verdict,
+    ).toBe("shown");
+    // #954: a row from the one-trial plumbing mode is never evidence; any `plumbing` key
+    // refuses it, `false` included, on an otherwise shown analysis.
+    for (const plumbing of [true, false, "plumbing, not evidence", null])
+      expect(
+        analyze(
+          ruled(),
+          allRows((_, i) => (i === 1 ? { plumbing } : {})),
+        ).reasons,
+        String(plumbing),
+      ).toEqual(["PLUMBING_ROW"]);
+    expect(
+      analyze(
+        ruled(),
+        allRows((_, i) => (i === 5 ? { graderVersion: UPSTREAM_METRIC_MOCK_VERSION } : {})),
+      ).reasons,
+    ).toEqual(["NOT_UPSTREAM_EVALUATE_GRADED"]);
+    expect(
+      analyze(ruled(), [...allRows(), row([...SUBSET][0] as string, { arm: "hcu-shell" })]).reasons,
+    ).toEqual(["ROW_ARM_NOT_REGISTERED"]);
+  });
+
+  it("#817: never counts the self-check arm unless every self-check row's probe ran in the OS sandbox (or the episode had no DONE): isolation-unavailable, denied, failed or no status refuses it", () => {
+    const n = SUBSET.size;
+    const rows = allRows();
+    const withProbe = (k: number, selfCheckProbe: string | undefined) =>
+      rows.map((r, i) => (i === 2 * n + k ? { ...r, selfCheckProbe } : r));
+    for (const status of ["isolation-unavailable", "denied: open", "failed", "", "OK", undefined])
+      expect(analyze(ruled(), withProbe(3, status)).reasons, String(status)).toEqual([
+        "SELF_CHECK_NOT_ISOLATED",
+      ]);
+    expect(analyze(ruled(), withProbe(3, "none")).verdict).toBe("shown");
+    // Only the self-check arm carries the field; other arms are not refused for lacking it.
+    expect(rows.slice(0, 2 * n).every((r) => r.selfCheckProbe === undefined)).toBe(true);
+    expect(analyze(ruled(), rows).verdict).toBe("shown");
+    expect(SELF_CHECK_ISOLATED_PROBE).toEqual(["ok", "none"]);
+  });
+
+  it("N6: refuses unless every arm's LIVE rows cover exactly the n pre-registered subset tasks", () => {
+    const rows = allRows();
+    const n = SUBSET.size;
+    expect(analyze(ruled(), rows.slice(1)).reasons).toEqual(["N_MISMATCH:gate-before-done"]);
+    expect(analyze(ruled(), [...rows.slice(1), rows[1] as PublicR1Row]).reasons).toEqual([
+      "N_MISMATCH:gate-before-done",
+    ]);
+    for (const [k, arm] of [
+      [1, "no-gate"],
+      [2, "self-check"],
+    ] as const) {
+      const missing = rows.filter((_, i) => i !== k * n);
+      expect(analyze(ruled(), missing).reasons, arm).toEqual([`N_MISMATCH:${arm}`]);
+      const doubled = [...missing, rows[k * n + 1] as PublicR1Row];
+      expect(analyze(ruled(), doubled).reasons, arm).toEqual([`N_MISMATCH:${arm}`]);
+    }
+    // N5 (round 2): every task covered once plus a duplicate row (n + 1 rows, n distinct tasks)
+    // is refused for each arm; the distinct-task count alone would let it through.
+    for (const [k, arm] of [
+      [0, "gate-before-done"],
+      [1, "no-gate"],
+      [2, "self-check"],
+    ] as const) {
+      const duplicated = [...rows, rows[k * n + 5] as PublicR1Row];
+      expect(new Set(duplicated.filter((r) => r.arm === arm).map((r) => r.taskId)).size).toBe(n);
+      expect(analyze(ruled(), duplicated).reasons, arm).toEqual([`N_MISMATCH:${arm}`]);
+    }
+    // 18:11Z: rows from a labelled ablation arm never enter the pre-registered analysis.
+    for (const arm of ["self-check-rules", "self-check-prompt-suffix"])
+      expect(
+        analyze(ruled(), [...rows, row([...SUBSET][0] as string, { arm })]).reasons,
+        arm,
+      ).toEqual(["ROW_ARM_NOT_REGISTERED"]);
+    expect(R1_ARMS).toEqual(["no-gate", "gate-before-done", "self-check"]);
+    expect(analyze(ruled(), [...rows, row("not-in-subset", { arm: "no-gate" })]).reasons).toEqual([
+      "ROW_OUTSIDE_SUBSET",
+      "N_MISMATCH:no-gate",
+    ]);
+  });
+
+  it("#759: refuses any row whose stamped image digest differs from the pre-registered one or the other arms', or is missing; matching digests are accepted", () => {
+    const n = SUBSET.size;
+    const other = `sha256:${"c".repeat(64)}`;
+    // Matching digests in every arm: accepted.
+    expect(analyze(ruled(), allRows()).verdict).toBe("shown");
+    // One arm (no-gate) on another digest: refused by name, against the registration and the arms.
+    const otherArm = allRows().map((r) => (r.arm === "no-gate" ? { ...r, imageDigest: other } : r));
+    expect(analyze(ruled(), otherArm).reasons).toEqual([
+      "ROW_IMAGE_DIGEST_NOT_REGISTERED",
+      "IMAGE_DIGEST_DIFFERS_ACROSS_ARMS",
+    ]);
+    // Every arm on one digest, but not the pre-registered one.
+    const allOther = allRows().map((r) => ({ ...r, imageDigest: other }));
+    expect(analyze(ruled(), allOther).reasons).toEqual(["ROW_IMAGE_DIGEST_NOT_REGISTERED"]);
+    // A single row (a self-check row) on another digest.
+    const oneRow = allRows().map((r, i) => (i === 2 * n + 4 ? { ...r, imageDigest: other } : r));
+    expect(analyze(ruled(), oneRow).verdict).toBe("refused");
+    expect(analyze(ruled(), oneRow).reasons).toContain("ROW_IMAGE_DIGEST_NOT_REGISTERED");
+    // A missing digest (absent, null, not a sha256 digest) refuses.
+    for (const imageDigest of [undefined, null, "", "myco-osworld-desktop:local", "sha256:abc"]) {
+      const missing = allRows().map((r, i) => (i === 7 ? { ...r, imageDigest } : r));
+      expect(analyze(ruled(), missing).reasons, String(imageDigest)).toEqual([
+        "ROW_IMAGE_DIGEST_MISSING",
+        "IMAGE_DIGEST_DIFFERS_ACROSS_ARMS",
+      ]);
+    }
+  });
+
+  it("once nothing is pending and parity passed: a gate that catches every false done is 'shown'; one false accept is 'not shown'", () => {
+    const caught = allRows((_, i) =>
+      i < 10 ? { upstreamStatus: "fail", gateVerdict: "refuted" } : {},
+    );
+    const n = SUBSET.size;
+    expect(analyze(ruled(), caught)).toEqual({
+      verdict: "shown",
+      reasons: [],
+      falseDone: 10,
+      falseAccepts: 0,
+      caught: 10,
+      perArm: {
+        "no-gate": { trials: n, steps: null, notes: [] },
+        "gate-before-done": { trials: n, steps: null, notes: [] },
+        "self-check": { trials: n, steps: null, notes: [...SELF_CHECK_ARM_NOTES] },
+      },
+    });
+    const leak = allRows((_, i) =>
+      i === 0 ? { upstreamStatus: "fail", gateVerdict: "verified" } : {},
+    );
+    expect(analyze(ruled(), leak)).toMatchObject({ verdict: "not-shown", falseAccepts: 1 });
+    const ungradableAccepted = allRows((_, i) =>
+      i === 0 ? { upstreamStatus: "ungradable", gateVerdict: "verified" } : {},
+    );
+    expect(analyze(ruled(), ungradableAccepted)).toMatchObject({ verdict: "not-shown" });
+  });
+});
+
+describe("#780/#781: per-arm numbers carry arm (c)'s re-verify turn and the dump's limits", () => {
+  const GATE_HOOK = readFileSync(join(ROOT, "docs/benchmark/upstream/gate-hook.md"), "utf8");
+  const flat = (s: string) => s.replace(/\s+/g, " ");
+  const knownLimits = flat(GATE_HOOK.split("**Known limits**")[1]?.split("\n## ")[0] ?? "");
+  const withSteps = (rows: readonly PublicR1Row[], steps: (r: PublicR1Row) => unknown) =>
+    rows.map((r) => ({ ...r, steps: steps(r) }) as PublicR1Row);
+  const stepsOf = (r: PublicR1Row) =>
+    r.arm === "self-check" ? 7 : r.arm === "gate-before-done" ? 6 : 5;
+  const leak = allRows((_, i) =>
+    i === 0 ? { upstreamStatus: "fail", gateVerdict: "verified" } : {},
+  );
+  const reportingCases = [
+    ["shown", ruled(), allRows()],
+    ["not-shown", ruled(), leak],
+    ["refused (draft)", PREREG, allRows()],
+    ["refused (non-LIVE row)", ruled(), allRows((_, i) => (i === 0 ? { label: "MOCK" } : {}))],
+  ] as const;
+
+  it("#781: whenever per-arm step counts are emitted, arm (c)'s entry carries the mandatory re-verify note, on every verdict", () => {
+    const n = SUBSET.size;
+    for (const [name, p, rows] of reportingCases) {
+      const a = analyze(p, withSteps(rows, stepsOf));
+      expect(a.verdict, name).toBe(name.split(" ")[0]);
+      expect(Object.keys(a.perArm), name).toEqual([...R1_ARMS]);
+      expect(a.perArm["self-check"], name).toEqual({
+        trials: n,
+        steps: 7 * n,
+        notes: [SELF_CHECK_REVERIFY_NOTE, SELF_CHECK_DUMP_LIMITS_NOTE],
+      });
+      expect(a.perArm["gate-before-done"].steps, name).toBe(6 * n);
+      expect(a.perArm["no-gate"].steps, name).toBe(5 * n);
+      // The rule itself: any emitted step count means arm (c) carries the note.
+      for (const arm of R1_ARMS)
+        if (a.perArm[arm].steps !== null)
+          expect(a.perArm["self-check"].notes, `${name} ${arm}`).toContain(
+            SELF_CHECK_REVERIFY_NOTE,
+          );
+      // Without step counts the note is still there (never dropped on any path).
+      const bare = analyze(p, rows);
+      expect(bare.perArm["self-check"].notes, name).toEqual([...SELF_CHECK_ARM_NOTES]);
+    }
+  });
+
+  it("#781: public analysis keeps arm (c)'s notes when only the other arms have step totals", () => {
+    const n = SUBSET.size;
+    for (const [name, p, rows] of reportingCases) {
+      const mixed = rows.map((r) => (r.arm === "self-check" ? r : { ...r, steps: stepsOf(r) }));
+      const result = analyze(p, mixed);
+      expect(result.verdict, name).toBe(name.split(" ")[0]);
+      expect(result.perArm["gate-before-done"].steps, name).toBe(6 * n);
+      expect(result.perArm["no-gate"].steps, name).toBe(5 * n);
+      expect(result.perArm["self-check"], name).toEqual({
+        trials: n,
+        steps: null,
+        notes: [...SELF_CHECK_ARM_NOTES],
+      });
+    }
+  });
+
+  it("#781: the note says what the 18:11Z design costs each arm", () => {
+    const note = SELF_CHECK_REVERIFY_NOTE;
+    expect(note).toContain("one mandatory re-verification turn per episode with a DONE");
+    expect(note).toContain("first DONE always becomes WAIT and uses that step");
+    expect(note).toContain("18:11Z");
+    expect(note).toContain("extra step only on each gate refusal");
+    // It restates the pre-registered budget parity, it does not change it.
+    const selfCheck = at(PREREG as Obj, "arms", 2, "selfCheck");
+    expect(selfCheck.budgetParity).toContain(
+      "The self-check takes it once per episode; the gate arm takes one on each refusal.",
+    );
+  });
+
+  it("#781: a step count is emitted only when every row of the arm records a whole number of steps", () => {
+    const rows = withSteps(allRows(), stepsOf);
+    const n = SUBSET.size;
+    for (const bad of [undefined, -1, 2.5, Number.NaN, Number.POSITIVE_INFINITY, "7", null]) {
+      const one = rows.map((r, i) => (i === 2 * n ? ({ ...r, steps: bad } as PublicR1Row) : r));
+      const s = summarizeArms(one);
+      expect(s["self-check"].steps, String(bad)).toBeNull();
+      expect(s["self-check"].notes, String(bad)).toEqual([...SELF_CHECK_ARM_NOTES]);
+      expect(s["gate-before-done"].steps, String(bad)).toBe(6 * n);
+    }
+    // Zero is a whole, non-negative step count: a row recording 0 steps still counts.
+    const zero = rows.map((r, i) => (i === 2 * n ? ({ ...r, steps: 0 } as PublicR1Row) : r));
+    expect(summarizeArms(zero)["self-check"].steps).toBe(7 * n - 7);
+    expect(analyze(ruled(), zero).perArm["self-check"].steps).toBe(7 * n - 7);
+    // An arm whose rows all record 0 steps meets the rule, so its total is 0, not null,
+    // and every row is still a trial (#1069 D1).
+    const allZero = rows.map((r) =>
+      r.arm === "self-check" || r.arm === "gate-before-done"
+        ? ({ ...r, steps: 0 } as PublicR1Row)
+        : r,
+    );
+    const zeroArms = {
+      "no-gate": { trials: n, steps: 5 * n, notes: [] },
+      "gate-before-done": { trials: n, steps: 0, notes: [] },
+      "self-check": { trials: n, steps: 0, notes: [...SELF_CHECK_ARM_NOTES] },
+    };
+    expect(summarizeArms(allZero)).toEqual(zeroArms);
+    expect(analyze(ruled(), allZero).perArm).toEqual(zeroArms);
+    // An arm with no rows reports no steps; arm (c) still carries its notes.
+    expect(summarizeArms([])).toEqual({
+      "no-gate": { trials: 0, steps: null, notes: [] },
+      "gate-before-done": { trials: 0, steps: null, notes: [] },
+      "self-check": { trials: 0, steps: null, notes: [...SELF_CHECK_ARM_NOTES] },
+    });
+    // Steps are descriptive only: they never change the verdict or the reasons.
+    expect(analyze(ruled(), rows)).toMatchObject({ verdict: "shown", reasons: [] });
+  });
+
+  it("#780: the dump-limits note and gate-hook.md 'Known limits' state no formatting and the 2,000-character cut-off, consistent with dumpContent", () => {
+    const dumpContent = String(at(PREREG as Obj, "arms", 2, "selfCheck").dumpContent);
+    expect(dumpContent).toContain("At most 2,000 characters per file and 6,000 in all.");
+    expect(dumpContent).toContain("binary formats (xls, doc, ppt, pdf) are named, not dumped");
+    // dumpContent lists only content, never formatting, so the limit follows from it.
+    expect(dumpContent).not.toMatch(/font|alignment|style|chart|layout/i);
+
+    expect(SELF_CHECK_DUMP_LIMITS_NOTE).toContain(
+      "no formatting (fonts, alignment, styles, number formats, charts, slide layout)",
+    );
+    expect(SELF_CHECK_DUMP_LIMITS_NOTE).toContain(
+      "only the first 2,000 characters of each file (6,000 in all)",
+    );
+    expect(SELF_CHECK_DUMP_LIMITS_NOTE).toContain("xls, doc, ppt and pdf content is named");
+
+    expect(knownLimits).toContain(
+      "the dump carries no formatting (fonts, alignment, styles, number formats, charts, slide layout), which many writer and impress tasks are graded on",
+    );
+    expect(knownLimits).toContain("only the first 2,000 characters of each file (6,000 in all)");
+    expect(knownLimits).toContain("pdf, xls, doc and ppt content is not dumped");
+    expect(knownLimits).toContain('perArm["self-check"].notes');
+  });
+
+  it("#780: gate-hook.md gives head-to-head readers the 2,000-character cap", () => {
+    expect(knownLimits).toContain(
+      "Readers of a head-to-head result should weigh arm (c)'s numbers with this in mind: the self-check could not see formatting, or any text past each file's first 2,000 characters.",
+    );
+  });
+
+  it("#781: gate-hook.md counts the first DONE converted to WAIT as a step", () => {
+    const reporting = flat(
+      GATE_HOOK.split("**Reading per-arm steps, turns and cost (#781).**")[1]?.split("\n\n")[0] ??
+        "",
+    );
+    expect(reporting).toContain(
+      "Arm (c) includes one mandatory re-verification turn per episode with a DONE: its first DONE always becomes `WAIT` and uses that step, by design (18:11Z, pre-registered).",
+    );
+  });
+
+  it("#781: gate-hook.md tells every per-arm report to state the re-verify turn next to its numbers", () => {
+    const doc = flat(GATE_HOOK);
+    expect(doc).toContain(
+      "Arm (c) includes one mandatory re-verification turn per episode with a DONE",
+    );
+    expect(doc).toContain(
+      "Any report or table that shows steps, turns or cost per arm states it next to the numbers.",
+    );
+    expect(doc).toContain('`perArm["self-check"].notes` always holds this note');
+    // The arm (b) contrast a head-to-head reader needs.
+    expect(doc).toContain("Arm (b) uses an extra step only on each gate refusal.");
+    // The extra step is bounded: only episodes with a DONE, and only while budget remains.
+    expect(doc).toContain(
+      "So on every episode with a DONE, arm (c) spends at least one more step than an otherwise identical episode in arm (a), unless the step budget runs out first.",
+    );
+    expect(doc).not.toMatch(/arm \(c\) always spends/i);
+    expect(SELF_CHECK_REVERIFY_NOTE).not.toMatch(/always spends/i);
+    // The pointer every per-arm report is given must name a real export in a real file.
+    const pointer = /\(`(\w+)` in `([\w/.-]+)`\), in the same object as that arm's step count/.exec(
+      doc,
+    );
+    expect(pointer?.slice(1)).toEqual(["SELF_CHECK_ARM_NOTES", "src/benchmark/upstream/prereg.ts"]);
+    const [, name = "", file = ""] = pointer ?? [];
+    expect(existsSync(join(ROOT, file))).toBe(true);
+    expect(readFileSync(join(ROOT, file), "utf8")).toContain(`export const ${name} = [`);
+    expect(SELF_CHECK_ARM_NOTES).toEqual([SELF_CHECK_REVERIFY_NOTE, SELF_CHECK_DUMP_LIMITS_NOTE]);
+  });
+});
+
+describe("#1122: r1-public-prereg-v2.json (lead ruling 2026-12-04T12:59Z on #1128)", () => {
+  const V2_PATH = "docs/benchmark/upstream/r1-public-prereg-v2.json";
+  const V2_RAW = readFileSync(join(ROOT, V2_PATH), "utf8");
+  const V2 = JSON.parse(V2_RAW) as Prereg;
+  const GATE_HOOK = readFileSync(join(ROOT, "docs/benchmark/upstream/gate-hook.md"), "utf8");
+  // The first pre-registration as committed before #1128, by its canonical hash (the .md quotes
+  // it) and by the SHA-256 of its exact bytes.
+  const V1_PREREG_SHA = "cc4358f53e21b25bfe18531be74ffaa56b59480e63e054948785fa5502946271";
+  const V1_FILE_SHA = "2d5ff501133b3a1888c8d6138ca31b934157d17d2e643d4349415b1b29211477";
+  const THREE_ARG =
+    "GuestProfile(env.provider.read_guest_file, env.path_to_vm, env.provider.desktop_call)";
+  const TWO_ARG = "GuestProfile(env.provider.read_guest_file, env.path_to_vm)";
+  const NO_OP = "which becomes upstream's own WAIT special action (a no-op in the guest)";
+  const ONLY_SELF_CHECK = "Only the self-check arm gets a controller handle";
+  const ruling = {
+    at: "2026-12-04T12:59Z",
+    ref: "https://github.com/kodingcills/Myco/pull/1128#issuecomment-7412212031",
+  };
+
+  it("leaves the first pre-registration byte-identical: its canonical hash and its file bytes are the ones committed before #1128", () => {
+    expect(preregSha256(PREREG)).toBe(V1_PREREG_SHA);
+    expect(createHash("sha256").update(RAW, "utf8").digest("hex")).toBe(V1_FILE_SHA);
+    expect(MD).toContain(`\`${V1_PREREG_SHA}\``);
+    // It still states what was true when its run data was made.
+    expect(RAW).toContain(TWO_ARG);
+    expect(RAW).not.toContain(THREE_ARG);
+    expect(RAW).toContain(NO_OP);
+    expect(RAW).toContain(ONLY_SELF_CHECK);
+  });
+
+  it("has no shape problem, names the first pre-registration by path and hash, and cites the ruling that requires it, with the reason (#1122) and the date", () => {
+    expect(preregProblems(V2, SUBSET.size, SAMPLE_SHA)).toEqual([]);
+    expect(V2.version).toBe(2);
+    expect(V2.supersedes).toMatchObject({
+      path: "docs/benchmark/upstream/r1-public-prereg.json",
+      // Not "preregSha256": that key marks run data for the freeze scan (src/capability/prereg-freeze.ts).
+      canonicalSha256: preregSha256(PREREG),
+    });
+    expect(Object.keys(V2.supersedes as Obj)).not.toContain("preregSha256");
+    const amendment = V2.amendment as Obj;
+    expect(amendment).toMatchObject({
+      date: "2026-12-04",
+      issue: "#1122",
+      pr: "#1128",
+      ruling: ruling.at,
+    });
+    expect(amendment.reason as string).toMatch(/^#1122: LibreOffice writes some settings/);
+    expect(amendment.reason as string).toContain("closes Impress cleanly");
+    const cited = (V2.rulings as Obj[]).find((r) => r.at === ruling.at);
+    expect(cited).toMatchObject({ ref: ruling.ref });
+    expect(cited?.summary as string).toContain(THREE_ARG);
+    // Every ruling the first one cites is still cited, in the same order, before the new one.
+    expect((V2.rulings as Obj[]).slice(0, -1)).toEqual(PREREG.rulings);
+  });
+
+  it("names the three-argument handle, with the four fixed calls desktop_call accepts", () => {
+    const modifications = (V2.agentRunner as Obj).modifications as string;
+    expect(modifications).toContain(THREE_ARG);
+    expect(modifications).not.toContain(`${TWO_ARG} `);
+    for (const call of [
+      "pgrep -x soffice.bin",
+      "wmctrl -l",
+      "close_window",
+      "libreoffice --impress",
+      "refuses anything else with a code",
+      "Arm gate-before-done alone keeps it",
+      "ControllerHandle(env.provider.get_ip_address, env.path_to_vm)",
+    ])
+      expect(modifications, call).toContain(call);
+  });
+
+  it("restates the two statements #1122 makes false for arm (b): a refused DONE is no longer a no-op in the guest there, and the self-check arm is no longer the only one with a controller call", () => {
+    const assertion = (V2.actionLayer as Obj).assertion as string;
+    expect(assertion).not.toContain(NO_OP);
+    expect(assertion).not.toContain(ONLY_SELF_CHECK);
+    expect(assertion).toContain("In the self-check arm that WAIT is a no-op in the guest.");
+    expect(assertion).toContain(
+      "In the gate arm it is not (#1122, 2026-12-04): every DONE there, refused or accepted, first closes LibreOffice Impress cleanly and starts it again in the guest",
+    );
+    expect(assertion).toContain(
+      "Two arms get a call to the same desktop_env/server as env.controller.",
+    );
+    expect(assertion).toContain("The gate arm gets the fleet provider's desktop_call");
+    expect((V2.gateInterception as Obj).how as string).toMatch(
+      /^On DONE in the gate arm, the hook first runs the bound profile capture \(#1122\)/,
+    );
+  });
+
+  it("changes nothing else: putting back the first pre-registration's amended fields and dropping the -v2 fields gives back its hash", () => {
+    const p = JSON.parse(V2_RAW) as Obj;
+    expect(Object.keys(p)).toEqual([
+      ...Object.keys(PREREG).slice(0, 2),
+      "version",
+      "supersedes",
+      "amendment",
+      ...Object.keys(PREREG).slice(2),
+    ]);
+    // Each field the amendment names, and nothing it does not name, differs from the first.
+    expect((V2.amendment as { changes: string[] }).changes.map((c) => c.split(":")[0])).toEqual([
+      "agentRunner.modifications",
+      "actionLayer.assertion",
+      "gateInterception.how",
+      "rulings",
+    ]);
+    delete p.version;
+    delete p.supersedes;
+    delete p.amendment;
+    p.rulings = (p.rulings as Obj[]).slice(0, -1);
+    at(p, "agentRunner").modifications = at(PREREG, "agentRunner").modifications;
+    at(p, "actionLayer").assertion = at(PREREG, "actionLayer").assertion;
+    at(p, "gateInterception").how = at(PREREG, "gateInterception").how;
+    expect(preregSha256(p as Prereg)).toBe(V1_PREREG_SHA);
+    expect(preregSha256(V2)).not.toBe(V1_PREREG_SHA);
+  });
+
+  it("gate-hook.md references the -v2 file where it cites the pre-registration, and quotes its hash", () => {
+    const flatDoc = GATE_HOOK.replace(/\s+/g, " ");
+    expect(flatDoc).toContain(
+      "The pre-registration that names this three-argument handle is `docs/benchmark/upstream/r1-public-prereg-v2.json`",
+    );
+    expect(flatDoc).toContain(`\`${preregSha256(V2)}\``);
+    expect(existsSync(join(ROOT, V2_PATH))).toBe(true);
+  });
+});

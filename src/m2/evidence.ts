@@ -70,6 +70,7 @@ import {
   type BenchmarkArmRow,
   type CheckResult,
   checkBenchmark,
+  checkpointsOnError,
   correctionsOnError,
   experimentRowsError,
   plumbingRowsError,
@@ -680,6 +681,9 @@ export function checkPack(input: PackInput, options: PackCheckOptions = {}): Pac
     // pack (#547 round 1, D1).
     const experimental = experimentRowsError(armRows);
     if (experimental !== null) errors.push(experimental);
+    // #588: a checkpoint-on trial is never evidence for any row of any pack.
+    const checkpointed = checkpointsOnError(armRows);
+    if (checkpointed !== null) errors.push(checkpointed);
     if (gatedRows.length > 0 && (isR1 || unreg > 0 || (split ?? 0) > 0)) {
       const binding = bindToTaskSet(gatedRows, { exactMultiset: isR1 });
       errors.push(...binding.errors.map((e) => (isR1 ? `R1 task set: ${e}` : `task set: ${e}`)));

@@ -125,6 +125,8 @@ const ROUTES = [
   "/frames/run-a/0",
   // Replay B2 (spec #589 §2.8, RS-13): the route list gains /timeline; extended, never relaxed.
   "/timeline/run-a",
+  // Replay B5 (spec #589 §2.8, RS-13): and /clip; extended, never relaxed.
+  "/clip/run-a/0/1.gif",
   "/nope",
 ];
 const NON_GET = ["POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS", "TRACE", "PROPFIND", "MKCOL"];
@@ -296,6 +298,41 @@ describe("watch: path traversal on the frame route", () => {
       expect(r.body.includes(MARKER), path).toBe(false);
       expect(r.body.toString("utf8"), path).not.toMatch(/decisions|frameCount|runId/);
     }
+    // Replay B5 (RS-13): the same corpus against /clip. It takes a listed run id and two decimal
+    // ordinals, so every form is refused and none renders a clip.
+    const clipAttacks = [
+      "/clip/../secret.png/0/1.gif",
+      "/clip/run-a/../../secret.png",
+      "/clip/run-a/../../../../etc/passwd",
+      "/clip/%2e%2e/0/1.gif",
+      "/clip/run-a%2f..%2fsecret.png/0/1.gif",
+      "/clip/..%2f..%2fsecret.png/0/1.gif",
+      "/clip/run-a/0/../2/1.gif",
+      "/clip/run-a\\..\\secret.png/0/1.gif",
+      "/clip/./run-a/0/1.gif",
+      "//clip/run-a/0/1.gif",
+      "/clip/run-a/0/1.gif?x=../secret.png",
+      "/clip/run-a/-1/1.gif",
+      "/clip/run-a/01/1.gif",
+      "/clip/run-a/0/1.png",
+      "/clip/0003-link.png/0/1.gif", // the symlink's name, not a run
+      "/clip/run-a/0/1e3.gif",
+      "/clip/run-a/0/1.gif/",
+      "/clip/run-b/0/1.gif", // not a listed run
+      "/clip/secret.png/0/1.gif",
+      "/clip/run-a",
+      "/clip/",
+      "/clip/run-a/../run-a/0/1.gif",
+      "/api/state/../../clip/run-a/0/1.gif",
+    ];
+    expect(clipAttacks).toHaveLength(attacks.length);
+    for (const path of clipAttacks) {
+      const r = await raw(s.port, path);
+      expect([400, 404], path).toContain(r.status);
+      expect(r.body.includes(secretBytes), path).toBe(false);
+      expect(r.body.includes(MARKER), path).toBe(false);
+      expect(r.headers["content-type"], path).not.toBe("image/gif");
+    }
     // The first layer refuses encoded, query, backslash and dot-segment forms outright (400),
     // before any route is matched; exact routing and the listing are the second and third.
     for (const path of [
@@ -356,6 +393,10 @@ describe("watch: redaction (planted marker and fake absolute path)", () => {
     }
     for (const method of NON_GET) bodies.push((await raw(s.port, "/", { method })).body);
     bodies.push((await raw(s.port, "/", { headers: { host: "evil:1" } })).body);
+    // Replay B5: /clip is routed (this run has no timeline manifest, so the clip is refused)
+    // and its refusal is one closed code and nothing else.
+    const clip = await raw(s.port, "/clip/run-a/0/1.gif");
+    expect([clip.status, clip.body.toString("utf8")]).toEqual([422, "CLIP_TIMELINE\n"]);
     const all = Buffer.concat(bodies).toString("latin1");
     const forbidden = [
       MARKER,
@@ -527,6 +568,16 @@ describe("watch: passive (changes no file, holds no gate handle)", () => {
       "timeline.ts",
       "run-trust.ts",
       "run-dir.ts",
+      // Replay B5 (spec #589 §2.8): the pure clip modules the server imports; never clip/cli.ts.
+      "clip/mock-preview.ts",
+      "clip/band.ts",
+      "clip/font.ts",
+      "clip/gif.ts",
+      "clip/png-decode.ts",
+      "clip/svg-raster.ts",
+      // Issue #1019: the recorded demo frame source (re-draws each frame with render-frame.ts);
+      // extended, never relaxed. Its writer, demo-record.ts, is harness code and not listed.
+      "demo-frames.ts",
     ];
     const writes =
       /(?<!\.)\b(writeFile|writeSync|appendFile|createWriteStream|mkdir|rmSync|rmdir|unlink|rename|truncate|chmod|chown|utimes|copyFile|symlink|link|cp|cpSync|spawn|exec|fork)\w*\s*\(|["']w\+?["']|O_WRONLY|O_RDWR|O_CREAT|O_TRUNC|O_APPEND/;
@@ -561,12 +612,54 @@ describe("watch: passive (changes no file, holds no gate handle)", () => {
             "./timeline.ts",
             "./run-trust.ts",
             "./run-dir.ts",
+            // Replay B5: the pure clip renderer and the shared identity guard, and the clip
+            // modules' own imports (each scanned above).
+            "./clip/mock-preview.ts",
+            "../proof/identity.ts",
+            "./band.ts",
+            "./font.ts",
+            "./gif.ts",
+            "./png-decode.ts",
+            "./svg-raster.ts",
+            // Issue #1019: demo-frames.ts draws with the passive renderer (scanned above).
+            "./render-frame.ts",
+            "../frames.ts",
+            "../sanitize-frame.ts",
+            "../timeline.ts",
+            "../../gate/api.ts",
+            "../../proof/identity.ts",
             "../gate/api.ts",
             "../core/state.ts",
             "../discovery/live-runner.ts",
           ].includes(spec);
         expect(ok, `${file} imports ${spec}`).toBe(true);
       }
+    }
+    // Replay B5 (verdict #714 NB5): the shared identity guard the server reaches outside
+    // src/watch/ (pinned exactly by the import-graph test below) gets the same scan: no write
+    // call, node:fs read calls only (`readFileSync` of an identity file besides the list
+    // above), and imports only node:fs, node:os and each other.
+    const guardFsReads = [...FS_READ_ONLY, "readFileSync"];
+    const guardModules: Record<string, readonly string[]> = {
+      "proof/identity.ts": ["../export-guard/identity-words.ts", "./backstop.ts"],
+      "proof/backstop.ts": [],
+      "export-guard/identity-words.ts": ["./fold.ts"],
+      "export-guard/fold.ts": [],
+    };
+    for (const [file, local] of Object.entries(guardModules)) {
+      const text = readFileSync(resolve(dir, "..", file), "utf8");
+      expect(writes.test(text), file).toBe(false);
+      for (const m of text.matchAll(/import\s+(?:type\s+)?\{([^}]*)\}\s+from\s+"node:fs"/g))
+        for (const name of (m[1] as string)
+          .split(",")
+          .map((n) => n.trim())
+          .filter(Boolean))
+          expect(guardFsReads, `${file} imports ${name} from node:fs`).toContain(name);
+      const imports = [...text.matchAll(/from\s+"([^"]+)"/g)].map((m) => m[1] as string);
+      // An allowlist, so no vault, secret-file, process or network import can pass (a comment
+      // in backstop.ts names the vault file, so the text itself is not matched).
+      for (const spec of imports)
+        expect(["node:fs", "node:os", ...local], `${file} imports ${spec}`).toContain(spec);
     }
     // The two non-gate imports are type-only.
     const render = readFileSync(join(dir, "render-frame.ts"), "utf8");
@@ -597,6 +690,23 @@ describe("watch: passive (changes no file, holds no gate handle)", () => {
       expect(reached).toContain(module);
     for (const forbidden of ["integrity/vault.ts", "baseline/secret-file.ts"])
       expect(reached).not.toContain(forbidden);
-    expect(reached.filter((f) => !f.startsWith("watch/"))).toEqual(["gate/api.ts"]);
+    // Replay B5: the pure clip modules, and never the CLI-only clip module (the one that writes).
+    expect(reached.filter((f) => f.startsWith("watch/clip/"))).toEqual([
+      "watch/clip/band.ts",
+      "watch/clip/font.ts",
+      "watch/clip/gif.ts",
+      "watch/clip/mock-preview.ts",
+      "watch/clip/png-decode.ts",
+      "watch/clip/svg-raster.ts",
+    ]);
+    // Outside src/watch/: the gate's API constants and, from B5, the shared identity guard the
+    // clip band hashes ids with (spec #589 §2.7: reused, never re-implemented). Exactly these.
+    expect(reached.filter((f) => !f.startsWith("watch/"))).toEqual([
+      "export-guard/fold.ts",
+      "export-guard/identity-words.ts",
+      "gate/api.ts",
+      "proof/backstop.ts",
+      "proof/identity.ts",
+    ]);
   });
 });

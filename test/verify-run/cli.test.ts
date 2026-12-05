@@ -16,6 +16,7 @@ import {
   mkdtempSync,
   openSync,
   readFileSync,
+  rmSync,
   symlinkSync,
   writeFileSync,
 } from "node:fs";
@@ -124,6 +125,30 @@ describe("the --mock-evidence form", () => {
     const root = evidence();
     const r = await run(["run-false", "--task", "df-s02", "--mock-evidence", root]);
     expect(r.out).toBe("refuted (mock, not evidence): ORACLE_FAIL\n");
+  });
+
+  // #831 item 2: the doc's reason that a stdout file the system cuts short cannot give a wrong
+  // verdict. Every prefix of the --json line short of the whole object fails to parse, and every
+  // non-empty prefix of the text line agrees with the run's verdict word.
+  it("a cut-off output cannot be read as a verdict: no --json prefix parses, a text prefix only shortens the verdict word", async () => {
+    const root = evidence();
+    for (const [runId, task, verdict] of [
+      ["run-honest", "df-s01", "verified"],
+      ["run-false", "df-s02", "refuted"],
+      ["run-gone", "df-s02", "uncertain"],
+    ] as const) {
+      const json = await run([runId, "--task", task, "--mock-evidence", root, "--json"]);
+      expect(JSON.parse(json.out).verdict).toBe(verdict);
+      const object = json.out.slice(0, -1); // the whole object, without its final newline
+      expect(json.out.endsWith("}\n")).toBe(true);
+      for (let n = 0; n < object.length; n += 1)
+        expect(() => JSON.parse(json.out.slice(0, n)), `${verdict} prefix ${n}`).toThrow();
+      const text = await run([runId, "--task", task, "--mock-evidence", root]);
+      expect(text.out.startsWith(`${verdict} (mock, not evidence)`)).toBe(true);
+      for (const other of ["verified", "refuted", "uncertain"].filter((v) => v !== verdict))
+        for (let n = 1; n <= text.out.length; n += 1)
+          expect(other.startsWith(text.out.slice(0, n)), `${other} vs ${n}`).toBe(false);
+    }
   });
 
   it("stdout is a closed myco.verify/1 object, and the closed-schema check bites", async () => {
@@ -235,6 +260,10 @@ describe("usage errors: exit 3, nothing on stdout, no input value echoed", () =>
     ["--episode (not in this build)", [...base, "--episode", join(dir, MARKER)]],
     ["--ledger (not in this build)", [...base, "--ledger", join(dir, MARKER)]],
     ["a value flag given twice", [...base, "--task", "df-s02"]],
+    // Y09 (#831 item 4): every value flag given twice, --decision-log included.
+    ["--mock-evidence given twice", [...base, "--mock-evidence", root]],
+    ["--tasks given twice", [...base, "--tasks", notJson, "--tasks", notJson]],
+    ["--decision-log given twice", [...base, "--decision-log", realLog, "--decision-log", realLog]],
     ["--json given twice", [...base, "--json", "--json"]],
     ["--no-builtin given twice", [...base, "--no-builtin", "--no-builtin"]],
     ["a value flag with no value", [...base, "--decision-log"]],
@@ -298,6 +327,14 @@ describe("usage errors: exit 3, nothing on stdout, no input value echoed", () =>
       [[...base, "--tasks", ""], "--tasks needs a value"],
       [[...base, "--decision-log", ""], "--decision-log needs a value"],
       [[...base, "--json", "--json"], "--json given twice"],
+      // Y09 (#831 item 4): each value flag twice names that flag; a readable log twice too.
+      [[...base, "--task", "df-s02"], "--task given twice"],
+      [[...base, "--mock-evidence", root], "--mock-evidence given twice"],
+      [[...base, "--tasks", dupTasks, "--tasks", dupTasks], "--tasks given twice"],
+      [
+        [...base, "--decision-log", realLog, "--decision-log", realLog],
+        "--decision-log given twice",
+      ],
       [[...base, ...tasksArgs, "--no-builtin", "--no-builtin"], "--no-builtin given twice"],
     ] as const) {
       const r = await run(argv);
@@ -341,6 +378,39 @@ describe("the output backstop and fail-closed paths (§3.1)", () => {
     const c = capture();
     expect(printResult(result, true, c.io, hostRedaction())).toBe(1);
     expect(verifyOutputProblems(JSON.parse(c.out()))).toEqual([]);
+  });
+
+  /**
+   * #815 F3: the spec names both outcomes the way this build behaves. The backstop refusal's
+   * exit code and stderr line are the ones the spec quotes, and the spec gives no code for it;
+   * a malformed or unterminated decision-log line is `VERIFY_LOG_BINDING` in the spec's table
+   * (the behaviour itself: `test/verify-run/verify.test.ts`, "a line that is not a decision"
+   * and "an unterminated last line").
+   */
+  it("the spec names the backstop refusal and the malformed-log-line code as this build has them (#815 F3)", async () => {
+    const spec = readFileSync(
+      join(REPO, "docs", "product", "demo-replay-and-verify-any-agent.md"),
+      "utf8",
+    ).replace(/\s+/g, " ");
+    const result = await verifyRun({
+      runId: "run-false",
+      taskId: "df-s02",
+      tasks: TASKS,
+      evidenceRoot: evidence(),
+      guard: SHAPES_ONLY,
+    });
+    const c = capture();
+    const code = printResult(result, true, c.io, { ...EMPTY_REDACTION, usernames: ["refuted"] });
+    const bullet = spec.slice(spec.indexOf("**Backstop refusal (#815 F3).**"));
+    expect(bullet.length).toBeLessThan(spec.length);
+    expect(code).toBe(2);
+    expect(bullet).toContain("`uncertain`, exit 2");
+    expect(bullet).toContain(`\`${c.err().trimEnd()}\``);
+    expect(bullet).toContain("not by a `VERIFY_CODES` member");
+    const row = spec.slice(spec.indexOf("| `VERIFY_LOG_BINDING` |"));
+    expect(row.slice(0, row.indexOf(" |", 25))).toContain(
+      "or a line of it is not one JSON gate decision (malformed JSON, another shape) or is an unterminated last line",
+    );
   });
 
   it("the host's own context is in the backstop: its account name and directories", () => {
@@ -431,7 +501,9 @@ describe("a failure anywhere is uncertain (exit 2), with the fixed text and no p
     expectNoPath(c.out() + c.err(), root);
   });
 
-  it("process.cwd() throwing from the start (the working directory deleted before the run)", async () => {
+  // Not a working directory deleted before the process starts: that never reaches this code
+  // (npx, tsx and esbuild would fail first); bin/myco's pre-check covers it (#831 item 1).
+  it("process.cwd() throwing inside verify's own code from its first call (the directory deleted after the process started)", async () => {
     const root = evidence();
     const c = capture();
     const spy = vi.spyOn(process, "cwd").mockImplementation(() => {
@@ -464,6 +536,30 @@ describe("a failure anywhere is uncertain (exit 2), with the fixed text and no p
     }
   });
 
+  it("Y02 (#831 item 4): stdout and stderr both throw inside verifyMain: it resolves to 2, never rejects, and writes nothing", async () => {
+    const root = evidence();
+    for (const argv of [
+      HONEST(root),
+      [...FALSE(root), "--json"],
+      ["--help"],
+      // A usage error: its stderr write throws, then the fixed text's write throws too.
+      [...FALSE(root), "--json", "--json"],
+    ]) {
+      const stderr = throwingStdout(root);
+      const writes = vi.spyOn(stderr, "write");
+      const outcome = await verifyMain(argv, { stdout: throwingStdout(root), stderr }).then(
+        (code) => ({ code }),
+        (error: unknown) => ({ rejected: error }),
+      );
+      expect(outcome, argv.join(" ")).toEqual({ code: 2 });
+      // The fixed text was tried on stderr, and its throw was swallowed.
+      expect(
+        writes.mock.calls.map((call) => call[0]),
+        argv.join(" "),
+      ).toContain(FAILED_TEXT);
+    }
+  });
+
   it("an error event on stdout (EPIPE, a full disk): exit 2 even after a verified or refuted verdict, the fixed text once", async () => {
     const root = evidence();
     for (const argv of [HONEST(root), [...FALSE(root), "--json"]]) {
@@ -486,6 +582,15 @@ describe("a failure anywhere is uncertain (exit 2), with the fixed text and no p
       return 0;
     });
     expect([proc.exitCode, c.err()]).toEqual([2, FAILED_TEXT]);
+    // Y12 (#831 item 4): the same with a refuted run, whose code is 1, not 0: still exit 2.
+    const refuted = capture();
+    const procRefuted = procOf(erroring(root), refuted.io.stderr);
+    await verifyProcess(FALSE(root), procRefuted, async (_argv, io) => {
+      io.stdout.write("refuted\n");
+      await settle(); // the error event is delivered here
+      return 1;
+    });
+    expect([procRefuted.exitCode, refuted.err()]).toEqual([2, FAILED_TEXT]);
     // A stdout error and then a rejection: still one fixed line, never two.
     const twice = capture();
     const both = procOf(erroring(root), twice.io.stderr);
@@ -586,6 +691,119 @@ describe("a failure anywhere is uncertain (exit 2), with the fixed text and no p
   );
 });
 
+/**
+ * #831 item 1: `bin/myco` run from a working directory that was deleted before it started.
+ * Without its pre-check, `npx`, `tsx` or esbuild crash while loading and print stack traces that
+ * name host paths. The directory is made and removed only by this test's own Node calls
+ * (`mkdtempSync`, `rmSync`), never by a shell command. A `/bin/sh` stand-in for the operator's
+ * shell starts in the directory and waits on stdin; the test removes the directory, then lets
+ * the shell `exec` the launcher, which therefore starts in a directory that no longer exists.
+ */
+describe("bin/myco from a working directory deleted before the start (#831 item 1)", () => {
+  const launchInGoneDir = (
+    argv: readonly string[],
+  ): Promise<{ status: number | null; stdout: string; stderr: string; dir: string }> =>
+    new Promise((resolve, reject) => {
+      const dir = mkdtempSync(join(tmpdir(), `myco-gone-cwd-${MARKER}-`));
+      const env = Object.fromEntries(
+        Object.entries(process.env).filter(([k]) => !k.toLowerCase().startsWith("npm_config_")),
+      );
+      const child = spawn(
+        "/bin/sh",
+        ["-c", 'read _ready && exec "$0" "$@"', join(REPO, "bin", "myco"), ...argv],
+        { cwd: dir, env: { ...env, PWD: dir }, stdio: ["pipe", "pipe", "pipe"] },
+      );
+      let out = "";
+      let err = "";
+      child.stdout.setEncoding("utf8").on("data", (s: string) => {
+        out += s;
+      });
+      child.stderr.setEncoding("utf8").on("data", (s: string) => {
+        err += s;
+      });
+      child.on("error", reject);
+      child.on("close", (status) => resolve({ status, stdout: out, stderr: err, dir }));
+      // The shell has started in `dir` (its chdir happens before `spawn` fires): remove it.
+      child.on("spawn", () => {
+        try {
+          rmSync(dir, { recursive: true, force: false });
+          expect(existsSync(dir)).toBe(false);
+        } catch (e) {
+          child.kill();
+          reject(e);
+          return;
+        }
+        child.stdin.end("go\n");
+      });
+    });
+
+  /**
+   * The shells' own start-up notice (bash: "shell-init: error retrieving current directory:
+   * getcwd: cannot access parent directories: …"; dash: "sh: 0: getcwd() failed: …") is printed
+   * before `bin/myco`'s first line runs, so no launcher can suppress it. It names no path. Every
+   * other stderr line is the launcher's own, and stderr holds no `/` at all: no path, and none of
+   * the `npx`, `tsx` or esbuild traces (each names the repository's or npm's files).
+   */
+  const launcherLines = (stderr: string): string[] => {
+    expect(stderr).not.toContain("/");
+    return stderr
+      .split("\n")
+      .filter((line) => line !== "" && !/getcwd/.test(line))
+      .map((line) => `${line}\n`);
+  };
+
+  it("bin/myco verify exits 2 with the fixed text as its one line: no path, no npx, tsx or esbuild trace", async () => {
+    const root = evidence();
+    for (const argv of [
+      ["verify", "run-honest", "--task", "df-s01", "--mock-evidence", root, "--json"],
+      ["verify", "run-false", "--task", "df-s02", "--mock-evidence", root],
+      ["verify", "--help"],
+    ]) {
+      const r = await launchInGoneDir(argv);
+      expect([r.status, r.stdout], argv.join(" ")).toEqual([2, ""]);
+      expect(launcherLines(r.stderr), argv.join(" ")).toEqual([FAILED_TEXT]);
+      for (const p of [r.dir, root, REPO, homedir(), tmpdir(), MARKER])
+        expect(r.stderr).not.toContain(p);
+    }
+  }, 60_000);
+
+  it("every other command stops there too: exit 2, one fixed line, no path", async () => {
+    for (const argv of [["test", "task.yaml"], ["watch", "--run", "r1"], ["init"], ["--help"]]) {
+      const r = await launchInGoneDir(argv);
+      expect([r.status, r.stdout], argv.join(" ")).toEqual([2, ""]);
+      expect(launcherLines(r.stderr), argv.join(" ")).toEqual([
+        "myco: the working directory does not exist; uncertain\n",
+      ]);
+      for (const p of [r.dir, REPO, homedir(), tmpdir(), MARKER]) expect(r.stderr).not.toContain(p);
+    }
+  }, 60_000);
+
+  it("the control: the same stand-in shell, with the directory kept, runs verify as usual", async () => {
+    const root = evidence();
+    const dir = mkdtempSync(join(tmpdir(), "myco-kept-cwd-"));
+    try {
+      const r = spawnSync(
+        "/bin/sh",
+        [
+          "-c",
+          'read _ready && exec "$0" "$@"',
+          join(REPO, "bin", "myco"),
+          "verify",
+          "run-false",
+          "--task",
+          "df-s02",
+          "--mock-evidence",
+          root,
+        ],
+        { cwd: dir, input: "go\n", encoding: "utf8" },
+      );
+      expect([r.status, r.stdout]).toEqual([1, "refuted (mock, not evidence): ORACLE_FAIL\n"]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 60_000);
+});
+
 describe("entry points", () => {
   it("bin/myco verify runs scripts/myco-verify.ts, bin/myco --help lists it, and package.json has myco-verify", () => {
     const root = evidence();
@@ -601,4 +819,83 @@ describe("entry points", () => {
     const pkg = JSON.parse(readFileSync(join(REPO, "package.json"), "utf8"));
     expect(pkg.scripts["myco-verify"]).toBe("tsx scripts/myco-verify.ts");
   }, 60_000);
+});
+
+/**
+ * #815 F2: `--tasks` naming a FIFO, a device, a directory or a symbolic link is refused at
+ * once, exit 3, with fixed text, never read and never waited on. The FIFO case runs through
+ * the real entry in a child process, killed after a bounded time, so a reader that blocked
+ * fails the assertion instead of freezing this worker.
+ */
+describe("--tasks refuses a non-regular file at once (usage, exit 3) (#815 F2)", () => {
+  const NOT_REGULAR = "myco verify: --tasks is not a regular file\nusage:";
+  const ownTasks = (): string => {
+    const file = join(mkdtempSync(join(tmpdir(), "myco-verify-tasks-")), "tasks.json");
+    writeFileSync(
+      file,
+      JSON.stringify({
+        tasks: [
+          { id: "t-own", family: "todo-items", stateFile: STORE, spec: { items: S01_ITEMS } },
+        ],
+      }),
+    );
+    return file;
+  };
+  const argv = (root: string, tasks: string) => [
+    "run-own",
+    "--task",
+    "t-own",
+    "--mock-evidence",
+    root,
+    "--tasks",
+    tasks,
+  ];
+  const ownEvidence = () => {
+    const root = tempRoot();
+    writeState(root, "run-own", STORE, todoStore(S01_ITEMS));
+    return root;
+  };
+
+  it("a regular tasks file still loads: the control for the cases below", async () => {
+    const r = await run(argv(ownEvidence(), ownTasks()));
+    expect([r.code, r.err]).toEqual([0, ""]);
+  });
+
+  it("a symbolic link to a valid tasks file is refused, not followed", async () => {
+    const link = join(mkdtempSync(join(tmpdir(), "myco-verify-tasks-")), "link.json");
+    symlinkSync(ownTasks(), link);
+    const r = await run(argv(ownEvidence(), link));
+    expect(r.code).toBe(3);
+    expect(r.out).toBe("");
+    expect(r.err.startsWith(NOT_REGULAR)).toBe(true);
+    expect(r.err).not.toContain(link);
+  });
+
+  it.each([
+    ["a character device", "/dev/null"],
+    ["a directory", "DIR"],
+  ])("%s is refused with the fixed text", async (_label, which) => {
+    const target = which === "DIR" ? mkdtempSync(join(tmpdir(), "myco-verify-tasks-")) : which;
+    const r = await run(argv(ownEvidence(), target));
+    expect(r.code).toBe(3);
+    expect(r.out).toBe("");
+    expect(r.err.startsWith(NOT_REGULAR)).toBe(true);
+    expect(r.err).not.toContain(target);
+  });
+
+  it("a FIFO with no writer is refused promptly through the real entry, never waited on", () => {
+    const fifo = join(mkdtempSync(join(tmpdir(), "myco-verify-tasks-")), "tasks.fifo");
+    expect(spawnSync("mkfifo", [fifo]).status).toBe(0);
+    const started = Date.now();
+    const child = spawnSync(
+      process.execPath,
+      ["--import", "tsx", join(REPO, "scripts", "myco-verify.ts"), ...argv(ownEvidence(), fifo)],
+      { cwd: REPO, encoding: "utf8", timeout: 10_000 },
+    );
+    expect(child.signal, "myco verify blocked on the FIFO and was killed").toBeNull();
+    expect([child.status, child.stdout]).toEqual([3, ""]);
+    expect(child.stderr.startsWith(NOT_REGULAR)).toBe(true);
+    expect(child.stderr).not.toContain(fifo);
+    expect(Date.now() - started).toBeLessThan(10_000);
+  }, 20_000);
 });

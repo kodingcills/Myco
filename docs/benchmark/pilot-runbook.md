@@ -177,11 +177,19 @@ fault with a fixed, code-only message, never an agent outcome):
     `delivered-stalled` (`HCU_STALL_RUN_LIMIT`, fixed; the same rule as `hcu+shell`'s loop,
     `src/baseline/hcu-shell/hcu-loss.ts`), or (#743 round 3) the agent's own HCU session ends
     (`session-exit`: the actuator's one `ssh` child exits or errors, or its stdout ends; an
-    end before the MCP handshake finished counts as `connect`). The actuator then refuses
-    every call with `ACTUATOR_UNAVAILABLE` (codes only, no step spent) and writes `lost` to
-    its session record `hcu-actuator.json` in the trial directory
-    (`src/pilot/hcu-actuator-record.ts`). An actuator restarted within an attempt finds the
-    record already there and counts as a loss (`restart`); one that dies on an uncaught error
+    end before the MCP handshake finished counts as `connect`). The actuator then writes
+    `lost` to its session record `hcu-actuator.json` in the trial directory (the directory of
+    its `--state-file`, never its working directory, #833; `src/pilot/hcu-actuator-record.ts`)
+    and never contacts HCU again. Each later call gets a code, never a step (#833 D1, the loop
+    policy of #769 composed with the loss latch): `TRIAL_ENDED` once the trial ended,
+    `STEP_BUDGET_EXHAUSTED` once the budget is spent, `SCREENSHOT_LIMIT`, `INVALID_ACTION` or
+    `UNKNOWN_TOOL` (each also ends the trial) when the loop policy refuses the call before it
+    could reach HCU, and `ACTUATOR_UNAVAILABLE` for every other call. Whichever code answers,
+    the record stays `lost` and the attempt is the harness fault below: a trial end never
+    clears or hides a loss. An actuator restarted within an attempt finds the record already
+    there and counts as a loss (`restart`); in a real restart the first actuator's state file
+    is there too, so the restarted one exits before answering, and its cause stays `restart`
+    (the first `lost` cause written is final, #833 D2). One that dies on an uncaught error
     records `lost` (`crash`) before it exits, and an `ssh` that cannot even be spawned is a
     failed connect (`connect`).
   - **The agent's own session decides (#743 round 3).** The actuator opens ONE HCU session per
@@ -207,6 +215,11 @@ fault with a fixed, code-only message, never an agent outcome):
     `VM_FAULT.actuatorRecord` when there is no record), logged as `hcu-loss: <cause>`
     (`unconfirmed`, `no-record` or the loss cause). The attempt is kept, re-runs in place
     under the usual attempt and abort rules, and its partial run is never captured or scored.
+    When the agent's run itself already failed (#833 D3; for example an action still in flight
+    when the agent stopped: its call never completed, so the actuator's state record no longer
+    accounts for the transcript and the transport refuses the attempt first, "the actuator's
+    record accounts for N call(s)"), that fault stands unchanged, and a record that says `lost`
+    or `unconfirmed` is still logged `hcu-loss: <cause>` beside it (`logRecordedLoss`).
     Not covered: a session that dies silently (its `ssh` child stays up) AFTER its last
     confirming screenshot and before the agent's claim, with no further call; `hcu+shell` has
     the same gap after its last screenshot.
@@ -291,7 +304,18 @@ start hitting limits, raise `--delay-s`. Override per invocation with `--concurr
 - **Folding before any text match (#606 S2, #607 round 2):** every vocabulary (auth, billing,
   usage limit, transient limit) is matched on folded text (`vocabularyForms`), on every path:
   stderr, plain stdout, error results, structured limits and the clean-result exception
-  below. Hyphen variants U+2010-U+2015 become "-"; Unicode format characters (zero-width
+  below. First the letters (#648): Unicode NFKC (fullwidth "ｕｓａｇｅ ｌｉｍｉｔ", ligatures,
+  the fullwidth "／" of "/login") and a small map of look-alike letters (Cyrillic, Greek,
+  Armenian, dotless ı) to their Latin letter, so "You've hit your lіmit" with a Cyrillic і or
+  "Crеdit balance is too low" with a Cyrillic е is classified as its ASCII spelling. The map
+  runs before and after NFKC (NFKC would otherwise turn the Greek lunate sigma ϲ, a "c"
+  look-alike, into another letter), and its entries are taken from Unicode's `confusables.txt`
+  version 17.0.0 (pinned extract: `test/pilot/fixtures/confusables-17.0.0-extract.txt`).
+  Every vocabulary is also tried on the unfolded text, so the fold only adds stops and never
+  loses one the unfolded text made (#804 round 2). The claim
+  line is not letter-folded: a look-alike or fullwidth "DONE" is no claim, so the wording
+  above still stops a claimless result. Then
+  hyphen variants U+2010-U+2015 become "-"; Unicode format characters (zero-width
   space U+200B-U+200D, word joiner U+2060, U+FEFF, U+180E) are tried both removed and as a
   space; then every whitespace run (no-break space U+00A0, U+2000-U+200A, U+202F, U+3000,
   tabs, newlines, repeated spaces) becomes one space. So "Credit balance is too low" with
@@ -312,13 +336,27 @@ start hitting limits, raise `--delay-s`. Override per invocation with `--concurr
   vocabulary only as a fallback (`src/pilot/claude-transport.ts`). Any error result it cannot
   name is `error-result`: a harness fault, never an agent outcome. The text vocabulary is
   applied **only** to runs that did not complete normally (no result event: stdout and stderr
-  both; an error result: its text, `errors[]` and stderr; a non-zero or null exit; a
-  structured error), never to a clean result: fc-v1's fixtures hold values such as qty 401,
+  both; an error result: its text, its `errors` (a string, an array's strings, or the
+  `message` of an array's objects, since #804 round 2) and stderr; a non-zero or null exit; a
+  structured error; and, since #657, a `success` result that reports a non-empty `errors`
+  field, which the CLI only puts on error subtypes; and, since #993, a `--verbose` run with an
+  earlier result event that is not clean, or with `errors` on another message or under a
+  `message`, whose texts are classified as more fields). Since #804 round 3 each of those fields
+  is classified on its own, so one field's text never runs into the next (`errors: "rate"`
+  beside stderr `limit reached` is the usage quota, not "rate limit reached"), and so is
+  each joined text the classifier read before #804; the strongest class any of them gives
+  wins (auth, billing, usage limit, then rate limit), so no stop made before is lost. The
+  vocabulary is never applied to a clean result: fc-v1's fixtures hold values such as qty 401,
   403 and 429, so a clean result with no `DONE`/`NOT DONE` line is the agent's "no claim",
   decided and never re-run. One narrow, fail-closed exception (PR #598 round 3): a clean
   result with no claim line whose text **or stderr** matches the usage-limit vocabulary (no
   bare numbers; stderr since #606 S1, lead ruling 03:58Z) is `usage-limit` (exit 7, nothing
   counted); a clean result with a claim line is never reclassified, whatever stderr says.
+  Since #993 the text and stderr are each read alone as well as joined (text ending "I set the
+  rate" beside stderr `limit reached` is the quota, not "rate limit reached"), and so is the
+  text of each assistant message (its `text` blocks, never a tool's input or result) and the
+  `result` text of each earlier result event (#996), because under `--verbose` the wording can
+  appear only there; the strongest class wins.
   Since #607 round 3 (L1, lead rule 04:52Z) the same exception covers a narrow, numberless
   set of exact CLI billing and auth phrases, folded like the rest: "credit balance is too
   low" and "out of extra usage" (`billing`), "please run /login", "not logged in", "invalid
@@ -392,17 +430,34 @@ It prints one line per required check plus the verdict, all codes and check name
 `launch` checks items 2, 8 and 9 itself and refuses (exit 3, every reason listed) before any VM,
 guest channel or `claude` process is touched. The other items are the operator's.
 
+**How to run the preflight (#659).** Run each preflight command as its own plain command, one
+command per call. Never chain the checks into one compound command (joined with `&&`, `;` or a
+pipe, or wrapped in a subshell): an agent harness's permission layer can refuse a compound
+command as a whole, and then nothing in it runs. The preflight has **no token-file probe**. Do
+not test for, list, stat or read the deploy token file (`--token-file PATH`, `MYCO_TOKEN_OUT`,
+`~/.myco-token`) in any form: the deploy after each reset writes it, and trial 1 is the check.
+What stops on that first fault: the one plumbing trial (#756), which `launch` requires before
+any measured trial (`--plumbing-dir`), stops on its first harness fault of any class,
+`transport-error` included (a bad token file shows up as a `transport-error`). The measured
+`launch` itself stops at once only on `auth`, `billing` or `api-key` (exit 5), or on
+`usage-limit` (exit 7); a `transport-error` re-runs the trial in place and stops the run only
+when the next fault is identical (exit 6, `repeat-failure`). On the measured run, an abort on the first
+`transport-error` is the operator's watchdog (lead ruling 08:19Z on #659), not `launch`. If a
+check exits non-zero, the preflight has failed: do not launch. If a tool or the harness refuses
+a preflight command, stop and report the refusal verbatim. Never reword, split or encode the
+command to get past it.
+
 0. The launch gate above exits 0 for the commit you launch from.
 1. The lead has approved the pilot launch. The R1 runner has no GO file of its own; the
    approval is the lead's word. The corrections A/B does need its committed GO file (below).
-2. No API-path credential is configured. The runner checks variable **names only** and refuses
-   to start if any is set: `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_BASE_URL`,
-   the Bedrock / Vertex / Foundry / federation variables (`CLAUDE_CODE_USE_BEDROCK`, `_VERTEX`, `_FOUNDRY`), and
-   `MYCO_ANTHROPIC_KEY_FILE` (full list: `API_CREDENTIAL_NAMES` in `src/pilot/launch.ts`).
-   Check names the same way, never values: `env | cut -d= -f1 | grep -E '^(ANTHROPIC|CLAUDE_CODE_USE)'`.
-   That grep is a coarse look and also lists harmless names (for example
-   `CLAUDE_CODE_USE_CCR_V2`); what counts is the runner's own list, `API_CREDENTIAL_NAMES`,
-   which `launch` checks and refuses on.
+2. No API-path credential is configured. **Nothing to run for this item:** `launch` checks
+   variable **names only** and refuses to start if any is set: `ANTHROPIC_API_KEY`,
+   `ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_BASE_URL`, the Bedrock / Vertex / Foundry / federation
+   variables (`CLAUDE_CODE_USE_BEDROCK`, `_VERTEX`, `_FOUNDRY`), and `MYCO_ANTHROPIC_KEY_FILE`
+   (full list: `API_CREDENTIAL_NAMES` in `src/pilot/launch.ts`). The operator's separate
+   names-only environment check was dropped from the preflight by the lead's ruling on #659,
+   because `launch` re-checks the credential names, the VM lock (item 8) and the concurrency
+   (item 9) itself.
 3. Claude Code is logged in to the subscription on this machine (`claude` uses that session;
    the agent's environment carries only `HOME`, `PATH`, `USER`, `LOGNAME`, `LANG`, `TERM` and
    `TMPDIR`).
@@ -452,6 +507,9 @@ npx tsx scripts/benchmark-check.ts --arm runs/r1-pilot-dry-export/arm.jsonl \
   --grades runs/r1-pilot-dry-export/grades.jsonl \
   --expect myco-gate=30 --expect-unregistrable myco-gate=3
 # Adding --evidence refuses the dry run: its planner is simulated:pilot-dry-run.
+# --run-config benchmark/pilot/r1/config.json (an A/B pack: <pack>/<arm>/run-config.json)
+# binds every row to that config's trialSnapshot: a row with none or another is refused
+# (#785 F4). With --evidence, rows that record a snapshot are refused unless it is given.
 
 # Real launch (lead-approved). Needs the flag AND the configSha256 `plan` printed, under the
 # VM session lock. It prints the plan, then starts real trials or refuses with every reason.
@@ -717,14 +775,30 @@ is touched. Each failure refuses (exit 3) and names its code.
   (`transportStop`) and the STOP line (`lastLog`). That rewrite is best effort: if it fails,
   the file keeps the runner's exit, and the process exit code is the one to trust.
 - If the PAUSE file cannot be written (any error but an existing file, for example a missing
-  or unwritable stage directory), the write error is thrown to the runner. Before the trial's
-  deadline that stops the runner at once and no further attempt starts; the faulted attempt is
-  left open, and the next invocation closes it as a harness fault (`crash`) and re-runs it.
-  OPEN RESIDUAL (#788 round-3 D4, #825): when the transport-error lands AFTER the trial's
-  deadline, the runner records the write error as a `timeout` harness fault and KEEPS STARTING
-  attempts. No measured Stage 0 launch until #825 merges. Either way the command prints
-  `STOP transport-error: <trialKey>; could NOT write <PAUSE> (<errno>)` and still exits 5. No
-  PAUSE file holds the next invocation, so do not re-run until the cause is fixed.
+  or unwritable stage directory, a full disk or a read-only file system; an `EEXIST` on a
+  dangling or looping symlink named `PAUSE` counts as a failed write too, because the runner
+  and the gate see no PAUSE file there), the command writes the A/B root's PAUSE file,
+  `runs/ab/PAUSE`, instead when it can (#825 S1), and throws the write error to the runner. The
+  write failure is latched (#825): every later attempt's transport throws the same error before
+  any VM step, and the runner treats that throw as fatal. So no further VM touch, agent or
+  attempt runs in this invocation, whether the transport-error landed before or after the
+  trial's deadline. Enforced by the `#825: a failed PAUSE write never lets a further attempt
+  start` tests in `test/pilot/ab-stage0-cases.ts`, on the real runner.
+  - Before the deadline the runner stops at once. The faulted attempt is left open, and the
+    next invocation closes it as a harness fault (`crash`) and re-runs it.
+  - After the deadline the runner records the write error as a `timeout` harness fault (never
+    an outcome). If `runs/ab/PAUSE` was written, the runner finds it and starts nothing more.
+    If it was not, the runner writes the next attempt's start line, and that attempt's
+    transport throws the latched error before any VM step: the start line is left open, and
+    the next invocation closes it as a crash and re-runs it.
+  - The command prints `STOP transport-error: <trialKey>; could NOT write <stage PAUSE>
+    (<errno>)`, followed by `; wrote runs/ab/PAUSE` when the root PAUSE file holds the run, and
+    still exits 5. The heartbeat's `runnerExitCode` is the runner's own exit when it returned,
+    and null when the write error stopped it. With `runs/ab/PAUSE` written, the next invocation
+    is refused (`STAGE0_PAUSED`). Without it, no PAUSE file holds the next invocation, so do not
+    re-run until the cause is fixed.
+  - The launch gate this item held is closed: #825 merged, and measured Stage 0 launches are no
+    longer blocked on it (the other preconditions above still apply).
 - An `auth`, `billing` or `api-key` fault stops the run at once: exit 5. Fix the cause, then
   re-run.
 - The subscription's usage limit pauses the run: exit 7. Take it to the lead; do not resume
@@ -736,7 +810,7 @@ is touched. Each failure refuses (exit 3) and names its code.
 | Exit | Meaning |
 | --- | --- |
 | 0 | Stage 0 complete. |
-| 1 | Nothing ran: `ENTRY_UNDECIDED` (the script could not tell that it was the entry script; run it by its path in the repository), or an unexpected error (a harness bug: the attempt in flight is left open, and the next invocation closes it as a crash). |
+| 1 | `ENTRY_UNDECIDED`: nothing ran (the script could not tell that it was the entry script; run it by its path in the repository). Or an unexpected error (a harness bug), which can stop a run midway: the attempt in flight, if any, is left open, and the next invocation closes it as a crash. |
 | 2 | Usage (for example `--stage` passed to `stage0`). |
 | 3 | Refused: a gate above failed; nothing was started. |
 | 4 | Paused (chunk budget, PAUSE file, rate limits), incomplete, or halted (gate miss, non-cold boot). |

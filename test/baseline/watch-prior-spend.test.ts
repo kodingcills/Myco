@@ -25,6 +25,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
+import { getCurrentTest } from "vitest/suite";
 
 /**
  * A HOME with no secrets file.
@@ -256,8 +257,20 @@ describe("a missing prior spend is refused, not defaulted", () => {
 describe("a non-numeric prior spend is refused, not converted to zero", () => {
   const badPriors = ["", "   ", "abc", "4.5", "-1", "4e6"];
 
+  /**
+   * #757: each case spawns the bash launcher (`spawnLauncher`, itself capped at 20 s). Tens
+   * of ms alone, but listed among the load-sensitive macOS tests of #747 / #757. 30 s sits
+   * above the spawn's own 20 s cap, so a hung launcher fails as a killed spawn (status null,
+   * not 6), not as a vitest timeout. What the test checks is unchanged.
+   */
+  const LAUNCHER_TIMEOUT_MS = 30_000;
+
   for (const bad of badPriors) {
-    it(`the launcher refuses MYCO_PRIOR_SPEND_MICROS=${JSON.stringify(bad)}`, async () => {
+    it(`the launcher refuses MYCO_PRIOR_SPEND_MICROS=${JSON.stringify(bad)}`, {
+      timeout: LAUNCHER_TIMEOUT_MS,
+    }, async () => {
+      // The explicit timeout is the one in force, not vitest's 5 s default.
+      expect(getCurrentTest()?.timeout).toBe(30_000);
       const dir = ledgerDir({ "0": scored(100_000) });
       // Set but not numeric. Exit 6, not 10: this must be refused before the VM lock is
       // attempted, so it cannot be confused with "the VM is busy".

@@ -43,6 +43,11 @@ const agentFiles = tsFiles(AGENT);
 describe("track C boundaries", () => {
   it("has the modules to check", () => {
     expect(agentFiles.map(rel).sort()).toEqual([
+      // c-v1 (#863): analysis tooling over the frozen corpus; held to every boundary below.
+      "src/agent-checks/c-v1/analysis.ts",
+      "src/agent-checks/c-v1/corpus.ts",
+      "src/agent-checks/c-v1/mutation-table.ts",
+      "src/agent-checks/c-v1/prereg.ts",
       "src/agent-checks/check.ts",
       "src/agent-checks/label.ts",
     ]);

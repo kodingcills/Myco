@@ -92,12 +92,68 @@ So the demo also keeps one in-memory record per bound trial (`report.trials`, pr
   returns the bytes it drew. The live watch demo returns the SVG it serves, so each record
   hashes the served frame. Without an observer the timeline is empty.
 
-The fake agent acts first and calls the gate afterwards. So in each trial every decision pins
-to the last frame, after the agent's done claim, and no frame straddles a call. A mid-run
-"done, refuted, retry" timeline needs checkpointed capture (spec §1.4), which is not built yet.
+In the todo demo the fake agent acts first and calls the gate afterwards. So in each trial
+every decision lands after the last frame, after the agent's done claim, and no frame
+straddles a call. The multi-step Calc demo (`--family calc-multi-step`) takes a capture after
+each gate call (#805), so each of its decisions is pinned to a frame: done, `REFUTED`, retry,
+`VERIFIED`.
+
+Both demos also write each trial's record to disk, under `<out>/replay/<runId>/` (issue
+#1019): its frames (`frame-000000.svg` and on, exactly the SVG the watch page serves), the
+records they were drawn from (`frames.jsonl`, one `myco.demo-frame/1` line per frame), its
+timeline manifest (`timeline.jsonl`) and its own decision log (`gate-decisions.jsonl`). The
+next section replays, verifies and exports a run from these files.
 
 Not evidence: a replay shows what the gate logged. It never computes a rate or an R1 number.
 Every demo record is mock.
+
+## Record, replay, verify and export a demo run
+
+On a fresh clone, with no VM, no model and no network:
+
+```sh
+OUT=$(mktemp -d)/calc
+RUN=ms-slip-then-repair-retry
+LOG="$OUT/replay/$RUN/gate-decisions.jsonl"     # the run's own log
+
+# 1. Record (exit 0, DEMO: PASS).
+pnpm myco-gate demo --transport mock --family calc-multi-step --out "$OUT"
+
+# 2. Replay: GET /timeline/$RUN is joined:true, call 1 REFUTED and call 2 VERIFIED each
+#    pinned to a frame, nothing unanchored, mock:true.
+pnpm myco-watch --demo-frames "$OUT/replay" --run "$RUN" --task calc-ms-demo \
+  --decision-log "$LOG" --port 0
+
+# 3. Verify with the run's own log (exit 0, verified (mock, not evidence), no verify code).
+bin/myco verify "$RUN" --task calc-ms-demo --mock-evidence "$OUT/evidence" \
+  --tasks "$OUT/tasks.json" --no-builtin --decision-log "$LOG"
+
+# 4. Export the MOCK clip (exit 0): the frame count is the line count of frames.jsonl.
+N=$(wc -l < "$OUT/replay/$RUN/frames.jsonl")
+bin/myco clip export --run "$RUN" --task calc-ms-demo --from 0 --to $((N - 1)) \
+  --decision-log "$LOG" --demo-frames "$OUT/replay" --out "$(mktemp -d)/clip.gif"
+```
+
+`pnpm myco-watch --demo calc-multi-step --out "$OUT"` records the same files while it shows the
+run live. The todo demo records too; give one run and its task (`--run demo-df-s02 --task
+df-s02`), since its two runs are bound to two tasks.
+
+`--demo-frames` never serves or exports an SVG file as it is: an SVG file can carry anything.
+Each frame is drawn again in this process from its `frames.jsonl` record by the demo's own
+renderer (which escapes and clips every string), and it is used only when the drawn bytes equal
+the recorded SVG file byte for byte. So every frame shown is one this process drew (always
+MOCK), it still passes the view's redaction scan, and the join still checks it against the
+manifest's digest. Each step fails closed:
+
+| What is wrong | Replay (`/timeline`) | Clip export | Verify |
+|---|---|---|---|
+| no `timeline.jsonl` | `TL_NO_TIMELINE` | `CLIP_TIMELINE` | — |
+| a manifest record missing or a digest changed | `TL_GAP` / `TL_FRAME_DIGEST` | `CLIP_TIMELINE` | — |
+| a frame's SVG or its record edited, missing or a symlink | `TL_FRAME_DIGEST` (or `TL_GAP`), the frame 404 | `CLIP_TIMELINE` | — |
+| the shared log, or another run's log | `TL_LOG_BINDING` / `TL_LOG_AHEAD` / `TL_LOG_PREFIX` | `CLIP_TIMELINE` | `VERIFY_LOG_BINDING` |
+
+Nothing is written on a refusal. `--frames` on the same directory lists PNG only, so it shows no
+frame of a demo run.
 
 ## The scrubber (`myco watch`, build PR B2)
 
@@ -157,3 +213,77 @@ run switch) it stays on, whatever the state says. Mock is decided by where a run
 the module that issues them, and nothing in this stack issues one yet: it will be the
 sealed-capture opener (build PR B6, receipt-bound). Until then every run is mock, and a
 hand-built record of the same shape is refused.
+
+## Clip export: a MOCK preview GIF (build PR B5)
+
+```
+myco clip export --run <runId> --task <taskId> --from <i> --to <j> \
+                 --decision-log <file> \
+                 (--frames <dir> | --sealed-capture <vaultRoot> | --demo-frames <replayDir>) \
+                 --out <path.gif> [--width <px>] [--identity-file <file>] \
+                 [--user-file <file>] [--json]
+```
+
+This exports frames `i..j` of a run as a GIF: the frames the mock demo draws (its SVG, read by a
+strict reader of exactly the subset `render-frame.ts` writes; anything else in a frame refuses
+it; a recorded demo run's frames through `--demo-frames`, drawn again as above) and, once the OCR backstop lands, the PNG frames of a recorded run (below). Every frame
+passes the watch view's redaction first.
+
+**Recorded screenshots wait for the OCR backstop.** Spec §2.7 OCRs "every exported frame whose
+source provenance is `file`" and never exports one unscanned. The OCR engine is build PR B6's,
+so until it lands every frame this process did not draw is refused with
+`CLIP_OCR_UNAVAILABLE`: the PNG frames that `--frames` and `--sealed-capture` read, and `/clip`
+on a `myco watch --frames` view. Nothing is written. Only the frames this process draws (the
+mock demo's SVG) export. The lead confirmed this; the unlock is tracked in #839. The verdict band is burned into every frame: the run, the task, the frame number, the
+latest decision pinned at or before that frame, and `GATE MYCO.GATE/V1  MOCK · NOT EVIDENCE`
+(the spec's `myco.gate/v1`, upper-cased because the band font has no lower case). A sheared,
+checkered `MOCK` watermark covers the content of every frame, and a 2.5 s end card shows the
+verdict and `GATE VERDICT · NOT A GRADE`. The band is drawn in a fixed in-repo bitmap font from
+closed fields only. An id that carries an identity string (the host's, or one from
+`--identity-file` / `--user-file`) is shown as `H-` and 12 hex digits.
+
+Every line of the band and the end card is drawn whole, or the clip is refused with
+`CLIP_BUDGET`; text is never cut at an edge. So a clip narrower than 462 px (where the MOCK line
+would not fit) is refused, and so is a content area under 58 px high (where the end card's two
+lines would not fit). An id too long for line 1 is drawn as `H-` and 12 hex digits, so two long
+ids that share a prefix still differ; a run whose line 1 does not fit even then is refused.
+
+The band pins exactly what the scrubber pins. A line after the last capture is never drawn: no
+later frame anchors it, so the scrubber lists it apart and the clip leaves it out. The todo
+demo's calls all land after its last frame, so its clip shows `NO DECISION YET` on every frame.
+The multi-step Calc demo captures a frame after each call (#805), so its clip shows each verdict
+from its frame on: `NO DECISION YET`, then `REFUTED`, then `VERIFIED`.
+
+The GIF is deterministic, carries no metadata (no comment or other extension, nothing after the
+trailer), and fits the postable budget: at most 5 MiB, at most 15 s, at most 125 source frames
+(at most 10 fps), 720 px wide by default, 462 at least and 960 at most. Over budget is refused
+with `CLIP_BUDGET`, never downscaled or cut short.
+
+The export writes one file, `--out`, and nothing else. `--out` is checked before anything is
+read, with the same helpers as proof `--out` (#776): it must resolve to one target (no `..`
+after a symlink or a missing directory), must not be a symlink (even a dangling one), and must
+lie outside every input directory (the frames, the decision log's directory and each identity
+file's), and nothing may exist there yet. The identity files are read next, before any frame
+or log; one that cannot be read is refused. `--out` is then created exclusively, so a file that
+appears in between is refused too, never overwritten. There is no sidecar. The summary it prints is machine-marked `"mock": true`. No flag turns the watermark
+or the band's MOCK line off (a `--width` too narrow for that line is refused), and no flag marks
+a run real.
+
+The watch server serves the same preview at `GET /clip/<runId>/<from>/<to>.gif` (an attachment
+marked `X-Myco-Mock: 1`), for mock runs only, rendered in memory: the server writes no file.
+One clip renders at a time (the next gets 503), the view keeps answering while it renders, and
+a render still running after 30 s is refused with `CLIP_BUDGET`. A client that goes away stops
+its render at the next frame, and a render that fails answers 500 and frees the slot. On
+`myco watch --demo calc-multi-step` and on `myco watch --demo-frames` the clip renders from the
+joined timeline. `myco watch --demo todo-items` binds two tasks, so its live view is not joined
+and its clip is refused (`TL_NO_TIMELINE`, `CLIP_TIMELINE`); replay that demo's runs with
+`--demo-frames`, one run and its task at a time.
+
+Refusals are codes only: `CLIP_TIMELINE` (the join is invalid, or a decision came before the
+first frame), `CLIP_FRAMES`, `CLIP_FRAME_REFUSED` (a frame the watch view would not serve, or a
+demo frame outside the renderer's subset), `CLIP_OCR_UNAVAILABLE` (a recorded frame, with no
+OCR engine yet), and `CLIP_BUDGET`.
+
+`myco clip verify <clip.gif> --sidecar <file> --decision-log <file>` refuses a mock preview
+with `CLIP_NO_SIDECAR`, since it has no sidecar. It never exits 0 in this stack: the evidence
+clip and its sidecar (build PR B6) wait on the sealed run record.

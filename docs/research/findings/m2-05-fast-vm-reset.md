@@ -8,13 +8,20 @@
 > surface or a build, read it as *one option's requirements*, not as the decided
 > wedge. Task-design implications route to the Evaluation Foundry (P-TIF-6).
 
-> **Correction (verifier round, 2026-11-21): the 8.3 s live path is NOT the default.**
+> **Correction (verifier round, 2026-11-21; timing updated 2026-12-02): the 8.3 s live path is NOT the default.**
 > `scripts/reset-trial-vm.sh` — the sweep default — uses a **disk-only cold restore**
-> and costs **~21 s warm / ~165 s from a fresh UTM start**, versus the live path's
+> and measures **134–183 s** on the Windows VM (134–152 s across 5 quiet runs in
+> [docs/coordination/m1-state.md](../../coordination/m1-state.md) log 39 and
+> [docs/eval-runbook.md](../../eval-runbook.md) §3.2; 182.8 s median `resetMs` on
+> the 29 scored C1 rows, range 22.2–235.1 s, in
+> [docs/research/experiments/c1-arm-002/FINAL.md](../experiments/c1-arm-002/FINAL.md)
+> §Timeouts; higher under load, e.g. 279 s end to end at load ~9.7 in
+> [docs/eval-runbook.md](../../eval-runbook.md) §3.2), versus the live path's
 > ~7–8.6 s. It is cold *because* the live path wedges (see §3). This finding was
 > briefed as "get resets under 10 s" against a 10 s target; both framings were wrong
 > about which path is in use. Read every "8.3 s" below as *the live path's measured
-> cost*, and the comparison baseline for M2 as **~21 s (cold, default)**.
+> cost*, and the comparison baseline for M2 as **134–183 s (cold, default; higher
+> under load)**.
 > Mid-trial restore is therefore an **experiment to run**, not an adopted M2 primitive.
 
 Date: 2026-11-21. Branch: `myco/m2-research`. Level: L1 (primary sources only). Read-only; no VM touched.

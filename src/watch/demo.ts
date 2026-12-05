@@ -7,7 +7,9 @@
  * Roles stay apart: this module is the demo HARNESS. It renders one SVG frame per
  * mock-desktop action into an in-memory frame source (provenance `rendered`: the only SVG the
  * server will serve, round 2 D1), and the demo writes its decision log; the watch server only
- * reads both. Nothing here gives the server a handle on the gate.
+ * reads both. Each frame is also written under `replay/<runId>/` with what it was drawn from
+ * (`demo-record.ts`, issue #1019), never served from there by this server. Nothing here gives
+ * the server a handle on the gate.
  */
 import { mkdirSync, mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -17,10 +19,12 @@ import {
   MS_SCENARIOS,
   MS_TASK_ID,
   type MsReport,
+  replayFiles,
   runMultiStepMockDemo,
 } from "../gate/multistep-demo.ts";
-import { renderedFrameSource } from "./frames.ts";
-import { gridFrameSvg, todoFrameSvg } from "./render-frame.ts";
+import type { DemoFrameView } from "./demo-frames.ts";
+import { DemoFrameRecorder, gridView, todoView } from "./demo-record.ts";
+import { type FrameSource, renderedFrameSource } from "./frames.ts";
 import { startWatchServer, type WatchServer, type WatchServerOptions } from "./server.ts";
 
 export type DemoFamily = "todo-items" | "calc-multi-step";
@@ -61,7 +65,27 @@ export async function startWatchDemo(opts: WatchDemoOptions): Promise<WatchDemo>
   mkdirSync(outDir, { recursive: true });
   const decisionLog = join(outDir, "gate-decisions.jsonl");
   const plan = demoPlan(opts.family);
-  const frames = renderedFrameSource(new Set(plan.runs));
+  const listed = new Set(plan.runs);
+  const frames = renderedFrameSource(listed);
+  // Replay (issue #805, RS-04 demo variant; issue #1019): both demos write each bound trial's
+  // own log, timeline manifest and frames under `replay/<runId>/`, a harness-owned directory
+  // beside the shared log (never under the agent's guest dir), for `myco watch --demo-frames`
+  // and `myco clip export --demo-frames` later. Live, the server joins them for
+  // `/timeline/<run>` on the multi-step demo, whose one task binds every run: each run's own
+  // log, never the shared one (§1.2). The todo demo binds two tasks, so its live view stays
+  // unjoined (TL_NO_TIMELINE) and is replayed from the recorded files, one run at a time.
+  const replayDir = join(outDir, "replay");
+  const recorder = new DemoFrameRecorder(replayDir);
+  const joinLive = opts.family === "calc-multi-step";
+  const served: FrameSource = !joinLive
+    ? frames
+    : {
+        provenance: frames.provenance,
+        count: (runId) => frames.count(runId),
+        read: (runId, index) => frames.read(runId, index),
+        timelineFile: (runId) =>
+          listed.has(runId) ? replayFiles(replayDir, runId).manifest : null,
+      };
   const server = await startWatchServer({
     ...(opts.host === undefined ? {} : { host: opts.host }),
     ...(opts.port === undefined ? {} : { port: opts.port }),
@@ -70,17 +94,26 @@ export async function startWatchDemo(opts: WatchDemoOptions): Promise<WatchDemo>
     runs: plan.runs,
     tasks: plan.tasks,
     decisionLog,
-    frames,
+    ...(!joinLive
+      ? {}
+      : {
+          decisionLogs: new Map(
+            plan.runs.map((runId) => [runId, replayFiles(replayDir, runId).log] as const),
+          ),
+        }),
+    frames: served,
   });
   const steps = new Map<string, number>();
   /**
    * Draw and serve one frame. Returns the SVG exactly as the frame source now serves it, so
    * the demo's in-memory timeline (B1) hashes the served bytes; nothing if it was not kept.
    */
-  const writeFrame = (runId: string, svg: (step: number) => string): string | undefined => {
+  const writeFrame = (runId: string, view: DemoFrameView): string | undefined => {
     const step = (steps.get(runId) ?? 0) + 1;
     steps.set(runId, step);
-    const drawn = svg(step);
+    // Drawn once, by the recorder: the same bytes go to disk (with what they were drawn from)
+    // and to the in-memory source the server serves.
+    const drawn = recorder.draw(runId, view, step);
     const before = frames.count(runId);
     frames.push(runId, drawn);
     return frames.count(runId) > before ? drawn : undefined;
@@ -89,12 +122,13 @@ export async function startWatchDemo(opts: WatchDemoOptions): Promise<WatchDemo>
     opts.family === "calc-multi-step"
       ? runMultiStepMockDemo({
           outDir,
-          onFrame: (runId, state) => writeFrame(runId, (step) => gridFrameSvg(state, step)),
+          replayDir,
+          onFrame: (runId, state) => writeFrame(runId, gridView(state)),
         })
       : runMockDemo({
           outDir,
-          onFrame: (runId, observation) =>
-            writeFrame(runId, (step) => todoFrameSvg(observation, step)),
+          replayDir,
+          onFrame: (runId, observation) => writeFrame(runId, todoView(observation)),
         });
   // Keep an unobserved rejection from crashing the process; callers await `done`.
   done.catch(() => {});

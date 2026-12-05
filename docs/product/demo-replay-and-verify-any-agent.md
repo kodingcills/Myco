@@ -135,6 +135,12 @@ a code only by a new version of this page.
 | `CLIP_CODES` (export and `myco clip verify`) | `CLIP_NO_SIDECAR`, `CLIP_SCHEMA`, `CLIP_DIGEST`, `CLIP_FILE`, `CLIP_FRAMES`, `CLIP_BAND`, `CLIP_LOG_LINE`, `CLIP_LOG_PREFIX`, `CLIP_LOG_BINDING`, `CLIP_DECISION`, `CLIP_LOG_ONLY`, `CLIP_SEAL`, `CLIP_MOCK`, `CLIP_EVIDENCE`, `CLIP_TIMELINE`, `CLIP_CLAIM`, `CLIP_RUN_RECORD`, `CLIP_RECOMPUTE`, `CLIP_SOURCE`, `CLIP_OCR_HIT`, `CLIP_OCR_UNAVAILABLE`, `CLIP_BUDGET`, `CLIP_FRAME_REFUSED` |
 | `VERIFY_CODES` (`myco verify`) | `VERIFY_LOG_DISAGREES`, `VERIFY_LOG_BINDING`, `VERIFY_CHECKPOINT_MISMATCH`, `VERIFY_KEY_REFUSED`, `VERIFY_RECORDING_MISMATCH`, `VERIFY_R5_FAILED`, `VERIFY_BUNDLE_REFUSED`, `VERIFY_TRANSCRIPT_REFUSED`, `VERIFY_EPISODE_REFUSED`, `VERIFY_LEDGER_REFUSED`, plus `integrity:<code>` (the vault's own codes, passed through) |
 
+Two `myco verify` outcomes are named here so that the implementation and this page agree
+(#815 F3). No code is added. A malformed or unterminated decision-log line is
+`VERIFY_LOG_BINDING` ([§3.2](#32-what-it-does) step 3). A leak-backstop refusal of verify's
+own output has no code by design. It is named by exit 2 and its fixed stderr line
+([§3.1](#31-the-cli), "Backstop refusal").
+
 ### 1.2 Attribution: a decision belongs to the trial its gate is bound to
 
 Every gate is bound to exactly one trial: `myco-gate mcp --task <t> --run <r>` and
@@ -449,8 +455,14 @@ last frame of run `r` whose capture finished before line `d` was in the log**:
   is exact, not a guess: no frame was captured between them.
 - A decision with no frame before it is **unpinned** (`TL_NO_FRAME_BEFORE`). The scrubber shows
   it in a "before the first frame" slot. A clip containing it is refused.
-- A decision after the last frame pins to the last frame. On a sealed run, this is where the
-  harness's own post-capture check lands ([§2.3](#23-what-real-runs-show-today)).
+- A decision after the last frame has no anchor after it. The join pins it to the last frame,
+  but no capture's `logAfter` closes that line, so nothing vouches for where it landed. The
+  view serves such a line as **unanchored** (its ordinal and call number only: no frame, no
+  verdict, never pinned) until the sealed checks (B4, B6) cover it. On a sealed run, this is
+  where the harness's own post-capture check lands ([§2.3](#23-what-real-runs-show-today)),
+  so the false-done `refuted` line of §2.3 is such a line: the scrubber cannot show that
+  verdict on a recorded run until B4 and B6 land. A demo that takes a capture after each gate
+  call (the mock demos, issue #805) leaves no decision after its last frame.
 
 **Consistency checks.** The joiner checks the following for the run, every time it is
 computed. Any failure **invalidates the join for that run**: the scrubber shows frames and
@@ -949,8 +961,10 @@ the same PR:
 
 No row is weakened, and no existing test assertion is relaxed. The static import allowlist in
 `test/watch/server-security.test.ts` is **extended, never relaxed**: B2 adds exactly
-`./timeline.ts` and `node:crypto`, B5 adds exactly the pure clip modules; no entry is removed
-and no other assertion changes.
+`./timeline.ts`, `./run-trust.ts` and `node:crypto`, B5 adds exactly the pure clip modules; no
+entry is removed and no other assertion changes. `./run-trust.ts` is the run-trust classifier
+that decides the MOCK watermark B2's `/timeline` route and page carry; it imports only
+`../gate/api.ts` and is in the static write scan.
 
 | `docs/gate/watch.md` row | Status | What changes, and why it is still safe |
 |---|---|---|
@@ -958,7 +972,7 @@ and no other assertion changes.
 | No DNS rebinding | holds unchanged | The `Host` check runs before routing, so it covers the new routes |
 | No CORS | holds unchanged | The new routes set no `Access-Control-Allow-*`; a foreign `Origin` is still 403 |
 | Read-only | text amended (B2, B5) | The route list in the test column gains `/timeline/…` and `/clip/…`. Every non-GET method still gets 405 before routing, and the new routes read no body. The "every non-GET method × every route" matrix covers them |
-| No handle on the gate | text amended (B2, B5) | **B2:** the row's "only inputs are a log path and a frame source" becomes "one log path per listed run (`--decision-log <file>`, or `--decision-log <runId>=<file>` with several runs), a frame source, and the timeline manifest beside the frames". The server imports B1's joiner, `src/watch/timeline.ts`, which hashes frames and log prefixes with `node:crypto`'s `createHash` only (no key, no HMAC, no random) and reads with the same `node:fs` read calls. The joiner has no write call, no process spawn, no network call and no vault or secret-file import. Safe because hashing is a pure function of bytes the server already reads read-only, and each log is still opened `O_RDONLY \| O_NOFOLLOW` by the existing tail. **B5:** the server may also import the pure clip modules: the bitmap font, the band renderer, the GIF encoder and `exportMockPreview`. None has a write call, a process spawn, a network call, a vault import or a key parameter. The vault-reading part (`openSealedTimeline`, `exportEvidenceClip`, sealed `myco clip verify`) is CLI-only, and the static import scan proves it is outside the server's import graph. So after both, the server still holds no handle on the gate, the vault, an oracle, the agent or a key |
+| No handle on the gate | text amended (B2, B5) | **B2:** the row's "only inputs are a log path and a frame source" becomes "one log path per listed run (`--decision-log <file>`, or `--decision-log <runId>=<file>` with several runs), a frame source, and the timeline manifest beside the frames". The server imports B1's joiner, `src/watch/timeline.ts`, which hashes frames and log prefixes with `node:crypto`'s `createHash` only (no key, no HMAC, no random) and reads with the same `node:fs` read calls, and the run-trust classifier `src/watch/run-trust.ts`, which decides the MOCK watermark and imports only `src/gate/api.ts`. Neither has a write call, a process spawn, a network call or a vault or secret-file import. Safe because hashing is a pure function of bytes the server already reads read-only, and each log is still opened `O_RDONLY \| O_NOFOLLOW` by the existing tail. **B5:** the server may also import the pure clip modules: the bitmap font, the band renderer, the GIF encoder and `exportMockPreview`. None has a write call, a process spawn, a network call, a vault import or a key parameter. The vault-reading part (`openSealedTimeline`, `exportEvidenceClip`, sealed `myco clip verify`) is CLI-only, and the static import scan proves it is outside the server's import graph. So after both, the server still holds no handle on the gate, the vault, an oracle, the agent or a key |
 | Passive | text amended (B2) | **B2:** the row's "The log and frames are opened `O_RDONLY \| O_NOFOLLOW`" becomes "The logs, the frames and the timeline manifest (`timeline.jsonl`) are opened `O_RDONLY \| O_NOFOLLOW`". Serving `/timeline` and `/clip` renders in memory and writes nothing. The tree snapshot covers them and the manifest |
 | No path traversal | text amended (B2, B5) | The new routes take a listed run id and decimal frame ordinals checked against the server's own listing, never a name or path. `%`, `?`, `\` and dot segments still get 400. The 23-form traversal corpus runs against both routes. **B2:** the manifest is read only at `timeline.jsonl` in the frame source's directory for the run, a fixed name, never a request value; it is opened `O_RDONLY \| O_NOFOLLOW` and refused like a frame if it is a symlink or not a regular file (the join is then `TL_NO_TIMELINE`) |
 | Frame redaction | holds unchanged | Every frame in a mock preview passes `servableFrame` / `sanitizePng` (or is a frame this process rendered) before it is drawn into the GIF |
@@ -1058,6 +1072,14 @@ myco verify <runId> --task <taskId> --mock-evidence <evidenceRoot> [same optiona
 }
 ```
 
+- **Backstop refusal (#815 F3).** If the backstop flags anything in verify's own output,
+  nothing of the result is printed: no `myco.verify/1` object, so no code. The run is
+  `uncertain`, exit 2, and stderr carries exactly one fixed line:
+  `myco verify: the output backstop refused the result; no verdict shown`. This outcome is
+  named by that exit code and that line, not by a `VERIFY_CODES` member. A code would have to
+  be printed inside the output the backstop has just refused. The line quotes no value from
+  the result or the input.
+
 ### 3.2 What it does
 
 1. **Open the evidence host-side.** The source depends on the flag:
@@ -1104,7 +1126,10 @@ myco verify <runId> --task <taskId> --mock-evidence <evidenceRoot> [same optiona
    ([§1.2](#12-attribution-a-decision-belongs-to-the-trial-its-gate-is-bound-to)), never by the
    line's `request.runId`. The log first passes the binding check of §1.2; a line that breaks
    it makes the result `uncertain` with `VERIFY_LOG_BINDING` (a shared log or another trial's
-   log), and no call is compared. A call naming another trial is still this run's call. Each
+   log), and no call is compared. A line that cannot be attributed at all gives the same code,
+   `VERIFY_LOG_BINDING` (#815 F3). Such a line is either not one JSON gate decision (malformed
+   JSON, or another shape) or an unterminated last line (a cut-off write). A call naming
+   another trial is still this run's call. Each
    line is then recomputed by its shape (§1.2):
    - **S2 and S3 lines.** The line's `request` (the agent's `taskId`, `runId`, `claim`, as the
      gate logged it) goes through `parseGateRequest` and the bound gate's assignment check,
@@ -1172,7 +1197,7 @@ myco verify <runId> --task <taskId> --mock-evidence <evidenceRoot> [same optiona
 | Code | When |
 |---|---|
 | `VERIFY_LOG_DISAGREES` | a compared logged decision differs from the recompute (step 4) |
-| `VERIFY_LOG_BINDING` | the decision log fails the binding check (step 3) |
+| `VERIFY_LOG_BINDING` | the decision log fails the binding check (step 3), or a line of it is not one JSON gate decision (malformed JSON, another shape) or is an unterminated last line (step 3) |
 | `VERIFY_CHECKPOINT_MISMATCH` | on a `--vault` run, the log's lines and the sealed checkpoints do not match one to one, in order, by digest (step 4, [§1.4](#14-checkpointed-mid-run-capture)) |
 | `VERIFY_KEY_REFUSED` | the `--vault-key-file` fails the checks of [§1.3](#13-the-vault-key-file-for-real-runs) (a symlink, not a regular file, not owned by the caller, group or other permission bits, over 128 bytes, or not exactly 32 bytes of hex key); no vault open is attempted (step 1) |
 | `VERIFY_RECORDING_MISMATCH` | a recording field or workflow copy differs from the operator's pinned spec, or carries a closed constant or field it must not ([§3.4](#34-a-recording-cannot-smuggle-evidence)) |
@@ -1444,8 +1469,8 @@ means. Test file names are the ones the build PRs must create or extend.
 
 - **Probe:** every existing case in `test/watch/server-security.test.ts`,
   `test/watch/round2.test.ts` and `test/watch/round3.test.ts` passes, unchanged except for
-  one extension: the static import allowlist gains exactly `./timeline.ts` and `node:crypto`
-  in B2 and exactly the pure clip modules in B5, with no entry removed (extended, never
+  one extension: the static import allowlist gains exactly `./timeline.ts`, `./run-trust.ts`
+  and `node:crypto` in B2 and exactly the pure clip modules in B5, with no entry removed (extended, never
   relaxed). The
   "every non-GET method × every route" matrix and the traversal corpus are extended to
   `/timeline/…` and `/clip/…`. The static import/write scan covers the new modules and shows
@@ -1790,7 +1815,7 @@ it is fixed. Then restore the head and confirm the probes pass.
 | PR | Scope | Covers | Tier | VM | Depends on | Revert check |
 |---|---|---|---|---|---|---|
 | B1 | Timeline manifest (`myco.watch-timeline/1`), the shared line-count and prefix function, the binding check, the joiner (`src/watch/timeline.ts`), and the mock demo keeping one in-memory log and timeline per gate | RS-01, RS-02, RS-03 | 2 | No VM | none | Revert `src/watch/timeline.ts` and the demo change: `test/watch/timeline.test.ts` fails |
-| B2 | Scrubber: `GET /timeline/<run>`, page slider, decision jumps, per-run `--decision-log <runId>=<file>`; security matrix extended; the static import allowlist extended by exactly `./timeline.ts` and `node:crypto`; the B2 text of six `docs/gate/watch.md` rows (Read-only, No handle on the gate, Passive, No path traversal, Bounded memory, Redaction by allowlist) and the Limits addition, [§2.8](#28-security-model-what-holds-and-what-changes) | RS-04, RS-13 | 2 | No VM | B1 | Revert the route and page: `test/watch/scrubber-e2e.test.ts` and the extended matrix fail |
+| B2 | Scrubber: `GET /timeline/<run>`, page slider, decision jumps, per-run `--decision-log <runId>=<file>`; security matrix extended; the static import allowlist extended by exactly `./timeline.ts`, `./run-trust.ts` and `node:crypto`; the B2 text of six `docs/gate/watch.md` rows (Read-only, No handle on the gate, Passive, No path traversal, Bounded memory, Redaction by allowlist) and the Limits addition, [§2.8](#28-security-model-what-holds-and-what-changes) | RS-04, RS-13 | 2 | No VM | B1 | Revert the route and page: `test/watch/scrubber-e2e.test.ts` and the extended matrix fail |
 | B3 | Side by side: `--pair`, pair checks against episodes and ledger, align by decision | RS-05 | 2 | No VM | B2 | Revert the pair code: `test/watch/pair.test.ts` fails |
 | B4 | Clip core: bitmap font, band renderer from `BandFields`, deterministic GIF encoder with reserved palette, sidecar, digests, log-only `myco clip verify` (in-memory export only; nothing written) | RS-06, RS-07, RS-12 | 2 | No VM | B1 | Revert `src/watch/clip/`: `test/watch/clip-verify.test.ts` and `test/watch/clip-band.test.ts` fail |
 | B5 | Mock preview export: the watermark on live and exported frames, `exportMockPreview`, `GET /clip/...` for mock runs only, `myco clip export` writing one path, budget; the static import allowlist extended by exactly the pure clip modules; the B5 text of five `docs/gate/watch.md` rows (all of B2's except Passive), [§2.8](#28-security-model-what-holds-and-what-changes) | RS-08, RS-13, RS-14, RS-15 | 2 | No VM | B2, B4 | Revert the export code: `test/watch/mock-watermark.test.ts`, `test/watch/clip-cli.test.ts`, `test/watch/clip-budget.test.ts` and the `/clip` rows of the extended matrix fail |

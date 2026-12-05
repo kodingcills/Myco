@@ -25,8 +25,16 @@ native binding in v0 or v1.
    agent drives Myco with no custom harness. If the SDK uses the same MCP surface the
    agent uses, the SDK run is evidence for that claim; a binding run is not.
 4. **Latency is irrelevant at this scale.** A stdio round trip is milliseconds. The
-   operations it fronts take seconds (an act step) to ~21 s (the default reset;
-   m2-05). Process spawn happens once per session.
+   operations it fronts take seconds (an act step) to 134–183 s (the measured default
+   Windows cold reset: 134–152 s across 5 quiet runs in
+   [docs/coordination/m1-state.md](../coordination/m1-state.md) log 39 and
+   [docs/eval-runbook.md](../eval-runbook.md) §3.2, to 182.8 s median `resetMs` on
+   the 29 scored C1 rows in
+   [docs/research/experiments/c1-arm-002/FINAL.md](../research/experiments/c1-arm-002/FINAL.md)
+   §Timeouts, with higher times under load such as 279 s end to end at load ~9.7 in
+   [docs/eval-runbook.md](../eval-runbook.md) §3.2; see also
+   [m2-05](../research/findings/m2-05-fast-vm-reset.md)). Process spawn happens once
+   per session.
 5. **No build matrix.** A native module means per-OS, per-arch, per-Node-ABI builds
    and a packaging story. The spec already rejects native shells for v0/v1 for the
    same reason.

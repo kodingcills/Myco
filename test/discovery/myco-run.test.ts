@@ -39,9 +39,17 @@ function dir(): string {
   return mkdtempSync(join(tmpdir(), "myco-run-"));
 }
 
-/** Run the CLI with no controlling terminal: stdin is a closed pipe, not a TTY. */
+/**
+ * Run the CLI with no controlling terminal: stdin is a closed pipe, not a TTY.
+ *
+ * Spawned as `node --import tsx`, never through pnpm (#813): pnpm writes its
+ * own lines to stdout (an "Unsupported engine" WARN under Node 22, since
+ * package.json asks for >=24), so stdout would not be the CLI's alone and the
+ * `--json` contract ("exactly one JSON object, nothing else") could not be
+ * asserted on it.
+ */
 function cli(args: readonly string[]) {
-  return spawnSync("pnpm", ["exec", "tsx", "scripts/myco-run.ts", ...args], {
+  return spawnSync(process.execPath, ["--import", "tsx", "scripts/myco-run.ts", ...args], {
     cwd: root,
     encoding: "utf8",
     stdio: ["pipe", "pipe", "pipe"],

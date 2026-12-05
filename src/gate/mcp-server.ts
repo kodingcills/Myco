@@ -83,8 +83,9 @@ function reply(id: unknown, outcome: RpcResult): string {
 async function callTool(gate: Gate, params: Record<string, unknown>): Promise<RpcResult> {
   if (typeof params.name !== "string")
     return { ok: false, code: -32602, message: "missing tool name" };
+  // The caller's tool name and method are never echoed (H-02): fixed text only.
   if (params.name !== GATE_TOOL) {
-    return { ok: false, code: -32602, message: `unknown tool: ${params.name}` };
+    return { ok: false, code: -32602, message: "unknown tool" };
   }
   // The arguments go to the gate as-is; the gate's own parser is the only judge of them.
   const result = await gate.check(params.arguments ?? {});
@@ -168,7 +169,7 @@ export async function handleLine(
       outcome = await callTool(gate, params);
       break;
     default:
-      outcome = { ok: false, code: -32601, message: `method not found: ${request.method}` };
+      outcome = { ok: false, code: -32601, message: "method not found" };
   }
   return hasId ? reply(id, outcome) : undefined;
 }

@@ -20,6 +20,7 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   writeFileSync,
 } from "node:fs";
@@ -35,6 +36,7 @@ import { CHILD_ENV_ALLOWLIST } from "../../src/pilot/config.ts";
 import {
   ACTUATOR_CODES,
   ACTUATOR_STATE_FILE,
+  HCU_ACTION_LOG_FILE,
   HCU_GUEST_COMMAND,
 } from "../../src/pilot/hcu-actuator.ts";
 import {
@@ -785,6 +787,125 @@ describe("#743 round 3: the agent's OWN session dies while a new one works (real
       ]);
       expect(existsSync(join(vmDir, "ssh-count"))).toBe(false);
       expect(readActuatorRecord(trialDir)).toEqual({ state: "lost", cause: "restart" });
+    },
+  );
+
+  /**
+   * #833: the real CLI, started in `cwd` with `--state-file <trialDir>/actuator-state.json`,
+   * sent `calls` one at a time (each waits for its reply), then stdin closed.
+   */
+  function realCli(o: { readonly cwd?: string; readonly prepare?: (trialDir: string) => void }) {
+    const root = mkdtempSync(join(tmpdir(), "hcu-cli-"));
+    const bin = join(root, "bin");
+    const home = join(root, "home");
+    const vmDir = join(home, "VMs", "myco-win11");
+    const trialDir = join(root, "trial");
+    for (const d of [bin, vmDir, trialDir]) mkdirSync(d, { recursive: true });
+    writeFileSync(join(bin, "ssh"), FAKE_SSH);
+    chmodSync(join(bin, "ssh"), 0o755);
+    o.prepare?.(trialDir);
+    const cwd = o.cwd ?? trialDir;
+    const tsx = pathToFileURL(join(ROOT, "node_modules", "tsx", "dist", "loader.mjs")).href;
+    const cli = nodeSpawn(
+      process.execPath,
+      [
+        "--import",
+        tsx,
+        join(ROOT, "scripts", "myco-hcu.ts"),
+        "mcp",
+        "--hcu-command",
+        HCU_GUEST_COMMAND,
+        "--state-file",
+        join(trialDir, ACTUATOR_STATE_FILE),
+      ],
+      {
+        cwd,
+        env: {
+          HOME: home,
+          PATH: [bin, dirname(process.execPath), "/usr/bin", "/bin"].join(delimiter),
+        },
+        stdio: ["pipe", "pipe", "ignore"],
+      },
+    );
+    const exited = new Promise<number | null>((r) => cli.on("close", (code) => r(code)));
+    let buffer = "";
+    const waiting: ((reply: Record<string, unknown> | null) => void)[] = [];
+    cli.stdout.on("data", (d: Buffer) => {
+      buffer += d.toString("utf8");
+      let nl = buffer.indexOf("\n");
+      while (nl >= 0) {
+        const lineText = buffer.slice(0, nl);
+        buffer = buffer.slice(nl + 1);
+        if (lineText.trim() !== "") waiting.shift()?.(JSON.parse(lineText));
+        nl = buffer.indexOf("\n");
+      }
+    });
+    void exited.then(() => {
+      for (const w of waiting.splice(0)) w(null);
+    });
+    let id = 0;
+    return {
+      trialDir,
+      vmDir,
+      exited,
+      /** One tool call's structured reply (a screenshot's whole result); null when the CLI exited without answering. */
+      call: (name: string, args?: object) =>
+        new Promise<unknown>((resolve) => {
+          waiting.push((r) =>
+            resolve(
+              r === null
+                ? null
+                : ((r.result as { structuredContent?: unknown }).structuredContent ?? r.result),
+            ),
+          );
+          cli.stdin.write(
+            `${JSON.stringify({ jsonrpc: "2.0", id: ++id, method: "tools/call", params: args === undefined ? { name } : { name, arguments: args } })}\n`,
+            () => {},
+          );
+        }),
+      end: () => cli.stdin.end(),
+    };
+  }
+
+  it(
+    "#833 D2: a REAL restart (session record and state file both there) keeps `restart`, exits before answering, never opens ssh and leaves the first actuator's state file untouched",
+    T,
+    async () => {
+      const firstState = '{"first":"actuator"}\n';
+      const c = realCli({
+        prepare: (dir) => {
+          startActuatorRecord(dir).markHeld();
+          writeFileSync(join(dir, ACTUATOR_STATE_FILE), firstState);
+        },
+      });
+      const reply = await c.call("screenshot");
+      c.end();
+      expect(await c.exited).toBe(1);
+      expect(reply).toBeNull();
+      expect(readActuatorRecord(c.trialDir)).toEqual({ state: "lost", cause: "restart" });
+      expect(readFileSync(join(c.trialDir, ACTUATOR_STATE_FILE), "utf8")).toBe(firstState);
+      expect(existsSync(join(c.trialDir, HCU_ACTION_LOG_FILE))).toBe(false);
+      expect(existsSync(join(c.vmDir, "ssh-count"))).toBe(false);
+    },
+  );
+
+  it(
+    "#833 hardening: started in the WRONG working directory, the CLI still writes all three records beside --state-file, and nothing in its working directory",
+    T,
+    async () => {
+      const wrong = mkdtempSync(join(tmpdir(), "hcu-wrong-cwd-"));
+      const c = realCli({ cwd: wrong });
+      expect(await c.call("screenshot")).toMatchObject({ content: [{ type: "image" }] });
+      expect(await c.call("click", { x: 1, y: 1 })).toMatchObject({ outcome: "delivered" });
+      c.end();
+      expect(await c.exited).toBe(0);
+      // The session record is in the trial directory and says what happened on the session.
+      expect(readActuatorRecord(c.trialDir)).toEqual({ state: "held" });
+      for (const name of [ACTUATOR_STATE_FILE, HCU_ACTION_LOG_FILE, HCU_ACTUATOR_RECORD])
+        expect(existsSync(join(c.trialDir, name)), name).toBe(true);
+      expect(readdirSync(wrong)).toEqual([]);
+      // So a harness reading the trial directory sees it, not a missing record.
+      expect(readActuatorRecord(wrong)).toEqual({ state: "missing" });
     },
   );
 
