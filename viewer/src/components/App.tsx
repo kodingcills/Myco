@@ -6,6 +6,7 @@ import { parseHeadToHead, resolveSameOriginReportUrl } from "../data/head-to-hea
 import { joinSteps } from "../data/steps.ts";
 import { droppedFiles, selectionName } from "../open-files.ts";
 import { type Mode, useActiveRun, useViewer } from "../store.ts";
+import { CanvasApp } from "./canvas/CanvasApp.tsx";
 import { CompareApp } from "./HeadToHead.tsx";
 import { Inspector } from "./Inspector.tsx";
 import { OpenPicker, OpenScreen } from "./OpenScreen.tsx";
@@ -89,7 +90,23 @@ function focusRegion(name: string, lastFocus: Map<string, HTMLElement>) {
   return target;
 }
 
+function isCanvasHash(hash: string) {
+  return hash === "#/canvas" || hash.startsWith("#/canvas?") || hash.startsWith("#/canvas/");
+}
+
 export function App() {
+  const [canvasRoute, setCanvasRoute] = useState(() =>
+    typeof location === "undefined" ? false : isCanvasHash(location.hash),
+  );
+  useEffect(() => {
+    const sync = () => setCanvasRoute(isCanvasHash(location.hash));
+    window.addEventListener("hashchange", sync);
+    return () => window.removeEventListener("hashchange", sync);
+  }, []);
+  return canvasRoute ? <CanvasApp /> : <ViewerApp />;
+}
+
+function ViewerApp() {
   const run = useActiveRun();
   const mode = useViewer((state) => state.mode);
   const setMode = useViewer((state) => state.setMode);

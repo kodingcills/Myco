@@ -70,7 +70,7 @@ export function generateTheme(tokens) {
       else if (property === "lineHeight" && number) set(`${base}--line-height`, `${value}px`);
       else if (property === "weight" && number) set(`${base}--font-weight`, value);
       else if (property === "tracking" && number) set(`${base}--letter-spacing`, `${value}em`);
-      else if (property === "family" && ["sans", "mono"].includes(value))
+      else if (property === "family" && ["sans", "mono", "canvas"].includes(value))
         set(`${base}--font-family`, `var(--font-${value})`);
       else if (property === "case" && value === "upper")
         set(`${base}--text-transform`, "uppercase");
