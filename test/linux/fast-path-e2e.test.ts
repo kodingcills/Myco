@@ -127,6 +127,8 @@ describe.skipIf(!available)("fast path end to end (real Calc, scripted agent, $0
     argv: [
       "-p",
       "harness check",
+      "--setting-sources",
+      "",
       "--strict-mcp-config",
       "--tools",
       "",

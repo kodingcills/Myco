@@ -660,6 +660,8 @@ describe("real runGatedTrial on fc-v1 tasks (mock transport, no model)", () => {
     argv: [
       "-p",
       "edit the cell, save, then call the gate",
+      "--setting-sources",
+      "",
       "--strict-mcp-config",
       "--tools",
       "",

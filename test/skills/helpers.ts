@@ -75,6 +75,8 @@ export function plan(base: string): AgentLaunchPlan {
     argv: [
       "-p",
       "edit the cell, save, then call the gate",
+      "--setting-sources",
+      "",
       "--strict-mcp-config",
       "--tools",
       "",
