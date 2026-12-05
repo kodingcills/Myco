@@ -154,7 +154,7 @@ export const OSWORLD_ROUTE_MODULES: Readonly<Record<string, string>> = {
   "src/osworld-route/myco_osworld_shim.py":
     "8f51ae980c21d428d3d833e83a3c1d9ad4ae8194f970a2f3862eff2aeebd0063",
   "src/osworld-route/myco_profile_capture.py":
-    "68d30f9f233b8b9f3e1d022bb04ec3f06b5bc9f9dbb52e9a92463431a4003177",
+    "88144afe0f134fd2bf18a8e89118e0d4602203af09a9c19d338c705a80648806",
   "src/osworld-route/myco_run_record.py":
     "b184da3d40c53048c58af9187b99c4fa3a5cbfae502e36d17db2bd100acebd70",
 };
@@ -169,7 +169,7 @@ export const OSWORLD_ROUTE_MODULES: Readonly<Record<string, string>> = {
  * test/benchmark/upstream-r1-grade.test.ts recomputes it from the committed file.
  */
 export const OSWORLD_DONE_HOOK_SHA256 =
-  "fa50f4c0be330a92c2f545463799de19c0c7b119cc8c18c6b6c7def438b47c8d";
+  "7bc32b8320fa04a68d484f92359866080a2bf4e2f6a08a0f8bf9bb53ea86c148";
 
 /**
  * The Myco Linux fleet (lead rulings 2026-11-27 14:05Z and 14:37Z, #741): the R1 host. Every
@@ -195,13 +195,13 @@ export const MYCO_FLEET = {
     "src/benchmark/upstream/fleet/server.sha256":
       "7310403b5101629194d409b6f36b6bac3cd292bcfef0580a3b0de604aefd7ac1",
     "src/benchmark/upstream/fleet/myco_fleet_provider.py":
-      "c8431f04c6c4714d2271419ac85f0e33a471b964954544e55def230f7fb12b79",
+      "ede3396724059c8df591ccdc21f9903a186edb22819dd86d07e01bdb2649c9b0",
     "src/benchmark/upstream/fleet/desktop_env_providers.patch":
       "70222e0cc0cda0397958b94e4f7fd0370bcbf98aab463551cdf87eac897b2e7d",
   } as Readonly<Record<string, string>>,
   referenceFiles: {
     "src/benchmark/upstream/fleet/myco_fleet_provider.py":
-      "c8431f04c6c4714d2271419ac85f0e33a471b964954544e55def230f7fb12b79",
+      "ede3396724059c8df591ccdc21f9903a186edb22819dd86d07e01bdb2649c9b0",
     "src/benchmark/upstream/fleet/utm_reference_provider.py":
       "515cafae189b00b28380e3ad327783928860f2c2b5a82b11ba81ac10469d0150",
     "src/benchmark/upstream/fleet/desktop_env_providers.patch":

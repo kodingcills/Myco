@@ -118,8 +118,9 @@ Capture (#1092): in arm ``gate-before-done`` every DONE first captures the deskt
 state into the gate's evidence location, then asks the gate. ``wrap_agent`` binds the runner
 patch's ``GuestProfile`` to this one trial, with the evidence root of this trial's own gate
 command, and ``DoneGate`` refuses arm ``gate-before-done`` without a capture (and any other arm
-with one). A capture that fails ends the episode as a harness fault (``StateNotCaptured``), with
-no gate call and no decision. The capture is src/osworld-route/myco_profile_capture.py; this file
+with one). A confirmed Impress save prompt at the close deadline refutes the DONE locally
+(#1128 N3). A capture fault ends the episode with ``StateNotCaptured``, with no gate call and no
+decision. The capture is src/osworld-route/myco_profile_capture.py; this file
 does no file access.
 
 Wiring: the pinned runner constructs ``AnthropicAgent`` inline. The documented runner patch
@@ -982,8 +983,10 @@ class DoneGate:
                 out.append(action)
                 continue
             if self.arm == "gate-before-done":
-                self._capture()
-                accepted, verdict, codes = self._check(response)
+                if self._capture() == "IMPRESS_UNSAVED_CLOSE_TIMEOUT":
+                    accepted, verdict, codes = False, "refuted", ["IMPRESS_UNSAVED_CLOSE_TIMEOUT"]
+                else:
+                    accepted, verdict, codes = self._check(response)
                 self._decide({"verdict": verdict, "accepted": accepted, "reasonCodes": codes})
                 pending = feedback_text(verdict, codes)
             elif self.arm == "self-check":
@@ -1023,12 +1026,13 @@ class DoneGate:
 
         Runs on every DONE in arm gate-before-done, before the gate is asked, so the gate reads
         the state as it is at this DONE. The capture lives outside this file, which does no
-        file access. If it fails, the episode stops here with ``StateNotCaptured``: a harness
+        file access. A confirmed unsaved close timeout is returned to the caller. If capture
+        raises, the episode stops here with ``StateNotCaptured``: a harness
         fault, with no gate call and no decision, never an outcome and never an acceptance.
         """
         try:
-            self.capture({"taskId": self.task_id, "runId": self.run_id,
-                          "seq": len(self.decisions) + 1})
+            return self.capture({"taskId": self.task_id, "runId": self.run_id,
+                                 "seq": len(self.decisions) + 1})
         except Exception as exc:  # noqa: BLE001 - any capture failure is a harness fault
             raise StateNotCaptured("STATE_NOT_CAPTURED") from exc
 

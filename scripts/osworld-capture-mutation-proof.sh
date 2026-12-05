@@ -47,12 +47,43 @@ P=src/gate-hooks/osworld/run_multienv_claude.gate.patch
 TC=test/benchmark/osworld-profile-capture.test.ts
 TH=test/benchmark/osworld-gate-hook.test.ts
 
+prove_close_outcome() (
+  local backup output
+  backup=$(mktemp) || exit 1
+  cp -p "$C" "$backup" || exit 1
+  trap 'mv "$backup" "$C"' EXIT
+  FROM='                    return UNSAVED_CLOSE_TIMEOUT' \
+    TO='                    raise CaptureFault("CLOSE_TIMEOUT")' \
+    pnpm exec tsx scripts/replace-once.ts "$C" || exit 1
+  if output=$(python3 -B test/benchmark/osworld_close_outcome_check.py 2>&1); then
+    echo "N3-unsaved-close-is-harness-fault: SURVIVED"
+    exit 1
+  fi
+  if [[ "$output" != *"FAIL: test_unsaved_impress_close_refutes_done"* ||
+        "$output" != *"AssertionError:"* || "$output" == *"ERROR:"* ]]; then
+    printf '%s\n' "$output"
+    exit 1
+  fi
+  printf '%s\n' "$output"
+  echo "N3-unsaved-close-is-harness-fault: killed by the refused-DONE assertion"
+)
+
+if [[ "${1-}" == "--close-outcome-only" ]]; then
+  python3 -B test/benchmark/osworld_close_outcome_check.py && prove_close_outcome
+  exit $?
+fi
+
+mutants=$((mutants + 1))
+prove_close_outcome || survived=1
+
 # The hook: capture on every DONE, before the gate; a failed capture is a harness fault.
-run_mutant K1-hook-skips-capture "$H" '                self._capture()
-                accepted, verdict, codes = self._check(response)' '                accepted, verdict, codes = self._check(response)' "$TC"
-run_mutant K2-capture-after-gate "$H" '                self._capture()
-                accepted, verdict, codes = self._check(response)' '                accepted, verdict, codes = self._check(response)
-                self._capture()' "$TC"
+run_mutant K1-hook-skips-capture "$H" '                if self._capture() == "IMPRESS_UNSAVED_CLOSE_TIMEOUT":' '                if False:' "$TC"
+run_mutant K2-capture-after-gate "$H" '                if self._capture() == "IMPRESS_UNSAVED_CLOSE_TIMEOUT":
+                    accepted, verdict, codes = False, "refuted", ["IMPRESS_UNSAVED_CLOSE_TIMEOUT"]
+                else:
+                    accepted, verdict, codes = self._check(response)' '                accepted, verdict, codes = self._check(response)
+                if self._capture() == "IMPRESS_UNSAVED_CLOSE_TIMEOUT":
+                    accepted, verdict, codes = False, "refuted", ["IMPRESS_UNSAVED_CLOSE_TIMEOUT"]' "$TC"
 run_mutant K3-capture-fault-swallowed "$H" '            raise StateNotCaptured("STATE_NOT_CAPTURED") from exc' '            pass' "$TC"
 run_mutant K4-bind-another-trial "$H" '        capture = profile.bind(task_id, run_id, evidence_root)' '        capture = profile.bind(task_id, "trial-a", evidence_root)' "$TC"
 run_mutant K5-gate-arm-without-capture "$H" '            if not callable(capture):
@@ -158,7 +189,11 @@ run_mutant C1-capture-before-close "$C" '        closed = close_libreoffice(base
 run_mutant C2-no-wait-for-exit "$C" '        sleep(POLL_S)
         if not libreoffice_running(base):
             return True' '        return True' "$TC"
-run_mutant C3-close-timeout-is-success "$C" '            raise CaptureFault("CLOSE_TIMEOUT")' '            return True' "$TC"
+run_mutant C3-close-timeout-is-success "$C" '            raise CaptureFault("CLOSE_TIMEOUT")
+
+' '            return True
+
+' "$TC"
 run_mutant C4-close-skipped "$C" '        closed = close_libreoffice(base)' '        closed = False' "$TC"
 run_mutant C5-close-refusal-ignored "$C" '        if status != 200:
             raise CaptureFault("CLOSE_REQUEST_FAILED")' '        pass' "$TC"
@@ -173,7 +208,7 @@ run_mutant C10-provider-answer-unchecked "$C" '        if not (isinstance(answer
 run_mutant C11-provider-any-route "$F" '        if not isinstance(route, str) or route not in DESKTOP_ROUTES:' '        if False:' "$TC"
 run_mutant C12-provider-call-unstarted "$F" '        if self.ports is None:
             raise FleetError("NOT_STARTED")
-        return self.http(' '        return self.http(' "$TC"
+        if body == SAVE_PROMPT_REQUEST:' '        if body == SAVE_PROMPT_REQUEST:' "$TC"
 
 # Round 2, B2: desktop_call sends exactly the four fixed calls and refuses any other body.
 run_mutant B2a-provider-any-body "$F" '        if not desktop_call_allowed(route, body):' '        if not isinstance(body, dict):' "$TC"
@@ -186,8 +221,10 @@ run_mutant B2e-capture-call-not-allowed "$F" '    ("/execute", {"command": ["wmc
 # Round 2, B4: the capture's own guards on the close and the reopen.
 run_mutant G1-pgrep-failure-is-not-running "$C" '    if code not in (0, 1):' '    if False:' "$TC"
 run_mutant G2-close-wait-unbounded-above "$C" '        if clock() >= deadline:
-            raise CaptureFault("CLOSE_TIMEOUT")' '        if clock() >= deadline + 6:
-            raise CaptureFault("CLOSE_TIMEOUT")' "$TC"
+            try:
+                if impress_save_prompt_open(base):' '        if clock() >= deadline + 6:
+            try:
+                if impress_save_prompt_open(base):' "$TC"
 run_mutant G3-reopen-ignores-window "$C" '        if libreoffice_running(base) and impress_window_open(base):' '        if libreoffice_running(base):' "$TC"
 # Round 2, N2: the default HTTP client bounds the whole answer, not each socket read.
 run_mutant N2a-per-read-timeout-only "$F" '        timer.start()' '        pass' "$TC"
@@ -195,6 +232,17 @@ run_mutant N2b-expired-answer-returned "$F" '        if expired.is_set() or time
             return 0, b""' '        pass' "$TC"
 run_mutant N2c-error-status-body-returned "$F" '        if not 200 <= resp.status < 300:
             return resp.status, b""' '        pass' "$TC"
+# #1128 N3 round 2: the save-prompt probe at the close deadline. $TC runs
+# test/benchmark/osworld_close_outcome_check.py, which drives the probe through the real
+# provider and runs the committed SAVE_PROMPT_SCRIPT against fake pyatspi trees.
+run_mutant N3-B1-probe-failure-is-unsaved "$C" '            except CaptureFault as exc:
+                raise CaptureFault("CLOSE_TIMEOUT") from exc' '            except CaptureFault as exc:
+                return UNSAVED_CLOSE_TIMEOUT' "$TC"
+run_mutant N3-probe-exit-code-ignored "$C" '    return code == 0 and output.strip() == "IMPRESS_SAVE_PROMPT"' '    return output.strip() == "IMPRESS_SAVE_PROMPT"' "$TC"
+run_mutant N3-B2a-probe-any-frame "$F" '    if len(frames) != 1 or not frames[0].name.endswith(" - LibreOffice Impress"):' '    if False:' "$TC"
+run_mutant N3-B2b-probe-modal-unchecked "$F" '        if (state.contains(a.STATE_MODAL) and state.contains(a.STATE_SHOWING)' '        if (state.contains(a.STATE_SHOWING)' "$TC"
+run_mutant N3-B2c-probe-buttons-subset "$F" '                and buttons(window, 6) == {"save", "don'"'"'t save", "cancel"}):' '                and {"save", "don'"'"'t save", "cancel"} <= buttons(window, 6)):' "$TC"
+run_mutant N3-B2d-probe-hidden-buttons-count "$F" '    if node.getRole() == a.ROLE_PUSH_BUTTON and node.getState().contains(a.STATE_SHOWING):' '    if node.getRole() == a.ROLE_PUSH_BUTTON:' "$TC"
 
 after=$(git diff -- src scripts test | sha256sum)
 if [ "$before" != "$after" ]; then

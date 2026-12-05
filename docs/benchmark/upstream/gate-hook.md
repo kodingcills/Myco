@@ -765,7 +765,7 @@ or the hook.
 The agent's profile lives in its fleet desktop. Before #1092 nothing copied it into the run's
 evidence location, so every arm (b) DONE on the two plumbing tasks was `uncertain`
 STATE_MISSING and #756 (b) failed as `GATE_UNDECIDED`. Now, in arm `gate-before-done`, every
-DONE first captures the profile, then asks the gate.
+DONE attempts profile capture, and the hook asks the gate after capture completes.
 
 **Where it runs.** `src/osworld-route/myco_profile_capture.py`, in the runner's process, called
 by the hook (which itself still does no file access):
@@ -775,12 +775,14 @@ by the hook (which itself still does no file access):
   they hold nothing of the environment, its task configuration, evaluator or cache) and the
   image reference, in `__slots__`, with one call, `bind`. The patch hands it to `wrap_agent` in
   every arm; only arm `gate-before-done` keeps it. `desktop_call` (#1122) posts one JSON body
-  to the desktop's own controller server and returns `(status, bytes)`. It accepts exactly four
+  to the desktop's own controller server and returns `(status, bytes)`. It accepts exactly five
   fixed calls, the ones the capture makes, and refuses anything else before any request is
   sent (`DESKTOP_ROUTE_INVALID` for another route, `DESKTOP_BODY_INVALID` for any other body:
   another command, a shell string, an extra or missing key, a value of another type):
   - `/execute` with `{"command": ["pgrep", "-x", "soffice.bin"], "shell": false}`;
   - `/execute` with `{"command": ["wmctrl", "-l"], "shell": false}`;
+  - `/execute` with the fixed `myco-impress-save-prompt` request, expanded by the provider to
+    a three-second read-only AT-SPI probe with a code-only result;
   - `/setup/close_window` with `{"window_name": "LibreOffice", "strict": false, "by_class": false}`;
   - `/setup/launch` with `{"command": ["libreoffice", "--impress"], "shell": false}`.
 
@@ -789,12 +791,12 @@ by the hook (which itself still does no file access):
   10 s deadline, not each socket read, so a server that trickles its answer is cut off
   (`SERVER_UNREACHABLE`).
 - The pre-registration is `docs/benchmark/upstream/r1-public-prereg-v2.json` (2026-12-04,
-  #1122). It names this three-argument handle, the four calls and the close and restart, and it
+  #1122). It names this three-argument handle, the fixed calls and the close and restart, and it
   restates the two arm (b) statements of the first pre-registration that #1122 makes false: a
   refused DONE in arm (b) is still upstream's WAIT but no longer a no-op in the guest, and arm
   (b) now holds a call to the same controller server. Its canonical hash (`preregSha256`, printed
   by `scripts/upstream-prereg-hash.ts`) is
-  `ec4a8cbd9b83e5f4a20a8a3089cc6f8583b48e485b35480bafa6f9ff71dc7619`.
+  `4de2055eb99792d60958863a0e6d18c079b6041ea57ddc54716bc49ff0245b46`.
 - `wrap_agent` binds it to this one trial (task id, run id) with the evidence root taken from
   this trial's own gate command: its one `--evidence-root <absolute dir>`, after `{taskId}` and
   `{runId}` are filled in. A gate command without exactly one absolute `--evidence-root`, or
@@ -803,7 +805,8 @@ by the hook (which itself still does no file access):
   resolves its root lexically and the OS would resolve those segments after links, so the two
   could name different folders. So the capture writes exactly where that trial's gate reads.
 - `DoneGate` refuses arm `gate-before-done` without a capture, and any other arm with one. On
-  every DONE it calls the capture with the trial's ids, then the gate.
+  every DONE it calls the capture with the trial's ids. A confirmed save prompt at the close
+  deadline refutes the claim locally. A completed capture goes to the gate.
 
 **How it reads.** The provider's `read_guest_file` runs `docker cp <container>:<path> -` on the
 desktop's own container (the one the provider started for this trial). The docker daemon reads
@@ -921,14 +924,21 @@ has a postconfig, so the capture does the same itself, on every DONE, through th
    (`{"window_name": "LibreOffice", "strict": false, "by_class": false}`), again on each 0.5 s
    poll while `soffice.bin` runs, and waits at most `CLOSE_TIMEOUT_S` (30 s) for the process to
    exit. Only then is the profile copied.
-3. Faults, each a `CaptureFault`, so the hook ends the episode as a harness fault
+3. At the close deadline, the provider's fixed probe looks for LibreOffice's visible modal
+   with Save, Don't Save and Cancel in a session with a single Impress frame. The two pinned
+   tasks start a fresh desktop and launch Impress with no pre-existing document. A confirmed
+   save prompt therefore refutes the agent's DONE under [lead ruling 7425019348](https://github.com/kodingcills/Myco/pull/1128#issuecomment-7425019348).
+   The hook records `refuted`, `accepted: false` and `IMPRESS_UNSAVED_CLOSE_TIMEOUT`, then
+   sends WAIT. It leaves the prompt for the agent to resolve, without copying the profile,
+   reopening Impress or asking the oracle.
+4. Other faults raise `CaptureFault`, so the hook ends the episode as a harness fault
    (`StateNotCaptured`) before the gate is asked, never an agent outcome or a verdict:
-   `CLOSE_TIMEOUT` (still running after 30 s, as when an unsaved document's "Save changes?"
-   prompt holds it open), `CLOSE_REQUEST_FAILED` (the server refuses the close),
+   `CLOSE_TIMEOUT` (still running after 30 s without a confirmed Impress save prompt),
+   `CLOSE_REQUEST_FAILED` (the server refuses the close),
    `SERVER_UNREACHABLE` (no answer, or the provider fails), `SERVER_ANSWER_INVALID`,
    `PROFILE_MISSING_AFTER_CLOSE` (LibreOffice closed, yet no profile), `REOPEN_REQUEST_FAILED`
    and `REOPEN_TIMEOUT` (below).
-4. It reopens Impress through `/setup/launch` with the tasks' own launch command
+5. After a successful close and copy it reopens Impress through `/setup/launch` with the tasks' own launch command
    (`["libreoffice", "--impress"]`, the `launch` step of both R1 Impress tasks at the pin) and
    waits at most `REOPEN_TIMEOUT_S` (60 s) for a window titled "LibreOffice Impress". The server
    must start it: only the server's environment holds the desktop's session D-Bus, without
@@ -939,9 +949,8 @@ Impress back: a refused DONE hands the agent its next turn, which it cannot use 
 closed, and an accepted DONE goes to OSWorld's evaluation, which for `ef9d12bd` reads the live
 accessibility tree of Impress. Impress reopens from the profile it just wrote, so the settings
 the R1 Impress tasks are about (the slide pane, auto-save) are as the agent left them. A
-document opens new and untitled, as the task's own launch step opened it. A document with
-unsaved changes never reaches the reopen: its save prompt holds the close, which is the
-`CLOSE_TIMEOUT` fault. Arms `no-gate` and `self-check` take no capture, so they never close
+document opens new and untitled, as the task's own launch step opened it. Arms `no-gate` and
+`self-check` take no capture, so they never close
 Impress. The acceptance test scripts a slide-pane change that the fake LibreOffice writes only
 as it exits; the copy holds the `MultiPaneGUI` entry, and the order is close, exit, copy,
 reopen, gate: the reopen happens inside the capture, so Impress is back before the gate is
@@ -950,8 +959,15 @@ asked (`test/benchmark/osworld-profile-capture.test.ts`, "#1122").
 **Known limits.**
 - The capture runs inside the DONE's turn and counts against the shared wall clock (one `docker
   cp` of a small file; a hung docker is killed after 120 s, then a harness fault). With
-  LibreOffice running, the close and reopen add their time too: at most 30 s and 60 s, then a
-  harness fault.
+  LibreOffice running, the close and reopen use 30 s and 60 s polling deadlines. A close
+  timeout adds at most one controller request for the save-prompt probe.
+- The save-prompt probe is tested only against fakes (#1128 N3 round 2):
+  `test/benchmark/osworld_close_outcome_check.py`, run in CI by
+  `test/benchmark/osworld-profile-capture.test.ts`, sends every call through the provider's
+  `desktop_call`, runs the committed `SAVE_PROMPT_SCRIPT` against fake `pyatspi` trees and
+  checks that failing or ambiguous probes stay `CLOSE_TIMEOUT` with no gate call. Whether the
+  probe sees Impress's real save dialog on a fleet desktop has not been run and stays on the
+  plumbing-rerun checklist.
 - Only arm `gate-before-done` closes and reopens LibreOffice at a DONE. On a task that OSWorld
   grades from a file the agent saved, or from the profile, the flush can differ from the other
   arms (a follow-up for the arms' parity).

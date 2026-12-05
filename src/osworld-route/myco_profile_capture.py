@@ -54,8 +54,9 @@ uses that same route of the desktop's own controller server, through the provide
 * otherwise it sends ``close_window`` for every window whose title names LibreOffice, again on
   each poll while ``soffice.bin`` still runs (the Start Center, a second window), and waits at
   most ``CLOSE_TIMEOUT_S`` for the process to exit. Only then is the profile copied;
-* a close that does not end LibreOffice in time (an unsaved document's "Save changes?" dialog
-  holds it open), a server that does not answer, or a profile missing after the close is a
+* a close timeout with a confirmed Impress save prompt refuses the DONE with
+  ``IMPRESS_UNSAVED_CLOSE_TIMEOUT`` (#1128 N3). Other close timeouts, an unreachable server,
+  or a profile missing after the close raise
   ``CaptureFault``: the hook ends the episode as a harness fault (``StateNotCaptured``), never an
   agent outcome and never a verdict, and the gate is never asked with stale state;
 * then it reopens Impress through the server's ``/setup/launch`` with the task configurations'
@@ -70,8 +71,8 @@ cannot use with Impress closed; an accepted DONE goes to OSWorld's evaluation, w
 ``ef9d12bd`` reads the live accessibility tree of Impress. Impress reopens from the profile it
 just wrote, so the settings the R1 Impress tasks are about (the slide pane, auto-save) are as the
 agent left them; a document opens new and untitled, as the task's own launch step opened it. A
-document with unsaved changes never reaches the reopen: its save prompt holds the close, which
-is the harness fault above. Arms ``no-gate`` and ``self-check`` take no capture, so they do not
+document with unsaved changes can hold the close at its save prompt, leaving Impress open for
+the agent to resolve. Arms ``no-gate`` and ``self-check`` take no capture, so they do not
 close Impress.
 
 Any failure in steps 2 to 7 (the server or the provider failing, an answer outside its closed
@@ -115,6 +116,7 @@ REOPEN_COMMAND = ["libreoffice", "--impress"]
 # What every Impress window's title ends with (OSWorld's activate_window steps name it so).
 IMPRESS_TITLE = "LibreOffice Impress"
 RESPONSE_LIMIT = 1024 * 1024
+UNSAVED_CLOSE_TIMEOUT = "IMPRESS_UNSAVED_CLOSE_TIMEOUT"
 
 
 class CaptureFault(Exception):
@@ -180,12 +182,17 @@ def impress_window_open(base):
                              for line in output.splitlines())
 
 
+def impress_save_prompt_open(base):
+    code, output = _execute(base, ["myco-impress-save-prompt"])
+    return code == 0 and output.strip() == "IMPRESS_SAVE_PROMPT"
+
+
 def close_libreoffice(base, sleep=time.sleep, clock=time.monotonic):
     """Ask LibreOffice to close cleanly and wait until its process has exited.
 
     Returns False when LibreOffice was not running (nothing to close), True once it has exited
-    after this close. Raises ``CaptureFault`` (``CLOSE_TIMEOUT``) when it still runs after
-    ``CLOSE_TIMEOUT_S``: the profile on disk may then be stale and is never read.
+    after this close. On timeout, returns UNSAVED_CLOSE_TIMEOUT for a confirmed Impress save
+    prompt or raises CaptureFault (CLOSE_TIMEOUT). The profile is never read after a timeout.
     """
     if not libreoffice_running(base):
         return False
@@ -198,6 +205,11 @@ def close_libreoffice(base, sleep=time.sleep, clock=time.monotonic):
         if not libreoffice_running(base):
             return True
         if clock() >= deadline:
+            try:
+                if impress_save_prompt_open(base):
+                    return UNSAVED_CLOSE_TIMEOUT
+            except CaptureFault as exc:
+                raise CaptureFault("CLOSE_TIMEOUT") from exc
             raise CaptureFault("CLOSE_TIMEOUT")
 
 
@@ -278,6 +290,8 @@ class ProfileCapture:
         base = Desktop(self._call, self._vm_path)
         # #1122: only a profile LibreOffice has finished writing is ever read.
         closed = close_libreoffice(base)
+        if closed == UNSAVED_CLOSE_TIMEOUT:
+            return closed
         try:
             answer = self._read(self._vm_path, GUEST_PROFILE, PROFILE_LIMIT)
         except Exception as exc:  # noqa: BLE001 - any provider failure is a harness fault
