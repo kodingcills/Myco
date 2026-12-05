@@ -843,7 +843,11 @@ describe("round 2 V1: argc larger than the argv strings never prints the environ
     expect(`${live.stdout}${dump.stdout}`).not.toContain(MARKER);
   });
 
-  it("no refusal, names line or redacted argv line echoes a planted element (sweep)", () => {
+  // #1011: an explicit budget. The sweep is CPU-bound Python (~1.5 s locally) and passed
+  // the default 5 s on arm64, but timed out on the slower Intel `macos-15-intel` PR shard.
+  it("no refusal, names line or redacted argv line echoes a planted element (sweep)", {
+    timeout: 30_000,
+  }, () => {
     // Every element of UTM's launch, replaced in turn by planted variants. A
     // refusal and a `names` line may hold only fixed words and indexes; `argv`
     // may hold an element only if its option's rule accepts it, and no rule

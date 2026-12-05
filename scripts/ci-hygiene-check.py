@@ -19,7 +19,9 @@ Rules:
                         (`ubuntu-*`, `macos-*`, `windows-*`). `self-hosted`, any other
                         label, a runner `group:`, and an expression the script cannot
                         resolve all fail. `${{ matrix.<key> }}` is resolved from the
-                        job's literal `strategy.matrix` (values and `include`).
+                        job's literal `strategy.matrix` (values and `include`), and
+                        `${{ github.event_name == '<e>' && '<a>' || '<b>' }}` to both
+                        `<a>` and `<b>` (#1011).
   workflow-run-write    a workflow triggered by `workflow_run` holds no write
                         permission, at the top level or in any job.
   top-level-permissions every workflow sets top-level `permissions` to `{}` or a mapping
@@ -91,6 +93,11 @@ REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 HOSTED_LABEL = re.compile(r"^(ubuntu|macos|windows)-[A-Za-z0-9][A-Za-z0-9._-]*$")
 MATRIX_EXPR = re.compile(r"^\$\{\{\s*matrix\.([A-Za-z0-9_-]+)\s*\}\}$")
+# #1011: `${{ github.event_name == '<event>' && '<label>' || '<label>' }}`, two literal labels
+# picked by the event. Both are candidates and both must be GitHub-hosted labels.
+EVENT_EXPR = re.compile(
+    r"^\$\{\{\s*github\.event_name\s*==\s*'[a-z_]+'\s*&&\s*'([^']+)'\s*\|\|\s*'([^']+)'\s*\}\}$"
+)
 SHA_PIN = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+(/[^@\s]+)?@[0-9a-f]{40}$")
 DOCKER_PIN = re.compile(r"^docker://[^@\s]+@sha256:[0-9a-f]{64}$")
 USES_LINE = re.compile(r"^\s*(-\s+)?uses:\s*['\"]?([^\s'\"#]+)['\"]?\s*(#.*)?$")
@@ -309,7 +316,8 @@ def check_runner(job: dict, where: str, res: Result) -> None:
     candidates: list[object] = [runs_on]
     if isinstance(runs_on, str) and "${{" in runs_on:
         m = MATRIX_EXPR.match(runs_on.strip())
-        values = matrix_values(job, m.group(1)) if m else None
+        e = EVENT_EXPR.match(runs_on.strip())
+        values = matrix_values(job, m.group(1)) if m else list(e.groups()) if e else None
         if values is None:
             res.add("runner", where, f"cannot resolve `runs-on: {runs_on}` to GitHub-hosted labels")
             return

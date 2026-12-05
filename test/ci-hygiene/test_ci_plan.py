@@ -47,6 +47,12 @@ REQUIRED = {
 # `check-macos` reports the required name from their result.
 CHECK_JOBS = {"check", "check-macos"}
 MACOS_SHARDS = 2
+# #1011 (Tiffany's #838 decision, option a): the shards run on Intel `macos-15-intel`
+# (`macos-13` is retired) for pull_request runs only (arm64 `macos-latest` capacity was
+# short); every other event keeps `macos-latest`. The job names, and so the required
+# `check (macos-latest)`, do not change.
+MACOS_SHARD_RUNS_ON = "${{ github.event_name == 'pull_request' && 'macos-15-intel' || 'macos-latest' }}"
+MACOS_SHARD_RUNNER_BY_EVENT = {"pull_request": "macos-15-intel", "push": "macos-latest", "workflow_dispatch": "macos-latest"}
 
 # One directory-scanning guard test: the planner refuses to narrow when it can find none.
 GUARD = {"test/guard.test.ts": 'readdirSync(join(ROOT, "src"), { recursive: true })'}
@@ -895,6 +901,13 @@ EXPR_TOKEN = re.compile(r"\s*(\$\{\{|\}\}|==|!=|&&|\|\||!|\(|\)|'[^']*'|[A-Za-z_
 
 
 def gh_eval(expr, ctx):
+    """Whether `expr` is truthy, as GitHub decides an `if:`."""
+    v = gh_value(expr, ctx)
+    return v not in ("", None, False)
+
+
+def gh_value(expr, ctx):
+    """The value of `expr` (a string or a bool), as GitHub computes a `runs-on` (#1011)."""
     toks, pos = [], 0
     expr = expr.strip()
     while pos < len(expr):
@@ -967,7 +980,7 @@ def gh_eval(expr, ctx):
     v = orexpr()
     if i != len(toks):
         raise ValueError(f"trailing tokens in {expr!r}")
-    return truthy(v)
+    return v
 
 
 class UniqueKeyLoader(yaml.SafeLoader):
@@ -1159,7 +1172,8 @@ CHECK_STEPS = [
         "uses": "actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830",
         "with": {
             "path": ".playwright-browsers",
-            "key": "playwright-${{ runner.os }}-${{ hashFiles('pnpm-lock.yaml') }}",
+            # #1011: per arch, so Intel PR shards never restore arm64 Chromium.
+            "key": "playwright-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('pnpm-lock.yaml') }}",
         },
     },
     {"name": INSTALL_CHROMIUM_STEP, "run": INSTALL_CHROMIUM_RUN},
@@ -1773,11 +1787,37 @@ class Workflow(unittest.TestCase):
         self.assertIs(job["strategy"]["fail-fast"], False)
         self.assertEqual(job["env"]["SHARD"], "${{ matrix.shard }}")
         self.assertEqual(job["name"], f"check shard ${{{{ matrix.shard }}}}/{n} (macos-latest)")
-        self.assertEqual(job["runs-on"], "macos-latest")
+        self.assertEqual(job["runs-on"], MACOS_SHARD_RUNS_ON)
         self.assertEqual(job["needs"], "plan")
         self.assertEqual(job["if"], self.jobs["check"]["if"])
         for k in range(1, n + 1):
             self.assertNotIn(f"check shard {k}/{n} (macos-latest)", REQUIRED)
+
+    def test_macos_shards_run_on_intel_for_pull_requests_only(self):
+        # #1011: evaluated as GitHub evaluates it. Only pull_request runs pick Intel
+        # `macos-15-intel`; pushes to main (and anything else) keep arm64 `macos-latest`. Both are
+        # macOS, so the shards' `runner.os` rendering (CHECK_RUNNER_OS) is unchanged.
+        runs_on = self.jobs["check-macos-shard"]["runs-on"]
+        for event, label in MACOS_SHARD_RUNNER_BY_EVENT.items():
+            self.assertEqual(gh_value(runs_on, {"github.event_name": event}), label, event)
+        self.assertEqual(gh_value(runs_on, {}), "macos-latest")
+        self.assertEqual(CHECK_RUNNER_OS["check-macos-shard"], "macOS")
+        # The workflow triggers only on push and pull_request; both are covered above.
+        on = self.doc.get("on") or self.doc.get(True)
+        self.assertLessEqual(set(on), set(MACOS_SHARD_RUNNER_BY_EVENT))
+        # The required name is reported by `check-macos` from its matrix, not the runner label.
+        self.assertEqual(self.names["check (macos-latest)"], "check-macos")
+        self.assertEqual(self.jobs["check-macos"]["runs-on"], "ubuntu-latest")
+        # No other job moves: every other macOS job keeps a literal `macos-latest`.
+        for key, job in self.jobs.items():
+            if key != "check-macos-shard" and "macos" in str(job.get("runs-on", "")):
+                self.assertEqual(job["runs-on"], "macos-latest", key)
+
+    def test_gh_value_returns_the_selected_string(self):
+        expr = "${{ github.event_name == 'pull_request' && 'a' || 'b' }}"
+        self.assertEqual(gh_value(expr, {"github.event_name": "pull_request"}), "a")
+        self.assertEqual(gh_value(expr, {"github.event_name": "PUSH"}), "b")
+        self.assertIs(gh_eval(expr, {}), True)
 
     def shard_commands(self, shard, shards=MACOS_SHARDS, fail_on=None):
         """Run the shards' `Test` step with a stub pnpm on PATH; return the commands it ran."""
@@ -1889,7 +1929,7 @@ class Workflow(unittest.TestCase):
         # (render_run, RUN_EXPRESSIONS); the rendering is asserted below, and the rendered
         # text runs under `bash -e` like every other step.
         self.assertEqual(self.jobs["check"]["strategy"]["matrix"]["os"], ["ubuntu-latest"])
-        self.assertEqual(self.jobs["check-macos-shard"]["runs-on"], "macos-latest")
+        self.assertEqual(self.jobs["check-macos-shard"]["runs-on"], MACOS_SHARD_RUNS_ON)
         install = {
             key: next(s for s in self.jobs[key]["steps"] if s.get("name") == INSTALL_CHROMIUM_STEP)
             for key in CHECK_RUNNER_OS
@@ -2634,6 +2674,12 @@ class UnresolvedRunner(AssertionError):
 
 
 MATRIX_REF = re.compile(r"^\$\{\{\s*matrix\.([A-Za-z_][A-Za-z0-9_-]*)\s*\}\}$")
+# #1011: the one conditional form the shards use, as scripts/ci-hygiene-check.py reads it:
+# `${{ github.event_name == '<event>' && '<label>' || '<label>' }}`. The job can run on
+# either label, so both are returned (a superset: neither can hide as "not macOS").
+EVENT_REF = re.compile(
+    r"^\$\{\{\s*github\.event_name\s*==\s*'[a-z_]+'\s*&&\s*'([^'$]+)'\s*\|\|\s*'([^'$]+)'\s*\}\}$"
+)
 
 
 def matrix_values(job, key):
@@ -2675,8 +2721,9 @@ def matrix_values(job, key):
 def job_runners(job):
     """Every runner label a job can run on, resolved through any matrix key and `include`.
 
-    Raises UnresolvedRunner for anything that is not a literal label or a plain
-    `${{ matrix.<key> }}` reference, so an unreadable runner can never pass as "not macOS".
+    Raises UnresolvedRunner for anything that is not a literal label, a plain
+    `${{ matrix.<key> }}` reference or the #1011 event conditional (EVENT_REF, both labels),
+    so an unreadable runner can never pass as "not macOS".
     A job that calls a reusable workflow in this repo has no runner of its own: the called
     file is read as a workflow in its own right.
     """
@@ -2698,6 +2745,10 @@ def job_runners(job):
         if not isinstance(entry, str) or not entry:
             raise UnresolvedRunner(f"runs-on entry is not a string: {entry!r}")
         if "${{" in entry:
+            event = EVENT_REF.match(entry.strip())
+            if event:
+                out |= {event.group(1), event.group(2)}
+                continue
             ref = MATRIX_REF.match(entry.strip())
             if not ref:
                 raise UnresolvedRunner(f"runs-on expression is not a plain matrix reference: {entry!r}")
@@ -2856,9 +2907,22 @@ class RunnerResolution(unittest.TestCase):
         }
         self.assertEqual(job_runners(job), {"ubuntu-latest", "macos-14"})
 
+    def test_event_conditional_resolves_to_both_labels(self):
+        # #1011: either branch can run, so both are candidates; this case was in the
+        # fail-closed list below before #1011 and now resolves to a superset instead.
+        job = {"runs-on": "${{ github.event_name == 'push' && 'macos-latest' || 'ubuntu-latest' }}"}
+        self.assertEqual(job_runners(job), {"macos-latest", "ubuntu-latest"})
+        job = {"runs-on": "${{ github.event_name == 'pull_request' && 'macos-15-intel' || 'macos-latest' }}"}
+        self.assertEqual(job_runners(job), {"macos-15-intel", "macos-latest"})
+
     def test_fails_closed_on_anything_unresolvable(self):
         bad = [
-            {"runs-on": "${{ github.event_name == 'push' && 'macos-latest' || 'ubuntu-latest' }}"},
+            # Any other conditional shape stays unresolvable (#1011 resolves exactly one).
+            {"runs-on": "${{ inputs.os == 'x' && 'macos-latest' || 'ubuntu-latest' }}"},
+            {"runs-on": "${{ github.event_name == 'push' && inputs.runner || 'ubuntu-latest' }}"},
+            {"runs-on": "${{ github.event_name == 'push' && 'macos-latest' || inputs.runner }}"},
+            {"runs-on": "${{ github.event_name == 'push' && 'macos-latest' }}"},
+            {"runs-on": "${{ github.event_name == 'push' && '${{ inputs.os }}' || 'ubuntu-latest' }}"},
             {"runs-on": "${{ matrix.os }}"},
             {"runs-on": "${{ matrix.os }}", "strategy": {"matrix": "${{ fromJSON(needs.plan.outputs.m) }}"}},
             {"runs-on": "${{ matrix.os }}", "strategy": {"matrix": {"runner": ["macos-latest"]}}},
