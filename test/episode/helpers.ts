@@ -1,4 +1,5 @@
 /** Shared fixtures for the episode tests. No VM, no model, no network. */
+import { randomBytes } from "node:crypto";
 import { mkdirSync, mkdtempSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -8,11 +9,13 @@ import type { BenchmarkTask } from "../../src/benchmark/taskset.ts";
 import { type EpisodeDraft, NOT_RECORDED } from "../../src/episode/build.ts";
 import type { HostFacts } from "../../src/episode/clean.ts";
 import { hashedLeaves } from "../../src/episode/closed.ts";
+import { sealDataset } from "../../src/episode/export.ts";
 import type { EpisodeCapture } from "../../src/episode/gated.ts";
 import { gradeCalcRecordEdit } from "../../src/episode/ground-truth.ts";
 import type { EpisodeStore } from "../../src/episode/store.ts";
 import type { Episode, EpisodePolicyRecord } from "../../src/episode/types.ts";
 import { episodeScope, HashLedger } from "../../src/export-guard/provenance.ts";
+import { SealKey } from "../../src/export-guard/seal.ts";
 import { GATE_TOOL } from "../../src/gate/mcp-server.ts";
 import type { AgentLaunchPlan } from "../../src/integrity/launch.ts";
 import { newVaultKey, VerdictVault } from "../../src/integrity/vault.ts";
@@ -208,3 +211,12 @@ export function ledgerOf(...closed: readonly Episode[]): HashLedger {
       ledger.record(episodeScope(ep.episodeId, path), value);
   return ledger;
 }
+
+/** The harness seal key of the episode tests: random bytes made at run time (#599). */
+export const SEAL_KEY = new SealKey(randomBytes(32));
+
+/** The seal the harness writes for a dataset it wrote (`sealDataset`), for `importDataset`. */
+export const sealOf = (dataset: string, host: HostFacts = HOST) => ({
+  key: SEAL_KEY,
+  seal: sealDataset(dataset, SEAL_KEY, host),
+});

@@ -2,8 +2,17 @@
  * `myco-episodes` CLI (data capture track). `scripts/myco-episodes.ts` is a thin shell over
  * `main`. Local files only; no network.
  */
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { resolve } from "node:path";
 import type { Writable } from "node:stream";
-import { type EpisodeFilter, exportDataset, importDataset, validateDataset } from "./export.ts";
+import { loadSealKey } from "../export-guard/seal.ts";
+import {
+  type EpisodeFilter,
+  exportDataset,
+  importDataset,
+  sealDataset,
+  validateDataset,
+} from "./export.ts";
 import { blobsFor, EpisodeStore, readStoreDir } from "./store.ts";
 import type { EpisodeOutcome } from "./types.ts";
 import { validateEpisode } from "./validate.ts";
@@ -11,14 +20,20 @@ import { validateEpisode } from "./validate.ts";
 export const USAGE = `usage:
   myco-episodes export --from <store> [--from <store> ...] --out <dir> (--real | --simulated)
                        [--task-set <v>] [--arm <arm>] [--outcome <o>] [--since YYYY-MM-DD] [--until YYYY-MM-DD]
-                       [--identity-file <file>]
+                       [--identity-file <file>] [--seal-key-file <file>]
   myco-episodes validate (--dataset <dir> | --store <dir>) [--identity-file <file>]
-  myco-episodes import --dataset <dir> --into <store>
+  myco-episodes import --dataset <dir> --into <store> --seal-key-file <file>
+
+  --seal-key-file: the harness's seal key file (#599). Export writes the dataset's seal to
+  <out>.seal; import requires <dataset>.seal to hold under the key, and refuses otherwise.
 
 exit: 0 ok, 1 invalid or refused, 3 usage
 `;
 
 class UsageError extends Error {}
+
+/** Where the seal of a dataset directory lives: next to it, never inside it. */
+export const sealPathOf = (dataset: string): string => `${resolve(dataset)}.seal`;
 
 function parse(argv: readonly string[]): Map<string, string[]> {
   const flags = new Map<string, string[]>();
@@ -70,6 +85,11 @@ export async function main(
           until: one(flags, "--until"),
         };
         const identityFile = one(flags, "--identity-file");
+        const keyFile = one(flags, "--seal-key-file");
+        if (keyFile !== null && existsSync(sealPathOf(out)))
+          throw new Error("export refused: the seal file already exists");
+        // Loaded before anything is written: a bad key file refuses the export outright.
+        const key = keyFile === null ? null : loadSealKey(keyFile);
         const manifest = exportDataset({
           stores,
           out,
@@ -77,6 +97,15 @@ export async function main(
           filter,
           ...(identityFile === null ? {} : { identity: { identityFile } }),
         });
+        // `wx`: the write itself refuses an existing seal file (#599 N2), not only the check above.
+        if (key !== null) {
+          const seal = sealDataset(out, key);
+          try {
+            writeFileSync(sealPathOf(out), `${seal}\n`, { flag: "wx" });
+          } catch {
+            throw new Error("export refused: the seal file already exists");
+          }
+        }
         io.stdout.write(
           `exported ${manifest.counts.episodes} episode(s), ${manifest.counts.blobs} blob(s); dataset ${manifest.datasetSha256}\n`,
         );
@@ -114,9 +143,16 @@ export async function main(
       case "import": {
         const dataset = one(flags, "--dataset");
         const into = one(flags, "--into");
-        if (dataset === null || into === null)
-          throw new UsageError("import needs --dataset and --into");
-        const results = importDataset(dataset, into);
+        const keyFile = one(flags, "--seal-key-file");
+        if (dataset === null || into === null || keyFile === null)
+          throw new UsageError("import needs --dataset, --into and --seal-key-file");
+        let seal: string;
+        try {
+          seal = readFileSync(sealPathOf(dataset), "utf8").trim();
+        } catch {
+          throw new Error("DATASET_SEAL: import refused: the dataset has no seal");
+        }
+        const results = importDataset(dataset, into, { key: loadSealKey(keyFile), seal });
         const refused = results.filter((r) => r.status === "refused").length;
         io.stdout.write(`imported ${results.length - refused} episode(s), refused ${refused}\n`);
         return refused === 0 ? 0 : 1;

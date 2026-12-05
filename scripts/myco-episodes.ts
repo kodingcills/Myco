@@ -3,7 +3,7 @@
  *
  *   npx tsx scripts/myco-episodes.ts export --from <store> --out <dir> --simulated
  *   npx tsx scripts/myco-episodes.ts validate --dataset <dir>
- *   npx tsx scripts/myco-episodes.ts import --dataset <dir> --into <store>
+ *   npx tsx scripts/myco-episodes.ts import --dataset <dir> --into <store> --seal-key-file <file>
  */
 import { main } from "../src/episode/cli.ts";
 

@@ -237,10 +237,16 @@ set's declared fixture digest, and U's desktop facts. It writes one directory:
   `h-<60 hex>` input is kept as is ONLY when the harness produced it, that is when the caller's
   `hashLedger` records it for this episode id and path (a record's fields under its
   `episode.id` and a `record:` path). Any other `h-<60 hex>` (an agent's) is re-hashed, so it
-  cannot carry hex-encoded text or a hex-letter identity out. `containerHashLedger(dir)` builds
-  the ledger from a container the harness wrote, after it validates, so re-exporting a
-  container's episodes is byte-identical. A container written before #579 is trusted by it, so
-  re-export from the source episodes instead.
+  cannot carry hex-encoded text or a hex-letter identity out. `containerHashLedger(dir, seal)`
+  builds the ledger from a container the harness wrote, so re-exporting a container's episodes is
+  byte-identical. Its importer trust boundary (#599 follow-up 2; `src/export-guard/seal.ts`): the
+  library seals a container when called with a key (no harness path calls `sealContainer` yet),
+  and an unsealed container cannot feed a ledger. `sealContainer(dir, key)` =
+  `HMAC-SHA256(key, "myco.dataset-container.seal/1" NUL sha256(manifest.json bytes))` (the
+  manifest binds every file), only after it validates. `containerHashLedger` checks the seal
+  FIRST and refuses (`CONTAINER_SEAL`) before it validates or reads anything else, so a
+  hand-edited container whose hashes were recomputed is refused. A container written before
+  #599 has no seal and cannot feed a ledger: re-export from the source episodes instead.
 - **Accent folding** (#579 O2): identity matching also strips accents on both sides (NFD,
   combining marks removed, `ø`/`ł`/`æ` transliterated), so `JOSE` matches a configured `josé`.
 - **Known limit: unconfigured names (accepted residual risk, #580 O4).** Only configured

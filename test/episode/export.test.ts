@@ -3,12 +3,21 @@
  * filter, whatever the store order), filters by task set / arm / outcome / date, never mixes
  * simulated and real, and `validate` catches any edit to a dataset. Import round-trips. $0.
  */
-import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { randomBytes } from "node:crypto";
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
 import { afterEach, describe, expect, it } from "vitest";
 import { PLANTED_MARKER as PLANTED_FAKE } from "../../src/episode/clean.ts";
-import { main as episodesMain } from "../../src/episode/cli.ts";
+import { main as episodesMain, sealPathOf } from "../../src/episode/cli.ts";
 import { closeEpisode } from "../../src/episode/closed.ts";
 import {
   exportDataset,
@@ -20,7 +29,7 @@ import { EpisodeRecorder } from "../../src/episode/recorder.ts";
 import { EpisodeStore, readStoreDir } from "../../src/episode/store.ts";
 import type { Episode } from "../../src/episode/types.ts";
 import { canonicalJson } from "../../src/episode/validate.ts";
-import { draft, HOST, scratch } from "./helpers.ts";
+import { draft, HOST, scratch, sealOf } from "./helpers.ts";
 
 const made: string[] = [];
 const dir = (p: string) => {
@@ -254,7 +263,7 @@ describe("import and the CLI", () => {
     exportDataset({ stores: [a], out, simulated: true, host: HOST });
     // Digest-only: an episode that references a blob cannot be restored, so the store refuses it.
     const refusedInto = join(dir("ii"), "s");
-    const refused = importDataset(out, refusedInto, HOST);
+    const refused = importDataset(out, refusedInto, sealOf(out), HOST);
     expect(refused.length).toBe(6);
     expect(refused.every((r) => r.status === "refused")).toBe(true);
     expect(JSON.stringify(refused)).toMatch(/BLOB_MISSING/);
@@ -278,7 +287,9 @@ describe("import and the CLI", () => {
     const pout = join(dir("ipo"), "ds");
     exportDataset({ stores: [plain], out: pout, simulated: true, host: HOST });
     const into = join(dir("ipi"), "s");
-    expect(importDataset(pout, into, HOST).every((r) => r.status === "written")).toBe(true);
+    expect(importDataset(pout, into, sealOf(pout), HOST).every((r) => r.status === "written")).toBe(
+      true,
+    );
     expect(
       readStoreDir(into)
         .episodes.map((e) => canonicalJson(e))
@@ -315,5 +326,90 @@ describe("import and the CLI", () => {
     writeFileSync(join(out, "stray.txt"), "x");
     expect(await episodesMain(["validate", "--dataset", out], io())).toBe(1);
     expect(await episodesMain(["bogus"], io())).toBe(3);
+  });
+
+  it("myco-episodes export --seal-key-file writes <out>.seal; import requires it to hold (#599)", async () => {
+    const io = () => {
+      const stdout = new PassThrough();
+      const stderr = new PassThrough();
+      let err = "";
+      stderr.on("data", (c) => {
+        err += String(c);
+      });
+      return { stdout, stderr, err: () => err };
+    };
+    const keyFile = (name: string, mode = 0o600) => {
+      const p = join(dir(name), "seal.key");
+      writeFileSync(p, randomBytes(32), { mode });
+      chmodSync(p, mode);
+      return p;
+    };
+    const key = keyFile("ck");
+    const a = join(dir("cs"), "s");
+    EpisodeStore.open(a, { simulated: true });
+    const out = join(dir("cso"), "ds");
+    const exp = ["export", "--from", a, "--out", out, "--simulated"];
+    expect(await episodesMain([...exp, "--seal-key-file", key], io())).toBe(0);
+    const seal = readFileSync(sealPathOf(out), "utf8");
+    expect(seal).toMatch(/^[0-9a-f]{64}\n$/);
+    // The seal lives next to the dataset, never inside it, and the dataset still validates.
+    expect(readdirSync(out)).not.toContain("ds.seal");
+    expect(await episodesMain(["validate", "--dataset", out], io())).toBe(0);
+    const imp = (into: string) => ["import", "--dataset", out, "--into", into];
+    expect(await episodesMain([...imp(join(dir("ci1"), "s")), "--seal-key-file", key], io())).toBe(
+      0,
+    );
+    // No key file: a usage error. Another key: refused by the seal, and the key never printed.
+    expect(await episodesMain(imp(join(dir("ci2"), "s")), io())).toBe(3);
+    const other = io();
+    expect(
+      await episodesMain([...imp(join(dir("ci3"), "s")), "--seal-key-file", keyFile("ok")], other),
+    ).toBe(1);
+    expect(other.err()).toMatch(/DATASET_SEAL/);
+    expect(other.err().includes(seal.trim())).toBe(false);
+    // A key file others can read is refused (POSIX).
+    if (process.platform !== "win32") {
+      const open = io();
+      const loose = keyFile("cl", 0o644);
+      expect(
+        await episodesMain([...imp(join(dir("ci4"), "s")), "--seal-key-file", loose], open),
+      ).toBe(1);
+      expect(open.err()).toMatch(/SEAL_KEY_MODE/);
+    }
+    // An edited seal file is refused; a missing one too.
+    writeFileSync(sealPathOf(out), `${"0".repeat(64)}\n`);
+    const edited = io();
+    expect(
+      await episodesMain([...imp(join(dir("ci5"), "s")), "--seal-key-file", key], edited),
+    ).toBe(1);
+    expect(edited.err()).toMatch(/DATASET_SEAL/);
+    rmSync(sealPathOf(out));
+    const missing = io();
+    expect(
+      await episodesMain([...imp(join(dir("ci6"), "s")), "--seal-key-file", key], missing),
+    ).toBe(1);
+    expect(missing.err()).toMatch(/DATASET_SEAL/);
+    // Export never overwrites an existing seal file (and refuses before writing the dataset).
+    const out2 = join(dir("cso2"), "ds");
+    writeFileSync(sealPathOf(out2), "keep\n");
+    expect(
+      await episodesMain(
+        ["export", "--from", a, "--out", out2, "--simulated", "--seal-key-file", key],
+        io(),
+      ),
+    ).toBe(1);
+    expect(readFileSync(sealPathOf(out2), "utf8")).toBe("keep\n");
+    expect(existsSync(out2)).toBe(false);
+    // A key file that cannot be used refuses the export before anything is written.
+    const out3 = join(dir("cso3"), "ds");
+    const missingKey = join(dir("nokey"), "absent.key");
+    expect(
+      await episodesMain(
+        ["export", "--from", a, "--out", out3, "--simulated", "--seal-key-file", missingKey],
+        io(),
+      ),
+    ).toBe(1);
+    expect(existsSync(out3)).toBe(false);
+    expect(existsSync(sealPathOf(out3))).toBe(false);
   });
 });

@@ -209,7 +209,7 @@ What this cannot do: pixels are the frame. A screenshot shows what was on the gu
 npx tsx scripts/myco-episodes.ts export --from <store> [--from <store> ...] --out <dir> --simulated \
   [--task-set fc-v1] [--arm myco-gate] [--outcome refuted] [--since 2026-11-01] [--until 2026-11-30]
 npx tsx scripts/myco-episodes.ts validate --dataset <dir>      # or --store <dir>
-npx tsx scripts/myco-episodes.ts import --dataset <dir> --into <store>
+npx tsx scripts/myco-episodes.ts import --dataset <dir> --into <store> --seal-key-file <file>
 ```
 
 Exit codes: 0 means OK, 1 means invalid or refused, 3 means a usage error.
@@ -270,8 +270,22 @@ kept as is ONLY when the harness produced it, that is when the store's hash ledg
 like any other value, so an agent cannot hex-encode a path or a name (up to 30 bytes) into a
 hashed field, and a hex-letter identity (`cafe`) cannot ride inside one. Only `importDataset`
 writes the ledger, after the dataset validated, so export, import, export stays byte-identical. A
-malformed ledger line refuses the read. An imported dataset is trusted as harness output: a
-dataset written before #579 must be re-exported from its source store, not re-imported. The digest is
+malformed ledger line refuses the read.
+
+**The importer trust boundary** (#599 follow-up 2; `src/export-guard/seal.ts`). A validator cannot
+tell who wrote a value: a hand-edited dataset with an agent's `h-<60 hex>` planted and every hash
+recomputed still validates. So the harness seals a dataset when given a key, and an unsealed
+dataset cannot be imported. The seal is optional on export (`export` without `--seal-key-file`
+writes no seal) and required on import. `sealDataset(dir, key)` is
+`HMAC-SHA256(key, "myco.episode-dataset.seal/1" NUL sha256(manifest.json bytes))` (the manifest
+lists every file's sha256, so this binds the whole dataset), and it seals only a dataset that
+validates. `importDataset(dir, store, { key, seal })` checks the seal FIRST and refuses
+(`DATASET_SEAL`) before it validates or reads anything else, and writes nothing. The CLI's
+`export --seal-key-file <file>` writes the seal to `<out>.seal`, next to the dataset and never
+inside it; `import` requires `--seal-key-file` and `<dataset>.seal`. The key is harness-private and
+loaded at the point of use (a file of at least 32 bytes that group and others cannot read), and it
+is not a public signature (see `docs/architecture/replayable-proof.md`). A dataset written before
+#599 has no seal, so it cannot be imported: re-export it from its source store. The digest is
 unsalted, so equal values stay equal (one run's episodes share a hashed `runId`). A digest does
 not reveal its input, but someone who guesses the exact input can confirm the guess. Every string path an
 episode can hold is listed in `FIELD_TREATMENT`. A string at any other path refuses the
