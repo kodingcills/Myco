@@ -649,7 +649,9 @@ describe("the plumbing check shows (a), (b) and (c) from recorded fields only (#
 
     for (const invalid of [
       { verdict: "verified", accepted: true },
+      { verdict: "uncertain" },
       { accepted: true },
+      { reasonCodes: ["CLOSE_TIMEOUT"] },
       { reasonCodes: refusal.reasonCodes[0] },
       { reasonCodes: [...refusal.reasonCodes, "ORACLE_PASS"] },
       { reasonCodes: [...refusal.reasonCodes, ...refusal.reasonCodes] },
