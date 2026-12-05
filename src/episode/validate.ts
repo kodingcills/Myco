@@ -42,6 +42,7 @@ import {
   currentHost,
   type HostFacts,
 } from "./clean.ts";
+import type { PathLocation } from "./masked.ts";
 import type { Episode, EpisodeBlobs } from "./types.ts";
 
 /**
@@ -74,6 +75,12 @@ export interface EpisodeIssue {
   readonly code: EpisodeIssueCode;
   readonly path: string;
   readonly message: string;
+  /**
+   * The structured location, when the path was joined from document keys (the cleanliness
+   * scan). A printed message masks this with `maskSegments`, never `path` (#885 B1). Absent
+   * when `path` was built from declared names and real indexes (schema and fixed checks).
+   */
+  readonly at?: PathLocation;
 }
 
 /** JSON with object keys sorted and `undefined` dropped (the hash input and the file bytes). */
@@ -177,7 +184,7 @@ export function validateEpisode(
       : undefined;
   const schemaIssues = validateSchema(value, episodeSchemaFor(version) ?? episodeSchema);
   const clean = cleanIssues(value, host).map(
-    (i): EpisodeIssue => ({ code: i.code, path: i.path, message: `refused: ${i.code}` }),
+    (i): EpisodeIssue => ({ code: i.code, path: i.path, message: `refused: ${i.code}`, at: i.at }),
   );
   if (schemaIssues.length > 0) {
     return [

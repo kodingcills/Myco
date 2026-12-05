@@ -18,6 +18,7 @@
  * rules, #513) before they are stored, and `blobIssues` is the byte-level backstop.
  */
 import { homedir, tmpdir, userInfo } from "node:os";
+import type { PathLocation, PathSegment } from "./masked.ts";
 
 /** The canary tests plant in env, home, fixtures, the vault and oracle config. */
 export const PLANTED_MARKER = "PLANTED_FAKE_MARKER";
@@ -28,6 +29,11 @@ export interface CleanIssue {
   readonly code: CleanIssueCode;
   /** JSON path of the offending string (never the string itself: it may be a secret). */
   readonly path: string;
+  /**
+   * The same location as structured segments (#885 B1): a message masks this, never `path`,
+   * because `path` joins document keys and cannot tell `items[3]` the key from index 3.
+   */
+  readonly at: PathLocation;
 }
 
 export interface HostFacts {
@@ -104,19 +110,21 @@ export function stringIssues(value: string, host: HostFacts = currentHost()): Cl
 /** Every string (keys included) in a JSON value, refused by code and path. */
 export function cleanIssues(value: unknown, host: HostFacts = currentHost()): CleanIssue[] {
   const issues: CleanIssue[] = [];
-  const walk = (node: unknown, path: string): void => {
+  const walk = (node: unknown, path: string, segments: readonly PathSegment[]): void => {
     if (typeof node === "string") {
-      for (const code of stringIssues(node, host)) issues.push({ code, path });
+      for (const code of stringIssues(node, host))
+        issues.push({ code, path, at: { segments, onKey: false } });
     } else if (Array.isArray(node)) {
-      for (const [i, item] of node.entries()) walk(item, `${path}[${i}]`);
+      for (const [i, item] of node.entries()) walk(item, `${path}[${i}]`, [...segments, i]);
     } else if (node !== null && typeof node === "object") {
       for (const [key, child] of Object.entries(node)) {
-        for (const code of stringIssues(key, host)) issues.push({ code, path: `${path}{key}` });
-        walk(child, `${path}.${key}`);
+        for (const code of stringIssues(key, host))
+          issues.push({ code, path: `${path}{key}`, at: { segments, onKey: true } });
+        walk(child, `${path}.${key}`, [...segments, key]);
       }
     }
   };
-  walk(value, "$");
+  walk(value, "$", []);
   return issues;
 }
 

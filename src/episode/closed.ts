@@ -62,6 +62,7 @@ import {
 } from "../export-guard/provenance.ts";
 import { REASON_CODES } from "../gate/api.ts";
 import { heldIdentities, heldIdentity, type IdentityEntry } from "./identity.ts";
+import { maskSegments, type PathSegment, segmentTemplate } from "./masked.ts";
 import type { Episode } from "./types.ts";
 import { episodeIdOf } from "./validate.ts";
 
@@ -325,12 +326,26 @@ export function hashedLeaves(
   visit(ep, "$");
   return out;
 }
-/** Strings of an exported episode that are not in their closed output grammar (path, never value). */
+/** The treatment of a walker's structured location; none for a key that is not identifier-shaped. */
+function treatmentAt(segments: readonly PathSegment[]): Treatment | undefined {
+  const template = segmentTemplate(segments);
+  return template !== undefined && Object.hasOwn(FIELD_TREATMENT, template)
+    ? FIELD_TREATMENT[template]
+    : undefined;
+}
+
+/**
+ * Strings of an exported episode that are not in their closed output grammar (path, never value).
+ * The walk carries its location as segments (a key or an index, never re-parsed from a joined
+ * string) and reports it masked (#577 N1, #885 B1, masked.ts): from the first key the episode
+ * schema does not declare, it reads `<unknown key>`, so no character of an undeclared key
+ * (letters or digits) is printed, and an index is printed only where the node is an array.
+ */
 export function openStrings(ep: unknown): string[] {
   const out: string[] = [];
-  const visit = (node: unknown, path: string): void => {
+  const visit = (node: unknown, segments: readonly PathSegment[]): void => {
     if (typeof node === "string") {
-      const t = FIELD_TREATMENT[templateOf(path)];
+      const t = treatmentAt(segments);
       const ok =
         t !== undefined &&
         (t.kind === "text"
@@ -341,13 +356,13 @@ export function openStrings(ep: unknown): string[] {
             : t.kind === "token"
               ? t.vocabulary.test(node) || HASHED.test(node)
               : t.grammar.test(node));
-      if (!ok) out.push(path);
+      if (!ok) out.push(maskSegments({ segments, onKey: false }));
     } else if (Array.isArray(node)) {
-      for (const [i, item] of node.entries()) visit(item, `${path}[${i}]`);
+      for (const [i, item] of node.entries()) visit(item, [...segments, i]);
     } else if (node !== null && typeof node === "object")
-      for (const [k, v] of Object.entries(node)) visit(v, `${path}.${k}`);
+      for (const [k, v] of Object.entries(node)) visit(v, [...segments, k]);
   };
-  visit(ep, "$");
+  visit(ep, []);
   return out;
 }
 
@@ -356,28 +371,31 @@ export function openStrings(ep: unknown): string[] {
  * verbatim: any non-exempt closed field, and an id or token that is not a digest. Paths and
  * classes only, never values. `closeEpisode` digests ids and tokens that hold one, so after
  * closing this finds only closed pattern fields (a task family, a task-set id, a version), which
- * refuse the export; on a hand-edited dataset it finds them anywhere.
+ * refuse the export; on a hand-edited dataset it finds them anywhere. `path` is the masked
+ * location, built from structured segments (#885 B1): a key spelled `items[3]` has no
+ * treatment and is never printed.
  */
 export function joinedIdentity(
   ep: unknown,
   joined: readonly IdentityEntry[],
 ): { readonly class: IdentityEntry[0]; readonly path: string }[] {
   const out: { class: IdentityEntry[0]; path: string }[] = [];
-  const visit = (node: unknown, path: string): void => {
+  const visit = (node: unknown, segments: readonly PathSegment[]): void => {
     if (typeof node === "string") {
-      const t = FIELD_TREATMENT[templateOf(path)];
+      const t = treatmentAt(segments);
       if (t === undefined || t.kind === "text" || (t.kind === "closed" && t.exempt)) return;
       // #612 D1: an `h-<60 hex>` skips the check only in a field the exporter hashes (an id or
       // a token); in a closed-pattern field it is checked like any other value.
       if (skipsIdentityCheck(t.kind, node)) return;
       // Every identity this string holds (folded: joined forms, full case folding; identity.ts).
-      for (const entry of heldIdentities(node, joined)) out.push({ class: entry[0], path });
+      for (const entry of heldIdentities(node, joined))
+        out.push({ class: entry[0], path: maskSegments({ segments, onKey: false }) });
     } else if (Array.isArray(node)) {
-      for (const [i, item] of node.entries()) visit(item, `${path}[${i}]`);
+      for (const [i, item] of node.entries()) visit(item, [...segments, i]);
     } else if (node !== null && typeof node === "object") {
-      for (const [k, v] of Object.entries(node)) visit(v, `${path}.${k}`);
+      for (const [k, v] of Object.entries(node)) visit(v, [...segments, k]);
     }
   };
-  visit(ep, "$");
+  visit(ep, []);
   return out;
 }
