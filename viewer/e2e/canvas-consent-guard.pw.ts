@@ -35,31 +35,49 @@ async function newPage(browser: Browser, width: number, hasTouch = false) {
   const page = await context.newPage();
   await page.addInitScript(() => {
     (globalThis as Record<string, unknown>).__MYCO_ASSERT_CANVAS_FONT__ = true;
-    // Record when each guarded action appears and when each press begins, in page time.
+    // Name each action by where it is and what it says ("card:Approve", "rail:Approve",
+    // "menu:Approve merge overwrite"), from the DOM alone, so these tests run unchanged against
+    // any implementation (and fail by assertion on one without the guard).
+    const keyOf = (el: Element | null): string | null => {
+      const button = el?.closest("button");
+      if (!button) return null;
+      const scope = button.closest("[data-canvas-card-actions]")
+        ? "card"
+        : button.closest("[data-canvas-focus-shell]")
+          ? "rail"
+          : button.closest('[role="listbox"]')
+            ? "menu"
+            : button.closest("[data-canvas-needs-you]")
+              ? "strip"
+              : null;
+      if (!scope) return null;
+      const label = button.querySelector(".type-body-strong")?.textContent ?? button.textContent;
+      return `${scope}:${(label ?? "").trim()}`;
+    };
+    (window as unknown as { __guardKey: typeof keyOf }).__guardKey = keyOf;
+    // Record when each action appears and when each press begins, in page time.
     const log = { appear: [], downs: [], highlight: [] } as NonNullable<Window["__guardLog"]>;
     window.__guardLog = log;
     const seen = new WeakMap<Element, string>();
+    const ACTION_BUTTONS =
+      "[data-canvas-card-actions] button, [data-canvas-focus-shell] button, " +
+      '[role="listbox"] button, [data-canvas-needs-you] button';
     const scan = () => {
-      for (const el of document.querySelectorAll("[data-consent-guard]")) {
-        const action = el.getAttribute("data-consent-guard")!;
-        if (seen.get(el) !== action) {
+      for (const el of document.querySelectorAll(ACTION_BUTTONS)) {
+        const action = keyOf(el);
+        if (action && seen.get(el) !== action) {
           seen.set(el, action);
           log.appear.push({ action, t: performance.now() });
         }
       }
     };
-    new MutationObserver(scan).observe(document, {
-      subtree: true,
-      childList: true,
-      attributes: true,
-      attributeFilter: ["data-consent-guard"],
-    });
+    // Only added or removed nodes can make an action appear (every action button is keyed).
+    new MutationObserver(scan).observe(document, { subtree: true, childList: true });
     const press = (kind: string) => (event: Event) => {
-      const target = event.target instanceof Element ? event.target : null;
       log.downs.push({
         kind,
         t: performance.now(),
-        action: target?.closest("[data-consent-guard]")?.getAttribute("data-consent-guard") ?? null,
+        action: keyOf(event.target instanceof Element ? event.target : null),
       });
     };
     window.addEventListener("pointerdown", press("pointer"), true);
@@ -68,7 +86,7 @@ async function newPage(browser: Browser, width: number, hasTouch = false) {
       "keydown",
       (event) => {
         const row = document.querySelector('[role="option"][aria-selected="true"]');
-        log.highlight.push(`${event.key}:${row?.getAttribute("data-command-id") ?? ""}`);
+        log.highlight.push(`${event.key}:${row ? keyOf(row) : ""}`);
       },
       true,
     );
@@ -88,17 +106,21 @@ async function openCanvas(page: Page, query = "") {
 
 const state = (page: Page) => page.evaluate(() => window.__MYCO_CANVAS__!.getState());
 
-/** Waits (every frame) for a guarded action to be in the DOM and returns its centre. */
-async function waitForAction(page: Page, selector: string, timeout = 45_000) {
+/** Waits (every frame) for an action (by its key) to be on screen and returns its centre. */
+async function waitForAction(page: Page, action: string, timeout = 45_000) {
   const handle = await page.waitForFunction(
-    (sel) => {
-      const el = document.querySelector(sel);
-      if (!el) return null;
-      const r = el.getBoundingClientRect();
-      if (r.width === 0 || r.height === 0) return null;
-      return { x: r.x + r.width / 2, y: r.y + r.height / 2 };
+    (action) => {
+      const keyOf = (window as unknown as { __guardKey: (el: Element) => string | null })
+        .__guardKey;
+      for (const el of document.querySelectorAll("button")) {
+        if (keyOf(el) !== action) continue;
+        const r = el.getBoundingClientRect();
+        if (r.width === 0 || r.height === 0) continue;
+        return { x: r.x + r.width / 2, y: r.y + r.height / 2 };
+      }
+      return null;
     },
-    selector,
+    action,
     { polling: "raf", timeout },
   );
   return (await handle.jsonValue())!;
@@ -179,8 +201,9 @@ async function expectMergeApproved(page: Page, label: string) {
   expect((await state(page)).nodeStatuses["extract-soylent"], label).toBe("asks");
 }
 
-const CARD_APPROVE = '[data-canvas-card-actions] [data-consent-guard="approve:merge"]';
-const RAIL_APPROVE = '[aria-label="Focus view: merge"] [data-consent-guard="approve:merge"]';
+const CARD_APPROVE = "card:Approve";
+const RAIL_APPROVE = "rail:Approve";
+const MENU_APPROVE = "menu:Approve merge overwrite";
 
 test.describe("consent guard", () => {
   test.describe.configure({ timeout: 120_000 });
@@ -192,8 +215,8 @@ test.describe("consent guard", () => {
     await leadSequenceThroughFork(page);
     const at = await waitForAction(page, CARD_APPROVE);
     await page.mouse.click(at.x, at.y);
-    const press = await pressDelay(page, "approve:merge", "pointer");
-    expect(press.target).toBe("approve:merge");
+    const press = await pressDelay(page, CARD_APPROVE, "pointer");
+    expect(press.target).toBe(CARD_APPROVE);
     expect(press.delay).toBeLessThan(300);
     expect((await state(page)).timelineT).toBe(50);
     await expectMergeOnHold(page, "early card click");
@@ -216,7 +239,12 @@ test.describe("consent guard", () => {
     await openCanvas(page, "t=47&fork=1");
     await page.getByRole("button", { name: "Play demo" }).click();
     await waitForT(page, 49.75, 10_000);
-    expect(await page.locator(CARD_APPROVE).count()).toBe(0);
+    expect(
+      await page
+        .locator("[data-canvas-card-actions]")
+        .getByRole("button", { name: "Approve" })
+        .count(),
+    ).toBe(0);
     // First click of the pair lands on the merge card body, just before the hold.
     const body = await page.evaluate(() => {
       const stage = document.querySelector("[data-canvas-stage]")!.getBoundingClientRect();
@@ -236,7 +264,7 @@ test.describe("consent guard", () => {
     await page.mouse.down({ clickCount: 2 });
     await page.mouse.up({ clickCount: 2 });
     const second = await page.evaluate(() => window.__guardLog!.downs.at(-1)!);
-    expect(second.action).toBe("approve:merge");
+    expect(second.action).toBe(CARD_APPROVE);
     expect(second.t - first.t).toBeLessThan(500);
     await expectMergeOnHold(page, "straddling double-click");
     offline();
@@ -252,23 +280,17 @@ test.describe("consent guard", () => {
       await waitForT(page, 46);
       const menu = await openMenu(page);
       await page.keyboard.type("merge");
-      await expect(menu.getByRole("option").first()).toHaveAttribute(
-        "data-command-id",
-        "select-merge",
-      );
-      await expect(menu.locator('[aria-selected="true"]')).toHaveAttribute(
-        "data-command-id",
-        "select-merge",
-      );
-      await waitForAction(page, '[data-command-id="merge-approve"]');
+      await expect(menu.getByRole("option").first()).toContainText("Select merge");
+      await expect(menu.locator('[aria-selected="true"]')).toContainText("Select merge");
+      await waitForAction(page, MENU_APPROVE);
       await page.keyboard.press("Enter");
-      const press = await pressDelay(page, "merge-approve", "key");
+      const press = await pressDelay(page, MENU_APPROVE, "key");
       // The Approve row arrived above the highlighted row; the highlight did not move onto it.
       // (Checked after Enter so the check cannot delay the Enter; the menu has closed by then.)
       const highlighted = await page.evaluate(() =>
         window.__guardLog!.highlight.at(-1)?.replace(/^.*?:/, ""),
       );
-      expect(highlighted).toBe("select-merge");
+      expect(highlighted).toBe("menu:Select merge");
       expect(press.delay).toBeLessThan(300);
       await expectMergeOnHold(page, `menu Enter ${width}`);
       // Enter went to the highlighted item (Select merge), not to the row now above it.
@@ -278,10 +300,7 @@ test.describe("consent guard", () => {
       // is still blocked; Enter after the window approves (item 4).
       await openMenu(page);
       await page.keyboard.type("approve merge");
-      await expect(menu.locator('[aria-selected="true"]')).toHaveAttribute(
-        "data-command-id",
-        "merge-approve",
-      );
+      await expect(menu.locator('[aria-selected="true"]')).toContainText("Approve merge overwrite");
       await page.keyboard.press("Enter");
       await expectMergeOnHold(page, `menu Enter on a fresh Approve row ${width}`);
       await expect(menu).toBeVisible();
@@ -301,21 +320,18 @@ test.describe("consent guard", () => {
       const menu = await openMenu(page);
       await page.keyboard.type("merge");
       const firstRow = menu.getByRole("option").first();
-      await expect(firstRow).toHaveAttribute("data-command-id", "select-merge");
+      await expect(firstRow).toContainText("Select merge");
       const box = (await firstRow.boundingBox())!;
       const x = box.x + box.width / 2;
       const y = box.y + box.height / 2;
       await page.mouse.move(x, y);
-      await waitForAction(page, '[data-command-id="merge-approve"]');
-      await expect(firstRow).toHaveAttribute("data-command-id", "merge-approve");
+      await waitForAction(page, MENU_APPROVE);
+      await expect(firstRow).toContainText("Approve merge overwrite");
       // The row slid under a resting pointer: the highlight did not follow it.
-      await expect(menu.locator('[aria-selected="true"]')).toHaveAttribute(
-        "data-command-id",
-        "select-merge",
-      );
+      await expect(menu.locator('[aria-selected="true"]')).toContainText("Select merge");
       await page.mouse.click(x, y);
-      const press = await pressDelay(page, "merge-approve", "pointer");
-      expect(press.target).toBe("merge-approve");
+      const press = await pressDelay(page, MENU_APPROVE, "pointer");
+      expect(press.target).toBe(MENU_APPROVE);
       expect(press.delay).toBeLessThan(300);
       await expectMergeOnHold(page, `menu click ${width}`);
       await expect(menu).toBeVisible();
@@ -345,8 +361,8 @@ test.describe("consent guard", () => {
       await page.mouse.move(rail.x + rail.width / 2, rail.y + 10);
       const at = await waitForAction(page, RAIL_APPROVE);
       await page.mouse.click(at.x, at.y);
-      const press = await pressDelay(page, "approve:merge", "pointer");
-      expect(press.target).toBe("approve:merge");
+      const press = await pressDelay(page, RAIL_APPROVE, "pointer");
+      expect(press.target).toBe(RAIL_APPROVE);
       expect(press.delay).toBeLessThan(300);
       await expectMergeOnHold(page, `rail click ${width}`);
       await page.waitForTimeout(GUARD_MS + 50);
@@ -362,22 +378,19 @@ test.describe("consent guard", () => {
   }) => {
     const { context, page, offline } = await newPage(browser, 1440);
     await openCanvas(page);
-    const fork = await waitForAction(
-      page,
-      '[data-canvas-card-actions] [data-consent-guard="fork:extract-umbrella"]',
-    );
+    const fork = await waitForAction(page, "card:Fork");
     const before = await state(page);
     await page.mouse.click(fork.x, fork.y);
-    const forkPress = await pressDelay(page, "fork:extract-umbrella", "pointer");
-    expect(forkPress.target).toBe("fork:extract-umbrella");
+    const forkPress = await pressDelay(page, "card:Fork", "pointer");
+    expect(forkPress.target).toBe("card:Fork");
     expect(forkPress.delay).toBeLessThan(300);
     const takeOver = page
       .locator("[data-canvas-card-actions]")
       .getByRole("button", { name: "Take over" });
     const tb = (await takeOver.boundingBox())!;
     await page.mouse.click(tb.x + tb.width / 2, tb.y + tb.height / 2);
-    const takePress = await pressDelay(page, "takeover:extract-umbrella", "pointer");
-    expect(takePress.target).toBe("takeover:extract-umbrella");
+    const takePress = await pressDelay(page, "card:Take over", "pointer");
+    expect(takePress.target).toBe("card:Take over");
     expect(takePress.delay).toBeLessThan(GUARD_MS);
     let s = await state(page);
     expect(s.nodeCount).toBe(before.nodeCount);
@@ -430,7 +443,9 @@ test.describe("consent guard", () => {
   }) => {
     const { context, page, offline } = await newPage(browser, 1440);
     await openCanvas(page, "t=50&fork=1");
-    const approve = page.locator(CARD_APPROVE);
+    const approve = page
+      .locator("[data-canvas-card-actions]")
+      .getByRole("button", { name: "Approve", exact: true });
     await expect(approve).toBeVisible();
     // An assistive tool's click: a click event with detail 0 and no pointer or key press.
     const bareClick = () =>
