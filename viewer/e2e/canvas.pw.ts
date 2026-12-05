@@ -1428,6 +1428,99 @@ test("keyboard Enter/Esc produce 0ms animation, reduced motion uses no transform
   await rmContext.close();
 });
 
+test.describe("checkpoint lane", () => {
+  test.use({ deviceScaleFactor: 2 });
+
+  test("keeps merge hold checkpoint labels clear", async ({ page }, testInfo) => {
+    await page.addInitScript((borderColor) => {
+      const lanes: { x: number; y: number; w: number }[] = [];
+      const labels: {
+        y: number;
+        left: number;
+        right: number;
+        top: number;
+        bottom: number;
+      }[] = [];
+      Object.assign(window, { checkpointDrawing: { lanes, labels } });
+
+      const proto = CanvasRenderingContext2D.prototype;
+      const fillRect = proto.fillRect;
+      proto.fillRect = function (x, y, w, h) {
+        if (h === 1 && this.fillStyle === borderColor) lanes.push({ x, y, w });
+        fillRect.call(this, x, y, w, h);
+      };
+      const fillText = proto.fillText;
+      proto.fillText = function (text, x, y, maxWidth) {
+        if (/^Checkpoint \d+$/.test(text)) {
+          const metrics = this.measureText(text);
+          labels.push({
+            y,
+            left: x - Math.max(0, metrics.actualBoundingBoxLeft),
+            right: x + Math.max(metrics.width, metrics.actualBoundingBoxRight),
+            top: y - metrics.actualBoundingBoxAscent,
+            bottom: y + metrics.actualBoundingBoxDescent,
+          });
+        }
+        fillText.call(this, text, x, y, ...(maxWidth === undefined ? [] : [maxWidth]));
+      };
+    }, tokens.color.canvas.border.default.toLowerCase());
+
+    await openCanvas(page, "t=50&fork=1&sel=merge");
+    await expect(
+      page.locator("[data-canvas-card-actions]").getByRole("button", { name: "Approve" }),
+    ).toBeVisible();
+    const drawing = await page.evaluate(() => {
+      const { lanes, labels } = (
+        window as typeof window & {
+          checkpointDrawing: {
+            lanes: { x: number; y: number; w: number }[];
+            labels: {
+              y: number;
+              left: number;
+              right: number;
+              top: number;
+              bottom: number;
+            }[];
+          };
+        }
+      ).checkpointDrawing;
+      const checkpointLanes = lanes.filter((lane) => labels.some((label) => lane.y === label.y));
+      return {
+        count: checkpointLanes.length,
+        overlaps: checkpointLanes.filter((lane) =>
+          labels.some(
+            (label) =>
+              lane.x < label.right &&
+              lane.x + lane.w > label.left &&
+              lane.y < label.bottom &&
+              lane.y + 1 > label.top,
+          ),
+        ),
+      };
+    });
+    expect(drawing.count).toBeGreaterThan(0);
+    expect(drawing.overlaps).toEqual([]);
+
+    const stage = await page.locator("[data-canvas-stage]").boundingBox();
+    const card = await page.evaluate(() =>
+      window
+        .__MYCO_CANVAS__!.getHitBoxes()
+        .find((box) => box.kind === "node" && box.id === "merge"),
+    );
+    expect(stage).toBeTruthy();
+    expect(card).toBeTruthy();
+    await page.screenshot({
+      path: testInfo.outputPath("merge-hold-card-2x.png"),
+      clip: {
+        x: stage!.x + card!.x - 6,
+        y: stage!.y + card!.y - 6,
+        width: card!.w + 12,
+        height: card!.h + 12,
+      },
+    });
+  });
+});
+
 test("captures all 13 screenshots (1440x900@2x, reducedMotion OFF), 1280/1024 responsive shots, and 6-frame motion strips", async ({
   browser,
 }) => {

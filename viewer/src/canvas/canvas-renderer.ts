@@ -1469,17 +1469,31 @@ function drawNodeCard(params: {
 
   // Ticks + Checkpoint lane underneath (y + h - 14)
   const laneY = y + h - 14;
-  ctx.fillStyle = color.border.default;
-  ctx.fillRect(x + pad, laneY, innerW, 1);
 
   // Checkpoint beads sit at the lane's ends (first left, last right-aligned) with their plain
   // labels measured, so the 3x8 action ticks fill only the gap between them and never overlap.
   const cpCount = node.checkpoints.length;
   setCanvasFont(ctx, FONT_DATA);
-  const beadLabelW = node.checkpoints.map((cp) => ctx.measureText(cp.label).width);
+  const beadLabels = node.checkpoints.map((cp) => ctx.measureText(cp.label));
+  const beadLabelW = beadLabels.map((label) => label.width);
   const beadX = node.checkpoints.map((_, i) =>
     i === 0 || cpCount === 1 ? x + pad + 5 : x + w - pad - beadLabelW[i]! - space["1"] - 10,
   );
+  const firstLabel = beadLabels[0];
+  const laneStart = firstLabel
+    ? Math.ceil(
+        beadX[0]! +
+          5 +
+          space["1"] +
+          Math.max(firstLabel.width, firstLabel.actualBoundingBoxRight) +
+          1,
+      )
+    : x + pad;
+  const laneEnd = cpCount > 1 ? Math.floor(Math.min(...beadX.slice(1)) - 5) : x + w - pad;
+  if (laneEnd > laneStart) {
+    ctx.fillStyle = color.border.default;
+    ctx.fillRect(laneStart, laneY, laneEnd - laneStart, 1);
+  }
   if (node.actions.length > 0) {
     ctx.fillStyle = color.text.tertiary;
     const count = Math.min(6, node.actions.length);
