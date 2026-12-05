@@ -40,22 +40,33 @@ Behaviour:
   no such file, and ``("unreadable", None)`` for a link, a directory, any other file type or a
   file over the limit. Anything else (no container, docker failing, an archive that is not one
   member named as asked) raises ``FleetError``: a harness fault, never a guest state.
+* ``desktop_call`` (#1122) posts one JSON body to the desktop's own controller server and
+  returns ``(status, bytes)``, status 0 when no answer came back. It sends only the four fixed
+  calls in ``DESKTOP_CALLS`` (``pgrep -x soffice.bin`` and ``wmctrl -l`` on ``/execute``,
+  OSWorld's close_window request for LibreOffice's windows, the R1 Impress tasks' own launch)
+  and refuses any other route or body with a code before anything is sent. The arm (b) capture
+  closes LibreOffice through it before copying the profile and starts Impress again after, so
+  the route modules hold no network client of their own.
+* The default HTTP client bounds each whole exchange by its timeout, not each socket read, so
+  a server that trickles its answer is cut off at the deadline.
 
 The docker CLI and the HTTP client are injectable so the tests drive this module with fakes
 (test/benchmark/osworld-fleet.test.ts). It reads no secret and passes none through argv.
 """
 
+import http.client
 import io
 import json
 import os
 import re
 import selectors
 import signal
+import socket
 import subprocess
 import tarfile
+import threading
 import time
-import urllib.error
-import urllib.request
+import urllib.parse
 import uuid
 
 from desktop_env.providers.base import Provider, VMManager
@@ -92,6 +103,22 @@ COPY_TIMEOUT_S = 120
 STDERR_LIMIT = 65536
 # What docker prints when the path does not exist in the container (CLI and daemon wordings).
 COPY_MISSING = re.compile(r"No such container:path|Could not find the file")
+# desktop_call (#1122): exactly the four calls the arm (b) capture makes to the desktop's
+# controller server, and nothing else (round 2, B2): whether LibreOffice runs, the window list,
+# OSWorld's own close_window request for LibreOffice's windows, and the R1 Impress tasks' own
+# launch step. Each body is compared in canonical JSON, so another command, a shell string, an
+# extra or missing key or a value of another type (0 for false) is refused.
+DESKTOP_CALLS = (
+    ("/execute", {"command": ["pgrep", "-x", "soffice.bin"], "shell": False}),
+    ("/execute", {"command": ["wmctrl", "-l"], "shell": False}),
+    ("/setup/close_window", {"window_name": "LibreOffice", "strict": False, "by_class": False}),
+    ("/setup/launch", {"command": ["libreoffice", "--impress"], "shell": False}),
+)
+DESKTOP_ROUTES = tuple(sorted({route for route, _ in DESKTOP_CALLS}))
+DESKTOP_CALL_TIMEOUT_S = 10.0
+# N2: the default HTTP client reads an answer in pieces of at most this many bytes, each one
+# socket read, so its deadline is checked between reads (``_http``).
+HTTP_READ_CHUNK = 65536
 
 
 class FleetError(RuntimeError):
@@ -106,17 +133,83 @@ def image_ref_problems(ref):
 
 
 def _http(method, url, body=None, timeout=10.0):
-    """Default HTTP client: (status, bytes). Errors become status 0."""
+    """Default HTTP client: (status, bytes). Errors become status 0.
+
+    ``timeout`` bounds the whole exchange (round 2, N2), not each socket read: the connect has
+    it, and once connected a timer shuts the socket down at the deadline, so a server that
+    sends its headers or its answer a byte at a time is cut off there (status 0). A status
+    outside 2xx comes back with no body, as before.
+    """
     data = None if body is None else json.dumps(body).encode()
-    req = urllib.request.Request(url, data=data, method=method,
-                                 headers={"Content-Type": "application/json"})
+    deadline = time.monotonic() + timeout
+    parts = urllib.parse.urlsplit(url)
+    path = (parts.path or "/") + ("?" + parts.query if parts.query else "")
+    conn = None
+    timer = None
+    expired = threading.Event()
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            return resp.status, resp.read()
-    except urllib.error.HTTPError as exc:
-        return exc.code, b""
-    except (urllib.error.URLError, OSError, ValueError):
+        if parts.scheme != "http" or not parts.hostname:
+            return 0, b""
+        conn = http.client.HTTPConnection(parts.hostname, parts.port, timeout=timeout)
+        conn.connect()
+        left = deadline - time.monotonic()
+        if left <= 0:
+            return 0, b""
+        timer = threading.Timer(left, _http_expire, (conn.sock, expired))
+        timer.daemon = True
+        timer.start()
+        conn.request(method, path, body=data, headers={"Content-Type": "application/json"})
+        resp = conn.getresponse()
+        out = []
+        while True:
+            chunk = resp.read1(HTTP_READ_CHUNK)
+            if not chunk:
+                break
+            out.append(chunk)
+        if expired.is_set() or time.monotonic() > deadline:
+            return 0, b""
+        if not 200 <= resp.status < 300:
+            return resp.status, b""
+        return resp.status, b"".join(out)
+    except (http.client.HTTPException, OSError, ValueError):
         return 0, b""
+    finally:
+        if timer is not None:
+            timer.cancel()
+        if conn is not None:
+            conn.close()
+
+
+def _canonical(value):
+    """Canonical JSON of a request body, or None when it is not plain JSON data."""
+    try:
+        return json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    except (TypeError, ValueError):
+        return None
+
+
+def desktop_call_allowed(route, body):
+    """True only for exactly one of the four fixed calls in ``DESKTOP_CALLS`` (B2).
+
+    The body must be a dict whose canonical JSON equals that route's fixed body: no other
+    command, no shell string, no extra or missing key, and no value of another JSON type
+    (``0`` is not ``false``). What is compared is what ``_http`` sends: the body's JSON.
+    """
+    if not isinstance(body, dict):
+        return False
+    seen = _canonical(body)  # None (not plain JSON) equals no fixed body
+    return any(
+        route == allowed_route and seen == _canonical(allowed_body)
+        for allowed_route, allowed_body in DESKTOP_CALLS)
+
+
+def _http_expire(sock, expired):
+    """At the deadline: end every blocked read on the exchange's socket (N2)."""
+    expired.set()
+    try:
+        sock.shutdown(socket.SHUT_RDWR)
+    except OSError:
+        pass
 
 
 def desktop_ready(base_url, http=_http):
@@ -427,6 +520,29 @@ class MycoFleetProvider(Provider):
                     return "missing", None
             raise FleetError("GUEST_COPY_FAILED")
         return guest_archive_file(data, guest_path.rsplit("/", 1)[1], limit)
+
+    def desktop_call(self, path_to_vm, route, body):
+        """POST one of four fixed JSON bodies to this provider's desktop server (#1122).
+
+        The arm (b) capture closes LibreOffice and starts Impress again through it
+        (src/osworld-route/myco_profile_capture.py), the way OSWorld's own setup and postconfig
+        steps reach the same server. Only the calls in ``DESKTOP_CALLS`` are sent, so the
+        holder cannot run any other command in the guest (round 2, B2). Returns
+        ``(status, bytes)``; status 0 when no HTTP answer came back. Raises FleetError, before
+        anything is sent, for an image reference not pinned by digest, a route outside
+        ``DESKTOP_ROUTES`` (``DESKTOP_ROUTE_INVALID``), any body that is not exactly one of that
+        route's fixed bodies (``DESKTOP_BODY_INVALID``) or no started desktop.
+        """
+        if image_ref_problems(path_to_vm):
+            raise FleetError("IMAGE_NOT_DIGEST_PINNED")
+        if not isinstance(route, str) or route not in DESKTOP_ROUTES:
+            raise FleetError("DESKTOP_ROUTE_INVALID")
+        if not desktop_call_allowed(route, body):
+            raise FleetError("DESKTOP_BODY_INVALID")
+        if self.ports is None:
+            raise FleetError("NOT_STARTED")
+        return self.http("POST", "http://127.0.0.1:%d%s" % (self.ports[0], route), body,
+                         DESKTOP_CALL_TIMEOUT_S)
 
     def save_state(self, path_to_vm, snapshot_name):
         raise NotImplementedError("myco-fleet has no snapshots: a fresh container is the reset")

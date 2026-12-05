@@ -487,6 +487,136 @@ report["timeUpGate"] = run_arm("gate-before-done", turns=[[CLICK, {"sleep": 30}]
                                replies=[reply("verified", True, ["ORACLE_PASS"])],
                                task_timeout_s=3, turn_timeout_s=20, name="time-up-gate")
 
+
+# #1122: the task clock ends a turn whatever keeps arriving. A session (the route's own wait
+# loop, unchanged) whose events never stop: each next_event returns at once with one more event
+# and the clock moves on by one second. Deterministic, no sleep: a route that checks its clock
+# only when the wait times out never returns here, and the session gives up after EVENT_CAP
+# events (EVENTS_NEVER_STOPPED).
+EVENT_CAP = 5000
+
+
+class TickClock:
+    def __init__(self):
+        self.t = 1000.0
+
+    def __call__(self):
+        return self.t
+
+
+class StreamConn:
+    def __init__(self, log):
+        self.log = log
+
+    def sendall(self, data):
+        self.log.append(json.loads(data.decode("utf-8")))
+
+    def close(self):
+        self.log.append("closed")
+
+
+class StreamSession:
+    """Stands in for route.Session: what next_event hands the loop, one event per second."""
+
+    def __init__(self, clock, make_event):
+        self.clock, self.make_event = clock, make_event
+        self.pending = None
+        self.idle = False
+        self.init_seen = True
+        self.deferred = []
+        self.events_seen = 0
+        self.closed = False
+        self.replies = []
+
+    def next_event(self, timeout):
+        self.events_seen += 1
+        if self.events_seen > EVENT_CAP:
+            raise RuntimeError("EVENTS_NEVER_STOPPED")
+        self.clock.t += 1.0
+        return self.make_event(self)
+
+    reply = staticmethod(route.Session.reply)
+
+    def send_user(self, text):
+        pass
+
+    def close(self):
+        self.closed = True
+
+
+def stream_case(make_event, name, task_timeout_s=60):
+    run_dir = fresh_dir("stream-" + name)
+    clock = TickClock()
+    command, _log = fake_claude(run_dir, [])
+    agent = route.ClaudeCodeAgent(run_dir, "claude-opus-5-5", 30, claude_command=command,
+                                  environ=PARENT_ENV, task_timeout_s=task_timeout_s,
+                                  turn_timeout_s=task_timeout_s, clock=clock)
+    agent.myco_bind_trial("ef9d12bd-bcee-4ba0-a40e-918400f43ddf", "plumb-stream-" + name)
+    session = StreamSession(clock, make_event)
+    agent._session, agent._started = session, clock()
+    out = {"error": None}
+    try:
+        response, actions = agent.predict(INSTRUCTION, {"screenshot": b"screen"})
+        out["returned"] = [response, actions]
+    except Exception as exc:  # noqa: BLE001 - recorded for the test
+        out["error"] = [type(exc).__name__, str(exc)]
+    out["eventsSeen"] = session.events_seen
+    out["elapsedS"] = clock() - 1000.0
+    out["sessionClosed"] = session.closed
+    out["replies"] = session.replies
+    out["episode"] = read_jsonl(os.path.join(run_dir, "claude-code", agent.run_id,
+                                             "episode.jsonl"))
+    # After the clock: every later predict returns no action (never a new session).
+    out["after"] = (list(agent.predict(INSTRUCTION, {"screenshot": b"screen"}))
+                    if out["error"] is None else None)
+    return out
+
+
+def screenshot_call(session):
+    return ("call", (StreamConn(session.replies), {
+        "runId": "plumb-stream-screenshots", "tool": "screenshot", "input": {}}))
+
+
+def refused_call(session):
+    return ("call", (StreamConn(session.replies), {
+        "runId": "plumb-stream-refused", "tool": "computer",
+        "input": {"action": "left_click", "coordinate": [99999, 1]}}))
+
+
+def init_line(session):
+    return ("init", {"type": "system", "subtype": "init", "apiKeySource": "none",
+                     "mcp_servers": [{"name": shim.SERVER_NAME, "status": "connected"}],
+                     "tools": list(route.ALLOWED_TOOLS)})
+
+
+def late_result(session):
+    """The turn's end, taken from the queue only after the clock ran out (the clock passed 60 s
+    while next_event was returning it)."""
+    session.clock.t += 120.0
+    return ("result", {"type": "result", "subtype": "success", "is_error": False,
+                       "result": "Done.", "num_turns": 1})
+
+
+def late_error_result(session):
+    session.clock.t += 120.0
+    return ("result", {"type": "result", "subtype": "error_during_execution", "is_error": True})
+
+
+def late_shim_fault(session):
+    session.clock.t += 120.0
+    return ("shim-fault", "RELAY_UNAVAILABLE")
+
+
+report["taskClock"] = {
+    "screenshots": stream_case(screenshot_call, "screenshots"),
+    "refused": stream_case(refused_call, "refused"),
+    "inits": stream_case(init_line, "inits"),
+    "lateResult": stream_case(late_result, "late-result"),
+    # Harness faults are raised before the clock is looked at: never turned into the budget.
+    "lateErrorResult": stream_case(late_error_result, "late-error-result"),
+    "lateShimFault": stream_case(late_shim_fault, "late-shim-fault"),
+}
+
 # Ruling (a): the stock agent never runs. wrap_agent refuses it in every arm before the episode
 # starts, even when it offers a trial binding and a recorder, so its predict (the paid API) never
 # runs. It lives in a module named like OSWorld's, built here because the trap refuses imports.

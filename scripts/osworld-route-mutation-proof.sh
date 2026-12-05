@@ -133,10 +133,12 @@ run_mutant F1-wrong-run-id-answered-with-a-code "$A" '                conn.close
                 continue
             arguments' "$TC"
 run_mutant F2-V1-adapter-tool-check-dropped "$A" '                    or request.get("tool") not in TOOL_NAMES):' '                    ):' "$TC"
-run_mutant F3-no-screenshot-answered-with-a-code "$A" '                if shot is None:
-                    conn.close()
-                    raise HarnessFault("NO_SCREENSHOT")
-                session.reply(conn, tool_result([shot]))' '                session.reply(conn, tool_result([shot]) if shot else code_result("NO_SCREENSHOT"))' "$TC"
+# #1122 moved the screenshot call's reply below the task-clock check (`is_shot`); same guard.
+run_mutant F3-no-screenshot-answered-with-a-code "$A" '            if is_shot and shot is None:
+                conn.close()
+                raise HarnessFault("NO_SCREENSHOT")' '            if is_shot and shot is None:
+                session.reply(conn, code_result("NO_SCREENSHOT"))
+                continue' "$TC"
 run_mutant F4-action-reply-without-screenshot-goes-on "$A" '            if shot is None:
                 conn.close()
                 raise HarnessFault("NO_SCREENSHOT")
@@ -212,6 +214,27 @@ run_mutant B6-plan-clock-over-ruling "$PL" '      taskTimeout <= R1_BUDGET_CAP.t
 run_mutant B7-steps-not-measured "$PL" '    stepsUsed = Math.max(stepsUsed, e.steps);' '' "$TPL"
 run_mutant B8-wall-time-not-measured "$PL" '    wallTimeS = Math.max(wallTimeS, e.elapsedS);' '' "$TPL"
 run_mutant B9-prereg-cap-unchecked "$P" '    cap.maxSteps !== R1_BUDGET_CAP.maxSteps ||' '' "$TP"
+# #1122: the task timeout ends the task. The clock is checked on every event of a turn, not only
+# when the wait times out; and only after every harness fault, so a fault never becomes time-up.
+run_mutant T1-call-ignores-task-clock "$A" '            if self.clock() >= task_deadline:
+                # The call is answered as every call is at the episode'"'"'s end, and not run.' '            if False:
+                # The call is answered as every call is at the episode'"'"'s end, and not run.' "$TC"
+run_mutant T2-init-ignores-task-clock "$A" '                self._check_init(session, value)
+                if self.clock() >= task_deadline:' '                self._check_init(session, value)
+                if False:' "$TC"
+run_mutant T3-late-result-is-done "$A" '                    raise HarnessFault("CLAUDE_TURN_ERROR")
+                if self.clock() >= task_deadline:' '                    raise HarnessFault("CLAUDE_TURN_ERROR")
+                if False:' "$TC"
+run_mutant T4a-late-error-turn-is-time-up "$A" '                if value.get("is_error") is not False or value.get("subtype") != "success":
+                    raise HarnessFault("CLAUDE_TURN_ERROR")' '                if self.clock() >= task_deadline:
+                    return self._time_up()
+                if value.get("is_error") is not False or value.get("subtype") != "success":
+                    raise HarnessFault("CLAUDE_TURN_ERROR")' "$TC"
+run_mutant T4b-late-shim-fault-is-time-up "$A" '            if kind == "shim-fault":
+                raise HarnessFault(value)' '            if kind == "shim-fault":
+                if self.clock() >= task_deadline:
+                    return self._time_up()
+                raise HarnessFault(value)' "$TC"
 # N1: the plumbing check requires, audits and binds the route's recorded launch.
 run_mutant N1a-launch-not-required "$PL" '  if (launch === null) errors.push("ROUTE_LAUNCH_MISSING");' '  if (launch === null) void 0;' "$TPL"
 run_mutant N1b-launch-not-audited "$U" '  if (!auditOsworldRouteLaunch(launch, expected.runId).ok) codes.push("ROUTE_LAUNCH_REFUSED");' '' "$TPL"
