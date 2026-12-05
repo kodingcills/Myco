@@ -7,6 +7,8 @@
  *   bin/myco init --global --yes  # apply the previewed user-level change, with a backup of each file
  *
  * What it does, in order:
+ *   0. the prerequisite doctor (src/setup/prereq.ts): Node 24+ and pnpm 10 (`pnpm --version`),
+ *      each unmet one a coded line (PREREQ_*) on stderr, exit 1, before any step below runs;
  *   1. checks this checkout can launch the gate (tsx and scripts/myco-gate.ts present);
  *   2. detects the Linux desktop path (headless LibreOffice Calc + Python-UNO, the path CI's
  *      `linux-path` job runs), or says exactly what is missing and how to install it;
@@ -34,13 +36,18 @@
  *     hold another server's `env` values); a TOML parse error is reported by position only.
  *   - No secret is read, written or printed: the written entry has no `env`, the process
  *     environment is never enumerated (the CLI passes in only the five names below), and
- *     every child process gets an environment of `PATH` alone.
+ *     every child process gets an environment of `PATH` alone, except the doctor's
+ *     `pnpm --version`, which gets `PATH` plus three fixed pnpm settings
+ *     (PNPM_PROBE_SETTINGS) and runs from this checkout, so the user's project cannot make
+ *     pnpm refuse, download another pnpm, or write anything.
  *   - Idempotent: a second run reports every file unchanged and writes nothing.
- *   - The Windows VM path is out of scope: init starts only soffice, Python and the gate.
+ *   - The Windows VM path is out of scope: init starts only `pnpm --version` (the doctor),
+ *     soffice, Python and the gate.
  */
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { parse as parseTomlText } from "smol-toml";
 import { GATE_REQUEST_SCHEMA } from "../gate/api.ts";
+import { checkPrerequisites, type PrereqCode, renderPrereqProblems } from "./prereq.ts";
 
 /** The only environment variables `myco init` ever looks at. None of them is a secret. */
 export interface InitEnv {
@@ -83,6 +90,8 @@ export type Spawner = (
   options: {
     readonly env: Readonly<Record<string, string>>;
     readonly input?: string;
+    /** Working directory of the child; default the current one. */
+    readonly cwd?: string;
     readonly timeoutMs: number;
   },
 ) => SpawnResult;
@@ -125,6 +134,8 @@ export interface InitDeps {
   readonly mycoRoot: string;
   readonly stdout: (text: string) => void;
   readonly stderr: (text: string) => void;
+  /** The running Node's version for the prerequisite doctor; default `process.versions.node`. */
+  readonly nodeVersion?: string;
 }
 
 export interface InitOptions {
@@ -776,6 +787,9 @@ function childEnv(env: InitEnv): Record<string, string> {
   return env.PATH === undefined ? {} : { PATH: env.PATH };
 }
 
+const SOFFICE_CODE: PrereqCode = "PREREQ_SOFFICE_MISSING";
+const UNO_CODE: PrereqCode = "PREREQ_PYTHON_UNO_MISSING";
+
 export function checkDesktop(deps: InitDeps): { ok: boolean; lines: string[] } {
   if (deps.platform !== "linux")
     return {
@@ -795,11 +809,11 @@ export function checkDesktop(deps: InitDeps): { ok: boolean; lines: string[] } {
   const checks: CheckLine[] = [
     {
       ok: sofficeOk,
-      text: `soffice (${soffice}): ${sofficeOk ? line : "NOT FOUND: install LibreOffice Calc, or set MYCO_SOFFICE to its soffice"}`,
+      text: `soffice (${soffice}): ${sofficeOk ? line : `NOT FOUND (${SOFFICE_CODE}): install LibreOffice Calc, or set MYCO_SOFFICE to its soffice`}`,
     },
     {
       ok: unoOk,
-      text: `python-uno (${python} -c 'import uno'): ${unoOk ? "ok" : "NOT FOUND: install python3-uno, or set MYCO_PYTHON to a Python that has it"}`,
+      text: `python-uno (${python} -c 'import uno'): ${unoOk ? "ok" : `NOT FOUND (${UNO_CODE}): install python3-uno, or set MYCO_PYTHON to a Python that has it`}`,
     },
   ];
   const lines = checks.map((c) => `  ${c.ok ? "ok" : "MISSING"}  ${c.text}`);
@@ -1119,8 +1133,9 @@ export function runInit(options: InitOptions, deps: InitDeps): number {
   out("\n[1/4] gate launcher\n");
   const missing = [line.command, line.args[0] as string].filter((p) => !fs.exists(p));
   if (missing.length > 0) {
+    const code: PrereqCode = "PREREQ_DEPS_NOT_INSTALLED";
     out(
-      `  MISSING  ${missing.join(", ")}\n  run \`pnpm install --frozen-lockfile\` in ${deps.mycoRoot}, then re-run \`myco init\`\n`,
+      `  MISSING  ${code}: ${missing.join(", ")}\n  run \`pnpm install --frozen-lockfile\` in ${deps.mycoRoot}, then re-run \`myco init\`\n`,
     );
     out("\nNothing was written: the gate cannot start from this checkout.\n");
     return EXIT_INCOMPLETE;
@@ -1229,6 +1244,19 @@ export function mainInit(argv: readonly string[], deps: InitDeps): number {
   if (options === "help") {
     deps.stdout(INIT_USAGE);
     return EXIT_OK;
+  }
+  // The prerequisite doctor (#864): after the arguments are understood, before any of the
+  // four steps runs, the gate starts or a config is read or written.
+  const problems = checkPrerequisites({
+    nodeVersion: deps.nodeVersion ?? process.versions.node,
+    path: deps.env.PATH,
+    // The machine's pnpm, not the user's project's (#878 B1): see src/setup/prereq.ts.
+    cwd: deps.mycoRoot,
+    spawn: deps.spawn,
+  });
+  if (problems.length > 0) {
+    deps.stderr(renderPrereqProblems(problems));
+    return EXIT_INCOMPLETE;
   }
   return runInit(options, deps);
 }

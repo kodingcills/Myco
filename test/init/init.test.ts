@@ -58,6 +58,7 @@ import {
   TOML_END,
 } from "../../src/setup/init.ts";
 import { nodeSetupFs } from "../../src/setup/node-io.ts";
+import { PNPM_PROBE_SETTINGS } from "../../src/setup/prereq.ts";
 
 const REPO = resolve(import.meta.dirname, "..", "..");
 const TSX = join(REPO, "node_modules", ".bin", "tsx");
@@ -125,6 +126,8 @@ interface FakeSpawnOptions {
   soffice?: boolean;
   uno?: boolean;
   gate?: SpawnResult;
+  /** The prerequisite doctor's `pnpm --version` (default: pnpm 10.34.9). */
+  pnpm?: SpawnResult;
 }
 
 function fakeSpawner(calls: SpawnCall[], opts: FakeSpawnOptions = {}): Spawner {
@@ -143,6 +146,8 @@ function fakeSpawner(calls: SpawnCall[], opts: FakeSpawnOptions = {}): Spawner {
       return { status: opts.uno === false ? 1 : 0, stdout: "", stderr: "" };
     if (command === TSX)
       return opts.gate ?? { status: 0, stdout: gateReplies(MISMATCH), stderr: "" };
+    if (command === "pnpm" && args.join(" ") === "--version")
+      return opts.pnpm ?? { status: 0, stdout: "10.34.9\n", stderr: "" };
     throw new Error(`unexpected spawn: ${command}`);
   };
 }
@@ -181,6 +186,8 @@ function deps(
     mycoRoot: REPO,
     stdout: (t) => sb.out.push(t),
     stderr: (t) => sb.err.push(t),
+    // A Node that meets the prerequisite, whatever Node runs the suite.
+    nodeVersion: "24.4.1",
     ...over,
   };
 }
@@ -950,7 +957,9 @@ describe("secrets: a planted marker never leaks", () => {
   function markerFree(): void {
     expect(output()).not.toContain(MARKER);
     for (const c of sb.calls) {
-      expect(Object.keys(c.env)).toEqual(["PATH"]);
+      // PATH alone; the doctor's pnpm probe adds only its three fixed, non-secret settings.
+      if (c.command === "pnpm") expect(c.env).toEqual({ PATH: c.env.PATH, ...PNPM_PROBE_SETTINGS });
+      else expect(Object.keys(c.env)).toEqual(["PATH"]);
       expect(JSON.stringify(c)).not.toContain(MARKER);
     }
   }
@@ -1116,7 +1125,7 @@ describe("Linux desktop path", () => {
         },
       }),
     ).toBe(EXIT_OK);
-    expect(seen.slice(0, 2)).toEqual(["/opt/lo/soffice", "/opt/py"]);
+    expect(seen.slice(0, 3)).toEqual(["pnpm", "/opt/lo/soffice", "/opt/py"]);
     expect(output()).toContain("attached: run `pnpm myco-linux --demo`");
   });
 
@@ -1125,22 +1134,30 @@ describe("Linux desktop path", () => {
     expect(output()).toContain("skipped: the Linux desktop path runs on Linux (this is darwin)");
     sb.calls.length = 0;
     expect(run(["--skip-desktop"])).toBe(EXIT_OK);
-    expect(sb.calls.map((c) => c.command)).toEqual([TSX]);
+    expect(sb.calls.map((c) => c.command)).toEqual(["pnpm", TSX]);
   });
 
   it("names the missing launcher and writes nothing when this checkout is not installed", () => {
     expect(run([], { mycoRoot: join(sb.project, "no-such-checkout") })).toBe(EXIT_INCOMPLETE);
+    expect(output()).toContain("MISSING  PREREQ_DEPS_NOT_INSTALLED: ");
     expect(output()).toContain("pnpm install --frozen-lockfile");
-    expect(sb.calls).toEqual([]);
+    // Only the prerequisite doctor ran; the gate never started.
+    expect(sb.calls.map((c) => c.command)).toEqual(["pnpm"]);
     expect(readdirSync(sb.project)).toEqual([]);
   });
 });
 
 describe("Windows VM path is out of scope", () => {
-  it("starts only soffice, Python and the gate", () => {
+  it("starts only the doctor's `pnpm --version`, soffice, Python and the gate", () => {
     run([]);
     run(["--global", "--yes"]);
-    expect(new Set(sb.calls.map((c) => c.command))).toEqual(new Set(["soffice", "python3", TSX]));
+    expect(new Set(sb.calls.map((c) => c.command))).toEqual(
+      new Set(["pnpm", "soffice", "python3", TSX]),
+    );
+    expect(sb.calls.filter((c) => c.command === "pnpm").map((c) => c.args)).toEqual([
+      ["--version"],
+      ["--version"],
+    ]);
   });
 
   it("the init sources name no VM lock, emulator, guest port or guest shell", () => {
@@ -1394,6 +1411,26 @@ describe("bin/myco init end to end", () => {
     expect(inherited.text).toContain(`project: ${sb.project}`);
     expect(snapshot(sb.home)).toEqual(homeBefore);
     expect(readdirSync(sb.project)).toEqual([]);
+  }, 120_000);
+
+  it("a project that pins yarn or another pnpm: init still runs, no coded line (#878 B1)", () => {
+    // pnpm 10 reads the nearest package.json's packageManager before answering --version.
+    // The doctor asks from the checkout with that handling off, so the project cannot make
+    // it refuse (yarn: exit 1) or switch to another pnpm (pnpm@9: a download, or a false
+    // PREREQ_PNPM_WRONG_MAJOR when pnpm 9 is already cached).
+    for (const pm of ["yarn@4.5.0", "pnpm@9.15.4"]) {
+      writeFileSync(
+        join(sb.project, "package.json"),
+        JSON.stringify({ name: "p", packageManager: pm }),
+      );
+      const homeBefore = snapshot(sb.home);
+      const r = cli(["--dry-run"]);
+      expect(r.status, `${pm}: ${r.text}`).toBe(0);
+      expect(r.text).not.toContain("PREREQ_");
+      expect(r.text).toContain("myco init: done");
+      expect(readdirSync(sb.project)).toEqual(["package.json"]);
+      expect(snapshot(sb.home)).toEqual(homeBefore);
+    }
   }, 120_000);
 
   it("a project .mcp.json hard-linked to ~/.claude.json: conflict, no HOME byte copied (DB)", () => {
