@@ -16,7 +16,7 @@ survived=0
 mutants=0
 before=$(git diff -- src scripts test | sha256sum)
 run_mutant() {
-  local id="$1" file="$2" from="$3" to="$4" test="$5"
+  local id="$1" file="$2" from="$3" to="$4" test="$5" assertion="${6:-}"
   mutants=$((mutants + 1))
   if ! grep -qF -- "$from" "$file"; then
     echo "$id: PATTERN NOT FOUND in $file"
@@ -24,9 +24,15 @@ run_mutant() {
     return
   fi
   cp "$file" "$file.mutation-backup"
-  FROM="$from" TO="$to" npx tsx scripts/replace-once.ts "$file"
+  if ! FROM="$from" TO="$to" npx tsx scripts/replace-once.ts "$file"; then
+    echo "$id: MUTATION FAILED ($file)"
+    mv "$file.mutation-backup" "$file"
+    survived=1
+    return
+  fi
   local start=$SECONDS
-  timeout 120 pnpm exec vitest run "$test" >/dev/null 2>&1
+  local out
+  out=$(timeout 120 pnpm exec vitest run "$test" 2>&1)
   local status=$?
   if [ "$status" -eq 0 ]; then
     echo "$id: SURVIVED ($file)"
@@ -34,8 +40,13 @@ run_mutant() {
   elif [ "$status" -eq 124 ]; then
     echo "$id: SURVIVED: TIMED OUT, a kill by hang does not count ($file)"
     survived=1
+  elif [ "$status" -ne 1 ] || { [ -n "$assertion" ] && [[ "$out" != *"$assertion"* ]]; }; then
+    echo "$id: SURVIVED: unexpected test failure (exit $status)"
+    echo "$out"
+    survived=1
   else
     echo "$id: killed in $((SECONDS - start))s by $test"
+    if [ -n "$assertion" ]; then echo "$id: $assertion"; fi
   fi
   mv "$file.mutation-backup" "$file"
 }
@@ -51,6 +62,10 @@ WP=src/pilot/plumbing.ts
 TC=test/benchmark/osworld-claude-code.test.ts
 TPL=test/benchmark/osworld-plumbing.test.ts
 TP=test/benchmark/upstream-prereg.test.ts
+
+# #1130: the shutdown test must see an actual survivor when process teardown is skipped.
+run_mutant R13-skip-shutdown-teardown "$A" '                self._stop_process_group(proc)' '                pass' \
+  test/benchmark/osworld-claude-code-shutdown.test.ts 'AssertionError: route children survived SIGTERM'
 
 # Item 1: never the paid API.
 run_mutant R1-allowlist-passes-api-key "$A" '"TMPDIR", "XDG_CONFIG_HOME", "CLAUDE_CONFIG_DIR")' '"TMPDIR", "XDG_CONFIG_HOME", "CLAUDE_CONFIG_DIR", "ANTHROPIC_API_KEY")' "$TC"

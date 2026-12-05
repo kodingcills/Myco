@@ -703,7 +703,9 @@ run_mutant PD1-grade-uses-caller-module-digest "$R" '  const imports = importSur
       ),
   );' "$TL" "never a digest the caller supplies"
 run_mutant PD2-plumbing-accepts-stamped-route-digest "$R" 'for (const [name, pin] of Object.entries(ROUTE_MODULES)) want[name] = pin.sha256;' 'for (const [name, pin] of Object.entries(ROUTE_MODULES)) want[name] = typeof staged[name] === "string" ? (staged[name] as string) : pin.sha256;' "$TPL" "holds the route, DONE hook and capture modules to their pins"
-run_mutant PD3-route-file-edited-after-launch-accepted "$R" 'return sha256Hex(readFileSync(p)) === stamp.routeSha256 ? [] : ["ROUTE_FILE_MODIFIED"];' 'return [];' "$TE" "route file edited, replaced or removed after launch"
+run_mutant PD3-route-file-edited-after-launch-accepted "$R" 'return sha256Hex(readFileSync(fd)) === stamp.routeSha256 ? [] : ["ROUTE_FILE_MODIFIED"];' 'return [];' "$TE" "route file edited, replaced or removed after launch"
+# #1123: identical bytes at a hard-linked route path must still fail both readers.
+run_mutant PD10-route-file-hard-link-accepted "$R" '      if (stat.nlink !== 1) return ["ROUTE_FILE_INVALID"];' '' "$TE" "refuses a hard link in place of the route file" "expected \\[ true, 'pass' \\] to deeply equal \\[ false, 'ungradable' \\]"
 run_mutant PD4a-launcher-stamps-no-route-digest "$L" '    routeSha256: sha256Hex(routeContent),
 ' '' "$TE" "route file edited, replaced or removed after launch"
 run_mutant PD4b-grader-accepts-stamp-without-route-digest "$R" '  if (typeof s.routeSha256 !== "string" || !SHA256.test(s.routeSha256))

@@ -244,7 +244,7 @@ route that runs a command on the desktop.
 Nothing else changes: not the environment, not the controller, not the loop, not the
 evaluator. All arms run this same patched runner. The patched runner's SHA-256 is pinned
 (`OSWORLD_HARNESS.patchedAgentRunnerSha256`,
-`783a06f0e8f7ad142e42952494eaf92b69798fb95761b58907cdd755ae4e7738`), and the R1 grader refuses a
+`b177889dadf9215d3d89961c2630f18186325fc31af3ef87b9fceacd1327c460`), and the R1 grader refuses a
 run whose recorded runner digest is anything else. The CI job checks that the patch applies to
 a fresh pinned clone and produces exactly that digest (`test/benchmark/upstream-r1-grade.test.ts`).
 
@@ -478,6 +478,14 @@ calls the paid API, so it never runs (ruling (a)). The route is the only model r
   the same runner-facing contract: `reset`, `predict(instruction, obs)`, and a `messages`
   list the hook appends its one feedback message to.
 - It drives one headless Claude Code session per episode on the Ultra plan.
+- On SIGTERM or SIGINT (#1130), the route cleans up before handing the signal back to OSWorld.
+  If a signal arrives during spawn, cleanup waits for the child PID. The route sends SIGTERM to
+  the Claude process group in its own session, gives it 250 ms to exit, then sends SIGKILL to any
+  remaining members. It waits up to another 250 ms to reap Claude, within OSWorld's one-second
+  worker shutdown window. Group cleanup also covers the shim if the Claude leader exits first.
+  The worker calls the route's `close()` in its `finally` block, so normal worker exit and episode
+  teardown use the same cleanup. The headless shutdown test
+  checks for surviving processes, and `R13-skip-shutdown-teardown` must fail that assertion.
 - Each `computer` call becomes one OSWorld action in the stock agent's shape, which the loop
   hands to `env.step`. The reply carries the next screenshot.
 - A turn without a tool call is `DONE`, as with `AnthropicAgent`. A refused DONE's feedback
@@ -581,10 +589,12 @@ calls the paid API, so it never runs (ruling (a)). The route is the only model r
   trial, and passes it as `--myco_model_route`, which the runner patch requires. It starts the
   runner once and nothing else.
 - **The route file is bound into the run stamp (#1103).** The stamp records the route file's
-  SHA-256 (`routeSha256`). `gradeR1Run`, and so `check`, refuse a stamp without it
-  (`RUN_STAMP_NO_ROUTE`), a run whose route file is gone (`ROUTE_FILE_MISSING`), and one whose
-  route file differs from the stamped digest (`ROUTE_FILE_MODIFIED`), such as one edited after
-  launch.
+  SHA-256 (`routeSha256`). `gradeR1Run` and the plumbing `check` refuse a stamp without the
+  digest (`RUN_STAMP_NO_ROUTE`), a missing route file (`ROUTE_FILE_MISSING`), or a digest
+  mismatch (`ROUTE_FILE_MODIFIED`). They hash the bytes from an open descriptor for a regular
+  file with exactly one link. A symlink, hard link, directory, other non-regular file, or
+  unreadable route file returns `ROUTE_FILE_INVALID` (#1123). Links are refused even when their
+  bytes match the stamped digest.
 - **The operator command (#1097)** is `scripts/r1-launch.ts`. It only parses its options and
   calls `launchR1Trial`. Missing option values produce usage and exit 2 before staging or
   starting the runner. Launcher refusals keep their codes. The plumbing trial is `--task

@@ -1231,6 +1231,7 @@ describe("the route is independent of the evaluator and the gate (#954)", () => 
     "queue",
     "re",
     "shutil",
+    "signal", // #1130 handles runner SIGTERM and SIGINT.
     "socket",
     "subprocess",
     "sys",
