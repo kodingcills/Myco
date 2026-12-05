@@ -438,6 +438,45 @@ test.describe("consent guard", () => {
     await context.close();
   });
 
+  for (const swap of [
+    { start: "t=21", at: 24, before: "Take over", after: "Hand back", status: "takeover" },
+    { start: "t=37&fork=1", at: 40, before: "Hand back", after: "Take over", status: "running" },
+  ]) {
+    test(`Focus header: held Space cannot activate ${swap.after} after the 0:${swap.at} swap`, async ({
+      browser,
+    }) => {
+      const { context, page, offline } = await newPage(browser, 1440);
+      await openCanvas(page, `${swap.start}&focus=extract-initech`);
+      const focus = page.getByRole("region", { name: "Focus view: extract initech" });
+      const before = focus.getByRole("button", { name: new RegExp(`^${swap.before}`) });
+      const after = focus.getByRole("button", { name: new RegExp(`^${swap.after}`) });
+      await page.locator("[data-canvas-status]").getByRole("button", { name: "Play" }).click();
+      await before.focus();
+      await page.waitForFunction(
+        (at) => window.__MYCO_CANVAS__!.getState().timelineT >= at - 0.7,
+        swap.at,
+        { timeout: 5_000 },
+      );
+      await expect(before).toBeFocused({ timeout: 500 });
+      await page.keyboard.down("Space");
+      await expect(after).toBeFocused({ timeout: 3_000 });
+      await page.waitForTimeout(GUARD_MS + 150);
+      await page.keyboard.up("Space");
+      expect(
+        (await state(page)).nodeStatuses["extract-initech"],
+        "after releasing held Space",
+      ).toBe(swap.status);
+
+      await page.waitForTimeout(GUARD_MS + 50);
+      await page.keyboard.press("Space");
+      expect((await state(page)).nodeStatuses["extract-initech"], "after a fresh Space press").toBe(
+        swap.status === "takeover" ? "running" : "takeover",
+      );
+      offline();
+      await context.close();
+    });
+  }
+
   test("bare click: a click with no press of its own acts only after the window, never inside it", async ({
     browser,
   }) => {

@@ -66,11 +66,27 @@ describe("ActivationGuard (the shared consent guard)", () => {
     expect(g.click("pointer", 2 * W + 130)).toBe(false);
   });
 
-  it("arm() (appearing, moving, changing action) drops a press in progress", () => {
+  it("arm() (appearing, moving, changing action) invalidates a pointer press in progress", () => {
     const g = new ActivationGuard(0);
     g.pressStart("pointer", 2 * W);
     g.arm(2 * W + 5);
     expect(g.click("pointer", 4 * W)).toBe(false);
+  });
+
+  it("arm() invalidates a held keyboard press without treating its click as bare", () => {
+    const g = new ActivationGuard(0);
+    g.pressStart("keyboard", 2 * W);
+    g.arm(2 * W + 5);
+    expect(g.click("keyboard-or-bare", 4 * W)).toBe(false);
+    expect(g.click("keyboard-or-bare", 6 * W)).toBe(true);
+  });
+
+  it("cancelling an invalidated press clears it before a later bare click", () => {
+    const g = new ActivationGuard(0);
+    g.pressStart("keyboard", 2 * W);
+    g.arm(2 * W + 5);
+    g.pressCancel("keyboard");
+    expect(g.click("keyboard-or-bare", 4 * W)).toBe(true);
   });
 
   it("a guard window of zero is not the default", () => {

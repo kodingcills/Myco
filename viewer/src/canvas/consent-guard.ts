@@ -24,7 +24,7 @@ export type PressInput = "pointer" | "keyboard";
 /** What delivered the click: a pointer click (`detail > 0`), or a click with `detail === 0`. */
 export type ClickInput = "pointer" | "keyboard-or-bare";
 
-type PressState = PressInput | "blocked" | null;
+type PressState = { input: PressInput; blocked: boolean } | null;
 
 export class ActivationGuard {
   private guardUntil = Number.NEGATIVE_INFINITY;
@@ -40,7 +40,8 @@ export class ActivationGuard {
   /** The action appeared (or moved, or changed): nothing may act for the next window. */
   arm(now: number): void {
     this.guardUntil = now + this.windowMs;
-    this.press = null;
+    // A held Space can still generate a click on release after the button changes.
+    if (this.press) this.press.blocked = true;
   }
 
   /** True while the window is open. */
@@ -50,17 +51,14 @@ export class ActivationGuard {
 
   /** A pointer-down or key-down began on this action. */
   pressStart(input: PressInput, now: number, repeat = false): void {
-    if (repeat || now < this.guardUntil) {
-      this.guardUntil = now + this.windowMs;
-      this.press = "blocked";
-      return;
-    }
-    this.press = input;
+    const blocked = repeat || this.guarding(now);
+    if (blocked) this.guardUntil = now + this.windowMs;
+    this.press = { input, blocked };
   }
 
   /** The press ended without a click on this action (pointer cancelled, focus left). */
   pressCancel(input?: PressInput): void {
-    if (input === undefined || this.press === input) this.press = null;
+    if (input === undefined || this.press?.input === input) this.press = null;
   }
 
   /** A click reached this action. Returns whether it may act. */
@@ -70,9 +68,9 @@ export class ActivationGuard {
     const open = now >= this.guardUntil;
     this.guardUntil = now + this.windowMs;
     if (!open) return false;
-    if (press === "blocked") return false;
+    if (press?.blocked) return false;
     if (press === null) return input === "keyboard-or-bare";
-    return input === "pointer" ? press === "pointer" : press === "keyboard";
+    return input === "pointer" ? press.input === "pointer" : press.input === "keyboard";
   }
 
   /**
