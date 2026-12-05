@@ -15,7 +15,7 @@ import { runDryRun } from "../../src/benchmark/r1-dryrun.ts";
 import { anchorPathFor } from "../../src/m2/attempt-ledger.ts";
 import { checkPack, type TrialOps } from "../../src/m2/evidence.ts";
 import { packProvenanceErrors } from "../../src/m2/provenance.ts";
-import { anchorFor, ledgerFor } from "../m2/pack-fixture.ts";
+import { anchorFor, ledgerFor, writeDigestManifest } from "../m2/pack-fixture.ts";
 import { PUBLISHED, ROOT, SOURCES, tmp } from "./helpers.ts";
 
 const tsx = (script: string, args: string[]) =>
@@ -93,6 +93,8 @@ describe("M2 pack CLI refuses simulated rows (track E)", () => {
       writeFileSync(join(dir, "arm.jsonl"), jsonl(armRows));
       writeFileSync(join(dir, "grades.jsonl"), jsonl(grades));
       writeFileSync(join(dir, "ops.jsonl"), jsonl(ops));
+      // The digest manifest (#814), so the CLI refuses on provenance alone.
+      writeDigestManifest(dir);
       return dir;
     };
 
