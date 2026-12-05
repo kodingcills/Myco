@@ -21,10 +21,14 @@
  * - The extra modules the patched runner imports, the route and the DONE hook, are one
  *   committed list (`R1_ROUTE_MODULES`), read from this checkout. The operator cannot change it.
  * - It writes nothing itself and starts nothing except through the launcher, which starts the
- *   runner once (`spawnSync`, inheriting stdio). The runner's environment is this process's,
- *   minus every interpreter variable (the launcher drops them).
+ *   runner once (`spawnSync` of `scripts/r1-runner-bound.mjs`, inheriting stdio) and bounds it
+ *   hard (#1122): a runner still running after the trial's bound (the task clock plus
+ *   `TRIAL_OVERHEAD_S`) is sent SIGTERM, then SIGKILL with its process group after a short grace,
+ *   and reported as `RUNNER_TIMED_OUT`, a harness fault with no result. The runner's environment
+ *   is this process's, minus every interpreter variable (the launcher drops them).
  *
- * Exit 0 when the runner exited 0, 1 when it did not, 2 on a usage error or a refusal. The
+ * Exit 0 when the runner exited 0, 1 when it did not or was stopped at its bound, 2 on a usage
+ * error or a refusal. The
  * output is codes and paths only.
  */
 import { spawnSync } from "node:child_process";
@@ -33,6 +37,7 @@ import {
   LaunchError,
   launchR1Trial,
   type R1TrialLaunch,
+  RUNNER_TIMED_OUT_EXIT,
   type RunnerInvocation,
 } from "../src/benchmark/upstream/launch.ts";
 import { MYCO_FLEET } from "../src/benchmark/upstream/pins.ts";
@@ -159,15 +164,48 @@ export function runR1LaunchCli(
       `  run dir ${launched.runDir}`,
       `  run stamp ${launched.stamp.sha256}`,
       `  runner exit ${launched.exitCode}`,
+      ...(launched.timedOut
+        ? [
+            "  RUNNER_TIMED_OUT: stopped at the trial's bound (task clock + allowance); no result, a harness fault",
+          ]
+        : []),
       "",
     ].join("\n"),
   );
   return launched.exitCode === 0 ? 0 : 1;
 }
 
-/** The real runner: started once, in the foreground, with the launcher's argv, cwd and env. */
-function spawnRunner(inv: RunnerInvocation): number {
-  const r = spawnSync(inv.command, [...inv.args], { cwd: inv.cwd, env: inv.env, stdio: "inherit" });
+/** The hard bound's helper (#1122 round 2, B3): plain JavaScript, run by this process's node. */
+export const RUNNER_BOUND_SCRIPT = join(import.meta.dirname, "r1-runner-bound.mjs");
+/** What the helper writes on fd 3 when it stopped the runner at the bound. */
+const TIMED_OUT_LINE = "RUNNER_TIMED_OUT";
+
+/**
+ * The grace between SIGTERM at the bound and SIGKILL (B3): a tenth of the bound, at least 1 s
+ * and at most 30 s. A real trial's bound (task clock plus `TRIAL_OVERHEAD_S`) gets 30 s for the
+ * runner's own shutdown (it closes its desktops); a test's half-second bound gets 1 s.
+ */
+export function runnerKillGraceS(timeoutS: number): number {
+  return Math.min(30, Math.max(1, timeoutS / 10));
+}
+
+/**
+ * The real runner: started once, in the foreground, with the launcher's argv, cwd and env, and
+ * stopped at the trial's bound, hard (#1122; round 2, B3). `scripts/r1-runner-bound.mjs` starts
+ * it in its own process group; a runner still running after `timeoutS` is sent SIGTERM (the
+ * runner's own graceful shutdown: it closes its desktops), and SIGKILL with its whole group
+ * `runnerKillGraceS` later. A runner stopped at the bound is reported as `RUNNER_TIMED_OUT_EXIT`
+ * whatever it exits with, never with its own exit code (the helper's `RUNNER_TIMED_OUT` line on
+ * fd 3 decides, before the exit code is read).
+ */
+export function spawnRunner(inv: RunnerInvocation): number {
+  const graceS = runnerKillGraceS(inv.timeoutS);
+  const r = spawnSync(
+    process.execPath,
+    [RUNNER_BOUND_SCRIPT, String(inv.timeoutS), String(graceS), inv.command, ...inv.args],
+    { cwd: inv.cwd, env: inv.env, stdio: ["inherit", "inherit", "inherit", "pipe"] },
+  );
+  if (String(r.output?.[3] ?? "").includes(TIMED_OUT_LINE)) return RUNNER_TIMED_OUT_EXIT;
   return r.status ?? 1;
 }
 

@@ -35,7 +35,9 @@ import {
   PYCACHE_DIR,
   type R1TrialLaunch,
   RUN_STAMP_ENV,
+  RUNNER_TIMED_OUT_EXIT,
   type RunnerInvocation,
+  TRIAL_OVERHEAD_S,
 } from "../../src/benchmark/upstream/launch.ts";
 import {
   MYCO_FLEET,
@@ -270,6 +272,12 @@ describe("the launcher computes the stamp from the files it runs (#745)", () => 
       turnTimeoutS: 900,
       taskTimeoutS: 1800,
     });
+    // #1122: the runner is bounded: the task clock plus the documented allowance for what runs
+    // outside it (desktop starts, the settles, the evaluator, shutdown). No bound at all let a
+    // stuck trial run past --task-timeout until someone stopped it by hand.
+    expect(inv.timeoutS).toBe(1800 + TRIAL_OVERHEAD_S);
+    expect(TRIAL_OVERHEAD_S).toBe(1500);
+    expect(out.timedOut).toBe(false);
     expect(flag("--specific_task_id")).toBe("task-1");
     expect(flag("--num_envs")).toBe("1");
     expect(flag("--myco_arm")).toBe("gate-before-done");
@@ -303,6 +311,26 @@ describe("the launcher computes the stamp from the files it runs (#745)", () => 
     const callerSays = { ...expected, extraModules: { "myco_done_gate.py": "0".repeat(64) } };
     expect(gradeR1Run(out.runDir, callerSays as typeof expected).codes).toEqual(g.codes);
     expect(out.stamp.routeSha256).toBe(sha256Hex(readFileSync(join(out.runDir, ROUTE_FILE))));
+  });
+
+  it("#1122: the runner's bound follows the route's own task clock, and a runner stopped at it is reported as timed out, never as a result", () => {
+    const osw = fakeCheckout();
+    const results = tmp("r1-launch-results-");
+    const seen: RunnerInvocation[] = [];
+    const out = launchR1Trial(
+      launchOpts(osw, results, {
+        route: { claudeCommand: CLAUDE, turnTimeoutS: 300, taskTimeoutS: 600 },
+      }),
+      (inv) => {
+        seen.push(inv);
+        return RUNNER_TIMED_OUT_EXIT;
+      },
+      { PATH: "/usr/bin" },
+    );
+    expect(seen.map((inv) => inv.timeoutS)).toEqual([600 + TRIAL_OVERHEAD_S]);
+    expect(JSON.parse(readFileSync(join(out.runDir, ROUTE_FILE), "utf8")).taskTimeoutS).toBe(600);
+    expect(out.exitCode).toBe(RUNNER_TIMED_OUT_EXIT);
+    expect(out.timedOut).toBe(true);
   });
 
   it("refuses to launch, before the runner starts, on a reused run directory, a checkout off the pin, a task outside OSWorld's list, an unpinned image or an unregistered arm", () => {

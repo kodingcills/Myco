@@ -714,7 +714,7 @@ run_mutant PD4b-grader-accepts-stamp-without-route-digest "$R" '  if (typeof s.r
 run_mutant PD5-launcher-stages-module-off-pin "$L" 'if (sha256Hex(bytes) !== pin.sha256) throw new LaunchError(`MODULE_NOT_AT_PIN:${name}`);' '' "$TL" "#1103: refuses an extra module"
 run_mutant PD6-launcher-stages-unpinned-module "$L" '    const pin = Object.hasOwn(ROUTE_MODULES, name) ? ROUTE_MODULES[name] : undefined;' '    const pin = ROUTE_MODULES[name] ?? { sha256: sha256Hex(bytes) };' "$TL" "#1103: refuses an extra module"
 run_mutant PD7-grade-ignores-route-file "$R" 'const before = [...ledger.codes, ...imports, ...route];' 'const before = [...ledger.codes, ...imports];' "$TL" "F3: refuses a run whose route file"
-run_mutant PD8-route-module-pin-wrong "src/benchmark/upstream/pins.ts" '"d1ecf12a6457ee76ffd1d57e2345b19f794664b990e5916a34c0a9ffe9645a9e"' '"01ecf12a6457ee76ffd1d57e2345b19f794664b990e5916a34c0a9ffe9645a9e"' "$TG" "pinned by SHA-256"
+run_mutant PD8-route-module-pin-wrong "src/benchmark/upstream/pins.ts" '"68d30f9f233b8b9f3e1d022bb04ec3f06b5bc9f9dbb52e9a92463431a4003177"' '"08d30f9f233b8b9f3e1d022bb04ec3f06b5bc9f9dbb52e9a92463431a4003177"' "$TG" "pinned by SHA-256"
 # The DONE hook is pinned by digest only (pins.ts OSWORLD_DONE_HOOK_SHA256, r1-grade.ts
 # DONE_HOOK), so nothing under src/benchmark/upstream names a gate module: exactly one further
 # myco_*.py module, at that digest, in the launcher and in the grader.
@@ -758,7 +758,36 @@ run_mutant R3-no-evidence-directory "$SEAM" 'os.makedirs(evidence, exist_ok=True
 ' '' "$TC" 'launches the fake runner process once' 'a capture needs an existing absolute evidence root'
 run_mutant R3-missing-imported-symbol "$GP" 'from myco_claude_code_agent import ClaudeCodeAgent as' 'from myco_claude_code_agent import NoSuchExport as' "$TC" 'launches the fake runner process once' 'Runner imports failed: from myco_claude_code_agent import NoSuchExport'
 
-if ! git diff --quiet -- src/benchmark/upstream benchmark/upstream src/gate-hooks src/gate docs/benchmark/upstream test/benchmark scripts/r1-launch.ts scripts/osworld-plumbing.ts; then
+echo "#1122 the trial's bound (task timeout ignored)"
+L=src/benchmark/upstream/launch.ts
+TL=test/benchmark/upstream-r1-launch.test.ts
+run_mutant T5-launcher-runner-unbounded "$L" '    timeoutS: taskTimeoutS + TRIAL_OVERHEAD_S,' '    timeoutS: 0,' "$TL" "#1122" 'to deeply equal \[ 2100 \]'
+run_mutant T6-launcher-bound-ignores-task-clock "$L" '    timeoutS: taskTimeoutS + TRIAL_OVERHEAD_S,' '    timeoutS: 1800 + TRIAL_OVERHEAD_S,' "$TL" "#1122" 'expected \[ 3300 \] to deeply equal \[ 2100 \]'
+run_mutant T7-launcher-timeout-not-reported "$L" 'timedOut: exitCode === RUNNER_TIMED_OUT_EXIT }' 'timedOut: false }' "$TL" "#1122" 'expected false to be true'
+RB=scripts/r1-runner-bound.mjs
+run_mutant T8-runner-start-unbounded "$RB" '}, timeoutS * 1000);' '}, MAX_DELAY_MS);' "$TC" '#1122: the real runner start is bounded' 'expected \+0 to be 124'
+run_mutant T9-runner-timeout-reported-as-exit "$C" '  if (String(r.output?.[3] ?? "").includes(TIMED_OUT_LINE)) return RUNNER_TIMED_OUT_EXIT;
+' '' "$TC" '#1122: the real runner start is bounded' 'expected 1 to be 124'
+# Round 2, B3: the bound is hard (SIGKILL to the runner's group a grace after SIGTERM).
+run_mutant B3a-no-sigkill-after-grace "$RB" '  killTimer = setTimeout(() => signalGroup("SIGKILL"), graceS * 1000);' '  killTimer = undefined;' "$TC" 'B3: the bound is hard' 'expected [0-9]+ to be less than 3000'
+run_mutant B3b-runner-killed-without-its-group "$RB" '    process.kill(-child.pid, signal);' '    process.kill(child.pid, signal);' "$TC" 'B3: the bound is hard' "expected '[^']+' to be ''"
+# Round 2, B4: a runner stopped at the bound is timed out whatever it exits with.
+run_mutant B4a-exit-code-read-before-timeout "$C" '  if (String(r.output?.[3] ?? "").includes(TIMED_OUT_LINE)) return RUNNER_TIMED_OUT_EXIT;' '  if (r.status !== null) return r.status;
+  if (String(r.output?.[3] ?? "").includes(TIMED_OUT_LINE)) return RUNNER_TIMED_OUT_EXIT;' "$TC" 'B4: a runner stopped at the bound' 'expected \+0 to be 124'
+run_mutant B4b-timeout-line-not-written "$RB" '      writeSync(3, RUNNER_TIMED_OUT_LINE);' '      void RUNNER_TIMED_OUT_LINE;' "$TC" 'B4: a runner stopped at the bound' 'expected \+0 to be 124'
+run_mutant T10-timeout-not-printed "$C" '    ...(launched.timedOut' '    ...(false' "$TC" 'RUNNER_TIMED_OUT, a harness fault' 'expected .* to contain'
+
+echo "#1122 round 2: the -v2 pre-registration (lead ruling 2026-12-04T12:59Z on #1128)"
+J1=docs/benchmark/upstream/r1-public-prereg.json
+J2=docs/benchmark/upstream/r1-public-prereg-v2.json
+TP2=test/benchmark/upstream-prereg.test.ts
+run_mutant P1-v1-edited-in-place "$J1" '"status": "draft",' '"status": "draft", "version": 1,' "$TP2" 'r1-public-prereg-v2' 'expected .* to be .cc4358f5'
+run_mutant P2-v2-two-argument-handle "$J2" 'GuestProfile(env.provider.read_guest_file, env.path_to_vm, env.provider.desktop_call) (src/osworld-route' 'GuestProfile(env.provider.read_guest_file, env.path_to_vm) (src/osworld-route' "$TP2" 'r1-public-prereg-v2' 'expected .* to contain'
+run_mutant P3-v2-refused-done-still-no-op "$J2" "which becomes upstream's own WAIT special action, in the gate arm" "which becomes upstream's own WAIT special action (a no-op in the guest), in the gate arm" "$TP2" 'r1-public-prereg-v2' 'not to contain'
+run_mutant P4-v2-only-self-check-handle "$J2" 'Two arms get a call to the same desktop_env/server as env.controller.' 'Only the self-check arm gets a controller handle.' "$TP2" 'r1-public-prereg-v2' 'not to contain'
+run_mutant P5-v2-other-field-changed "$J2" '"trialsPerTask": 1' '"trialsPerTask": 2' "$TP2" 'r1-public-prereg-v2' 'expected .* to be .cc4358f5'
+
+if ! git diff --quiet -- src/benchmark/upstream benchmark/upstream src/gate-hooks src/gate docs/benchmark/upstream test/benchmark scripts/r1-launch.ts scripts/r1-runner-bound.mjs scripts/osworld-plumbing.ts; then
   echo "FILES LEFT MODIFIED"
   survived=1
 fi

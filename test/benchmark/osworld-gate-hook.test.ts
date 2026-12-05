@@ -403,14 +403,16 @@ describe.runIf(hasPython)("OSWorld DONE gate hook (MOCK, fakes only)", () => {
     );
     // #1092: the one other thing the call hands the hook process is the arm (b) capture's
     // source: the provider's host-side guest file copy (a bound method of the provider, like
-    // the address getter) and the image reference. Its object graph is walked in
-    // test/benchmark/osworld-profile-capture.test.ts (it reaches nothing of the environment).
+    // the address getter), the image reference and, since #1122, the provider's call to the
+    // desktop's own server on three fixed routes (closing LibreOffice before the copy). Its
+    // object graph is walked in test/benchmark/osworld-profile-capture.test.ts (it reaches
+    // nothing of the environment).
     expect(added).toContain(
-      "+                            profile=MycoGuestProfile(env.provider.read_guest_file, env.path_to_vm),",
+      "+                            profile=MycoGuestProfile(env.provider.read_guest_file, env.path_to_vm, env.provider.desktop_call),",
     );
     expect(added).not.toMatch(/lambda|functools|partial|\bdef\b/);
     expect(added).not.toMatch(
-      /\bexample\b(?!_id)|task_config|evaluate|cache_dir|\benv\b(?!\.provider\.get_ip_address\b|\.provider\.read_guest_file\b|\.path_to_vm\b)/,
+      /\bexample\b(?!_id)|task_config|evaluate|cache_dir|\benv\b(?!\.provider\.get_ip_address\b|\.provider\.read_guest_file\b|\.provider\.desktop_call\b|\.path_to_vm\b)/,
     );
     // Round 4: no controller class or object is handed to the hook process at all.
     expect(patch).not.toMatch(/PythonController|controllers\.python/);

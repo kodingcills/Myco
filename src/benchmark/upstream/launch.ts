@@ -52,7 +52,9 @@
  * the trial from these two files only.
  *
  * The runner is started through the injected `run`, so tests use a fake; nothing here starts a
- * process, reads a secret or touches the network. Errors are codes.
+ * process, reads a secret or touches the network. Errors are codes. The invocation carries the
+ * trial's bound (`timeoutS`: the route's task clock plus `TRIAL_OVERHEAD_S`, #1122), which `run`
+ * enforces; a runner stopped there is reported as timed out.
  */
 import {
   existsSync,
@@ -90,6 +92,31 @@ import {
   STAGED_MODULES,
   stampHarness,
 } from "./r1-grade.ts";
+
+/**
+ * #1122: the trial's own bound. The route's task clock (`taskTimeoutS`, ruling (b)) is the
+ * agent's budget: it runs from the session's first turn and ends the episode at the runner's next
+ * `predict`. A trial also spends time the agent's clock never sees, and until #1122 nothing bounded
+ * it, so `--task-timeout` could not end a trial (the 2026-12-03/04 plumbing trial was killed by an
+ * operator watchdog at 2700 s). The launcher now gives the runner at most `taskTimeoutS` plus
+ * this allowance, the sum of the documented worst cases outside the agent's clock:
+ *  - two desktop starts (DesktopEnv starts one, and a clean-start provider starts a fresh one at
+ *    reset), each up to the fleet provider's 180 s readiness timeout: 360 s;
+ *  - the task's setup steps and OSWorld's own settles (60 s before the loop, 20 s after): 120 s;
+ *  - the one action or DONE check in flight when the clock runs out: an action is up to the
+ *    controller's 3 x 120 s tries with 5 s pauses plus the observation's 3 x 10 s, about 410 s;
+ *    a DONE check is the capture's close, copy and reopen (30 + 120 + 60 s) and the gate (120 s);
+ *  - the evaluation: the setup controller's connection check (60 s) and an accessibility-tree
+ *    getter (3 x 60 s with 5 s pauses): 250 s;
+ *  - shutting the desktop down (one docker call, 120 s).
+ * That is 1270 s; the allowance rounds it up. A runner still running at the bound is sent SIGTERM
+ * (the runner's own shutdown: it closes its desktops), then SIGKILL with its process group after
+ * a short grace (scripts/r1-launch.ts `spawnRunner`), and reported as `RUNNER_TIMED_OUT_EXIT`
+ * whatever it exits with: the trial has no result, a harness fault, never an agent outcome.
+ */
+export const TRIAL_OVERHEAD_S = 1500;
+/** The exit code a runner stopped at the trial's bound is reported with (coreutils' timeout's). */
+export const RUNNER_TIMED_OUT_EXIT = 124;
 
 export const IMAGE_ENV = "MYCO_FLEET_IMAGE";
 export const DESKTOP_LEDGER_ENV = "MYCO_FLEET_DESKTOP_LEDGER";
@@ -157,6 +184,11 @@ export interface RunnerInvocation {
   readonly args: readonly string[];
   readonly cwd: string;
   readonly env: Readonly<Record<string, string>>;
+  /**
+   * #1122: the runner's bound in seconds, the route's task clock plus `TRIAL_OVERHEAD_S`. The
+   * caller's `run` stops a runner still running then and returns `RUNNER_TIMED_OUT_EXIT`.
+   */
+  readonly timeoutS: number;
 }
 
 export interface R1TrialLaunched {
@@ -164,6 +196,8 @@ export interface R1TrialLaunched {
   readonly runDir: string;
   readonly stamp: RunStamp;
   readonly exitCode: number;
+  /** #1122: the runner was stopped at the trial's bound (`RUNNER_TIMED_OUT_EXIT`). */
+  readonly timedOut: boolean;
 }
 
 const readOrNull = (p: string): Uint8Array | null => (existsSync(p) ? readFileSync(p) : null);
@@ -337,6 +371,9 @@ export function launchR1Trial(
   let runFiles: Readonly<Record<string, string>>;
   // #1103: the route file's bytes, which the stamp binds by SHA-256.
   let routeContent: string;
+  // #1122: the route's task clock, from the route file the run gets: the trial's bound adds
+  // TRIAL_OVERHEAD_S to it.
+  let taskTimeoutS: number;
   if (opts.plumbing === true) {
     if (opts.arm !== PLUMBING_ARM) throw new LaunchError("PLUMBING_ARM_NOT_GATED");
     const plan = planOsworldPlumbing({
@@ -349,11 +386,13 @@ export function launchR1Trial(
     if (planned === undefined) throw new LaunchError("PLUMBING_PLAN_REFUSED");
     runFiles = plan.files;
     routeContent = planned;
+    taskTimeoutS = plan.manifest.taskTimeoutS;
   } else {
     const route = planModelRoute(routeInput);
     if ("refusals" in route) throw new LaunchError("MODEL_ROUTE_INVALID");
     runFiles = { [ROUTE_FILE]: route.content };
     routeContent = route.content;
+    taskTimeoutS = route.taskTimeoutS;
   }
   if (existsSync(runDir)) throw new LaunchError("RUN_DIR_EXISTS");
   mkdirSync(resolve(opts.resultsRoot), { recursive: true });
@@ -420,6 +459,12 @@ export function launchR1Trial(
     join(runDir, ROUTE_FILE),
     ...(opts.gateCmd ? ["--myco_gate_cmd", opts.gateCmd] : []),
   ];
-  const exitCode = run({ command: opts.python ?? "python3", args, cwd: osworldDir, env });
-  return { runId, runDir, stamp, exitCode };
+  const exitCode = run({
+    command: opts.python ?? "python3",
+    args,
+    cwd: osworldDir,
+    env,
+    timeoutS: taskTimeoutS + TRIAL_OVERHEAD_S,
+  });
+  return { runId, runDir, stamp, exitCode, timedOut: exitCode === RUNNER_TIMED_OUT_EXIT };
 }

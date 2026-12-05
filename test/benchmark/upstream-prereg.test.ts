@@ -9,6 +9,7 @@
  * simulated row, or unless every arm covers exactly the n tasks (#652 rule). Rows and parity
  * records below are synthetic inputs to the analysis functions, not results.
  */
+import { createHash } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { describe, expect, it } from "vitest";
@@ -1132,5 +1133,130 @@ describe("#780/#781: per-arm numbers carry arm (c)'s re-verify turn and the dump
     expect(existsSync(join(ROOT, file))).toBe(true);
     expect(readFileSync(join(ROOT, file), "utf8")).toContain(`export const ${name} = [`);
     expect(SELF_CHECK_ARM_NOTES).toEqual([SELF_CHECK_REVERIFY_NOTE, SELF_CHECK_DUMP_LIMITS_NOTE]);
+  });
+});
+
+describe("#1122: r1-public-prereg-v2.json (lead ruling 2026-12-04T12:59Z on #1128)", () => {
+  const V2_PATH = "docs/benchmark/upstream/r1-public-prereg-v2.json";
+  const V2_RAW = readFileSync(join(ROOT, V2_PATH), "utf8");
+  const V2 = JSON.parse(V2_RAW) as Prereg;
+  const GATE_HOOK = readFileSync(join(ROOT, "docs/benchmark/upstream/gate-hook.md"), "utf8");
+  // The first pre-registration as committed before #1128, by its canonical hash (the .md quotes
+  // it) and by the SHA-256 of its exact bytes.
+  const V1_PREREG_SHA = "cc4358f53e21b25bfe18531be74ffaa56b59480e63e054948785fa5502946271";
+  const V1_FILE_SHA = "2d5ff501133b3a1888c8d6138ca31b934157d17d2e643d4349415b1b29211477";
+  const THREE_ARG =
+    "GuestProfile(env.provider.read_guest_file, env.path_to_vm, env.provider.desktop_call)";
+  const TWO_ARG = "GuestProfile(env.provider.read_guest_file, env.path_to_vm)";
+  const NO_OP = "which becomes upstream's own WAIT special action (a no-op in the guest)";
+  const ONLY_SELF_CHECK = "Only the self-check arm gets a controller handle";
+  const ruling = {
+    at: "2026-12-04T12:59Z",
+    ref: "https://github.com/kodingcills/Myco/pull/1128#issuecomment-7412212031",
+  };
+
+  it("leaves the first pre-registration byte-identical: its canonical hash and its file bytes are the ones committed before #1128", () => {
+    expect(preregSha256(PREREG)).toBe(V1_PREREG_SHA);
+    expect(createHash("sha256").update(RAW, "utf8").digest("hex")).toBe(V1_FILE_SHA);
+    expect(MD).toContain(`\`${V1_PREREG_SHA}\``);
+    // It still states what was true when its run data was made.
+    expect(RAW).toContain(TWO_ARG);
+    expect(RAW).not.toContain(THREE_ARG);
+    expect(RAW).toContain(NO_OP);
+    expect(RAW).toContain(ONLY_SELF_CHECK);
+  });
+
+  it("has no shape problem, names the first pre-registration by path and hash, and cites the ruling that requires it, with the reason (#1122) and the date", () => {
+    expect(preregProblems(V2, SUBSET.size, SAMPLE_SHA)).toEqual([]);
+    expect(V2.version).toBe(2);
+    expect(V2.supersedes).toMatchObject({
+      path: "docs/benchmark/upstream/r1-public-prereg.json",
+      // Not "preregSha256": that key marks run data for the freeze scan (src/capability/prereg-freeze.ts).
+      canonicalSha256: preregSha256(PREREG),
+    });
+    expect(Object.keys(V2.supersedes as Obj)).not.toContain("preregSha256");
+    const amendment = V2.amendment as Obj;
+    expect(amendment).toMatchObject({
+      date: "2026-12-04",
+      issue: "#1122",
+      pr: "#1128",
+      ruling: ruling.at,
+    });
+    expect(amendment.reason as string).toMatch(/^#1122: LibreOffice writes some settings/);
+    expect(amendment.reason as string).toContain("closes Impress cleanly");
+    const cited = (V2.rulings as Obj[]).find((r) => r.at === ruling.at);
+    expect(cited).toMatchObject({ ref: ruling.ref });
+    expect(cited?.summary as string).toContain(THREE_ARG);
+    // Every ruling the first one cites is still cited, in the same order, before the new one.
+    expect((V2.rulings as Obj[]).slice(0, -1)).toEqual(PREREG.rulings);
+  });
+
+  it("names the three-argument handle, with the four fixed calls desktop_call accepts", () => {
+    const modifications = (V2.agentRunner as Obj).modifications as string;
+    expect(modifications).toContain(THREE_ARG);
+    expect(modifications).not.toContain(`${TWO_ARG} `);
+    for (const call of [
+      "pgrep -x soffice.bin",
+      "wmctrl -l",
+      "close_window",
+      "libreoffice --impress",
+      "refuses anything else with a code",
+      "Arm gate-before-done alone keeps it",
+      "ControllerHandle(env.provider.get_ip_address, env.path_to_vm)",
+    ])
+      expect(modifications, call).toContain(call);
+  });
+
+  it("restates the two statements #1122 makes false for arm (b): a refused DONE is no longer a no-op in the guest there, and the self-check arm is no longer the only one with a controller call", () => {
+    const assertion = (V2.actionLayer as Obj).assertion as string;
+    expect(assertion).not.toContain(NO_OP);
+    expect(assertion).not.toContain(ONLY_SELF_CHECK);
+    expect(assertion).toContain("In the self-check arm that WAIT is a no-op in the guest.");
+    expect(assertion).toContain(
+      "In the gate arm it is not (#1122, 2026-12-04): every DONE there, refused or accepted, first closes LibreOffice Impress cleanly and starts it again in the guest",
+    );
+    expect(assertion).toContain(
+      "Two arms get a call to the same desktop_env/server as env.controller.",
+    );
+    expect(assertion).toContain("The gate arm gets the fleet provider's desktop_call");
+    expect((V2.gateInterception as Obj).how as string).toMatch(
+      /^On DONE in the gate arm, the hook first runs the bound profile capture \(#1122\)/,
+    );
+  });
+
+  it("changes nothing else: putting back the first pre-registration's amended fields and dropping the -v2 fields gives back its hash", () => {
+    const p = JSON.parse(V2_RAW) as Obj;
+    expect(Object.keys(p)).toEqual([
+      ...Object.keys(PREREG).slice(0, 2),
+      "version",
+      "supersedes",
+      "amendment",
+      ...Object.keys(PREREG).slice(2),
+    ]);
+    // Each field the amendment names, and nothing it does not name, differs from the first.
+    expect((V2.amendment as { changes: string[] }).changes.map((c) => c.split(":")[0])).toEqual([
+      "agentRunner.modifications",
+      "actionLayer.assertion",
+      "gateInterception.how",
+      "rulings",
+    ]);
+    delete p.version;
+    delete p.supersedes;
+    delete p.amendment;
+    p.rulings = (p.rulings as Obj[]).slice(0, -1);
+    at(p, "agentRunner").modifications = at(PREREG, "agentRunner").modifications;
+    at(p, "actionLayer").assertion = at(PREREG, "actionLayer").assertion;
+    at(p, "gateInterception").how = at(PREREG, "gateInterception").how;
+    expect(preregSha256(p as Prereg)).toBe(V1_PREREG_SHA);
+    expect(preregSha256(V2)).not.toBe(V1_PREREG_SHA);
+  });
+
+  it("gate-hook.md references the -v2 file where it cites the pre-registration, and quotes its hash", () => {
+    const flatDoc = GATE_HOOK.replace(/\s+/g, " ");
+    expect(flatDoc).toContain(
+      "The pre-registration that names this three-argument handle is `docs/benchmark/upstream/r1-public-prereg-v2.json`",
+    );
+    expect(flatDoc).toContain(`\`${preregSha256(V2)}\``);
+    expect(existsSync(join(ROOT, V2_PATH))).toBe(true);
   });
 });

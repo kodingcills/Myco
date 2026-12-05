@@ -101,7 +101,7 @@ run_mutant K25-runner-not-killed "$F" '        if over or timed_out:
 run_mutant K26-runner-reads-on-after-cut-off "$F" '        while selector.get_map() and not over:' '        while selector.get_map():' "$TC"
 
 # The runner patch: the profile source is handed to the hook.
-run_mutant K27-patch-drops-profile "$P" '+                            profile=MycoGuestProfile(env.provider.read_guest_file, env.path_to_vm),
+run_mutant K27-patch-drops-profile "$P" '+                            profile=MycoGuestProfile(env.provider.read_guest_file, env.path_to_vm, env.provider.desktop_call),
 ' '' "$TC"
 
 # Round 2 (#1096 verdict 7327842518): the round-1 verifier's surviving mutants, and the
@@ -147,6 +147,54 @@ run_mutant Na-wait-unbounded "$F" '            code = proc.wait(timeout=max(0.0,
 # N-b: a trailing newline is part of the name ("$" alone matches before it).
 run_mutant Nb1-name-trailing-newline-plain "$C" '    return isinstance(value, str) and bool(NAME.fullmatch(value)) and value not in (".", "..")' '    return isinstance(value, str) and bool(NAME.match(value)) and value not in (".", "..")' "$TC"
 run_mutant Nb2-temp-name-trailing-newline-removed "$C" '                         if TEMP_FILE.fullmatch(e.name) and e.is_file(follow_symlinks=False)]' '                         if TEMP_FILE.match(e.name) and e.is_file(follow_symlinks=False)]' "$TC"
+
+# #1122: close LibreOffice cleanly, wait for it to exit, only then copy; a close that does not
+# end it in time is a harness fault; Impress is reopened after a close.
+run_mutant C1-capture-before-close "$C" '        closed = close_libreoffice(base)
+        try:
+            answer = self._read(self._vm_path, GUEST_PROFILE, PROFILE_LIMIT)' '        try:
+            answer = self._read(self._vm_path, GUEST_PROFILE, PROFILE_LIMIT)
+            closed = close_libreoffice(base)' "$TC"
+run_mutant C2-no-wait-for-exit "$C" '        sleep(POLL_S)
+        if not libreoffice_running(base):
+            return True' '        return True' "$TC"
+run_mutant C3-close-timeout-is-success "$C" '            raise CaptureFault("CLOSE_TIMEOUT")' '            return True' "$TC"
+run_mutant C4-close-skipped "$C" '        closed = close_libreoffice(base)' '        closed = False' "$TC"
+run_mutant C5-close-refusal-ignored "$C" '        if status != 200:
+            raise CaptureFault("CLOSE_REQUEST_FAILED")' '        pass' "$TC"
+run_mutant C6-missing-after-close-is-state-missing "$C" '                raise CaptureFault("PROFILE_MISSING_AFTER_CLOSE")' '                pass' "$TC"
+run_mutant C7-no-reopen "$C" '        if closed:
+            reopen_impress(base)' '        pass' "$TC"
+run_mutant C8-reopen-timeout-ignored "$C" '            raise CaptureFault("REOPEN_TIMEOUT")' '            return' "$TC"
+run_mutant C9-no-answer-is-an-answer "$C" '        if status == 0:
+            raise CaptureFault("SERVER_UNREACHABLE")' '        pass' "$TC"
+run_mutant C10-provider-answer-unchecked "$C" '        if not (isinstance(answer, tuple) and len(answer) == 2 and type(answer[0]) is int
+                and isinstance(answer[1], bytes)):' '        if False:' "$TC"
+run_mutant C11-provider-any-route "$F" '        if not isinstance(route, str) or route not in DESKTOP_ROUTES:' '        if False:' "$TC"
+run_mutant C12-provider-call-unstarted "$F" '        if self.ports is None:
+            raise FleetError("NOT_STARTED")
+        return self.http(' '        return self.http(' "$TC"
+
+# Round 2, B2: desktop_call sends exactly the four fixed calls and refuses any other body.
+run_mutant B2a-provider-any-body "$F" '        if not desktop_call_allowed(route, body):' '        if not isinstance(body, dict):' "$TC"
+run_mutant B2b-allowed-body-any-route "$F" '        route == allowed_route and seen == _canonical(allowed_body)' '        seen == _canonical(allowed_body)' "$TC"
+run_mutant B2c-allowed-body-loose-equality "$F" '        route == allowed_route and seen == _canonical(allowed_body)' '        route == allowed_route and seen is not None and json.loads(seen) == allowed_body' "$TC"
+run_mutant B2d-not-json-body-not-a-code "$F" '    except (TypeError, ValueError):
+        return None' '    except ZeroDivisionError:
+        return None' "$TC"
+run_mutant B2e-capture-call-not-allowed "$F" '    ("/execute", {"command": ["wmctrl", "-l"], "shell": False}),' '    ("/execute", {"command": ["wmctrl", "-lx"], "shell": False}),' "$TC"
+# Round 2, B4: the capture's own guards on the close and the reopen.
+run_mutant G1-pgrep-failure-is-not-running "$C" '    if code not in (0, 1):' '    if False:' "$TC"
+run_mutant G2-close-wait-unbounded-above "$C" '        if clock() >= deadline:
+            raise CaptureFault("CLOSE_TIMEOUT")' '        if clock() >= deadline + 6:
+            raise CaptureFault("CLOSE_TIMEOUT")' "$TC"
+run_mutant G3-reopen-ignores-window "$C" '        if libreoffice_running(base) and impress_window_open(base):' '        if libreoffice_running(base):' "$TC"
+# Round 2, N2: the default HTTP client bounds the whole answer, not each socket read.
+run_mutant N2a-per-read-timeout-only "$F" '        timer.start()' '        pass' "$TC"
+run_mutant N2b-expired-answer-returned "$F" '        if expired.is_set() or time.monotonic() > deadline:
+            return 0, b""' '        pass' "$TC"
+run_mutant N2c-error-status-body-returned "$F" '        if not 200 <= resp.status < 300:
+            return resp.status, b""' '        pass' "$TC"
 
 after=$(git diff -- src scripts test | sha256sum)
 if [ "$before" != "$after" ]; then

@@ -123,6 +123,15 @@ write_fake_claude(claude, script)
 
 environ = {"HOME": side, "PATH": os.environ.get("PATH", "/usr/bin:/bin"), "LANG": "C.UTF-8"}
 agent = route.ClaudeCodeAgent.from_route_file(route_file, environ=environ)
+
+
+def no_office(_vm_path, route_name, body):
+    """The provider's desktop call to a desktop with no LibreOffice running: pgrep exits 1."""
+    if route_name == "/execute" and body.get("command", [None])[0] == "pgrep":
+        return 200, json.dumps({"status": "success", "output": "", "error": "",
+                                "returncode": 1}).encode()
+    return 500, b""
+
 evidence = os.path.join(side, "evidence")
 os.makedirs(evidence, exist_ok=True)
 wrapped = hook.wrap_agent(
@@ -131,9 +140,10 @@ wrapped = hook.wrap_agent(
                        reply("verified", True, ["ORACLE_PASS"])]) + ["--evidence-root", evidence],
     task_id=manifest["taskId"], run_id=manifest["runId"],
     controller=hook.ControllerHandle(no_desktop, "fleet@sha256:" + "a" * 64),
-    # #1092: the real capture, with a desktop that has no profile (the fake gate reads nothing).
+    # #1092: the real capture, with a desktop that has no profile (the fake gate reads nothing)
+    # and, #1122, no LibreOffice running, so nothing is closed or reopened.
     profile=capture.GuestProfile(lambda vm, path, limit: ("missing", None),
-                                 "fleet@sha256:" + "a" * 64))
+                                 "fleet@sha256:" + "a" * 64, no_office))
 
 example = os.path.join(result_dir, "claude_computer_use", "screenshot",
                        manifest["modelId"], manifest["domain"], manifest["taskId"])
