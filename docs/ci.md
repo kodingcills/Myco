@@ -205,6 +205,17 @@ patch leaves `DesktopEnv.evaluate` byte-identical. No image is built or pulled. 
 DONE gate hook's self-check probe runs in user, mount and network namespaces (#817), and its
 tests must not skip.
 
+The `fleet image (build, controller answers)` job (#1090) is not required either and skips only
+for a docs-only plan. It builds the fleet desktop image from `src/benchmark/upstream/fleet` as
+the coordinator does, starts one container as the `myco-fleet` provider starts it (ports on
+127.0.0.1 only), and runs `test/benchmark/osworld-fleet-image.test.ts` with
+`MYCO_FLEET_SMOKE_REQUIRED=1`. OSWorld's controller must answer `GET /screenshot` (a 1920x1080
+PNG) and `GET /accessibility` (an AT-SPI tree) within 90 s of `docker run`, the image must ship
+`~/.Xauthority` empty and owned by `user`, and the X server must refuse a client without the
+container's cookie. A container that exits fails the test at once, with its log. No model, task
+or OSWorld VM image is involved. Locally the test skips unless `MYCO_FLEET_SMOKE_IMAGE` names an
+image.
+
 See what the planner would do for your branch:
 
 ```sh
@@ -350,6 +361,36 @@ a workflow change that breaks one fails CI. Rule list and rationale:
   `${{ }}` inside `run:`.
 - **GitHub-hosted runners only.** No self-hosted runner is used, so fork code never
   runs on maintainer hardware.
+- **One source per required check (#836).** Branch protection matches required checks
+  by name, so each required name (`scripts/ci-required-checks.json` plus `attribution
+  guard`) must be reported by exactly one job, in one workflow file under
+  `.github/workflows/`, in one matrix combination. A second job or workflow that
+  reports a required name, even a trivially green one, fails the check. Matrix values,
+  `include`, `exclude` and `${{ matrix.<key> }}` name templates are expanded, with the
+  key read in any letter case as GitHub reads it. Wherever the check cannot render a name
+  exactly it fails closed: any other expression in a job name, a matrix key the
+  combination does not hold, an expression whose end is not certain (one holding a quoted
+  string runs to the last `}}` in the name), and a matrix that is not literal (an
+  expression anywhere in its values, `include` or `exclude`, an `exclude` entry that names
+  no axis, keys that differ only in letter case, a key that is not text, a value that is a
+  mapping or a list, or values a comparison could confuse, such as `1` and `true`) count
+  as matching any text, so a job whose name could render to a required name fails too. A values
+  suffix holding an empty or null value matches any text after the name, since how
+  GitHub renders it is not certain. A job GitHub skips reports one check run named before its
+  matrix is applied (#1008), so a matrix job or a reusable-workflow call also counts for
+  its skipped name: a name with no expression bare, a name made only of
+  `${{ matrix.<key> }}` references as the raw template or with empty values, and any other
+  expression as any text. Job ids, names and matrices are read so that a plain scalar
+  YAML 1.1 and YAML 1.2 read differently (`on`, `yes`, `010`, `1_000`, `1e3`), a float, a
+  number that may not render as written, or a node with any explicit tag (`!` and `!!`
+  alike) is never trusted, and neither is a mapping with a duplicate key: such a name, job
+  id or key under `jobs:` matches any text and such a matrix is not literal. Quote a value
+  to keep it text. A workflow holding a character only YAML 1.1 reads as a line break
+  (U+0085, U+2028, U+2029) could report any name. Workflow files are found by extension
+  in any letter case.
+  A job whose `name` is missing, null or blank is named by its job id. Names compare
+  case-insensitively. Like the other rules here it runs in `ci hygiene (workflows)`,
+  which is not a required check: a reviewer must not merge past it red.
 
 ## Concurrency
 
@@ -423,14 +464,59 @@ tests can execute; on run 46199769827 both shards failed and the report failed. 
 pins run in `ci hygiene (workflows)`, which is not one of the six required checks: a PR
 that breaks one turns that job red, and a reviewer must not merge past it.
 
-**Not covered: files written at install time (#835, open).** The pins check the
-`package.json` scripts the steps call, their `pre`/`post` hooks (for install, only
-`preinstall` and `postinstall`) and that no `.npmrc` is committed. They do not cover code
-that runs inside the pinned `pnpm install` step: a bare `install`, `prepare`, `preprepare`
-or `postprepare` script in either `package.json`, or a root `.pnpmfile.cjs`, can write an
-`.npmrc` with `script-shell` at install time, and then a failing `pnpm typecheck`, `lint`,
-`test` or `build` exits 0 (round-3 verifier D1, measured). `main` has the same exposure.
-Until #835 closes it, review is the only guard against such a script or file.
+**Files written at install time (#835).** The pins check the `package.json` scripts the
+steps call, their `pre`/`post` hooks and that no `.npmrc` is committed. They also cover
+code that runs inside the pinned `pnpm install` step, which could otherwise write an
+`.npmrc` with `script-shell` after those checks looked, so that a failing `pnpm typecheck`,
+`lint`, `test` or `build` exits 0 (round-3 verifier D1 of #768, measured). In the root
+`package.json` and in each `pnpm-workspace.yaml` package's, no script may be named
+`preinstall`, `install`, `postinstall`, `preprepare`, `prepare`, `postprepare`,
+`prepublish`, `prepublishOnly`, `prepack`, `postpack`, `dependencies` or
+`pnpm:devPreinstall` (the names pnpm 10, which CI installs, runs for a workspace project
+during an install, plus those #835 names). There is no allowlist: an install-time need
+becomes an explicit, pinned CI step. No `.pnpmfile.cjs` or `.pnpmfile.mjs` may exist in
+any letter case (a symlink or an empty file counts), and no `pnpmfile`, `globalPnpmfile` or
+`configDependencies` setting may appear in `pnpm-workspace.yaml` or an `.npmrc`. Neither
+`package.json` may have a `packageManager` field: with one, the pinned pnpm 10 hands the
+install over to the version it names, and pnpm 9 runs the install scripts of a local
+dependency (#958 round-1 verifier D2, measured with pnpm 10.34.9 and 9.15.9). Neither
+`package.json` may have a `pnpm` or a `dependenciesMeta` field: pnpm 10 reads its
+build-allow settings (`neverBuiltDependencies`, `onlyBuiltDependencies`,
+`onlyBuiltDependenciesFile`, `allowBuilds`) and `configDependencies`, whose plugins'
+`pnpmfile.cjs` it loads, from the root's `pnpm` field, and `dependenciesMeta` injects a
+local dependency (#958 round-2 verifier B1 and B2). With a non-empty
+`neverBuiltDependencies` there, pnpm 10 ran all three install scripts of a local dependency
+written as a bare `tools/x/localdep.tgz`, or as a bare `tools/x/localdep` with
+`dependenciesMeta` injected (measured with pnpm 10.34.9); without a `pnpm` field it ran
+none, even from a lockfile hand-edited to resolve a `1.0.0` spec to that tarball. The
+dependency allowlist refuses by default (#1066). In either `package.json`, each of
+`dependencies`, `devDependencies`, `optionalDependencies`, `peerDependencies`, `overrides`
+and `resolutions` must be a map when present: an array, a string, a number, `true`,
+`false` or `null` there is refused. Inside those maps, and inside the `overrides`,
+`packageExtensions`, `catalog` and `catalogs` of `pnpm-workspace.yaml`, a map is walked,
+`true`, `false` and `null` pass, and a string must be a registry version, range or tag,
+`workspace:` with one, or `npm:<name>@` one. Every other value is refused: any other string,
+any list (even an empty one or one of registry ranges) and any number. Other strings are
+refused because pnpm reads many forms as a directory or tarball of the checkout (`file:`,
+`link:`, a bare path, `.tgz`, `.\x`, `C:x`) or as a git or URL source; arrays because pnpm
+10.34.9 installs `"dependencies": ["file:tools/x/localdep"]` (or a `.tgz` path, also in
+`devDependencies` and `optionalDependencies`, in either manifest) as dependency `0`
+(#958 round-3 verifier B5, measured). A `__proto__` key is refused anywhere in either
+`package.json`, at any depth and whatever it holds: pnpm 10.34.9 installs the specs of a
+top-level `"__proto__": {"dependencies": {...}}` (measured). A workspace package that is not
+a plain directory name fails the check, and the class-hunt test pins `pnpm-workspace.yaml`
+to `packages` alone.
+`InstallTimeCode` in `test/ci-hygiene/test_ci_plan.py` runs the class-hunt test against a
+copy of the repo with each probe added and each must fail it: a `prepare` script writing
+`script-shell`, a bare `install` script, the viewer's `prepare`, a root pnpmfile, a
+`packageManager` field, a local `file:` dependency, the verifier's P1 and P4 projects, a
+`pnpm.configDependencies` entry, an array in each dependency field and a `__proto__` key. With no `packageManager` field, no `pnpm` field, no
+committed `.npmrc` and the workspace file pinned, no package file can allow a build, so
+pnpm 10 runs no dependency's build script, a third party's included; today it reports
+"Ignored build scripts: esbuild". Not covered here: code that a pinned command itself runs
+(such as `scripts/generate-theme.mjs` inside `Lint`), and pnpm settings that come from the
+environment rather than a package file (the workflow pins above cover the install step's
+own text; the runner's global pnpm configuration is not checked).
 
 **Cost.** A PR now takes two macOS runners instead of one, so it is exposed twice to a
 no-runner cancellation (below). Re-run the cancelled shard; `check (macos-latest)` re-runs

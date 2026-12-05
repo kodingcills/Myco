@@ -77,8 +77,8 @@ because the operator chose it. The reader:
    `<root>-evil/<runId>` beside the root) does not match.
 
 The bytes come from the checked descriptor. Every failure is `uncertain`
-`STATE_UNREADABLE` (or `STATE_MISSING`). Reasons reach the agent, so the reader's reasons
-name paths only relative to the root and carry an errno code (for example
+`STATE_UNREADABLE` (or `STATE_MISSING`). The reader's reasons go to the operator's decision
+log (the agent gets the code's line), and they name paths only relative to the root and carry an errno code (for example
 `open failed: ENOENT`), never Node's error message, which contains the absolute host path.
 
 | Case | Linux | macOS and other non-Linux (no binding) |
@@ -184,10 +184,32 @@ across trials would have to, which is why the API does not allow it: build one g
 trial. `reasons` is for people and may change wording. `reasonCodes` is the stable,
 machine-readable explanation.
 
-### Agent-facing reasons never carry host paths or raw error messages
+### Agent-facing reasons are code-keyed gate text (H-16, H-02)
 
-Everything in a `GateResult` reaches the agent (the MCP tool result's `structuredContent`
-and text, and `check --json`). So no reason carries an absolute host path (the evidence
+Everything in the `GateResult` that `Gate.check` returns reaches the agent (the MCP tool
+result's `structuredContent` and text, `check --json`, and a harness that hands the gate
+to the agent). Its `reasons` are gate-authored text keyed by reason code: one fixed line per
+code in `reasonCodes`, in order (`AGENT_REASON_TEXT` and `agentReasons` in
+`src/gate/reasons.ts`). The one value that varies is the number of unknown request fields
+in `UNKNOWN_FIELD`'s line (`unknown request field(s): 2; allowed: apiVersion, taskId, runId,
+claim`), never their names. The example result above shows the operator's copy; the agent
+reads `["the oracle ran on the persisted state and found the task not done", "your claim was
+recorded; it never changes the verdict"]` for the same codes.
+
+The oracle's own English and the gate's detail go to the operator only, through
+`GateConfig.onDecision` (the CLI's `--audit` log): a target cell's name, the requested
+`newValue` a `verified` reason restates, the collateral cell list, the "could not look"
+detail and `StateCorruptError` text. Both copies carry the same `verdict`, `accepted`,
+`reasonCodes`, evidence refs and corrections. So collateral addresses reach the agent only
+through `corrections`, which are on only when the operator enabled them: with corrections
+off, no agent-facing field names a cell (`test/gate/agent-reasons.test.ts`).
+
+The MCP server's own errors carry fixed text too: `unknown tool` and `method not found`,
+without the caller's value.
+
+### Operator reasons never carry host paths or raw error messages
+
+The operator's copy is path-free as well, because decision logs travel. So no reason carries an absolute host path (the evidence
 root as given, resolved or real; the audit-log path; any other operator path) or a raw
 error message, which can contain one. When something throws, the reason carries only a
 short code: the error's errno-style `code` (`ENOENT`, `EACCES`) if it has one, else its
@@ -201,7 +223,7 @@ ignored, and the message is never used. The gate-level reasons are:
 |---|---|
 | A reader threw or rejected | `could not look: reader threw: EACCES` |
 | The oracle threw | `oracle threw: TypeError` |
-| The decision log could not be written | `decision log write failed: ENOENT` |
+| The decision log could not be written | no operator reason (there is no log to hold one): the agent gets `AUDIT_FAILED`'s line and `onDiagnostic` gets the error |
 | The gate itself errored (defensive; no known path reaches it) | `gate error: Error` |
 | The todo-items store does not parse | `could not look: store does not parse (SyntaxError)` |
 | The file reader failed (#478) | `could not look: r1/.myco-todo.json: open failed: EACCES` |
@@ -217,12 +239,13 @@ error each time one of these happens; it is never shown to the agent, and a thro
 it is ignored. The CLI (`check` and `mcp`) writes each diagnostic to **stderr** as
 `myco-gate: <stage> error (<code>): <message>`. In `mcp` mode stdout is the agent's
 JSON-RPC channel and stderr is the operator's. The decision log (`--audit`) records the
-same path-free result the agent gets.
+operator's path-free copy: the agent's result with the oracle's and the gate's own reasons
+in place of the code-keyed lines.
 
 **Rules for operator code that feeds reasons.** A custom `EvidenceReader`'s failure
-`detail`, a family's `StateCorruptError` message and an oracle's `reasons` are shown to the
-agent verbatim, so they must name paths only relative to the run and must not embed a raw
-error message. A family that wraps a parser error puts it in the `StateCorruptError`'s
+`detail`, a family's `StateCorruptError` message and an oracle's `reasons` are written to the
+operator's decision log verbatim (never to the agent), so they must name paths only
+relative to the run and must not embed a raw error message. A family that wraps a parser error puts it in the `StateCorruptError`'s
 `cause`, which goes to `onDiagnostic`, not to the agent. The shipped reader and families
 follow this; `test/gate/reason-paths.test.ts` pins each case in process and through the
 MCP server.
@@ -264,6 +287,7 @@ MCP server.
 | `calc-record-edit` (version 3) | whole-document check (`src/gate/calc-document.ts`): the saved sheet must equal the pristine fixture with the edit applied | the saved sheet as CSV, or with `"persistedFormat": "xlsx"` the saved workbook itself (state file `*.xlsx`; [Reading xlsx](#reading-xlsx-tif-274-prerequisite)) | `{ "fixtureSeed", "rowKey", "column", "newValue" }`, plus optionally `"persistedFormat"` (`"csv"`, the default, or `"xlsx"`) and `"fixtureFile"` and `"fixtureSha256"` (both or neither; see *Sealed fixture*) |
 | `calc-multi-step` (version 1) | per-checkpoint whole-document checks (TIF-270) | the saved sheet as CSV | `{ "fixtureSeed", "steps": [ { "rowKey", "column", "newValue" }, … ] }` (2-10 steps) |
 | `cross-app-steps` (version 1) | per-step checkpoints over a multi-app task (PDF -> Calc -> Writer; capability track P, `src/gate/cross-app.ts`), each from that step's own snapshot of every document | several files: `step-<k>/sheet.csv` and `step-<k>/report.txt` per step, `end/sheet.csv` (the `stateFile`) and `end/report.txt`, plus the sealed `source.pdf` | `{ "fixtureSeed", "source": { "file", "sha256" }, "reportTitle", "steps": [ { "app": "calc" \| "writer", "edits": [ { "rowKey", "column", "newValue" }, … ] }, … ] }`; see [cross-app.md](cross-app.md) |
+| `libreoffice-profile` (version 1) | LibreOffice settings in the persisted user profile (`src/gate/lo-profile.ts`; #956, the arm (b) oracle of the public OSWorld R1 path): every setting must hold; one that provably differs is refuted; anything the gate cannot judge is `uncertain` | the guest's `registrymodifications.xcu`, captured into the run's evidence (`osworld/libreoffice/registrymodifications.xcu` in `src/gate/osworld-tasks.json`) | `{ "settings": [ { "path", "prop", "type": "boolean" \| "int", "value", "default"? }, … ] }` (1-16); see [gate-hook.md](../benchmark/upstream/gate-hook.md#the-gates-oracle-956) |
 
 A family may read more than one persisted file (`OracleFamily.stateFiles`, capability track P):
 the registry records the list (`GateTask.stateFiles`, `stateFile` first), and the gate reads
@@ -282,7 +306,8 @@ column added, a row deleted, a date saved as a serial number) is `refuted` with
 expected sheet is regenerated on the host from `fixtureSeed` (`src/tasks/fixture.ts`),
 unless the spec names a sealed fixture (below); the gate reuses nothing from the independent grader in `src/benchmark/grade/`
 (`test/gate/calc-multistep.test.ts` walks the gate's import graph, and
-`test/benchmark/independence.test.ts` walks the grader's). Refuted reasons name cells
+`test/benchmark/independence.test.ts` walks the grader's). Refuted operator reasons (the
+decision log; the agent gets code-keyed lines) name cells
 (`B5, D7`), never a cell value: neither a fixture value nor the requested new value (a
 `verified` reason may restate the requested value, which the agent was given). Version 1 checked the target cell only and returned
 `uncertain` for an absent target; version 2 refutes, because the gate reads the whole
@@ -851,8 +876,10 @@ verified checkpoints. Anything else is `uncertain` `ORACLE_INVALID_OUTPUT`.
 
 **What the agent can and cannot do.** The agent's request is unchanged: `taskId`, `runId`,
 `claim`. It cannot send steps, values, a checkpoint number or a verdict
-(`ORACLE_INPUT_REJECTED`). It sees per-checkpoint verdicts and the cell refs that are wrong;
-refuted reasons carry no cell value (neither a fixture value nor the requested one).
+(`ORACLE_INPUT_REJECTED`). It sees per-checkpoint verdicts and reason codes; the cell refs
+that are wrong are in the operator's reasons, and reach the agent only as `corrections`
+with corrections on. Refuted reasons carry no cell value (neither a fixture value nor the
+requested one).
 
 **One retry** (`src/gate/multistep.ts`, `runMultiStepTrial`). The harness, never the agent:
 
@@ -989,8 +1016,7 @@ or vault and receipt details.
 
 **Collateral addresses are safe; collateral values are not.** An address says "your save
 changed this cell", not what belongs there. The agent can see that cell in the app; the
-address is already in the agent-facing `DOCUMENT_COLLATERAL` reason (TIF-270 round 2), so the
-correction adds no information; and without the pristine value an address cannot be turned
+address names a change the agent made itself; and without the pristine value an address cannot be turned
 into a passing document except by undoing the change in the app (or by the harness's
 checkpoint restore on the retry). The pristine value would let an agent rebuild the expected
 document without doing the task, so it is never included; the agent's own value there is

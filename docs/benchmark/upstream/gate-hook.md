@@ -89,21 +89,39 @@ The pinned runner constructs `AnthropicAgent` inline and passes it straight to
 changing upstream code. This repository vendors and modifies no upstream code. The change
 is therefore recorded as a patch,
 [`src/gate-hooks/osworld/run_multienv_claude.gate.patch`](../../../src/gate-hooks/osworld/run_multienv_claude.gate.patch),
-to be applied to a pinned checkout only when a run is approved. It makes five changes to
+to be applied to a pinned checkout only when a run is approved. It makes seven changes to
 `scripts/python/run_multienv_claude.py`:
 
 0. **Provider choice.** `--provider_name` also accepts `myco-fleet`, the Myco Linux fleet
    provider every arm uses (14:05Z ruling).
-1. **Imports.** It imports `RUNNER_ARMS`, `ControllerHandle` and `wrap_agent` from
-   `myco_done_gate` (with the hook's directory on `PYTHONPATH`), and `shlex`. Since round 4 it
-   no longer imports upstream's `PythonController`.
-2. **Flags.** It adds three: `--myco_arm` (required; one of the three arms or the ablation
+1. **Imports.** It removes `from mm_agents.anthropic import AnthropicAgent`. It imports
+   `ClaudeCodeAgent` from `myco_claude_code_agent` (the $0 route) and `RUNNER_ARMS`,
+   `ControllerHandle` and `wrap_agent` from `myco_done_gate` (with `src/osworld-route` and
+   the hook's directory on `PYTHONPATH`), and `shlex`. Since round 4 it no longer imports
+   upstream's `PythonController`.
+2. **Flags.** It adds four: `--myco_arm` (required; one of the three arms or the ablation
    `self-check-rules`), `--myco_gate_cmd` (the operator's gate server command; `{taskId}` and
-   `{runId}` are filled in per task) and `--myco_run_prefix` (required).
-3. **Wrapping.** Inside the per-task loop, `lib_run_single.run_single_example(agent, ...)`
+   `{runId}` are filled in per task), `--myco_run_prefix` (required) and `--myco_model_route`
+   (required; the route file the plumbing plan writes).
+3. **The model route (lead ruling (a), 2026-11-30, #954 comment 7278713346).** The $0 headless
+   Claude Code route is the only model route, and OSWorld's stock `AnthropicAgent`, which uses
+   the paid API, must never run. The patch deletes the runner's start-up API sample call
+   (`validate_model_support`, which builds an Anthropic client and calls the API) and the
+   `AnthropicAgent(...)` construction, and builds the agent with
+   `MycoClaudeCodeAgent.from_route_file(args.myco_model_route)`. `wrap_agent` refuses any agent
+   whose class does not name the route (`STOCK_AGENT_REFUSED`), so a stock agent cannot run
+   even if a patch built one.
+4. **Wrapping.** Inside the per-task loop, `lib_run_single.run_single_example(agent, ...)`
    becomes `run_single_example(myco_wrap_agent(agent, args.myco_arm, ...,
+   profile=MycoGuestProfile(env.provider.read_guest_file, env.path_to_vm, env.provider.desktop_call),
    controller=MycoControllerHandle(env.provider.get_ip_address, env.path_to_vm)), ...)`.
-4. **Hugging Face asset pin (#1021).** It imports `install_fetch_guard` and `pin_example`
+   `MycoGuestProfile` is imported from `myco_profile_capture` (`src/osworld-route`); it is the
+   arm (b) state capture's source (#1092, "The capture" below), kept by arm `gate-before-done`
+   only. The pre-registration that names this three-argument handle is
+   `docs/benchmark/upstream/r1-public-prereg-v2.json` (2026-12-04, #1122, lead ruling on #1128).
+   The first pre-registration, `r1-public-prereg.json`, names the two-argument handle and stays
+   byte-identical, because run data exists under it.
+5. **Hugging Face asset pin (#1021).** It imports `install_fetch_guard` and `pin_example`
    from `hf_asset_pin` (`src/benchmark/upstream/hf_asset_pin.py`, with that directory on
    `PYTHONPATH`) and installs the fetch guard once, at import. Inside the per-task `try`, just
    before `run_single_example`, `example = myco_pin_hf_assets(example)` rewrites every
@@ -117,6 +135,26 @@ to be applied to a pinned checkout only when a run is approved. It makes five ch
    caller gives (`Session.request`) and the prepared request (`Session.send`), so it judges
    the exact URL `requests` sends, for the first hop and every redirect hop. The task JSONs on disk are not edited. The gate and the hook never see the
    pin; this change is independent of them.
+6. **AWS image lookup only on `aws` (#1117).** Upstream's `run_env_tasks` imports
+   `IMAGE_ID_MAP` from `desktop_env.providers.aws.manager` and looks up an AMI for every
+   provider. That module calls `dotenv.load_dotenv()` and raises without `AWS_REGION`,
+   `AWS_SUBNET_ID` and `AWS_SECURITY_GROUP_ID`, so every `myco-fleet` trial died there. The
+   patch runs the import and the lookup only when `--provider_name` is `aws`; any other
+   provider gets `DesktopEnv`'s default snapshot name, `init_state`. On `myco-fleet` nothing
+   under `desktop_env.providers.aws` is imported. Against a fresh pinned clone, the test drives
+   the patched `run_env_tasks` with `--provider_name myco-fleet` and no AWS variables, and
+   asserts no such import is attempted (`test/benchmark/upstream-r1-grade.test.ts`).
+
+The paid client cannot be reached, failing closed (ruling (a)):
+
+- the route and the hook run every arm's scenario under an import trap that refuses the
+  Anthropic SDK and OSWorld's stock agent package; no import is ever attempted
+  (`test/benchmark/osworld-claude-code.test.ts`);
+- `wrap_agent` refuses a stock agent in every arm before its `predict` can run;
+- against a fresh pinned clone, the patched runner imports neither the Anthropic SDK nor
+  `mm_agents.anthropic`, names no `AnthropicAgent` or `validate_model_support`, and builds
+  the route (`test/benchmark/upstream-r1-grade.test.ts`, which also shows the unpatched
+  runner does all three).
 
 **What the hook gets (lead ruling 18:11Z, B2, and exception ruling 2026-11-29 00:19Z).** The
 round-2 patch passed `controller=lambda: env.controller`. That lambda closed over `env`, so a
@@ -206,7 +244,7 @@ route that runs a command on the desktop.
 Nothing else changes: not the environment, not the controller, not the loop, not the
 evaluator. All arms run this same patched runner. The patched runner's SHA-256 is pinned
 (`OSWORLD_HARNESS.patchedAgentRunnerSha256`,
-`5c300235f4024a1fee6fe54545de8add5157222d8983045d9158fd001c53e0e0`), and the R1 grader refuses a
+`b177889dadf9215d3d89961c2630f18186325fc31af3ef87b9fceacd1327c460`), and the R1 grader refuses a
 run whose recorded runner digest is anything else. The CI job checks that the patch applies to
 a fresh pinned clone and produces exactly that digest (`test/benchmark/upstream-r1-grade.test.ts`).
 
@@ -280,6 +318,18 @@ On such a task the dump says "NOT SAVED" and a correct DONE passes after the one
   fall only on arm (c), and only when the desktop is unreachable. The clone-backed test reads
   these numbers from upstream's source at the pin, and the hook's and the probe's own constants
   are tested equal to them.
+
+**Reading per-arm steps, turns and cost (#781).** Arm (c) includes one mandatory
+re-verification turn per episode with a DONE: its first DONE always becomes `WAIT` and uses that
+step, by design (18:11Z, pre-registered). Arm (b) uses an extra step only on each gate refusal.
+So on every episode with a DONE, arm (c) spends at least one more step than an otherwise
+identical episode in arm (a), unless the step budget runs out first.
+This is not a defect, but a head-to-head step, turn or cost count is misread without it. Any
+report or table that shows steps, turns or cost per arm states it next to the numbers. The
+analysis output carries it as data: `analyzePublicR1` returns `perArm` on every verdict, and
+`perArm["self-check"].notes` always holds this note and the dump's limits below
+(`SELF_CHECK_ARM_NOTES` in `src/benchmark/upstream/prereg.ts`), in the same object as that
+arm's step count.
 
 **May read:** the guest home directory as above (names, sizes, modification times, the content
 of documents modified during the episode); the hook's own clock.
@@ -390,7 +440,10 @@ formats, charts, slide layout), which many writer and impress tasks are graded o
 first 2,000 characters of each file (6,000 in all); unsaved changes in an open document are not
 in the dump (the model still sees the screen); a document saved deeper than 4 levels or in a
 hidden directory is not listed. Each limit can only give the model less to check against; none
-widens what the dump reads. The dump has not yet run on a real fleet desktop; that check
+widens what the dump reads. Readers of a head-to-head result should weigh arm (c)'s numbers with
+this in mind: the self-check could not see formatting, or any text past each file's first 2,000
+characters. The analysis carries the formatting and 2,000-character limits next to arm (c)'s
+numbers (`perArm["self-check"].notes`, #780). The dump has not yet run on a real fleet desktop; that check
 belongs with the measurement run (follow-up).
 
 ## Labelled ablations (lead ruling 18:11Z), never the headline baseline
@@ -411,10 +464,289 @@ three).
   Not implemented at this head (removed in round 2); running it needs that arm restored and
   re-tested. **117 extra trials if run.**
 
-## The gate's oracle (pending ruling `gate-oracle`; the main build item)
+## The $0 model route, persisted decisions and the plumbing mode (#954)
 
-Today the gate has no oracle family for OSWorld LibreOffice end states. The constraint,
-whatever family is chosen:
+These three pieces unblock the #756 plumbing check on this path. None of them runs anything
+live. They follow the lead's rulings (a) to (e) on #954 (2026-11-30,
+[comment 7278713346](https://github.com/kodingcills/Myco/issues/954#issuecomment-7278713346)),
+summarised at the end of this section.
+
+**The $0 model route** (`src/osworld-route/`, item 1). The pinned runner's `AnthropicAgent`
+calls the paid API, so it never runs (ruling (a)). The route is the only model route.
+
+- `myco_claude_code_agent.py#ClaudeCodeAgent` takes its place in OSWorld's own loop. It has
+  the same runner-facing contract: `reset`, `predict(instruction, obs)`, and a `messages`
+  list the hook appends its one feedback message to.
+- It drives one headless Claude Code session per episode on the Ultra plan.
+- On SIGTERM or SIGINT (#1130), the route cleans up before handing the signal back to OSWorld.
+  If a signal arrives during spawn, cleanup waits for the child PID. The route sends SIGTERM to
+  the Claude process group in its own session, gives it 250 ms to exit, then sends SIGKILL to any
+  remaining members. It waits up to another 250 ms to reap Claude, within OSWorld's one-second
+  worker shutdown window. Group cleanup also covers the shim if the Claude leader exits first.
+  The worker calls the route's `close()` in its `finally` block, so normal worker exit and episode
+  teardown use the same cleanup. The headless shutdown test
+  checks for surviving processes, and `R13-skip-shutdown-teardown` must fail that assertion.
+- Each `computer` call becomes one OSWorld action in the stock agent's shape, which the loop
+  hands to `env.step`. The reply carries the next screenshot.
+- A turn without a tool call is `DONE`, as with `AnthropicAgent`. A refused DONE's feedback
+  goes to the same live session over stdin (stream-json).
+- The tools come from the `myco-osworld` shim (`myco_osworld_shim.py`), exactly `screenshot`
+  and `computer`. This is Track I's shim design (#856 ruling 1, PR #875), not a second one.
+  Its contract and launch audit live in `src/integrity/osworld-shim.ts`, where both paths can
+  import them.
+- **Arm parity is unchanged:** every arm runs the same route. Only the hook's DONE handling
+  differs.
+- **Never the paid API:**
+  - the `claude` command is exactly one absolute executable path named `claude`, with no
+    argument, whitespace or `env` prefix of its own and no `--settings`. `launch.json` records
+    the full command (that path, then the audited argv), and `auditOsworldRouteLaunch` checks
+    both, plus the process's environment names;
+  - the `claude` process gets allowlisted, non-secret environment names only. Every name that
+    would route Claude Code to the API, Bedrock, Vertex or Foundry, or hand it a token, extra
+    headers or cloud credentials, is left out, and a launch that still holds one is refused;
+  - the session's init line must report the subscription login (`apiKeySource` `none`). Any
+    other key source ends the episode before any action reaches the desktop, and so does a
+    session that never reports one.
+- **Harness faults:** each of these raises `HarnessFault`, records a `harness-fault` event and
+  ends the episode with no result and no evaluation, never a DONE or a FAIL:
+  - a session that exits, errors or times out;
+  - a relayed call bound to another trial's run id, naming a tool the shim does not serve, or
+    unreadable;
+  - an observation with no screenshot;
+  - a relay the shim cannot reach or that answers badly. The shim answers with a relay fault
+    code and latches it; the route reads the code from the session's own tool results;
+  - an init line that does not show `myco-osworld` as the one connected MCP server
+    (`SHIM_NOT_CONNECTED`), or whose tools are not exactly the shim's two
+    (`SESSION_TOOLS_INVALID`), before any action;
+  - any other error result of a shim tool, such as Claude Code's own
+    `MCP error -32000: Connection closed` when the shim died (`SHIM_TOOL_ERROR`).
+
+  Only the agent's own codes stay the agent's (`AGENT_CODES`: `STEP_BUDGET_EXHAUSTED`,
+  `COORDINATE_OFF_SCREEN` and the other refusal codes): they are codes, and the episode goes on.
+- **Budget (ruling (b)):** at most 50 steps (counted by the shim) and a 30-minute wall clock
+  per task, from the session's start. When the clock runs out the session ends and OSWorld
+  scores the end state. That is the agent's budget, never a harness fault. Every route record
+  carries the steps used and the wall time so far.
+  - **The clock is checked on every event of a turn (#1122),** not only when the wait for the
+    next event times out. Before #1122 a turn whose events kept arriving (free screenshot
+    calls, refused actions, init lines) outlived the clock, and a turn's end taken after it
+    became a DONE that the hook captured and gated after the clock. Now a tool call that comes
+    in after the clock is answered `EPISODE_ENDED` and not run, and a turn's end after the clock
+    is the clock's (`budget-exhausted` `TASK_TIME_EXHAUSTED`), never a DONE. The clock is
+    checked only after every harness-fault check, so a fault that comes in after the clock
+    (`CLAUDE_TURN_ERROR`, a relay fault, the session exiting) is still a harness fault, never
+    the agent's budget (`test/benchmark/osworld-claude-code.test.ts`, "#1122").
+  - **The trial is bounded too (#1122).** The 1800 s is the agent's session clock. What runs
+    outside it (two desktop starts, the reset, OSWorld's 60 s and 20 s settles, the step or DONE
+    check in flight, the evaluator, shutdown) had no bound, and the launcher started the
+    runner with none, so a stuck trial ran on until someone stopped it. The launcher now gives
+    the runner the task clock plus `TRIAL_OVERHEAD_S` (1500 s, the documented worst cases
+    summed in `launch.ts`). The bound is hard (round 2): `scripts/r1-launch.ts` starts the
+    runner in its own process group through `scripts/r1-runner-bound.mjs`, sends a runner
+    still running at the bound SIGTERM (OSWorld's handler closes its desktops), and sends
+    SIGKILL to the whole group a grace later (a tenth of the bound, at least 1 s, at most
+    30 s), so a runner that ignores SIGTERM or hangs in its shutdown cannot outlive the bound by
+    more than the grace. A runner stopped at the bound is reported as `RUNNER_TIMED_OUT`
+    (exit 124) whatever it exits with (OSWorld's handler exits 0): a harness fault with no
+    result.
+- **Wired into the pinned runner** by the patch above. The patched runner's digest is
+  re-pinned from a fresh clone at the pin, and the pre-registration names the route as the
+  runner's agent.
+
+**Persisted gate decisions** (item 2).
+
+- `DoneGate` hands each DONE decision to the run's recorder before the decision takes effect.
+  The hook itself still does no file access.
+- `wrap_agent` and `DoneGate` refuse an episode without a recorder. `wrap_agent` takes one from
+  `agent.myco_bind_trial(task_id, run_id)`, which the route provides.
+- The recorder is `src/osworld-route/myco_run_record.py`. It writes
+  `<run_dir>/myco-decisions/<run_id>.jsonl`, appended and fsynced, one line per decision.
+  - Gate-arm lines use the plumbing check's gate-check shape (`myco.pilot.gate-check/1`:
+    `apiVersion`, `taskId`, `runId`, `verdict`, `accepted`, `reasonCodes`), plus `arm` and
+    `seq`.
+  - Self-check lines carry their status, codes and probe status.
+  - Lines are codes only: no prose and no corrections.
+- A recorder is bound to one trial. It refuses another trial, a decision out of order, any
+  field outside the closed shapes, and an existing file.
+- A decision it cannot persist ends the episode (`DecisionNotRecorded`), as a harness fault.
+
+**The plumbing mode** (item 3, `src/benchmark/upstream/plumbing.ts`,
+`scripts/osworld-plumbing.ts`).
+
+- `plan` writes a new run directory: the manifest (`plumbing: true`, "plumbing, not
+  evidence"), OSWorld's one-task meta file, and the route file.
+- **One run directory (#1091).** The R1 launcher (`src/benchmark/upstream/launch.ts`) writes
+  the same three files itself when it launches a plumbing trial (`plumbing: true`), so the
+  launcher, the R1 grader (`gradeR1Run`) and `check` all read one directory:
+  - `<results root>/<run id>/`, named by the run id;
+  - at its root, the run stamp (`myco-run-stamp.json`), the desktop ledger
+    (`myco-fleet-desktops.jsonl`) and the route file (`model-route.json`);
+  - the runner's `--result_dir` at `results/`, where upstream writes `result.txt` and
+    `traj.jsonl` at the stamp's `resultTxt`;
+  - the route's `claude-code/<run id>/` and the recorder's `myco-decisions/` beside them,
+    because the route file's `runDir` is this directory.
+- The launcher builds the route file with the plan's own builder (`planModelRoute`), for every
+  trial, and passes it as `--myco_model_route`, which the runner patch requires. It starts the
+  runner once and nothing else.
+- **The route file is bound into the run stamp (#1103).** The stamp records the route file's
+  SHA-256 (`routeSha256`). `gradeR1Run` and the plumbing `check` refuse a stamp without the
+  digest (`RUN_STAMP_NO_ROUTE`), a missing route file (`ROUTE_FILE_MISSING`), or a digest
+  mismatch (`ROUTE_FILE_MODIFIED`). They hash the bytes from an open descriptor for a regular
+  file with exactly one link. A symlink, hard link, directory, other non-regular file, or
+  unreadable route file returns `ROUTE_FILE_INVALID` (#1123). Links are refused even when their
+  bytes match the stamped digest.
+- **The operator command (#1097)** is `scripts/r1-launch.ts`. It only parses its options and
+  calls `launchR1Trial`. Missing option values produce usage and exit 2 before staging or
+  starting the runner. Launcher refusals keep their codes. The plumbing trial is `--task
+  ef9d12bd-bcee-4ba0-a40e-918400f43ddf --arm gate-before-done --provider myco-fleet
+  --plumbing`. The extra modules it stages are one committed list (`R1_ROUTE_MODULES`): the
+  DONE hook (`myco_done_gate.py`) and the route (`myco_claude_code_agent.py`,
+  `myco_osworld_shim.py`, `myco_run_record.py`), plus `myco_profile_capture.py` in every arm.
+- It plans exactly one pinned Impress task that downloads no asset (`ef9d12bd…` by default,
+  or `2cd43775…`, the two tasks ruling (c) names), in the gated arm, on the $0 route.
+- The step budget and the task clock are at most the ruled cap (50 steps, 1800 s), and
+  `--claude` is one absolute path named `claude`.
+- `plan` starts nothing.
+- `check` first requires the route's own record of the trial: `claude-code/<run>/launch.json`,
+  audited and bound to the run id, model and step budget, and `episode.jsonl`, which must show
+  the subscription login and no harness fault. It reports the steps used and the wall time,
+  which the first plumbing trial measures for the final cap.
+- `check` shows #756 (a), (b) and (c) from recorded fields only:
+  - (a) a desktop action before the DONE in OSWorld's `traj.jsonl`;
+  - (b) every persisted check is a bound `myco.gate/v1` decision with its codes, under the
+    Windows plumbing check's decision rule;
+  - (c) a score from OSWorld's `env.evaluate()` read by the R1 grader (`gradeR1Run`) under
+    the launcher's run stamp with the pinned harness. The stamp stays bound to the run, the
+    task, the result path, the desktop ledger and the route file (#1103). Every staged module
+    is checked against its pin, the route, hook and capture modules included (#1103): a
+    stamped digest that is not the pin fails (c). Because a plumbing trial is never evidence,
+    one input that only the pre-registration fixes stands in: the image digest is the one
+    digest the ledger records for the stamp.
+- Plumbing rows are refused by `analyzePublicR1` (`PLUMBING_ROW`) and by `plumbingRowsError`
+  in every benchmark check and pack.
+
+**The lead's rulings on #954 (2026-11-30, comment 7278713346), as decided:**
+
+- (a) model access: the $0 headless Claude Code route is the only model route; the stock
+  `AnthropicAgent` never runs, and a test proves the paid client cannot be reached;
+- (b) budget: 50 steps and a 30-minute wall clock per task, pre-registered (`budgetCap`); the
+  first plumbing trial measures both, and the final cap (the measurement plus about 50%) is
+  recorded before the first evidence trial;
+- (c) licence: plumbing now on the two zero-download Impress tasks; the other 115 tasks after
+  the dataset's stated licence is recorded on #682;
+- (d) the arm (b) gate oracle is critical-path (#956); arm (c)'s probe sandbox only on an
+  already installed local container runtime, otherwise arm (c) is deferred;
+- (e) the fleet image proceeds as PR #952.
+
+## The gate's oracle (#956)
+
+Lead ruling (d) on #954 made the arm (b) oracle critical-path. #956 builds the first family,
+`libreoffice-profile` (`src/gate/lo-profile.ts`), for the two zero-download Impress tasks of
+the plumbing run. The pre-registration's `gateOracle` stays `PENDING` until the lead records
+the family there.
+
+**What it reads.** LibreOffice writes every setting the user changed to its user profile,
+`~/.config/libreoffice/4/user/registrymodifications.xcu`. The gate reads a copy of that file
+in the run's evidence location, `<evidence root>/<runId>/osworld/libreoffice/registrymodifications.xcu`,
+through its own evidence reader and its own strict XML reader. It reads nothing else: not the
+request (the claim is recorded, never read), not the task configuration, not the evaluator's
+inputs or output, not the accessibility tree.
+
+**The tasks** (`src/gate/osworld-tasks.json`, operator-owned; the agent never sees a spec):
+
+| Task | The instruction asks | The gate needs, in the persisted profile |
+|---|---|---|
+| `ef9d12bd-bcee-4ba0-a40e-918400f43ddf` | restore the left slide panel | `/org.openoffice.Office.Impress/MultiPaneGUI/SlideSorterBar/Visible` `ImpressView` = `true` (no default: no entry is `uncertain`) |
+| `2cd43775-7085-45d8-89fa-9e35c0a915cf` | auto-save every 3 minutes | `/org.openoffice.Office.Recovery/AutoSave` `TimeIntervall` = `3` (default 10) and `Enabled` = `true` (default `true`) |
+
+The rule comes from the instruction and LibreOffice's configuration schema, not from
+OSWorld's evaluator. A `default` is the schema's value for a setting the profile has no entry
+for (LibreOffice writes only changed settings); it is an operator input, like a sealed
+fixture. A setting with no default and no entry cannot be judged.
+
+**Decision.** A setting holds, differs, or cannot be judged. The task is `refuted` if any
+setting provably differs, otherwise `uncertain` if any cannot be judged, otherwise
+`verified`. Cannot be judged: two entries for the setting; the group set through a parent
+item's `node`; a path into the component in any form but its plain one (a quoted segment, a
+trailing or doubled slash, spaces: the gate does not resolve another spelling, #990 B1);
+`oor:op` other than `fuse` or `replace`; an `oor:type` that disagrees with the declared type
+(`xs:boolean`; `xs:short`, `xs:int` or `xs:long`); a nil, localized, repeated or missing
+value; a value not of the declared type (`true`/`false`; a plain integer, no padding or
+leading zero); an attribute LibreOffice does not write there (on any item in the component,
+or on the property); an item-level `value` (below) at the setting's property, a group above
+it, or a path below it.
+
+**Item-level values (#1120).** For a localized property, such as a toolbar's `UIName` in
+`org.openoffice.Office.UI.ImpressWindowState`, LibreOffice writes an item whose path names
+the property and whose only child is a `value`, one item per language. Real Impress profiles
+hold them, so the reader accepts that shape: one `value`, in no namespace, alone in its item,
+in a form LibreOffice's writer produces (core `configmgr/source/writemodfile.cxx`): text, with
+or without `xml:lang` (its language) (`writeNode`); `xsi:nil="true"` and empty, with or
+without `xml:lang` (`writeNode`); or `oor:op="remove"` and empty, with or without `xml:lang`,
+for a removed language value (`writeModifications`). It is read past unless its path is one
+a setting reads (above): there, the removal form is unjudged like any other. Any other element
+under an item, a `value` beside other children, two of them, or an item-level `value` with
+any other attribute, markup inside it, `xsi:nil` other than `true`, a nil value with content,
+an `oor:op` other than `remove`, or a removal with content or with `xsi:nil` is still
+STATE_CORRUPT (`PROFILE_ELEMENT`). Three forms the writer can produce stay refused on purpose,
+as liveness limits: `oor:type` on the value (only for a localized property of type `any`),
+`<it>` children (only for a localized list), and `<unicode oor:scalar>` inside the text (for a
+control character). Each fails closed, as STATE_CORRUPT, and never yields a verdict.
+
+**Default refuse (#990 round 3).** The gate skips an item only when it positively resolves
+the item's path to another component: the path starts with one `/` and a well-formed
+component name (dot-separated plain names, such as `org.openoffice.Office.Common`) that is
+not the setting's. Any other path (no leading slash, the root `/`, an empty, quoted or
+malformed first segment, the setting's component name in another letter case) could name
+the setting, so every setting of the task is unjudged. Only the component name is compared
+without regard to letter case; group and property names are LibreOffice's, case-sensitive,
+so `…/SlideSorterBar/visible` is another group. Bytes that are not a well-formed profile (not UTF-8, not XML, a DTD, another
+root, an element LibreOffice does not write) are `uncertain` STATE_CORRUPT; no copy is
+`uncertain` STATE_MISSING. The agent gets the verdict and codes only (the hook, above).
+
+**Input surface, against the grader's.** For ef9d12bd, OSWorld grades the live accessibility
+tree; the gate reads the persisted profile. For 2cd43775, OSWorld's getter reads the profile
+from the guest after the episode, inside `env.evaluate()`; the gate reads Myco's own copy in
+the run's evidence at DONE time, through its own reader and parser, and its rule also needs
+AutoRecovery on. Nothing is shared and neither side can see the other's result
+(`test/gate/lo-profile.test.ts`, "independence": a run directory holding a passing score file,
+the task configuration, the cache and an accessibility-tree dump that each contradict the
+profile does not move the verdict, and the gate reads exactly one path).
+
+**Persisted decision (as #954 item 2).** The operator's gate command for arm (b) writes every
+decision to the run directory: `myco-gate mcp --no-builtin --tasks src/gate/osworld-tasks.json
+--evidence-root <evidence root> --task {taskId} --run {runId} --audit <run dir>/gate-decisions-{runId}.jsonl`
+(the hook fills `{taskId}` and `{runId}`). Each line is the full `GateResult`: verdict, codes,
+the oracle family, version and spec digest, and the evidence digest. A log the gate cannot
+write makes the decision `uncertain` AUDIT_FAILED (fail closed). The hook-side record of the
+same decision is #954's.
+
+**Known limits** (none can turn a wrong state into `verified` unless noted):
+- The copy must exist: the capture below makes it on every DONE; without a copy the check is
+  `uncertain` STATE_MISSING (fail closed).
+- LibreOffice writes the profile shortly after a change, not at once; a check in that window
+  sees the earlier state (a refusal, never an acceptance).
+- The slide pane's visibility is written only when Impress closes (the 2026-12-03/04 plumbing
+  trial's DONE-time copy had no `MultiPaneGUI` entry). Since #1122 the capture closes
+  LibreOffice cleanly and waits for it to exit before it copies the profile ("The capture"
+  below).
+- The two defaults for 2cd43775 are LibreOffice's schema values; the plumbing trial reads the
+  fleet build's schema to confirm them. A wrong `Enabled` default could accept a profile with
+  AutoRecovery off (noted: it can turn a wrong state into `verified`).
+- Any quoted path in the Recovery component makes 2cd43775 `uncertain`. LibreOffice writes
+  one when it changes an existing recovery entry (`…/RecoveryList/…['recovery_item_1']`); a
+  new entry written as a `node` under the plain `…/RecoveryList` path is read past. This
+  refuses, never accepts; the plumbing trial records how often it happens (#990 N2).
+- A profile the agent edits by hand while LibreOffice runs can be overwritten by LibreOffice
+  before OSWorld grades it.
+- The gate does not model how LibreOffice loads a hand-written profile. If LibreOffice
+  refuses an item the gate resolves (one in another component, for example) and stops
+  reading the file there, a later entry the gate accepts is never loaded. Only a hand-written
+  profile can do this, and only through an item the gate positively resolves; any path the
+  gate does not resolve is refused (above). Noted: it can turn a wrong state into `verified`
+  (#990 round-2 N2).
+
+The constraint, for this family and any later one:
 
 - **No import** of OSWorld's evaluator: the `desktop_env` package, its metrics, its getters
   or `DesktopEnv`.
@@ -428,8 +760,201 @@ import only `json`, `os`, `re`, `shlex`, `subprocess`, `sys`, `tempfile` and `ti
 under `src/benchmark/upstream` may name the gate
 or the hook.
 
-**Open design question for the oracle:** how the gate reads the persisted document. The
-agent's file lives in OSWorld's guest. The gate's evidence reader needs a copy of it that
-the agent cannot write and that does not pass through the evaluator's getters. One option is
-the controller's own file endpoint, which is the action server, not the evaluator. That
-choice belongs with the oracle ruling.
+## The capture (#1092)
+
+The agent's profile lives in its fleet desktop. Before #1092 nothing copied it into the run's
+evidence location, so every arm (b) DONE on the two plumbing tasks was `uncertain`
+STATE_MISSING and #756 (b) failed as `GATE_UNDECIDED`. Now, in arm `gate-before-done`, every
+DONE first captures the profile, then asks the gate.
+
+**Where it runs.** `src/osworld-route/myco_profile_capture.py`, in the runner's process, called
+by the hook (which itself still does no file access):
+
+- The runner patch builds `GuestProfile(env.provider.read_guest_file, env.path_to_vm,
+  env.provider.desktop_call)`: two bound methods of the fleet provider (like the address getter,
+  they hold nothing of the environment, its task configuration, evaluator or cache) and the
+  image reference, in `__slots__`, with one call, `bind`. The patch hands it to `wrap_agent` in
+  every arm; only arm `gate-before-done` keeps it. `desktop_call` (#1122) posts one JSON body
+  to the desktop's own controller server and returns `(status, bytes)`. It accepts exactly four
+  fixed calls, the ones the capture makes, and refuses anything else before any request is
+  sent (`DESKTOP_ROUTE_INVALID` for another route, `DESKTOP_BODY_INVALID` for any other body:
+  another command, a shell string, an extra or missing key, a value of another type):
+  - `/execute` with `{"command": ["pgrep", "-x", "soffice.bin"], "shell": false}`;
+  - `/execute` with `{"command": ["wmctrl", "-l"], "shell": false}`;
+  - `/setup/close_window` with `{"window_name": "LibreOffice", "strict": false, "by_class": false}`;
+  - `/setup/launch` with `{"command": ["libreoffice", "--impress"], "shell": false}`.
+
+  So the handle cannot run any other command in the guest. The capture holds no network client
+  of its own (the route's independence test forbids one). The whole answer is bounded by one
+  10 s deadline, not each socket read, so a server that trickles its answer is cut off
+  (`SERVER_UNREACHABLE`).
+- The pre-registration is `docs/benchmark/upstream/r1-public-prereg-v2.json` (2026-12-04,
+  #1122). It names this three-argument handle, the four calls and the close and restart, and it
+  restates the two arm (b) statements of the first pre-registration that #1122 makes false: a
+  refused DONE in arm (b) is still upstream's WAIT but no longer a no-op in the guest, and arm
+  (b) now holds a call to the same controller server. Its canonical hash (`preregSha256`, printed
+  by `scripts/upstream-prereg-hash.ts`) is
+  `ec4a8cbd9b83e5f4a20a8a3089cc6f8583b48e485b35480bafa6f9ff71dc7619`.
+- `wrap_agent` binds it to this one trial (task id, run id) with the evidence root taken from
+  this trial's own gate command: its one `--evidence-root <absolute dir>`, after `{taskId}` and
+  `{runId}` are filled in. A gate command without exactly one absolute `--evidence-root`, or
+  arm (b) without a profile source, never starts an episode. A root with a `.` or `..` segment
+  is refused too (`EVIDENCE_ROOT_NOT_PLAIN`; the capture also refuses one at bind): the gate
+  resolves its root lexically and the OS would resolve those segments after links, so the two
+  could name different folders. So the capture writes exactly where that trial's gate reads.
+- `DoneGate` refuses arm `gate-before-done` without a capture, and any other arm with one. On
+  every DONE it calls the capture with the trial's ids, then the gate.
+
+**How it reads.** The provider's `read_guest_file` runs `docker cp <container>:<path> -` on the
+desktop's own container (the one the provider started for this trial). The docker daemon reads
+the container's filesystem, so no guest process is asked for the bytes: not the agent's, not
+OSWorld's controller server, not the evaluator's getters. A link in the guest is copied as a
+link, never followed. The output is bounded (the gate's 16 MiB state-file limit plus archive
+headers); a larger copy is cut off at once. docker runs in its own process group, and both of
+its pipes are read together, without blocking, against one deadline (`COPY_TIMEOUT_S`, 120 s).
+On the cut-off or the deadline the read stops, the whole group is killed and the pipe ends are
+closed, so a child process that still holds a pipe open, even one that left the group, cannot
+keep the capture waiting. Each pipe is read to its own end, so an early end on one never cuts
+the other short. A docker that closes both pipes but does not exit is waited for only until the
+same deadline, then its group is killed. A copy past the deadline is reported as code -9, a
+harness fault.
+
+**What one capture does.** It checks the call names its trial, makes
+`<runId>/osworld/libreoffice` under the evidence root (refusing a link or a non-directory on the
+way), removes any copy already there and its own temporary files left by a crashed earlier
+episode of the same run id (only regular files named `.registrymodifications.xcu.<seq>.tmp`;
+a link, a directory or any other name is left alone and never followed), reads the guest's
+`/home/user/.config/libreoffice/4/user/registrymodifications.xcu`, and writes a present profile
+atomically (temporary file, fsync, rename, fsync of the directory).
+
+| The desktop's profile at this DONE | Copy | The gate |
+|---|---|---|
+| a regular file within the limit | its bytes | decides from them: `verified`, `refuted` or `uncertain` |
+| no such file | none | `uncertain` STATE_MISSING |
+| a link, a directory, another file type, over the limit | none | `uncertain` STATE_MISSING |
+| a copy from an earlier DONE or episode, or planted, at the evidence path | removed before the read | judges only this DONE's state |
+
+**Harness faults, never agent outcomes.** Each of these raises `CaptureFault` (a code); the hook
+turns it into `StateNotCaptured`, which ends the episode with no gate call, no decision and no
+result, like `DecisionNotRecorded`: no started desktop, docker failing, a docker copy killed at
+the deadline, docker saying the file is missing while not reporting the desktop running (or
+while `docker inspect` itself fails), an archive that is not the one file asked for,
+an answer outside the provider's closed shape, a call naming another trial, a link or a file in
+the evidence path, a copy that cannot be removed, a write that fails (at the temporary file's
+open, or after it: write, fsync, rename or the folder's fsync; the temporary file is removed).
+
+**Integrity.** The evidence root is on the host; the agent acts only inside its desktop and
+cannot write there. The gate still reads only through its own evidence reader (no link below the
+root, the descriptor bound to the path) and is still bound to one trial. The capture imports
+only the standard library and shares no code with the gate, its oracle, the hook or the grader;
+the gate and the grader do not name it.
+
+**Tests** (`test/benchmark/osworld-profile-capture.test.ts`, fakes only): the real provider read,
+the real capture built by the patch's own `profile=` expression, the real hook and the real
+`myco-gate mcp` with `src/gate/osworld-tasks.json`, against fake desktops behind a fake `docker
+cp`. The gate decides `verified` and `refuted` from the captured state on both tasks; missing, a
+link and a directory are STATE_MISSING; each DONE judges its own state; a stale copy is never
+judged; two interleaved trials each decide from their own desktop; every capture fault is
+`StateNotCaptured` with no gate call, no decision and nothing reaching `env.step` (among them a
+rename that fails after the temporary file was written, which leaves no temporary file, and
+`docker inspect` failing after docker cp said "missing"); a crashed episode's temporary files
+are removed and nothing else is; the agent's feedback is codes only; the profile source reaches
+nothing of the environment. The default docker runner is driven against a fake `docker`: an
+oversized copy is cut off at once, and a docker that never exits, with a child outside its
+process group holding stdout open, is killed at the deadline (lowered to 1 s in the check):
+code -9, then `GUEST_COPY_FAILED` through `read_guest_file`, in seconds. A child the fake leaves
+inside docker's process group is gone once the runner returns, after the cut-off and after the
+deadline. stderr closed first and stdout written a second later returns every byte; stdout
+closed first and docker's "missing" text a second later is still read. A docker that closes both
+pipes and sleeps on is killed at the deadline (-9). Mutants:
+`scripts/osworld-capture-mutation-proof.sh`.
+
+**Staging the modules for a launch (#1096 F1).** The patched runner imports
+`myco_profile_capture` at the top of the file, so it is needed in every arm, not only arm (b):
+a launch that does not stage it fails at import, a harness fault before any episode. The
+launcher (`src/benchmark/upstream/launch.ts`) stages its fixed `STAGED_MODULES`
+(`myco_fleet_provider.py`, `hf_asset_pin.py`) and the caller's `extraModules`. The operator
+command passes the following five files as `extraModules`:
+
+- `src/gate-hooks/osworld/myco_done_gate.py`
+- `src/osworld-route/myco_claude_code_agent.py`
+- `src/osworld-route/myco_osworld_shim.py` (imported by the route)
+- `src/osworld-route/myco_run_record.py` (imported by the route)
+- `src/osworld-route/myco_profile_capture.py` (#1092)
+
+**The five are pinned by SHA-256 (#1103)** in `src/benchmark/upstream/pins.ts`. Re-pin one
+whenever it changes: `sha256Hex` (or `sha256sum`) of the committed file;
+`test/benchmark/upstream-r1-grade.test.ts` recomputes every pin from the repo.
+- The four route and capture modules are pinned by path in `OSWORLD_ROUTE_MODULES`.
+- The DONE hook is pinned **by digest only**, in `OSWORLD_DONE_HOOK_SHA256`. Nothing under
+  `src/benchmark/upstream` spells the hook's path or module name: the R1 grader stays
+  independent of the gate and names no gate-side module
+  (`test/benchmark/independence.test.ts`). The grader and the plumbing check report it under
+  the neutral label `done-hook` (`r1-grade.ts` `DONE_HOOK`).
+- The launcher refuses a route or capture module whose bytes are not at its pin
+  (`MODULE_NOT_AT_PIN:<name>`). Beyond those four it accepts exactly one further `myco_*.py`
+  module, the DONE hook, and only at the hook's digest (`MODULE_NOT_AT_PIN:done-hook`
+  otherwise). A second further module is `EXTRA_MODULE_NOT_PINNED:<name>`, even at the
+  hook's digest. It refuses before it writes or starts anything.
+- `gradeR1Run` and the plumbing check take the expected digests from the pins only. Neither
+  the caller nor the run stamp supplies one: `gradeR1Run` takes no module digests.
+  - A route or capture module at another digest is `IMPORT_STAGED_MODIFIED:<name>`; one not
+    staged is `IMPORT_STAGED_MISSING:<name>`.
+  - Exactly one further `myco_*.py` staged module must be at the hook's digest. A lone further
+    module at another digest is `IMPORT_STAGED_MODIFIED:done-hook`; none at the hook's digest
+    is `IMPORT_STAGED_MISSING:done-hook`; every other further module is
+    `IMPORT_STAGED_UNEXPECTED:<name>`. The hook is matched by digest, not by name.
+
+**Close before copy (#1122).** LibreOffice keeps some settings in memory and writes them to the
+profile only when it shuts down: the 2026-12-03/04 plumbing trial's DONE-time copy was a valid
+profile with no `/org.openoffice.Office.Impress/MultiPaneGUI` entry, although the agent had
+changed View > Slide Pane, so every gate decision was `uncertain`. OSWorld at the pin reads an
+application's persisted state after closing it, with its `close_window` setup step: the
+controller server's `/setup/close_window` (`desktop_env/server/main.py`), which runs `wmctrl -c`,
+the window manager's close request that a title bar's close button sends. Neither R1 Impress task
+has a postconfig, so the capture does the same itself, on every DONE, through the provider's
+`desktop_call` only (`src/osworld-route/myco_profile_capture.py`):
+
+1. It asks whether `soffice.bin` runs (`pgrep -x` through `/execute`). If not, the profile on
+   disk is final: it is copied as it is, and nothing is closed or reopened.
+2. Otherwise it sends `close_window` for every window whose title names LibreOffice
+   (`{"window_name": "LibreOffice", "strict": false, "by_class": false}`), again on each 0.5 s
+   poll while `soffice.bin` runs, and waits at most `CLOSE_TIMEOUT_S` (30 s) for the process to
+   exit. Only then is the profile copied.
+3. Faults, each a `CaptureFault`, so the hook ends the episode as a harness fault
+   (`StateNotCaptured`) before the gate is asked, never an agent outcome or a verdict:
+   `CLOSE_TIMEOUT` (still running after 30 s, as when an unsaved document's "Save changes?"
+   prompt holds it open), `CLOSE_REQUEST_FAILED` (the server refuses the close),
+   `SERVER_UNREACHABLE` (no answer, or the provider fails), `SERVER_ANSWER_INVALID`,
+   `PROFILE_MISSING_AFTER_CLOSE` (LibreOffice closed, yet no profile), `REOPEN_REQUEST_FAILED`
+   and `REOPEN_TIMEOUT` (below).
+4. It reopens Impress through `/setup/launch` with the tasks' own launch command
+   (`["libreoffice", "--impress"]`, the `launch` step of both R1 Impress tasks at the pin) and
+   waits at most `REOPEN_TIMEOUT_S` (60 s) for a window titled "LibreOffice Impress". The server
+   must start it: only the server's environment holds the desktop's session D-Bus, without
+   which LibreOffice's UI is not on the accessibility bus.
+
+Why reopen. Every DONE in arm `gate-before-done` is judged, and either way the episode needs
+Impress back: a refused DONE hands the agent its next turn, which it cannot use with Impress
+closed, and an accepted DONE goes to OSWorld's evaluation, which for `ef9d12bd` reads the live
+accessibility tree of Impress. Impress reopens from the profile it just wrote, so the settings
+the R1 Impress tasks are about (the slide pane, auto-save) are as the agent left them. A
+document opens new and untitled, as the task's own launch step opened it. A document with
+unsaved changes never reaches the reopen: its save prompt holds the close, which is the
+`CLOSE_TIMEOUT` fault. Arms `no-gate` and `self-check` take no capture, so they never close
+Impress. The acceptance test scripts a slide-pane change that the fake LibreOffice writes only
+as it exits; the copy holds the `MultiPaneGUI` entry, and the order is close, exit, copy,
+reopen, gate: the reopen happens inside the capture, so Impress is back before the gate is
+asked (`test/benchmark/osworld-profile-capture.test.ts`, "#1122").
+
+**Known limits.**
+- The capture runs inside the DONE's turn and counts against the shared wall clock (one `docker
+  cp` of a small file; a hung docker is killed after 120 s, then a harness fault). With
+  LibreOffice running, the close and reopen add their time too: at most 30 s and 60 s, then a
+  harness fault.
+- Only arm `gate-before-done` closes and reopens LibreOffice at a DONE. On a task that OSWorld
+  grades from a file the agent saved, or from the profile, the flush can differ from the other
+  arms (a follow-up for the arms' parity).
+- The guest path is the fleet image's profile for user `user`; another image needs that path
+  changed.
+- Not built or run against a real fleet desktop yet: the plumbing trial is the first real run.

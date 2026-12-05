@@ -1,17 +1,21 @@
 --- a/scripts/python/run_multienv_claude.py
 +++ b/scripts/python/run_multienv_claude.py
-@@ -18,6 +18,10 @@
+@@ -17,7 +17,12 @@
+ import lib_run_single
  from lib_results_logger import log_task_error
  from desktop_env.desktop_env import DesktopEnv
- from mm_agents.anthropic import AnthropicAgent
+-from mm_agents.anthropic import AnthropicAgent
++from myco_claude_code_agent import ClaudeCodeAgent as MycoClaudeCodeAgent  # Myco $0 model route (#954 ruling (a)): never the paid API
 +from myco_done_gate import RUNNER_ARMS as MYCO_ARMS, ControllerHandle as MycoControllerHandle, wrap_agent as myco_wrap_agent  # Myco DONE gate hook
++from myco_profile_capture import GuestProfile as MycoGuestProfile  # Myco arm (b) state capture (#1092)
 +from hf_asset_pin import install_fetch_guard as myco_hf_fetch_guard, pin_example as myco_pin_hf_assets  # Myco HF asset pin (#1021)
 +myco_hf_fetch_guard()
 +import shlex
 
  # Global variables for signal handling
  active_environments = []
-@@ -50,6 +54,6 @@
+@@ -49,7 +54,7 @@
+         help="Observation type",
      )
      parser.add_argument(
 -        "--provider_name", type=str, default="aws", choices=["aws", "virtualbox", "vmware", "docker", "azure", "pyromind"], help="Provider name"
@@ -19,17 +23,85 @@
      )
      parser.add_argument(
          "--client_password", type=str, default="", help="Client password"
-@@ -98,6 +102,9 @@
+@@ -98,6 +103,10 @@
                          help="Step-prompt mode: full (system warning + per-turn reminder, default), system-only (warning only), none")
      parser.add_argument("--system-prompt", type=str, default=None,
                         help="Custom system prompt: inline string, or file path if it exists on disk")
 +    parser.add_argument("--myco_arm", type=str, required=True, choices=MYCO_ARMS)
 +    parser.add_argument("--myco_gate_cmd", type=str, default=None)
 +    parser.add_argument("--myco_run_prefix", type=str, required=True)
++    parser.add_argument("--myco_model_route", type=str, required=True)
 
      # example config
      parser.add_argument("--domain", type=str, default="all")
-@@ -312,7 +319,13 @@
+@@ -145,21 +154,6 @@
+     print("Available models can be found in mm_agents/anthropic/utils.py")
+     sys.exit(1)
+
+-# Validate model support before proceeding (Anthropic only)
+-if True:  # Claude-only runner
+-    from mm_agents.anthropic.utils import validate_model_support
+-
+-    # Pass same temperature/top_p and thinking parameters as will be used by the agent
+-    validation_kwargs = {}
+-    if args.temperature is not None:
+-        validation_kwargs['temperature'] = args.temperature
+-    if args.top_p is not None:
+-        validation_kwargs['top_p'] = args.top_p
+-    validation_kwargs['thinking_mode'] = args.thinking
+-
+-    if not validate_model_support(args.model, **validation_kwargs):
+-        print(f"\n💥 Model '{args.model}' api sample failed")
+-        sys.exit(1)
+ logger = logging.getLogger()
+ log_level = getattr(logging, args.log_level.upper())
+ logger.setLevel(log_level)
+@@ -246,10 +240,13 @@
+     active_environments = []
+     env = None
++    agent = None
+     try:
+-        from desktop_env.providers.aws.manager import IMAGE_ID_MAP
+         REGION = args.region
+         screen_size = (args.screen_width, args.screen_height)
+-        ami_id = IMAGE_ID_MAP[REGION].get(screen_size, IMAGE_ID_MAP[REGION][(1920, 1080)])
++        ami_id = "init_state"  # DesktopEnv's default snapshot name; only aws maps the screen size to an AMI
++        if args.provider_name == "aws":  # Myco (#1117): no other provider imports desktop_env.providers.aws
++            from desktop_env.providers.aws.manager import IMAGE_ID_MAP
++            ami_id = IMAGE_ID_MAP[REGION].get(screen_size, IMAGE_ID_MAP[REGION][(1920, 1080)])
+         env = DesktopEnv(
+             path_to_vm=args.path_to_vm,
+             action_space=args.action_space,
+@@ -265,26 +262,7 @@
+         )
+         active_environments.append(env)
+         if True:
+-            agent = AnthropicAgent(
+-                env=env,
+-                model=args.model,
+-                max_tokens=args.max_tokens,
+-                top_p=args.top_p,
+-                temperature=args.temperature,
+-                action_space=args.action_space,
+-                observation_type=args.observation_type,
+-                max_trajectory_length=args.max_trajectory_length,
+-                provider_name=args.provider_name,
+-                screen_size=(args.screen_width, args.screen_height),
+-                thinking_mode=getattr(args, 'thinking', 'regular'),
+-                auto_screenshot=not getattr(args, 'no_auto_screenshot', False),
+-                max_steps=args.max_steps,
+-                batch_tool_prompt=getattr(args, 'batch_tool_prompt', False),
+-                no_step_prompt=getattr(args, 'no_step_prompt', False),
+-                step_prompt_mode=getattr(args, 'step_prompt_mode', None),
+-                system_prompt=getattr(args, '_system_prompt_text', None),
+-                api_resolution=getattr(args, 'api_resolution', '720p'),
+-            )
++            agent = MycoClaudeCodeAgent.from_route_file(args.myco_model_route)
+         logger.info(f"Process {current_process().name} started.")
+         while True:
+             try:
+@@ -311,8 +289,15 @@
+                 )
                  os.makedirs(example_result_dir, exist_ok=True)
                  try:
 +                    example = myco_pin_hf_assets(example)
@@ -39,8 +111,22 @@
 +                            agent, args.myco_arm,
 +                            shlex.split(args.myco_gate_cmd) if args.myco_gate_cmd else None,
 +                            task_id=example_id, run_id=f"{args.myco_run_prefix}-{example_id}",
++                            profile=MycoGuestProfile(env.provider.read_guest_file, env.path_to_vm, env.provider.desktop_call),
 +                            controller=MycoControllerHandle(
 +                                env.provider.get_ip_address, env.path_to_vm)),
                          env,
                          example,
                          args.max_steps,
+@@ -356,6 +341,12 @@
+         import traceback
+         logger.error(traceback.format_exc())
+     finally:
++        if agent is not None:
++            try:
++                agent.close()
++            except Exception as e:
++                logger.error(f"{current_process().name} error during route cleanup: {e}")
++
+         logger.info(f"{current_process().name} cleaning up environment...")
+         try:
+             if env:

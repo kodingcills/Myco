@@ -118,31 +118,56 @@ MODES = ["healthy", "noA11y", "a11yNotTree", "noPyautogui", "noXlib", "wrongSize
 servers = {m: serve(m) for m in MODES}
 
 
+# The image ID the fake container runtime reports: deliberately not the reference's digest, so
+# a provider that copied the configured digest instead of asking the runtime is caught.
+RUNTIME_DIGEST = "sha256:" + "c" * 64
+
+
 class FakeDocker:
-    def __init__(self, port):
+    def __init__(self, port, image_id=RUNTIME_DIGEST):
         self.port = port
+        self.image_id = image_id
         self.calls = []
 
     def __call__(self, args):
         self.calls.append(list(args))
         if args[0] == "port":
             return "127.0.0.1:%d\n" % (self.port if args[2] == "5000/tcp" else 40000 + len(self.calls))
+        if args[0] == "inspect":
+            return self.image_id + "\n"
         return ""
 
 
-def fleet_start(mode, image=DIGEST_REF):
-    docker = FakeDocker(servers[mode].server_address[1])
+def fleet_start(mode, image=DIGEST_REF, image_id=RUNTIME_DIGEST, ledger=None, run_stamp=None):
+    docker = FakeDocker(servers[mode].server_address[1], image_id)
     provider = fleet.MycoFleetProvider(docker=docker, sleep=lambda s: None, ready_timeout=0)
     out = {"error": None, "ip": None}
+    saved = dict(os.environ)
+    for key, value in ((fleet.LEDGER_ENV, ledger), (fleet.RUN_STAMP_ENV, run_stamp)):
+        if value is None:
+            os.environ.pop(key, None)
+        else:
+            os.environ[key] = value
     try:
         provider.start_emulator(image, True, "Ubuntu")
         out["ip"] = provider.get_ip_address(image)
+        out["imageDigest"] = provider.image_digest
         provider.revert_to_snapshot(image, "init_state")
     except fleet.FleetError as exc:
         out["error"] = str(exc)
+    finally:
+        os.environ.clear()
+        os.environ.update(saved)
     out["docker"] = docker.calls
     out["containerAfter"] = provider.container
     return out
+
+
+def read_ledger(path):
+    if not os.path.isfile(path):
+        return None
+    with open(path, encoding="utf-8") as f:
+        return [json.loads(line) for line in f if line.strip()]
 
 
 report = {"constants": {"provider": fleet.PROVIDER_NAME, "ref": ref.PROVIDER_NAME,
@@ -154,6 +179,35 @@ report["readyUnreachable"] = fleet.desktop_ready("http://127.0.0.1:9")
 report["executeSent"] = [b for (meth, path, b) in servers["healthy"].seen if path == "/execute"][0]
 report["start"] = {m: fleet_start(m) for m in ("healthy", "noA11y", "noPyautogui", "noXlib")}
 report["startTagImage"] = fleet_start("healthy", image="myco-osworld-desktop:local")
+
+# #759: the desktop ledger records the digest the container runtime reports, per desktop.
+ledger_path = os.path.join(WORK, "ledger", "myco-fleet-desktops.jsonl")
+os.makedirs(os.path.dirname(ledger_path), exist_ok=True)
+STAMP_SHA = "d" * 64
+report["ledger"] = {
+    "first": fleet_start("healthy", ledger=ledger_path, run_stamp=STAMP_SHA),
+    "second": fleet_start("healthy", ledger=ledger_path, run_stamp=STAMP_SHA),
+    # A desktop that fails readiness was still started: it is recorded too.
+    "refusedDesktop": fleet_start("noA11y", ledger=ledger_path, run_stamp=STAMP_SHA),
+}
+report["ledger"]["entries"] = read_ledger(ledger_path)
+no_digest_path = os.path.join(WORK, "ledger", "no-digest.jsonl")
+report["ledger"]["noRuntimeDigest"] = fleet_start("healthy", image_id="", ledger=no_digest_path,
+                                                  run_stamp=STAMP_SHA)
+report["ledger"]["noRuntimeDigestEntries"] = read_ledger(no_digest_path)
+# A runtime answer that is not a sha256 image ID (short, upper-case, a tag, a repo digest) is
+# refused like an empty one, and never recorded.
+malformed_path = os.path.join(WORK, "ledger", "malformed-digest.jsonl")
+report["ledger"]["malformedRuntimeDigest"] = {
+    bad: fleet_start("healthy", image_id=bad, ledger=malformed_path, run_stamp=STAMP_SHA)
+    for bad in ["sha256:abc", "sha256:" + "A" * 64, "myco-osworld-desktop:local",
+                "myco-osworld-desktop@sha256:" + "e" * 64, "e" * 64]}
+report["ledger"]["malformedRuntimeDigestEntries"] = read_ledger(malformed_path)
+report["ledger"]["unwritable"] = fleet_start(
+    "healthy", ledger=os.path.join(WORK, "ledger", "missing-dir", "x.jsonl"), run_stamp=STAMP_SHA)
+report["ledger"]["unset"] = fleet_start("healthy")
+report["ledger"]["runtimeDigest"] = RUNTIME_DIGEST
+report["ledger"]["stampSha"] = STAMP_SHA
 report["imageRefs"] = {r: fleet.image_ref_problems(r) for r in
                        [DIGEST_REF, "myco-osworld-desktop:local", "", "x@sha256:" + "a" * 63,
                         "ubuntu@sha256:" + "A" * 64]}

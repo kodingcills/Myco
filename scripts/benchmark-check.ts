@@ -18,6 +18,9 @@
  * check): exactly a whole number of runs of fc-v1, real hashes, split = runs x 10.
  * --expect also takes a capability arm (tracks I-V, e.g. C1+I=90) for a consistency check;
  * --require-r1 and --evidence refuse every capability-arm row (capability-spec.md §3.4).
+ * --run-config <run-config.json> names the arm config the rows ran under (#785 F4): every row
+ * must record exactly its `trialSnapshot` (a row with none or another is refused). With
+ * --evidence, rows that record a snapshot are refused unless --run-config is given.
  */
 import { readFileSync } from "node:fs";
 import { CAPABILITY_ARMS, R1_PATH_ARMS } from "../schemas/benchmark-ledger.ts";
@@ -27,6 +30,7 @@ import {
   type LedgerArm,
   type LedgerArmRow,
 } from "../src/benchmark/check.ts";
+import { checkTrialSnapshot } from "../src/pilot/config.ts";
 
 // Every arm the ledger schema admits. A capability arm (tracks I-V) can be checked for
 // consistency, but --require-r1 and --evidence refuse its rows (capability-spec.md §3.4).
@@ -36,6 +40,7 @@ let armPath: string | undefined;
 let gradesPath: string | undefined;
 let requireR1 = false;
 let evidence = false;
+let runConfigPath: string | undefined;
 const expectTrials: Partial<Record<LedgerArm, number>> = {};
 const expectUnregistrable: Partial<Record<LedgerArm, number>> = {};
 for (let i = 0; i < args.length; i++) {
@@ -44,7 +49,14 @@ for (let i = 0; i < args.length; i++) {
   else if (a === "--grades") gradesPath = args[++i];
   else if (a === "--require-r1") requireR1 = true;
   else if (a === "--evidence") evidence = true;
-  else if (a === "--expect" || a === "--expect-unregistrable") {
+  else if (a === "--run-config") {
+    // A flag with no path is a usage error, never a silently skipped snapshot check.
+    runConfigPath = args[++i];
+    if (runConfigPath === undefined || runConfigPath.startsWith("--")) {
+      process.stderr.write("--run-config needs a run-config.json path\n");
+      process.exit(2);
+    }
+  } else if (a === "--expect" || a === "--expect-unregistrable") {
     const [arm, n] = (args[++i] ?? "").split("=");
     const count = a === "--expect" ? /^[1-9][0-9]*$/ : /^(?:0|[1-9][0-9]*)$/;
     if (arm === undefined || !LEDGER_ARMS.has(arm) || !count.test(n ?? "")) {
@@ -59,7 +71,7 @@ for (let i = 0; i < args.length; i++) {
 }
 if (armPath === undefined || gradesPath === undefined || Object.keys(expectTrials).length === 0) {
   process.stderr.write(
-    "usage: benchmark-check.ts --arm <jsonl> --grades <jsonl> --expect <arm>=<n> ...\n",
+    "usage: benchmark-check.ts --arm <jsonl> --grades <jsonl> --expect <arm>=<n> ... [--run-config <run-config.json>]\n",
   );
   process.exit(2);
 }
@@ -79,11 +91,33 @@ const readJsonl = (p: string) =>
     .filter((l) => l.trim() !== "")
     .map((l) => JSON.parse(l) as unknown);
 
+/** The arm config's trial snapshot (#785 F4), or exit 2 when the file does not name a trial base. */
+function runConfigSnapshot(path: string): string {
+  let snapshot: unknown;
+  try {
+    snapshot = (JSON.parse(readFileSync(path, "utf8")) as { trialSnapshot?: unknown } | null)
+      ?.trialSnapshot;
+  } catch {
+    process.stderr.write(`--run-config ${path}: not a readable JSON file\n`);
+    process.exit(2);
+  }
+  try {
+    return checkTrialSnapshot(typeof snapshot === "string" ? snapshot : "");
+  } catch {
+    process.stderr.write(
+      `--run-config ${path}: its trialSnapshot ${JSON.stringify(snapshot ?? null)} is not a Myco trial base\n`,
+    );
+    process.exit(2);
+  }
+}
+const trialSnapshot = runConfigPath === undefined ? undefined : runConfigSnapshot(runConfigPath);
+
 const armRows = readJsonl(armPath);
 const checked = checkBenchmark(armRows, readJsonl(gradesPath), {
   expectTrials,
   expectUnregistrable,
   evidence,
+  ...(trialSnapshot === undefined ? {} : { trialSnapshot }),
   // R1 and evidence runs are bound to the published task set (#509 round 1, D2), by the same
   // module as the M2 pack check: the split cannot rest on numbers typed here.
   bindTaskSet: requireR1 || evidence,

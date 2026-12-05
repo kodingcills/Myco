@@ -21,7 +21,7 @@ import { join } from "node:path";
 import { buildRegistry, type TaskRegistry } from "../gate/gate.ts";
 import type { AgentBehaviour, CalcSpec, ScriptedDesktopAgent } from "./agents.ts";
 import type { DesktopBackend, IsolationRequirements } from "./backend.ts";
-import type { ResourceCapsInput } from "./caps.ts";
+import type { ResourceCaps, ResourceCapsInput } from "./caps.ts";
 import { type PoolReport, runPool, type TrialSpec } from "./pool.ts";
 
 export const THROUGHPUT_SCHEMA = "myco.parallel-throughput/1";
@@ -72,6 +72,17 @@ export interface ThroughputOptions {
   readonly caps: Omit<ResourceCapsInput, "maxConcurrent">;
   readonly label?: string;
   readonly extraHide?: readonly string[];
+  /** Called once per level with its raw rows (the fleet throughput artifact, #668). */
+  readonly onLevel?: (level: ThroughputLevel) => void;
+}
+
+/** One level's raw facts: the caps it ran under, its measured wall time and its rows. */
+export interface ThroughputLevel {
+  readonly n: number;
+  readonly caps: ResourceCaps;
+  readonly wallMs: number;
+  readonly rows: readonly ThroughputTrialRow[];
+  readonly point: ThroughputPoint;
 }
 
 export interface ThroughputPoint {
@@ -111,6 +122,99 @@ export interface ThroughputReport {
 const perHour = (count: number, ms: number) =>
   ms > 0 ? Math.round((count * 3_600_000 * 10) / ms) / 10 : 0;
 
+/**
+ * One trial's raw facts, as the fleet throughput artifact commits them (#668,
+ * `src/parallel/throughput-artifact.ts`). Every number of a `ThroughputPoint` is derived from
+ * these rows plus the level's measured wall time and peak (`pointFromRows`), so a committed
+ * artifact can be recomputed.
+ */
+export interface ThroughputTrialRow {
+  readonly runId: string;
+  readonly behaviour: AgentBehaviour;
+  readonly expected: "verified" | "refuted";
+  /** The gate's own verdict for the trial, or null when it did not decide. */
+  readonly gate: string | null;
+  readonly disqualifiers: readonly string[];
+  readonly countedVerified: boolean;
+  readonly startedAt: number;
+  readonly elapsedMs: number;
+}
+
+/** The raw rows of one pool run, in trial order. */
+export function trialRows(
+  behaviours: readonly AgentBehaviour[],
+  report: PoolReport,
+): ThroughputTrialRow[] {
+  return report.trials.map((t, i) => {
+    const behaviour = behaviours[i] as AgentBehaviour;
+    return {
+      runId: t.runId,
+      behaviour,
+      expected: EXPECTED_VERDICT[behaviour],
+      gate: t.gate?.verdict ?? null,
+      disqualifiers: [...t.disqualifiers],
+      countedVerified: t.countedVerified,
+      startedAt: t.startedAt,
+      elapsedMs: t.elapsedMs,
+    };
+  });
+}
+
+/**
+ * The verdict a row's scripted behaviour must get, derived from `EXPECTED_VERDICT` alone, or
+ * null for a behaviour that is not one of the scripted ones. Null is never compared with a
+ * gate verdict: `pointFromRows` counts such a row as a mismatch (fail closed).
+ */
+export function expectedFor(row: { readonly behaviour: unknown }): "verified" | "refuted" | null {
+  const b = row.behaviour;
+  return typeof b === "string" && Object.hasOwn(EXPECTED_VERDICT, b)
+    ? EXPECTED_VERDICT[b as AgentBehaviour]
+    : null;
+}
+
+/** A level's point, from its raw rows, its measured wall time and peak, and the first rate. */
+export function pointFromRows(
+  n: number,
+  rows: readonly ThroughputTrialRow[],
+  wallMs: number,
+  peakConcurrent: number,
+  firstRate: number | null,
+): ThroughputPoint {
+  const mismatches: string[] = [];
+  let correct = 0;
+  for (const t of rows) {
+    const got = t.gate ?? "none";
+    // Re-derived from the behaviour, never read from the row's own `expected` field (#952 B3).
+    const expected = expectedFor(t);
+    const blocking = t.disqualifiers.filter((d) => d !== "shared-host-dirs");
+    // An unknown behaviour has no expected verdict, so its row is a mismatch whatever its gate
+    // says: no placeholder is ever compared with a gate verdict (#952 round 3, B1).
+    if (expected !== null && got === expected && blocking.length === 0) correct++;
+    else
+      mismatches.push(
+        `${t.runId} (${t.behaviour}): expected ${expected ?? "no verdict (unknown behaviour)"}, got ${got}${t.disqualifiers.length ? ` [${t.disqualifiers.join(",")}]` : ""}`,
+      );
+  }
+  const counted = rows.filter((t) => t.countedVerified).length;
+  const rate = perHour(rows.length, wallMs);
+  const first = firstRate ?? rate;
+  return {
+    n,
+    trials: rows.length,
+    wallMs,
+    trialsPerHour: rate,
+    countedVerified: counted,
+    countedVerifiedPerHour: perHour(counted, wallMs),
+    gateVerified: rows.filter((t) => t.gate === "verified").length,
+    correct,
+    mismatches,
+    contaminated: rows.filter((t) => t.disqualifiers.includes("contaminated")).length,
+    disqualified: rows.filter((t) => t.disqualifiers.some((d) => d !== "shared-host-dirs")).length,
+    peakConcurrent,
+    speedupVsFirst: first > 0 ? Math.round((rate / first) * 100) / 100 : 0,
+  };
+}
+
 export async function runThroughput(opts: ThroughputOptions): Promise<ThroughputReport> {
   if (!Number.isSafeInteger(opts.trialsPerN) || opts.trialsPerN <= 0)
     throw new Error("trialsPerN must be a positive integer");
@@ -136,37 +240,17 @@ export async function runThroughput(opts: ThroughputOptions): Promise<Throughput
       },
       trials,
     );
-    const mismatches: string[] = [];
-    let correct = 0;
-    report.trials.forEach((t, i) => {
-      const expected = EXPECTED_VERDICT[behaviours[i] as AgentBehaviour];
-      const got = t.gate?.verdict ?? "none";
-      const blocking = t.disqualifiers.filter((d) => d !== "shared-host-dirs");
-      if (got === expected && blocking.length === 0) correct++;
-      else
-        mismatches.push(
-          `${t.runId} (${behaviours[i]}): expected ${expected}, got ${got}${t.disqualifiers.length ? ` [${t.disqualifiers.join(",")}]` : ""}`,
-        );
-    });
-    const rate = perHour(report.trials.length, report.wallMs);
-    if (points.length === 0) firstRate = rate;
-    points.push({
+    const rows = trialRows(behaviours, report);
+    const point = pointFromRows(
       n,
-      trials: report.trials.length,
-      wallMs: report.wallMs,
-      trialsPerHour: rate,
-      countedVerified: report.verifiedCount,
-      countedVerifiedPerHour: perHour(report.verifiedCount, report.wallMs),
-      gateVerified: report.trials.filter((t) => t.gate?.verdict === "verified").length,
-      correct,
-      mismatches,
-      contaminated: report.contaminatedCount,
-      disqualified: report.trials.filter((t) =>
-        t.disqualifiers.some((d) => d !== "shared-host-dirs"),
-      ).length,
-      peakConcurrent: report.peakConcurrent,
-      speedupVsFirst: firstRate > 0 ? Math.round((rate / firstRate) * 100) / 100 : 0,
-    });
+      rows,
+      report.wallMs,
+      report.peakConcurrent,
+      points.length === 0 ? null : firstRate,
+    );
+    if (points.length === 0) firstRate = point.trialsPerHour;
+    points.push(point);
+    opts.onLevel?.({ n, caps: report.caps, wallMs: report.wallMs, rows, point });
   }
   return {
     schema: THROUGHPUT_SCHEMA,

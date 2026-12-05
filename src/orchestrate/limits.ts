@@ -3,8 +3,9 @@
  *
  * Every limit is mandatory and host-side. They are parsed once, strictly, from operator
  * config (a file the operator writes, outside every agent-reachable root, or an object the
- * harness builds); unknown fields, missing fields and non-positive or non-integer values are
- * refused, so a typo can never silently leave a limit off. The parsed value is deeply frozen
+ * harness builds); unknown fields, missing fields, non-positive or non-integer values and values
+ * above a field's absolute ceiling (`LIMIT_CEILINGS`) are refused, so a typo can never silently
+ * leave a limit off and no huge value can make one unbounded. The parsed value is deeply frozen
  * and the orchestrator keeps its own copy in a private field: no planner or worker is handed
  * anything that could write it (docs/orchestrate/recursive-orchestration.md, "Security model").
  *
@@ -58,6 +59,30 @@ const FIELDS = [
   "maxTotalSpawns",
 ] as const satisfies readonly (keyof OrchestratorLimits)[];
 
+/**
+ * Absolute ceiling for every limit: the ONE place they are defined. A value above its ceiling
+ * is refused at construction, so no huge value (up to `Number.MAX_SAFE_INTEGER`) can make a
+ * cap effectively unbounded. These are the lead's ruled values (#866, ruling of 2026-11-30;
+ * docs/orchestrate/recursive-orchestration.md, "Limits"). Measured against the frozen v-v1 values
+ * (`docs/product/capability-prereg/v-v1/prereg.json`), the token, cost, price and wall ceilings are
+ * 10x and the four structural ceilings (depth, desktops, spawns per planner, total spawns) are 2x.
+ * `maxWallMs` is 5 h, far below 24 h and below `setTimeout`'s 2^31-1 ms limit, so the wall timer is
+ * always armed with the real budget (a timer overflow is never what ends a run). A real run above
+ * these ceilings needs a lead ruling; real spend above the approved caps needs Tiffany.
+ */
+export const LIMIT_CEILINGS: Readonly<Record<(typeof FIELDS)[number], number>> = Object.freeze({
+  maxTotalTokens: 4_000_000,
+  maxTokensPerWorker: 800_000,
+  maxEstimatedCostMicroUsd: 40_000_000,
+  estimateMicroUsdPerMInputTokens: 20_000_000,
+  estimateMicroUsdPerMOutputTokens: 100_000_000,
+  maxWallMs: 18_000_000,
+  maxDepth: 4,
+  maxConcurrentDesktops: 8,
+  maxSpawnsPerPlanner: 16,
+  maxTotalSpawns: 24,
+});
+
 export class LimitsError extends Error {
   override readonly name = "LimitsError";
 }
@@ -77,6 +102,8 @@ export function parseLimits(raw: unknown): OrchestratorLimits {
     const value = record[field];
     if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 1)
       throw new LimitsError(`limits.${field} must be a positive integer (it is mandatory)`);
+    if (!(value <= LIMIT_CEILINGS[field]))
+      throw new LimitsError(`limits.${field} exceeds its ceiling ${LIMIT_CEILINGS[field]}`);
     out[field] = value;
   }
   const limits = out as unknown as OrchestratorLimits;

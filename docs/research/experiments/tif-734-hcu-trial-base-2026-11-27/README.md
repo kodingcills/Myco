@@ -33,7 +33,9 @@ script instead.)
 
 ## Build attempt 1 (`build/`, `build.log`, `progress.log`): stopped at 5b, no snapshot
 
-`MYCO_TRIAL_BASE_NAME=trial-base-v4 MYCO_TRIAL_BASE_HCU_DIR=<pinned build>`, tree 461525c7.
+`MYCO_TRIAL_BASE_NAME=trial-base-v4 MYCO_TRIAL_BASE_HCU_DIR=<pinned build>`, commit `461525c7`
+(whose tree is `53af7f9f`). `progress.log` and `session.log` (kept as recorded) label `461525c7` a
+"tree"; it is that commit, not a tree (#840).
 
 | step | result |
 |---|---|

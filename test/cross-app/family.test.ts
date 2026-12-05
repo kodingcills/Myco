@@ -27,7 +27,7 @@ import {
   sourceLines,
   stepDir,
 } from "../../src/tasks/cross-app.ts";
-import { tempRoot } from "../gate/helpers.ts";
+import { operatorGate, tempRoot } from "../gate/helpers.ts";
 
 const SPEC = crossAppSpecFor("xa-family-test");
 const TASK = "xa-task";
@@ -60,7 +60,7 @@ function writeTrial(
 }
 
 async function check(root: string, spec: CrossAppSpec = SPEC) {
-  const gate = createGate({
+  const gate = operatorGate({
     tasks: buildRegistry([crossAppTaskEntry(TASK, spec)]),
     reader: fileEvidenceReader(root),
     assignment: { taskId: TASK, runId: RUN },
@@ -380,7 +380,7 @@ describe("corrections are not supported for this family", () => {
     const root = tempRoot();
     writeTrial(root, SPEC, { [`${stepDir(2)}/${SHEET_FILE}`]: sheetAt(SPEC, 1) });
     try {
-      const gate = createGate({
+      const gate = operatorGate({
         tasks: buildRegistry([crossAppTaskEntry(TASK, SPEC)]),
         reader: fileEvidenceReader(root),
         assignment: { taskId: TASK, runId: RUN },

@@ -289,6 +289,15 @@ export const RESET_TRIAL_VM_SCRIPT = "scripts/reset-trial-vm.sh";
 export const TRIAL_SNAPSHOT_PATTERN = /^trial-base-v[1-9][0-9]{0,3}$/;
 
 /**
+ * The trial bases a plan may name (#785 nit 3): exactly the `trial-base-v*` names
+ * `scripts/reset-trial-vm.sh` allowlists (its `case "$SNAPSHOT"` line and its default-name
+ * check). A name the pattern admits but the script would refuse (`trial-base-v9`) is refused
+ * here too, at plan time. `test/pilot/snapshot-binding.test.ts` pins the two lists equal, so a
+ * new base is added to both or the test fails.
+ */
+export const TRIAL_BASES: readonly string[] = ["trial-base-v2", "trial-base-v3", "trial-base-v4"];
+
+/**
  * The default snapshot `reset-trial-vm.sh` restores, read from its one
  * `SNAPSHOT=${1:-${MYCO_TRIAL_SNAPSHOT:-<name>}}` line. Throws unless there is exactly one such
  * line and its default is a trial base, so a reworded script fails here, not silently.
@@ -308,6 +317,10 @@ export function trialSnapshotFromResetScript(script: string): string {
 export function checkTrialSnapshot(name: string): string {
   if (!TRIAL_SNAPSHOT_PATTERN.test(name))
     throw new Error(`trial snapshot ${JSON.stringify(name)} is not a Myco trial base`);
+  if (!TRIAL_BASES.includes(name))
+    throw new Error(
+      `trial snapshot ${JSON.stringify(name)} is not one of the trial bases ${RESET_TRIAL_VM_SCRIPT} allowlists (${TRIAL_BASES.join(", ")})`,
+    );
   return name;
 }
 

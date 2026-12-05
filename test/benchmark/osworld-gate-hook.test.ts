@@ -48,13 +48,24 @@ import { release, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
 
-import { gradeR1ExampleDir, type HarnessStamp } from "../../src/benchmark/upstream/r1-grade.ts";
+import {
+  gradeR1Example,
+  type HarnessStamp,
+  readExampleFiles,
+} from "../../src/benchmark/upstream/r1-grade.ts";
 import { GATE_API_VERSION } from "../../src/gate/api.ts";
 import { GATE_TOOL } from "../../src/gate/mcp-server.ts";
 import { pinnedStamp } from "./upstream-fixture.ts";
 
 const ROOT = resolve(import.meta.dirname, "..", "..");
 const HOOK_DIR = join(ROOT, "src/gate-hooks/osworld");
+/** #1092: the hook's refusals for an arm gate-before-done episode without a capture or root. */
+const CAPTURE_REQUIRED =
+  "arm gate-before-done needs the trial's state capture: the gate decides from the desktop's persisted state, captured on each DONE (#1092)";
+const EVIDENCE_ROOT_REQUIRED =
+  "arm gate-before-done needs exactly one --evidence-root <absolute dir> in the gate server command: the capture writes where the gate reads (#1092)";
+const EVIDENCE_ROOT_NOT_PLAIN =
+  "EVIDENCE_ROOT_NOT_PLAIN: the gate command's --evidence-root has a '.' or '..' segment (#1092)";
 const OSW = process.env.MYCO_UPSTREAM_OSWORLD ?? "";
 const REQUIRED = process.env.MYCO_UPSTREAM_REQUIRED === "1";
 const hasPython = spawnSync("python3", ["--version"]).status === 0;
@@ -74,6 +85,7 @@ type Run = {
     reasonCodes: string[];
     probe?: string;
   }[];
+  captures: { taskId: string; runId: string; seq: number }[];
   feedback: string[];
   suffix: string;
   evaluations: number;
@@ -240,6 +252,21 @@ describe.runIf(hasPython)("OSWorld DONE gate hook (MOCK, fakes only)", () => {
     expect(refuse["gate-before-done"].gateRequests).toHaveLength(2);
   });
 
+  it("#1092: arm gate-before-done captures the trial's state once per DONE, bound to this trial, before each gate call; no other arm captures", () => {
+    for (const arm of Object.keys(accept) as ArmId[])
+      if (arm !== "gate-before-done") expect(accept[arm].captures, arm).toEqual([]);
+    expect(accept["gate-before-done"].captures).toEqual([
+      { taskId: "task-1", runId: "run-1", seq: 1 },
+    ]);
+    expect(refuse["gate-before-done"].captures).toEqual([
+      { taskId: "task-1", runId: "run-1", seq: 1 },
+      { taskId: "task-1", runId: "run-1", seq: 2 },
+    ]);
+    // One capture per gate call: the gate never decides without a capture just before it.
+    const b = report.budgetExhausted as Run;
+    expect(b.captures).toHaveLength(b.decisions.length);
+  });
+
   it("a refused DONE becomes upstream's WAIT; every other action reaches the environment exactly as the agent emitted it", () => {
     const gated = refuse["gate-before-done"].envActions;
     const plain = refuse["no-gate"].envActions;
@@ -318,6 +345,36 @@ describe.runIf(hasPython)("OSWorld DONE gate hook (MOCK, fakes only)", () => {
       noGateWithController: "arm no-gate takes no controller",
       gateArmWithController: "arm gate-before-done takes no controller",
       handleWithoutGetter: "a controller handle needs the provider's address getter",
+      gateArmWithoutCapture: CAPTURE_REQUIRED,
+      gateArmWithUncallableCapture: CAPTURE_REQUIRED,
+      noGateWithCapture: "arm no-gate takes no state capture",
+      wrapGateArmWithoutProfile: CAPTURE_REQUIRED,
+    });
+    // #1092: the capture's evidence root is the trial's own gate command's, exactly one,
+    // absolute; anything else never starts an episode.
+    expect(report.evidenceRoot).toEqual({
+      none: EVIDENCE_ROOT_REQUIRED,
+      noValue: EVIDENCE_ROOT_REQUIRED,
+      relative: EVIDENCE_ROOT_REQUIRED,
+      doubleSlash: EVIDENCE_ROOT_REQUIRED,
+      twice: EVIDENCE_ROOT_REQUIRED,
+      equalsForm: EVIDENCE_ROOT_REQUIRED,
+      // A "." or ".." segment: the gate and the capture could resolve the root differently.
+      dotSegment: EVIDENCE_ROOT_NOT_PLAIN,
+      dotDotSegment: EVIDENCE_ROOT_NOT_PLAIN,
+      trailingDotDot: EVIDENCE_ROOT_NOT_PLAIN,
+    });
+    // The patch hands every arm the same profile source; only gate-before-done binds it, to this
+    // trial, with the evidence root of the gate command as filled in for this trial.
+    expect(report.wrapProfile).toEqual({
+      "no-gate": { bound: [], hasCapture: false, gateArgv: null },
+      "gate-before-done": {
+        bound: [["task-5", "run-5", "/ev/run-5"]],
+        hasCapture: true,
+        gateArgv: ["true", "--evidence-root", "/ev/run-5", "--task", "task-5"],
+      },
+      "self-check": { bound: [], hasCapture: false, gateArgv: null },
+      "self-check-rules": { bound: [], hasCapture: false, gateArgv: null },
     });
     // The runner patch hands every arm the same handle; wrap_agent keeps it for the self-check arms.
     expect(report.wrapController).toEqual({
@@ -344,9 +401,18 @@ describe.runIf(hasPython)("OSWorld DONE gate hook (MOCK, fakes only)", () => {
     expect(added).toContain(
       "controller=MycoControllerHandle(\n+                                env.provider.get_ip_address, env.path_to_vm)),",
     );
+    // #1092: the one other thing the call hands the hook process is the arm (b) capture's
+    // source: the provider's host-side guest file copy (a bound method of the provider, like
+    // the address getter), the image reference and, since #1122, the provider's call to the
+    // desktop's own server on three fixed routes (closing LibreOffice before the copy). Its
+    // object graph is walked in test/benchmark/osworld-profile-capture.test.ts (it reaches
+    // nothing of the environment).
+    expect(added).toContain(
+      "+                            profile=MycoGuestProfile(env.provider.read_guest_file, env.path_to_vm, env.provider.desktop_call),",
+    );
     expect(added).not.toMatch(/lambda|functools|partial|\bdef\b/);
     expect(added).not.toMatch(
-      /\bexample\b(?!_id)|task_config|evaluate|cache_dir|\benv\b(?!\.provider\.get_ip_address\b|\.path_to_vm\b)/,
+      /\bexample\b(?!_id)|task_config|evaluate|cache_dir|\benv\b(?!\.provider\.get_ip_address\b|\.provider\.read_guest_file\b|\.provider\.desktop_call\b|\.path_to_vm\b)/,
     );
     // Round 4: no controller class or object is handed to the hook process at all.
     expect(patch).not.toMatch(/PythonController|controllers\.python/);
@@ -1106,7 +1172,14 @@ describe.runIf(hasPython)("OSWorld DONE gate hook (MOCK, fakes only)", () => {
       serverSaw: { method?: string; params?: { name?: string; arguments?: object } }[];
       unreachable: string;
     };
-    expect(s.argv.slice(1)).toEqual(["--task", "task-9", "--run", "run-9"]);
+    expect(s.argv.slice(1)).toEqual([
+      "--task",
+      "task-9",
+      "--run",
+      "run-9",
+      "--evidence-root",
+      join(work, "evidence"),
+    ]);
     const calls = s.serverSaw.filter((m) => m.method === "tools/call");
     expect(calls).toHaveLength(1);
     expect(calls[0]?.params?.name).toBe(GATE_TOOL);
@@ -1168,6 +1241,13 @@ describe.runIf(hasPython)("OSWorld DONE gate hook (MOCK, fakes only)", () => {
       controllerSource: Record<string, boolean>;
     };
     const stamp: HarnessStamp = pinnedStamp();
+    const gradeR1ExampleDir = (dir: string, taskId: string, s: HarnessStamp) =>
+      gradeR1Example({
+        taskId,
+        stamp: s,
+        files: readExampleFiles(dir),
+        registeredImageDigest: s.imageDigest as string,
+      });
 
     it("ran (MYCO_UPSTREAM_OSWORLD points at a checkout at the pin)", () => {
       expect(report.upstream).toBeDefined();
