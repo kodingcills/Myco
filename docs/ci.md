@@ -28,6 +28,7 @@ nothing is skipped or fails for lack of one.
 | `ci.yml` | `m2 evidence and scorecard` | yes, when the plan says so | no |
 | `ci.yml` | `strict isolation (ubuntu-latest)` | yes | no |
 | `ci.yml` | `benchmark release (bundle alone)` | yes (every PR; not gated by the plan) | no |
+| `ci.yml` | `benchmark site (verified results only)` | yes (every PR; not gated by the plan) | no |
 | `ci.yml` | `viewer verdict budget (…)` | only with the `perf` label | no |
 | `tif-170-race-diagnostics.yml` | `race x1` | only when the PR touches its paths | no |
 | `macos-post-merge.yml` | `myco-agent tests (macos-latest)`, `newcomer path (macos-latest)` | never (pushes to `main` and nightly only) | no |
@@ -70,6 +71,14 @@ nothing is skipped or fails for lack of one.
   no `node_modules`) and runs `sha256sum -c`, the bundled task-set verifier and the bundled
   grader with plain Node; the regraded rows must equal the bundle's expected rows. See
   `docs/benchmark/release.md`.
+- **Benchmark site.** Track G (#667). Builds the static false-completion site twice with
+  `TSX_DISABLE_CACHE=1 scripts/benchmark-site.ts` from a fresh clone of the commit (the build
+  refuses unless the checkout is that commit, byte for byte), requires byte-identical output and
+  checks its `SHA256SUMS`. The
+  build fails on any refused row or pack: a MOCK, simulated, smoke, plumbing, experiment or
+  test-fixture number, a pack that is not digest-pinned or fails the M2 evidence check, a task
+  set not admitted for results, or a leak in the output. With no verified result the page says
+  so and shows no number. No deploy, no upload. See `docs/benchmark/site.md`.
 - **Viewer verdict budget.** A timing gate that is noisy on shared runners, so it runs
   on pushes to `main` and on PRs a maintainer labels `perf`. Only people with triage
   access or above can add labels, and a labelled fork PR still runs under
