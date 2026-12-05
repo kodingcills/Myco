@@ -961,6 +961,13 @@ asked (`test/benchmark/osworld-profile-capture.test.ts`, "#1122").
   cp` of a small file; a hung docker is killed after 120 s, then a harness fault). With
   LibreOffice running, the close and reopen use 30 s and 60 s polling deadlines. A close
   timeout adds at most one controller request for the save-prompt probe.
+- The save-prompt probe is tested only against fakes (#1128 N3 round 2):
+  `test/benchmark/osworld_close_outcome_check.py`, run in CI by
+  `test/benchmark/osworld-profile-capture.test.ts`, sends every call through the provider's
+  `desktop_call`, runs the committed `SAVE_PROMPT_SCRIPT` against fake `pyatspi` trees and
+  checks that failing or ambiguous probes stay `CLOSE_TIMEOUT` with no gate call. Whether the
+  probe sees Impress's real save dialog on a fleet desktop has not been run and stays on the
+  plumbing-rerun checklist.
 - Only arm `gate-before-done` closes and reopens LibreOffice at a DONE. On a task that OSWorld
   grades from a file the agent saved, or from the profile, the flush can differ from the other
   arms (a follow-up for the arms' parity).

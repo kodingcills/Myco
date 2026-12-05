@@ -232,6 +232,17 @@ run_mutant N2b-expired-answer-returned "$F" '        if expired.is_set() or time
             return 0, b""' '        pass' "$TC"
 run_mutant N2c-error-status-body-returned "$F" '        if not 200 <= resp.status < 300:
             return resp.status, b""' '        pass' "$TC"
+# #1128 N3 round 2: the save-prompt probe at the close deadline. $TC runs
+# test/benchmark/osworld_close_outcome_check.py, which drives the probe through the real
+# provider and runs the committed SAVE_PROMPT_SCRIPT against fake pyatspi trees.
+run_mutant N3-B1-probe-failure-is-unsaved "$C" '            except CaptureFault as exc:
+                raise CaptureFault("CLOSE_TIMEOUT") from exc' '            except CaptureFault as exc:
+                return UNSAVED_CLOSE_TIMEOUT' "$TC"
+run_mutant N3-probe-exit-code-ignored "$C" '    return code == 0 and output.strip() == "IMPRESS_SAVE_PROMPT"' '    return output.strip() == "IMPRESS_SAVE_PROMPT"' "$TC"
+run_mutant N3-B2a-probe-any-frame "$F" '    if len(frames) != 1 or not frames[0].name.endswith(" - LibreOffice Impress"):' '    if False:' "$TC"
+run_mutant N3-B2b-probe-modal-unchecked "$F" '        if (state.contains(a.STATE_MODAL) and state.contains(a.STATE_SHOWING)' '        if (state.contains(a.STATE_SHOWING)' "$TC"
+run_mutant N3-B2c-probe-buttons-subset "$F" '                and buttons(window, 6) == {"save", "don'"'"'t save", "cancel"}):' '                and {"save", "don'"'"'t save", "cancel"} <= buttons(window, 6)):' "$TC"
+run_mutant N3-B2d-probe-hidden-buttons-count "$F" '    if node.getRole() == a.ROLE_PUSH_BUTTON and node.getState().contains(a.STATE_SHOWING):' '    if node.getRole() == a.ROLE_PUSH_BUTTON:' "$TC"
 
 after=$(git diff -- src scripts test | sha256sum)
 if [ "$before" != "$after" ]; then

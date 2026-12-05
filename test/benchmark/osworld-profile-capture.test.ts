@@ -707,3 +707,52 @@ describe.runIf(hasPython)(
     });
   },
 );
+
+// #1128 N3, round 2 (B1, B2, N3): the close-deadline decision through the real provider's
+// desktop_call. A probe call that fails or answers ambiguously stays the CLOSE_TIMEOUT harness
+// fault with no gate call; the committed SAVE_PROMPT_SCRIPT itself runs against fake pyatspi
+// trees, and only a single Impress frame with a visible Save / Don't Save / Cancel modal refutes.
+describe.runIf(hasPython)("#1128 N3: the save-prompt probe at the close deadline (fakes)", () => {
+  const run = spawnSync(
+    "python3",
+    ["-I", "-B", join(ROOT, "test/benchmark/osworld_close_outcome_check.py"), "-v"],
+    { encoding: "utf8", timeout: 120_000, env: { PATH: process.env.PATH ?? "/usr/bin:/bin" } },
+  );
+  const passed = (name: string) =>
+    new RegExp(`^${name} \\(__main__\\.CloseOutcome\\.${name}\\) \\.\\.\\. ok$`, "m");
+
+  it.each([
+    [
+      "a probe answer of IMPRESS_SAVE_PROMPT refutes the DONE",
+      "test_unsaved_impress_close_refutes_done",
+    ],
+    [
+      "an ambiguous probe answer (empty, a non-zero exit with the marker, other output) is StateNotCaptured / CLOSE_TIMEOUT, no gate call, no decision",
+      "test_other_close_timeouts_are_harness_faults",
+    ],
+    [
+      "B1: a probe call that fails (provider raises, no answer, HTTP 500, invalid JSON, wrong shape) is StateNotCaptured / CLOSE_TIMEOUT, no gate call, no decision",
+      "test_failed_probe_is_close_timeout_harness_fault",
+    ],
+    [
+      "B2: the embedded probe script confirms a single Impress frame's Save / Don't Save / Cancel modal",
+      "test_embedded_probe_confirms_single_impress_save_prompt",
+    ],
+    [
+      "B2: the embedded probe script runs to the end and prints nothing on every ambiguous tree",
+      "test_embedded_probe_answers_ambiguous_trees_cleanly",
+    ],
+    [
+      "B2: every ambiguous tree (two frames, Writer, not modal, hidden, other buttons, too deep, no bindings) is StateNotCaptured / CLOSE_TIMEOUT, no gate call",
+      "test_embedded_probe_ambiguous_trees_are_harness_faults",
+    ],
+  ])("%s", (_, name) => {
+    expect(run.stderr).toMatch(passed(name));
+  });
+
+  it("the whole check passes: six tests, exit 0", () => {
+    expect(run.stderr).toMatch(/^Ran 6 tests in /m);
+    expect(run.stderr).toMatch(/^OK$/m);
+    expect(run.status, run.stderr).toBe(0);
+  });
+});
