@@ -34,13 +34,14 @@ import {
   episodeSchema,
   episodeSchemaFor,
 } from "../../schemas/episode.ts";
-import { validateSchema } from "../../schemas/validate.ts";
+import { type JsonSchema, validateSchema } from "../../schemas/validate.ts";
 import {
   blobIssues,
+  type CleanIssue,
   type CleanIssueCode,
-  cleanIssues,
   currentHost,
   type HostFacts,
+  stringIssues,
 } from "./clean.ts";
 import type { Episode, EpisodeBlobs } from "./types.ts";
 
@@ -70,10 +71,76 @@ export type EpisodeIssueCode =
   | "BLOB_UNREFERENCED"
   | CleanIssueCode;
 
+/**
+ * One refusal. `message` is fixed text chosen by the rule that failed (a code, and for SCHEMA the
+ * failed keyword): it never quotes a value from the episode or its blobs, so a refusal returned
+ * by the store (`EpisodeStore.write` / `record`) cannot echo an off-list enum value, an unknown
+ * key or a blob's name (#919). `path` is built from schema keys and indexes only: a key the
+ * episode's schema does not name is written as `{unknown}` (`UNKNOWN_KEY_SEGMENT`), and so is
+ * every key below it, so a cleanliness refusal under an unknown key cannot echo it either.
+ */
 export interface EpisodeIssue {
   readonly code: EpisodeIssueCode;
   readonly path: string;
   readonly message: string;
+}
+
+/** The message of a SCHEMA issue: the failed keyword only (`refused: SCHEMA enum`), never the value. */
+export const schemaIssueMessage = (keyword: string): string => `refused: SCHEMA ${keyword}`;
+
+/** The path segment that stands for a key the episode's schema does not name (#919). */
+export const UNKNOWN_KEY_SEGMENT = ".{unknown}";
+
+/** Every schema a node may match: `$ref` resolved (`#/$defs/` only), `anyOf`/`oneOf` branches. */
+function branchesOf(nodes: readonly JsonSchema[], root: JsonSchema): JsonSchema[] {
+  const out: JsonSchema[] = [];
+  const visit = (n: JsonSchema, depth: number): void => {
+    if (depth > 32) return;
+    if (n.$ref !== undefined) {
+      const name = n.$ref.startsWith("#/$defs/") ? n.$ref.slice("#/$defs/".length) : undefined;
+      const resolved = name === undefined ? undefined : root.$defs?.[name];
+      if (resolved !== undefined) visit(resolved, depth + 1);
+      return;
+    }
+    out.push(n);
+    for (const b of [...(n.anyOf ?? []), ...(n.oneOf ?? [])]) visit(b, depth + 1);
+  };
+  for (const n of nodes) visit(n, 0);
+  return out;
+}
+
+/**
+ * `cleanIssues` with schema-only paths (#919 D1): the same strings and keys are scanned, but a
+ * key no schema branch names becomes `UNKNOWN_KEY_SEGMENT` (and every key under it, which has no
+ * schema), so the returned `path` never carries a key the episode chose.
+ */
+function schemaPathCleanIssues(value: unknown, schema: JsonSchema, host: HostFacts): CleanIssue[] {
+  const issues: CleanIssue[] = [];
+  const walk = (node: unknown, path: string, nodes: readonly JsonSchema[]): void => {
+    if (typeof node === "string") {
+      for (const code of stringIssues(node, host)) issues.push({ code, path });
+    } else if (Array.isArray(node)) {
+      const items = branchesOf(nodes, schema).flatMap((n) => (n.items ? [n.items] : []));
+      for (const [i, item] of node.entries()) walk(item, `${path}[${i}]`, items);
+    } else if (node !== null && typeof node === "object") {
+      const branches = branchesOf(nodes, schema);
+      for (const [key, child] of Object.entries(node)) {
+        for (const code of stringIssues(key, host)) issues.push({ code, path: `${path}{key}` });
+        const children = branches.flatMap((n) =>
+          n.properties !== undefined && Object.hasOwn(n.properties, key)
+            ? [n.properties[key] as JsonSchema]
+            : [],
+        );
+        walk(
+          child,
+          children.length > 0 ? `${path}.${key}` : `${path}${UNKNOWN_KEY_SEGMENT}`,
+          children,
+        );
+      }
+    }
+  };
+  walk(value, "$", [schema]);
+  return issues;
 }
 
 /** JSON with object keys sorted and `undefined` dropped (the hash input and the file bytes). */
@@ -117,6 +184,10 @@ const POLICY_NO_RULE_CODES: ReadonlySet<string> = new Set([
  *  - each entry is one the guard can write: `allow` exactly with `POLICY_ALLOWED` and no policy
  *    id; a rule's code with that rule's opaque id; the no-rule fail-closed codes as a deny with
  *    no id; an unparseable config as a deny with its id.
+ * No rule joins an entry's `actionSeq` to an action's `seq` (#919): `actionSeq` numbers the
+ * guard's decisions, `seq` the recorder's actions, and neither determines the other (a denied
+ * call is a decision with no action; `observe`, `wait` and `gate-check` are actions with no
+ * decision). docs/data/episode-format.md says why.
  */
 function policyIssues(
   ep: Episode,
@@ -134,7 +205,7 @@ function policyIssues(
   const tally = { allow: 0, deny: 0, requireApproval: 0 };
   for (const [i, e] of p.entries.entries()) {
     const where = `${at}.entries[${i}]`;
-    if (e.actionSeq !== i + 1) bad("POLICY", where, `actionSeq ${e.actionSeq}, expected ${i + 1}`);
+    if (e.actionSeq !== i + 1) bad("POLICY", where, "entries are numbered 1..n in order");
     if (e.decision === "allow") tally.allow += 1;
     else if (e.decision === "deny") tally.deny += 1;
     else tally.requireApproval += 1;
@@ -175,17 +246,20 @@ export function validateEpisode(
     typeof value === "object" && value !== null && !Array.isArray(value)
       ? (value as { schema?: unknown }).schema
       : undefined;
-  const schemaIssues = validateSchema(value, episodeSchemaFor(version) ?? episodeSchema);
-  const clean = cleanIssues(value, host).map(
+  const schema = episodeSchemaFor(version) ?? episodeSchema;
+  const schemaIssues = validateSchema(value, schema);
+  const clean = schemaPathCleanIssues(value, schema, host).map(
     (i): EpisodeIssue => ({ code: i.code, path: i.path, message: `refused: ${i.code}` }),
   );
   if (schemaIssues.length > 0) {
     return [
       ...schemaIssues.map(
+        // The validator's own message can quote the value (`value "x" is not one of …`) or an
+        // unknown key, so only its keyword is kept (#919).
         (s): EpisodeIssue => ({
           code: "SCHEMA",
           path: s.path,
-          message: `${s.keyword}: ${s.message}`,
+          message: schemaIssueMessage(s.keyword),
         }),
       ),
       ...clean,
@@ -203,10 +277,11 @@ export function validateEpisode(
 
   // SEQ
   ep.actions.items.forEach((a, i) => {
-    if (a.seq !== i) bad("SEQ", `$.actions.items[${i}]`, `seq ${a.seq}, expected ${i}`);
+    if (a.seq !== i) bad("SEQ", `$.actions.items[${i}]`, "actions are numbered 0..n-1 in order");
   });
   ep.observations.items.forEach((o, i) => {
-    if (o.seq !== i) bad("SEQ", `$.observations.items[${i}]`, `seq ${o.seq}, expected ${i}`);
+    if (o.seq !== i)
+      bad("SEQ", `$.observations.items[${i}]`, "observations are numbered 0..n-1 in order");
     if (o.afterAction !== null && o.afterAction >= ep.actions.items.length)
       bad("SEQ", `$.observations.items[${i}]`, "follows an action that does not exist");
   });
@@ -231,10 +306,10 @@ export function validateEpisode(
     );
   if (ep.outcome === "verified" || ep.outcome === "refuted" || ep.outcome === "uncertain") {
     if (ep.gate === null || ep.gate.verdict !== ep.outcome)
-      bad("OUTCOME", "$.gate", `outcome ${ep.outcome} needs the gate's ${ep.outcome} verdict`);
+      bad("OUTCOME", "$.gate", "a decided outcome needs the gate's verdict of the same name");
   }
   if ((ep.outcome === "launch-refused" || ep.outcome === "unregistrable") && ep.gate !== null)
-    bad("OUTCOME", "$.gate", `${ep.outcome} has no gate decision`);
+    bad("OUTCOME", "$.gate", "launch-refused and unregistrable have no gate decision");
   if (ep.gate !== null && ep.gate.accepted !== (ep.gate.verdict === "verified"))
     bad("OUTCOME", "$.gate.accepted", "accepted is true exactly when the verdict is verified");
 
@@ -293,7 +368,7 @@ export function validateEpisode(
   // SIMULATED
   if (!ep.simulated) {
     if (ep.provenance.source !== "gated-trial")
-      bad("SIMULATED", "$.simulated", `a ${ep.provenance.source} episode is always simulated`);
+      bad("SIMULATED", "$.simulated", "an episode not from a gated trial is always simulated");
     if (ep.harness.plannerModelId === null || !REAL_PLANNERS.has(ep.harness.plannerModelId))
       bad("SIMULATED", "$.simulated", "a real episode needs a Claude model planner id");
   }
@@ -319,16 +394,17 @@ export function validateEpisode(
       const bytes = options.blobs?.get(o.file);
       const at = `$.observations.items[${i}]`;
       if (bytes === undefined) {
-        bad("BLOB_MISSING", at, `${o.file} is missing`);
+        bad("BLOB_MISSING", at, "the observation's file is missing");
         continue;
       }
       if (sha256Hex(bytes) !== o.sha256 || bytes.length !== o.bytes || !o.file.includes(o.sha256))
-        bad("BLOB_HASH", at, `${o.file} does not hash to its name and size`);
+        bad("BLOB_HASH", at, "the observation's file does not hash to its name and size");
       for (const code of blobIssues(bytes, o.kind === "screenshot" ? "png" : "text", host))
         bad(code, at, `refused blob: ${code}`);
     }
+    // The name is the caller's map key, never checked against a grammar: not quoted (#919).
     for (const file of options.blobs.keys())
-      if (!referenced.has(file)) bad("BLOB_UNREFERENCED", "$", `${file} is not referenced`);
+      if (!referenced.has(file)) bad("BLOB_UNREFERENCED", "$", "a blob no observation references");
   }
   return issues;
 }

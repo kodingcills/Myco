@@ -312,9 +312,130 @@ describe("the field table covers every string path of the mirrored episode", () 
     };
     visit(everything(), "$");
     visit({ ...everything(), groundTruth: { source: "none", reason: "harness-fault" } }, "$");
+    // `myco.episode/2` (#919): track O's log, every string of it.
+    visit(everythingV2(), "$");
     expect([...seen].filter((p) => EPISODE_FIELD_TREATMENT[p] === undefined)).toEqual([]);
     expect(Object.keys(EPISODE_FIELD_TREATMENT).filter((p) => !seen.has(p))).toEqual([]);
     expect(openEpisodeStrings(closeEpisode(everything()))).toEqual([]);
+    expect(openEpisodeStrings(closeEpisode(everythingV2()))).toEqual([]);
+  });
+
+  /** `everything()` as a `myco.episode/2`, with a log holding every entry string. */
+  function everythingV2(): Episode {
+    const base = everything();
+    return {
+      ...base,
+      schema: "myco.episode/2",
+      harness: {
+        ...base.harness,
+        flags: { ...base.harness.flags, policy: true },
+        policy: {
+          schema: "myco.policy.log/1",
+          configSha256: "a".repeat(64),
+          truncated: false,
+          decisions: { allow: 1, deny: 1, requireApproval: 0 },
+          entries: [
+            {
+              actionSeq: 1,
+              actuator: "linux-actuator.act",
+              policyId: null,
+              decision: "allow",
+              code: "POLICY_ALLOWED",
+            },
+            {
+              actionSeq: 2,
+              actuator: "desktop-transport.act",
+              policyId: "pol-0123456789ab",
+              decision: "deny",
+              code: "POLICY_WRITE_OUTSIDE_SCOPE",
+            },
+          ],
+        },
+      },
+    } as Episode;
+  }
+
+  it("a v2 log value off its closed vocabulary refuses the export by path, never by value (#919)", () => {
+    const base = everythingV2();
+    const policy = base.harness.policy!;
+    const planted = ["Users", "/", "QzPLANTEDpol"].join("");
+    const cases: Array<[string, Episode]> = [
+      [
+        "$.harness.policy.entries[].actuator",
+        {
+          ...base,
+          harness: {
+            ...base.harness,
+            policy: {
+              ...policy,
+              entries: [{ ...policy.entries[0]!, actuator: planted as never }, policy.entries[1]!],
+            },
+          },
+        },
+      ],
+      [
+        "$.harness.policy.entries[].policyId",
+        {
+          ...base,
+          harness: {
+            ...base.harness,
+            policy: {
+              ...policy,
+              entries: [policy.entries[0]!, { ...policy.entries[1]!, policyId: planted }],
+            },
+          },
+        },
+      ],
+      [
+        "$.harness.policy.configSha256",
+        { ...base, harness: { ...base.harness, policy: { ...policy, configSha256: planted } } },
+      ],
+      // Round 2 (V15, V18): every other string of the log is closed too.
+      [
+        "$.harness.policy.entries[].decision",
+        {
+          ...base,
+          harness: {
+            ...base.harness,
+            policy: {
+              ...policy,
+              entries: [policy.entries[0]!, { ...policy.entries[1]!, decision: planted as never }],
+            },
+          },
+        },
+      ],
+      [
+        "$.harness.policy.entries[].code",
+        {
+          ...base,
+          harness: {
+            ...base.harness,
+            policy: {
+              ...policy,
+              entries: [{ ...policy.entries[0]!, code: planted as never }, policy.entries[1]!],
+            },
+          },
+        },
+      ],
+      [
+        "$.harness.policy.schema",
+        {
+          ...base,
+          harness: { ...base.harness, policy: { ...policy, schema: planted as never } },
+        },
+      ],
+    ];
+    for (const [path, ep] of cases) {
+      let message = "";
+      try {
+        closeEpisode(ep);
+      } catch (e) {
+        message = (e as Error).message;
+      }
+      expect(message, path).toBe(
+        `${path} is not a closed value and is not a field the export may hash`,
+      );
+    }
   });
 
   it("openEpisodeStrings flags plain text, an open id and an off-grammar closed value, by path", () => {

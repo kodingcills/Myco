@@ -6,7 +6,8 @@
  * A proof bundle (`myco.proof.bundle/1`) is ONE self-contained JSON file:
  *  - `run`: the run and task ids, the arm, whether it was simulated (a simulated bundle is
  *    never evidence; the verifier and the report say so), and `episode`: a reference (id +
- *    digest) to the attempt's canonical `myco.episode/1` record (#542), or null for a run
+ *    digest) to the attempt's canonical `myco.episode/1` or `myco.episode/2` record (#542,
+ *    #600; the reference names the episode's own version, #919), or null for a run
  *    written before episodes exist. The bundle is a CONTAINER over the episode, not a
  *    competing per-attempt record: with the episode at hand the verifier recomputes its id
  *    and digest and refuses any `run` field that disagrees with it (`episode-ref.ts`);
@@ -70,7 +71,7 @@ import {
   textDigest,
   textRef,
 } from "./closed.ts";
-import { EPISODE_SCHEMA, type EpisodeRef, projectEpisode } from "./episode-ref.ts";
+import { EPISODE_SCHEMAS, type EpisodeRef, projectEpisode } from "./episode-ref.ts";
 import {
   guardWithHost,
   type IdentityClass,
@@ -341,7 +342,12 @@ export const BUNDLE_SCHEMA: JsonSchema = {
               type: "object",
               additionalProperties: false,
               required: ["schema", "episodeId", "sha256"],
-              properties: { schema: { const: EPISODE_SCHEMA }, episodeId: HEX, sha256: HEX },
+              properties: {
+                // The episode's own version (#919): `myco.episode/1` or `myco.episode/2`.
+                schema: { type: "string", enum: [...EPISODE_SCHEMAS] },
+                episodeId: HEX,
+                sha256: HEX,
+              },
             },
           ],
         },
@@ -1213,6 +1219,9 @@ function verifyWithGuard(
         const p = projected.projection;
         if (p.ref.episodeId !== ref.episodeId || p.ref.sha256 !== ref.sha256)
           fail("PROOF_EPISODE", "the episode's id or digest differs from the bundle's reference");
+        // The reference names the episode's own version (#919), never another one.
+        if (p.ref.schema !== ref.schema)
+          fail("PROOF_EPISODE", "the episode's version differs from the bundle's reference");
         if (!sameId(p.runId, bundle.run.runId))
           fail("PROOF_EPISODE", "run.runId differs from the episode");
         if (!sameId(p.taskId, bundle.run.taskId))

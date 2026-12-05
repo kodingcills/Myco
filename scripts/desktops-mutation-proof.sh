@@ -46,7 +46,8 @@
 #   e20b: the interim episode writer copies the ground truth wholesale (grader prose exported).
 #   e21: a second claim line is accepted (transcript not fail-closed).
 #   n1: an episode whose gate record differs from the raw gate result is accepted.
-#   n2: episodes are not checked against the closed myco.episode/1 schema (smuggled fields pass).
+#   n2: episodes are not checked against their closed episode schema (smuggled fields pass).
+#   n2b: every episode is checked against the v1 mirror, not its own version's (#919: v2 refused).
 #   n3: the episode content id is not checked.
 #   n4: screenshot / non-persisted blob observations are accepted (U carries one CSV only).
 #   n5: an episode whose outcome differs from its gate verdict is accepted.
@@ -184,7 +185,8 @@ M = {
   "e20b": [(P, '    groundTruth:\n      d.groundTruth.source === "independent-grader"', '    groundTruth: d.groundTruth,\n    _unused:\n      d.groundTruth.source === "independent-grader"')],
   "e21": [(T, 'if (claim !== null || typeof body.done', 'if (typeof body.done')],
   "n1": [(E, '    ep.gate.verdict !== gate.verdict ||\n    ep.gate.accepted !== gate.accepted ||\n    !sameCodes(ep.gate.reasonCodes, gate.reasonCodes)\n', '    false\n')],
-  "n2": [(E, 'const issues = validateSchema(ep, episodeMirrorSchema);', 'const issues: Array<{ path: string; keyword: string }> = [];')],
+  "n2": [(E, 'const issues = validateSchema(ep, episodeMirrorSchemaFor(version) ?? episodeMirrorSchema);', 'const issues: Array<{ path: string; keyword: string }> = [];')],
+  "n2b": [(E, 'const issues = validateSchema(ep, episodeMirrorSchemaFor(version) ?? episodeMirrorSchema);', 'const issues = validateSchema(ep, episodeMirrorSchema);')],
   "n3": [(E, 'if (episodeIdOf(e) !== e.episodeId) return', 'if (false) return')],
   "n4": [(E, '      o.kind !== "state" ||\n      o.label !== "persisted" ||\n      o.mediaType !== "text/csv" ||\n', '      false ||\n')],
   "r1": [(P, '        ...(d.persisted === null ? [] : [persistedObservation({ ...d, persisted: d.persisted })]),\n', '')],
@@ -258,7 +260,7 @@ EOF
 
 MUTANTS=(d1 d2 d3 d4 d5 d6 d7 d8 d9 d10 d11 d12 d13 d14 f1 f2 f3 f4
   e1 e2 e2b e2c e3 e4 e5 e6 e7 e8 e9 e10 e11 e17 e18 e19 e20 e20b e21
-  n1 n2 n3 n4 n5 n6 n7 s1 s2 s3 s4 s5 t1 t2
+  n1 n2 n2b n3 n4 n5 n6 n7 s1 s2 s3 s4 s5 t1 t2
   r1 r2 r3 r4 r5 r6 r7 r8 r9 r10 r11 r12 r13 r14 r15 r16 r17 r18 r19
   e12 e13 e14 e15 e16 h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11 h12 h13 h14 h15 h16 h17 h18
   h19 h20 h21 h22 h23 h24 h25 h26 h27 h28)

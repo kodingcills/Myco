@@ -1,8 +1,9 @@
 /**
  * Track Q (replayable proof): the bundle's reference to the canonical per-attempt record.
  *
- * `myco.episode/1` (data capture, #542, specified in capability spec part 2 #538 §3) is the
- * ONE canonical record of an attempt. A proof bundle does not define a competing one: it is
+ * `myco.episode/1` (data capture, #542, specified in capability spec part 2 #538 §3), and its
+ * successor `myco.episode/2` (#600: v1 plus track O's host decision log; referenced since #919),
+ * is the ONE canonical record of an attempt. A proof bundle does not define a competing one: it is
  * a tamper-evident CONTAINER over an attempt that references the attempt's episode by id
  * and digest (`run.episode`), projects a few of its fields (`run.runId`, `taskId`, `arm`,
  * `simulated`), and carries only Q's own extra fields (the hash chain, evidence digests,
@@ -30,10 +31,22 @@ import {
 import { sha256Hex } from "./ledger.ts";
 
 export const EPISODE_SCHEMA = "myco.episode/1" as const;
+/** `myco.episode/2` (#600): v1 plus track O's host decision log. A bundle references it (#919). */
+export const EPISODE_SCHEMA_V2 = "myco.episode/2" as const;
+/**
+ * The episode versions a bundle may reference, oldest first. A reference names the episode's
+ * own version. Q reads only `EPISODE_FIELDS_USED`, which v2 leaves unchanged; v2's log is in the
+ * episode and is covered by its digest, never projected into the bundle.
+ */
+export const EPISODE_SCHEMAS = [EPISODE_SCHEMA, EPISODE_SCHEMA_V2] as const;
+export type EpisodeSchemaId = (typeof EPISODE_SCHEMAS)[number];
 
-/** The closed refusal for a valid episode of a version a bundle cannot reference (#600). */
+/**
+ * The closed refusal for an episode `validateEpisode` accepts at a version this list does not
+ * name (a version added to `src/episode` before Q mirrors it is refused, never referenced).
+ */
 export const EPISODE_VERSION_UNSUPPORTED =
-  "the episode is not a myco.episode/1: a bundle references myco.episode/1 only" as const;
+  "the episode's version is not one a bundle references (myco.episode/1, myco.episode/2)" as const;
 
 /** The episode fields Q reads, as JSON paths. Changing this list is a reviewed change. */
 export const EPISODE_FIELDS_USED = [
@@ -51,7 +64,8 @@ export const EPISODE_FIELDS_USED = [
 
 /** What a bundle carries: the reference, never the episode itself. */
 export interface EpisodeRef {
-  readonly schema: typeof EPISODE_SCHEMA;
+  /** The referenced episode's own version. */
+  readonly schema: EpisodeSchemaId;
   readonly episodeId: string;
   /**
    * sha256 of the episode's canonical JSON, WITHOUT the trailing newline #542's store appends
@@ -82,7 +96,7 @@ export { episodeIdOf };
 /** The closed message a refused episode is reported with: #542's issue codes, sorted, unique. */
 export function episodeRefusal(codes: readonly EpisodeIssueCode[]): string {
   const unique = [...new Set(codes)].sort();
-  return `the episode is not a valid myco.episode/1 (#542 validateEpisode: ${unique.join(", ")})`;
+  return `the episode is not a valid myco.episode/1 or myco.episode/2 (#542 validateEpisode: ${unique.join(", ")})`;
 }
 
 /**
@@ -95,14 +109,15 @@ export function projectEpisode(
   const issues = validateEpisode(value);
   if (issues.length > 0) return { ok: false, errors: [episodeRefusal(issues.map((i) => i.code))] };
   const ep = value as Episode;
-  // A bundle's reference names `myco.episode/1` (its schema is a const). A valid newer episode
-  // (#600's `myco.episode/2`) is refused by its version, never referenced as v1.
-  if (ep.schema !== EPISODE_SCHEMA) return { ok: false, errors: [EPISODE_VERSION_UNSUPPORTED] };
+  // The reference names the episode's own version (#919): v1 or v2. Any other version is
+  // refused by its version, never referenced as one it is not.
+  const schema = EPISODE_SCHEMAS.find((s) => s === ep.schema);
+  if (schema === undefined) return { ok: false, errors: [EPISODE_VERSION_UNSUPPORTED] };
   return {
     ok: true,
     projection: {
       ref: {
-        schema: EPISODE_SCHEMA,
+        schema,
         episodeId: ep.episodeId,
         sha256: sha256Hex(canonicalJson(ep)),
       },

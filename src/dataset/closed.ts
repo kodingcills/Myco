@@ -19,7 +19,7 @@
  *
  * Self-contained on purpose: `src/dataset` may not import `src/episode` or `src/gate`
  * (test/desktops/import-boundary.test.ts), so the table is kept here, over the mirrored
- * `myco.episode/1` (`./episode.ts`), and `test/dataset/allowlist.test.ts` checks it covers every
+ * `myco.episode/1` and `myco.episode/2` (`./episode.ts`), and `test/dataset/allowlist.test.ts` checks it covers every
  * string path of every variant. The leak scan stays: it runs on the raw episodes (a planted
  * marker or a secret still refuses the export, as a signal that a leak path exists) and on
  * every closed output, as a backstop. Digests are sha256 under a domain tag, unsalted: equal
@@ -40,12 +40,19 @@ import {
   EPISODE_FAULT_CLASSES,
   EPISODE_NO_GRADE_REASONS,
   EPISODE_OUTCOMES,
+  EPISODE_POLICY_ACTUATORS,
+  EPISODE_POLICY_CODES,
+  EPISODE_POLICY_DECISIONS,
+  EPISODE_POLICY_ID_PATTERN,
+  EPISODE_POLICY_LOG_SCHEMA,
   EPISODE_SCHEMA,
+  EPISODE_SCHEMA_V2,
   EPISODE_SOURCES,
   EPISODE_WRITER,
   type Episode,
   episodeIdOf,
   episodeMirrorSchema,
+  episodeMirrorSchemaV2,
 } from "./episode.ts";
 
 export const CLOSED_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
@@ -131,7 +138,7 @@ const timestamp = closed(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?Z$/)
 
 /** Every string path of a mirrored episode (`[]` = any index), and its treatment. */
 export const EPISODE_FIELD_TREATMENT: Readonly<Record<string, Treatment>> = {
-  "$.schema": oneOf(EPISODE_SCHEMA),
+  "$.schema": oneOf(EPISODE_SCHEMA, EPISODE_SCHEMA_V2),
   "$.episodeId": digest,
   "$.outcome": oneOf(...EPISODE_OUTCOMES),
   "$.task.id": id,
@@ -192,6 +199,20 @@ export const EPISODE_FIELD_TREATMENT: Readonly<Record<string, Treatment>> = {
   "$.harness.cost.basis": oneOf(EPISODE_COST_BASIS),
   "$.harness.fault.class": oneOf(...EPISODE_FAULT_CLASSES),
   "$.harness.fault.code": closed(/^[A-Z0-9_]{1,64}$/),
+  // Track O's decision log (`myco.episode/2`, #919; the episode export's treatment, #600): closed
+  // values only, never free text, so a value off its vocabulary refuses the export by path. The
+  // opaque policy id is hex from a digest of the host config: exempt from the identity check,
+  // like a digest.
+  "$.harness.policy.schema": oneOf(EPISODE_POLICY_LOG_SCHEMA),
+  "$.harness.policy.configSha256": digest,
+  "$.harness.policy.entries[].actuator": oneOf(...EPISODE_POLICY_ACTUATORS),
+  "$.harness.policy.entries[].policyId": {
+    kind: "closed",
+    grammar: new RegExp(EPISODE_POLICY_ID_PATTERN),
+    exempt: true,
+  },
+  "$.harness.policy.entries[].decision": oneOf(...EPISODE_POLICY_DECISIONS),
+  "$.harness.policy.entries[].code": oneOf(...EPISODE_POLICY_CODES),
   "$.provenance.source": oneOf(...EPISODE_SOURCES),
   "$.provenance.runId": id,
   "$.provenance.trialKey": id,
@@ -470,9 +491,14 @@ function stringLeaves(value: unknown, joined: readonly JoinedIdentity[] = []): L
  * JSON schemas name (templated, `[]` for an array item), taken from the SCHEMAS, as the manifest's
  * are. Not from the field tables: those list string fields only, so the key of a number, boolean
  * or object field (`$.harness.cost.outputTokens`, `$.desktop.networkEnforced`) was checked as
- * input and a clean export was refused for a configured name inside it.
+ * input and a clean export was refused for a configured name inside it. Both episode versions'
+ * mirrors (#919 round 2, D3): built from v1 alone, every `harness.policy` key of a v2 episode
+ * was checked as input, so a configured name such as `act` or `deny` refused a clean v2 export.
  */
-export const EPISODE_SCHEMA_KEYS: ReadonlySet<string> = schemaKeyPaths(episodeMirrorSchema);
+export const EPISODE_SCHEMA_KEYS: ReadonlySet<string> = new Set([
+  ...schemaKeyPaths(episodeMirrorSchema),
+  ...schemaKeyPaths(episodeMirrorSchemaV2),
+]);
 export const RECORD_SCHEMA_KEYS: ReadonlySet<string> = schemaKeyPaths(datasetRecordSchema);
 /** The same key paths, one segment per key (`keyTemplate`), as a key is matched (#927). */
 export const EPISODE_SCHEMA_KEY_TEMPLATES: ReadonlySet<string> =
