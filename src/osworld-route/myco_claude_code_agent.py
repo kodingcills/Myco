@@ -85,6 +85,7 @@ import os
 import queue
 import re
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -114,6 +115,9 @@ CLAUDE_EXECUTABLE_NAME = "claude"
 # What Claude Code's init line reports for the subscription login (no API key in play).
 SUBSCRIPTION_KEY_SOURCE = "none"
 INIT_GRACE_S = 10
+# The OSWorld parent gives workers one second before SIGKILL.
+SESSION_TERM_GRACE_S = 0.25
+SESSION_KILL_WAIT_S = 0.25
 RELAY_FAULT = re.compile(r"SHIM_ERROR (%s)\b" % "|".join(RELAY_FAULT_CODES))
 SHIM_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "myco_osworld_shim.py")
 ALLOWED_TOOLS = tuple("mcp__%s__%s" % (SERVER_NAME, t) for t in TOOL_NAMES)
@@ -443,14 +447,33 @@ class Session:
         self.init_seen = False
         self.pending = None
         self.stderr = open(stderr_path, "wb")
+        self._starting = True
+        self._shutdown = None
+        self._previous_handlers = {}
         try:
+            if threading.current_thread() is threading.main_thread():
+                for sig in (signal.SIGTERM, signal.SIGINT):
+                    self._previous_handlers[sig] = signal.signal(sig, self._on_shutdown)
             self.proc = popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                               stderr=self.stderr, env=env, cwd=cwd, start_new_session=True)
         except OSError as exc:
             self.close()
             raise HarnessFault("CLAUDE_NOT_STARTED") from exc
+        except BaseException:
+            self.close()
+            raise
+        self._starting = False
+        if self._shutdown is not None:
+            self.close()
         threading.Thread(target=self._read, daemon=True).start()
         threading.Thread(target=self._accept, daemon=True).start()
+
+    def _on_shutdown(self, signum, frame):
+        # A signal during Popen must wait until the new session's PID is available.
+        if self._shutdown is None:
+            self._shutdown = signum, frame
+        if not self._starting:
+            self.close()
 
     def _read(self):
         uses = {}
@@ -524,30 +547,57 @@ class Session:
         except queue.Empty:
             return ("timeout", None)
 
-    def close(self):
-        self.closed = True
-        if self.pending is not None:
-            self.reply(self.pending, code_result("EPISODE_ENDED"))
-            self.pending = None
+    @staticmethod
+    def _stop_process_group(proc):
+        # start_new_session makes the child's PID its process group ID. The group
+        # can still contain the shim even after its leader exits.
         try:
-            self.listener.close()
-        except OSError:
+            os.killpg(proc.pid, signal.SIGTERM)
+            deadline = time.monotonic() + SESSION_TERM_GRACE_S
+            while time.monotonic() < deadline:
+                proc.poll()
+                os.killpg(proc.pid, 0)
+                time.sleep(0.01)
+            os.killpg(proc.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            # macOS can report EPERM when only zombies remain in the group.
             pass
-        proc = getattr(self, "proc", None)
-        if proc is not None and proc.poll() is None:
-            proc.terminate()
+        proc.wait(timeout=SESSION_KILL_WAIT_S)
+
+    def close(self):
+        if self.closed:
+            return
+        self.closed = True
+        try:
+            proc = getattr(self, "proc", None)
+            if proc is not None:
+                self._stop_process_group(proc)
+            if self.pending is not None:
+                self.reply(self.pending, code_result("EPISODE_ENDED"))
+                self.pending = None
             try:
-                proc.wait(5)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-                proc.wait(5)
-        if proc is not None and proc.stdin:
-            try:
-                proc.stdin.close()
+                self.listener.close()
             except OSError:
                 pass
-        self.stderr.close()
-        shutil.rmtree(os.path.dirname(self.relay_path), ignore_errors=True)
+            if proc is not None and proc.stdin:
+                try:
+                    proc.stdin.close()
+                except (OSError, RuntimeError):
+                    pass  # A signal may have interrupted a buffered write.
+            self.stderr.close()
+        finally:
+            shutil.rmtree(os.path.dirname(self.relay_path), ignore_errors=True)
+            for sig, previous in self._previous_handlers.items():
+                signal.signal(sig, previous)
+            if self._shutdown is not None:
+                signum, frame = self._shutdown
+                previous = self._previous_handlers[signum]
+                self._shutdown = None
+                if callable(previous):
+                    previous(signum, frame)
+                elif previous == signal.SIG_DFL:
+                    signal.raise_signal(signum)
+                raise SystemExit(128 + signum)
 
 
 class ClaudeCodeAgent:
@@ -639,7 +689,10 @@ class ClaudeCodeAgent:
             return self._predict(instruction, obs)
         except HarnessFault as fault:
             self._record({"event": "harness-fault", "code": str(fault)})
-            self._end_session()
+            try:
+                self._end_session()
+            except (OSError, subprocess.TimeoutExpired) as cleanup_error:
+                raise fault from cleanup_error
             raise
 
     def close(self):
