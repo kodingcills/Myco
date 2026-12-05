@@ -714,7 +714,7 @@ run_mutant PD4b-grader-accepts-stamp-without-route-digest "$R" '  if (typeof s.r
 run_mutant PD5-launcher-stages-module-off-pin "$L" 'if (sha256Hex(bytes) !== pin.sha256) throw new LaunchError(`MODULE_NOT_AT_PIN:${name}`);' '' "$TL" "#1103: refuses an extra module"
 run_mutant PD6-launcher-stages-unpinned-module "$L" '    const pin = Object.hasOwn(ROUTE_MODULES, name) ? ROUTE_MODULES[name] : undefined;' '    const pin = ROUTE_MODULES[name] ?? { sha256: sha256Hex(bytes) };' "$TL" "#1103: refuses an extra module"
 run_mutant PD7-grade-ignores-route-file "$R" 'const before = [...ledger.codes, ...imports, ...route];' 'const before = [...ledger.codes, ...imports];' "$TL" "F3: refuses a run whose route file"
-run_mutant PD8-route-module-pin-wrong "src/benchmark/upstream/pins.ts" '"68d30f9f233b8b9f3e1d022bb04ec3f06b5bc9f9dbb52e9a92463431a4003177"' '"08d30f9f233b8b9f3e1d022bb04ec3f06b5bc9f9dbb52e9a92463431a4003177"' "$TG" "pinned by SHA-256"
+run_mutant PD8-route-module-pin-wrong "src/benchmark/upstream/pins.ts" '"88144afe0f134fd2bf18a8e89118e0d4602203af09a9c19d338c705a80648806"' '"08144afe0f134fd2bf18a8e89118e0d4602203af09a9c19d338c705a80648806"' "$TG" "pinned by SHA-256"
 # The DONE hook is pinned by digest only (pins.ts OSWORLD_DONE_HOOK_SHA256, r1-grade.ts
 # DONE_HOOK), so nothing under src/benchmark/upstream names a gate module: exactly one further
 # myco_*.py module, at that digest, in the launcher and in the grader.
@@ -726,7 +726,7 @@ run_mutant PD9b-launcher-stages-a-second-further-module "$L" '      if (hookStag
 run_mutant PD9c-grader-accepts-hook-off-pin "$R" '  else if (staged[hook] !== DONE_HOOK.sha256) out.push(`IMPORT_STAGED_MODIFIED:${DONE_HOOK.label}`);' '' "$TL" "digest-only pin"
 run_mutant PD9d-grader-takes-any-further-module-for-hook "$R" 'const hook = further.find((name) => staged[name] === DONE_HOOK.sha256) ?? offPin;' 'const hook = further[0];' "$TL" "digest-only pin"
 run_mutant PD9e-grader-accepts-a-second-further-module "$R" '    if (name === hook) continue;' '    if (further.includes(name)) continue;' "$TL" "digest-only pin"
-run_mutant PD9f-hook-pin-wrong "src/benchmark/upstream/pins.ts" '"fa50f4c0be330a92c2f545463799de19c0c7b119cc8c18c6b6c7def438b47c8d"' '"0a50f4c0be330a92c2f545463799de19c0c7b119cc8c18c6b6c7def438b47c8d"' "$TG" "pins the DONE hook by digest only"
+run_mutant PD9f-hook-pin-wrong "src/benchmark/upstream/pins.ts" '"7bc32b8320fa04a68d484f92359866080a2bf4e2f6a08a0f8bf9bb53ea86c148"' '"0bc32b8320fa04a68d484f92359866080a2bf4e2f6a08a0f8bf9bb53ea86c148"' "$TG" "pins the DONE hook by digest only"
 run_mutant PD9g-grader-names-the-hook-module "$R" 'const EXTRA_MODULE_NAME = /^myco_[a-z0-9_]+\.py$/;' 'const EXTRA_MODULE_NAME = /^myco_[a-z0-9_]+\.py$/;
 export const HOOK_FILE = "myco_done_gate.py";' test/benchmark/independence.test.ts "names the gate"
 

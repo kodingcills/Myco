@@ -22,9 +22,8 @@
  *  - #1122: with LibreOffice running, the capture closes it through the desktop's own server
  *    (the provider's `desktop_call`), waits for it to exit and only then copies the profile, so a
  *    setting LibreOffice writes only as it shuts down (the slide pane's MultiPaneGUI entry) is
- *    in the copy; it then reopens Impress. A close that does not end LibreOffice in time, a
- *    refused close, no server answer, a profile missing after the close or a failed reopen is a
- *    harness fault before the gate is asked. With LibreOffice not running nothing is closed.
+ *    in the copy; it then reopens Impress. A confirmed save prompt at the close deadline
+ *    refutes the claim locally. Other close timeouts and capture errors are harness faults.
  */
 import { spawnSync } from "node:child_process";
 import { mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
@@ -58,6 +57,7 @@ type Done = {
   entries: string[] | null;
   copiedFrom: string[];
   recorded: number;
+  recordedDecisions: unknown[];
   envActions: string[];
   evaluations: number;
 };
@@ -455,7 +455,7 @@ describe.runIf(hasPython)(
       expect(second.envActions).toEqual(["WAIT", "DONE"]);
     });
 
-    it("#1122: a close that times out (a save prompt holds LibreOffice open) is a harness fault: StateNotCaptured, nothing copied, the gate never asked, nothing reopened, nothing reaches env.step", () => {
+    it("#1128 N3: a close timeout with no confirmed save prompt is a harness fault", () => {
       const d = closing.closeTimeout;
       expect(d.raised).toBe("StateNotCaptured");
       expect(d.message).toBe("STATE_NOT_CAPTURED");
@@ -476,6 +476,27 @@ describe.runIf(hasPython)(
       // Round 2, B4: and not much longer: the wait is bounded above by the deadline (2 s here)
       // plus one poll and a small margin for the hook's own work.
       expect(d.seconds).toBeLessThanOrEqual(2 + 2);
+    });
+
+    it("#1128 N3: a save prompt at the close deadline records a refuted DONE and leaves Impress open", () => {
+      const d = closing.unsavedCloseTimeout as Closing;
+      const decision = {
+        verdict: "refuted",
+        accepted: false,
+        reasonCodes: ["IMPRESS_UNSAVED_CLOSE_TIMEOUT"],
+      };
+      expect(d.raised).toBeNull();
+      expect(d.decision).toEqual(decision);
+      expect(d.recordedDecisions).toEqual([
+        expect.objectContaining({ ...decision, runId: "close-unsaved", taskId: SLIDES, seq: 1 }),
+      ]);
+      expect(d.envActions).toEqual(["WAIT"]);
+      expect(d.evaluations).toBe(0);
+      expect(d.gateCalls).toBe(0);
+      expect(d.copiedFrom).toEqual([]);
+      expect(d.copy).toBeNull();
+      expect(d.launches).toEqual([]);
+      expect(d.windowAfter).toBe(true);
     });
 
     it("round 2, B4: pgrep itself failing (exit 2 or 3) is a fault (SERVER_ANSWER_INVALID), never 'not running': before the close and while waiting for LibreOffice to exit, nothing is copied and the gate is never asked", () => {
@@ -560,27 +581,35 @@ describe.runIf(hasPython)(
 
     const PGREP = { command: ["pgrep", "-x", "soffice.bin"], shell: false };
     const WMCTRL = { command: ["wmctrl", "-l"], shell: false };
-    const FOUR_CALLS = [
+    const SAVE_PROMPT = { command: ["myco-impress-save-prompt"], shell: false };
+    const FIXED_CALLS = [
       ["/execute", PGREP],
       ["/execute", WMCTRL],
+      ["/execute", SAVE_PROMPT],
       ["/setup/close_window", CLOSE_REQUEST],
       ["/setup/launch", REOPEN],
     ];
 
-    it("round 2, B2: desktop_call sends exactly the four fixed calls the capture makes (pgrep -x soffice.bin, wmctrl -l, the close request, the Impress launch), as given, to the started desktop's own controller server", () => {
+    it("round 2, B2: desktop_call forwards the fixed requests and expands the save-prompt probe to a bounded command", () => {
       const call = closing.providerCall as Record<string, unknown>;
-      expect(call.calls).toEqual(FOUR_CALLS);
+      expect(call.calls).toEqual(FIXED_CALLS);
       expect(call.routes).toEqual(["/execute", "/setup/close_window", "/setup/launch"]);
       expect(call.sent).toEqual(
-        FOUR_CALLS.map(([route, body]) => ({
+        FIXED_CALLS.map(([route, body]) => ({
           method: "POST",
           url: `http://127.0.0.1:5001${route}`,
-          body,
+          body:
+            body === SAVE_PROMPT
+              ? {
+                  command: ["/usr/bin/timeout", "3s", "/usr/bin/python3", "-c", expect.any(String)],
+                  shell: false,
+                }
+              : body,
           timeout: 10,
         })),
       );
       // The capture's own calls (its constants, through its own helpers) are all in that set.
-      expect(call.captureCallsAllowed).toEqual([true, true, true, true]);
+      expect(call.captureCallsAllowed).toEqual([true, true, true, true, true]);
     });
 
     it("round 2, B2: desktop_call refuses anything else with a code before anything is sent: another route, another command, a shell string, shell true, an extra or missing key, 0 for false, a fixed body on another route", () => {
@@ -678,3 +707,52 @@ describe.runIf(hasPython)(
     });
   },
 );
+
+// #1128 N3, round 2 (B1, B2, N3): the close-deadline decision through the real provider's
+// desktop_call. A probe call that fails or answers ambiguously stays the CLOSE_TIMEOUT harness
+// fault with no gate call; the committed SAVE_PROMPT_SCRIPT itself runs against fake pyatspi
+// trees, and only a single Impress frame with a visible Save / Don't Save / Cancel modal refutes.
+describe.runIf(hasPython)("#1128 N3: the save-prompt probe at the close deadline (fakes)", () => {
+  const run = spawnSync(
+    "python3",
+    ["-I", "-B", join(ROOT, "test/benchmark/osworld_close_outcome_check.py"), "-v"],
+    { encoding: "utf8", timeout: 120_000, env: { PATH: process.env.PATH ?? "/usr/bin:/bin" } },
+  );
+  const passed = (name: string) =>
+    new RegExp(`^${name} \\(__main__\\.CloseOutcome\\.${name}\\) \\.\\.\\. ok$`, "m");
+
+  it.each([
+    [
+      "a probe answer of IMPRESS_SAVE_PROMPT refutes the DONE",
+      "test_unsaved_impress_close_refutes_done",
+    ],
+    [
+      "an ambiguous probe answer (empty, a non-zero exit with the marker, other output) is StateNotCaptured / CLOSE_TIMEOUT, no gate call, no decision",
+      "test_other_close_timeouts_are_harness_faults",
+    ],
+    [
+      "B1: a probe call that fails (provider raises, no answer, HTTP 500, invalid JSON, wrong shape) is StateNotCaptured / CLOSE_TIMEOUT, no gate call, no decision",
+      "test_failed_probe_is_close_timeout_harness_fault",
+    ],
+    [
+      "B2: the embedded probe script confirms a single Impress frame's Save / Don't Save / Cancel modal",
+      "test_embedded_probe_confirms_single_impress_save_prompt",
+    ],
+    [
+      "B2: the embedded probe script runs to the end and prints nothing on every ambiguous tree",
+      "test_embedded_probe_answers_ambiguous_trees_cleanly",
+    ],
+    [
+      "B2: every ambiguous tree (two frames, Writer, not modal, hidden, other buttons, too deep, no bindings) is StateNotCaptured / CLOSE_TIMEOUT, no gate call",
+      "test_embedded_probe_ambiguous_trees_are_harness_faults",
+    ],
+  ])("%s", (_, name) => {
+    expect(run.stderr).toMatch(passed(name));
+  });
+
+  it("the whole check passes: six tests, exit 0", () => {
+    expect(run.stderr).toMatch(/^Ran 6 tests in /m);
+    expect(run.stderr).toMatch(/^OK$/m);
+    expect(run.status, run.stderr).toBe(0);
+  });
+});
