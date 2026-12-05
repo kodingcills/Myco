@@ -454,6 +454,7 @@ describe.runIf(Boolean(OSW) || REQUIRED)("against a fresh OSWorld clone at the p
         awsEnvPresent: boolean;
         desktopEnv: { provider_name: string; region: string; snapshot_name: string } | null;
         agentRoute: string | null;
+        agentClosed: boolean;
         envClosed: boolean;
         errors: string[];
       };
@@ -470,6 +471,7 @@ describe.runIf(Boolean(OSW) || REQUIRED)("against a fresh OSWorld clone at the p
       snapshot_name: "init_state",
     });
     expect(fleet.agentRoute).toBe(route);
+    expect(fleet.agentClosed).toBe(true);
     expect(fleet.envClosed).toBe(true);
     // Bite: the same harness sees the import on aws, where upstream's AMI lookup is kept.
     const aws = setUp("aws");
@@ -510,9 +512,10 @@ describe("#1103 F1: the route, DONE hook and capture modules are pinned by SHA-2
       "src/osworld-route/myco_profile_capture.py",
       "src/osworld-route/myco_run_record.py",
     ]);
-    // Recomputed from the repo: a changed module needs a re-pin (sha256sum the file).
     for (const [rel, digest] of Object.entries(OSWORLD_ROUTE_MODULES))
-      expect(sha256Hex(readFileSync(join(ROOT, rel))), rel).toBe(digest);
+      expect(sha256Hex(readFileSync(join(ROOT, rel))), `Recompute the SHA-256 pin for ${rel}`).toBe(
+        digest,
+      );
     // The grader's view of the pins, by the file name the launcher stages each one under.
     expect(Object.keys(ROUTE_MODULES).sort()).toEqual([
       "myco_claude_code_agent.py",
