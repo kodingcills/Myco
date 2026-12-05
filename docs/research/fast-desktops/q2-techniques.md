@@ -158,9 +158,10 @@ reflinks, APFS clones, ZFS or btrfs snapshots) makes the *restore* fast. It does
   roughly constant and small (APFS: `clonefile(2)` shares the source's data blocks instead of
   copying them, `xnu@f6217f89 bsd/man/man2/clonefile.2:48-51` **[V]**; qcow2 overlays: an image created
   with a backing file "will record only the differences" from it, QEMU
-  `docs/tools/qemu-img.rst:480-483` at `9751c623` **[V]**; ZFS/btrfs: their snapshot and clone docs, **UNVERIFIED** because the proxy refused
-  those hosts, §9). Ours is already 2–3 s. Pick the one the host has: qcow2 under QEMU, reflinks
+  `docs/tools/qemu-img.rst:480-483` at `9751c623` **[V]**). Ours is already 2–3 s. Pick the one the host has: qcow2 under QEMU, reflinks
   or overlays on a Linux fleet host, APFS clones for UTM bundles.
+- ZFS/btrfs: their snapshot and clone docs, **UNVERIFIED** because the proxy refused
+  those hosts (§9).
 
 ## 4. Follow-up 3: warm pools, by the numbers
 

@@ -1,7 +1,6 @@
 /**
  * #897 (Track U Q2): the fast-desktops ranking memo keeps its own evidence legend.
- * A claim not read in primary text must carry UNVERIFIED next to its kind
- * (verifier round 1 on #916, B1 and B2).
+ * Guards the evidence labels on table and prose claims flagged in #916.
  */
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
@@ -22,14 +21,14 @@ const SEARCH_ONLY_HEADING = "**Vendor documentation (search summary only";
 const SEARCH_ONLY_SUBJECTS = ["Red Hat", "Hyper-V", "Windows Sandbox"];
 
 /**
- * The unit a label applies to: a non-table line, a table cell, or a whole table row
- * whose first cell names a search-summary-only subject (a §5.1 row is about one product).
+ * Keep wrapped prose together. In tables, keep single-product rows together
+ * so their source notes can qualify a claim in another cell.
  */
 function units(text: string): string[] {
-  return text.split("\n").flatMap((line) => {
-    if (!line.startsWith("|")) return [line];
-    const cells = line.split(" | ");
-    return SEARCH_ONLY_SUBJECTS.some((s) => cells[0]?.includes(s)) ? [line] : cells;
+  return text.split(/\n(?:\s*\n|(?=\||(?:[-*]|\d+\.) ))/).flatMap((block) => {
+    if (!block.startsWith("|")) return [block.replace(/\n\s*/g, " ")];
+    const cells = block.split(" | ");
+    return SEARCH_ONLY_SUBJECTS.some((s) => cells[0]?.includes(s)) ? [block] : cells;
   });
 }
 
@@ -69,13 +68,28 @@ describe("docs/research/fast-desktops/q2-techniques.md evidence labels", () => {
     for (const note of notes) expect(note, note).toContain("UNVERIFIED");
   });
 
-  it("claims about search-summary-only sources never carry a bare [V]", () => {
+  it("keeps UNVERIFIED on vendor and paper labels for the search-only product claims", () => {
     expect(SOURCES).toContain(SEARCH_ONLY_HEADING);
     const hits = units(CLAIMS).filter(
       (u) => SEARCH_ONLY_SUBJECTS.some((s) => u.includes(s)) && labels(u).length > 0,
     );
     expect(hits.length).toBeGreaterThanOrEqual(SEARCH_ONLY_SUBJECTS.length);
     for (const unit of hits) {
+      for (const label of labels(unit)) expect(label, unit).toContain("UNVERIFIED");
+    }
+  });
+
+  it("keeps UNVERIFIED on vendor and paper labels in prose citing indirect evidence", () => {
+    const prose = units(
+      CLAIMS.split("\n")
+        .filter((line) => !line.startsWith("|"))
+        .join("\n"),
+    );
+    const indirect = prose.filter((unit) =>
+      /search summar|secondary sources|the proxy refused|UTM issue thread via search/i.test(unit),
+    );
+    expect(indirect.length).toBeGreaterThan(0);
+    for (const unit of indirect) {
       for (const label of labels(unit)) expect(label, unit).toContain("UNVERIFIED");
     }
   });
