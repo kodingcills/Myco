@@ -1,17 +1,21 @@
 import { Dialog } from "@base-ui/react/dialog";
 import { Command } from "lucide-react";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { statusStyleFor } from "../../canvas/canvas-renderer.ts";
 import { nodeSortOrder, useCanvasStore } from "../../canvas/canvas-store.ts";
+import { ActionGuards } from "../../canvas/consent-guard.ts";
 import { recoveryLocked } from "../../canvas/run-verdict.ts";
 import type { CanvasSnapshot } from "../../canvas/types.ts";
 import { desktopLabel } from "../../canvas/w1-timeline.ts";
+import { GuardedButton } from "./GuardedButton.tsx";
 
 export interface CanvasCommand {
   id: string;
   label: string;
   detail?: string;
   shortcut?: string;
+  /** Gate-affecting or recovery action that can appear without operator input: consent guard. */
+  guarded?: boolean;
   run: () => void;
 }
 
@@ -37,8 +41,13 @@ export function CanvasCommandMenu({
   const worstCase = useCanvasStore((s) => s.worstCase);
 
   const [query, setQuery] = useState("");
-  const [activeIndex, setActiveIndex] = useState(0);
+  // The highlight follows the item, never the row number: a row inserted above it (the merge
+  // Approve arriving at the hold) must not slide under Enter.
+  const [activeId, setActiveId] = useState<string | null>(null);
   const inputRef = useRef<HTMLInputElement>(null);
+  const guardsRef = useRef<ActionGuards | null>(null);
+  if (!guardsRef.current) guardsRef.current = new ActionGuards();
+  const guards = guardsRef.current;
 
   const commands = useMemo<CanvasCommand[]>(() => {
     const store = useCanvasStore.getState();
@@ -120,6 +129,7 @@ export function CanvasCommandMenu({
           id: "umbrella-fork",
           label: "Fork extract umbrella from checkpoint 1",
           detail: `${statusStyleFor(umbrella.status).word}, ${desktopLabel(umbrella.desktopId)}`,
+          guarded: true,
           run: () => store.forkFromCp1(umbrella.id),
         });
       }
@@ -131,12 +141,14 @@ export function CanvasCommandMenu({
         id: "merge-approve",
         label: "Approve merge overwrite",
         detail: `${statusStyleFor(mergeNode.status).word}, ${desktopLabel(mergeNode.desktopId)}`,
+        guarded: true,
         run: () => store.resolveHold("merge", "approved"),
       });
       list.push({
         id: "merge-reject",
         label: "Reject merge overwrite",
         detail: `${statusStyleFor(mergeNode.status).word}, ${desktopLabel(mergeNode.desktopId)}`,
+        guarded: true,
         run: () => store.resolveHold("merge", "rejected"),
       });
     }
@@ -182,12 +194,36 @@ export function CanvasCommandMenu({
   useEffect(() => {
     if (open) {
       setQuery("");
-      setActiveIndex(0);
+      setActiveId(null);
       requestAnimationFrame(() => inputRef.current?.focus());
+    } else {
+      guards.clear();
     }
-  }, [open]);
+  }, [open, guards]);
 
-  const boundedIndex = Math.min(activeIndex, Math.max(0, filtered.length - 1));
+  // A guarded row is armed the moment it is visible in the list (opening, filtering or playback
+  // can all make it appear); a row that leaves the list is forgotten and re-armed if it returns.
+  if (open) for (const cmd of filtered) if (cmd.guarded) guards.ensure(cmd.id, performance.now());
+  useLayoutEffect(() => {
+    if (!open) return;
+    guards.sync(
+      filtered.filter((cmd) => cmd.guarded).map((cmd) => cmd.id),
+      performance.now(),
+    );
+  }, [open, filtered, guards]);
+
+  const activeCmd = filtered.find((cmd) => cmd.id === activeId) ?? filtered[0];
+  // Pin the highlight to an item id as soon as there is one, so later insertions cannot move it.
+  useLayoutEffect(() => {
+    if (activeCmd && activeCmd.id !== activeId) setActiveId(activeCmd.id);
+  }, [activeCmd, activeId]);
+
+  function moveHighlight(delta: number) {
+    if (filtered.length === 0) return;
+    const index = activeCmd ? filtered.indexOf(activeCmd) : 0;
+    const next = filtered[Math.min(filtered.length - 1, Math.max(0, index + delta))];
+    if (next) setActiveId(next.id);
+  }
 
   function execute(cmd: CanvasCommand | undefined) {
     if (!cmd) return;
@@ -205,13 +241,22 @@ export function CanvasCommandMenu({
           onKeyDown={(event) => {
             if (event.key === "ArrowDown") {
               event.preventDefault();
-              setActiveIndex((i) => Math.min(filtered.length - 1, i + 1));
+              moveHighlight(1);
             } else if (event.key === "ArrowUp") {
               event.preventDefault();
-              setActiveIndex((i) => Math.max(0, i - 1));
+              moveHighlight(-1);
             } else if (event.key === "Enter") {
               event.preventDefault();
-              execute(filtered[boundedIndex]);
+              // A row that is itself a focused button handles its own Enter through its guard.
+              if (event.target instanceof HTMLButtonElement) return;
+              if (!activeCmd) return;
+              if (
+                activeCmd.guarded &&
+                !guards.keyActivate(activeCmd.id, performance.now(), event.repeat)
+              ) {
+                return;
+              }
+              execute(activeCmd);
             }
           }}
         >
@@ -223,7 +268,7 @@ export function CanvasCommandMenu({
               value={query}
               onChange={(event) => {
                 setQuery(event.target.value);
-                setActiveIndex(0);
+                setActiveId(null);
               }}
               placeholder="Jump to node, zoom, or toggle view"
               aria-label="Filter commands"
@@ -239,29 +284,49 @@ export function CanvasCommandMenu({
             {filtered.length === 0 ? (
               <p className="type-small text-text-tertiary px-3 py-2">No matching commands</p>
             ) : (
-              filtered.map((cmd, idx) => (
-                <button
-                  key={cmd.id}
-                  type="button"
-                  role="option"
-                  aria-selected={idx === boundedIndex}
-                  onMouseEnter={() => setActiveIndex(idx)}
-                  onClick={() => execute(cmd)}
-                  className={
-                    idx === boundedIndex
-                      ? "w-full flex items-center justify-between gap-2 px-3 py-2 rounded-control bg-bg-surface2 text-left"
-                      : "w-full flex items-center justify-between gap-2 px-3 py-2 rounded-control text-left"
-                  }
-                >
-                  <span className="min-w-0 flex flex-col">
-                    <span className="type-body-strong text-text-primary truncate">{cmd.label}</span>
-                    {cmd.detail && (
-                      <span className="type-small text-text-tertiary truncate">{cmd.detail}</span>
-                    )}
-                  </span>
-                  {cmd.shortcut && <kbd data-canvas-kbd>{cmd.shortcut}</kbd>}
-                </button>
-              ))
+              filtered.map((cmd) => {
+                const selected = cmd.id === activeCmd?.id;
+                const rowProps = {
+                  role: "option",
+                  "aria-selected": selected,
+                  "data-command-id": cmd.id,
+                  // Only a real pointer movement moves the highlight, not a row sliding under it.
+                  onPointerMove: (event: React.PointerEvent) => {
+                    if (event.movementX !== 0 || event.movementY !== 0) setActiveId(cmd.id);
+                  },
+                  className: selected
+                    ? "w-full flex items-center justify-between gap-2 px-3 py-2 rounded-control bg-bg-surface2 text-left"
+                    : "w-full flex items-center justify-between gap-2 px-3 py-2 rounded-control text-left",
+                };
+                const content = (
+                  <>
+                    <span className="min-w-0 flex flex-col">
+                      <span className="type-body-strong text-text-primary truncate">
+                        {cmd.label}
+                      </span>
+                      {cmd.detail && (
+                        <span className="type-small text-text-tertiary truncate">{cmd.detail}</span>
+                      )}
+                    </span>
+                    {cmd.shortcut && <kbd data-canvas-kbd>{cmd.shortcut}</kbd>}
+                  </>
+                );
+                return cmd.guarded ? (
+                  <GuardedButton
+                    key={cmd.id}
+                    action={cmd.id}
+                    guard={guards.ensure(cmd.id, performance.now())}
+                    onActivate={() => execute(cmd)}
+                    {...rowProps}
+                  >
+                    {content}
+                  </GuardedButton>
+                ) : (
+                  <button key={cmd.id} type="button" onClick={() => execute(cmd)} {...rowProps}>
+                    {content}
+                  </button>
+                );
+              })
             )}
           </div>
         </Dialog.Popup>

@@ -26,6 +26,7 @@ import {
   sourceBadgeText,
   TIMELINE_DURATION_SEC,
 } from "../../canvas/w1-timeline.ts";
+import { GuardedButton } from "./GuardedButton.tsx";
 
 function StateGlyph({ status }: { status: NodeStatus }) {
   switch (status) {
@@ -333,35 +334,35 @@ export function CanvasFocusView({
                   {node.paused ? "Resume" : "Pause"}
                 </button>
                 {isTakeover ? (
-                  <button
-                    type="button"
+                  <GuardedButton
+                    action={`handback:${node.id}`}
                     data-canvas-btn
                     data-primary="true"
                     className="type-small"
                     title="You fixed this step. The run will show as Assisted."
-                    onClick={() => handBackFixedIt(node.id)}
+                    onActivate={() => handBackFixedIt(node.id)}
                   >
                     Hand back
-                  </button>
+                  </GuardedButton>
                 ) : recoveryLocked(node) ? null : (
-                  <button
-                    type="button"
+                  <GuardedButton
+                    action={`takeover:${node.id}`}
                     data-canvas-btn
                     className="type-small"
-                    onClick={() => takeOverNode(node.id)}
+                    onActivate={() => takeOverNode(node.id)}
                   >
                     Take over <kbd data-canvas-kbd>⌘⇧T</kbd>
-                  </button>
+                  </GuardedButton>
                 )}
                 {!recoveryLocked(node) && (
-                  <button
-                    type="button"
+                  <GuardedButton
+                    action={`fork:${node.id}`}
                     data-canvas-btn
                     className="type-small"
-                    onClick={() => forkFromCp1(node.id)}
+                    onActivate={() => forkFromCp1(node.id)}
                   >
                     Fork from checkpoint 1
-                  </button>
+                  </GuardedButton>
                 )}
                 {node.pixelTarget && (
                   <button
@@ -501,33 +502,33 @@ export function CanvasFocusView({
                   </p>
                 ) : (
                   <div className="flex flex-wrap gap-2">
-                    <button
-                      type="button"
+                    <GuardedButton
+                      action={`retry:${node.id}`}
                       data-canvas-btn
                       data-compact="true"
                       className="type-small"
-                      onClick={() => retryFromCp1(node.id)}
+                      onActivate={() => retryFromCp1(node.id)}
                     >
                       Retry from checkpoint 1
-                    </button>
-                    <button
-                      type="button"
+                    </GuardedButton>
+                    <GuardedButton
+                      action={`fork:${node.id}`}
                       data-canvas-btn
                       data-compact="true"
                       className="type-small"
-                      onClick={() => forkFromCp1(node.id)}
+                      onActivate={() => forkFromCp1(node.id)}
                     >
                       Fork from checkpoint 1
-                    </button>
-                    <button
-                      type="button"
+                    </GuardedButton>
+                    <GuardedButton
+                      action={`takeover:${node.id}`}
                       data-canvas-btn
                       data-compact="true"
                       className="type-small"
-                      onClick={() => takeOverNode(node.id)}
+                      onActivate={() => takeOverNode(node.id)}
                     >
                       Take over
-                    </button>
+                    </GuardedButton>
                   </div>
                 )}
               </section>
@@ -538,25 +539,25 @@ export function CanvasFocusView({
                 <span className="type-body-strong text-text-primary">Rejected by you</span>
                 <span className="type-small text-text-secondary truncate">{node.hold.target}</span>
                 <div className="flex flex-wrap gap-2">
-                  <button
-                    type="button"
+                  <GuardedButton
+                    action={`undo:${node.id}`}
                     data-canvas-btn
                     data-compact="true"
                     className="type-small"
-                    onClick={() => undoHoldResolution(node.id)}
+                    onActivate={() => undoHoldResolution(node.id)}
                   >
                     Undo
-                  </button>
-                  <button
-                    type="button"
+                  </GuardedButton>
+                  <GuardedButton
+                    action={`approve-instead:${node.id}`}
                     data-canvas-btn
                     data-primary="true"
                     data-compact="true"
                     className="type-small"
-                    onClick={() => resolveHold(node.id, "approved")}
+                    onActivate={() => resolveHold(node.id, "approved")}
                   >
                     Approve instead
-                  </button>
+                  </GuardedButton>
                 </div>
               </section>
             )}
@@ -566,34 +567,34 @@ export function CanvasFocusView({
                 <span className="type-body-strong text-text-primary">Overwrite</span>
                 <span className="type-data text-text-primary truncate">{node.hold.target}</span>
                 <div className="flex flex-wrap gap-2">
-                  <button
-                    type="button"
+                  <GuardedButton
+                    action={`approve:${node.id}`}
                     data-canvas-btn
                     data-primary="true"
                     data-compact="true"
                     className="type-small"
-                    onClick={() => resolveHold(node.id, "approved")}
+                    onActivate={() => resolveHold(node.id, "approved")}
                   >
                     Approve
-                  </button>
-                  <button
-                    type="button"
+                  </GuardedButton>
+                  <GuardedButton
+                    action={`reject:${node.id}`}
                     data-canvas-btn
                     data-compact="true"
                     className="type-small"
-                    onClick={() => resolveHold(node.id, "rejected")}
+                    onActivate={() => resolveHold(node.id, "rejected")}
                   >
                     Reject
-                  </button>
-                  <button
-                    type="button"
+                  </GuardedButton>
+                  <GuardedButton
+                    action={`fixit:${node.id}`}
                     data-canvas-btn
                     data-compact="true"
                     className="type-small"
-                    onClick={() => resolveHold(node.id, "fixed-it")}
+                    onActivate={() => resolveHold(node.id, "fixed-it")}
                   >
                     I'll do it
-                  </button>
+                  </GuardedButton>
                 </div>
               </section>
             )}
@@ -602,25 +603,25 @@ export function CanvasFocusView({
               <section data-rail-section className="flex flex-col gap-2">
                 <p className="type-body text-text-primary">{node.asksReason}</p>
                 <div className="flex flex-wrap gap-2">
-                  <button
-                    type="button"
+                  <GuardedButton
+                    action={`answer:${node.id}`}
                     data-canvas-btn
                     data-primary="true"
                     data-compact="true"
                     className="type-small"
-                    onClick={() => answerAsk(node.id)}
+                    onActivate={() => answerAsk(node.id)}
                   >
                     Answer
-                  </button>
-                  <button
-                    type="button"
+                  </GuardedButton>
+                  <GuardedButton
+                    action={`takeover:${node.id}`}
                     data-canvas-btn
                     data-compact="true"
                     className="type-small"
-                    onClick={() => takeOverNode(node.id)}
+                    onActivate={() => takeOverNode(node.id)}
                   >
                     Take over
-                  </button>
+                  </GuardedButton>
                 </div>
               </section>
             )}

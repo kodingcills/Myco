@@ -26,6 +26,7 @@ import {
   stableFitCamera,
 } from "../../canvas/canvas-renderer.ts";
 import { nodeSortOrder, startAutoplayLoop, useCanvasStore } from "../../canvas/canvas-store.ts";
+import { ActionGuards, CONSENT_GUARD_MS } from "../../canvas/consent-guard.ts";
 import { MockStreamPool } from "../../canvas/mock-streams.ts";
 import { deriveRunVerdict, recoveryLocked } from "../../canvas/run-verdict.ts";
 import type { CanvasNode, NodeOverride, NodeStatus, ZoomLevel } from "../../canvas/types.ts";
@@ -43,6 +44,7 @@ import {
 import { CanvasCommandMenu } from "./CanvasCommandMenu.tsx";
 import { CanvasFocusView } from "./CanvasFocusView.tsx";
 import { CanvasQuickToolbar } from "./CanvasQuickToolbar.tsx";
+import { GuardedButton } from "./GuardedButton.tsx";
 
 const CANVAS_SHORTCUTS = [
   ["⌘K", "Open command menu"],
@@ -173,46 +175,41 @@ function NeedsYouGlyph({ status }: { status: NodeStatus }) {
   return <Hand aria-hidden="true" className="text-text-primary shrink-0" />;
 }
 
-/**
- * Leave time to notice a new strip item. A blocked attempt restarts the window so a burst of
- * inputs aimed at the previous item cannot outlast the guard.
- */
-export const NEEDS_YOU_GUARD_MS = 500;
+/** The strip uses the shared consent guard window (kept as a named export for older callers). */
+export const NEEDS_YOU_GUARD_MS = CONSENT_GUARD_MS;
 
-function needsYouAction(node: CanvasNode): { label: string; run: () => void } {
+function needsYouAction(node: CanvasNode): { id: string; label: string; run: () => void } {
   const store = useCanvasStore.getState();
   if (node.status === "hold") {
-    return { label: "Approve", run: () => store.resolveHold(node.id, "approved") };
+    return {
+      id: `approve:${node.id}`,
+      label: "Approve",
+      run: () => store.resolveHold(node.id, "approved"),
+    };
   }
-  if (node.status === "asks") return { label: "Answer", run: () => store.answerAsk(node.id) };
+  if (node.status === "asks") {
+    return { id: `answer:${node.id}`, label: "Answer", run: () => store.answerAsk(node.id) };
+  }
   if (node.status === "takeover") {
-    return { label: "Hand back", run: () => store.handBackFixedIt(node.id) };
+    return {
+      id: `handback:${node.id}`,
+      label: "Hand back",
+      run: () => store.handBackFixedIt(node.id),
+    };
   }
-  return { label: "Fork from checkpoint 1", run: () => store.forkFromCp1(node.id) };
+  return {
+    id: `fork:${node.id}`,
+    label: "Fork from checkpoint 1",
+    run: () => store.forkFromCp1(node.id),
+  };
 }
 
 /**
- * One needs-you item. It is keyed by node and status, so every item gets its own button. An
- * activation counts only when it starts with a pointer-down (or a key-down) on this very button,
- * after the guard window has passed. After acting, focus moves to
- * the strip itself, which is a neutral target, so a second Enter does nothing.
+ * One needs-you item. It is keyed by node and status, so every item gets its own button, guarded
+ * by the shared consent guard (`GuardedButton`). After acting, focus moves to the strip itself,
+ * which is a neutral target, so a second Enter does nothing.
  */
 function NeedsYouItem({ node, onActed }: { node: CanvasNode; onActed: () => void }) {
-  const guardUntil = useRef(0);
-  const pressedRef = useRef<"pointer" | "keyboard" | null>(null);
-  useLayoutEffect(() => {
-    guardUntil.current = performance.now() + NEEDS_YOU_GUARD_MS;
-  }, []);
-
-  function startPress(input: "pointer" | "keyboard", repeat = false) {
-    const now = performance.now();
-    if (repeat || now < guardUntil.current) {
-      guardUntil.current = now + NEEDS_YOU_GUARD_MS;
-      pressedRef.current = null;
-      return;
-    }
-    pressedRef.current = input;
-  }
   const action = needsYouAction(node);
   return (
     <div data-canvas-needs-item data-needs-you-node={node.id} className="min-w-0">
@@ -233,41 +230,28 @@ function NeedsYouItem({ node, onActed }: { node: CanvasNode; onActed: () => void
               ? "asks about merged cells in row 2"
               : "failed at checkpoint 2")}
       </span>
-      <button
-        type="button"
+      <GuardedButton
+        action={action.id}
         data-canvas-btn
         data-primary="true"
         data-compact="true"
         data-needs-you-action={node.id}
         className="type-small shrink-0"
-        onPointerDown={(e) => {
-          if (e.isPrimary && e.button === 0) startPress("pointer");
-        }}
-        onPointerCancel={() => {
-          pressedRef.current = null;
-        }}
-        onKeyDown={(e) => {
-          if (e.key === "Enter" || e.key === " ") startPress("keyboard", e.repeat);
-        }}
-        onBlur={() => {
-          if (pressedRef.current === "keyboard") pressedRef.current = null;
-        }}
-        onClick={(e) => {
-          const input = pressedRef.current;
-          pressedRef.current = null;
-          const now = performance.now();
-          const canAct =
-            input === (e.detail === 0 ? "keyboard" : "pointer") && now >= guardUntil.current;
-          guardUntil.current = now + NEEDS_YOU_GUARD_MS;
-          if (!canAct) return;
+        onActivate={() => {
           action.run();
           onActed();
         }}
       >
         {action.label}
-      </button>
+      </GuardedButton>
     </div>
   );
+}
+
+/** The shortcut action T (and Cmd/Ctrl+Shift+T) would run on a node, if any. */
+function takeOverShortcutId(node: CanvasNode): string | undefined {
+  if (node.status === "takeover" || node.takeover?.active) return `handback:${node.id}`;
+  return recoveryLocked(node) ? undefined : `takeover:${node.id}`;
 }
 
 export function CanvasApp() {
@@ -1040,6 +1024,20 @@ export function CanvasApp() {
     return () => el.removeEventListener("wheel", onWheel);
   }, [zoomAt, scheduleMetricsSync]);
 
+  // Keyboard Take over and Hand back go through the shared consent guard: a shortcut acts only
+  // once its action has been available for the guard window.
+  const shortcutGuardsRef = useRef<ActionGuards | null>(null);
+  if (!shortcutGuardsRef.current) shortcutGuardsRef.current = new ActionGuards();
+  const shortcutGuards = shortcutGuardsRef.current;
+  useLayoutEffect(() => {
+    const ids: string[] = [];
+    for (const node of snapshot.nodes) {
+      const id = takeOverShortcutId(node);
+      if (id) ids.push(id);
+    }
+    shortcutGuards.sync(ids, performance.now());
+  }, [snapshot, shortcutGuards]);
+
   // Global keyboard handler (0 ms transitions, never animate keyboard actions)
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
@@ -1062,8 +1060,15 @@ export function CanvasApp() {
         const targetId = store.focusedNodeId ?? store.selectedNodeId;
         if (targetId) {
           const n = snapshot.nodes.find((item) => item.id === targetId);
-          if (n?.status === "takeover" || n?.takeover?.active) store.handBackFixedIt(targetId);
-          else if (n && !recoveryLocked(n)) store.takeOverNode(targetId);
+          const id = n ? takeOverShortcutId(n) : undefined;
+          if (
+            n &&
+            id &&
+            shortcutGuardsRef.current?.keyActivate(id, performance.now(), event.repeat)
+          ) {
+            if (id.startsWith("handback:")) store.handBackFixedIt(targetId);
+            else store.takeOverNode(targetId);
+          }
         }
         return;
       }
@@ -1163,8 +1168,15 @@ export function CanvasApp() {
         const targetId = store.focusedNodeId ?? store.selectedNodeId;
         if (targetId) {
           const n = snapshot.nodes.find((item) => item.id === targetId);
-          if (n?.status === "takeover" || n?.takeover?.active) store.handBackFixedIt(targetId);
-          else if (n && !recoveryLocked(n)) store.takeOverNode(targetId);
+          const id = n ? takeOverShortcutId(n) : undefined;
+          if (
+            n &&
+            id &&
+            shortcutGuardsRef.current?.keyActivate(id, performance.now(), event.repeat)
+          ) {
+            if (id.startsWith("handback:")) store.handBackFixedIt(targetId);
+            else store.takeOverNode(targetId);
+          }
         }
         return;
       }
@@ -1585,129 +1597,129 @@ export function CanvasApp() {
           >
             {node.status === "failed" && !node.supersededBy && !node.replacementRunning && (
               <>
-                <button
-                  type="button"
+                <GuardedButton
+                  action={`retry:${node.id}`}
                   data-canvas-btn
                   data-compact="true"
                   className="type-small"
                   aria-label="Retry from checkpoint 1"
                   title="Retry from checkpoint 1"
-                  onClick={() => useCanvasStore.getState().retryFromCp1(node.id)}
+                  onActivate={() => useCanvasStore.getState().retryFromCp1(node.id)}
                 >
                   Retry
-                </button>
-                <button
-                  type="button"
+                </GuardedButton>
+                <GuardedButton
+                  action={`fork:${node.id}`}
                   data-canvas-btn
                   data-compact="true"
                   className="type-small"
                   aria-label="Fork from checkpoint 1"
                   title="Fork from checkpoint 1"
-                  onClick={() => useCanvasStore.getState().forkFromCp1(node.id)}
+                  onActivate={() => useCanvasStore.getState().forkFromCp1(node.id)}
                 >
                   Fork
-                </button>
-                <button
-                  type="button"
+                </GuardedButton>
+                <GuardedButton
+                  action={`takeover:${node.id}`}
                   data-canvas-btn
                   data-compact="true"
                   className="type-small"
-                  onClick={() => useCanvasStore.getState().takeOverNode(node.id)}
+                  onActivate={() => useCanvasStore.getState().takeOverNode(node.id)}
                 >
                   Take over
-                </button>
+                </GuardedButton>
               </>
             )}
             {node.status === "hold" && node.hold?.resolution === "rejected" && (
               <>
-                <button
-                  type="button"
+                <GuardedButton
+                  action={`undo:${node.id}`}
                   data-canvas-btn
                   data-compact="true"
                   className="type-small"
-                  onClick={() => useCanvasStore.getState().undoHoldResolution(node.id)}
+                  onActivate={() => useCanvasStore.getState().undoHoldResolution(node.id)}
                 >
                   Undo
-                </button>
-                <button
-                  type="button"
+                </GuardedButton>
+                <GuardedButton
+                  action={`approve-instead:${node.id}`}
                   data-canvas-btn
                   data-primary="true"
                   data-compact="true"
                   className="type-small"
-                  onClick={() => useCanvasStore.getState().resolveHold(node.id, "approved")}
+                  onActivate={() => useCanvasStore.getState().resolveHold(node.id, "approved")}
                 >
                   Approve instead
-                </button>
+                </GuardedButton>
               </>
             )}
             {node.status === "hold" && !node.hold?.resolution && (
               <>
-                <button
-                  type="button"
+                <GuardedButton
+                  action={`approve:${node.id}`}
                   data-canvas-btn
                   data-primary="true"
                   data-compact="true"
                   className="type-small"
-                  onClick={() => useCanvasStore.getState().resolveHold(node.id, "approved")}
+                  onActivate={() => useCanvasStore.getState().resolveHold(node.id, "approved")}
                 >
                   Approve
-                </button>
-                <button
-                  type="button"
+                </GuardedButton>
+                <GuardedButton
+                  action={`reject:${node.id}`}
                   data-canvas-btn
                   data-compact="true"
                   className="type-small"
-                  onClick={() => useCanvasStore.getState().resolveHold(node.id, "rejected")}
+                  onActivate={() => useCanvasStore.getState().resolveHold(node.id, "rejected")}
                 >
                   Reject
-                </button>
-                <button
-                  type="button"
+                </GuardedButton>
+                <GuardedButton
+                  action={`fixit:${node.id}`}
                   data-canvas-btn
                   data-compact="true"
                   className="type-small"
-                  onClick={() => useCanvasStore.getState().resolveHold(node.id, "fixed-it")}
+                  onActivate={() => useCanvasStore.getState().resolveHold(node.id, "fixed-it")}
                 >
                   I'll do it
-                </button>
+                </GuardedButton>
               </>
             )}
             {node.status === "asks" && (
               <>
-                <button
-                  type="button"
+                <GuardedButton
+                  action={`answer:${node.id}`}
                   data-canvas-btn
                   data-primary="true"
                   data-compact="true"
                   className="type-small"
-                  onClick={() => useCanvasStore.getState().answerAsk(node.id)}
+                  onActivate={() => useCanvasStore.getState().answerAsk(node.id)}
                 >
                   Answer
-                </button>
-                <button
-                  type="button"
+                </GuardedButton>
+                <GuardedButton
+                  action={`takeover:${node.id}`}
                   data-canvas-btn
                   data-compact="true"
                   className="type-small"
-                  onClick={() => useCanvasStore.getState().takeOverNode(node.id)}
+                  onActivate={() => useCanvasStore.getState().takeOverNode(node.id)}
                 >
                   Take over
-                </button>
+                </GuardedButton>
               </>
             )}
             {node.status === "takeover" && (
-              <button
-                type="button"
+              <GuardedButton
+                action={`handback:${node.id}`}
                 data-canvas-btn
                 data-primary="true"
                 data-compact="true"
                 className="type-small"
                 title="You fixed this step. The run will show as Assisted."
-                onClick={() => useCanvasStore.getState().handBackFixedIt(node.id)}
+                onActivate={() => useCanvasStore.getState().handBackFixedIt(node.id)}
               >
                 Hand back
-              </button>
+              </GuardedButton>
             )}
           </div>
         ))}

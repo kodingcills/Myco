@@ -4,6 +4,7 @@ import type { ScreenBox } from "../../canvas/canvas-renderer.ts";
 import { useCanvasStore } from "../../canvas/canvas-store.ts";
 import { recoveryLocked } from "../../canvas/run-verdict.ts";
 import type { CanvasNode } from "../../canvas/types.ts";
+import { GuardedButton } from "./GuardedButton.tsx";
 
 const TOOLBAR_H = 28;
 const TOOLBAR_W = 160; // 6 * 24 + 5 * 2 + 2 * 2 + small slack
@@ -158,6 +159,7 @@ export function CanvasQuickToolbar({
       label: isTakeover ? "Hand back" : "Take over",
       icon: <Hand aria-hidden="true" />,
       pressed: isTakeover,
+      guarded: true,
       onClick: () => (isTakeover ? handBackFixedIt(node.id) : takeOverNode(node.id)),
     },
     {
@@ -193,6 +195,7 @@ export function CanvasQuickToolbar({
       label: "Fork from checkpoint 1",
       icon: <GitBranch aria-hidden="true" />,
       pressed: false,
+      guarded: true,
       onClick: () => forkFromCp1(node.id),
     },
   ].filter(
@@ -214,26 +217,42 @@ export function CanvasQuickToolbar({
       onPointerEnter={onPointerEnter}
       onPointerLeave={handleToolbarLeave}
     >
-      {actions.map((act) => (
-        <button
-          key={act.id}
-          type="button"
-          data-canvas-btn
-          data-compact="true"
-          data-icon-only="true"
-          aria-label={act.label}
-          aria-pressed={act.pressed || undefined}
-          onMouseEnter={() => handleBtnEnter(act.id)}
-          onFocus={() => setShownTooltipId(act.id)}
-          onBlur={() => setShownTooltipId(null)}
-          onClick={(e) => {
-            e.stopPropagation();
-            act.onClick();
-          }}
-        >
-          {act.icon}
-        </button>
-      ))}
+      {actions.map((act) => {
+        const shared = {
+          "data-canvas-btn": true,
+          "data-compact": "true",
+          "data-icon-only": "true",
+          "aria-label": act.label,
+          "aria-pressed": act.pressed || undefined,
+          onMouseEnter: () => handleBtnEnter(act.id),
+          onFocus: () => setShownTooltipId(act.id),
+          onBlur: () => setShownTooltipId(null),
+        };
+        // Take over, Hand back and Fork can appear under a resting pointer: shared consent guard.
+        return act.guarded ? (
+          <GuardedButton
+            key={act.id}
+            action={`${act.label}:${node.id}`}
+            stopClickPropagation
+            onActivate={act.onClick}
+            {...shared}
+          >
+            {act.icon}
+          </GuardedButton>
+        ) : (
+          <button
+            key={act.id}
+            type="button"
+            {...shared}
+            onClick={(e) => {
+              e.stopPropagation();
+              act.onClick();
+            }}
+          >
+            {act.icon}
+          </button>
+        );
+      })}
       {activeTip && (
         <span
           role="tooltip"

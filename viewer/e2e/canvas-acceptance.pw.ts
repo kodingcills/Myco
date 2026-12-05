@@ -126,7 +126,13 @@ test("trust bug: Play from 0:00, Fork from checkpoint 1 at 0:30, Approve at 0:50
   // 0:50 — merge holds before overwriting. Approve it. Soylent's question stays open.
   await waitForStop(page, 50, 60_000);
   expect((await state(page)).nodeStatuses["extract-soylent"]).toBe("asks");
-  await page.locator("[data-canvas-card-actions]").getByRole("button", { name: "Approve" }).click();
+  // A deliberate Approve: after the shared consent guard window has passed.
+  const cardApprove = page
+    .locator("[data-canvas-card-actions]")
+    .getByRole("button", { name: "Approve" });
+  await expect(cardApprove).toBeVisible();
+  await page.waitForTimeout(550);
+  await cardApprove.click();
 
   // 1:00 — the run must NOT read Verified.
   await waitForStop(page, 60, 30_000);
@@ -295,16 +301,36 @@ for (const width of [1440, 1024] as const) {
     browser,
   }) => {
     const { context, page, offline } = await newPage(browser, width, 900, true);
+    // Held touches need raw touch events. The session is slow to open, so open it on a first
+    // load at 0:49 (no Approve yet), then follow the 0:50 link: Approve mounts afresh there and
+    // the guard timing below starts from it. (A full reload after opening the session would
+    // drop the offline emulation.)
+    await openCanvas(page, "t=49&fork=1");
+    await expect(stripAction(page, "Approve")).toHaveCount(0);
+    const cdp = await context.newCDPSession(page);
     await openCanvas(page, "t=50&fork=1");
     const approve = stripAction(page, "Approve");
     const box = (await approve.boundingBox())!;
-    await page.touchscreen.tap(box.x + box.width / 2, box.y + box.height / 2);
-    expect((await state(page)).nodeStatuses.merge).toBe("hold");
+    const cx = box.x + box.width / 2;
+    const cy = box.y + box.height / 2;
+    // An early tap is blocked and restarts the guard window.
+    await page.touchscreen.tap(cx, cy);
+    expect((await state(page)).nodeStatuses.merge, "early tap").toBe("hold");
+    // A touch that starts inside that restarted window and is held well past it. The window is
+    // over when it ends, so only the own-press rule (the press began under the guard) blocks it.
+    await cdp.send("Input.dispatchTouchEvent", {
+      type: "touchStart",
+      touchPoints: [{ x: cx, y: cy }],
+    });
+    await page.waitForTimeout(800);
+    await cdp.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+    expect((await state(page)).nodeStatuses.merge, "touch held across the window").toBe("hold");
+    // The blocked touch restarted the window again: a key pressed now and held past it.
     await approve.focus();
     await page.keyboard.down("Space");
-    await page.waitForTimeout(550);
+    await page.waitForTimeout(800);
     await page.keyboard.up("Space");
-    expect((await state(page)).nodeStatuses.merge).toBe("hold");
+    expect((await state(page)).nodeStatuses.merge, "Space held across the window").toBe("hold");
     await letStripArm(page, "Approve");
     await approve.tap();
     expect((await state(page)).nodeStatuses.merge).not.toBe("hold");
@@ -631,10 +657,12 @@ test("palette screenshots: idle, live, needs-you, verified and failed at 1440, 1
 
     // Verified: answer soylent, approve merge, then let real playback record every gate.
     await page.evaluate(() => window.__MYCO_CANVAS__!.openFocusWithOrigin("extract-soylent"));
-    await page
+    const railAnswer = page
       .getByRole("region", { name: "Focus view: extract soylent" })
-      .getByRole("button", { name: "Answer" })
-      .click();
+      .getByRole("button", { name: "Answer" });
+    await expect(railAnswer).toBeVisible();
+    await page.waitForTimeout(550);
+    await railAnswer.click();
     await page.keyboard.press("Escape");
     await settle(page);
     // Below 1440 the fit camera shows the Group level, so approve from the needs-you strip.

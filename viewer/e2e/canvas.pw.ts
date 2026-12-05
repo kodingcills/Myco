@@ -1,6 +1,6 @@
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { expect, type Page, test } from "@playwright/test";
+import { expect, type Locator, type Page, test } from "@playwright/test";
 import tokens from "../../docs/design/tokens.json" with { type: "json" };
 import { generalSansDir, generalSansProof, routeGeneralSans } from "./general-sans-route.ts";
 import { checkOffline, html, screenshotDir } from "./support.ts";
@@ -23,6 +23,16 @@ const BANNED_HTML_STRINGS = [
   "Hold: Approve",
 ];
 
+/**
+ * A deliberate click on a consent or recovery action: after the shared consent guard window
+ * (500 ms from the moment it appeared) has passed. Earlier clicks are blocked by design.
+ */
+async function clickWhenArmed(button: Locator) {
+  await expect(button).toBeVisible();
+  await button.page().waitForTimeout(550);
+  await button.click();
+}
+
 async function openCanvas(page: Page, query = "") {
   await page.addInitScript(() => {
     (globalThis as Record<string, unknown>).__MYCO_ASSERT_CANVAS_FONT__ = true;
@@ -44,7 +54,7 @@ async function openCanvas(page: Page, query = "") {
 async function answerSoylentInFocus(page: Page) {
   await page.evaluate(() => window.__MYCO_CANVAS__?.openFocusWithOrigin("extract-soylent"));
   const soylentFocus = page.getByRole("region", { name: "Focus view: extract soylent" });
-  await soylentFocus.getByRole("button", { name: "Answer" }).click();
+  await clickWhenArmed(soylentFocus.getByRole("button", { name: "Answer" }));
   await page.keyboard.press("Escape");
   await expect(soylentFocus).toHaveCount(0);
 }
@@ -351,14 +361,18 @@ test("automated assertions: bounds, font >= 12px serif, zero borders, Reject/Und
 
   // Reject decision shows "Undo" and "Approve instead", and Undo restores pending Hold
   await openCanvas(page, "t=50&fork=1&sel=merge");
-  await page.locator("[data-canvas-card-actions]").getByRole("button", { name: "Reject" }).click();
+  await clickWhenArmed(
+    page.locator("[data-canvas-card-actions]").getByRole("button", { name: "Reject" }),
+  );
   await expect(
     page.locator("[data-canvas-card-actions]").getByRole("button", { name: "Undo" }),
   ).toBeVisible();
   await expect(
     page.locator("[data-canvas-card-actions]").getByRole("button", { name: "Approve instead" }),
   ).toBeVisible();
-  await page.locator("[data-canvas-card-actions]").getByRole("button", { name: "Undo" }).click();
+  await clickWhenArmed(
+    page.locator("[data-canvas-card-actions]").getByRole("button", { name: "Undo" }),
+  );
   await expect(
     page.locator("[data-canvas-card-actions]").getByRole("button", { name: "Approve" }),
   ).toBeVisible();
@@ -498,7 +512,7 @@ test("gate integrity: paused Answer, Reject/Undo scrub, and late-time Fork never
   expect(beforeAnswerState?.timelineT).toBe(50);
   expect(beforeAnswerState?.playing).toBe(false);
 
-  await focusRegion.getByRole("button", { name: "Answer" }).click();
+  await clickWhenArmed(focusRegion.getByRole("button", { name: "Answer" }));
   await expect(focusRegion.locator("[data-focus-state]")).toHaveText("Running");
   const afterAnswerState = await page.evaluate(() => window.__MYCO_CANVAS__?.getState());
   expect(afterAnswerState?.timelineT).toBe(50);
@@ -530,7 +544,9 @@ test("gate integrity: paused Answer, Reject/Undo scrub, and late-time Fork never
   // 2. Reject / Undo on merge never sets Verified across subsequent scrub forward,
   //    and invalidating a previously playback-verified merge clears its Verified state on scrub forward.
   await openCanvas(page, "t=50&fork=1&sel=merge");
-  await page.locator("[data-canvas-card-actions]").getByRole("button", { name: "Reject" }).click();
+  await clickWhenArmed(
+    page.locator("[data-canvas-card-actions]").getByRole("button", { name: "Reject" }),
+  );
   await page.evaluate(() => window.__MYCO_CANVAS__?.setTimelineT(55, false));
   await page.waitForTimeout(80);
   const mergeBoxAfterReject = await page.evaluate(() =>
@@ -542,7 +558,7 @@ test("gate integrity: paused Answer, Reject/Undo scrub, and late-time Fork never
   await expect(mergeFocus.locator("[data-focus-state]")).toHaveText("Hold");
   await expect(mergeFocus).toContainText("Rejected by you");
 
-  await mergeFocus.getByRole("button", { name: "Undo" }).click();
+  await clickWhenArmed(mergeFocus.getByRole("button", { name: "Undo" }));
   await expect(mergeFocus.locator("[data-focus-state]")).toHaveText("Hold");
   await expect(mergeFocus.getByRole("button", { name: "Approve" })).toBeVisible();
   await page.keyboard.press("Escape");
@@ -558,7 +574,9 @@ test("gate integrity: paused Answer, Reject/Undo scrub, and late-time Fork never
   await page.evaluate(() => window.__MYCO_CANVAS__?.setTimelineT(50, false));
   await page.waitForTimeout(80);
   await answerSoylentInFocus(page);
-  await page.locator("[data-canvas-card-actions]").getByRole("button", { name: "Approve" }).click();
+  await clickWhenArmed(
+    page.locator("[data-canvas-card-actions]").getByRole("button", { name: "Approve" }),
+  );
   await page.evaluate(() => window.__MYCO_CANVAS__?.setTimelineT(53.8, true));
   await expect
     .poll(
@@ -573,7 +591,7 @@ test("gate integrity: paused Answer, Reject/Undo scrub, and late-time Fork never
     .toBe(tokens.layout.canvasChipHeight);
   await page.evaluate(() => window.__MYCO_CANVAS__?.setTimelineT(50, false));
   await page.evaluate(() => window.__MYCO_CANVAS__?.openFocusWithOrigin("merge"));
-  await mergeFocus.getByRole("button", { name: /Take over/ }).click();
+  await clickWhenArmed(mergeFocus.getByRole("button", { name: /Take over/ }));
   await expect(mergeFocus.locator("[data-focus-state]")).toHaveText("You");
   await page.evaluate(() => window.__MYCO_CANVAS__?.setTimelineT(55, false));
   await page.waitForTimeout(80);
@@ -633,7 +651,9 @@ test("gate integrity: paused Answer, Reject/Undo scrub, and late-time Fork never
   // Merge waits on every extract (issue 1111): answer soylent and let one tick record the fork
   // and soylent gates before the 59.1 tick that records merge's gate.
   await answerSoylentInFocus(page);
-  await page.locator("[data-canvas-card-actions]").getByRole("button", { name: "Approve" }).click();
+  await clickWhenArmed(
+    page.locator("[data-canvas-card-actions]").getByRole("button", { name: "Approve" }),
+  );
   await page.evaluate(() => window.__MYCO_CANVAS__?.advancePlaybackTo(59.05));
   await page.evaluate(() => window.__MYCO_CANVAS__?.advancePlaybackTo(59.1));
   await page.waitForTimeout(80);
@@ -773,7 +793,9 @@ test("gate integrity: paused Answer, Reject/Undo scrub, and late-time Fork never
   await page.waitForTimeout(80);
   // Merge waits on every extract (issue 1111): soylent answered, upstream gates on 59.98.
   await answerSoylentInFocus(page);
-  await page.locator("[data-canvas-card-actions]").getByRole("button", { name: "Approve" }).click();
+  await clickWhenArmed(
+    page.locator("[data-canvas-card-actions]").getByRole("button", { name: "Approve" }),
+  );
   await page.evaluate(() => window.__MYCO_CANVAS__?.advancePlaybackTo(59.98));
   await page.evaluate(() => window.__MYCO_CANVAS__?.advancePlaybackTo(60.05));
   await page.waitForTimeout(80);
@@ -832,7 +854,9 @@ test("gate integrity: paused Answer, Reject/Undo scrub, and late-time Fork never
   // Soylent answered first (issue 1111): real frames then record soylent and fork, merge, and
   // final-check gates on three separate ceiling frames before playback stops.
   await answerSoylentInFocus(page);
-  await page.locator("[data-canvas-card-actions]").getByRole("button", { name: "Approve" }).click();
+  await clickWhenArmed(
+    page.locator("[data-canvas-card-actions]").getByRole("button", { name: "Approve" }),
+  );
   await page.locator("[data-canvas-status]").getByRole("button", { name: "Play" }).click();
   await expect
     .poll(
@@ -865,7 +889,9 @@ test("gate integrity: paused Answer, Reject/Undo scrub, and late-time Fork never
   // Merge waits on every extract (issue 1111): answer soylent, and let one tick record the fork and
   // soylent gates before the tick that records merge's gate.
   await answerSoylentInFocus(page);
-  await page.locator("[data-canvas-card-actions]").getByRole("button", { name: "Approve" }).click();
+  await clickWhenArmed(
+    page.locator("[data-canvas-card-actions]").getByRole("button", { name: "Approve" }),
+  );
   await page.evaluate(() => window.__MYCO_CANVAS__?.advancePlaybackTo(59));
   await page.evaluate(() => window.__MYCO_CANVAS__?.advancePlaybackTo(59.125));
   await page.waitForTimeout(80);
@@ -1070,7 +1096,9 @@ test("gate integrity: queued rAF after Pause or Pause/Play never records Final c
   // Merge waits on every extract (issue 1111): answer soylent, and let one tick record the fork and
   // soylent gates before the tick that records merge's gate.
   await answerSoylentInFocus(page);
-  await page.locator("[data-canvas-card-actions]").getByRole("button", { name: "Approve" }).click();
+  await clickWhenArmed(
+    page.locator("[data-canvas-card-actions]").getByRole("button", { name: "Approve" }),
+  );
   await page.evaluate(() => window.__MYCO_CANVAS__?.advancePlaybackTo(59));
   await page.evaluate(() => window.__MYCO_CANVAS__?.advancePlaybackTo(59.125));
   await page.evaluate(() => window.__MYCO_CANVAS__?.setTimelineT(60, false));
