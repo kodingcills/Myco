@@ -558,10 +558,14 @@ describe("validateContainer (#559 round 1, D1-D6): fixed codes, never a value, n
       expect(ps).toEqual(
         expect.arrayContaining([
           "BLOBS_PRESENT blobs/",
-          `UNREFERENCED episodes/${"0".repeat(64)}.json`,
+          // #988 item 5: an unreferenced content-address name is numbered, never printed.
+          "UNREFERENCED episodes/#1",
         ]),
       );
-      expect(ps.some((p) => /^STRAY_ENTRY h-[0-9a-f]{12}$/.test(p))).toBe(true);
+      expect(ps.some((p) => p.includes("0".repeat(64)))).toBe(false);
+      // #585: a lone stray is #1 (numbered among the strays only), never any digest of its name.
+      expect(ps).toContain("STRAY_ENTRY #1");
+      expect(ps.some((p) => /h-[0-9a-f]/.test(p))).toBe(false);
       expect(ps.some((p) => p.includes("Smith"))).toBe(false);
     });
   });

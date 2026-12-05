@@ -42,9 +42,9 @@ import {
   mkdirSync,
   mkdtempSync,
   readdirSync,
-  readFileSync,
   renameSync,
   rmSync,
+  type Stats,
   writeFileSync,
 } from "node:fs";
 import { basename, dirname, join } from "node:path";
@@ -83,6 +83,7 @@ import {
   sha256Hex,
 } from "./episode.ts";
 import { type HygieneOptions, identityStrings, scanForLeaks } from "./hygiene.ts";
+import { type ContainerReadRefusal, readContainerFile } from "./nonblocking-read.ts";
 
 export { canonicalJson, sha256Hex };
 export const EXPORTER_VERSION = "myco-dataset-exporter/3";
@@ -683,6 +684,7 @@ export const CONTAINER_PROBLEM_CODES = [
   "HARDLINK",
   "TOO_LARGE",
   "MISSING",
+  "SWAPPED",
   "MANIFEST_JSON",
   "MANIFEST_SCHEMA",
   "FILE_HASH",
@@ -703,14 +705,22 @@ export const CONTAINER_PROBLEM_CODES = [
   "LEAK",
   "VALIDATOR_ERROR",
 ] as const;
+export type ContainerProblemCode = (typeof CONTAINER_PROBLEM_CODES)[number];
 
 /** A container file is at most this large (an export is far smaller; a huge file is refused, not read). */
 export const CONTAINER_MAX_FILE_BYTES = 64 * 1024 * 1024;
 /** JSON nesting deeper than this is refused before anything recursive touches it. */
 export const CONTAINER_MAX_DEPTH = 32;
 
-/** A foreign directory-entry name, never echoed: `h-` plus 12 hex of its sha256. */
-const nameRef = (name: string) => `h-${sha256Hex(name).slice(0, 12)}`;
+/**
+ * The references of a directory's foreign entry names, never echoed and never digested (#585):
+ * `#1` to `#<k>` for the k foreign names, numbered among the foreign names ONLY and never sorted
+ * with the layout names. The caller reports them as one contiguous run, after every fixed-name
+ * problem of that directory, so the problem text is a function of k alone: two directories whose
+ * foreign entries differ only in their names give identical text, and no bit of any name (not
+ * even where it sorts) can be read from it.
+ */
+const foreignRefs = (foreign: readonly string[]): string[] => foreign.map((_, i) => `#${i + 1}`);
 
 /** Deepest nesting of a parsed JSON value, iteratively (stops once past `limit`). */
 function depthOf(value: unknown, limit: number): number {
@@ -730,12 +740,16 @@ function depthOf(value: unknown, limit: number): number {
  * Validates an exported container directory (TIF-265; #559 round 1, D1-D6). Returns problems,
  * each `CODE location` with a fixed code (`CONTAINER_PROBLEM_CODES`) and a location that is a
  * fixed file name, a record index or a JSON path: never a value, and a foreign entry name only as
- * `h-<12 hex>`. Empty means valid. NEVER throws: every read is guarded, nesting is bounded before
- * any recursive check, and anything unexpected is `VALIDATOR_ERROR`.
+ * `#<n>`, numbered among the foreign names only, never a digest of it (#585). Empty means valid.
+ * NEVER throws and never blocks: every read is guarded, a file is read only through a
+ * non-blocking open of the file its lstat saw (`readContainerFile`, ./nonblocking-read.ts, #587),
+ * nesting is bounded before any recursive check, and anything unexpected is `VALIDATOR_ERROR`.
  *
  * Refuses: a root that is missing, not a directory or a link; any entry outside the layout,
  * `blobs/` by name (digest-only); a link, a non-regular file, a hard link (`nlink > 1`) or a file
- * over `CONTAINER_MAX_FILE_BYTES`, for every file and for `episodes/`; a manifest that is not JSON
+ * over `CONTAINER_MAX_FILE_BYTES`, for every file and for `episodes/`; a file swapped between its
+ * lstat and its read (`NOT_REGULAR` for a FIFO or other non-file, `SWAPPED` for another file);
+ * a manifest that is not JSON
  * or fails its schema (a blob in it included); a records or schema file that does not hash to the
  * manifest; a record count, a record line's digest, its schema (`datasetRecordSchema`), its free
  * fields' closed grammar or its episode id and label that disagree with the manifest; an episode
@@ -754,28 +768,58 @@ function depthOf(value: unknown, limit: number): number {
  * its source episodes instead.
  */
 export function containerHashLedger(dir: string, hygiene?: HygieneOptions): HashLedger {
-  const problems = validateContainer(dir, hygiene);
+  // The ledger is built from the very bytes the validation read and checked (#587 item 3): no
+  // file is read a second time, so nothing can be swapped in between.
+  const texts = new Map<string, string>();
+  const problems = validateContainerReading(dir, hygiene, texts);
   if (problems.length > 0)
     throw new Error(`hash ledger refused: the container is invalid (${problems[0]})`);
-  const lines = readFileSync(join(dir, "records.jsonl"), "utf8")
+  const checked = (rel: string): string => {
+    const text = texts.get(rel);
+    if (text === undefined) throw new Error("hash ledger refused: a container file was not read");
+    return text;
+  };
+  const lines = checked("records.jsonl")
     .split("\n")
     .filter((l) => l.length > 0)
     .map((l) => JSON.parse(l) as { episode: { file: string } });
-  const episodes = lines.map(
-    (r) => JSON.parse(readFileSync(join(dir, r.episode.file), "utf8")) as Episode,
-  );
+  const episodes = lines.map((r) => JSON.parse(checked(r.episode.file)) as Episode);
   return hashLedgerOf(episodes, lines);
 }
 
 export function validateContainer(dir: string, hygiene?: HygieneOptions): string[] {
+  return validateContainerReading(dir, hygiene);
+}
+
+function validateContainerReading(
+  dir: string,
+  hygiene?: HygieneOptions,
+  texts?: Map<string, string>,
+): string[] {
   try {
-    return checkContainer(dir, hygiene);
+    return checkContainer(dir, hygiene, texts);
   } catch {
     return ["VALIDATOR_ERROR $"];
   }
 }
 
-function checkContainer(dir: string, hygiene?: HygieneOptions): string[] {
+/** The container problem a refused non-blocking read becomes (#587 item 3). */
+const READ_REFUSAL_PROBLEM: Readonly<Record<ContainerReadRefusal, ContainerProblemCode>> = {
+  missing: "MISSING",
+  "not-regular": "NOT_REGULAR",
+  swapped: "SWAPPED",
+  "too-large": "TOO_LARGE",
+};
+
+/**
+ * `texts`, when given, receives every file's text exactly as it was read and checked, by its
+ * container path, so a caller never reads a file a second time (`containerHashLedger`).
+ */
+function checkContainer(
+  dir: string,
+  hygiene?: HygieneOptions,
+  texts?: Map<string, string>,
+): string[] {
   const problems: string[] = [];
   // This machine's identity (always), the caller's and the identity file's, by substring in every
   // verbatim field (joined forms included); plus the exporter's own leak scan.
@@ -797,13 +841,13 @@ function checkContainer(dir: string, hygiene?: HygieneOptions): string[] {
     });
   };
   /** lstat a container path; null (and a problem) unless it is a plain file / directory. */
-  const plain = (rel: string, kind: "file" | "dir", label: string): boolean => {
-    let st: ReturnType<typeof lstatSync>;
+  const plainStat = (rel: string, kind: "file" | "dir", label: string): Stats | null => {
+    let st: Stats;
     try {
       st = lstatSync(join(dir, rel));
     } catch {
       problems.push(`MISSING ${label}`);
-      return false;
+      return null;
     }
     if (st.isSymbolicLink()) problems.push(`LINK ${label}`);
     else if (kind === "file" ? !st.isFile() : !st.isDirectory())
@@ -811,17 +855,25 @@ function checkContainer(dir: string, hygiene?: HygieneOptions): string[] {
     else if (kind === "file" && st.nlink > 1) problems.push(`HARDLINK ${label}`);
     else if (kind === "file" && st.size > CONTAINER_MAX_FILE_BYTES)
       problems.push(`TOO_LARGE ${label}`);
-    else return true;
-    return false;
+    else return st;
+    return null;
   };
+  const plain = (rel: string, kind: "file" | "dir", label: string): boolean =>
+    plainStat(rel, kind, label) !== null;
+  // The read never blocks and reads only the file the lstat saw (#587 item 3): a path swapped
+  // for a FIFO between the lstat and the read is refused at once (an O_NONBLOCK open, then
+  // fstat), and one swapped for another file (another inode) is SWAPPED.
   const readText = (rel: string, label: string): string | null => {
-    if (!plain(rel, "file", label)) return null;
-    try {
-      return readFileSync(join(dir, rel), "utf8");
-    } catch {
-      problems.push(`MISSING ${label}`);
+    const st = plainStat(rel, "file", label);
+    if (st === null) return null;
+    const read = readContainerFile(join(dir, rel), CONTAINER_MAX_FILE_BYTES, st);
+    if (!read.ok) {
+      problems.push(`${READ_REFUSAL_PROBLEM[read.code]} ${label}`);
       return null;
     }
+    const text = read.bytes.toString("utf8");
+    texts?.set(rel, text);
+    return text;
   };
 
   // The root and its entries.
@@ -837,10 +889,9 @@ function checkContainer(dir: string, hygiene?: HygieneOptions): string[] {
   } catch {
     return ["CONTAINER_UNREADABLE $"];
   }
-  for (const entry of entries) {
-    if (entry === "blobs") problems.push("BLOBS_PRESENT blobs/");
-    else if (!CONTAINER_ENTRIES.has(entry)) problems.push(`STRAY_ENTRY ${nameRef(entry)}`);
-  }
+  if (entries.includes("blobs")) problems.push("BLOBS_PRESENT blobs/");
+  const strays = entries.filter((e) => e !== "blobs" && !CONTAINER_ENTRIES.has(e));
+  for (const ref of foreignRefs(strays)) problems.push(`STRAY_ENTRY ${ref}`);
 
   // The manifest.
   const manifestText = readText("manifest.json", "manifest.json");
@@ -961,11 +1012,12 @@ function checkContainer(dir: string, hygiene?: HygieneOptions): string[] {
     } catch {
       problems.push("MISSING episodes/");
     }
-    for (const f of names)
-      if (!referenced.has(`episodes/${f}`))
-        problems.push(
-          `UNREFERENCED ${/^[0-9a-f]{64}\.json$/.test(f) ? `episodes/${f}` : `episodes/${nameRef(f)}`}`,
-        );
+    // Every unreferenced name is foreign, a content-address-shaped one included (#988 item 5): no
+    // record points at it, so its 64 hex characters are bound to nothing the export holds and
+    // could carry anything. All of them are one run of `episodes/#<n>` (#585), so the text
+    // depends only on how many there are, never on any name or the listing order.
+    const unreferenced = names.filter((f) => !referenced.has(`episodes/${f}`));
+    for (const ref of foreignRefs(unreferenced)) problems.push(`UNREFERENCED episodes/${ref}`);
   } else if (lines.length === 0 && entries.includes("episodes")) {
     try {
       if (plain("episodes", "dir", "episodes/") && readdirSync(join(dir, "episodes")).length > 0)
