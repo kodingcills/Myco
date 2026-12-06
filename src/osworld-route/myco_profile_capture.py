@@ -168,18 +168,19 @@ def _execute(base, command):
 
 
 def libreoffice_running(base):
-    """Check every matching process, including those without a window."""
-    code, output, error = _execute(base, ["ps", "-C", LIBREOFFICE_PROCESS, "-o", "state="])
-    states = output.split()
+    """Check for live threads in every matching process, even without a window."""
+    code, output, error = _execute(base, ["ps", "-C", LIBREOFFICE_PROCESS, "-o", "state=,nlwp="])
+    rows = output.strip().splitlines()
     if error:
         raise CaptureFault("SERVER_ANSWER_INVALID")
-    if code == 1 and not states:
+    if code == 1 and not rows:
         return False  # procps found no matching process
-    if code != 0 or not states or any(not re.fullmatch(r"[DRSITtWXZ]", state) for state in states):
+    if code != 0 or not rows or any(
+            not re.fullmatch(r"[DRSITtWXZ][ \t]+[1-9][0-9]*", row.strip()) for row in rows):
         raise CaptureFault("SERVER_ANSWER_INVALID")
-    # The fleet can retain a defunct child of PID 1. A zombie has already exited and
-    # cannot write the profile, even though pgrep still returns its PID (#1139).
-    return any(state != "Z" for state in states)
+    # A defunct leader can still have siblings writing the profile (#1141).
+    # Only a lone zombie is safe to ignore, including unreaped children of PID 1 (#1139).
+    return any(row.split() != ["Z", "1"] for row in rows)
 
 
 def impress_window_open(base):

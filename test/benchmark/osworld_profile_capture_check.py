@@ -44,7 +44,7 @@ import types
 (HOOK_DIR, ROUTE_DIR, FLEET_DIR, WORK, TSX, GATE_ENTRY, GATE_TASKS,
  FLEET_PROFILE) = sys.argv[1:9]
 
-PROCESS_STATE = {"command": ["ps", "-C", "soffice.bin", "-o", "state="], "shell": False}
+PROCESS_STATE = {"command": ["ps", "-C", "soffice.bin", "-o", "state=,nlwp="], "shell": False}
 
 stub = os.path.join(WORK, "stub")
 os.makedirs(os.path.join(stub, "desktop_env", "providers"), exist_ok=True)
@@ -141,6 +141,7 @@ class FakeOffice:
         self.process_probe_after_close = None
         self.next_process_probe = None
         self.zombie = False
+        self.defunct_leader = False
         self.live_state = "S"
         self.window_delay = None
         self.status = {}
@@ -162,6 +163,8 @@ class FakeOffice:
     def _up(self):
         with self.lock:
             self.pending = None
+            if self.defunct_leader:
+                self.defunct_leader, self.zombie = False, True
             if self.window_delay is not None:
                 # The process first, its window later (B4): two separate steps.
                 self.running = True
@@ -184,7 +187,12 @@ class FakeOffice:
             command = body.get("command")
             error = ""
             if command == PROCESS_STATE["command"]:
-                states = (["Z"] if self.zombie else []) + ([self.live_state] if self.running else [])
+                states = ["Z 1"] if self.zombie or self.defunct_leader else []
+                if self.running:
+                    if self.defunct_leader:
+                        states[-1] = "Z 2"
+                    else:
+                        states.append(self.live_state + " 1")
                 code, out = (0, "\n".join(states)) if states else (1, "")
                 if self.process_probe_code is not None:
                     code, out = self.process_probe_code, ""
@@ -208,6 +216,9 @@ class FakeOffice:
             TIMELINE.append((self.name, "close-request"))
             if getattr(self, "process_probe_code_after_close", None) is not None:
                 self.process_probe_code = self.process_probe_code_after_close
+            if self.defunct_leader and self.running and not self.hold:
+                self._exit()  # The last sibling exits in response to the close, without a timer.
+                return 200, b"Window closed successfully."
             with self.lock:
                 if self.process_probe_after_close is not None:
                     # Deliver the scripted reply on the next poll without racing the exit timer.
@@ -708,6 +719,15 @@ def hold_without_window(trial, office):
     office.hold, office.window = True, False
 
 
+def hold_defunct_leader(trial, office):
+    hold_without_window(trial, office)
+    office.defunct_leader = True
+
+
+_trial, closing["liveSibling"] = close_case("close-live-sibling", setup=hold_defunct_leader)
+_trial, closing["siblingExited"] = close_case(
+    "close-sibling-exited", setup=lambda t, o: setattr(o, "defunct_leader", True))
+
 _trial, closing["closeTimeout"] = close_case("close-timeout", setup=hold_without_window)
 
 def hold_live_with_zombie(trial, office, state):
@@ -750,11 +770,14 @@ for _code in (2, 3):
         "close-process-probe-after-%d" % _code,
         setup=lambda t, o, c=_code: setattr(o, "process_probe_code_after_close", c))
 for _name, _reply in (("processProbeStderr", (1, "", "ps: failed")),
-                      ("processProbeFailedWithZombie", (2, "Z\n", "")),
-                      ("processProbeExit1WithZombie", (1, "Z\n", "")),
-                      ("processProbeExit1WithLive", (1, "S\n", "")),
+                      ("processProbeFailedWithZombie", (2, "Z 1\n", "")),
+                      ("processProbeExit1WithZombie", (1, "Z 1\n", "")),
+                      ("processProbeExit1WithLive", (1, "S 1\n", "")),
                       ("processProbeEmptySuccess", (0, "", "")),
-                      ("processProbeUnknownState", (0, "Z\n?\n", ""))):
+                      ("processProbeUnknownState", (0, "Z 1\n? 1\n", "")),
+                      ("processProbeMissingCount", (0, "Z\n", "")),
+                      ("processProbeZeroCount", (0, "Z 0\n", "")),
+                      ("processProbeExtraColumn", (0, "Z 1 2\n", ""))):
     _trial, closing[_name] = close_case(
         "close-" + _name, setup=lambda t, o, r=_reply: setattr(o, "process_probe_after_close", r))
 # Round 2, B4: the reopen waits for Impress's window, not only for its process: here the process
@@ -839,7 +862,9 @@ closing["providerRefusals"] = {name: provider_call(route, body) for name, (route
                                    "shell": True}),
     "launchShellLine": ("/setup/launch", {"command": "any shell line", "shell": True}),
     "otherCommand": ("/execute", {"command": ["rm", "-rf", "/home/user"], "shell": False}),
-    "shellString": ("/execute", {"command": "ps -C soffice.bin -o state=", "shell": False}),
+    "oldProcessProbe": ("/execute", {"command": ["ps", "-C", "soffice.bin", "-o", "state="],
+                                     "shell": False}),
+    "shellString": ("/execute", {"command": "ps -C soffice.bin -o state=,nlwp=", "shell": False}),
     "shellTrue": ("/execute", dict(PROCESS_STATE, shell=True)),
     "extraKey": ("/execute", dict(PROCESS_STATE, timeout=5)),
     "missingKey": ("/execute", {"command": PROCESS_STATE["command"]}),

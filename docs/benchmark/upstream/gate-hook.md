@@ -779,12 +779,16 @@ by the hook (which itself still does no file access):
   fixed calls, the ones the capture makes, and refuses anything else before any request is
   sent (`DESKTOP_ROUTE_INVALID` for another route, `DESKTOP_BODY_INVALID` for any other body:
   another command, a shell string, an extra or missing key, a value of another type):
-  - `/execute` with `{"command": ["ps", "-C", "soffice.bin", "-o", "state="], "shell": false}`;
+  - `/execute` with `{"command": ["ps", "-C", "soffice.bin", "-o", "state=,nlwp="], "shell": false}`;
   - `/execute` with `{"command": ["wmctrl", "-l"], "shell": false}`;
   - `/execute` with the fixed `myco-impress-save-prompt` request, expanded by the provider to
     a three-second read-only AT-SPI probe with a code-only result;
   - `/setup/close_window` with `{"window_name": "LibreOffice", "strict": false, "by_class": false}`;
   - `/setup/launch` with `{"command": ["libreoffice", "--impress"], "shell": false}`.
+
+  The process probe reports the leader state and the kernel thread count in the same row.
+  A zombie leader with more than one thread keeps capture waiting. A lone zombie has
+  exited. The probe rejects malformed rows, inconsistent exit codes, and stderr.
 
   So the handle cannot run any other command in the guest. The capture holds no network client
   of its own (the route's independence test forbids one). The whole answer is bounded by one
