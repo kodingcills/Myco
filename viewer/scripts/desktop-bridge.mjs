@@ -12,6 +12,7 @@ const STALE_MS = 1250;
 const VIEW_LEASE_MS = 2000;
 const DESKTOP_ID = /^d[1-9][0-9]{0,5}$/;
 const PNG_SIGNATURE = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
+const MAX_SCREENSHOT_BYTES = 8 * 1024 * 1024;
 const BUTTONS = ["left", "middle", "right"];
 const KEYS =
   /^(?:[a-z0-9`~!@#$%^&*()_+=[\]{}\\|;:'",.<>/? -]|enter|tab|backspace|delete|insert|home|end|pageup|pagedown|left|right|up|down|f(?:[1-9]|1[0-2]))$/;
@@ -166,7 +167,14 @@ export async function startDesktopBridge({
         await response.body?.cancel();
         throw new Error("Screenshot unavailable");
       }
-      const png = Buffer.from(await response.arrayBuffer());
+      const chunks = [];
+      let size = 0;
+      for await (const chunk of response.body) {
+        size += chunk.byteLength;
+        if (size > MAX_SCREENSHOT_BYTES) throw new Error("Screenshot too large");
+        chunks.push(chunk);
+      }
+      const png = Buffer.concat(chunks, size);
       if (
         png.length < 33 ||
         !png.subarray(0, 8).equals(PNG_SIGNATURE) ||
@@ -229,6 +237,8 @@ export async function startDesktopBridge({
       response.writeHead(200, {
         "Content-Type": "text/html; charset=utf-8",
         "Cache-Control": "no-store",
+        "Content-Security-Policy": "frame-ancestors 'none'",
+        "X-Frame-Options": "DENY",
       });
       response.end(html);
       return;
@@ -339,10 +349,12 @@ export async function startDesktopBridge({
     server.once("error", reject);
     server.listen(port, HOST, resolve);
   });
-  origin = `http://${HOST}:${server.address().port}`;
+  const { address, port: boundPort } = server.address();
+  origin = `http://${HOST}:${boundPort}`;
   const watchdog = setInterval(() => expire(performance.now()), 50);
   return {
     origin,
+    address,
     async close() {
       clearInterval(watchdog);
       changeView("off", []);

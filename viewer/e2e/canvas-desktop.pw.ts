@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { mkdir } from "node:fs/promises";
-import { createServer } from "node:http";
+import { createServer, request } from "node:http";
 import type { AddressInfo } from "node:net";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -8,7 +8,15 @@ import { test as base, expect, type Page } from "@playwright/test";
 import { startDesktopBridge } from "../scripts/desktop-bridge.mjs";
 import { CONSENT_GUARD_MS } from "../src/canvas/consent-guard.ts";
 import { generalSansDir, generalSansProof, routeGeneralSans } from "./general-sans-route.ts";
-import { boot, checkOffline, html, runs, waitForRun, zipUpload } from "./support.ts";
+import {
+  boot,
+  checkOffline,
+  html,
+  pickerByKeyboard,
+  runs,
+  waitForRun,
+  zipUpload,
+} from "./support.ts";
 
 const MOCK_FRAME_LABEL = "Mock · Not evidence";
 const focusQuery = "#/canvas?live=1&scenario=scale&focus=scale-ext-061";
@@ -17,14 +25,16 @@ const tinyPng = Buffer.from(
   "base64",
 );
 
-async function fakeController(png: Buffer) {
+async function fakeController(png: Buffer, screenshotDelay: number) {
   const calls: number[] = [];
   const actions: string[] = [];
+  let actionDelay = 0;
   let streaming = true;
   let stalled = false;
   const server = createServer(async (request, response) => {
     if (request.url === "/screenshot" && request.method === "GET") {
       calls.push(performance.now());
+      if (screenshotDelay) await delay(screenshotDelay);
       if (stalled) return;
       if (streaming) {
         response.writeHead(200, { "Content-Type": "image/png" }).end(png);
@@ -42,6 +52,7 @@ async function fakeController(png: Buffer) {
         return;
       }
       actions.push(body.command[2]);
+      if (actionDelay) await delay(actionDelay);
       response.writeHead(200, { "Content-Type": "application/json" }).end('{"returncode":0}');
       return;
     }
@@ -60,6 +71,9 @@ async function fakeController(png: Buffer) {
     },
     setStalled(value: boolean) {
       stalled = value;
+    },
+    setActionDelay(ms: number) {
+      actionDelay = ms;
     },
     async close() {
       server.closeAllConnections();
@@ -94,9 +108,15 @@ async function fakeDesktop(page: Page) {
 type Controller = Awaited<ReturnType<typeof fakeController>>;
 
 const test = base.extend<{
-  fleet: (options?: { count?: number; png?: Buffer; grantMs?: number }) => Promise<{
+  fleet: (options?: {
+    count?: number;
+    png?: Buffer;
+    grantMs?: number;
+    screenshotDelay?: number;
+  }) => Promise<{
     controllers: Controller[];
     origin: string;
+    address: string;
     audit: { type: string; desktop: string; reason?: string }[];
   }>;
 }>({
@@ -105,8 +125,10 @@ const test = base.extend<{
     const controllers: Controller[] = [];
     let bridge: Awaited<ReturnType<typeof startDesktopBridge>> | undefined;
     try {
-      await use(async ({ count = 1, png = tinyPng, grantMs } = {}) => {
-        for (let i = 0; i < count; i++) controllers.push(await fakeController(png));
+      await use(async ({ count = 1, png = tinyPng, grantMs, screenshotDelay = 0 } = {}) => {
+        for (let i = 0; i < count; i++) {
+          controllers.push(await fakeController(png, screenshotDelay));
+        }
         const audit: { type: string; desktop: string; reason?: string }[] = [];
         bridge = await startDesktopBridge({
           desktops: controllers.map((controller, i) => [`d${i + 1}`, controller.port]),
@@ -114,7 +136,7 @@ const test = base.extend<{
           grantMs,
           audit: (entry: (typeof audit)[number]) => audit.push(entry),
         });
-        return { controllers, origin: bridge.origin, audit };
+        return { controllers, origin: bridge.origin, address: bridge.address, audit };
       });
     } finally {
       await bridge?.close();
@@ -125,21 +147,170 @@ const test = base.extend<{
 
 function bridgeClient(origin: string) {
   const viewer = randomUUID();
-  return (path: string, body: object) =>
+  return (path: string, body: object, headers: Record<string, string> = {}) =>
     fetch(`${origin}/desktop/${path}`, {
       method: "POST",
-      headers: { "Content-Type": "application/json", Origin: origin },
+      headers: { "Content-Type": "application/json", Origin: origin, ...headers },
       body: JSON.stringify({ viewer, ...body }),
     });
 }
 
-async function waitForFrame(post: ReturnType<typeof bridgeClient>, id: string) {
+async function waitForFrame(
+  post: ReturnType<typeof bridgeClient>,
+  id: string,
+  mode: "focus" | "thumbnails" = "focus",
+) {
   await expect
     .poll(async () => {
-      const view = await post("view", { mode: "focus", ids: [id] });
+      const view = await post("view", { mode, ids: [id] });
       return Boolean((await view.json()).frames[0]?.data);
     })
     .toBe(true);
+}
+
+function requestWithHost(origin: string, method: "GET" | "POST", host: string) {
+  const body = JSON.stringify({ viewer: randomUUID(), mode: "off", ids: [] });
+  const path = method === "GET" ? "/" : "/desktop/view";
+  return new Promise<number | undefined>((resolve, reject) => {
+    const req = request(
+      new URL(path, origin),
+      { method, headers: { Host: host, Origin: origin, "Content-Type": "application/json" } },
+      (response) => {
+        response.resume();
+        resolve(response.statusCode);
+      },
+    );
+    req.once("error", reject);
+    req.end(method === "POST" ? body : undefined);
+  });
+}
+
+test("bridge binds only to IPv4 loopback", async ({ fleet }) => {
+  const { address } = await fleet();
+  expect(address).toBe("127.0.0.1");
+});
+
+for (const method of ["GET", "POST"] as const) {
+  test(`bridge rejects a foreign Host on ${method}`, async ({ fleet }) => {
+    const { origin } = await fleet();
+    expect(await requestWithHost(origin, method, new URL(origin).host)).toBe(200);
+    expect(await requestWithHost(origin, method, `example.invalid:${new URL(origin).port}`)).toBe(
+      403,
+    );
+  });
+}
+
+test("bridge rejects a foreign Origin", async ({ fleet }) => {
+  const { origin } = await fleet();
+  const post = bridgeClient(origin);
+  const view = { mode: "off", ids: [] };
+  expect((await post("view", view, { Origin: "http://example.invalid" })).status).toBe(403);
+  expect((await post("view", view)).status).toBe(200);
+});
+
+test("bridge requires JSON Content-Type", async ({ fleet }) => {
+  const { origin } = await fleet();
+  const post = bridgeClient(origin);
+  const view = { mode: "off", ids: [] };
+  expect((await post("view", view, { "Content-Type": "text/plain" })).status).toBe(403);
+  expect((await post("view", view)).status).toBe(200);
+});
+
+const keyA = { kind: "key", key: "a", modifiers: [] };
+
+async function grantDesktop(post: ReturnType<typeof bridgeClient>) {
+  const result = await post("take-over", { id: "d1" });
+  expect(result.status).toBe(200);
+  return (await result.json()).token as string;
+}
+
+test("Hand back aborts an in-flight controller request", async ({ fleet }) => {
+  const {
+    origin,
+    controllers: [controller],
+  } = await fleet();
+  const post = bridgeClient(origin);
+  await waitForFrame(post, "d1");
+  const token = await grantDesktop(post);
+  controller!.setActionDelay(600);
+  const pending = post("input", { id: "d1", token, event: keyA });
+  await expect.poll(() => controller!.actions.length, { intervals: [10] }).toBe(1);
+  expect((await post("hand-back", { id: "d1", token })).status).toBe(204);
+  expect((await pending).status).toBe(502);
+});
+
+test("bridge binds each input grant to its viewer", async ({ fleet }) => {
+  const {
+    origin,
+    controllers: [controller],
+  } = await fleet();
+  const post = bridgeClient(origin);
+  await waitForFrame(post, "d1");
+  const token = await grantDesktop(post);
+  const input = { id: "d1", token, event: keyA };
+  expect((await bridgeClient(origin)("input", input)).status).toBe(403);
+  expect(controller!.actions).toEqual([]);
+  expect((await post("input", input)).status).toBe(204);
+  expect(controller!.actions).toHaveLength(1);
+});
+
+test("bridge cannot grant Take over from a live thumbnail", async ({ fleet }) => {
+  const { origin } = await fleet();
+  const post = bridgeClient(origin);
+  await waitForFrame(post, "d1", "thumbnails");
+  expect((await post("take-over", { id: "d1" })).status).toBe(409);
+});
+
+test("bridge cannot grant Take over before the first Focus frame", async ({ fleet }) => {
+  const {
+    origin,
+    controllers: [controller],
+  } = await fleet();
+  controller!.setStalled(true);
+  const post = bridgeClient(origin);
+  expect((await post("view", { mode: "focus", ids: ["d1"] })).status).toBe(200);
+  await expect.poll(() => controller!.calls.length).toBeGreaterThan(0);
+  expect((await post("take-over", { id: "d1" })).status).toBe(409);
+});
+
+for (const [field, event] of [
+  ["key", { ...keyA, key: "unsupported" }],
+  ["coordinates", { kind: "click", x: "0", y: 0, button: "left" }],
+  ["button", { kind: "click", x: 0, y: 0, button: "x2" }],
+] as const) {
+  test(`bridge validates input ${field} before dispatch`, async ({ fleet }) => {
+    const {
+      origin,
+      controllers: [controller],
+    } = await fleet();
+    const post = bridgeClient(origin);
+    await waitForFrame(post, "d1");
+    const token = await grantDesktop(post);
+    for (const invalid of field === "coordinates" ? [event, { ...event, x: 1 }] : [event]) {
+      expect((await post("input", { id: "d1", token, event: invalid })).status).toBe(400);
+    }
+    expect(controller!.actions).toEqual([]);
+  });
+}
+
+for (const [kind, png] of [
+  ["HTML", Buffer.from("<!doctype html><title>Unavailable</title><p>Try again later</p>")],
+  ["an oversized PNG", Buffer.concat([tinyPng, Buffer.alloc(8 * 1024 * 1024)])],
+] as const) {
+  test(`bridge rejects ${kind} as a screenshot`, async ({ fleet }) => {
+    const {
+      origin,
+      controllers: [controller],
+    } = await fleet({ png });
+    const post = bridgeClient(origin);
+    const view = { mode: "focus", ids: ["d1"] };
+    expect((await post("view", view)).status).toBe(200);
+    // The second poll cannot start until the first body has been handled.
+    await expect.poll(() => controller!.calls.length).toBeGreaterThanOrEqual(2);
+    expect((await post("take-over", { id: "d1" })).status).toBe(409);
+    const { frames } = await (await post("view", view)).json();
+    expect(frames).toEqual([{ id: "d1", available: true }]);
+  });
 }
 
 test("bridge refuses input outside the desktop grant, including after a stall and timeout", async ({
@@ -151,17 +322,12 @@ test("bridge refuses input outside the desktop grant, including after a stall an
     audit,
   } = await fleet({ count: 2, grantMs: 1800 });
   const post = bridgeClient(origin);
-  const event = { kind: "key", key: "a", modifiers: [] };
-  const input = (token?: string, id = "d1") => post("input", { id, token, event });
+  const input = (token?: string, id = "d1") => post("input", { id, token, event: keyA });
 
   await waitForFrame(post, "d1");
   expect((await input()).status).toBe(403);
   expect(first!.actions).toEqual([]);
-  const grant = async () => {
-    const result = await post("take-over", { id: "d1" });
-    expect(result.status).toBe(200);
-    return (await result.json()).token as string;
-  };
+  const grant = () => grantDesktop(post);
   const token = await grant();
   expect((await input(token, "d2")).status).toBe(403);
   expect(second!.actions).toEqual([]);
@@ -249,6 +415,35 @@ function takeoverButton(page: Page) {
   return page.locator("[data-desktop-control]").filter({ hasText: "Take over" });
 }
 
+test("bridge HTML cannot load in a cross-origin frame", async ({ page, fleet }) => {
+  const { origin, audit } = await fleet();
+  const response = await fetch(origin);
+  expect(response.headers.get("content-security-policy")).toBe("frame-ancestors 'none'");
+  expect(response.headers.get("x-frame-options")).toBe("DENY");
+  await response.body?.cancel();
+
+  const parent = "http://127.0.0.1:1/frame-test";
+  await page.context().setOffline(false);
+  await page.route(parent, (route) =>
+    route.fulfill({
+      contentType: "text/html",
+      body: `<iframe title="Desktop viewer" src="${origin}/${focusQuery}"></iframe>`,
+    }),
+  );
+  const desktopRequests: string[] = [];
+  page.on("request", (request) => {
+    const { pathname } = new URL(request.url());
+    if (pathname.startsWith("/desktop/")) desktopRequests.push(pathname);
+  });
+  await page.goto(parent);
+  await expect(page.getByTitle("Desktop viewer")).toHaveCount(1);
+  const [child] = page.mainFrame().childFrames();
+  expect(child?.url()).toBeDefined();
+  expect(child?.url()).not.toContain(origin);
+  expect(desktopRequests).toEqual([]);
+  expect(audit).toEqual([]);
+});
+
 async function desktopInput(page: Page) {
   const frame = page.locator("[data-live-desktop]");
   await frame.click({
@@ -293,6 +488,115 @@ test("the viewer sends input only between guarded Take over and Hand back", asyn
   await desktopInput(page);
   expect(inputs).toHaveLength(2);
   expect(first!.actions).toHaveLength(2);
+});
+
+test("a frame press started before the grant cannot click after it lands", async ({
+  page,
+  fleet,
+}) => {
+  const png = await fakeDesktop(page);
+  await page.setViewportSize({ width: 1440, height: 900 });
+  const {
+    origin,
+    controllers: [controller],
+  } = await fleet({ png });
+  const intercepted = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  await page.route(`${origin}/desktop/take-over`, async (route) => {
+    intercepted.resolve();
+    await release.promise;
+    await route.continue();
+  });
+  const inputs: string[] = [];
+  page.on("request", (request) => {
+    if (request.url() === `${origin}/desktop/input`) inputs.push(request.postDataJSON().event.kind);
+  });
+  await livePage(page, origin);
+  await expect(takeoverButton(page)).toBeVisible();
+  await page.waitForTimeout(CONSENT_GUARD_MS + 50);
+  await takeoverButton(page).click();
+  const frame = page.locator("[data-live-desktop]");
+  try {
+    await intercepted.promise;
+    await expect(frame).toHaveAttribute("data-interactive", "false");
+    const bounds = (await frame.boundingBox())!;
+    await page.mouse.move(bounds.x + bounds.width / 2, bounds.y + bounds.height / 2);
+    await page.mouse.down();
+  } finally {
+    release.resolve();
+  }
+  await expect(frame).toHaveAttribute("data-interactive", "true");
+  await page.mouse.up();
+  await frame.press("q");
+  await expect
+    .poll(() => controller!.actions.at(-1))
+    .toBe('import pyautogui; pyautogui.hotkey("q")');
+  expect(inputs).toEqual(["key"]);
+});
+
+test("Hand back drops queued keys before the next grant", async ({ page, fleet }) => {
+  const {
+    origin,
+    controllers: [controller],
+    audit,
+  } = await fleet();
+  const inputs: string[] = [];
+  page.on("request", (request) => {
+    if (request.url() === `${origin}/desktop/input`) inputs.push(request.postDataJSON().event.key);
+  });
+  await livePage(page, origin);
+  const takeOver = takeoverButton(page);
+  const handBack = page.getByRole("button", { name: "Hand back" });
+  const frame = page.locator("[data-live-desktop]");
+  await expect(takeOver).toBeVisible();
+  await page.waitForTimeout(CONSENT_GUARD_MS + 50);
+  await takeOver.click();
+  await expect(handBack).toBeVisible();
+  await page.waitForTimeout(CONSENT_GUARD_MS + 50);
+
+  controller!.setActionDelay(500);
+  await frame.focus();
+  await page.keyboard.down("a");
+  await expect.poll(() => controller!.actions.length, { intervals: [10] }).toBe(1);
+  for (let i = 0; i < 5; i++) await page.keyboard.down("a");
+  expect(inputs).toEqual(["a"]);
+  await handBack.click();
+  await page.keyboard.up("a");
+  await expect.poll(() => audit.some((entry) => entry.reason === "hand back")).toBe(true);
+
+  controller!.setActionDelay(0);
+  await expect(takeOver).toBeVisible();
+  await page.waitForTimeout(CONSENT_GUARD_MS + 50);
+  await takeOver.click();
+  await expect(frame).toHaveAttribute("data-interactive", "true");
+  await frame.press("q");
+  await expect
+    .poll(() => controller!.actions.at(-1))
+    .toBe('import pyautogui; pyautogui.hotkey("q")');
+  expect(inputs).toEqual(["a", "q"]);
+});
+
+test("a held key must be pressed again after Take over", async ({ page, fleet }) => {
+  const {
+    origin,
+    controllers: [controller],
+  } = await fleet();
+  await livePage(page, origin);
+  await expect(takeoverButton(page)).toBeVisible();
+  const frame = page.locator("[data-live-desktop]");
+  await frame.focus();
+  await page.keyboard.down("a");
+  await page.waitForTimeout(CONSENT_GUARD_MS + 50);
+  await takeoverButton(page).click();
+  await expect(frame).toHaveAttribute("data-interactive", "true");
+  await frame.focus();
+  await page.keyboard.down("a");
+  await page.keyboard.up("a");
+  await frame.press("q");
+  await expect
+    .poll(() => controller!.actions.at(-1))
+    .toBe('import pyautogui; pyautogui.hotkey("q")');
+  expect(controller!.actions).toEqual(['import pyautogui; pyautogui.hotkey("q")']);
 });
 
 test("a real mouse press begun before Take over appeared cannot grant desktop input", async ({
@@ -365,6 +669,37 @@ test("a frozen frame loses Live, dims, and recovers without restoring input", as
   expect(first!.actions).toEqual([]);
 });
 
+test("every live thumbnail redraws as Reconnecting when screenshots stall", async ({
+  page,
+  fleet,
+}) => {
+  const png = await fakeDesktop(page);
+  await page.setViewportSize({ width: 1440, height: 900 });
+  // A capture takes time, so even the newest displayed frame predates the stall.
+  const { origin, controllers } = await fleet({ count: 12, png, screenshotDelay: 100 });
+  await page.addInitScript(() => {
+    const fillText = CanvasRenderingContext2D.prototype.fillText;
+    const thumbnails = new Map<HTMLCanvasElement, string>();
+    Object.assign(window, { thumbnails });
+    CanvasRenderingContext2D.prototype.fillText = function (text, x, y, maxWidth) {
+      if (text === "Live" || thumbnails.has(this.canvas)) thumbnails.set(this.canvas, text);
+      fillText.call(this, text, x, y, maxWidth);
+    };
+  });
+  const statuses = () =>
+    page.evaluate(() => [
+      ...(window as unknown as { thumbnails: Map<HTMLCanvasElement, string> }).thumbnails.values(),
+    ]);
+  await livePage(page, origin, "#/canvas?live=1&scenario=scale&previews=1");
+  // Two of the twelve shelf cards share a desktop and its thumbnail canvas.
+  const streamCount = 11;
+  await expect.poll(statuses).toEqual(Array(streamCount).fill("Live"));
+  for (const controller of controllers) controller.setStalled(true);
+  await expect
+    .poll(statuses, { timeout: 1250, intervals: [25] })
+    .toEqual(Array(streamCount).fill("Reconnecting"));
+});
+
 test("mock and real frames always carry their own provenance label", async ({ page, fleet }) => {
   const png = await fakeDesktop(page);
   const { origin } = await fleet({ png, count: 12 });
@@ -401,13 +736,8 @@ test("an offline mycotrace opens and plays with no bridge", async ({ page }) => 
   const assertOffline = checkOffline(page);
   await boot(page);
   const run = runs[0]!;
-  const mod = process.platform === "darwin" ? "Meta" : "Control";
-  await page.keyboard.press(`${mod}+o`);
-  await expect(page.getByRole("menuitem", { name: "Open files…" })).toBeVisible();
-  const chooser = page.waitForEvent("filechooser");
-  await page.keyboard.press("Home");
-  await page.keyboard.press("Enter");
-  await (await chooser).setFiles(await zipUpload(run.folder, run.name));
+  const chooser = await pickerByKeyboard(page, "files");
+  await chooser.setFiles(await zipUpload(run.folder, run.name));
   await waitForRun(page, run.verdict);
   const playhead = page.getByRole("slider", { name: "Playhead" });
   const initial = await playhead.getAttribute("aria-valuenow");

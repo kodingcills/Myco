@@ -67,10 +67,13 @@ export function LiveDesktopFrame({
   const pointer = useRef<{ id: number; x: number; y: number; button: string } | undefined>(
     undefined,
   );
+  const pressedKeys = useRef(new Set<string>());
   useLayoutEffect(() => {
     if (!interactive) pointer.current = undefined;
+    const keys = pressedKeys.current;
     return () => {
       pointer.current = undefined;
+      keys.clear();
     };
   }, [interactive]);
 
@@ -130,14 +133,14 @@ export function LiveDesktopFrame({
         );
       }}
       onKeyDown={(event) => {
-        if (event.key === "Escape") return;
-        if (interactive) {
-          event.preventDefault();
-          event.stopPropagation();
-        }
+        if (!interactive || event.key === "Escape") return;
+        event.preventDefault();
+        event.stopPropagation();
+        if (event.repeat && !pressedKeys.current.has(event.code)) return;
         const key = NAMED_KEYS[event.key] ?? event.key.toLowerCase();
         if (event.key.length !== 1 && !(event.key in NAMED_KEYS) && !/^F\d{1,2}$/.test(event.key))
           return;
+        pressedKeys.current.add(event.code);
         const modifiers = [];
         if (event.ctrlKey) modifiers.push("ctrl");
         if (event.altKey) modifiers.push("alt");
@@ -146,6 +149,8 @@ export function LiveDesktopFrame({
         if (event.metaKey) modifiers.push("win");
         send({ kind: "key", key, modifiers });
       }}
+      onKeyUp={(event) => pressedKeys.current.delete(event.code)}
+      onBlur={() => pressedKeys.current.clear()}
     >
       {image && <img data-desktop-image src={image.src} alt="" draggable={false} />}
     </div>
