@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { providerNarration, scrubNarration } from "../src/canvas/agent-narration.ts";
@@ -74,6 +75,33 @@ describe("narration redaction", () => {
     ["base64 with slash", "Got tx7JH2Cf/DBq38nBz19ALOfN0vSUrK47W=", "Got [redacted]"],
     ["padding", "Got tx7JH2CfDBq38nBz19ALOfN0vSUrK47W==", "Got [redacted]"],
     ["assignment", "KEY=test-only", "KEY=[redacted]"],
+    ...[
+      "SECRET_KEY",
+      "PRIVATE_KEY",
+      "ACCESS_KEY",
+      "ENCRYPTION_KEY",
+      "SIGNING-KEY",
+      "PROVIDER_API_KEY",
+      "MY_SERVICE_API_KEY",
+      "x-api-key",
+    ].map((name) => [name, `${name}=fixture-value`, `${name}=[redacted]`]),
+    ["header API key", "X-Api-Key: fixture-value", "X-Api-Key: [redacted]"],
+    ["JSON prefixed key", '{"SECRET_KEY":"fixture-value"}', '{"SECRET_KEY":[redacted]}'],
+    [
+      "credentials in URL authority and query",
+      "https://demo:fixture-pass@docs.example.test/Install-2026?access_key=fixture%2Fvalue&tab=files#top",
+      "https://[redacted]@docs.example.test/Install-2026?access_key=[redacted]&tab=files#top",
+    ],
+    [
+      "URL credentials adjacent to punctuation with an embedded at sign",
+      "Open...https://demo:fixture@pass@docs.example.test/Install-2026",
+      "Open...https://[redacted]@docs.example.test/Install-2026",
+    ],
+    [
+      "opaque token in a URL path",
+      `Open https://example.test/recovery/${opaque}.`,
+      "Open https://example.test/recovery/[redacted].",
+    ],
     ["quoted assignment", 'ACCESS_TOKEN="test value" saved', "ACCESS_TOKEN=[redacted] saved"],
     ["multiple values", "key=short; token=shorter", "key=[redacted]; token=[redacted]"],
     [
@@ -92,10 +120,51 @@ describe("narration redaction", () => {
       "Open /tmp/Runs/SupplierPricesReview2026DecemberFinal.",
     ],
     ["regular prose", "I opened the workbook for review.", "I opened the workbook for review."],
+    ...[
+      "viewer/src/components/canvas/AgentNarrationPanel.tsx",
+      "test/discovery/s0-live-launcher.test.ts",
+      "~/Documents/Quarterly/SupplierPrices2026/final.xlsx",
+      "Documents/Reports/Q3-2026/SupplierPrices/final.xlsx",
+      "/Library/Fonts/GeneralSans-Variable.ttf",
+      "/workspace/project/src/components/Scrubber2.tsx",
+      "/root/reports/2026/SupplierPrices/summary.csv",
+      "/data/runs/2026-12-06/trial-07/Trace.mycotrace",
+      "/workspace/project/SupplierPricesReview2026DecemberFinal",
+      "/SupplierPricesReview2026DecemberFinal.xlsx",
+      "C:/REPORTS/SupplierPricesReview2026DecemberFinal.xlsx",
+      "file:///home/demo/Reports/SupplierPrices2026.xlsx",
+      "https://example.test/project/pull/1154#issuecomment-123456789",
+      "https://example.test/project/blob/main/viewer/src/Scrubber.tsx",
+      "https://docs.example.test/guides/getting-started/Install-2026",
+    ].map((reference) => [reference, `Open ${reference}.`, `Open ${reference}.`]),
   ];
   it.each(examples)("%s", (_, input, expected) => {
     expect(scrubNarration(input!)).toBe(expected);
     expect(scrubNarration(scrubNarration(input!))).toBe(expected);
+  });
+
+  it("redacts synthetic slash-separated base64 without padding or plus signs", () => {
+    for (let seed = 0, tested = 0; tested < 2000; seed++) {
+      const value = createHash("sha256")
+        .update(`synthetic-narration-${seed}`)
+        .digest()
+        .subarray(0, 30)
+        .toString("base64");
+      if (!value.includes("/") || value.includes("+")) continue;
+      expect(scrubNarration(`Read ${value}.`)).toBe("Read [redacted].");
+      tested++;
+    }
+  });
+
+  it("handles long runs without repeatedly scanning from inside them", () => {
+    const inputs = [
+      "aB12".repeat(50_000),
+      "eyJa\n".repeat(20_000),
+      ...["a-", "a.", "a+"].map((part) => part.repeat(50_000)),
+    ];
+    const started = performance.now();
+    for (const input of inputs) scrubNarration(input);
+    expect(performance.now() - started).toBeLessThan(1000);
   });
 });
 

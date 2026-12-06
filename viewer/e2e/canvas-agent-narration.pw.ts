@@ -153,35 +153,95 @@ test("saved Focus uses the Canvas font and palette for narration and timeline", 
   expect(await time.evaluate((node) => getComputedStyle(node).fontFamily)).toMatch(
     /^"?General Sans"?,/,
   );
-  const ruler = page.locator("[data-scrubber] canvas").first();
-  const painted = await ruler.evaluate((node: HTMLCanvasElement) => {
-    const context = node.getContext("2d")!;
-    const { data } = context.getImageData(0, 0, node.width, node.height);
+  await page.getByRole("slider", { name: "Playhead" }).hover();
+  const painted = await page.locator("[data-scrubber] canvas").evaluateAll((nodes) => {
     const colors = new Set<string>();
-    for (let index = 0; index < data.length; index += 4) {
-      if (data[index + 3] !== 255) continue;
-      const color = [...data.subarray(index, index + 3)]
-        .map((byte) => byte.toString(16).padStart(2, "0"))
-        .join("");
-      colors.add(`#${color}`);
+    const contexts = nodes.map((node) => (node as HTMLCanvasElement).getContext("2d")!);
+    for (const context of contexts) {
+      const { width, height } = context.canvas;
+      const { data } = context.getImageData(0, 0, width, height);
+      for (let index = 0; index < data.length; index += 4) {
+        if (data[index + 3] !== 255) continue;
+        const color = [...data.subarray(index, index + 3)]
+          .map((byte) => byte.toString(16).padStart(2, "0"))
+          .join("");
+        colors.add(`#${color}`);
+      }
     }
-    return { font: context.font, colors: [...colors] };
+    return { rulerFont: contexts[0]!.font, colors: [...colors] };
   });
-  expect(painted.font).toMatch(/General Sans/);
-  expect(painted.colors).toContain(tokens.color.canvas.surface3.toLowerCase());
-  expect(painted.colors).not.toContain(tokens.color.bg.surface3.toLowerCase());
+  expect(painted.rulerFont).toMatch(/General Sans/);
+  const { canvas, bg, border, text, focus, live, verdict } = tokens.color;
+  expect(painted.colors).toEqual(
+    expect.arrayContaining(
+      [canvas.surface3, canvas.border.subtle, canvas.border.strong, canvas.text.primary].map(
+        (color) => color.toLowerCase(),
+      ),
+    ),
+  );
+  const baseColors = new Set(
+    [
+      ...Object.values(bg),
+      ...Object.values(border),
+      ...Object.values(text),
+      ...Object.values(verdict).flatMap(({ fg, tint }) => [fg, tint]),
+      focus,
+      live,
+    ].map((color) => color.toLowerCase()),
+  );
+  expect(painted.colors.filter((color) => baseColors.has(color))).toEqual([]);
 });
 
-test("saved Focus keeps raw Claude thinking out of the DOM", async ({ page }) => {
-  const rawThinking = "Synthetic private reasoning about a fictional workbook.";
+test("saved Focus redacts credential fields and preserves ordinary paths and links", async ({
+  page,
+}) => {
+  const paths = [
+    "viewer/src/components/canvas/AgentNarrationPanel.tsx",
+    "~/Documents/Quarterly/SupplierPrices2026/final.xlsx",
+    "/workspace/project/src/components/Scrubber2.tsx",
+    "file:///home/demo/Reports/SupplierPrices2026.xlsx",
+    "https://docs.example.test/guides/getting-started/Install-2026",
+  ];
+  const credentials = [
+    ["PROVIDER_API_KEY=fixture-assignment", "PROVIDER_API_KEY=[redacted]"],
+    ["X-Api-Key: fixture-header", "X-Api-Key: [redacted]"],
+    [
+      "https://demo:fixture-password@docs.example.test/Install-2026?access_key=fixture-query&tab=files",
+      "https://[redacted]@docs.example.test/Install-2026?access_key=[redacted]&tab=files",
+    ],
+  ] as const;
   const panel = await openSavedFocus(page, [
-    claude(0, [{ type: "thinking", thinking: rawThinking, signature: "fixture-signature" }]),
+    claude(
+      0,
+      credentials.map(([text]) => ({ type: "text", text })),
+    ),
+    claude(
+      1,
+      paths.map((path) => ({ type: "text", text: `Open ${path}.` })),
+    ),
+  ]);
+  const messages = (step: number) =>
+    panel.getByRole("button", { name: `Go to step ${step}` }).locator("[data-narration-text]");
+  await expect.soft(messages(0)).toHaveText(credentials.map(([, expected]) => expected));
+  await expect.soft(messages(1)).toHaveText(paths.map((path) => `Open ${path}.`));
+});
+
+test("saved Focus keeps raw Claude and Codex thinking out of the DOM", async ({ page }) => {
+  const claudeThinking = "Synthetic Claude reasoning about a fictional workbook.";
+  const codexThinking = "Synthetic Codex reasoning about a fictional workbook.";
+  const panel = await openSavedFocus(page, [
+    claude(0, [{ type: "thinking", thinking: claudeThinking, signature: "fixture-signature" }]),
+    codex(1, {
+      type: "reasoning",
+      summary: [],
+      content: [{ type: "reasoning_text", text: codexThinking }],
+    }),
   ]);
   const thinkingReachedDom = await page.evaluate(
-    (thinking) => document.documentElement.outerHTML.includes(thinking),
-    rawThinking,
+    (markers) => markers.some((marker) => document.documentElement.outerHTML.includes(marker)),
+    [claudeThinking, codexThinking],
   );
-  expect(thinkingReachedDom, "Raw Claude thinking reached the DOM").toBe(false);
+  expect(thinkingReachedDom, "Raw provider thinking reached the DOM").toBe(false);
   await expect(
     panel.getByRole("button", { name: "Go to step 0" }).locator("[data-narration-body]"),
   ).toHaveText(noReasoning);
