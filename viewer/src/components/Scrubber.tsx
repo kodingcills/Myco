@@ -80,10 +80,12 @@ export function Scrubber({
   rows,
   index,
   digits,
+  fontFamily = font.family.mono,
 }: {
   rows: StepRow[];
   index: Map<number, number>;
   digits: number;
+  fontFamily?: string;
 }) {
   const selected = useViewer((state) => state.selection.step);
   const root = useRef<HTMLElement>(null);
@@ -149,7 +151,7 @@ export function Scrubber({
     const context = canvasContext(rulerCanvas.current, width, scale);
     if (!context || !positions.length) return;
     const visible: Span = [from, to];
-    context.font = `${font.size.dataSmall.size}px ${font.family.mono}`;
+    context.font = `${font.size.dataSmall.size}px ${fontFamily}`;
     context.textBaseline = "top";
     context.fillStyle = color.text.tertiary;
     const labelWidth =
@@ -196,7 +198,7 @@ export function Scrubber({
       drawMarks(positions, visible, brushTop - markerHeight - tokens.space["0.5"]);
       drawMarks(positions, domain, brushTop + (brush - markerHeight) / 2);
     }
-  }, [width, scale, from, to, marks, positions, domain, timed, rows, digits]);
+  }, [width, scale, from, to, marks, positions, domain, timed, rows, digits, fontFamily]);
 
   useLayoutEffect(() => {
     const context = canvasContext(playheadCanvas.current, width, scale);
@@ -209,7 +211,7 @@ export function Scrubber({
       if (row) {
         const label = timed ? `${at.toFixed(2)}s` : stepLabel(row.step, digits);
         const pad = tokens.space["1"];
-        context.font = `${font.size.dataSmall.size}px ${font.family.mono}`;
+        context.font = `${font.size.dataSmall.size}px ${fontFamily}`;
         const box = context.measureText(label).width + pad * 2;
         const x = clamp(hover + pad, 0, Math.max(0, width - box));
         context.fillStyle = color.bg.surface3;
@@ -234,7 +236,7 @@ export function Scrubber({
     context.lineTo(x + playheadCap / 2, 0);
     context.lineTo(x, playheadCap);
     context.fill();
-  }, [width, scale, hover, from, to, position, domain, rows, positions, timed, digits]);
+  }, [width, scale, hover, from, to, position, domain, rows, positions, timed, digits, fontFamily]);
 
   useEffect(() => {
     const node = root.current;

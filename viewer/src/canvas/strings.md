@@ -49,3 +49,11 @@ Every visible string in the S3 Run canvas prototype, audited for directness, sen
 - Moved `Follow`, `Cmd+K`, and `?` out of the top bar into one quiet right menu, and reduced the needs-you strip to one line with one primary action.
 - Moved `Example data`, node counts, scenario toggles, `Previews`, `Demo data / Worst case`, and keyboard hints out of the bottom bar into one quiet `Demo` popover so the bottom bar shows only playback, zoom, and `Demo`.
 - Replaced `keyPress ctrl+s` and long paths in card action rows with concise verb + target labels (`save workbook`, `open acme.xlsx`, `open old-prices.xlsx` with `⊘ deny`).
+
+## Agent narration in Focus
+
+- Saved runs open via `Open in Focus` and return via `Back to run`.
+- The rail says `Agent narration`, followed by `The agent’s own account. Separate from run evidence.` or `Simulated agent account. Separate from run evidence.`
+- Each entry shows `Step <number>`, the recorded time (or `Time unrecorded`), and any visible text. Label a provider summary `Reasoning summary`.
+- Use `This agent shared no reasoning for this step.` when a step has no summary and `This agent shared no reasoning for this run.` when the run has no steps. Before live playback produces a step, show `Waiting for the first step.`
+- Show `Back to live` after the reader scrolls away or seeks an earlier step.

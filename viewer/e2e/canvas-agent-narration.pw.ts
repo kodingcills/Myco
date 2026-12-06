@@ -1,0 +1,283 @@
+import { mkdir } from "node:fs/promises";
+import { join } from "node:path";
+import { expect, type Page, test } from "@playwright/test";
+import { strToU8, zipSync } from "fflate";
+import tokens from "../../docs/design/tokens.json" with { type: "json" };
+import type { ResultRecord } from "../src/data/types.ts";
+import { generalSansDir, generalSansProof, routeGeneralSans } from "./general-sans-route.ts";
+import { boot, checkOffline, html, screenshotDir, waitForRun } from "./support.ts";
+
+const noReasoning = "This agent shared no reasoning for this step.";
+
+function claude(step: number, content: unknown[]) {
+  return { step, type: "assistant", message: { role: "assistant", content } };
+}
+
+function codex(step: number, payload: unknown) {
+  return { step, type: "response_item", payload };
+}
+
+async function openSavedFocus(page: Page, narration: unknown[]) {
+  await boot(page);
+  const result: ResultRecord = {
+    recordKind: "session",
+    runId: "narration-fixture",
+    startedAt: "2026-11-21T12:00:00.000Z",
+    steps: [0, 1, 2].map((step) => ({
+      step,
+      action: { kind: "type", text: `Work on row ${step + 1}` },
+      preconditionResults: [],
+      postconditionResults: [],
+      stateVersionBefore: step,
+      stateVersionAfter: step + 1,
+    })),
+  };
+  const started = Date.parse(result.startedAt);
+  const trace = result.steps.map(({ step, action }) => ({
+    type: "action",
+    step,
+    timestamp: new Date(started + step * 1000).toISOString(),
+    action,
+  }));
+  const frames = await page.evaluate(() =>
+    [0, 1, 2].map((step) => {
+      const canvas = document.createElement("canvas");
+      canvas.width = 360 + step;
+      canvas.height = 225;
+      const drawing = canvas.getContext("2d")!;
+      drawing.fillStyle = ["ivory", "lavender", "honeydew"][step]!;
+      drawing.fillRect(0, 0, canvas.width, canvas.height);
+      drawing.fillStyle = "black";
+      drawing.font = "20px sans-serif";
+      drawing.fillText(`Saved desktop, step ${step}`, 16, 36);
+      return canvas.toDataURL("image/png").split(",")[1]!;
+    }),
+  );
+  const lines = (events: unknown[]) =>
+    strToU8(events.map((event) => JSON.stringify(event)).join("\n"));
+  const archive: Record<string, Uint8Array> = {
+    "result.json": strToU8(JSON.stringify(result)),
+    "trace.jsonl": lines([
+      {
+        type: "run-start",
+        runId: result.runId,
+        taskId: "narration-fixture",
+        startedAt: result.startedAt,
+      },
+      ...trace,
+    ]),
+    "trace.extended.jsonl": lines(narration),
+  };
+  for (const [step, frame] of frames.entries()) {
+    archive[`artifacts/desktop-${step}.png`] = Buffer.from(frame, "base64");
+    archive[`artifacts/desktop-${step}-meta.json`] = strToU8(JSON.stringify({ step }));
+  }
+  await page
+    .locator("input[multiple]:not([webkitdirectory])")
+    .first()
+    .setInputFiles({
+      name: "Narration fixture.mycotrace",
+      mimeType: "application/zip",
+      buffer: Buffer.from(zipSync(archive)),
+    });
+  await waitForRun(page, "Unknown");
+  await page.getByRole("button", { name: "Open in Focus" }).click();
+  return page.getByRole("region", { name: "Agent narration" });
+}
+
+test("saved trace groups narration by step, seeks the playhead and loads the matching desktop", async ({
+  page,
+}) => {
+  const offline = checkOffline(page);
+  const panel = await openSavedFocus(page, [
+    codex(2, {
+      type: "reasoning",
+      summary: [{ type: "summary_text", text: "The workbook is ready to save." }],
+    }),
+    claude(0, [
+      { type: "text", text: "I’ll open the workbook. KEY=test-only" },
+      { type: "thinking_summary", summary: "The first tab has the price table." },
+      { type: "thinking", thinking: "Private thought." },
+    ]),
+    claude(0, [{ type: "text", text: "I found the first tab." }]),
+    { step: 1, type: "gate-result", verdict: "Failed", text: "Gate-only message." },
+  ]);
+
+  const entries = panel.getByRole("button", { name: /Go to step/ });
+  await expect(entries).toHaveCount(3);
+  await expect(entries.nth(0)).toContainText("Step 0");
+  await expect(entries.nth(0)).toContainText("I’ll open the workbook. KEY=[redacted]");
+  await expect(entries.nth(0)).toContainText("I found the first tab.");
+  await expect(entries.nth(0).locator("[data-narration-summary]")).toHaveText("Reasoning summary");
+  await expect(entries.nth(1)).toContainText("Step 1");
+  await expect(entries.nth(1)).toContainText(noReasoning);
+  await expect(entries.nth(2)).toContainText("Step 2");
+  await expect(entries.nth(2)).toContainText("The workbook is ready to save.");
+  await expect(entries.nth(2).locator("time")).toHaveAttribute(
+    "datetime",
+    "2026-11-21T12:00:02.000Z",
+  );
+  await expect(panel).not.toContainText(
+    /Private thought|Gate-only message|Failed|Unknown|Verified|Recovered/,
+  );
+
+  const first = page.getByRole("img", { name: "Desktop frame for step 0" });
+  await expect(first).toHaveAttribute("width", "360");
+  await entries.nth(2).click();
+  await expect(entries.nth(2)).toHaveAttribute("aria-current", "step");
+  await expect(page.getByRole("slider", { name: "Playhead" })).toHaveAttribute(
+    "aria-valuenow",
+    "2",
+  );
+  const desktop = page.getByRole("img", { name: "Desktop frame for step 2" });
+  await expect(desktop).toHaveAttribute("width", "362");
+  expect(
+    await desktop.evaluate((node: HTMLCanvasElement) => [
+      ...node.getContext("2d")!.getImageData(0, 0, 1, 1).data,
+    ]),
+  ).toEqual([240, 255, 240, 255]);
+
+  await page.getByRole("button", { name: "Back to run" }).click();
+  await expect(page.locator("[data-verdict-bar]")).toHaveAttribute("data-verdict", "Unknown");
+  offline();
+});
+
+for (const provider of ["claude", "codex"] as const) {
+  test(`${provider} without a summary shows visible text and the no-reasoning line`, async ({
+    page,
+  }) => {
+    const panel = await openSavedFocus(page, [
+      provider === "claude"
+        ? claude(0, [{ type: "text", text: "I found the workbook." }])
+        : codex(0, {
+            type: "message",
+            role: "assistant",
+            content: [{ type: "output_text", text: "I found the workbook." }],
+          }),
+    ]);
+    const first = panel.getByRole("button", { name: "Go to step 0" });
+    await expect(first).toContainText("I found the workbook.");
+    await expect(first).toContainText(noReasoning);
+    await expect(panel.locator("[data-narration-summary]")).toHaveCount(0);
+  });
+}
+
+async function openDemoFocus(page: Page, time: number) {
+  await page.goto(`${html.href}#/canvas?t=${time}`);
+  await expect(page.locator("[data-canvas-app]")).toBeVisible();
+  await page.evaluate(() => window.__MYCO_CANVAS__?.openFocusWithOrigin("extract-acme"));
+  const panel = page.getByRole("region", { name: "Agent narration" });
+  await expect(panel).toBeVisible();
+  return panel;
+}
+
+test("live playback follows new steps until a wheel scroll and resumes on Back to live", async ({
+  page,
+}) => {
+  await page.clock.install();
+  const panel = await openDemoFocus(page, 4);
+  await page.getByRole("button", { name: "Play demo" }).click();
+  await page.clock.runFor(6250);
+  const scroll = panel.locator("[data-narration-scroll]");
+  const positions = () =>
+    scroll.evaluate((el) => ({ top: el.scrollTop, bottom: el.scrollHeight - el.clientHeight }));
+  await expect(panel.getByRole("button", { name: "Go to step 3" })).toBeVisible();
+  await expect
+    .poll(async () => {
+      const { top, bottom } = await positions();
+      return bottom > 0 && Math.abs(top - bottom) <= 1;
+    })
+    .toBe(true);
+  await scroll.hover();
+  await page.mouse.wheel(0, -600);
+  const resume = panel.getByRole("button", { name: "Back to live" });
+  await expect(resume).toBeVisible();
+  await expect.poll(async () => (await positions()).top).toBe(0);
+  await page.clock.runFor(3250);
+  await expect(panel.getByRole("button", { name: "Go to step 4" })).toBeAttached();
+  await expect.poll(async () => (await positions()).top).toBe(0);
+  await resume.click();
+  await expect(resume).toHaveCount(0);
+  await expect
+    .poll(async () => {
+      const { top, bottom } = await positions();
+      return Math.abs(top - bottom);
+    })
+    .toBeLessThanOrEqual(1);
+
+  await panel.getByRole("button", { name: "Go to step 2" }).click();
+  await expect(page.getByRole("slider", { name: "Node timeline scrubber" })).toHaveAttribute(
+    "aria-valuenow",
+    "7",
+  );
+  await expect(panel.getByRole("button", { name: "Go to step 4" })).toBeAttached();
+  await resume.click();
+  await expect(page.getByRole("button", { name: "Pause demo" })).toBeVisible();
+});
+
+for (const width of [1440, 1280, 1024]) {
+  test(`narration uses sentence case, General Sans and neutral palette tokens at ${width}`, async ({
+    page,
+    context,
+  }) => {
+    await page.setViewportSize({ width, height: 900 });
+    const fontRoute = await routeGeneralSans(context);
+    if (generalSansDir) await context.setOffline(false);
+    const panel = await openDemoFocus(page, 13);
+    await expect(panel.getByRole("button", { name: "Go to step 4" })).toBeVisible();
+    // Show the first entry in the screenshot and exercise the detached-follow affordance.
+    const scroll = panel.locator("[data-narration-scroll]");
+    await scroll.hover();
+    await page.mouse.wheel(0, -600);
+    await expect(panel.getByRole("button", { name: "Back to live" })).toBeVisible();
+    if (generalSansDir) {
+      const proof = await generalSansProof(page);
+      expect(proof.linked && proof.faces.some((face) => face.endsWith("loaded"))).toBe(true);
+    }
+    expect(fontRoute.unexpected).toEqual([]);
+
+    const { canvas } = tokens.color;
+    const neutral = [
+      ...Object.values(canvas.text),
+      ...Object.values(canvas.border),
+      canvas.surface2,
+      canvas.surface3,
+      canvas.accent,
+    ];
+    const problems = await panel.evaluate((root, allowedHex) => {
+      const rgb = (hex: string) =>
+        `rgb(${[1, 3, 5].map((index) => Number.parseInt(hex.slice(index, index + 2), 16)).join(", ")})`;
+      const colors = new Set([...allowedHex.map(rgb), "rgba(0, 0, 0, 0)"]);
+      const failures: string[] = [];
+      for (const el of [root, ...root.querySelectorAll("*")]) {
+        if (!el.getClientRects().length) continue;
+        const style = getComputedStyle(el);
+        if (
+          !/^(?:"General Sans"|General Sans),/.test(style.fontFamily) ||
+          /mono/i.test(style.fontFamily)
+        ) {
+          failures.push(`Font ${style.fontFamily}`);
+        }
+        if (style.textTransform !== "none") failures.push(`Transform ${style.textTransform}`);
+        for (const property of [
+          "color",
+          "background-color",
+          "border-inline-start-color",
+          "border-top-color",
+          "border-bottom-color",
+        ]) {
+          const value = style.getPropertyValue(property);
+          if (!colors.has(value)) failures.push(`${property} ${value}`);
+        }
+      }
+      return failures;
+    }, neutral);
+    expect(problems).toEqual([]);
+    expect(await panel.textContent()).not.toMatch(
+      /\b[A-Z][A-Z_\d]{1,}\b|\b(?:Verified|Failed|Recovered|Unknown)\b/,
+    );
+    const folder = join(screenshotDir, "canvas", "agent-narration");
+    await mkdir(folder, { recursive: true });
+    await page.screenshot({ path: join(folder, `focus-${width}.png`) });
+  });
+}
