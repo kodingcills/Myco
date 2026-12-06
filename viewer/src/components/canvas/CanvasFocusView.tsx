@@ -26,6 +26,7 @@ import {
   sourceBadgeText,
   TIMELINE_DURATION_SEC,
 } from "../../canvas/w1-timeline.ts";
+import { DemoAgentNarration } from "./DemoAgentNarration.tsx";
 import { GuardedButton } from "./GuardedButton.tsx";
 
 function StateGlyph({ status }: { status: NodeStatus }) {
@@ -111,6 +112,8 @@ export function CanvasFocusView({
   const focusInstant = useCanvasStore((s) => s.focusInstant);
   const focusExpandTree = useCanvasStore((s) => s.focusExpandTree);
   const pixelMode = useCanvasStore((s) => s.pixelMode);
+  const playing = useCanvasStore((s) => s.playing);
+  const scenario = useCanvasStore((s) => s.scenario);
   const timelineT = useCanvasStore((s) => s.timelineT);
   const pendingActions = useCanvasStore((s) => s.pendingActions);
   const operatorLog = useCanvasStore((s) => s.operatorLog);
@@ -226,7 +229,7 @@ export function CanvasFocusView({
       const ctx = canvas.getContext("2d");
       if (ctx) {
         ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-        drawSpreadsheetMockFrame(ctx, w, h, node, now, {
+        drawSpreadsheetMockFrame(ctx, w, h, node, playing ? now : timelineT * 1000, {
           pixelMode: isPixel,
           detailed: true,
         });
@@ -247,7 +250,7 @@ export function CanvasFocusView({
     };
     raf = requestAnimationFrame(render);
     return () => cancelAnimationFrame(raf);
-  }, [node, pixelMode]);
+  }, [node, pixelMode, playing, timelineT]);
 
   const scrubAtClientX = useCallback(
     (clientX: number) => {
@@ -625,6 +628,22 @@ export function CanvasFocusView({
                 </div>
               </section>
             )}
+
+            <DemoAgentNarration
+              key={node.id}
+              actions={node.actions}
+              timeline={timelineT}
+              live={scenario === "w1"}
+              running={node.status !== "verified" && node.status !== "failed"}
+              onSeek={(offset) => {
+                setPlaying(false);
+                setTimelineT(offset);
+              }}
+              onResume={(offset) => {
+                setTimelineT(offset);
+                setPlaying(true);
+              }}
+            />
 
             {/* Fields section */}
             <section data-rail-section className="flex flex-col gap-2">
