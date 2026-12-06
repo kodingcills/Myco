@@ -16,7 +16,7 @@ survived=0
 mutants=0
 before=$(git diff -- src scripts test | sha256sum)
 run_mutant() {
-  local id="$1" file="$2" from="$3" to="$4" test="$5"
+  local id="$1" file="$2" from="$3" to="$4" test="$5" assertion="${6-}"
   mutants=$((mutants + 1))
   cp "$file" "$file.mutation-backup"
   if ! FROM="$from" TO="$to" npx tsx scripts/replace-once.ts "$file"; then
@@ -26,13 +26,19 @@ run_mutant() {
     return
   fi
   local start=$SECONDS
-  timeout 150 pnpm exec vitest run "$test" >/dev/null 2>&1
+  local output
+  output=$(timeout 150 pnpm exec vitest run "$test" 2>&1)
   local status=$?
   if [ "$status" -eq 0 ]; then
     echo "$id: SURVIVED ($file)"
     survived=1
   elif [ "$status" -eq 124 ]; then
     echo "$id: SURVIVED: TIMED OUT, a kill by hang does not count ($file)"
+    survived=1
+  elif [ -n "$assertion" ] && { [ "$status" -ne 1 ] ||
+    [[ "$output" != *"AssertionError: $assertion"* ]]; }; then
+    printf '%s\n' "$output"
+    echo "$id: expected behavioral assertion missing ($file)"
     survived=1
   else
     echo "$id: killed in $((SECONDS - start))s by $test"
@@ -182,10 +188,18 @@ run_mutant Nb2-temp-name-trailing-newline-removed "$C" '                        
 # #1122: close LibreOffice cleanly, wait for it to exit, only then copy; a close that does not
 # end it in time is a harness fault; Impress is reopened after a close.
 run_mutant C1-capture-before-close "$C" '        closed = close_libreoffice(base)
+        if closed == UNSAVED_CLOSE_TIMEOUT:
+            return closed
         try:
-            answer = self._read(self._vm_path, GUEST_PROFILE, PROFILE_LIMIT)' '        try:
             answer = self._read(self._vm_path, GUEST_PROFILE, PROFILE_LIMIT)
-            closed = close_libreoffice(base)' "$TC"
+        except Exception as exc:  # noqa: BLE001 - any provider failure is a harness fault
+            raise CaptureFault("GUEST_READ_FAILED") from exc' '        try:
+            answer = self._read(self._vm_path, GUEST_PROFILE, PROFILE_LIMIT)
+        except Exception as exc:  # noqa: BLE001 - any provider failure is a harness fault
+            raise CaptureFault("GUEST_READ_FAILED") from exc
+        closed = close_libreoffice(base)
+        if closed == UNSAVED_CLOSE_TIMEOUT:
+            return closed' "$TC" "expected false to be true"
 run_mutant C2-no-wait-for-exit "$C" '        sleep(POLL_S)
         if not libreoffice_running(base):
             return True' '        return True' "$TC"
@@ -220,7 +234,12 @@ run_mutant B2d-not-json-body-not-a-code "$F" '    except (TypeError, ValueError)
 run_mutant B2e-capture-call-not-allowed "$F" '    ("/execute", {"command": ["wmctrl", "-l"], "shell": False}),' '    ("/execute", {"command": ["wmctrl", "-lx"], "shell": False}),' "$TC"
 # Round 2, B4: the capture's own guards on the close and the reopen.
 run_mutant G1-process-probe-failure-is-not-running "$C" '    if code != 0 or not states or any(' '    if not states or any(' "$TC"
-run_mutant G1b-empty-process-probe-is-not-running "$C" '    if code != 0 or not states or any(' '    if code != 0 or any(' "$TC"
+run_mutant G1b-empty-process-probe-is-not-running "$C" '    if code != 0 or not states or any(' '    if code != 0 or any(' "$TC" "processProbeEmptySuccess: expected null to be 'StateNotCaptured'"
+# Round 3 (#1140): exit 1 with rows is invalid and only Z is an exited state.
+run_mutant V6-exit-1-with-rows-is-not-running "$C" '    if code == 1 and not states:' '    if code == 1:' "$TC" "processProbeExit1WithZombie: expected null to be 'StateNotCaptured'"
+run_mutant V9-x-is-exited "$C" '    return any(state != "Z" for state in states)' '    return any(state not in "ZX" for state in states)' "$TC" "X: expected null to be 'StateNotCaptured'"
+run_mutant V10-stopped-is-exited "$C" '    return any(state != "Z" for state in states)' '    return any(state not in "ZTt" for state in states)' "$TC" "T: expected null to be 'StateNotCaptured'"
+run_mutant V11-only-s-is-live "$C" '    return any(state != "Z" for state in states)' '    return any(state == "S" for state in states)' "$TC" "D: expected null to be 'StateNotCaptured'"
 run_mutant G2-close-wait-unbounded-above "$C" '        if clock() >= deadline:
             try:
                 if impress_save_prompt_open(base):' '        if clock() >= deadline + 6:

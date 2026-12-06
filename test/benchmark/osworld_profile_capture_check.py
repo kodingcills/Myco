@@ -139,7 +139,9 @@ class FakeOffice:
         self.launch_works = True
         self.process_probe_code = None
         self.process_probe_after_close = None
+        self.next_process_probe = None
         self.zombie = False
+        self.live_state = "S"
         self.window_delay = None
         self.status = {}
         self.requests = []
@@ -182,12 +184,13 @@ class FakeOffice:
             command = body.get("command")
             error = ""
             if command == PROCESS_STATE["command"]:
-                states = (["Z"] if self.zombie else []) + (["S"] if self.running else [])
+                states = (["Z"] if self.zombie else []) + ([self.live_state] if self.running else [])
                 code, out = (0, "\n".join(states)) if states else (1, "")
                 if self.process_probe_code is not None:
                     code, out = self.process_probe_code, ""
-                if self.closing and self.process_probe_after_close is not None:
-                    code, out, error = self.process_probe_after_close
+                if self.next_process_probe is not None:
+                    code, out, error = self.next_process_probe
+                    self.next_process_probe = None
             elif command == ["wmctrl", "-l"]:
                 code = 0
                 out = ("0x01000003  0 desktop Untitled 1 - LibreOffice Impress\n"
@@ -206,7 +209,10 @@ class FakeOffice:
             if getattr(self, "process_probe_code_after_close", None) is not None:
                 self.process_probe_code = self.process_probe_code_after_close
             with self.lock:
-                if self.running and not self.hold and not self.closing:
+                if self.process_probe_after_close is not None:
+                    # Deliver the scripted reply on the next poll without racing the exit timer.
+                    self.next_process_probe = self.process_probe_after_close
+                elif self.running and not self.hold and not self.closing:
                     self.closing = True
                     threading.Timer(self.exit_delay, self._exit).start()
             return 200, b"Window closed successfully."
@@ -704,6 +710,19 @@ def hold_without_window(trial, office):
 
 _trial, closing["closeTimeout"] = close_case("close-timeout", setup=hold_without_window)
 
+def hold_live_with_zombie(trial, office, state):
+    hold_without_window(trial, office)
+    office.zombie = True
+    office.live_state = state
+
+
+closing["liveWithZombie"] = {}
+for _state in "DRSITtWX":
+    # Encode the state so T and t use distinct directories on case-insensitive filesystems.
+    _trial, closing["liveWithZombie"][_state] = close_case(
+        "close-live-with-zombie-%d" % ord(_state),
+        setup=lambda t, o, state=_state: hold_live_with_zombie(t, o, state))
+
 
 def block_on_save_prompt(trial, office):
     office.hold = office.save_prompt = True
@@ -732,6 +751,8 @@ for _code in (2, 3):
         setup=lambda t, o, c=_code: setattr(o, "process_probe_code_after_close", c))
 for _name, _reply in (("processProbeStderr", (1, "", "ps: failed")),
                       ("processProbeFailedWithZombie", (2, "Z\n", "")),
+                      ("processProbeExit1WithZombie", (1, "Z\n", "")),
+                      ("processProbeExit1WithLive", (1, "S\n", "")),
                       ("processProbeEmptySuccess", (0, "", "")),
                       ("processProbeUnknownState", (0, "Z\n?\n", ""))):
     _trial, closing[_name] = close_case(

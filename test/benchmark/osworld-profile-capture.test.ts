@@ -401,6 +401,7 @@ describe.runIf(hasPython)(
         "slidePane" | "closeTimeout" | "notRunning" | "refusedThenFixed" | "refusedThenFixed2",
         Closing
       > & {
+        liveWithZombie: Record<string, Closing>;
         onDisk: { hasSlidePane: boolean };
         constants: Record<string, unknown>;
       };
@@ -489,6 +490,19 @@ describe.runIf(hasPython)(
       expect(d.seconds).toBeLessThanOrEqual(2 + 2);
     });
 
+    it("round 3, B4: every live process state beside a zombie blocks capture", () => {
+      for (const state of "DRSITtWX") {
+        const d = closing.liveWithZombie[state];
+        expect(d?.raised, state).toBe("StateNotCaptured");
+        expect(d?.cause, state).toEqual(["CaptureFault", "CLOSE_TIMEOUT"]);
+        expect(d?.timeline, state).not.toContain("copy");
+        expect(d?.copiedFrom, state).toEqual([]);
+        expect(d?.copy, state).toBeNull();
+        expect(d?.gateCalls, state).toBe(0);
+        expect(d?.launches, state).toEqual([]);
+      }
+    });
+
     it("#1128 N3: a save prompt at the close deadline records a refuted DONE and leaves Impress open", () => {
       const d = closing.unsavedCloseTimeout as Closing;
       const decision = {
@@ -519,6 +533,8 @@ describe.runIf(hasPython)(
         "processProbeStderr",
         "processProbeUnknownState",
         "processProbeFailedWithZombie",
+        "processProbeExit1WithZombie",
+        "processProbeExit1WithLive",
         "processProbeEmptySuccess",
       ]) {
         const d = closing[name] as Closing;
