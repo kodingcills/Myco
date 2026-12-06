@@ -917,6 +917,126 @@ describe("the public-R1 analysis refuses 'shown' while anything is pending", () 
     ]);
   });
 
+  it("#1167 B1: a record whose fields answer differently on each read (accessors or a Proxy) is checked and counted on one read; the verifier's live env and a live hypervisor.mode are refused and the gate does not show them", () => {
+    const v4 = JSON.parse(JSON.stringify(CURRENT)) as Prereg;
+    at(v4 as Obj, "harness", "provider").imageDigest = REGISTERED_DIGEST;
+    const frozen = { ...v4, status: "frozen", leadRulingPending: [] } as Prereg;
+    const gate = (parity: ParityAssessment) =>
+      analyzePublicR1(frozen, SUBSET, allRows(), {
+        parity,
+        committedPreregHashes: new Set([preregSha256(frozen)]),
+      });
+    const honest = (): ParityRecord[] => JSON.parse(JSON.stringify(parityRecords({}, "qemu")));
+    const refIdx = honest().flatMap((r, i) => (r.env === "reference" ? [i] : []));
+    const lastIdx = refIdx.at(-1) as number;
+    const where = (r: ParityRecord) => `reference:${r.taskId}:${r.sequence}`;
+    /** The verifier's record: env reads "reference" three times, then "fleet". */
+    const liveEnv = (r: ParityRecord, hv: unknown): ParityRecord => {
+      const { env: _e, hypervisor: _h, ...rest } = r as ParityRecord & { hypervisor?: unknown };
+      const rec: Record<string, unknown> = { ...rest };
+      if (hv !== undefined) rec.hypervisor = hv;
+      let n = 0;
+      Object.defineProperty(rec, "env", {
+        enumerable: true,
+        get: () => (++n <= 3 ? "reference" : "fleet"),
+      });
+      return rec as unknown as ParityRecord;
+    };
+    /** The same as a Proxy: no accessor in sight, a different answer on each read. */
+    const proxyEnv = (r: ParityRecord, hv: unknown): ParityRecord => {
+      const { hypervisor: _h, ...rest } = r as ParityRecord & { hypervisor?: unknown };
+      const target: Record<string, unknown> =
+        hv === undefined ? { ...rest } : { ...rest, hypervisor: hv };
+      let n = 0;
+      return new Proxy(target, {
+        get: (t, k) => (k === "env" ? (++n <= 3 ? "reference" : "fleet") : t[k as string]),
+      }) as unknown as ParityRecord;
+    };
+    const expectRefused = (records: ParityRecord[], codes: string[], label: string) => {
+      const a = assessParity(SAMPLE, SUBSET, records, CURRENT);
+      expect(a.passed, label).toBe(false);
+      expect(a.reasons, label).toEqual(codes);
+      const g = gate(a);
+      expect(g.verdict, label).not.toBe("shown");
+      expect(g.reasons, label).toContain("PARITY_NOT_PASSED");
+    };
+    for (const [build, name] of [
+      [liveEnv, "accessor"],
+      [proxyEnv, "proxy"],
+    ] as const) {
+      // One such record among nine honest QEMU records, stamped utm or unstamped.
+      const base = honest();
+      const r = base[lastIdx] as ParityRecord;
+      expectRefused(
+        base.map((x, i) => (i === lastIdx ? build(x, { mode: "utm" }) : x)),
+        [`RECORD_HYPERVISOR_WRONG:${where(r)}`],
+        `${name}, one, utm`,
+      );
+      expectRefused(
+        honest().map((x, i) => (i === lastIdx ? build(x, undefined) : x)),
+        [`RECORD_HYPERVISOR_MISSING:${where(r)}`],
+        `${name}, one, unstamped`,
+      );
+      // All ten reference records in this form.
+      expectRefused(
+        honest().map((x, i) => (refIdx.includes(i) ? build(x, { mode: "utm" }) : x)),
+        refIdx.map((i) => `RECORD_HYPERVISOR_WRONG:${where(honest()[i] as ParityRecord)}`),
+        `${name}, all ten, utm`,
+      );
+    }
+    // A getter on hypervisor.mode that says "qemu" twice and then something else: read once, it
+    // is "qemu", so QEMU's version and digest are required and, absent, refused.
+    let m = 0;
+    const liveMode = Object.defineProperty({}, "mode", {
+      enumerable: true,
+      get: () => (++m <= 2 ? "qemu" : "utm"),
+    });
+    const r = honest()[lastIdx] as ParityRecord;
+    expectRefused(
+      honest().map((x, i) =>
+        i === lastIdx ? ({ ...x, hypervisor: liveMode } as ParityRecord) : x,
+      ),
+      [`RECORD_HYPERVISOR_MISSING:${where(r)}`],
+      "live hypervisor.mode",
+    );
+    // A live mode that answers "utm" first and "qemu" afterwards is refused as UTM.
+    let k = 0;
+    const flipMode = Object.defineProperty(
+      { qemuVersion: "QEMU emulator version 11.1.3", imageDescriptorSha256: "d".repeat(64) },
+      "mode",
+      { enumerable: true, get: () => (++k <= 1 ? "utm" : "qemu") },
+    );
+    expectRefused(
+      honest().map((x, i) =>
+        i === lastIdx ? ({ ...x, hypervisor: flipMode } as ParityRecord) : x,
+      ),
+      [`RECORD_HYPERVISOR_WRONG:${where(r)}`],
+      "live hypervisor.mode, utm first",
+    );
+    // Each field of every record is read once: count the reads through a Proxy.
+    const reads = new Map<string, number>();
+    const counted = honest().map(
+      (x) =>
+        new Proxy(x as unknown as Record<string, unknown>, {
+          get: (t, key) => {
+            reads.set(String(key), (reads.get(String(key)) ?? 0) + 1);
+            return t[key as string];
+          },
+        }) as unknown as ParityRecord,
+    );
+    expect(assessParity(SAMPLE, SUBSET, counted, CURRENT).passed).toBe(true);
+    for (const field of [
+      "env",
+      "provider",
+      "taskId",
+      "sequence",
+      "hypervisor",
+      "hostLabel",
+      "score",
+    ])
+      expect(reads.get(field), field).toBe(counted.length);
+  });
+
   it("refuses unless parity passed on this record's sample: no assessment, a failed one, or another sample's", () => {
     expect(analyze(ruled(), allRows(), null).reasons).toEqual([
       "PREREG_INVALID:PARITY_SAMPLE_MISMATCH",
@@ -1726,6 +1846,42 @@ describe("#1148: r1-public-prereg-v4.json", () => {
       preregProblems(withHypervisor(v3, PARITY_REFERENCE_HYPERVISOR_V4), SUBSET.size, SAMPLE_SHA),
     ).toEqual(["PARITY_REFERENCE_NOT_RULED"]);
     expect(preregProblems(v3, SUBSET.size, SAMPLE_SHA)).toEqual([]);
+  });
+
+  it("#1167 round 2: a version that is not missing or an integer registers no hypervisor and is refused, never held to UTM", () => {
+    const withVersion = (p: Prereg, version: unknown, hypervisor?: string) => ({
+      ...p,
+      version,
+      parity: {
+        ...(p.parity as Obj),
+        reference: {
+          ...((p.parity as Obj).reference as Obj),
+          ...(hypervisor === undefined ? {} : { hypervisor }),
+        },
+      },
+    });
+    for (const version of ["3", "4", null, 3.5, 4.5, -1, 0, [4], { valueOf: () => 4 }, true])
+      for (const hypervisor of [PARITY_REFERENCE_HYPERVISOR, PARITY_REFERENCE_HYPERVISOR_V4])
+        expect(
+          preregProblems(withVersion(v3, version, hypervisor) as Prereg, SUBSET.size, SAMPLE_SHA),
+          `${JSON.stringify(version)} ${hypervisor}`,
+        ).toContain("PARITY_REFERENCE_NOT_RULED");
+    // The committed records keep their registrations: the first (no version), v2 and v3 UTM, v4 QEMU.
+    expect(PREREG.version).toBeUndefined();
+    expect(preregProblems(PREREG, SUBSET.size, SAMPLE_SHA)).toEqual([]);
+    expect(preregProblems(v3, SUBSET.size, SAMPLE_SHA)).toEqual([]);
+    expect(preregProblems(v4, SUBSET.size, SAMPLE_SHA)).toEqual([]);
+    // A later integer version must register QEMU.
+    expect(preregProblems(withVersion(v4, 5) as Prereg, SUBSET.size, SAMPLE_SHA)).not.toContain(
+      "PARITY_REFERENCE_NOT_RULED",
+    );
+    expect(
+      preregProblems(
+        withVersion(v4, 5, PARITY_REFERENCE_HYPERVISOR) as Prereg,
+        SUBSET.size,
+        SAMPLE_SHA,
+      ),
+    ).toContain("PARITY_REFERENCE_NOT_RULED");
   });
 
   it("refuses stale v4 asset-license pending data copied from v3 (#682)", () => {

@@ -481,12 +481,21 @@ export function preregProblems(
   )
     out.push("PARITY_MISSING");
   if (parity.sampleSha256 !== paritySampleSha256) out.push("PARITY_SAMPLE_MISMATCH");
+  // The hypervisor each version must register (#1167 round 2): UTM for the first record (no
+  // `version` field) and versions 1 to 3; plain QEMU for any integer version of 4 or more. Any
+  // other `version` (a string, null, a fraction, ...) registers nothing and is refused, never
+  // held to UTM.
+  const version = prereg.version as unknown;
+  const expectedHypervisor =
+    version === undefined || version === 1 || version === 2 || version === 3
+      ? PARITY_REFERENCE_HYPERVISOR
+      : Number.isInteger(version) && (version as number) >= 4
+        ? PARITY_REFERENCE_HYPERVISOR_V4
+        : null;
   if (
     reference.provider !== MYCO_FLEET.referenceProvider ||
-    reference.hypervisor !==
-      (typeof prereg.version === "number" && prereg.version >= 4
-        ? PARITY_REFERENCE_HYPERVISOR_V4
-        : PARITY_REFERENCE_HYPERVISOR) ||
+    expectedHypervisor === null ||
+    reference.hypervisor !== expectedHypervisor ||
     typeof reference.deviation !== "string" ||
     !reference.deviation.startsWith("STATED DEVIATION")
   )

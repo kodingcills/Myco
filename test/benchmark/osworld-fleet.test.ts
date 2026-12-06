@@ -1068,6 +1068,32 @@ describe("parity.ts on records (synthetic inputs, not results)", () => {
         withHv({ ...QEMU_HV, imageDescriptorSha256: "x" }),
         `RECORD_HYPERVISOR_MISSING:${lastWhere}`,
       ],
+      // #1167 B2: stamp fields that are not strings but stringify to valid ones are refused.
+      [withHv({ ...QEMU_HV, mode: ["qemu"] }), `RECORD_HYPERVISOR_MISSING:${lastWhere}`],
+      [withHv({ ...QEMU_HV, mode: [["qemu"]] }), `RECORD_HYPERVISOR_MISSING:${lastWhere}`],
+      [
+        withHv({ ...QEMU_HV, mode: { toString: () => "qemu" } }),
+        `RECORD_HYPERVISOR_MISSING:${lastWhere}`,
+      ],
+      [
+        withHv({ ...QEMU_HV, mode: { valueOf: () => "qemu", toString: () => "qemu" } }),
+        `RECORD_HYPERVISOR_MISSING:${lastWhere}`,
+      ],
+      [
+        withHv({ ...QEMU_HV, qemuVersion: [QEMU_HV.qemuVersion] }),
+        `RECORD_HYPERVISOR_MISSING:${lastWhere}`,
+      ],
+      [
+        withHv({ ...QEMU_HV, imageDescriptorSha256: [QEMU_HV.imageDescriptorSha256] }),
+        `RECORD_HYPERVISOR_MISSING:${lastWhere}`,
+      ],
+      [
+        withHv({
+          ...QEMU_HV,
+          imageDescriptorSha256: { toString: () => QEMU_HV.imageDescriptorSha256 },
+        }),
+        `RECORD_HYPERVISOR_MISSING:${lastWhere}`,
+      ],
     );
     for (const [rs, code] of cases) {
       const a = assessParity(SAMPLE, SUBSET, rs, CURRENT_PREREG);

@@ -70,13 +70,65 @@ export interface ParityRecord {
 export type ParityReferenceMode = "utm" | "qemu";
 
 const HEX64 = /^[0-9a-f]{64}$/;
-/** Null when the record names the registered mode completely; else the refusal code. */
-function hypervisorProblem(r: ParityRecord, registered: ParityReferenceMode): string | null {
-  const h = r.hypervisor as
-    | { mode?: unknown; qemuVersion?: unknown; imageDescriptorSha256?: unknown }
-    | null
-    | undefined;
-  if (!h || typeof h !== "object" || typeof h.mode !== "string") return "RECORD_HYPERVISOR_MISSING";
+
+/** A record's hypervisor stamp, each field read exactly once (null when there is no object). */
+interface HypervisorSnapshot {
+  readonly mode: unknown;
+  readonly qemuVersion: unknown;
+  readonly imageDescriptorSha256: unknown;
+}
+/**
+ * Every field `assessParity` uses, read exactly once into a frozen plain object (#1167 B1). A
+ * record built with accessors or as a Proxy can answer differently on each read; the checks and
+ * the counting below read only this snapshot, so they all see the same value.
+ */
+interface RecordSnapshot {
+  readonly env: unknown;
+  readonly provider: unknown;
+  readonly taskId: unknown;
+  readonly sequence: unknown;
+  readonly label: unknown;
+  readonly simulated: unknown;
+  readonly graderVersion: unknown;
+  readonly sampleSha256: unknown;
+  readonly hostLabel: unknown;
+  readonly score: unknown;
+  readonly stamp: unknown;
+  readonly hypervisor: HypervisorSnapshot | null;
+}
+function snapshotRecord(r: ParityRecord): RecordSnapshot {
+  const h: unknown = r.hypervisor;
+  let hypervisor: HypervisorSnapshot | null = null;
+  if (h !== null && typeof h === "object") {
+    const o = h as { mode?: unknown; qemuVersion?: unknown; imageDescriptorSha256?: unknown };
+    hypervisor = Object.freeze({
+      mode: o.mode,
+      qemuVersion: o.qemuVersion,
+      imageDescriptorSha256: o.imageDescriptorSha256,
+    });
+  }
+  return Object.freeze({
+    env: r.env as unknown,
+    provider: r.provider as unknown,
+    taskId: r.taskId as unknown,
+    sequence: r.sequence as unknown,
+    label: r.label as unknown,
+    simulated: r.simulated,
+    graderVersion: r.graderVersion as unknown,
+    sampleSha256: r.sampleSha256 as unknown,
+    hostLabel: r.hostLabel as unknown,
+    score: r.score as unknown,
+    stamp: r.stamp as unknown,
+    hypervisor,
+  });
+}
+
+/** Null when the snapshot names the registered mode completely; else the refusal code. */
+function hypervisorProblem(
+  h: HypervisorSnapshot | null,
+  registered: ParityReferenceMode,
+): string | null {
+  if (!h || typeof h.mode !== "string") return "RECORD_HYPERVISOR_MISSING";
   if (h.mode !== registered) return "RECORD_HYPERVISOR_WRONG";
   if (
     h.mode === "qemu" &&
@@ -138,7 +190,7 @@ export function paritySampleProblems(sample: ParitySample, subset: ReadonlySet<s
   return out;
 }
 
-const statusOf = (r: ParityRecord | undefined): ParityStatus => {
+const statusOf = (r: RecordSnapshot | undefined): ParityStatus => {
   if (r === undefined) return "missing";
   if (typeof r.score !== "number" || !Number.isFinite(r.score)) return "ungradable";
   return r.score === R1_PASS_SCORE ? "pass" : "fail";
@@ -157,8 +209,10 @@ export function assessParity(
     reasons.push("REFERENCE_HYPERVISOR_NOT_REGISTERED");
   const tasks = Array.isArray(sample.tasks) ? sample.tasks : [];
   const declared = new Set(tasks.map((t) => t.taskId));
-  const byKey = new Map<string, ParityRecord>();
-  for (const [index, r] of records.entries()) {
+  const byKey = new Map<string, RecordSnapshot>();
+  for (const [index, record] of records.entries()) {
+    // #1167 B1: every field is read once, here; nothing below reads `record` again.
+    const r = snapshotRecord(record);
     // #1164 B1-c: a record's env is used as a key, a lookup and the reference test below; a
     // non-string (["reference"] stringifies to "reference") would be filed as the reference while
     // the strict hypervisor test skipped it. Fail closed: such a record is refused and not counted.
@@ -167,7 +221,7 @@ export function assessParity(
       continue;
     }
     const env = r.env as ParityEnv;
-    const where = `${r.env}:${r.taskId}:${r.sequence}`;
+    const where = `${env}:${String(r.taskId)}:${String(r.sequence)}`;
     if (r.label !== "LIVE-SCRIPTED") reasons.push(`RECORD_NOT_LIVE:${where}`);
     if (r.simulated !== undefined && r.simulated !== false)
       reasons.push(`RECORD_SIMULATED:${where}`);
@@ -175,15 +229,20 @@ export function assessParity(
     if (r.sampleSha256 !== sampleSha256) reasons.push(`RECORD_OTHER_SAMPLE:${where}`);
     if (!Object.hasOwn(PARITY_ENVS, env) || r.provider !== PARITY_ENVS[env])
       reasons.push(`RECORD_PROVIDER_WRONG:${where}`);
-    else if (harnessStampProblems(r.stamp, PARITY_ENVS[env]).length > 0)
+    else if (harnessStampProblems(r.stamp as HarnessStamp, PARITY_ENVS[env]).length > 0)
       reasons.push(`RECORD_HARNESS_NOT_PINNED:${where}`);
-    if (r.env === "reference" && (referenceMode === "utm" || referenceMode === "qemu")) {
-      const problem = hypervisorProblem(r, referenceMode);
+    if (env === "reference" && (referenceMode === "utm" || referenceMode === "qemu")) {
+      const problem = hypervisorProblem(r.hypervisor, referenceMode);
       if (problem !== null) reasons.push(`${problem}:${where}`);
     }
     if (typeof r.hostLabel !== "string" || r.hostLabel.trim() === "")
       reasons.push(`RECORD_HOST_UNLABELLED:${where}`);
-    if (!declared.has(r.taskId) || !(PARITY_SEQUENCES as readonly string[]).includes(r.sequence))
+    if (
+      typeof r.taskId !== "string" ||
+      !declared.has(r.taskId) ||
+      typeof r.sequence !== "string" ||
+      !(PARITY_SEQUENCES as readonly string[]).includes(r.sequence)
+    )
       reasons.push(`RECORD_NOT_DECLARED:${where}`);
     if (byKey.has(where)) reasons.push(`RECORD_DUPLICATE:${where}`);
     byKey.set(where, r);
