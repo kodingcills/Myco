@@ -266,8 +266,10 @@ test("a saved run with no narration shows exactly one run-level line", async ({ 
 });
 
 for (const width of [1440, 1280, 1024]) {
-  test(`saved Focus screenshot at ${width}`, async ({ page }) => {
+  test(`saved Focus screenshot at ${width}`, async ({ page, context }) => {
     await page.setViewportSize({ width, height: 900 });
+    const fontRoute = await routeGeneralSans(context);
+    if (generalSansDir) await context.setOffline(false);
     await openSavedFocus(page, [
       claude(0, [{ type: "text", text: "I’ll open the workbook." }]),
       codex(1, {
@@ -276,6 +278,11 @@ for (const width of [1440, 1280, 1024]) {
       }),
     ]);
     await expect(page.getByRole("img", { name: "Desktop frame for step 0" })).toBeVisible();
+    if (generalSansDir) {
+      const proof = await generalSansProof(page);
+      expect(proof.linked && proof.faces.some((face) => face.endsWith("loaded"))).toBe(true);
+    }
+    expect(fontRoute.unexpected).toEqual([]);
     const folder = join(screenshotDir, "canvas", "agent-narration");
     await mkdir(folder, { recursive: true });
     await page.screenshot({ path: join(folder, `saved-focus-${width}.png`) });
