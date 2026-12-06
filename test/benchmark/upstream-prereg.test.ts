@@ -9,6 +9,7 @@
  * simulated row, or unless every arm covers exactly the n tasks (#652 rule). Rows and parity
  * records below are synthetic inputs to the analysis functions, not results.
  */
+import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
@@ -1194,7 +1195,7 @@ describe("#1122: r1-public-prereg-v2.json (lead ruling 2026-12-04T12:59Z on #112
     expect(citations.filter((r) => r !== n3 && r !== cited)).toEqual(PREREG.rulings);
   });
 
-  it("names the three-argument handle and the five fixed calls desktop_call accepts", () => {
+  it("records the original three-argument handle and fixed calls", () => {
     const modifications = (V2.agentRunner as Obj).modifications as string;
     expect(modifications).toContain(THREE_ARG);
     expect(modifications).not.toContain(`${TWO_ARG} `);
@@ -1257,12 +1258,88 @@ describe("#1122: r1-public-prereg-v2.json (lead ruling 2026-12-04T12:59Z on #112
     expect(preregSha256(V2)).not.toBe(V1_PREREG_SHA);
   });
 
-  it("gate-hook.md references the -v2 file where it cites the pre-registration, and quotes its hash", () => {
+  it("gate-hook.md records the superseded -v2 file and its hash", () => {
     const flatDoc = GATE_HOOK.replace(/\s+/g, " ");
     expect(flatDoc).toContain(
-      "The pre-registration that names this three-argument handle is `docs/benchmark/upstream/r1-public-prereg-v2.json`",
+      "The three-argument handle was introduced in `docs/benchmark/upstream/r1-public-prereg-v2.json`",
     );
     expect(flatDoc).toContain(`\`${preregSha256(V2)}\``);
     expect(existsSync(join(ROOT, V2_PATH))).toBe(true);
+  });
+});
+
+describe("#1142: r1-public-prereg-v3.json", () => {
+  const v2Path = "docs/benchmark/upstream/r1-public-prereg-v2.json";
+  const v3Path = "docs/benchmark/upstream/r1-public-prereg-v3.json";
+  const v2Bytes = readFileSync(join(ROOT, v2Path));
+  const v2 = JSON.parse(v2Bytes.toString("utf8")) as Prereg;
+  const v3 = JSON.parse(readFileSync(join(ROOT, v3Path), "utf8")) as Prereg;
+  const modifications = (v3.agentRunner as Obj).modifications as string;
+  const processProbe = /five fixed request bodies \(`([^`]+)` and wmctrl -l on (\/execute),/;
+
+  it("preserves v2 byte-for-byte and changes only the registered process probe and revision metadata", () => {
+    expect(createHash("sha256").update(v2Bytes).digest("hex")).toBe(
+      "d8643bb53fd6a37dd1570c5892ce4de93b7a67c0cad2acb61e4650b981b854ae",
+    );
+    expect(preregProblems(v3, SUBSET.size, SAMPLE_SHA)).toEqual([]);
+    expect(v3.version).toBe(3);
+    expect(v3.supersedes).toEqual({ path: v2Path, canonicalSha256: preregSha256(v2) });
+    expect(v3.amendment).toMatchObject({ issue: "#1142" });
+    expect({
+      ...v3,
+      version: v2.version,
+      supersedes: v2.supersedes,
+      amendment: v2.amendment,
+      agentRunner: {
+        ...(v3.agentRunner as Obj),
+        modifications: modifications.replace(
+          processProbe,
+          "five fixed request bodies (pgrep -x soffice.bin and wmctrl -l on /execute,",
+        ),
+      },
+    }).toEqual(v2);
+    const gateHook = readFileSync(join(ROOT, "docs/benchmark/upstream/gate-hook.md"), "utf8");
+    expect(gateHook).toContain(`[${v3Path}](r1-public-prereg-v3.json)`);
+    expect(gateHook).toContain(`\`${preregSha256(v3)}\``);
+  });
+
+  it("documents the process request emitted by profile capture and accepted by the fleet allowlist", () => {
+    const result = execFileSync(
+      "python3",
+      [
+        "-I",
+        "-B",
+        "-c",
+        `
+import json
+import runpy
+import sys
+from types import ModuleType
+
+# The provider imports OSWorld's base classes. The request check needs only those names.
+base = ModuleType("desktop_env.providers.base")
+base.Provider = base.VMManager = object
+sys.modules[base.__name__] = base
+fleet = runpy.run_path("src/benchmark/upstream/fleet/myco_fleet_provider.py")
+capture = runpy.run_path("src/osworld-route/myco_profile_capture.py")
+
+requests = []
+class Desktop:
+    def post(self, route, body):
+        assert fleet["desktop_call_allowed"](route, body), (route, body)
+        requests.append([route, body])
+        return 200, b'{"returncode":1,"output":"","error":""}'
+
+capture["libreoffice_running"](Desktop())
+print(json.dumps(requests))
+`,
+      ],
+      { cwd: ROOT, encoding: "utf8", timeout: 10_000 },
+    );
+    const documented = processProbe.exec(modifications);
+    expect(documented).not.toBeNull();
+    expect(JSON.parse(result)).toEqual([
+      [documented?.[2], { command: documented?.[1]?.split(" "), shell: false }],
+    ]);
   });
 });

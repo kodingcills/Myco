@@ -117,10 +117,9 @@ to be applied to a pinned checkout only when a run is approved. It makes seven c
    controller=MycoControllerHandle(env.provider.get_ip_address, env.path_to_vm)), ...)`.
    `MycoGuestProfile` is imported from `myco_profile_capture` (`src/osworld-route`); it is the
    arm (b) state capture's source (#1092, "The capture" below), kept by arm `gate-before-done`
-   only. The pre-registration that names this three-argument handle is
+   only. The three-argument handle was introduced in
    `docs/benchmark/upstream/r1-public-prereg-v2.json` (2026-12-04, #1122, lead ruling on #1128).
-   The first pre-registration, `r1-public-prereg.json`, names the two-argument handle and stays
-   byte-identical, because run data exists under it.
+   The first pre-registration, `r1-public-prereg.json`, names the two-argument handle.
 5. **Hugging Face asset pin (#1021).** It imports `install_fetch_guard` and `pin_example`
    from `hf_asset_pin` (`src/benchmark/upstream/hf_asset_pin.py`, with that directory on
    `PYTHONPATH`) and installs the fetch guard once, at import. Inside the per-task `try`, just
@@ -790,13 +789,18 @@ by the hook (which itself still does no file access):
   of its own (the route's independence test forbids one). The whole answer is bounded by one
   10 s deadline, not each socket read, so a server that trickles its answer is cut off
   (`SERVER_UNREACHABLE`).
-- The pre-registration is `docs/benchmark/upstream/r1-public-prereg-v2.json` (2026-12-04,
+- The second pre-registration is `docs/benchmark/upstream/r1-public-prereg-v2.json` (2026-12-04,
   #1122). It names this three-argument handle, the fixed calls and the close and restart, and it
   restates the two arm (b) statements of the first pre-registration that #1122 makes false: a
   refused DONE in arm (b) is still upstream's WAIT but no longer a no-op in the guest, and arm
   (b) now holds a call to the same controller server. Its canonical hash (`preregSha256`, printed
   by `scripts/upstream-prereg-hash.ts`) is
   `4de2055eb99792d60958863a0e6d18c079b6041ea57ddc54716bc49ff0245b46`.
+- The current draft is [docs/benchmark/upstream/r1-public-prereg-v3.json](r1-public-prereg-v3.json)
+  (#1142). It records the fixed LibreOffice process-state request from #1140.
+  Its canonical SHA-256 is
+  `fac7b7335b8c36647a4afd81ecc64a287739b8ba159e332075ea77e3fbd66cea`.
+  Both earlier records are preserved under the pre-registration revision rule.
 - `wrap_agent` binds it to this one trial (task id, run id) with the evidence root taken from
   this trial's own gate command: its one `--evidence-root <absolute dir>`, after `{taskId}` and
   `{runId}` are filled in. A gate command without exactly one absolute `--evidence-root`, or
