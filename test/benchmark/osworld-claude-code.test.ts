@@ -866,6 +866,45 @@ describe("ruling (b): at most 50 steps and a 30-minute wall clock per task (#954
       ).toBe(false);
   });
 
+  type GatedClockCase = {
+    returned: [string, unknown[]];
+    after: [string, unknown[]] | null;
+    closed: boolean;
+    calls: unknown[][];
+    gateChecks: number;
+    decisions: { verdict: string; accepted: boolean }[] | null;
+    episode: { event: string; code?: string }[];
+  };
+  const captureCalls = [["capture", 99]];
+  const gateCalls = [...captureCalls, ["gate", 99.25, 0.75]];
+
+  it.each([
+    ["captureLate", captureCalls],
+    ["captureAtDeadline", captureCalls],
+    ["gateLate", gateCalls],
+    ["gateAtDeadline", gateCalls],
+  ])("ends the evidence task when %s, without acceptance or DONE", (name, calls) => {
+    const r = R.gatedTaskClock[name] as GatedClockCase;
+    expect(r.calls).toEqual(calls);
+    expect(r.gateChecks).toBe(calls.length - 1);
+    expect(r.returned).toEqual(["", []]);
+    expect(r.decisions).toBeNull();
+    expect(r.closed).toBe(true);
+    expect(r.after).toEqual(["", []]);
+    expect(r.episode.filter((e) => e.event === "budget-exhausted")).toEqual([
+      expect.objectContaining({ code: "TASK_TIME_EXHAUSTED" }),
+    ]);
+  });
+
+  it("persists acceptance and forwards DONE when capture and verification finish within 100 s", () => {
+    const r = R.gatedTaskClock.withinBudget as GatedClockCase;
+    expect(r.calls).toEqual(gateCalls);
+    expect(r.gateChecks).toBe(1);
+    expect(r.returned).toEqual(["Done.", [{ action_type: "DONE", raw_response: "Done." }]]);
+    expect(r.decisions).toEqual([expect.objectContaining({ verdict: "verified", accepted: true })]);
+    expect(r.closed).toBe(false);
+  });
+
   it("every route record carries the steps used and the wall time so far (what the first plumbing trial measures)", () => {
     const ep = (R.arms["gate-before-done"] as ArmRun).episode as {
       event: string;
