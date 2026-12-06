@@ -286,7 +286,18 @@ for (const [field, event] of [
     const post = bridgeClient(origin);
     await waitForFrame(post, "d1");
     const token = await grantDesktop(post);
-    for (const invalid of field === "coordinates" ? [event, { ...event, x: 1 }] : [event]) {
+    const drag = { kind: "drag", x: 0, y: 0, toX: 0, toY: 0, button: "left" };
+    const invalidEvents =
+      field === "coordinates"
+        ? [
+            event,
+            { ...event, x: 1 },
+            { ...event, x: 0, y: 1 },
+            { ...drag, toX: 1 },
+            { ...drag, toY: 1 },
+          ]
+        : [event];
+    for (const invalid of invalidEvents) {
       expect((await post("input", { id: "d1", token, event: invalid })).status).toBe(400);
     }
     expect(controller!.actions).toEqual([]);
