@@ -171,7 +171,11 @@ export function CanvasFocusView({
   const [hoveredTick, setHoveredTick] = useState<{ label: string; pct: number } | null>(null);
 
   const isTakeover = node.status === "takeover" || Boolean(node.takeover?.active);
-  const st = statusStyleFor(node.status);
+  // A live desktop grant is the operator's control: the header reads like the mock takeover
+  // ("You", hand glyph) and falls back to the node state the moment the grant ends.
+  const liveInControl = Boolean(desktopStreams?.hasGrant(node.desktopId));
+  const headerStatus: NodeStatus = liveInControl ? "takeover" : node.status;
+  const headerStyle = statusStyleFor(headerStatus);
 
   useEffect(() => {
     setTreeOpen(focusExpandTree);
@@ -319,13 +323,14 @@ export function CanvasFocusView({
                 </span>
                 <span
                   data-focus-state
+                  data-in-control={liveInControl || undefined}
                   className={clsx(
                     "type-small inline-flex items-center gap-1 shrink-0",
-                    stateTextClass(node.status),
+                    stateTextClass(headerStatus),
                   )}
                 >
-                  <StateGlyph status={node.status} />
-                  {st.word}
+                  <StateGlyph status={headerStatus} />
+                  {headerStyle.word}
                 </span>
                 {node.status === "queued" && node.queuedReason && (
                   <span data-focus-waiting className="type-small text-text-secondary shrink-0">

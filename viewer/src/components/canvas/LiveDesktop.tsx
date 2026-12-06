@@ -2,6 +2,7 @@ import { type PointerEvent, useLayoutEffect, useRef } from "react";
 import type { DesktopInput, DesktopStreams } from "../../canvas/desktop-streams.ts";
 import { GuardedButton } from "./GuardedButton.tsx";
 
+const DESKTOP_IN_CONTROL = "You have control";
 const POINTER_BUTTONS = ["left", "middle", "right"];
 const NAMED_KEYS: Record<string, string> = {
   Enter: "enter",
@@ -23,8 +24,8 @@ export function LiveDesktopControl({ streams, id }: { streams: DesktopStreams; i
   const interactive = streams.hasGrant(id);
   return (
     <>
-      <span data-desktop-status className="type-small" role="status">
-        {streams.status(id)}
+      <span data-desktop-status data-in-control={interactive} className="type-small" role="status">
+        {interactive ? DESKTOP_IN_CONTROL : streams.status(id)}
       </span>
       {interactive ? (
         <GuardedButton

@@ -14,9 +14,12 @@ import {
   html,
   pickerByKeyboard,
   runs,
+  screenshotDir,
   waitForRun,
   zipUpload,
 } from "./support.ts";
+
+const desktopShotDir = join(screenshotDir, "canvas", "desktop-streams");
 
 const MOCK_FRAME_LABEL = "Mock · Not evidence";
 const focusQuery = "#/canvas?live=1&scenario=scale&focus=scale-ext-061";
@@ -680,6 +683,131 @@ test("a frozen frame loses Live, dims, and recovers without restoring input", as
   expect(first!.actions).toEqual([]);
 });
 
+const IN_CONTROL_LABEL = "You have control";
+
+/** The visible control state: Focus header word and glyph, pill text, and the frame ring. */
+async function controlState(page: Page) {
+  const header = page.locator("[data-focus-state]");
+  return {
+    header: (await header.textContent())?.trim(),
+    hand: await header.locator("svg.lucide-hand").count(),
+    pill: (await page.locator("[data-desktop-status]").textContent())?.trim(),
+    ring: await page.locator("[data-live-desktop]").evaluate((frame) => {
+      const swatch = document.createElement("span");
+      swatch.style.color = "var(--color-focus)";
+      document.body.append(swatch);
+      const focus = getComputedStyle(swatch).color;
+      swatch.remove();
+      const after = getComputedStyle(frame, "::after");
+      return {
+        shadow: after.boxShadow,
+        expected: `${focus} 0px 0px 0px 1px inset`,
+        animated:
+          after.animationName !== "none" ||
+          !["0s", ""].includes(after.transitionDuration) ||
+          getComputedStyle(frame).animationName !== "none",
+      };
+    }),
+  };
+}
+
+async function expectViewOnly(page: Page, header: string, pill: string) {
+  const state = await controlState(page);
+  expect(state.header).toBe(header);
+  expect(state.header).not.toBe("You");
+  expect(state.hand).toBe(0);
+  expect(state.pill).toBe(pill);
+  expect(state.ring.shadow).toBe("none");
+  expect(state.ring.animated).toBe(false);
+}
+
+async function expectInControl(page: Page) {
+  const state = await controlState(page);
+  expect(state.header).toBe("You");
+  expect(state.hand).toBe(1);
+  expect(state.pill).toBe(IN_CONTROL_LABEL);
+  expect(state.ring.shadow).toBe(state.ring.expected);
+  expect(state.ring.animated).toBe(false);
+}
+
+test("Take over shows a visible in-control state that ends on Hand back and on a drop", async ({
+  page,
+  fleet,
+}) => {
+  const png = await fakeDesktop(page);
+  await page.setViewportSize({ width: 1440, height: 900 });
+  const {
+    origin,
+    controllers: [first],
+  } = await fleet({ png });
+  await livePage(page, origin);
+  const label = page.locator("[data-desktop-status]");
+  const frame = page.locator("[data-live-desktop]");
+  await expect(label).toHaveText("Live");
+  const header = (await page.locator("[data-focus-state]").textContent())?.trim() ?? "";
+  expect(header).not.toBe("");
+  await expectViewOnly(page, header, "Live");
+
+  await page.waitForTimeout(CONSENT_GUARD_MS + 50);
+  await takeoverButton(page).click();
+  await expect(frame).toHaveAttribute("data-interactive", "true");
+  await expectInControl(page);
+
+  await page.waitForTimeout(CONSENT_GUARD_MS + 50);
+  await page.getByRole("button", { name: "Hand back" }).click();
+  await expect(frame).toHaveAttribute("data-interactive", "false");
+  await expectViewOnly(page, header, "Live");
+
+  // A drop while in control: the in-control label and ring go in the same render as Live.
+  await page.waitForTimeout(CONSENT_GUARD_MS + 50);
+  await takeoverButton(page).click();
+  await expect(frame).toHaveAttribute("data-interactive", "true");
+  await expectInControl(page);
+  await page.evaluate(() => {
+    const status = document.querySelector("[data-desktop-status]")!;
+    const seen: string[] = [];
+    (window as unknown as { seenControl: string[] }).seenControl = seen;
+    new MutationObserver(() => {
+      const shell = document.querySelector("[data-live-desktop]")!;
+      seen.push(`${status.textContent}|${shell.getAttribute("data-interactive")}`);
+    }).observe(document.body, {
+      subtree: true,
+      childList: true,
+      characterData: true,
+      attributes: true,
+    });
+  });
+  first!.setStalled(true);
+  await expect(label).toHaveText("Reconnecting", { timeout: 1400 });
+  await expectViewOnly(page, header, "Reconnecting");
+  const seen = await page.evaluate(
+    () => (window as unknown as { seenControl: string[] }).seenControl,
+  );
+  expect(seen).not.toContain("Reconnecting|true");
+  expect(seen).not.toContain(`${IN_CONTROL_LABEL}|false`);
+  first!.setStalled(false);
+  await expect(label).toHaveText("Live");
+  await expectViewOnly(page, header, "Live");
+});
+
+test("the in-control state ends when the desktop grant expires", async ({ page, fleet }) => {
+  const png = await fakeDesktop(page);
+  await page.setViewportSize({ width: 1440, height: 900 });
+  const { origin } = await fleet({ png, grantMs: 1500 });
+  await livePage(page, origin);
+  const label = page.locator("[data-desktop-status]");
+  const frame = page.locator("[data-live-desktop]");
+  await expect(label).toHaveText("Live");
+  const header = (await page.locator("[data-focus-state]").textContent())?.trim() ?? "";
+  await page.waitForTimeout(CONSENT_GUARD_MS + 50);
+  await takeoverButton(page).click();
+  await expect(frame).toHaveAttribute("data-interactive", "true");
+  await expectInControl(page);
+  await expect(frame).toHaveAttribute("data-interactive", "false", { timeout: 2500 });
+  await expectViewOnly(page, header, "Live");
+  await expect(takeoverButton(page)).toBeVisible();
+});
+
 test("every live thumbnail redraws as Reconnecting when screenshots stall", async ({
   page,
   fleet,
@@ -760,7 +888,7 @@ test("an offline mycotrace opens and plays with no bridge", async ({ page }) => 
 });
 
 for (const width of [1440, 1280, 1024]) {
-  test(`desktop colors, typography, and screenshots at ${width}`, async ({ page, fleet }, info) => {
+  test(`desktop colors, typography, and screenshots at ${width}`, async ({ page, fleet }) => {
     const png = await fakeDesktop(page);
     await page.setViewportSize({ width, height: 900 });
     const {
@@ -770,9 +898,9 @@ for (const width of [1440, 1280, 1024]) {
     await livePage(page, origin);
     const label = page.locator("[data-desktop-status]");
     const shot = async (state: string) => {
-      await page.screenshot({ path: join(info.outputDir, `desktop-${state}-${width}.png`) });
+      await page.screenshot({ path: join(desktopShotDir, `desktop-${state}-${width}.png`) });
     };
-    await mkdir(info.outputDir, { recursive: true });
+    await mkdir(desktopShotDir, { recursive: true });
     await expect(label).toHaveText("Live");
     if (generalSansDir) {
       const font = await generalSansProof(page);
@@ -815,8 +943,22 @@ for (const width of [1440, 1280, 1024]) {
         });
     expect(await audit()).toEqual([]);
     await shot("live");
+    const header = (await page.locator("[data-focus-state]").textContent())?.trim() ?? "";
+    await page.waitForTimeout(CONSENT_GUARD_MS + 50);
+    await takeoverButton(page).click();
+    await expect(page.locator("[data-live-desktop]")).toHaveAttribute("data-interactive", "true");
+    await expectInControl(page);
+    expect(await audit()).toEqual([]);
+    await page.mouse.move(0, 0);
+    await shot("in-control");
+    await page.waitForTimeout(CONSENT_GUARD_MS + 50);
+    await page.getByRole("button", { name: "Hand back" }).click();
+    await expect(page.locator("[data-live-desktop]")).toHaveAttribute("data-interactive", "false");
+    await expectViewOnly(page, header, "Live");
+    await page.mouse.move(0, 0);
     first!.setStreaming(false);
     await expect(label).toHaveText("Reconnecting");
+    await expectViewOnly(page, header, "Reconnecting");
     expect(await audit()).toEqual([]);
     await shot("reconnecting");
   });
