@@ -1429,7 +1429,7 @@ describe("#1148: r1-public-prereg-v4.json", () => {
     );
   });
 
-  it("supersedes v3 and differs from it only in version, supersedes, amendment, two appended rulings, budget, the SETUP_INVALID threshold text and asset-license leaving leadRulingPending", () => {
+  it("supersedes v3 and differs from it only in version, supersedes, amendment, three appended rulings, budget, the SETUP_INVALID threshold text, gateOracle and leadRulingPending (only parity-reference-run left)", () => {
     expect(preregProblems(v4, SUBSET.size, SAMPLE_SHA)).toEqual([]);
     expect(v4.version).toBe(4);
     expect(v4.supersedes).toEqual({ path: v3Path, canonicalSha256: preregSha256(v3) });
@@ -1440,6 +1440,7 @@ describe("#1148: r1-public-prereg-v4.json", () => {
       "budget",
       "rulings",
       "leadRulingPending",
+      "rulings, gateOracle and leadRulingPending (2026-12-06, #1148)",
     ]);
     const v3Rulings = v3.rulings as Obj[];
     const v4Rulings = v4.rulings as Obj[];
@@ -1457,7 +1458,24 @@ describe("#1148: r1-public-prereg-v4.json", () => {
           /asset-license ruling is lifted[\s\S]*apache-2\.0[\s\S]*e28460ae734cb1b33901d232cef8747c20ccd677/,
         ),
       },
+      {
+        at: "2026-12-06",
+        ref: "https://github.com/kodingcills/Myco/issues/1148#issuecomment-7457348233",
+        summary: expect.stringMatching(
+          /n = 117 tasks x 1 trial approved[\s\S]*exactly 1\.0 is a pass[\s\S]*persisted-state oracles per task family[\s\S]*parity reference run stays held/,
+        ),
+      },
     ]);
+    // Lead rulings 2026-12-06 (#1148): only the parity reference run stays pending, with its
+    // dependency stated; the gate oracle family is ruled, no longer PENDING.
+    expect(v4.leadRulingPending.map((p) => p.split(":")[0])).toEqual(["parity-reference-run"]);
+    expect(v4.leadRulingPending[0]).toContain("blocks every live evidence run");
+    expect(v4.leadRulingPending[0]).toContain("PARITY_NOT_PASSED");
+    expect(String(v4.gateOracle)).not.toMatch(/^PENDING/);
+    for (const phrase of ["Persisted-state oracles per task family", "uncertain (fail-closed)"])
+      expect(String(v4.gateOracle)).toContain(phrase);
+    expect(v4.n).toBe(117);
+    expect((v4.grader as Obj).passThreshold).toBe(1.0);
     const { taskSetup, ...runner } = v4.agentRunner as Obj;
     const { failure, ...setup } = taskSetup as Obj;
     const { failure: _v3Failure, ...v3Setup } = (v3.agentRunner as Obj).taskSetup as Obj;
@@ -1469,11 +1487,10 @@ describe("#1148: r1-public-prereg-v4.json", () => {
       amendment: v3.amendment,
       rulings: v3.rulings,
       budget: v3.budget,
+      gateOracle: v3.gateOracle,
+      leadRulingPending: v3.leadRulingPending,
       agentRunner: { ...runner, taskSetup: { ...setup, failure: _v3Failure } },
-    }).toEqual({
-      ...v3,
-      leadRulingPending: v3.leadRulingPending.filter((p) => !p.startsWith("asset-license:")),
-    });
+    }).toEqual(v3);
     // The threshold text keeps v3's rules and adds the computable stop condition.
     for (const phrase of [
       "ungradable",
