@@ -393,7 +393,11 @@ describe.runIf(hasPython)("OSWorld DONE gate hook (MOCK, fakes only)", () => {
 
   it("B2 (18:11Z, 00:19Z): the runner patch hands wrap_agent a ControllerHandle built from the provider's address getter and the image reference only; no controller class, nothing that closes over env, the task config or the cache dir", () => {
     const patch = readFileSync(join(HOOK_DIR, "run_multienv_claude.gate.patch"), "utf8");
-    const call = patch.slice(patch.indexOf("+                        myco_wrap_agent("));
+    const callStart = patch.indexOf("+                        myco_wrap_agent(");
+    expect(callStart).toBeGreaterThanOrEqual(0);
+    const callEnd = patch.indexOf("\n                         env,", callStart);
+    expect(callEnd).toBeGreaterThan(callStart);
+    const call = patch.slice(callStart, callEnd);
     const added = call
       .split("\n")
       .filter((l) => l.startsWith("+"))
@@ -416,6 +420,25 @@ describe.runIf(hasPython)("OSWorld DONE gate hook (MOCK, fakes only)", () => {
     );
     // Round 4: no controller class or object is handed to the hook process at all.
     expect(patch).not.toMatch(/PythonController|controllers\.python/);
+  });
+
+  it("#1146 round 1: the lib_run_single.py hunk adds exactly the task_prepared signature and the guarded reset, nothing else", () => {
+    const patch = readFileSync(join(HOOK_DIR, "run_multienv_claude.gate.patch"), "utf8");
+    const start = patch.indexOf("--- a/lib_run_single.py");
+    expect(start).toBeGreaterThanOrEqual(0);
+    const next = patch.indexOf("\n--- a/", start + 1);
+    const hunk = patch.slice(start, next === -1 ? undefined : next);
+    const added = hunk.split("\n").filter((l) => l.startsWith("+") && !l.startsWith("+++"));
+    expect(added).toEqual([
+      "+def run_single_example(agent, env, example, max_steps, instruction, args, example_result_dir, scores, *, task_prepared=False):",
+      "+    if not task_prepared:",
+      "+        env.reset(task_config=example)",
+    ]);
+    const removed = hunk.split("\n").filter((l) => l.startsWith("-") && !l.startsWith("---"));
+    expect(removed).toEqual([
+      "-def run_single_example(agent, env, example, max_steps, instruction, args, example_result_dir, scores):",
+      "-    env.reset(task_config=example)",
+    ]);
   });
 
   it("B2 (18:11Z): the patch-built handle reaches nothing of the environment, exposes only run_bash_script, and the verifier's W2c2 and W2b2 attacks fail against it (they succeed against the round-2 getter)", () => {

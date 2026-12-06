@@ -287,6 +287,7 @@ describe("#1097: the staged modules are one committed list", () => {
       [
         "src/gate-hooks/osworld/myco_done_gate.py",
         "src/osworld-route/myco_claude_code_agent.py",
+        "src/osworld-route/myco_impress_setup.py",
         "src/osworld-route/myco_osworld_shim.py",
         "src/osworld-route/myco_profile_capture.py",
         "src/osworld-route/myco_run_record.py",

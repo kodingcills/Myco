@@ -223,17 +223,28 @@ describe("the documented runner patch pins every example and installs the fetch 
     expect(added.indexOf("myco_hf_fetch_guard()")).toBeLessThan(added.indexOf("import shlex"));
   });
 
-  it("pins the example inside the per-task try, immediately before run_single_example gets it", () => {
+  it("pins the example inside the per-task try before setup and run_single_example", () => {
     const lines = patch.split("\n");
     const at = lines.indexOf("+                    example = myco_pin_hf_assets(example)");
     expect(at).toBeGreaterThan(0);
     expect(lines[at - 1]).toBe("                 try:");
-    expect(lines[at + 1]).toBe("                     lib_run_single.run_single_example(");
-    // The pinned example is the one handed to run_single_example (env.reset and evaluate).
-    expect(lines.slice(at + 1).join("\n")).toMatch(/^\s+example,$/m);
-    // Nothing else in the patch reads or changes the example.
-    expect(added.filter((l) => /\bexample\b(?!_id)/.test(l))).toEqual([
+    const run = lines.indexOf("                     lib_run_single.run_single_example(");
+    const setup = lines.indexOf("+                        prepare_slide_pane(env, example)");
+    expect(setup).toBeGreaterThan(at);
+    expect(run).toBeGreaterThan(setup);
+    const wrapperEnd = lines.indexOf("                         env,", run);
+    expect(wrapperEnd).toBeGreaterThan(run);
+    expect(lines[wrapperEnd + 1]).toBe("                         example,");
+    const nextFile = lines.indexOf("--- a/lib_run_single.py");
+    expect(nextFile).toBeGreaterThan(wrapperEnd);
+    expect(
+      lines
+        .slice(0, nextFile)
+        .filter((l) => l.startsWith("+") && /\bexample\b(?!_id)/.test(l))
+        .map((l) => l.slice(1)),
+    ).toEqual([
       "                    example = myco_pin_hf_assets(example)",
+      "                        prepare_slide_pane(env, example)",
     ]);
   });
 });
