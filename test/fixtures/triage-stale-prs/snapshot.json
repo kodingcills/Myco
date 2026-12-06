@@ -1,0 +1,240 @@
+{
+  "open": [
+    {
+      "number": 945,
+      "title": "Conflict",
+      "body": "Purpose: advance M2\nTier: 0",
+      "createdAt": "2026-10-01T00:00:00Z",
+      "updatedAt": "2026-11-01T00:00:00Z",
+      "headRefOid": "000003b100000000000000000000000000000000",
+      "labels": [],
+      "statusCheckRollup": [],
+      "commits": [],
+      "mergeable": "CONFLICTING"
+    },
+    {
+      "number": 940,
+      "title": "Older merged mention",
+      "body": "Purpose: advance M2\nTier: 0",
+      "createdAt": "2026-10-01T00:00:00Z",
+      "updatedAt": "2026-11-01T00:00:00Z",
+      "headRefOid": "000003ac00000000000000000000000000000000",
+      "labels": [],
+      "statusCheckRollup": [],
+      "commits": [],
+      "mergeable": "MERGEABLE"
+    },
+    {
+      "number": 935,
+      "title": "Current PR",
+      "body": "Purpose: advance M2\nTier: 0",
+      "createdAt": "2026-10-01T00:00:00Z",
+      "updatedAt": "2026-12-01T00:00:00Z",
+      "headRefOid": "000003a700000000000000000000000000000000",
+      "labels": [],
+      "statusCheckRollup": [],
+      "commits": [],
+      "mergeable": "MERGEABLE"
+    },
+    {
+      "number": 930,
+      "title": "Repair gate",
+      "body": "Purpose: advance M2\nTier: 0",
+      "createdAt": "2026-10-01T00:00:00Z",
+      "updatedAt": "2026-11-01T00:00:00Z",
+      "headRefOid": "000003a200000000000000000000000000000000",
+      "labels": [
+        {
+          "name": "demo"
+        }
+      ],
+      "statusCheckRollup": [
+        {
+          "name": "CI",
+          "status": "IN_PROGRESS"
+        }
+      ],
+      "commits": [],
+      "mergeable": "MERGEABLE"
+    },
+    {
+      "number": 925,
+      "title": "Track B adapter",
+      "body": "Purpose: track-B\nTier: 2",
+      "createdAt": "2026-10-01T00:00:00Z",
+      "updatedAt": "2026-11-01T00:00:00Z",
+      "headRefOid": "0000039d00000000000000000000000000000000",
+      "labels": [],
+      "statusCheckRollup": [],
+      "commits": [],
+      "mergeable": "MERGEABLE"
+    },
+    {
+      "number": 920,
+      "title": "Trial runner",
+      "body": "Purpose: milestone work\nTier: 1",
+      "createdAt": "2026-10-01T00:00:00Z",
+      "updatedAt": "2026-11-01T00:00:00Z",
+      "headRefOid": "0000039800000000000000000000000000000000",
+      "labels": [],
+      "statusCheckRollup": [
+        { "name": "unit tests", "conclusion": "SUCCESS", "completedAt": "2026-11-01T02:00:00Z" },
+        { "name": "unit tests", "conclusion": "FAILURE", "completedAt": "2026-11-01T01:00:00Z" }
+      ],
+      "commits": [],
+      "mergeable": "MERGEABLE"
+    },
+    {
+      "number": 915,
+      "title": "Generated build",
+      "body": "Purpose: advance M2\nTier: 0",
+      "createdAt": "2026-10-01T00:00:00Z",
+      "updatedAt": "2026-11-01T00:00:00Z",
+      "headRefOid": "0000039300000000000000000000000000000000",
+      "labels": [],
+      "statusCheckRollup": [],
+      "commits": [
+        {
+          "messageHeadline": "Fix build",
+          "messageBody": "Generated-with: example"
+        }
+      ],
+      "mergeable": "MERGEABLE"
+    },
+    {
+      "number": 910,
+      "title": "Integrity checks",
+      "body": "Purpose: advance M2\nTier: 0",
+      "createdAt": "2026-10-01T00:00:00Z",
+      "updatedAt": "2026-11-01T00:00:00Z",
+      "headRefOid": "0000038e00000000000000000000000000000000",
+      "labels": [],
+      "statusCheckRollup": [
+        {
+          "name": "unit tests",
+          "conclusion": "FAILURE"
+        },
+        {
+          "name": "attribution guard",
+          "conclusion": "FAILURE"
+        }
+      ],
+      "commits": [],
+      "mergeable": "MERGEABLE"
+    },
+    {
+      "number": 907,
+      "title": "Track A | exporter",
+      "body": "Purpose: advance M2\nTier: 0",
+      "createdAt": "2026-10-01T00:00:00Z",
+      "updatedAt": "2026-11-01T00:00:00Z",
+      "headRefOid": "0000038b00000000000000000000000000000000",
+      "labels": [],
+      "statusCheckRollup": [],
+      "commits": [
+        {
+          "messageHeadline": "Fix cards",
+          "messageBody": "Co-authored-by: Example <example@example.test>"
+        }
+      ],
+      "mergeable": "MERGEABLE"
+    },
+    {
+      "number": 900,
+      "title": "Unrelated",
+      "body": "Purpose: fix typo\nTier: 0",
+      "createdAt": "2026-10-01T00:00:00Z",
+      "updatedAt": "2026-11-01T00:00:00Z",
+      "headRefOid": "0000038400000000000000000000000000000000",
+      "labels": [],
+      "statusCheckRollup": [],
+      "commits": [],
+      "mergeable": "MERGEABLE"
+    },
+    {
+      "number": 895,
+      "title": "Missing purpose",
+      "body": "M2\nTier: 0",
+      "createdAt": "2026-10-01T00:00:00Z",
+      "updatedAt": "2026-11-01T00:00:00Z",
+      "headRefOid": "0000037f00000000000000000000000000000000",
+      "labels": [],
+      "statusCheckRollup": [],
+      "commits": [],
+      "mergeable": "MERGEABLE"
+    },
+    {
+      "number": 890,
+      "title": "Linked issue already delivered",
+      "body": "Purpose: advance M2\nTier: 0",
+      "createdAt": "2026-10-01T00:00:00Z",
+      "updatedAt": "2026-11-01T00:00:00Z",
+      "headRefOid": "0000037a00000000000000000000000000000000",
+      "labels": [],
+      "statusCheckRollup": [],
+      "commits": [],
+      "mergeable": "MERGEABLE",
+      "closingIssuesReferences": [
+        {
+          "id": "I_1"
+        }
+      ]
+    },
+    {
+      "number": 882,
+      "title": "Superseded",
+      "body": "Purpose: advance M2\nTier: 0",
+      "createdAt": "2026-10-01T00:00:00Z",
+      "updatedAt": "2026-11-01T00:00:00Z",
+      "headRefOid": "0000037200000000000000000000000000000000",
+      "labels": [],
+      "statusCheckRollup": [],
+      "commits": [],
+      "mergeable": "MERGEABLE"
+    },
+    {
+      "number": 876,
+      "title": "Same change after merge",
+      "body": "Purpose: advance M2\nTier: 0",
+      "createdAt": "2026-10-01T00:00:00Z",
+      "updatedAt": "2026-11-01T00:00:00Z",
+      "headRefOid": "0000036c00000000000000000000000000000000",
+      "labels": [],
+      "statusCheckRollup": [],
+      "commits": [],
+      "mergeable": "MERGEABLE",
+      "onMain": "merge-tree"
+    },
+    {
+      "number": 867,
+      "title": "Already present",
+      "body": "",
+      "createdAt": "2026-10-01T00:00:00Z",
+      "updatedAt": "2026-11-01T00:00:00Z",
+      "headRefOid": "0000036300000000000000000000000000000000",
+      "labels": [],
+      "statusCheckRollup": [],
+      "commits": [],
+      "mergeable": "MERGEABLE",
+      "onMain": "files"
+    }
+  ],
+  "merged": [
+    {
+      "number": 1200,
+      "body": "Supersedes #882",
+      "mergedAt": "2026-11-15T00:00:00Z"
+    },
+    {
+      "number": 800,
+      "body": "supersedes #940",
+      "mergedAt": "2026-09-01T00:00:00Z"
+    }
+  ],
+  "issueClosures": [
+    {
+      "issueId": "I_1",
+      "mergedBy": 1201
+    }
+  ]
+}
