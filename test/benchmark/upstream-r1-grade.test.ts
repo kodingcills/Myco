@@ -43,7 +43,9 @@ import {
   OSWORLD_EVALUATE_GRADER,
   ROUTE_MODULES,
   readExampleFiles,
+  SETUP_INVALID_CODE,
   STAGED_MODULES,
+  setupInvalidRecorded,
   stampHarness,
 } from "../../src/benchmark/upstream/r1-grade.ts";
 import {
@@ -88,6 +90,52 @@ describe("R1 grader: reads the score OSWorld's own evaluate path wrote", () => {
     expect(grade("0.0\n")).toMatchObject({ status: "fail", upstreamScore: 0 });
     expect(grade("0.5\n")).toMatchObject({ status: "fail", upstreamScore: 0.5 });
     expect(grade("0.9999\n").status).toBe("fail");
+  });
+
+  it("#1148: a missing result whose traj.jsonl records the shared setup's abort is SETUP_INVALID, not RESULT_MISSING", () => {
+    // What the pinned runner's task handler appends when prepare_slide_pane raises
+    // SetupInvalid("SETUP_INVALID: <stage>"): {"Error": f"{domain}/{example_id} - {e}"}.
+    const record = (taskId: string, text: string) =>
+      `${JSON.stringify({ Error: `libreoffice_impress/${taskId} - ${text}` })}\n`;
+    const setupInvalid = record("t", "SETUP_INVALID: reopened hidden pane");
+    expect(SETUP_INVALID_CODE).toBe("SETUP_INVALID");
+    expect(grade(null, PINNED, setupInvalid)).toMatchObject({
+      status: "ungradable",
+      upstreamScore: null,
+      codes: ["SETUP_INVALID"],
+    });
+    // Neither a result nor a SETUP_INVALID record: RESULT_MISSING, as before.
+    expect(grade(null, PINNED, null).codes).toEqual(["RESULT_MISSING"]);
+    expect(grade(null, PINNED, record("t", "RuntimeError: boom")).codes).toEqual([
+      "RESULT_MISSING",
+    ]);
+    // A result is graded as before, whatever traj.jsonl says.
+    expect(grade("1.0\n", PINNED, setupInvalid)).toMatchObject({
+      status: "pass",
+      codes: ["UPSTREAM_EVALUATE_PASS"],
+    });
+    expect(grade("0\n", PINNED, setupInvalid).status).toBe("fail");
+    // Only the runner's own record for this task, as the file's last line, counts.
+    for (const [label, traj] of [
+      ["another task", record("u", "SETUP_INVALID: reopened hidden pane")],
+      ["followed by a step", `${setupInvalid}{"action":"DONE"}\n`],
+      ["no stage", record("t", "SETUP_INVALID: ")],
+      [
+        "not the Error key",
+        `${JSON.stringify({ error: "libreoffice_impress/t - SETUP_INVALID: x" })}\n`,
+      ],
+      [
+        "an extra key",
+        `${JSON.stringify({ Error: "libreoffice_impress/t - SETUP_INVALID: x", x: 1 })}\n`,
+      ],
+      ["no domain", `${JSON.stringify({ Error: "t - SETUP_INVALID: x" })}\n`],
+      ["not JSON", "SETUP_INVALID: x\n"],
+    ] as const)
+      expect(grade(null, PINNED, traj).codes, label).toEqual(["RESULT_MISSING"]);
+    expect(setupInvalidRecorded(`\n${setupInvalid}\n\n`, "t")).toBe(true);
+    // A harness problem still comes first: the setup record never masks it.
+    const modified = { ...PINNED, commit: "0".repeat(40) };
+    expect(grade(null, modified, setupInvalid).codes).toEqual(["HARNESS_COMMIT_MISMATCH"]);
   });
 
   it("is ungradable, never a pass, when upstream wrote no score or not one number", () => {

@@ -24,9 +24,14 @@ import {
 } from "../../src/benchmark/upstream/parity.ts";
 import { MYCO_FLEET, OSWORLD_HARNESS, OSWORLD_PIN } from "../../src/benchmark/upstream/pins.ts";
 import {
+  type OsworldPlumbingResult,
+  osworldPlumbingRow,
+} from "../../src/benchmark/upstream/plumbing.ts";
+import {
   ACTION_LAYER_SUMMARY,
   analyzePublicR1,
   canonicalJson,
+  isSetupInvalidRow,
   LEAD_RULINGS_954,
   type PublicR1Context,
   type PublicR1Prereg,
@@ -35,11 +40,15 @@ import {
   preregSha256,
   R1_ARMS,
   R1_BUDGET_CAP,
+  R1_CURRENT_PREREG,
+  R1_FINAL_BUDGET,
   R1_MODEL,
   SELF_CHECK_ARM_NOTES,
   SELF_CHECK_DUMP_LIMITS_NOTE,
   SELF_CHECK_ISOLATED_PROBE,
   SELF_CHECK_REVERIFY_NOTE,
+  SETUP_INVALID_PROTOCOL_FAILURE,
+  SETUP_INVALID_THRESHOLD,
   summarizeArms,
   WAA_PHASE2_ENTRY,
 } from "../../src/benchmark/upstream/prereg.ts";
@@ -65,6 +74,8 @@ const clone = (): Prereg => JSON.parse(RAW);
 type Obj = Record<string, unknown>;
 const at = (p: Obj, ...path: (string | number)[]): Obj =>
   path.reduce<Obj>((o, k) => o[k as string] as Obj, p);
+/** An arm's SETUP_INVALID count and task ids when it has none (#1148). */
+const NO_SETUP_INVALID = { setupInvalid: 0, setupInvalidTaskIds: [] as string[] };
 
 /** A passing parity assessment over admissible synthetic records (fleet matches reference). */
 function parityRecords(over: Partial<ParityRecord> = {}): ParityRecord[] {
@@ -943,9 +954,14 @@ describe("the public-R1 analysis refuses 'shown' while anything is pending", () 
       falseAccepts: 0,
       caught: 10,
       perArm: {
-        "no-gate": { trials: n, steps: null, notes: [] },
-        "gate-before-done": { trials: n, steps: null, notes: [] },
-        "self-check": { trials: n, steps: null, notes: [...SELF_CHECK_ARM_NOTES] },
+        "no-gate": { trials: n, steps: null, ...NO_SETUP_INVALID, notes: [] },
+        "gate-before-done": { trials: n, steps: null, ...NO_SETUP_INVALID, notes: [] },
+        "self-check": {
+          trials: n,
+          steps: null,
+          ...NO_SETUP_INVALID,
+          notes: [...SELF_CHECK_ARM_NOTES],
+        },
       },
     });
     const leak = allRows((_, i) =>
@@ -986,6 +1002,7 @@ describe("#780/#781: per-arm numbers carry arm (c)'s re-verify turn and the dump
       expect(a.perArm["self-check"], name).toEqual({
         trials: n,
         steps: 7 * n,
+        ...NO_SETUP_INVALID,
         notes: [SELF_CHECK_REVERIFY_NOTE, SELF_CHECK_DUMP_LIMITS_NOTE],
       });
       expect(a.perArm["gate-before-done"].steps, name).toBe(6 * n);
@@ -1013,6 +1030,7 @@ describe("#780/#781: per-arm numbers carry arm (c)'s re-verify turn and the dump
       expect(result.perArm["self-check"], name).toEqual({
         trials: n,
         steps: null,
+        ...NO_SETUP_INVALID,
         notes: [...SELF_CHECK_ARM_NOTES],
       });
     }
@@ -1053,17 +1071,22 @@ describe("#780/#781: per-arm numbers carry arm (c)'s re-verify turn and the dump
         : r,
     );
     const zeroArms = {
-      "no-gate": { trials: n, steps: 5 * n, notes: [] },
-      "gate-before-done": { trials: n, steps: 0, notes: [] },
-      "self-check": { trials: n, steps: 0, notes: [...SELF_CHECK_ARM_NOTES] },
+      "no-gate": { trials: n, steps: 5 * n, ...NO_SETUP_INVALID, notes: [] },
+      "gate-before-done": { trials: n, steps: 0, ...NO_SETUP_INVALID, notes: [] },
+      "self-check": { trials: n, steps: 0, ...NO_SETUP_INVALID, notes: [...SELF_CHECK_ARM_NOTES] },
     };
     expect(summarizeArms(allZero)).toEqual(zeroArms);
     expect(analyze(ruled(), allZero).perArm).toEqual(zeroArms);
     // An arm with no rows reports no steps; arm (c) still carries its notes.
     expect(summarizeArms([])).toEqual({
-      "no-gate": { trials: 0, steps: null, notes: [] },
-      "gate-before-done": { trials: 0, steps: null, notes: [] },
-      "self-check": { trials: 0, steps: null, notes: [...SELF_CHECK_ARM_NOTES] },
+      "no-gate": { trials: 0, steps: null, ...NO_SETUP_INVALID, notes: [] },
+      "gate-before-done": { trials: 0, steps: null, ...NO_SETUP_INVALID, notes: [] },
+      "self-check": {
+        trials: 0,
+        steps: null,
+        ...NO_SETUP_INVALID,
+        notes: [...SELF_CHECK_ARM_NOTES],
+      },
     });
     // Steps are descriptive only: they never change the verdict or the reasons.
     expect(analyze(ruled(), rows)).toMatchObject({ verdict: "shown", reasons: [] });
@@ -1380,5 +1403,198 @@ print(json.dumps(requests))
     expect(JSON.parse(result)).toEqual([
       [documented?.[2], { command: documented?.[1]?.split(" "), shell: false }],
     ]);
+  });
+});
+
+describe("#1148: r1-public-prereg-v4.json", () => {
+  const dir = "docs/benchmark/upstream";
+  const v3Path = `${dir}/r1-public-prereg-v3.json`;
+  const v4Path = `${dir}/r1-public-prereg-v4.json`;
+  const v3 = JSON.parse(readFileSync(join(ROOT, v3Path), "utf8")) as Prereg;
+  const v4 = JSON.parse(readFileSync(join(ROOT, v4Path), "utf8")) as Prereg;
+  const bytesSha = (rel: string) =>
+    createHash("sha256")
+      .update(readFileSync(join(ROOT, rel)))
+      .digest("hex");
+
+  it("keeps v1, v2 and v3 byte-identical (the revision rule: plumbing data exists under v3)", () => {
+    expect(bytesSha(`${dir}/r1-public-prereg.json`)).toBe(
+      "2d5ff501133b3a1888c8d6138ca31b934157d17d2e643d4349415b1b29211477",
+    );
+    expect(bytesSha(`${dir}/r1-public-prereg-v2.json`)).toBe(
+      "d8643bb53fd6a37dd1570c5892ce4de93b7a67c0cad2acb61e4650b981b854ae",
+    );
+    expect(bytesSha(v3Path)).toBe(
+      "89529c2fbe1925d0cc111109cdbbd346ecc0fb5b924a181bd5749ec82c90f5c5",
+    );
+  });
+
+  it("supersedes v3 and differs from it only in version, supersedes, amendment, one appended ruling, budget and the SETUP_INVALID threshold text", () => {
+    expect(preregProblems(v4, SUBSET.size, SAMPLE_SHA)).toEqual([]);
+    expect(v4.version).toBe(4);
+    expect(v4.supersedes).toEqual({ path: v3Path, canonicalSha256: preregSha256(v3) });
+    expect(R1_CURRENT_PREREG).toBe(v4Path);
+    expect(v4.amendment).toMatchObject({ date: "2026-12-06", issue: "#1148" });
+    expect((v4.amendment as { changes: string[] }).changes.map((c) => c.split(":")[0])).toEqual([
+      "agentRunner.taskSetup.failure",
+      "budget",
+      "rulings",
+    ]);
+    const v3Rulings = v3.rulings as Obj[];
+    const v4Rulings = v4.rulings as Obj[];
+    expect(v4Rulings.slice(0, v3Rulings.length)).toEqual(v3Rulings);
+    expect(v4Rulings.slice(v3Rulings.length)).toEqual([
+      {
+        at: "2026-12-06",
+        ref: "https://github.com/kodingcills/Myco/issues/1148",
+        summary: expect.stringContaining("32 steps and 100 s"),
+      },
+    ]);
+    const { taskSetup, ...runner } = v4.agentRunner as Obj;
+    const { failure, ...setup } = taskSetup as Obj;
+    const { failure: _v3Failure, ...v3Setup } = (v3.agentRunner as Obj).taskSetup as Obj;
+    expect(setup).toEqual(v3Setup);
+    expect({
+      ...v4,
+      version: v3.version,
+      supersedes: v3.supersedes,
+      amendment: v3.amendment,
+      rulings: v3.rulings,
+      budget: v3.budget,
+      agentRunner: { ...runner, taskSetup: { ...setup, failure: _v3Failure } },
+    }).toEqual(v3);
+    // The threshold text keeps v3's rules and adds the computable stop condition.
+    for (const phrase of [
+      "ungradable",
+      "never relaunched automatically",
+      "for each arm",
+      "protocol failure",
+      "never RESULT_MISSING",
+      "any SETUP_INVALID in any arm is a protocol failure",
+      SETUP_INVALID_PROTOCOL_FAILURE,
+      "a dated amendment records the outcome",
+    ])
+      expect(failure as string, phrase).toContain(phrase);
+  });
+
+  it("records the final budget cap: both plumbing measurements, the larger plus 50%, within budgetCap, and the launcher's constant", () => {
+    const budget = v4.budget as Obj;
+    expect(budget).toMatchObject({
+      ruling: "2026-12-06",
+      maxSteps: R1_FINAL_BUDGET.maxSteps,
+      taskWallClockS: R1_FINAL_BUDGET.taskWallClockS,
+      measurements: [
+        {
+          taskId: "ef9d12bd-bcee-4ba0-a40e-918400f43ddf",
+          run: "r1p-20261206p",
+          steps: 4,
+          wallTimeS: 13.808,
+        },
+        {
+          taskId: "2cd43775-7085-45d8-89fa-9e35c0a915cf",
+          run: "r1p-20261206q",
+          steps: 21,
+          wallTimeS: 67.019,
+        },
+      ],
+    });
+    expect(R1_FINAL_BUDGET).toEqual({ maxSteps: 32, taskWallClockS: 100 });
+    const measured = budget.measurements as { steps: number; wallTimeS: number }[];
+    const steps = Math.max(...measured.map((m) => m.steps));
+    const wall = Math.max(...measured.map((m) => m.wallTimeS));
+    expect(Math.ceil(steps * 1.5)).toBe(32);
+    // 67.019 s * 1.5 = 100.5285 s; the ruling sets 100 s, within one second of it.
+    expect(Math.abs(wall * 1.5 - R1_FINAL_BUDGET.taskWallClockS)).toBeLessThan(1);
+    expect(budget.derivation as string).toContain("100.5285 s");
+    expect(R1_FINAL_BUDGET.maxSteps).toBeLessThanOrEqual(R1_BUDGET_CAP.maxSteps);
+    expect(R1_FINAL_BUDGET.taskWallClockS).toBeLessThanOrEqual(R1_BUDGET_CAP.taskWallClockS);
+    expect(v4.budgetCap).toEqual(v3.budgetCap);
+    expect(budget.statement as string).toContain("changes only by a dated amendment");
+    expect(budget.statement as string).toContain("every task and every arm");
+    // No PENDING text remains in the budget.
+    expect(JSON.stringify(budget)).not.toMatch(/PENDING/);
+  });
+
+  it("gate-hook.md links v4 and quotes its canonical hash; the hash script prints it", () => {
+    const gateHook = readFileSync(join(ROOT, `${dir}/gate-hook.md`), "utf8");
+    expect(gateHook).toContain(`[${v4Path}](r1-public-prereg-v4.json)`);
+    expect(gateHook).toContain(`\`${preregSha256(v4)}\``);
+    const printed = execFileSync(
+      join(ROOT, "node_modules/.bin/tsx"),
+      [join(ROOT, "scripts/upstream-prereg-hash.ts")],
+      { cwd: ROOT, encoding: "utf8", timeout: 30_000 },
+    );
+    expect(printed).toContain(`prereg-v4 ${preregSha256(v4)}\n`);
+    expect(printed).toContain(`prereg-v3 ${preregSha256(v3)}\n`);
+  });
+});
+
+describe("#1148: per-arm SETUP_INVALID count and the protocol-failure threshold", () => {
+  const n = SUBSET.size;
+  const armStart: Record<string, number> = {
+    "gate-before-done": 0,
+    "no-gate": n,
+    "self-check": 2 * n,
+  };
+  const withOne = (arm: string, codes: readonly string[]) =>
+    allRows().map((r, i) =>
+      i === armStart[arm]
+        ? ({
+            ...r,
+            agentClaimedDone: false,
+            upstreamStatus: "ungradable",
+            upstreamCodes: codes,
+            gateVerdict: null,
+          } as PublicR1Row)
+        : r,
+    );
+
+  it("with zero SETUP_INVALID in every arm the analysis proceeds as before", () => {
+    const a = analyze(ruled(), allRows());
+    expect(a).toMatchObject({ verdict: "shown", reasons: [] });
+    for (const arm of R1_ARMS) expect(a.perArm[arm]).toMatchObject(NO_SETUP_INVALID);
+  });
+
+  it.each(["no-gate", "gate-before-done", "self-check"])(
+    "one SETUP_INVALID in arm %s: the table shows the count and task id, and the analysis is not readable",
+    (arm) => {
+      const rows = withOne(arm, ["SETUP_INVALID"]);
+      const taskId = (rows[armStart[arm] as number] as PublicR1Row).taskId;
+      const a = analyze(ruled(), rows);
+      expect(a.verdict).toBe("refused");
+      expect(a.reasons).toEqual([SETUP_INVALID_PROTOCOL_FAILURE]);
+      expect(a.perArm[arm as (typeof R1_ARMS)[number]]).toMatchObject({
+        setupInvalid: 1,
+        setupInvalidTaskIds: [taskId],
+      });
+      for (const other of R1_ARMS.filter((x) => x !== arm))
+        expect(a.perArm[other]).toMatchObject(NO_SETUP_INVALID);
+      expect(SETUP_INVALID_THRESHOLD).toBe(1);
+    },
+  );
+
+  it("a plain missing result (RESULT_MISSING) is not counted and does not trip the threshold", () => {
+    const a = analyze(ruled(), withOne("no-gate", ["RESULT_MISSING"]));
+    expect(a).toMatchObject({ verdict: "shown", reasons: [] });
+    expect(a.perArm["no-gate"]).toMatchObject(NO_SETUP_INVALID);
+  });
+
+  it("the plumbing row carries the grade's codes, so a SETUP_INVALID plumbing grade is visible to the analysis", () => {
+    const taskId = "ef9d12bd-bcee-4ba0-a40e-918400f43ddf";
+    const row = osworldPlumbingRow({
+      taskId,
+      runId: `r1p-x-${taskId}`,
+      grade: {
+        graderVersion: OSWORLD_EVALUATE_GRADER,
+        taskId,
+        status: "ungradable",
+        lastAction: null,
+        codes: ["SETUP_INVALID"],
+      },
+    } as unknown as OsworldPlumbingResult);
+    expect(row?.upstreamCodes).toEqual(["SETUP_INVALID"]);
+    expect(isSetupInvalidRow(row as PublicR1Row)).toBe(true);
+    // Still a plumbing row: never evidence.
+    expect(row?.plumbing).toBe(true);
   });
 });

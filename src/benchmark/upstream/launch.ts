@@ -15,7 +15,9 @@
  * passes it as `--myco_model_route`, which the patch requires. It starts nothing else.
  *
  * Before anything starts, the launcher refuses any model but the pre-registered R1 model
- * (`R1_MODEL`, #1094), then:
+ * (`R1_MODEL`, #1094) and, for an evidence (non-plumbing) launch, any budget but the final cap
+ * pre-registered in `R1_CURRENT_PREREG` (v4, #1148: `R1_FINAL_BUDGET`, 32 steps and a 100 s task
+ * clock; codes `MAX_STEPS_NOT_PREREGISTERED`, `TASK_TIMEOUT_NOT_PREREGISTERED`), then:
  *  - reads the OSWorld checkout's commit and hashes every pinned harness file in it (the
  *    patched runner, `lib_run_single.py` with the task loop, the provider registry and the
  *    controllers) and every Myco fleet file (the provider and the image files), exactly the
@@ -76,7 +78,7 @@ import {
   planOsworldPlumbing,
   ROUTE_FILE,
 } from "./plumbing.ts";
-import { R1_ARMS, R1_MODEL } from "./prereg.ts";
+import { R1_ARMS, R1_FINAL_BUDGET, R1_MODEL } from "./prereg.ts";
 import {
   DESKTOP_LEDGER_FILE,
   DONE_HOOK,
@@ -390,6 +392,13 @@ export function launchR1Trial(
   } else {
     const route = planModelRoute(routeInput);
     if ("refusals" in route) throw new LaunchError("MODEL_ROUTE_INVALID");
+    // Pre-registration v4 (#1148, lead ruling 2026-12-06): an evidence launch runs on exactly
+    // the final cap, 32 steps and 100 s per task, in every arm. A plumbing launch keeps the
+    // plumbing plan's own limits (within the 50-step, 1800 s cap).
+    if (opts.maxSteps !== R1_FINAL_BUDGET.maxSteps)
+      throw new LaunchError("MAX_STEPS_NOT_PREREGISTERED");
+    if (route.taskTimeoutS !== R1_FINAL_BUDGET.taskWallClockS)
+      throw new LaunchError("TASK_TIMEOUT_NOT_PREREGISTERED");
     runFiles = { [ROUTE_FILE]: route.content };
     routeContent = route.content;
     taskTimeoutS = route.taskTimeoutS;

@@ -48,6 +48,7 @@ import { afterAll, describe, expect, it } from "vitest";
 import { R1_ROUTE_MODULES } from "../../scripts/r1-launch.ts";
 import { sha256Hex } from "../../src/benchmark/upstream/import.ts";
 import {
+  LaunchError,
   launchR1Trial,
   MODULE_DIR,
   type R1TrialLaunch,
@@ -60,6 +61,7 @@ import {
   ROUTE_FILE,
   ROUTE_RECORD_DIR,
 } from "../../src/benchmark/upstream/plumbing.ts";
+import { R1_BUDGET_CAP, R1_FINAL_BUDGET } from "../../src/benchmark/upstream/prereg.ts";
 import {
   DESKTOP_LEDGER_FILE,
   DESKTOP_LEDGER_SCHEMA,
@@ -372,4 +374,82 @@ describe("#1103 F3: the route file the runner got is bound into the run stamp", 
       expect(check(t.runDir).properties[2]?.codes, label).toEqual(["RUN_STAMP_NO_ROUTE"]);
     }
   }, 120_000);
+});
+
+describe("#1148: an evidence launch runs on exactly the pre-registered final cap (v4: 32 steps, 100 s)", () => {
+  /** Launch with `over`; the code a refusal carries, or LAUNCHED with the run's route file. */
+  const attempt = (over: Partial<R1TrialLaunch>) => {
+    const results = join(work, `budget-${n++}`, "results-root");
+    const opts = { ...launchOpts(fakeCheckout(work), results), ...over };
+    const started: RunnerInvocation[] = [];
+    try {
+      const out = launchR1Trial(opts, (inv) => started.push(inv) && 0, { PATH: "/usr/bin" });
+      return {
+        code: "LAUNCHED",
+        started: started.length,
+        route: JSON.parse(readFileSync(join(out.runDir, ROUTE_FILE), "utf8")),
+      };
+    } catch (e) {
+      if (!(e instanceof LaunchError)) throw e;
+      expect(existsSync(results), e.message).toBe(false);
+      return { code: e.message, started: started.length, route: null };
+    }
+  };
+  const claudeAt = (base: string) => join(base, "bin", "claude");
+  const evidence = (maxSteps: number, taskTimeoutS: number, arm = "no-gate") =>
+    attempt({
+      plumbing: false,
+      arm,
+      maxSteps,
+      route: { claudeCommand: claudeAt(work), turnTimeoutS: 20, taskTimeoutS },
+    });
+
+  it("refuses a non-plumbing --max-steps or --task-timeout other than 32 and 100, before anything is written or started", () => {
+    expect(R1_FINAL_BUDGET).toEqual({ maxSteps: 32, taskWallClockS: 100 });
+    expect(evidence(50, 100)).toMatchObject({ code: "MAX_STEPS_NOT_PREREGISTERED", started: 0 });
+    expect(evidence(31, 100)).toMatchObject({ code: "MAX_STEPS_NOT_PREREGISTERED", started: 0 });
+    expect(evidence(32, 1800)).toMatchObject({
+      code: "TASK_TIMEOUT_NOT_PREREGISTERED",
+      started: 0,
+    });
+    expect(evidence(32, 101)).toMatchObject({
+      code: "TASK_TIMEOUT_NOT_PREREGISTERED",
+      started: 0,
+    });
+    // An omitted --task-timeout takes the route's default, the 1800 s outer cap: refused too.
+    expect(
+      attempt({
+        plumbing: false,
+        arm: "no-gate",
+        maxSteps: 32,
+        route: { claudeCommand: claudeAt(work), turnTimeoutS: 20 },
+      }),
+    ).toMatchObject({ code: "TASK_TIMEOUT_NOT_PREREGISTERED", started: 0 });
+  });
+
+  it.each(["no-gate", "gate-before-done", "self-check"])(
+    "launches arm %s at 32 steps and 100 s, and the route file records that budget",
+    (arm) => {
+      expect(evidence(32, 100, arm)).toMatchObject({
+        code: "LAUNCHED",
+        started: 1,
+        route: { stepBudget: 32, taskTimeoutS: 100 },
+      });
+    },
+  );
+
+  it("--plumbing keeps its own limits: 50 steps and 1800 s still launch", () => {
+    expect(R1_BUDGET_CAP).toEqual({ maxSteps: 50, taskWallClockS: 1800 });
+    expect(
+      attempt({
+        plumbing: true,
+        maxSteps: 50,
+        route: { claudeCommand: claudeAt(work), turnTimeoutS: 20, taskTimeoutS: 1800 },
+      }),
+    ).toMatchObject({
+      code: "LAUNCHED",
+      started: 1,
+      route: { stepBudget: 50, taskTimeoutS: 1800 },
+    });
+  });
 });

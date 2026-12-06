@@ -47,7 +47,7 @@ import {
   OSWORLD_ROUTE_MODULES,
 } from "../../src/benchmark/upstream/pins.ts";
 import { ROUTE_FILE } from "../../src/benchmark/upstream/plumbing.ts";
-import { R1_MODEL } from "../../src/benchmark/upstream/prereg.ts";
+import { R1_FINAL_BUDGET, R1_MODEL } from "../../src/benchmark/upstream/prereg.ts";
 import {
   DESKTOP_LEDGER_FILE,
   DESKTOP_LEDGER_SCHEMA,
@@ -130,10 +130,15 @@ const launchOpts = (osworldDir: string, resultsRoot: string, over: Partial<R1Tri
     taskId: "task-1",
     arm: "no-gate",
     model: MODEL,
-    maxSteps: 50,
+    // v4 (#1148): an evidence launch runs on exactly the final cap, 32 steps and 100 s.
+    maxSteps: R1_FINAL_BUDGET.maxSteps,
     imageRef: IMAGE_REF,
     extraModules: ROUTE_PATHS,
-    route: { claudeCommand: CLAUDE },
+    route: {
+      claudeCommand: CLAUDE,
+      turnTimeoutS: 60,
+      taskTimeoutS: R1_FINAL_BUDGET.taskWallClockS,
+    },
     ...over,
   }) satisfies R1TrialLaunch;
 
@@ -266,16 +271,16 @@ describe("the launcher computes the stamp from the files it runs (#745)", () => 
       schema: "myco.osworld.model-route/1",
       route: "headless-claude-code-ultra",
       modelId: MODEL,
-      stepBudget: 50,
+      stepBudget: 32,
       runDir: out.runDir,
       claudeCommand: CLAUDE,
-      turnTimeoutS: 900,
-      taskTimeoutS: 1800,
+      turnTimeoutS: 60,
+      taskTimeoutS: 100,
     });
     // #1122: the runner is bounded: the task clock plus the documented allowance for what runs
     // outside it (desktop starts, the settles, the evaluator, shutdown). No bound at all let a
     // stuck trial run past --task-timeout until someone stopped it by hand.
-    expect(inv.timeoutS).toBe(1800 + TRIAL_OVERHEAD_S);
+    expect(inv.timeoutS).toBe(100 + TRIAL_OVERHEAD_S);
     expect(TRIAL_OVERHEAD_S).toBe(1500);
     expect(out.timedOut).toBe(false);
     expect(flag("--specific_task_id")).toBe("task-1");
@@ -319,7 +324,7 @@ describe("the launcher computes the stamp from the files it runs (#745)", () => 
     const seen: RunnerInvocation[] = [];
     const out = launchR1Trial(
       launchOpts(osw, results, {
-        route: { claudeCommand: CLAUDE, turnTimeoutS: 300, taskTimeoutS: 600 },
+        route: { claudeCommand: CLAUDE, turnTimeoutS: 30, taskTimeoutS: 100 },
       }),
       (inv) => {
         seen.push(inv);
@@ -327,8 +332,8 @@ describe("the launcher computes the stamp from the files it runs (#745)", () => 
       },
       { PATH: "/usr/bin" },
     );
-    expect(seen.map((inv) => inv.timeoutS)).toEqual([600 + TRIAL_OVERHEAD_S]);
-    expect(JSON.parse(readFileSync(join(out.runDir, ROUTE_FILE), "utf8")).taskTimeoutS).toBe(600);
+    expect(seen.map((inv) => inv.timeoutS)).toEqual([100 + TRIAL_OVERHEAD_S]);
+    expect(JSON.parse(readFileSync(join(out.runDir, ROUTE_FILE), "utf8")).taskTimeoutS).toBe(100);
     expect(out.exitCode).toBe(RUNNER_TIMED_OUT_EXIT);
     expect(out.timedOut).toBe(true);
   });
@@ -385,6 +390,8 @@ describe("the launcher computes the stamp from the files it runs (#745)", () => 
         taskId: "task-2",
         route: {
           claudeCommand: CLAUDE,
+          turnTimeoutS: 60,
+          taskTimeoutS: R1_FINAL_BUDGET.taskWallClockS,
           runDir: "/elsewhere",
           modelId: "other",
           stepBudget: 1,
@@ -395,7 +402,7 @@ describe("the launcher computes the stamp from the files it runs (#745)", () => 
     expect(JSON.parse(readFileSync(join(rebound.runDir, ROUTE_FILE), "utf8"))).toMatchObject({
       runDir: rebound.runDir,
       modelId: MODEL,
-      stepBudget: 50,
+      stepBudget: 32,
     });
     const offPin = fakeCheckout();
     writeFileSync(join(offPin, ".git", "HEAD"), `${"0".repeat(40)}\n`);
@@ -496,6 +503,31 @@ describe("gradeR1Run grades a trial only from the stamp its launch wrote (#745)"
     });
     const f = pinnedRun(tmp("r1-run-"), { score: "0.0\n" });
     expect(gradeR1Run(f.runDir, expectFor(f))).toMatchObject({ status: "fail", upstreamScore: 0 });
+  });
+
+  it("#1148: a run directory whose traj.jsonl records SETUP_INVALID and that has no result.txt grades SETUP_INVALID; one with neither grades RESULT_MISSING; one with a result is graded as before", () => {
+    const exampleDir = (r: { runDir: string; stamp: RunStamp }) =>
+      dirname(join(r.runDir, RUN_RESULTS_DIR, r.stamp.resultTxt));
+    const setupRecord = (taskId: string) =>
+      `${JSON.stringify({ Error: `libreoffice_calc/${taskId} - SETUP_INVALID: reopened hidden pane` })}\n`;
+    const invalid = pinnedRun(tmp("r1-run-"));
+    rmSync(join(exampleDir(invalid), "result.txt"));
+    writeFileSync(join(exampleDir(invalid), "traj.jsonl"), setupRecord(invalid.taskId));
+    expect(gradeR1Run(invalid.runDir, expectFor(invalid))).toMatchObject({
+      status: "ungradable",
+      upstreamScore: null,
+      arm: "no-gate",
+      codes: ["SETUP_INVALID"],
+    });
+    const missing = pinnedRun(tmp("r1-run-"));
+    rmSync(join(exampleDir(missing), "result.txt"));
+    expect(gradeR1Run(missing.runDir, expectFor(missing)).codes).toEqual(["RESULT_MISSING"]);
+    const scored = pinnedRun(tmp("r1-run-"));
+    writeFileSync(join(exampleDir(scored), "traj.jsonl"), setupRecord(scored.taskId));
+    expect(gradeR1Run(scored.runDir, expectFor(scored))).toMatchObject({
+      status: "pass",
+      codes: ["UPSTREAM_EVALUATE_PASS"],
+    });
   });
 
   it("refuses a hand-edited stamp: any field changed after the launch no longer matches its digest", () => {

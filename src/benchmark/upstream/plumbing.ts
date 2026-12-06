@@ -669,6 +669,7 @@ export function osworldPlumbingRow(
     graderVersion: r.grade.graderVersion,
     agentClaimedDone: r.grade.lastAction === "DONE",
     upstreamStatus: r.grade.status,
+    upstreamCodes: r.grade.codes,
     gateVerdict: null,
   };
 }

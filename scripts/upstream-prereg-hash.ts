@@ -21,4 +21,7 @@ process.stdout.write(
 process.stdout.write(
   `prereg-v3 ${preregSha256(read("docs/benchmark/upstream/r1-public-prereg-v3.json"))}\n`,
 );
+process.stdout.write(
+  `prereg-v4 ${preregSha256(read("docs/benchmark/upstream/r1-public-prereg-v4.json"))}\n`,
+);
 process.stdout.write(`parity-sample ${preregSha256(read(PARITY_SAMPLE_PATH))}\n`);

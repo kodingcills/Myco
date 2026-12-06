@@ -34,7 +34,9 @@
  *    fetched from a moving branch;
  *  - reads the score upstream wrote to `result.txt` and maps it: `pass` iff exactly 1.0
  *    (pending ruling `pass-threshold`), `fail` for any other finite score, `ungradable` when
- *    the file is missing or is not one number (an errored task writes no result.txt);
+ *    the file is missing or is not one number (an errored task writes no result.txt); a
+ *    missing result whose `traj.jsonl` records the shared setup's abort is `SETUP_INVALID`,
+ *    not `RESULT_MISSING` (pre-registration v4, #1148);
  *  - reads the last action upstream logged to `traj.jsonl`, for the record.
  *
  * It never runs a getter, a postconfig step or a metric itself, never imports the MOCK metric
@@ -201,6 +203,51 @@ export function harnessStampProblems(
 
 const SCORE = /^-?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][-+]?\d+)?$/;
 
+/**
+ * v4 (#1148): the code for a task whose shared setup could not be proved
+ * (`src/osworld-route/myco_impress_setup.py` raises `SetupInvalid("SETUP_INVALID: <stage>")`
+ * before trial binding). Distinct from RESULT_MISSING: the analysis counts it per arm and treats
+ * any occurrence as a protocol failure (`prereg.ts` `SETUP_INVALID_PROTOCOL_FAILURE`).
+ */
+export const SETUP_INVALID_CODE = "SETUP_INVALID";
+
+/**
+ * Whether upstream's runner recorded a SETUP_INVALID abort for this task in `traj.jsonl`. The
+ * pinned runner's task handler (`run_multienv_claude.py`, `except Exception as e:`) appends
+ * `{"Error": "<domain>/<task id> - <exception text>"}`; the setup's exception text is
+ * `SETUP_INVALID: <stage>`. The record must be the file's last line (the setup runs before any
+ * step, so nothing follows it) and name this task.
+ */
+export function setupInvalidRecorded(trajJsonl: string | null, taskId: string): boolean {
+  if (trajJsonl === null) return false;
+  const last = trajJsonl
+    .split("\n")
+    .filter((l) => l.trim().length > 0)
+    .at(-1);
+  if (last === undefined) return false;
+  let record: unknown;
+  try {
+    record = JSON.parse(last);
+  } catch {
+    return false;
+  }
+  if (!record || typeof record !== "object" || Array.isArray(record)) return false;
+  const keys = Object.keys(record);
+  const error = (record as { Error?: unknown }).Error;
+  if (keys.length !== 1 || typeof error !== "string") return false;
+  const prefix = ` - ${SETUP_INVALID_CODE}: `;
+  const at = error.indexOf(prefix);
+  if (at < 0) return false;
+  const where = error.slice(0, at);
+  const slash = where.indexOf("/");
+  return (
+    slash > 0 &&
+    where.slice(slash + 1) === taskId &&
+    !/\s/.test(where) &&
+    error.length > at + prefix.length
+  );
+}
+
 function lastActionOf(trajJsonl: string | null): string | null {
   if (trajJsonl === null) return null;
   const lines = trajJsonl.split("\n").filter((l) => l.trim().length > 0);
@@ -249,7 +296,16 @@ export function gradeR1Example(input: {
     return { ...base, status: "ungradable", upstreamScore: null, codes: harness };
   const raw = input.files.resultTxt;
   if (raw === null)
-    return { ...base, status: "ungradable", upstreamScore: null, codes: ["RESULT_MISSING"] };
+    return {
+      ...base,
+      status: "ungradable",
+      upstreamScore: null,
+      codes: [
+        setupInvalidRecorded(input.files.trajJsonl, input.taskId)
+          ? SETUP_INVALID_CODE
+          : "RESULT_MISSING",
+      ],
+    };
   const text = raw.trim();
   const score = SCORE.test(text) ? Number(text) : Number.NaN;
   if (!Number.isFinite(score))
