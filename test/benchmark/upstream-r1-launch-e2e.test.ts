@@ -68,6 +68,7 @@ import {
   gradeR1Run,
   RUN_RESULTS_DIR,
   RUN_STAMP_FILE,
+  type RunStamp,
   runStampSha256,
 } from "../../src/benchmark/upstream/r1-grade.ts";
 import {
@@ -388,11 +389,12 @@ describe("#1148: an evidence launch runs on exactly the pre-registered final cap
         code: "LAUNCHED",
         started: started.length,
         route: JSON.parse(readFileSync(join(out.runDir, ROUTE_FILE), "utf8")),
+        stamp: JSON.parse(readFileSync(join(out.runDir, RUN_STAMP_FILE), "utf8")),
       };
     } catch (e) {
       if (!(e instanceof LaunchError)) throw e;
       expect(existsSync(results), e.message).toBe(false);
-      return { code: e.message, started: started.length, route: null };
+      return { code: e.message, started: started.length, route: null, stamp: null };
     }
   };
   const claudeAt = (base: string) => join(base, "bin", "claude");
@@ -445,11 +447,34 @@ describe("#1148: an evidence launch runs on exactly the pre-registered final cap
       code: "LAUNCHED",
       started: 1,
       route: { stepBudget: 32, taskTimeoutS: 100, turnTimeoutS: 100 },
+      // Lead ruling 2026-12-06: the run record logs the effective value and that it was defaulted.
+      stamp: { turnTimeout: { seconds: 100, source: "defaulted" } },
     });
     expect(attempt({ ...opts, route: { ...route, turnTimeoutS: 101 } })).toMatchObject({
       code: "MODEL_ROUTE_INVALID",
       started: 0,
     });
+  });
+
+  it("the run stamp records the effective turn timeout and whether it was passed or defaulted, inside the stamp's digest", () => {
+    const opts = { plumbing: false, arm: "no-gate", maxSteps: 32 };
+    const route = { claudeCommand: claudeAt(work), taskTimeoutS: 100 };
+    const explicit = attempt({ ...opts, route: { ...route, turnTimeoutS: 60 } });
+    expect(explicit).toMatchObject({
+      code: "LAUNCHED",
+      route: { turnTimeoutS: 60 },
+      stamp: { turnTimeout: { seconds: 60, source: "explicit" } },
+    });
+    // An explicit 100 is still explicit: the source is what the launch passed, not the value.
+    expect(attempt({ ...opts, route: { ...route, turnTimeoutS: 100 } })).toMatchObject({
+      stamp: { turnTimeout: { seconds: 100, source: "explicit" } },
+    });
+    // The value always equals the route file the stamp binds, and the field is under the digest.
+    const stamp = explicit.stamp as RunStamp;
+    expect(stamp.turnTimeout?.seconds).toBe(explicit.route.turnTimeoutS);
+    expect(stamp.sha256).toBe(runStampSha256(stamp));
+    const edited = { ...stamp, turnTimeout: { seconds: 60, source: "defaulted" as const } };
+    expect(runStampSha256(edited)).not.toBe(stamp.sha256);
   });
 
   it("--plumbing keeps its own limits: 50 steps and 1800 s still launch", () => {
@@ -464,6 +489,7 @@ describe("#1148: an evidence launch runs on exactly the pre-registered final cap
       code: "LAUNCHED",
       started: 1,
       route: { stepBudget: 50, taskTimeoutS: 1800, turnTimeoutS: 900 },
+      stamp: { turnTimeout: { seconds: 900, source: "defaulted" } },
     });
   });
 });

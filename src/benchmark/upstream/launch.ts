@@ -424,6 +424,12 @@ export function launchR1Trial(
     },
     // #1103: the route file is bound into the stamp; the grader refuses one edited after launch.
     routeSha256: sha256Hex(routeContent),
+    // Lead ruling 2026-12-06: log the effective turn timeout and whether it was passed or
+    // defaulted. The value is the route file's own; the default itself is planModelRoute's.
+    turnTimeout: {
+      seconds: (JSON.parse(routeContent) as { turnTimeoutS: number }).turnTimeoutS,
+      source: opts.route?.turnTimeoutS !== undefined ? "explicit" : "defaulted",
+    },
   };
   const stamp: RunStamp = { ...unsigned, sha256: runStampSha256(unsigned) };
   writeFileSync(join(runDir, RUN_STAMP_FILE), `${JSON.stringify(stamp, null, 2)}\n`, {

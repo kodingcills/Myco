@@ -364,6 +364,13 @@ export interface RunStamp {
   readonly imports: ImportSurfaceStamp;
   /** SHA-256 of the route file the launcher wrote (`RUN_ROUTE_FILE`), as written (#1103). */
   readonly routeSha256: string;
+  /**
+   * The route's effective turn timeout (the route file's `turnTimeoutS`) and whether the launch
+   * passed it (`explicit`) or the route defaulted it (`defaulted`: the smaller of 900 s and the
+   * task clock, so 100 s on an evidence launch). Lead ruling 2026-12-06: the run record logs
+   * both. Stamps written before this field have none.
+   */
+  readonly turnTimeout?: { readonly seconds: number; readonly source: "explicit" | "defaulted" };
   /** SHA-256 of the canonical JSON of every other field: an edited stamp no longer matches. */
   readonly sha256: string;
 }

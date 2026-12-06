@@ -859,8 +859,11 @@ by the hook (which itself still does no file access):
     evidence launch with any other `--max-steps` (`MAX_STEPS_NOT_PREREGISTERED`) or
     `--task-timeout` (`TASK_TIMEOUT_NOT_PREREGISTERED`); `--plumbing` keeps the plumbing limits.
     The cap changes only by a dated amendment. A turn timeout must fit within the task cap.
-    When omitted, it is the smaller of 900 s and the task cap. The route file records the
-    selected turn timeout. The task clock starts at the first prediction and runs through
+    When omitted, it is the smaller of 900 s and the task cap, so 100 s on an evidence launch
+    (lead ruling 2026-12-06); values over 100 s are refused (`MODEL_ROUTE_INVALID`). The route
+    file records the selected turn timeout, and the run stamp's `turnTimeout` records it with its
+    source, `explicit` or `defaulted`, under the stamp's digest. The operator's RECORD.md for
+    each evidence run copies that line (seconds and source). The task clock starts at the first prediction and runs through
     capture and verification. The gate process gets at most the time remaining. If capture or
     verification reaches the deadline, the route ends the task before any decision or DONE.
   - Asset licence (lead ruling 2026-12-06, #682): the pending `asset-license` ruling is lifted.
