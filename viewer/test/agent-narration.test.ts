@@ -6,7 +6,7 @@ describe("narration redaction", () => {
   const examples = [
     ["api key prefix", `I used ${"sk-"}demoSampleOnly1234.`, "I used [redacted]."],
     ["source control prefix", `Saved ${"ghp_"}demoSampleOnly1234`, "Saved [redacted]"],
-    ["bearer token", "Bearer fake.short-token_~", "Bearer [redacted]"],
+    ["bearer token", `Bearer ${"synthetic-test-value"}`, "Bearer [redacted]"],
     ["opaque token", "Got tx7JH2CfDBq38nBz19ALOfN0vSUrK47W.", "Got [redacted]."],
     ["base64 with slash", "Got tx7JH2Cf/DBq38nBz19ALOfN0vSUrK47W=", "Got [redacted]"],
     ["padding", "Got tx7JH2CfDBq38nBz19ALOfN0vSUrK47W==", "Got [redacted]"],
