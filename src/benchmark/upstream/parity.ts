@@ -18,15 +18,17 @@
  * for this exact sample (its SHA-256), from that environment's provider, with a harness stamp
  * that passes `harnessStampProblems`, and unique per (env, task, sequence). Reasons are codes.
  *
- * The reference's hypervisor (round 2 of #1164, B1): the caller passes the mode the current
- * pre-registration registers (`parityReferenceMode(prereg)`; plain QEMU from v4). Every reference
- * record must carry `hypervisor.mode` equal to it (in QEMU mode also QEMU's version line and the
- * vmdk descriptor's SHA-256), or it is refused: `RECORD_HYPERVISOR_MISSING`,
- * `RECORD_HYPERVISOR_WRONG`. A null registered mode refuses the assessment
- * (`REFERENCE_HYPERVISOR_NOT_REGISTERED`).
+ * The reference's hypervisor (#1164 rounds 2 and 3, B1): the caller passes the pre-registration
+ * itself, never a mode, and the mode is derived from it (`parityReferenceMode(prereg)`; plain QEMU
+ * from v4). Every reference record must carry `hypervisor.mode` equal to it (in QEMU mode also
+ * QEMU's version line and the vmdk descriptor's SHA-256), or it is refused:
+ * `RECORD_HYPERVISOR_MISSING`, `RECORD_HYPERVISOR_WRONG`. A pre-registration that registers no
+ * mode refuses the assessment (`REFERENCE_HYPERVISOR_NOT_REGISTERED`). The assessment records the
+ * mode it was assessed under (`referenceMode`), and `analyzePublicR1` refuses an assessment whose
+ * mode is not its own pre-registration's (`PARITY_REFERENCE_MODE_MISMATCH`, `PARITY_NOT_PASSED`).
  */
 import { MYCO_FLEET } from "./pins.ts";
-import { PARITY_RULE_PHRASE, preregSha256 } from "./prereg.ts";
+import { PARITY_RULE_PHRASE, parityReferenceMode, preregSha256 } from "./prereg.ts";
 import type { HarnessStamp } from "./r1-grade.ts";
 import { harnessStampProblems, OSWORLD_EVALUATE_GRADER, R1_PASS_SCORE } from "./r1-grade.ts";
 
@@ -96,6 +98,8 @@ export interface ParityAssessment {
   readonly sampleSha256: string;
   readonly reasons: readonly string[];
   readonly tasks: readonly ParityTaskResult[];
+  /** The reference mode the assessment was made under, from its pre-registration (B1). */
+  readonly referenceMode: ParityReferenceMode | null;
 }
 
 const ACTION = (a: unknown): boolean => {
@@ -142,8 +146,9 @@ export function assessParity(
   sample: ParitySample,
   subset: ReadonlySet<string>,
   records: readonly ParityRecord[],
-  referenceMode: ParityReferenceMode | null,
+  prereg: unknown,
 ): ParityAssessment {
+  const referenceMode = parityReferenceMode(prereg);
   const sampleSha256 = preregSha256(sample);
   const reasons = paritySampleProblems(sample, subset).map((p) => `SAMPLE_INVALID:${p}`);
   if (referenceMode !== "utm" && referenceMode !== "qemu")
@@ -191,5 +196,5 @@ export function assessParity(
     return { taskId: t.taskId, verdict, fleet, reference };
   });
   for (const r of results) if (r.verdict !== "MATCH") reasons.push(`TASK_${r.verdict}:${r.taskId}`);
-  return { passed: reasons.length === 0, sampleSha256, reasons, tasks: results };
+  return { passed: reasons.length === 0, sampleSha256, reasons, tasks: results, referenceMode };
 }

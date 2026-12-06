@@ -891,9 +891,14 @@ by the hook (which itself still does no file access):
     carries `hypervisor` (mode, QEMU version, vmdk descriptor SHA-256); `osworld_parity.py`
     refuses a reference run, and `assessParity` a reference record, in any mode other than the one
     this record registers (`parityReferenceMode`).
+    Round 3: `amendment.changes` gains a line for this amendment, and the parity-reference-run
+    pending item no longer waits on the disk question (the image is downloaded and verified;
+    the run itself remains). `assessParity` takes the pre-registration, never a mode, and
+    records the mode it assessed under; `analyzePublicR1` refuses an assessment made under any
+    other mode than its own record's (`PARITY_REFERENCE_MODE_MISMATCH`, `PARITY_NOT_PASSED`).
 
   Its canonical SHA-256 is
-  `ec689d746246572a61cb3c803f678df56b3782fde5b6026d67c7ba32a563a0e4`.
+  `a6d6fe4dbe2144fe2818b6e3135878754e52cd320f7de6d6291fe9692a791246`.
 - `wrap_agent` binds it to this one trial (task id, run id) with the evidence root taken from
   this trial's own gate command: its one `--evidence-root <absolute dir>`, after `{taskId}` and
   `{runId}` are filled in. A gate command without exactly one absolute `--evidence-root`, or

@@ -38,7 +38,6 @@ import {
   type PublicR1Context,
   type PublicR1Prereg,
   type PublicR1Row,
-  parityReferenceMode,
   preregProblems,
   preregSha256,
   R1_ARMS,
@@ -81,7 +80,10 @@ const at = (p: Obj, ...path: (string | number)[]): Obj =>
 const NO_SETUP_INVALID = { setupInvalid: 0, setupInvalidTaskIds: [] as string[] };
 
 /** A passing parity assessment over admissible synthetic records (fleet matches reference). */
-function parityRecords(over: Partial<ParityRecord> = {}): ParityRecord[] {
+function parityRecords(
+  over: Partial<ParityRecord> = {},
+  mode: "utm" | "qemu" = "utm",
+): ParityRecord[] {
   const out: ParityRecord[] = [];
   for (const env of ["fleet", "reference"] as const)
     for (const t of SAMPLE.tasks)
@@ -99,22 +101,27 @@ function parityRecords(over: Partial<ParityRecord> = {}): ParityRecord[] {
           stamp: pinnedStamp(env === "fleet" ? "myco-fleet" : "utm-reference"),
           ...(env === "reference"
             ? {
-                hypervisor: {
-                  mode: "qemu",
-                  qemuVersion: "QEMU emulator version 11.1.3",
-                  imageDescriptorSha256: "d".repeat(64),
-                },
+                hypervisor:
+                  mode === "qemu"
+                    ? {
+                        mode: "qemu",
+                        qemuVersion: "QEMU emulator version 11.1.3",
+                        imageDescriptorSha256: "d".repeat(64),
+                      }
+                    : { mode: "utm" },
               }
             : {}),
           ...over,
         });
   return out;
 }
-/** The reference mode the current pre-registration registers (B1 of #1164 round 2). */
-const REFERENCE_MODE = parityReferenceMode(
-  JSON.parse(readFileSync(join(ROOT, R1_CURRENT_PREREG), "utf8")),
-);
-const PASSED: ParityAssessment = assessParity(SAMPLE, SUBSET, parityRecords(), REFERENCE_MODE);
+/** The current pre-registration (v4: the reference runs in plain QEMU). */
+const CURRENT = JSON.parse(readFileSync(join(ROOT, R1_CURRENT_PREREG), "utf8")) as Prereg;
+/**
+ * A passing assessment for `ruled()`, which is built from the first pre-registration (UTM): the
+ * assessment is made under that record, so its mode is UTM (#1164 round 3, B1-a).
+ */
+const PASSED: ParityAssessment = assessParity(SAMPLE, SUBSET, parityRecords(), PREREG);
 
 /** The image digest the hypothetical ruled copy pre-registers, and synthetic rows carry. */
 const REGISTERED_DIGEST = `sha256:${"b".repeat(64)}`;
@@ -790,6 +797,45 @@ describe("the public-R1 analysis refuses 'shown' while anything is pending", () 
     });
   });
 
+  it("#1164 B1-a: on v4 the gate refuses a parity assessment made under any mode but plain QEMU; a QEMU assessment passes", () => {
+    // v4 frozen as the lead would freeze it, with the image digest filled.
+    const v4 = JSON.parse(JSON.stringify(CURRENT)) as Prereg;
+    at(v4 as Obj, "harness", "provider").imageDigest = REGISTERED_DIGEST;
+    const frozen = { ...v4, status: "frozen", leadRulingPending: [] } as Prereg;
+    const gate = (parity: ParityAssessment | null) =>
+      analyzePublicR1(frozen, SUBSET, allRows(), {
+        parity,
+        committedPreregHashes: new Set([preregSha256(frozen)]),
+      }).reasons;
+    const qemuRecords = parityRecords({}, "qemu");
+    const utmRecords = parityRecords({}, "utm");
+    // A correct QEMU assessment under the current pre-registration passes the parity check.
+    const qemu = assessParity(SAMPLE, SUBSET, qemuRecords, CURRENT);
+    expect(qemu).toMatchObject({ passed: true, reasons: [], referenceMode: "qemu" });
+    expect(gate(qemu)).toEqual([]);
+    // UTM records assessed under a pre-registration that registers UTM pass there ...
+    const utm = assessParity(SAMPLE, SUBSET, utmRecords, PREREG);
+    expect(utm).toMatchObject({ passed: true, reasons: [], referenceMode: "utm" });
+    // ... and are refused by the gate on v4.
+    expect(gate(utm)).toEqual(["PARITY_NOT_PASSED", "PARITY_REFERENCE_MODE_MISMATCH"]);
+    // Assessed under v4 itself, the same UTM records fail.
+    expect(gate(assessParity(SAMPLE, SUBSET, utmRecords, CURRENT))).toEqual(["PARITY_NOT_PASSED"]);
+    // A forged assessment: passing, this sample, but another mode or none.
+    for (const referenceMode of ["utm", null, undefined] as const)
+      expect(gate({ ...qemu, referenceMode } as ParityAssessment), String(referenceMode)).toEqual([
+        "PARITY_NOT_PASSED",
+        "PARITY_REFERENCE_MODE_MISMATCH",
+      ]);
+    // No caller-supplied mode: a bare string is not a pre-registration.
+    for (const s of ["qemu", "utm"])
+      expect(assessParity(SAMPLE, SUBSET, qemuRecords, s)).toMatchObject({
+        passed: false,
+        referenceMode: null,
+        reasons: ["REFERENCE_HYPERVISOR_NOT_REGISTERED"],
+      });
+    expect(gate(null)).toEqual(["PREREG_INVALID:PARITY_SAMPLE_MISMATCH", "PARITY_NOT_PASSED"]);
+  });
+
   it("refuses unless parity passed on this record's sample: no assessment, a failed one, or another sample's", () => {
     expect(analyze(ruled(), allRows(), null).reasons).toEqual([
       "PREREG_INVALID:PARITY_SAMPLE_MISMATCH",
@@ -799,7 +845,7 @@ describe("the public-R1 analysis refuses 'shown' while anything is pending", () 
       SAMPLE,
       SUBSET,
       parityRecords().map((r, i) => (i === 0 ? { ...r, score: 0 } : r)),
-      REFERENCE_MODE,
+      PREREG,
     );
     expect(gap.passed).toBe(false);
     expect(analyze(ruled(), allRows(), gap).reasons).toEqual(["PARITY_NOT_PASSED"]);
@@ -1458,7 +1504,12 @@ describe("#1148: r1-public-prereg-v4.json", () => {
       "rulings",
       "leadRulingPending",
       "rulings, gateOracle and leadRulingPending (2026-12-06, #1148)",
+      "parity.reference, parity.status, rulings and leadRulingPending (2026-12-06, #1164)",
     ]);
+    // #1164 round 3: the 17:10Z in-place amendment has its own change line.
+    expect((v4.amendment as { changes: string[] }).changes.at(-1)).toMatch(
+      /^parity\.reference, parity\.status, rulings and leadRulingPending \(2026-12-06, #1164\): the lead ruling of 2026-12-06 17:10Z replaces UTM with plain QEMU with HVF/,
+    );
     const v3Rulings = v3.rulings as Obj[];
     const v4Rulings = v4.rulings as Obj[];
     expect(v4Rulings.slice(0, v3Rulings.length)).toEqual(v3Rulings);
@@ -1500,6 +1551,11 @@ describe("#1148: r1-public-prereg-v4.json", () => {
       "(OSWorld's Ubuntu-arm.zip in plain QEMU with HVF, lead ruling 2026-12-06 17:10Z; UTM before it)",
     );
     expect(v4.leadRulingPending[0]).not.toContain("in UTM)");
+    // #1164 round 3: the image is downloaded and verified; only the run itself remains.
+    expect(v4.leadRulingPending[0]).toContain(
+      "has not happened; the image is downloaded and sha256-verified, so what remains is the run itself",
+    );
+    expect(v4.leadRulingPending[0]).not.toMatch(/disk question|40 GB|Tiffany's OK/);
     expect(String(v4.gateOracle)).not.toMatch(/^PENDING/);
     for (const phrase of ["Persisted-state oracles per task family", "uncertain (fail-closed)"])
       expect(String(v4.gateOracle)).toContain(phrase);

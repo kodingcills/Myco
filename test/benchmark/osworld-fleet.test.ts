@@ -69,7 +69,10 @@ const commandLine = (command: string) =>
 const REQS = read("src/benchmark/upstream/fleet/requirements-fleet.txt");
 const OSW = process.env.MYCO_UPSTREAM_OSWORLD ?? "";
 /** The reference hypervisor mode the current pre-registration registers (B1, round 2). */
-const REGISTERED_MODE = parityReferenceMode(JSON.parse(read(R1_CURRENT_PREREG)));
+const CURRENT_PREREG = JSON.parse(read(R1_CURRENT_PREREG));
+const REGISTERED_MODE = parityReferenceMode(CURRENT_PREREG);
+/** v3 registers UTM; assessments under it are what a UTM reference run would give. */
+const V3_PREREG = JSON.parse(read("docs/benchmark/upstream/r1-public-prereg-v3.json"));
 /** What the harness stamps into a QEMU-mode reference record. */
 const QEMU_HV = {
   mode: "qemu",
@@ -419,6 +422,9 @@ describe.runIf(hasPython)(
       expect(report.utm.noA11yCalls.at(-1)).toEqual(["stop", "OSWorld Ubuntu arm"]);
       expect(report.constants.ref).toBe(MYCO_FLEET.referenceProvider);
       // The hypervisor switch set to "utm" is the same UTM path; an unknown value is refused.
+      // Neither UTM start is refused (no QEMU-only settle wait on this path; round 3).
+      expect(report.utm.startError).toBeNull();
+      expect(report.utm.explicitStartError).toBeNull();
       expect(report.utm.explicitCalls).toEqual(report.utm.calls);
       expect(report.utm.badHypervisor).toBe("REFERENCE_HYPERVISOR_INVALID");
     });
@@ -546,6 +552,15 @@ describe.runIf(hasPython)(
         expect(q.settle.settlesLater).toEqual({ error: null, screenshots: 8, kills: [] });
         expect(q.settle.flicker).toEqual({ error: null, screenshots: 7, kills: [] });
         expect(q.settle.readyAtOnce).toEqual({ error: null, screenshots: 4, kills: [] });
+      });
+
+      it("B2 threshold: a screenshot under 65,536 bytes is a flat or partial frame and never settles; 65,536 bytes does", () => {
+        const refused = { error: "DESKTOP_NOT_SETTLED", screenshots: 7, kills: [[4242, 15]] };
+        expect(q.settle.justBelow).toEqual(refused);
+        expect(q.settle.partial8k).toEqual(refused);
+        expect(q.settle.partial32k).toEqual(refused);
+        expect(q.settle.atThreshold).toEqual({ error: null, screenshots: 4, kills: [] });
+        expect(q.thresholdConstant).toBe(65536);
       });
 
       it("B2 is QEMU-only: the UTM path still returns on the same mid-boot guest", () => {
@@ -685,6 +700,22 @@ describe.runIf(hasPython)(
           }),
         ]);
         expect(h.unrecorded).toBe("REFERENCE_HYPERVISOR_UNRECORDED");
+      });
+
+      it("B1-b: the harness's own entry point follows whatever mode the pre-registration it reads registers: QEMU refused where UTM is registered, UTM refused where QEMU is", () => {
+        const refused = {
+          result: "REFERENCE_HYPERVISOR_NOT_REGISTERED",
+          envsMade: 0,
+          modes: [],
+        };
+        expect(report.parityHypervisor.callSite).toEqual({
+          utmRegisteredQemuMode: refused,
+          utmRegisteredUtmMode: { result: "OK", envsMade: 2, modes: ["utm"] },
+          utmRegisteredUnset: { result: "OK", envsMade: 2, modes: ["utm"] },
+          qemuRegisteredQemuMode: { result: "OK", envsMade: 2, modes: ["qemu"] },
+          qemuRegisteredUtmMode: refused,
+          otherRegisteredQemuMode: refused,
+        });
         for (const r of p.reference as ParityRecord[])
           expect((r.hypervisor as { mode: string }).mode).toBe("qemu");
         for (const r of p.fleet as ParityRecord[]) expect(r.hypervisor).toBeUndefined();
@@ -695,7 +726,7 @@ describe.runIf(hasPython)(
           sample,
           subset,
           pinned([...(p.fleet as ParityRecord[]), ...(p.reference as ParityRecord[])]),
-          REGISTERED_MODE,
+          CURRENT_PREREG,
         );
         expect(ok.reasons).toEqual([]);
         expect(ok.passed).toBe(true);
@@ -704,7 +735,7 @@ describe.runIf(hasPython)(
           sample,
           subset,
           pinned([...(p.fleetGap as ParityRecord[]), ...(p.reference as ParityRecord[])]),
-          REGISTERED_MODE,
+          CURRENT_PREREG,
         );
         expect(gap.passed).toBe(false);
         expect(gap.reasons).toEqual(["TASK_GAP:writer-b"]);
@@ -712,14 +743,14 @@ describe.runIf(hasPython)(
           sample,
           subset,
           pinned([...(p.fleetRaises as ParityRecord[]), ...(p.reference as ParityRecord[])]),
-          REGISTERED_MODE,
+          CURRENT_PREREG,
         );
         expect(raised.reasons).toEqual(["TASK_GAP:calc-a"]);
         const fleetOnly = assessParity(
           sample,
           subset,
           pinned(p.fleet as ParityRecord[]),
-          REGISTERED_MODE,
+          CURRENT_PREREG,
         );
         expect(fleetOnly.reasons).toEqual(["TASK_INCOMPLETE:calc-a", "TASK_INCOMPLETE:writer-b"]);
         // The same harness records under a pre-registration that registers UTM are refused.
@@ -727,7 +758,7 @@ describe.runIf(hasPython)(
           sample,
           subset,
           pinned([...(p.fleet as ParityRecord[]), ...(p.reference as ParityRecord[])]),
-          "utm",
+          V3_PREREG,
         );
         expect(utm.passed).toBe(false);
         expect(utm.reasons).toContain("RECORD_HYPERVISOR_WRONG:reference:calc-a:known-good");
@@ -736,7 +767,7 @@ describe.runIf(hasPython)(
           sample,
           subset,
           [...(p.fleet as ParityRecord[]), ...(p.reference as ParityRecord[])],
-          REGISTERED_MODE,
+          CURRENT_PREREG,
         );
         expect(unpinned.passed).toBe(false);
         expect(unpinned.reasons[0]).toMatch(/^RECORD_HARNESS_NOT_PINNED:fleet:calc-a:known-good$/);
@@ -942,7 +973,7 @@ describe("parity.ts on records (synthetic inputs, not results)", () => {
   });
 
   it("passes only when every task matches; each inadmissible record or mismatch is a coded reason", () => {
-    expect(assessParity(SAMPLE, SUBSET, records(), "qemu")).toMatchObject({
+    expect(assessParity(SAMPLE, SUBSET, records(), CURRENT_PREREG)).toMatchObject({
       passed: true,
       reasons: [],
     });
@@ -1034,7 +1065,7 @@ describe("parity.ts on records (synthetic inputs, not results)", () => {
       ],
     );
     for (const [rs, code] of cases) {
-      const a = assessParity(SAMPLE, SUBSET, rs, "qemu");
+      const a = assessParity(SAMPLE, SUBSET, rs, CURRENT_PREREG);
       expect(a.passed, code).toBe(false);
       expect(a.reasons, code).toContain(code);
     }
@@ -1046,7 +1077,7 @@ describe("parity.ts on records (synthetic inputs, not results)", () => {
         SAMPLE,
         SUBSET,
         records().map((r) => ({ ...r, simulated: false })),
-        "qemu",
+        CURRENT_PREREG,
       ).passed,
     ).toBe(true);
   });
@@ -1060,14 +1091,19 @@ describe("parity.ts on records (synthetic inputs, not results)", () => {
     );
     expect(parityReferenceMode(null)).toBe(null);
     expect(parityReferenceMode({ parity: { reference: { hypervisor: "toString" } } })).toBe(null);
-    const none = assessParity(SAMPLE, SUBSET, records(), null);
-    expect(none.passed).toBe(false);
-    expect(none.reasons).toEqual(["REFERENCE_HYPERVISOR_NOT_REGISTERED"]);
+    for (const unregistered of [null, {}, "qemu", "utm", { parity: { reference: {} } }]) {
+      const none = assessParity(SAMPLE, SUBSET, records(), unregistered);
+      expect(none.passed, JSON.stringify(unregistered)).toBe(false);
+      expect(none.reasons).toEqual(["REFERENCE_HYPERVISOR_NOT_REGISTERED"]);
+      expect(none.referenceMode).toBeNull();
+    }
     const utmRecords = records().map((r) =>
       r.env === "reference" ? { ...r, hypervisor: { mode: "utm" } } : r,
     );
-    expect(assessParity(SAMPLE, SUBSET, utmRecords, "utm").passed).toBe(true);
-    expect(assessParity(SAMPLE, SUBSET, utmRecords, "qemu").passed).toBe(false);
+    const underV3 = assessParity(SAMPLE, SUBSET, utmRecords, V3_PREREG);
+    expect(underV3).toMatchObject({ passed: true, referenceMode: "utm" });
+    expect(assessParity(SAMPLE, SUBSET, utmRecords, CURRENT_PREREG).passed).toBe(false);
+    expect(assessParity(SAMPLE, SUBSET, records(), CURRENT_PREREG).referenceMode).toBe("qemu");
     // Fleet records are not asked for a hypervisor.
     expect(
       records()
@@ -1090,8 +1126,8 @@ describe("parity.ts on records (synthetic inputs, not results)", () => {
     expect(bad({ tasks: [{ ...t0, knownBad: [{ action_type: "tool_use" }] }] })).toEqual([
       `PARITY_SEQUENCE_MALFORMED:${t0.taskId}:knownBad`,
     ]);
-    expect(assessParity({ ...SAMPLE, rule: "x" }, SUBSET, records(), "qemu").reasons).toContain(
-      "SAMPLE_INVALID:PARITY_RULE_MISSING",
-    );
+    expect(
+      assessParity({ ...SAMPLE, rule: "x" }, SUBSET, records(), CURRENT_PREREG).reasons,
+    ).toContain("SAMPLE_INVALID:PARITY_RULE_MISSING");
   });
 });

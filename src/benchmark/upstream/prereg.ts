@@ -60,9 +60,10 @@ export const PARITY_REFERENCE_MODES: Readonly<Record<string, "utm" | "qemu">> = 
 };
 
 /**
- * The provider mode a pre-registration registers for the parity reference (round 2 of #1164,
- * B1), or null when its `parity.reference.hypervisor` names none. `assessParity` takes it, so
- * reference records are checked against the record, never against a default.
+ * The provider mode a pre-registration registers for the parity reference (#1164 B1), or null
+ * when its `parity.reference.hypervisor` names none. `assessParity` derives its mode with this
+ * from the pre-registration it is given (no caller-supplied mode), and `analyzePublicR1` refuses
+ * an assessment made under any other mode than its own pre-registration's.
  */
 export function parityReferenceMode(prereg: unknown): "utm" | "qemu" | null {
   const parity = (prereg as { parity?: { reference?: { hypervisor?: unknown } } } | null)?.parity;
@@ -544,9 +545,13 @@ export function analyzePublicR1(
   if (
     context.parity?.passed !== true ||
     context.parity.reasons.length > 0 ||
-    context.parity.sampleSha256 !== parity.sampleSha256
+    context.parity.sampleSha256 !== parity.sampleSha256 ||
+    context.parity.referenceMode !== parityReferenceMode(prereg)
   )
     reasons.push("PARITY_NOT_PASSED");
+  // #1164 round 3 (B1-a): the assessment must have been made under this record's reference mode.
+  if (context.parity && context.parity.referenceMode !== parityReferenceMode(prereg))
+    reasons.push("PARITY_REFERENCE_MODE_MISMATCH");
 
   const gated = rows.filter((r) => r.arm === GATED_ARM);
   if (rows.some((r) => r.label !== "LIVE")) reasons.push("NON_LIVE_ROW");

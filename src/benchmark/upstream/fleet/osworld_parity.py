@@ -287,7 +287,9 @@ def git_head(osworld_dir):
     return value if re.match(r"^[0-9a-f]{40}$", value) else None
 
 
-def main(argv=None, make_env_for=real_env_factory, version_of=qemu_version):
+def main(argv=None, make_env_for=real_env_factory, version_of=qemu_version, repo_root=REPO_ROOT):
+    """``repo_root`` is where the current pre-registration is read (the tests point it at a
+    stand-in repository); the command line has no way to name a mode or a pre-registration."""
     p = argparse.ArgumentParser(description=__doc__.split("\n", 1)[0])
     p.add_argument("--osworld", required=True)
     p.add_argument("--sample", default=os.path.join(REPO_ROOT, "docs/benchmark/upstream/r1-parity-sample.json"))
@@ -313,7 +315,7 @@ def main(argv=None, make_env_for=real_env_factory, version_of=qemu_version):
     hypervisor = None
     if args.env == "reference":
         mode = provider_mode()
-        if mode != registered_reference_mode():
+        if mode != registered_reference_mode(repo_root):
             raise ParityError("REFERENCE_HYPERVISOR_NOT_REGISTERED")
         hypervisor = reference_hypervisor(mode, version_of)
     with open(args.sample, encoding="utf-8") as f:

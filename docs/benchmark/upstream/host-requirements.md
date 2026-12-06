@@ -157,9 +157,11 @@ the NVMe disk bus match.
 current pre-registration (`R1_CURRENT_PREREG`) and refuses (`REFERENCE_HYPERVISOR_NOT_REGISTERED`)
 unless `MYCO_REFERENCE_HYPERVISOR` selects the mode it registers (`qemu` under v4). Every
 reference record carries `hypervisor`: the mode, QEMU's version line and the SHA-256 of the vmdk
-descriptor. `assessParity` takes the registered mode (`parityReferenceMode(prereg)`) and refuses
-a reference record without it or with another (`RECORD_HYPERVISOR_MISSING`,
-`RECORD_HYPERVISOR_WRONG`).
+descriptor. `assessParity` takes the pre-registration itself (never a mode), derives the
+registered mode from it (`parityReferenceMode`), refuses a reference record without it or with
+another (`RECORD_HYPERVISOR_MISSING`, `RECORD_HYPERVISOR_WRONG`) and records the mode it assessed
+under; `analyzePublicR1` refuses an assessment made under any mode but its own pre-registration's
+(`PARITY_REFERENCE_MODE_MISMATCH`, `PARITY_NOT_PASSED`).
 
 **Guest to host.** The forwards are inbound and bound to 127.0.0.1 only, but QEMU's user-mode
 network also lets the guest reach the host's own loopback services at 10.0.2.2, as UTM's

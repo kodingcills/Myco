@@ -15,7 +15,8 @@
       "budget: the final cap, 32 steps and 100 s wall clock per task, the same for every task and every arm, from the larger plumbing measurement plus 50%; budgetCap stays the outer bound.",
       "rulings: the 2026-12-06 lead ruling on the final cap and the SETUP_INVALID threshold (#1148), and the 2026-12-06 lead ruling lifting the asset licence (#682).",
       "leadRulingPending: asset-license removed (ruled 2026-12-06, #682); the other pending items are unchanged.",
-      "rulings, gateOracle and leadRulingPending (2026-12-06, #1148): n = 117 x 1, the 1.0 pass threshold and the persisted-state gate oracle family are ruled and leave the pending list; parity-reference-run stays pending and its dependency is stated. No run data exists under v4, so v4 is amended in place before freezing."
+      "rulings, gateOracle and leadRulingPending (2026-12-06, #1148): n = 117 x 1, the 1.0 pass threshold and the persisted-state gate oracle family are ruled and leave the pending list; parity-reference-run stays pending and its dependency is stated. No run data exists under v4, so v4 is amended in place before freezing.",
+      "parity.reference, parity.status, rulings and leadRulingPending (2026-12-06, #1164): the lead ruling of 2026-12-06 17:10Z replaces UTM with plain QEMU with HVF for the parity reference, because utmctl cannot run in the reference run's execution context. parity.reference states the hypervisor, the full deviation (hardware differences, the session-settled wait, the hypervisor stamp) and a dated hypervisorNote; parity.status says the image is downloaded and verified and the run has not happened; a fourth rulings entry records the ruling; the parity-reference-run item names plain QEMU and no longer waits on the disk question. No parity or run data exists under v4, so v4 is amended in place before freezing."
     ]
   },
   "title": "Confirmatory R1 (false-done gate) on the OSWorld LibreOffice subset, OSWorld's own task configs, controller, evaluator and Claude runner on the Myco Linux fleet, graded by OSWorld's own evaluate path",
@@ -353,6 +354,6 @@
     "WAA office subset (64 tasks @ eb220c4dcf64) via WAA's own Windows 11 image, in-VM server, evaluators and runner: deferred, not dropped."
   ],
   "leadRulingPending": [
-    "parity-reference-run: the parity reference run (OSWorld's Ubuntu-arm.zip in plain QEMU with HVF, lead ruling 2026-12-06 17:10Z; UTM before it) waits for Tiffany's OK and the ~40 GB disk question (15:21Z); parity must pass before any live run. Dependency (2026-12-06): it blocks every live evidence run (analyzePublicR1 refuses PARITY_NOT_PASSED) but not the recording of the other rulings; the rest of v4 is ruled and does not depend on it"
+    "parity-reference-run: the parity reference run (OSWorld's Ubuntu-arm.zip in plain QEMU with HVF, lead ruling 2026-12-06 17:10Z; UTM before it) has not happened; the image is downloaded and sha256-verified, so what remains is the run itself; parity must pass before any live run. Dependency (2026-12-06): it blocks every live evidence run (analyzePublicR1 refuses PARITY_NOT_PASSED) but not the recording of the other rulings; the rest of v4 is ruled and does not depend on it"
   ]
 }

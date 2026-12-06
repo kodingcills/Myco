@@ -259,10 +259,22 @@ except NotImplementedError:
 # The UTM reference provider: never run for real; utmctl is a fake.
 utm_calls = []
 os.environ[ref.ENDPOINT_ENV] = "127.0.0.1:%d:9222:8006:8080" % servers["healthy"].server_address[1]
+# settle_timeout=0: if the QEMU-only settle wait ever reached the UTM path, it would refuse at
+# once and the named UTM assertions would report it (round 3), not hang or crash the checker.
 rp = ref.UtmReferenceProvider(utmctl=lambda a: utm_calls.append(list(a)) or "",
-                              sleep=lambda s: None, ready_timeout=0)
-rp.start_emulator("OSWorld Ubuntu arm", True, "Ubuntu")
-report["utm"] = {"ip": rp.get_ip_address("OSWorld Ubuntu arm")}
+                              sleep=lambda s: None, ready_timeout=0, settle_timeout=0)
+
+
+def utm_start():
+    try:
+        rp.start_emulator("OSWorld Ubuntu arm", True, "Ubuntu")
+        return None
+    except ref.ReferenceError as exc:
+        return str(exc)
+
+
+report["utm"] = {"startError": utm_start()}
+report["utm"]["ip"] = rp.get_ip_address("OSWorld Ubuntu arm")
 rp.revert_to_snapshot("OSWorld Ubuntu arm", "init_state")
 report["utm"]["calls"] = list(utm_calls)
 os.environ[ref.ENDPOINT_ENV] = "10.0.0.5:5000:9222:8006:8080"
@@ -283,7 +295,7 @@ report["utm"]["noA11yCalls"] = list(utm_calls)
 os.environ[ref.HYPERVISOR_ENV] = "utm"
 os.environ[ref.ENDPOINT_ENV] = "127.0.0.1:%d:9222:8006:8080" % servers["healthy"].server_address[1]
 utm_calls.clear()
-rp.start_emulator("OSWorld Ubuntu arm", True, "Ubuntu")
+report["utm"]["explicitStartError"] = utm_start()
 rp.revert_to_snapshot("OSWorld Ubuntu arm", "init_state")
 report["utm"]["explicitCalls"] = list(utm_calls)
 os.environ[ref.HYPERVISOR_ENV] = "vmware"
@@ -503,7 +515,14 @@ qr["settle"] = {
     # One settled poll between booting ones does not count: the streak restarts.
     "flicker": scripted_start([BOOT, SETTLED, SETTLED, BOOT, SETTLED, SETTLED, SETTLED]),
     "readyAtOnce": scripted_start([SETTLED]),
+    # The threshold itself (round 3): one byte under 65,536 is not settled, 65,536 is. A frame
+    # between the flat 6,539 bytes and 64 KiB (an 8 KiB or 32 KiB partial draw) is refused.
+    "justBelow": scripted_start([(PNG + b"\1" * (65535 - len(PNG)), SETTLED_TREE)], timeout=10),
+    "atThreshold": scripted_start([(PNG + b"\1" * (65536 - len(PNG)), SETTLED_TREE)]),
+    "partial8k": scripted_start([(PNG + b"\1" * (8 * 1024 + 1), SETTLED_TREE)], timeout=10),
+    "partial32k": scripted_start([(PNG + b"\1" * (32 * 1024), SETTLED_TREE)], timeout=10),
 }
+qr["thresholdConstant"] = ref.SETTLED_PNG_MIN_BYTES
 # The UTM path is unchanged: it returns on the same mid-boot guest (no settle wait there).
 os.environ[ref.ENDPOINT_ENV] = booting
 utm_calls.clear()
@@ -775,13 +794,22 @@ except parity.ParityError as exc:
     report["parity"]["taskChanged"] = str(exc)
 
 
-def main_err(argv, env=None, version_of=lambda b: "QEMU emulator version 11.1.3"):
+def main_err(argv, env=None, version_of=lambda b: "QEMU emulator version 11.1.3", repo_root=None,
+             envs_made=None):
     saved = dict(os.environ)
     os.environ.pop("MYCO_FLEET_IMAGE", None)
     os.environ.pop(parity.HYPERVISOR_ENV, None)
     os.environ.update(env or {})
+
+    def factory(o, p):
+        def make():
+            if envs_made is not None:
+                envs_made.append(p)
+            return FakeEnv()
+        return make
     try:
-        parity.main(argv, make_env_for=lambda o, p: (lambda: FakeEnv()), version_of=version_of)
+        kw = {"repo_root": repo_root} if repo_root else {}
+        parity.main(argv, make_env_for=factory, version_of=version_of, **kw)
         return "OK"
     except parity.ParityError as exc:
         return str(exc)
@@ -859,6 +887,34 @@ report["parityHypervisor"] = {
     "modes": parity.HYPERVISOR_MODES,
     "envNames": [parity.HYPERVISOR_ENV == ref.HYPERVISOR_ENV, parity.IMAGE_ENV == ref.IMAGE_ENV,
                  parity.QEMU_ENV == ref.QEMU_ENV, parity.QEMU_BINARY == ref.QEMU_BINARY],
+}
+
+
+# B1-b (round 3): main's own call site follows the pre-registration it reads. Stand-in
+# repositories register UTM and QEMU; each mode is refused where the other is registered.
+def main_under(registered_text, mode_env):
+    root = fake_repo(POINTER, {"parity": {"reference": {"hypervisor": registered_text}}})
+    out = os.path.join(root, "out.jsonl")
+    args = [a if a != ref_out else out for a in ref_args]
+    made = []
+    result = main_err(args, mode_env, repo_root=root, envs_made=made)
+    records = []
+    if os.path.exists(out):
+        with open(out, encoding="utf-8") as f:
+            records = [json.loads(line) for line in f if line.strip()]
+    return {"result": result, "envsMade": len(made),
+            "modes": sorted({(r.get("hypervisor") or {}).get("mode") for r in records})}
+
+
+UTM_TEXT = "UTM (QEMU with HVF)"
+QEMU_TEXT = "QEMU with HVF (plain qemu-system-aarch64, no UTM)"
+report["parityHypervisor"]["callSite"] = {
+    "utmRegisteredQemuMode": main_under(UTM_TEXT, QEMU_RUN_ENV),
+    "utmRegisteredUtmMode": main_under(UTM_TEXT, {parity.HYPERVISOR_ENV: "utm"}),
+    "utmRegisteredUnset": main_under(UTM_TEXT, {}),
+    "qemuRegisteredQemuMode": main_under(QEMU_TEXT, QEMU_RUN_ENV),
+    "qemuRegisteredUtmMode": main_under(QEMU_TEXT, {parity.HYPERVISOR_ENV: "utm"}),
+    "otherRegisteredQemuMode": main_under("VMware Fusion", QEMU_RUN_ENV),
 }
 try:
     parity.records_for(sample, osw, "reference", lambda: FakeEnv(), "synthetic-host", None,
