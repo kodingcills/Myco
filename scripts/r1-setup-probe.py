@@ -23,6 +23,11 @@ PATCHED_FILES = (
     "desktop_env/desktop_env.py",
     "desktop_env/providers/__init__.py",
 )
+SETUP_STAGES = {
+    "stock setup", "initial hidden pane", "clean close", "reopen",
+    "template picker dismissal", "reopened hidden pane", "explicit persisted ImpressView=false",
+}
+PROBE_SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
 
 
 class ProbeError(Exception):
@@ -159,6 +164,10 @@ def run_probe(report, osworld):
                 region="us-east-1", snapshot_name="init_state", screen_size=(1920, 1080), headless=True,
                 os_type="Ubuntu", require_a11y_tree=False, enable_proxy=False, client_password="",
             )
+            digest = getattr(env.provider, "image_digest", None)
+            if not isinstance(digest, str) or not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
+                raise ProbeError("RUNTIME_IMAGE_DIGEST_INVALID")
+            report["runtimeImageDigest"] = digest
         with step(report, "prepare_slide_pane"):
             try:
                 # Shared runner setup calls env.reset with the HF-pinned task config.
@@ -166,6 +175,10 @@ def run_probe(report, osworld):
             except setup.SetupInvalid as exc:
                 if isinstance(exc.__cause__, ProbeError):
                     raise exc.__cause__
+                # SetupInvalid exposes its stage in a fixed message. Keep other exception text out of the report.
+                prefix, _, stage = str(exc).partition(": ")
+                if prefix == "SETUP_INVALID" and stage in SETUP_STAGES:
+                    report["setupStage"] = stage
                 raise ProbeError("SETUP_INVALID", verdict="SETUP_INVALID") from exc
         with step(report, "pane_check"):
             report["paneState"] = setup._impress_ui(env.controller)
@@ -189,11 +202,6 @@ def run_probe(report, osworld):
                 env.close()
 
 
-def interrupted(_signum, _frame):
-    # Upstream DesktopEnv also cleans up a partially started desktop on Exception.
-    raise ProbeError("PROBE_INTERRUPTED")
-
-
 def main(argv=None):
     parser = ProbeArguments(description=__doc__, allow_abbrev=False)
     parser.add_argument("--image", required=True)
@@ -214,16 +222,35 @@ def main(argv=None):
         report = {
             "schema": "myco.r1-setup-probe.v1", "startedAt": utc_now(), "finishedAt": None,
             "osworldCommit": None, "mycoCommit": None, "patchedFileSha256": {}, "imageRef": args.image,
-            "taskId": TASK_ID, "steps": [], "paneState": None, "xcuBeforeClose": None,
+            "runtimeImageDigest": None, "setupStage": None, "taskId": TASK_ID, "steps": [],
+            "paneState": None, "xcuBeforeClose": None,
             "xcuAfterClose": None, "verdict": "FAIL", "reasonCodes": [],
         }
+        interrupted = False
+
+        def handle_interrupt(_signum, _frame):
+            nonlocal interrupted
+            # Upstream cleans up a partially started desktop on Exception, and its retries may swallow it.
+            interrupted = True
+            raise ProbeError("PROBE_INTERRUPTED")
+
+        previous_handlers = {sig: signal.getsignal(sig) for sig in PROBE_SIGNALS}
         try:
+            for sig in previous_handlers:
+                signal.signal(sig, handle_interrupt)
             run_probe(report, Path.cwd())
         except Exception:
-            if not report["reasonCodes"]:
+            if not interrupted and not report["reasonCodes"]:
                 report["reasonCodes"].append("PROBE_FAILED")
         else:
             report["verdict"] = "PASS"
+        finally:
+            for sig, previous in previous_handlers.items():
+                signal.signal(sig, previous)
+        if interrupted:
+            report["verdict"] = "FAIL"
+            if "PROBE_INTERRUPTED" not in report["reasonCodes"]:
+                report["reasonCodes"].insert(0, "PROBE_INTERRUPTED")
         report["finishedAt"] = utc_now()
         json.dump(report, output, indent=2)
         output.write("\n")
@@ -232,6 +259,4 @@ def main(argv=None):
 
 
 if __name__ == "__main__":
-    for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
-        signal.signal(sig, interrupted)
     sys.exit(main())
