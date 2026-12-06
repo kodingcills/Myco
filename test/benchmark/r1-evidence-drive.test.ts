@@ -8,6 +8,7 @@
  */
 import { type ChildProcess, spawn, spawnSync } from "node:child_process";
 import {
+  appendFileSync,
   chmodSync,
   existsSync,
   mkdirSync,
@@ -95,7 +96,9 @@ mkdir "$run"
 if [ -f "$STUB_DIR/stamp.json" ]; then cat "$STUB_DIR/stamp.json" > "$run/myco-run-stamp.json"; fi
 touch "$STUB_DIR/started"
 if [ -n "\${STUB_RUNNER:-}" ]; then
-  if [ -n "\${STUB_GATE:-}" ]; then
+  script=runner.py
+  if [ "$STUB_RUNNER" = session ]; then script=session_runner.py; fi
+  if [ -n "\${STUB_GATE:-}" ] && [ "$STUB_RUNNER" != session ]; then
     touch "$STUB_DIR/at-gate"
     while [ ! -f "$STUB_DIR/go" ]; do sleep 0.01; done
   fi
@@ -104,7 +107,7 @@ if [ -n "\${STUB_RUNNER:-}" ]; then
 const { spawnSync } = require("node:child_process");
 const r = spawnSync(process.execPath, [process.argv[1], "1600", "30", "python3", "-I", process.argv[2], process.argv[3], process.argv[4]], { stdio: ["inherit", "inherit", "inherit", "pipe"] });
 process.exit(r.status ?? 1);
-' "$bound" "$STUB_DIR/runner.py" "$STUB_RUNNER" "$STUB_DIR"
+' "$bound" "$STUB_DIR/$script" "$STUB_RUNNER" "$STUB_DIR"
 fi
 if [ -n "\${STUB_SLEEP:-}" ]; then sleep "$STUB_SLEEP"; fi
 exit "\${STUB_EXIT:-0}"
@@ -173,6 +176,81 @@ while True:
     time.sleep(1)
 `;
 
+/**
+ * A runner in the shape of the pinned OSWorld runner (#1158 round-3 review): a main process
+ * with SIGINT and SIGTERM handlers only (terminate the workers, wait 1 s, SIGKILL the rest,
+ * exit 0), a multiprocessing Manager and one daemon worker. The worker builds the repo's own
+ * Session (src/osworld-route/myco_claude_code_agent.py, unchanged) around the stub claude, so
+ * claude runs in a session of its own, outside the runner's group and the register. With
+ * STUB_GATE set the worker waits at the gate (at-gate, go) just before it builds the Session.
+ */
+const SESSION_RUNNER_PY = `import multiprocessing, os, signal, sys, tempfile, time
+sys.path.insert(0, os.environ["STUB_AGENT_DIR"])
+
+def note(d, name, value=""):
+    path = os.path.join(d, name)
+    with open(path + ".tmp", "w") as f:
+        f.write(value)
+    os.rename(path + ".tmp", path)
+
+def worker(d):
+    from myco_claude_code_agent import Session
+    note(d, "worker.pid", str(os.getpid()))
+    if os.environ.get("STUB_GATE"):
+        note(d, "at-gate")
+        while not os.path.exists(os.path.join(d, "go")):
+            time.sleep(0.005)
+    relay = os.path.join(tempfile.mkdtemp(prefix="r1s-"), "relay.sock")
+    session = Session([sys.executable, "-I", os.path.join(d, "claude.py"), d], dict(os.environ),
+                      d, relay, os.path.join(d, "claude.stderr"))
+    note(d, "claude.pid", str(session.proc.pid))
+    while not os.path.exists(os.path.join(d, "claude-child.pid")):
+        time.sleep(0.005)
+    note(d, "runner-started")
+    while True:
+        session.next_event(1)
+
+workers = []
+
+def stop(signum, frame):
+    for p in workers:
+        p.terminate()
+    time.sleep(1)
+    for p in workers:
+        if p.is_alive():
+            p.kill()
+    sys.exit(0)
+
+if __name__ == "__main__":
+    d = sys.argv[2]
+    signal.signal(signal.SIGINT, stop)
+    signal.signal(signal.SIGTERM, stop)
+    manager = multiprocessing.Manager()
+    note(d, "manager.pid", str(manager._process.pid))
+    note(d, "runner.pid", str(os.getpid()))
+    note(d, "inner-bound.pid", str(os.getppid()))
+    p = multiprocessing.Process(target=worker, args=(d,), daemon=True)
+    p.start()
+    workers.append(p)
+    while True:
+        time.sleep(1)
+`;
+
+/** The stub claude: it and one child in its group each exit 0.5 s after SIGTERM. */
+const CLAUDE_PY = `import os, signal, sys, time
+d = sys.argv[1]
+def slow(*_):
+    time.sleep(0.5)
+    os._exit(0)
+signal.signal(signal.SIGTERM, slow)
+if os.fork() == 0:
+    with open(os.path.join(d, "claude-child.pid.tmp"), "w") as f:
+        f.write(str(os.getpid()))
+    os.rename(os.path.join(d, "claude-child.pid.tmp"), os.path.join(d, "claude-child.pid"))
+while True:
+    time.sleep(1)
+`;
+
 /** ps with one extra row, a descendant of the launcher that no signal can stop, while the
  * ghost file exists. */
 const GHOST_PS = `#!/bin/bash
@@ -182,9 +260,18 @@ if [ "$*" = "-A -o pid=,ppid=,pgid=,stat=,lstart=" ] && [ -f "$STUB_DIR/ghost" ]
 fi
 `;
 
-/** ps that records each full-table read (one per driver scan) before running the real one. */
+/**
+ * ps that records each full-table read (one per driver scan) before running the real one, and,
+ * while the hide file exists, leaves out the rows of the process group it names.
+ */
 const SCAN_PS = `#!/bin/bash
-if [ "$*" = "-A -o pid=,ppid=,pgid=,stat=,lstart=" ]; then echo scan >> "$STUB_DIR/scans"; fi
+if [ "$*" = "-A -o pid=,ppid=,pgid=,stat=,lstart=" ]; then
+  echo scan >> "$STUB_DIR/scans"
+  if [ -f "$STUB_DIR/hide" ]; then
+    /bin/ps "$@" | awk -v g="$(cat "$STUB_DIR/hide")" '$3 != g'
+    exit "\${PIPESTATUS[0]}"
+  fi
+fi
 exec /bin/ps "$@"
 `;
 
@@ -210,7 +297,22 @@ interface FixtureOptions {
   stampCheck?: string;
   /** Replaces the real scripts/r1-trial-procs.py in the fake checkout (a mutant). */
   procs?: string;
+  /** Replaces the real scripts/r1-runner-bound.mjs in the fake checkout (a mutant). */
+  bound?: string;
 }
+
+/** Every pid file a stub may write, for the cases' survivor checks and for cleanup. */
+const PID_NAMES = [
+  "stub",
+  "inner-bound",
+  "runner",
+  "grandchild",
+  "orphan",
+  "manager",
+  "worker",
+  "claude",
+  "claude-child",
+];
 
 /** Every fixture made by the running test, so afterEach can stop what a failed case left. */
 const made: Fixture[] = [];
@@ -232,8 +334,13 @@ function fixture(opts: FixtureOptions = {}): Fixture {
     join(bin, "df"),
     '#!/bin/bash\necho "Filesystem 1024-blocks Used Available Capacity Mounted"\nfree=$FAKE_DF_FREE_KIB\necho "fake 99999999 1 $free 1% /"\n',
   );
-  for (const s of ["vm-lock.sh", "r1-runner-bound.mjs"])
-    symlinkSync(join(ROOT, "scripts", s), join(myco, "scripts", s));
+  symlinkSync(join(ROOT, "scripts/vm-lock.sh"), join(myco, "scripts/vm-lock.sh"));
+  if (opts.bound) writeFileSync(join(myco, "scripts/r1-runner-bound.mjs"), opts.bound);
+  else
+    symlinkSync(
+      join(ROOT, "scripts/r1-runner-bound.mjs"),
+      join(myco, "scripts/r1-runner-bound.mjs"),
+    );
   if (opts.procs) writeFileSync(join(myco, "scripts/r1-trial-procs.py"), opts.procs);
   else
     symlinkSync(join(ROOT, "scripts/r1-trial-procs.py"), join(myco, "scripts/r1-trial-procs.py"));
@@ -242,6 +349,8 @@ function fixture(opts: FixtureOptions = {}): Fixture {
   writeFileSync(join(myco, "scripts/r1-launch.ts"), "// stub: never run\n");
   exe(join(myco, "node_modules/.bin/tsx"), STUB_TSX);
   writeFileSync(join(stub, "runner.py"), RUNNER_PY);
+  writeFileSync(join(stub, "session_runner.py"), SESSION_RUNNER_PY);
+  writeFileSync(join(stub, "claude.py"), CLAUDE_PY);
   const stamp = opts.stamp === undefined ? stampJson() : opts.stamp;
   if (stamp !== null) writeFileSync(join(stub, "stamp.json"), stamp);
   const python = join(dir, "python");
@@ -255,6 +364,7 @@ function fixture(opts: FixtureOptions = {}): Fixture {
     ),
     HOME: dir,
     STUB_DIR: stub,
+    STUB_AGENT_DIR: join(ROOT, "src/osworld-route"),
     REAL_TSX,
     MYCO_VM_LOCK_PATH: lock,
     FAKE_DF_FREE_KIB: String(50 * 1024 * 1024),
@@ -283,7 +393,7 @@ function stopLeftovers(): void {
   const table = spawnSync("ps", ["-A", "-o", "pid=,pgid="], { encoding: "utf8" }).stdout;
   for (const f of made.splice(0)) {
     rmSync(join(f.stub, "ghost"), { force: true });
-    for (const n of ["stub", "inner-bound", "runner", "grandchild", "orphan"]) {
+    for (const n of PID_NAMES) {
       const path = join(f.stub, `${n}.pid`);
       const pid = existsSync(path) ? Number(readFileSync(path, "utf8")) : 0;
       if (pid > 1) kill(pid);
@@ -474,16 +584,18 @@ const scanCount = (f: Fixture) => {
  * lock was free while the stub lived.
  */
 async function runWithRunner(
-  mode: "ignore" | "slow" | "orphan",
+  mode: "ignore" | "slow" | "orphan" | "session",
   action: Action,
   env: Record<string, string>,
   driver = DRIVER,
   procs?: string,
+  bound?: string,
 ) {
   const aligned = action !== null && typeof action === "object";
   const f = fixture({
     env: { STUB_RUNNER: mode, ...(aligned ? { STUB_GATE: "1" } : {}), ...env },
     procs,
+    bound,
   });
   writeFileSync(join(f.bin, "ps"), SCAN_PS, { mode: 0o755 });
   const child = spawn("bash", [driver, ...f.args], {
@@ -511,8 +623,13 @@ async function runWithRunner(
     writeFileSync(join(f.stub, "go"), "");
   }
   await waitFor(join(f.stub, "runner-started"), 30_000, aligned ? 5 : 50);
-  const last = mode === "orphan" ? "orphan" : "grandchild";
-  const pids = ["stub", "inner-bound", "runner", last].map((n) => readPid(f, n));
+  const names = {
+    ignore: ["grandchild"],
+    slow: ["grandchild"],
+    orphan: ["orphan"],
+    session: ["manager", "worker", "claude", "claude-child"],
+  }[mode];
+  const pids = ["stub", "inner-bound", "runner", ...names].map((n) => readPid(f, n));
   if (mode !== "orphan") expect(lockFree(f.lock)).toBe(false);
   if (typeof action === "string") child.kill(action);
   else if (action !== null) {
@@ -538,6 +655,73 @@ async function runWithRunner(
   for (const pid of survivors) process.kill(pid, "SIGKILL");
   const progress = readFileSync(join(f.results, "drive-logs", RUN_ID, "progress.log"), "utf8");
   return { f, code, violations, polls, survivors, inWindow, progress, freeAfter: lockFree(f.lock) };
+}
+
+const registerOf = (f: Fixture) => join(f.results, "drive-logs", RUN_ID, "trial-groups");
+
+/**
+ * The shim fails closed: the register is made read-only while the launcher waits at its gate,
+ * after the outer bound's group was registered and before the inner bound starts the runner.
+ * The runner must never start; the trial ends with the shim's 127 and its line. A shim that
+ * started the runner anyway would run it to the 5 s wall cap.
+ */
+async function shimRefusal(bound?: string) {
+  const f = fixture({
+    env: {
+      STUB_RUNNER: "slow",
+      STUB_GATE: "1",
+      MYCO_R1_DRIVE_WALL_CAP_S: "5",
+      MYCO_R1_DRIVE_KILL_GRACE_S: "1",
+    },
+    bound,
+  });
+  const child = spawn("bash", [DRIVER, ...f.args], { env: f.env, stdio: "ignore", detached: true });
+  drivers.push(child);
+  const exit = exited(child);
+  await waitFor(join(f.stub, "at-gate"), 30_000, 5);
+  chmodSync(registerOf(f), 0o444);
+  writeFileSync(join(f.stub, "go"), "");
+  const { code } = await exit;
+  return {
+    f,
+    code,
+    runnerRan: existsSync(join(f.stub, "runner.pid")),
+    freeAfter: lockFree(f.lock),
+  };
+}
+
+/**
+ * Retirement: a decoy process group outside the trial, whose id is written into the register
+ * while ps hides it (so the driver finds that registered group empty, as after its last member
+ * died), and shown again afterwards, as a reused id would be. A retired group is never
+ * signalled, so the decoy must outlive the trial.
+ */
+async function retirement(procs?: string) {
+  const f = fixture({ env: { STUB_SLEEP: "8" }, procs });
+  writeFileSync(join(f.bin, "ps"), SCAN_PS, { mode: 0o755 });
+  const decoy = spawn("sleep", ["300"], { detached: true, stdio: "ignore" });
+  drivers.push(decoy);
+  const child = spawn("bash", [DRIVER, ...f.args], { env: f.env, stdio: "ignore", detached: true });
+  drivers.push(child);
+  const exit = exited(child);
+  const until = Date.now() + 30_000;
+  while (!existsSync(registerOf(f)) || readFileSync(registerOf(f), "utf8").trim() === "") {
+    if (Date.now() > until) throw new Error("the outer bound never registered its group");
+    await sleep(20);
+  }
+  writeFileSync(join(f.stub, "hide"), String(decoy.pid));
+  appendFileSync(registerOf(f), `${decoy.pid}\n`);
+  // The second scan after the append read the register after the append, with the decoy hidden.
+  const seen = scanCount(f) + 2;
+  while (scanCount(f) < seen) {
+    if (Date.now() > until) throw new Error("the driver stopped scanning");
+    await sleep(20);
+  }
+  rmSync(join(f.stub, "hide"));
+  const { code } = await exit;
+  const decoyAlive = alive(decoy.pid as number);
+  decoy.kill("SIGKILL");
+  return { f, code, decoyAlive };
 }
 
 describe("r1-evidence-drive.sh launch", SLOW, () => {
@@ -760,6 +944,52 @@ describe("r1-evidence-drive.sh lock and exit paths", SLOW, () => {
     expect(r.violations).toBe(0);
     expect(r.freeAfter).toBe(true);
     expect(record(r.f)).toBeNull();
+  });
+
+  // Round-3 review: the pinned runner's shape around the repo's own Session, whose claude runs
+  // in a session of its own. A hangup or a quit to the driver's group, right after a scan and
+  // before any scan saw claude, must still stop claude through Session's normal close.
+  it.each([
+    ["SIGHUP", 0, 129],
+    ["SIGHUP", 100, 129],
+    ["SIGHUP", 300, 129],
+    ["SIGHUP", 600, 129],
+    ["SIGQUIT", 0, 131],
+    ["SIGQUIT", 300, 131],
+    ["SIGQUIT", 600, 131],
+  ] as const)(
+    "signals. %s to the driver's whole group %i ms after the agent session started: exits %i, claude stopped, lock held until the last process is gone",
+    async (signal, afterMs, status) => {
+      const r = await runWithRunner(
+        "session",
+        { group: signal, afterMs },
+        { MYCO_R1_DRIVE_KILL_GRACE_S: "10" },
+      );
+      expect(r.inWindow).toBe(true);
+      expect(r.code).toBe(status);
+      expect(r.survivors).toEqual([]);
+      expect(r.violations).toBe(0);
+      expect(r.freeAfter).toBe(true);
+      expect(r.progress).toContain("INTERRUPTED");
+      expect(record(r.f)).toBeNull();
+    },
+  );
+
+  it("B1. a shim that cannot register its group never starts the runner: exit 127 with its line", async () => {
+    const r = await shimRefusal();
+    expect(r.code).toBe(127);
+    expect(r.runnerRan).toBe(false);
+    expect(r.freeAfter).toBe(true);
+    expect(record(r.f)).toBe(
+      recordLine(100, 127, shaOf(), ", wall cap override 5 s, kill grace override 1 s"),
+    );
+  });
+
+  it("B1. a registered group found empty is retired and never signalled, even when its id comes back", async () => {
+    const r = await retirement();
+    expect(r.code).toBe(0);
+    expect(r.decoyAlive).toBe(true);
+    expect(record(r.f)).toBe(recordLine(100, 0, shaOf()));
   });
 
   it("B1. a trial process that survives SIGKILL keeps the lock after the driver exits 125, until it is gone", async () => {
@@ -1040,6 +1270,52 @@ describe("r1-evidence-drive.sh mutants", SLOW, () => {
     );
     const r = await runWithRunner("ignore", killLauncher, grace1, m);
     expect(r.violations).toBeGreaterThan(0);
+  });
+
+  // Round-3 review (#1158 fix PR): the signals the bounds and the driver must handle, and the
+  // two mutants that survived the round-3 verifier.
+  const boundSource = readFileSync(join(ROOT, "scripts/r1-runner-bound.mjs"), "utf8");
+  function boundMutant(name: string, from: string, to: string): string {
+    expect(boundSource.includes(from), `${name}: mutation target not found`).toBe(true);
+    return boundSource.replace(from, to);
+  }
+  const sessionGrace = { MYCO_R1_DRIVE_KILL_GRACE_S: "10" };
+
+  it("signals. bounds that forward SIGHUP unchanged fail the session SIGHUP case", async () => {
+    const bound = boundMutant("sighup-unchanged", 'SIGHUP: "SIGTERM"', 'SIGHUP: "SIGHUP"');
+    const r = await runWithRunner(
+      "session",
+      { group: "SIGHUP", afterMs: 100 },
+      sessionGrace,
+      DRIVER,
+      undefined,
+      bound,
+    );
+    expect(r.inWindow).toBe(true);
+    expect(escaped(r)).toBe(true);
+  });
+
+  it("signals. a driver without the SIGQUIT trap fails the session SIGQUIT case", async () => {
+    const m = mutant("no-quit-trap", "trap 'terminate 131' QUIT\n", "");
+    const r = await runWithRunner("session", { group: "SIGQUIT", afterMs: 100 }, sessionGrace, m);
+    expect(r.code !== 131 || escaped(r)).toBe(true);
+  });
+
+  it("B1. a shim that starts the runner without registering its group fails the shim case", async () => {
+    const bound = boundMutant("shim-no-fail-closed", ' || exit 127; exec "$@"', '; exec "$@"');
+    const r = await shimRefusal(bound);
+    expect(r.code === 127 && !r.runnerRan).toBe(false);
+  });
+
+  it("B1. no retirement of empty registered groups fails the retirement case", async () => {
+    const procs = procsMutant("no-retirement", [
+      [
+        "    retired = retired | {g for g in register if g not in live_groups}\n",
+        "    retired = set(retired)\n",
+      ],
+    ]);
+    const r = await retirement(procs);
+    expect(r.decoyAlive).toBe(false);
   });
 
   it("B1a. an EXIT trap that only frees the lock fails the set -e case", async () => {

@@ -35,9 +35,12 @@ process table, so a group registered after the table was read is never mistaken 
   holding.
 
 Known limit: a descendant that leaves its group (setsid or setpgid) is followed only through its
-parent, so it escapes when its parent dies before a scan (once a second) has seen it. Nothing
-in the real trial tree does this as far as the round-2 review found: the two places that start
-a new session (the agent's `claude`, the fleet provider's `docker cp`) keep a live parent.
+parent, so it escapes when its parent dies before a scan (once a second) has seen it. In the
+real trial tree the two places that start a new session (the agent's `claude`, the fleet
+provider's `docker cp`) keep a live parent on SIGINT, SIGTERM, SIGHUP and SIGQUIT, because the
+bounds pass a hangup or a quit on as SIGTERM, which the runner and Session handle; a SIGKILL of
+the runner's processes is not covered. The register is re-read on every scan, so truncating or
+rewriting it mid-trial loses the trial's identity.
 """
 
 import os

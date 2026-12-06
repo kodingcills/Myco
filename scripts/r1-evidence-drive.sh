@@ -26,13 +26,30 @@
 #   parent dies. scripts/r1-trial-procs.py enumerates the trial as the outer bound, the members
 #   of every registered group, and, to a fixed point, their children and the members of their
 #   groups (rescanned every second). When the launch ends, is interrupted (SIGHUP, SIGINT,
-#   SIGTERM), reaches the wall cap, or the driver exits for any other reason after the launch,
-#   every process so enumerated is sent SIGTERM, then SIGKILL with its group after a 60 s grace,
-#   and the lock is released only after a fresh enumeration finds none left. If one survives
-#   SIGKILL, a keeper process holds the lock until it is gone and the driver exits 125.
-#   Known limit: a descendant that leaves its group (setsid or setpgid) is followed only through
-#   its parent, so it escapes if its parent dies before a scan has seen it. Nothing in the real
-#   trial tree does this (#1160 round-2 review): its new sessions keep a live parent.
+#   SIGQUIT, SIGTERM), reaches the wall cap, or the driver exits through its EXIT trap for any
+#   other reason after the launch, every process so enumerated is sent SIGTERM, then SIGKILL
+#   with its group after a 60 s grace, and the lock is released only after a fresh enumeration
+#   finds none left. If one survives SIGKILL, a keeper process holds the lock until it is gone
+#   and the driver exits 125.
+# - A hangup or a quit never reaches the runner as such: both bounds pass SIGHUP and SIGQUIT on
+#   as SIGTERM, which the pinned OSWorld runner and the agent's Session handle. So a closed
+#   terminal or Ctrl-\ stops `claude` (which runs in a session of its own) through Session's
+#   normal close, while its parent is still alive for the sweep to follow.
+# - Operating rule: an evidence driver always runs detached (nohup or setsid) under a watchdog,
+#   never from an interactive terminal.
+# - Known limits:
+#   - A descendant that leaves its group (setsid or setpgid) is followed only through its
+#     parent, so it escapes if its parent dies before a scan has seen it. In the real trial tree
+#     the new sessions (`claude`, `docker cp`) keep a live parent on SIGINT, SIGTERM, SIGHUP and
+#     SIGQUIT; a SIGKILL of the runner's processes is not covered.
+#   - SIGKILL to the driver cannot be trapped; with the driver's group SIGKILLed, the trial's
+#     processes outlive it and the lock is freed when the outer bound dies.
+#   - A SIGTERM to the driver alone within about a millisecond of the launch (between starting
+#     the outer bound and recording its pid) can be missed: the driver exits, and the trial runs
+#     on without a driver, the lock held by the outer bound for as long as it lives.
+#   - The register is re-read from disk on every scan; truncating or rewriting
+#     drive-logs/<run id>/trial-groups mid-trial loses the trial's identity. Nothing in the real
+#     tree writes there.
 # - GATE_CMD is passed as --gate-cmd. It is required for gate-before-done; pass "" for an arm
 #   without one.
 # - After the launch, whatever its exit code, it checks the run's myco-run-stamp.json exactly as
@@ -47,7 +64,7 @@
 # Exit: the launch's exit code (0 ran, 1 runner failed, 2 launcher refusal, 124 stopped at the
 # wall cap) when the stamp is accepted; 2 usage; 3 run directory, output or disk refusal; 10
 # lock held; 20 to 28 stamp refusals; 125 a trial process survived SIGKILL (the lock is kept
-# until it exits); 129, 130, 143 on SIGHUP, SIGINT, SIGTERM.
+# until it exits); 129, 130, 131, 143 on SIGHUP, SIGINT, SIGQUIT, SIGTERM.
 #
 # For the driver's own tests only: MYCO_R1_DRIVE_WALL_CAP_S lowers the wall cap (1 to 1800 s)
 # and MYCO_R1_DRIVE_KILL_GRACE_S lowers the kill grace (1 to 60 s). Either override is written
@@ -206,7 +223,7 @@ keep_lock() {
   exit "$LOCK_KEPT_EXIT"
 }
 terminate() {
-  trap '' HUP INT TERM
+  trap '' HUP INT QUIT TERM
   if [ -n "$launched" ]; then
     note "INTERRUPTED signal exit=$1" || true
     reap || keep_lock
@@ -218,7 +235,7 @@ terminate() {
 finish() {
   local status=$?
   if [ -n "$launched" ] && [ -z "$settled" ]; then
-    trap '' HUP INT TERM
+    trap '' HUP INT QUIT TERM
     note "TRIAL_STOP_ON_EXIT exit=$status" || true
     if ! reap; then
       start_keeper
@@ -231,6 +248,7 @@ finish() {
 trap finish EXIT
 trap 'terminate 129' HUP
 trap 'terminate 130' INT
+trap 'terminate 131' QUIT
 trap 'terminate 143' TERM
 
 vm_lock_acquire "r1-evidence-drive-$run_id" || {
