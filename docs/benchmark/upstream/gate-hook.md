@@ -840,8 +840,9 @@ by the hook (which itself still does no file access):
 - The current draft is [docs/benchmark/upstream/r1-public-prereg-v4.json](r1-public-prereg-v4.json)
   (2026-12-06, #1148). Plumbing runs r1p-20261206p and r1p-20261206q exist under v3, so v4 is a
   new file and v1 to v3 stay byte-identical. v4 changes only `version`, `supersedes`,
-  `amendment`, two appended `rulings` entries, `budget`, `agentRunner.taskSetup.failure` and
-  `leadRulingPending` (asset-license removed).
+  `amendment`, three appended `rulings` entries, `budget`, `agentRunner.taskSetup.failure`,
+  `gateOracle` (no longer PENDING) and `leadRulingPending` (asset-license, n, pass-threshold and
+  gate-oracle removed; only parity-reference-run remains).
   - SETUP_INVALID: the grader (`r1-grade.ts`) codes a task whose `traj.jsonl` ends with the
     runner's single-key `{"Error": "<domain>/<task id> - SETUP_INVALID: <stage>"}` record and that
     has no `result.txt` as ungradable with `SETUP_INVALID`. The grader requires the registered
