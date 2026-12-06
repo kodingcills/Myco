@@ -3,7 +3,70 @@ import { describe, expect, it } from "vitest";
 import { providerNarration, scrubNarration } from "../src/canvas/agent-narration.ts";
 
 describe("narration redaction", () => {
+  const base64 = "tx7JH2Cf/DBq38nBz19ALOfN0vSUrK47W";
+  const opaque = base64.replace("/", "k");
+  const syntheticJwt = [`eyJ${"aB12".repeat(20)}`, "cD34".repeat(12), "eF56".repeat(8)].join(".");
   const examples = [
+    ...[32, 40, 64].map((length) => {
+      const hex = "ab01".repeat(length / 4);
+      return [`${length}-hex`, `Saved ${hex}.`, "Saved [redacted]."];
+    }),
+    ["short hex", "Saved ab01ab01.", "Saved ab01ab01."],
+    ["hex auth", `Authorization: token ${"ac03".repeat(10)}`, "Authorization: token [redacted]"],
+    ["bare base64 with slash", `Got ${base64}`, "Got [redacted]"],
+    ["base64 starting with a slash", `Got /${base64}`, "Got [redacted]"],
+    ["AWS JSON alias", `{"SecretAccessKey":"${base64}"}`, '{"SecretAccessKey":[redacted]}'],
+    ["OAuth prefix", `Used ya29.${opaque}.`, "Used [redacted]."],
+    [
+      "punctuation after opaque token",
+      `Read ${opaque}.Then stopped.`,
+      "Read [redacted].Then stopped.",
+    ],
+    ["colon", "password: sample-only", "password: [redacted]"],
+    [
+      "JSON password",
+      '{"user":"demo","password":"sample-only"}',
+      '{"user":"demo","password":[redacted]}',
+    ],
+    ["JSON API key", '{"api_key": "sample-only"}', '{"api_key": [redacted]}'],
+    ["colon token", "token: sample-only", "token: [redacted]"],
+    ...["PGPASSWORD", "DB_PASS", "passwd", "AUTHTOKEN", "AWS_SECRET_ACCESS_KEY"].map((key) => [
+      key,
+      `${key}=example-only next`,
+      `${key}=[redacted] next`,
+    ]),
+    [
+      "prefixed assignment with punctuation",
+      `password=${"sk-"}demoExample123,tail`,
+      "password=[redacted]",
+    ],
+    ["internal comma and semicolon", "password=ab,cd;ef1234", "password=[redacted]"],
+    [
+      "URL credentials",
+      "postgres://demo:example-only@db.example/app",
+      "postgres://[redacted]@db.example/app",
+    ],
+    [
+      "Basic header",
+      `Authorization: Basic ${Buffer.from("demo:example-only").toString("base64")}`,
+      "Authorization: Basic [redacted]",
+    ],
+    [
+      "wrapped prefix",
+      `Saved ${"ghp_"}${opaque.slice(0, 16)}\n  ${opaque.slice(16)}`,
+      "Saved [redacted]",
+    ],
+    [
+      "wrapped JWT",
+      `Saved ${syntheticJwt.slice(0, 50)}\n${syntheticJwt.slice(50)}`,
+      "Saved [redacted]",
+    ],
+    [
+      "wrapped bearer JWT",
+      `Bearer ${syntheticJwt.slice(0, 50)}\n${syntheticJwt.slice(50)}`,
+      "Bearer [redacted]",
+    ],
+    ["wrapped quoted assignment", 'password="sample\nonly"', "password=[redacted]"],
     ["api key prefix", `I used ${"sk-"}demoSampleOnly1234.`, "I used [redacted]."],
     ["source control prefix", `Saved ${"ghp_"}demoSampleOnly1234`, "Saved [redacted]"],
     ["bearer token", `Bearer ${"synthetic-test-value"}`, "Bearer [redacted]"],
@@ -37,25 +100,21 @@ describe("narration redaction", () => {
 });
 
 describe("provider narration", () => {
-  it("reads only visible assistant text and explicit Claude summaries", () => {
-    expect(
-      providerNarration({
-        type: "assistant",
-        message: {
-          role: "assistant",
-          content: [
-            { type: "text", text: "Opened the file." },
-            { type: "thinking", thinking: "Private text." },
-            { type: "thinking_summary", summary: "The newest file is the target." },
-            { type: "redacted_thinking", data: "Private data." },
-            { type: "tool_use", input: { text: "Tool input." } },
-          ],
-        },
-      }),
-    ).toEqual([
-      { kind: "message", text: "Opened the file." },
-      { kind: "summary", text: "The newest file is the target." },
-    ]);
+  it("reads visible Claude assistant text and withholds ambiguous thinking", () => {
+    const event = {
+      type: "assistant",
+      message: {
+        role: "assistant",
+        content: [
+          { type: "text", text: "Opened the file." },
+          { type: "thinking", thinking: "Private text." },
+          { type: "thinking_summary", summary: "The newest file is the target." },
+          { type: "redacted_thinking", data: "Private data." },
+          { type: "tool_use", input: { text: "Tool input." } },
+        ],
+      },
+    };
+    expect(providerNarration(event)).toEqual([{ kind: "message", text: "Opened the file." }]);
   });
 
   it("reads Codex summaries and visible messages", () => {
@@ -75,6 +134,12 @@ describe("provider narration", () => {
         item: { type: "agent_message", text: "I opened the sheet." },
       }),
     ).toEqual([{ kind: "message", text: "I opened the sheet." }]);
+    expect(
+      providerNarration({
+        type: "item.completed",
+        item: { id: "item_1", type: "reasoning", text: "Check the heading." },
+      }),
+    ).toEqual([{ kind: "summary", text: "Check the heading." }]);
   });
 
   it("ignores non-assistant content and reasoning without an exposed summary", () => {
@@ -83,7 +148,7 @@ describe("provider narration", () => {
         type: "assistant",
         message: { role: "user", content: [{ type: "text", text: "User input." }] },
       },
-      { type: "item.completed", item: { type: "reasoning", text: "Unclassified reasoning." } },
+      { type: "item.updated", item: { type: "reasoning", text: "Incomplete reasoning." } },
       {
         type: "response_item",
         payload: { type: "reasoning", summary: [], encrypted_content: "Opaque." },

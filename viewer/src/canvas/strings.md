@@ -54,6 +54,6 @@ Every visible string in the S3 Run canvas prototype, audited for directness, sen
 
 - Saved runs open via `Open in Focus` and return via `Back to run`.
 - The rail says `Agent narration`, followed by `The agent’s own account. Separate from run evidence.` or `Simulated agent account. Separate from run evidence.`
-- Each entry shows `Step <number>`, the recorded time (or `Time unrecorded`), and any visible text. Label a provider summary `Reasoning summary`.
+- Each entry shows `Step <number>`, the recorded time (or `Time unrecorded`), and any visible text. Label explicit, user-visible provider summaries `Reasoning summary`. Withhold raw thinking blocks.
 - Use `This agent shared no reasoning for this step.` when a step has no summary and `This agent shared no reasoning for this run.` when the run has no steps. Before live playback produces a step, show `Waiting for the first step.`
 - Show `Back to live` after the reader scrolls away or seeks an earlier step.

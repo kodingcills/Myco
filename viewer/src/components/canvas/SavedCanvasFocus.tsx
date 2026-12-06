@@ -90,7 +90,13 @@ export function SavedCanvasFocus({
               <div data-canvas-focus-stage>
                 <RecordedDesktop row={row} />
               </div>
-              <Scrubber rows={rows} index={index} digits={digits} fontFamily={CANVAS_FONT_FAMILY} />
+              <Scrubber
+                rows={rows}
+                index={index}
+                digits={digits}
+                fontFamily={CANVAS_FONT_FAMILY}
+                canvasPalette
+              />
             </div>
             <aside data-canvas-focus-rail aria-label="Run details">
               <AgentNarrationPanel

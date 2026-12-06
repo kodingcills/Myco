@@ -14,22 +14,32 @@ const redacted = "[redacted]";
 
 export function scrubNarration(text: string): string {
   return text
+    .replace(/(\b[a-z][a-z\d+.-]*:\/\/)[^\s/@<>"']+@/gi, `$1${redacted}@`)
     .replace(
-      /(\b(?:key|api[_-]?key|token|secret|password|[a-z][a-z\d_-]*[_-](?:key|token|secret|password))\s*=\s*)(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s,;'"<>]+)/gi,
-      `$1${redacted}`,
-    )
-    .replace(/(\bbearer[ \t]+)[a-z\d._~+/-]+=*/gi, `$1${redacted}`)
-    .replace(
-      /\b(?:sk[-_]|rk_(?:live|test)_|pk_(?:live|test)_|gh[pousr]_|github_pat_|glpat-|xox[baprs]-|npm_|pypi-|hf_|AIza|AKIA|ASIA)[a-z\d_-]{8,}|\beyJ[a-z\d_-]+\.[a-z\d_-]+\.[a-z\d_-]+/gi,
+      /\b(?:sk[-_]|rk_(?:live|test)_|pk_(?:live|test)_|gh[pousr]_|github_pat_|glpat-|xox[baprs]-|npm_|pypi-|hf_|AIza|AKIA|ASIA|ya29\.)[a-zA-Z\d_-]{8,}(?:\r?\n[ \t]*[a-zA-Z\d_-]{8,})*/g,
       redacted,
     )
+    .replace(
+      /\beyJ[a-zA-Z\d_-]*(?:\r?\n[ \t]*[a-zA-Z\d_-]+)*(?:\.[a-zA-Z\d_-]*(?:\r?\n[ \t]*[a-zA-Z\d_-]+)*){2}/g,
+      redacted,
+    )
+    .replace(
+      /((?<![\w-])(?:["']?(?:key|api[_-]?key|(?:[a-z\d]+[_-])*(?:token|secret|password|pass|passwd)|(?:aws[_-]?)?secret[_-]?access[_-]?key|authtoken|pgpassword)["']?)\s*[:=]\s*)(?:"(?:\\[\s\S]|[^"\\])*"|'(?:\\[\s\S]|[^'\\])*'|(?:\[redacted\]|[^\s&'"<>}[\]])+(?<![,;]))/gi,
+      `$1${redacted}`,
+    )
+    .replace(
+      /(\bauthorization["']?\s*[:=]\s*["']?(?:basic|token)[ \t]+|\bbearer[ \t]+)[a-z\d._~+/-]+(?:\r?\n[ \t]*[a-z\d._~+/-]{8,})*=*/gi,
+      `$1${redacted}`,
+    )
+    .replace(/[a-f\d]{32,}/gi, redacted)
     .replace(/[a-z\d_+/-]{28,}={0,2}/gi, (candidate, start: number, input: string) => {
       const before = input[start - 1] ?? "";
-      const after = input.slice(start + candidate.length, start + candidate.length + 2);
-      if (/[\\.]/.test(before) || /^(?:\\|\.[a-z\d])/i.test(after) || candidate.startsWith("/")) {
+      // Keep recognizable filesystem roots without treating arbitrary slashes as paths.
+      if (
+        before === "\\" ||
+        /^\/(?:tmp|var|home|Users|private|opt|usr|etc|mnt|Volumes)\//.test(candidate)
+      )
         return candidate;
-      }
-      if (candidate.includes("/") && !/[+=]/.test(candidate)) return candidate;
       if (!/[a-z]/i.test(candidate) || !(/\d/.test(candidate) || /[A-Z]/.test(candidate))) {
         return candidate;
       }
@@ -69,14 +79,13 @@ export function providerNarration(event: Record<string, unknown>): NarrationBloc
     if (message?.role !== "assistant") return [];
     return blocks(message.content, (part) => {
       if (part.type === "text") return block("message", part.text);
-      if (part.type === "thinking_summary") return block("summary", part.summary ?? part.text);
-      if (part.type === "thinking") return block("summary", part.summary);
       return [];
     });
   }
   if (event.type === "item.completed") {
     const item = record(event.item);
     if (item?.type === "agent_message") return block("message", item.text);
+    if (item?.type === "reasoning") return block("summary", item.text);
   }
   if (event.type === "response_item") {
     const item = record(event.payload);

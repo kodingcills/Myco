@@ -90,13 +90,13 @@ test("saved trace groups narration by step, seeks the playhead and loads the mat
 }) => {
   const offline = checkOffline(page);
   const panel = await openSavedFocus(page, [
-    codex(2, {
-      type: "reasoning",
-      summary: [{ type: "summary_text", text: "The workbook is ready to save." }],
-    }),
+    {
+      step: 2,
+      type: "item.completed",
+      item: { id: "item_1", type: "reasoning", text: "The workbook is ready to save." },
+    },
     claude(0, [
       { type: "text", text: "I’ll open the workbook. KEY=test-only" },
-      { type: "thinking_summary", summary: "The first tab has the price table." },
       { type: "thinking", thinking: "Private thought." },
     ]),
     claude(0, [{ type: "text", text: "I found the first tab." }]),
@@ -108,9 +108,10 @@ test("saved trace groups narration by step, seeks the playhead and loads the mat
   await expect(entries.nth(0)).toContainText("Step 0");
   await expect(entries.nth(0)).toContainText("I’ll open the workbook. KEY=[redacted]");
   await expect(entries.nth(0)).toContainText("I found the first tab.");
-  await expect(entries.nth(0).locator("[data-narration-summary]")).toHaveText("Reasoning summary");
+  await expect(entries.nth(0)).toContainText(noReasoning);
+  await expect(entries.nth(2).locator("[data-narration-summary]")).toHaveText("Reasoning summary");
   await expect(entries.nth(1)).toContainText("Step 1");
-  await expect(entries.nth(1)).toContainText(noReasoning);
+  await expect(entries.nth(1).locator("[data-narration-body]")).toHaveText(noReasoning);
   await expect(entries.nth(2)).toContainText("Step 2");
   await expect(entries.nth(2)).toContainText("The workbook is ready to save.");
   await expect(entries.nth(2).locator("time")).toHaveAttribute(
@@ -141,6 +142,67 @@ test("saved trace groups narration by step, seeks the playhead and loads the mat
   await expect(page.locator("[data-verdict-bar]")).toHaveAttribute("data-verdict", "Unknown");
   offline();
 });
+
+test("saved Focus uses the Canvas font and palette for narration and timeline", async ({
+  page,
+}) => {
+  const panel = await openSavedFocus(page, []);
+  const time = panel.getByRole("button", { name: "Go to step 0" }).locator("time");
+  await expect(time).toHaveText("12:00:00.000 utc");
+  await expect(time).toHaveCSS("text-transform", "none");
+  expect(await time.evaluate((node) => getComputedStyle(node).fontFamily)).toMatch(
+    /^"?General Sans"?,/,
+  );
+  const ruler = page.locator("[data-scrubber] canvas").first();
+  const painted = await ruler.evaluate((node: HTMLCanvasElement) => {
+    const context = node.getContext("2d")!;
+    const { data } = context.getImageData(0, 0, node.width, node.height);
+    const colors = new Set<string>();
+    for (let index = 0; index < data.length; index += 4) {
+      if (data[index + 3] !== 255) continue;
+      const color = [...data.subarray(index, index + 3)]
+        .map((byte) => byte.toString(16).padStart(2, "0"))
+        .join("");
+      colors.add(`#${color}`);
+    }
+    return { font: context.font, colors: [...colors] };
+  });
+  expect(painted.font).toMatch(/General Sans/);
+  expect(painted.colors).toContain(tokens.color.canvas.surface3.toLowerCase());
+  expect(painted.colors).not.toContain(tokens.color.bg.surface3.toLowerCase());
+});
+
+test("saved Focus keeps raw Claude thinking out of the DOM", async ({ page }) => {
+  const rawThinking = "Synthetic private reasoning about a fictional workbook.";
+  const panel = await openSavedFocus(page, [
+    claude(0, [{ type: "thinking", thinking: rawThinking, signature: "fixture-signature" }]),
+  ]);
+  const thinkingReachedDom = await page.evaluate(
+    (thinking) => document.documentElement.outerHTML.includes(thinking),
+    rawThinking,
+  );
+  expect(thinkingReachedDom, "Raw Claude thinking reached the DOM").toBe(false);
+  await expect(
+    panel.getByRole("button", { name: "Go to step 0" }).locator("[data-narration-body]"),
+  ).toHaveText(noReasoning);
+});
+
+for (const width of [1440, 1280, 1024]) {
+  test(`saved Focus screenshot at ${width}`, async ({ page }) => {
+    await page.setViewportSize({ width, height: 900 });
+    await openSavedFocus(page, [
+      claude(0, [{ type: "text", text: "I’ll open the workbook." }]),
+      codex(1, {
+        type: "reasoning",
+        summary: [{ type: "summary_text", text: "The first tab has the price table." }],
+      }),
+    ]);
+    await expect(page.getByRole("img", { name: "Desktop frame for step 0" })).toBeVisible();
+    const folder = join(screenshotDir, "canvas", "agent-narration");
+    await mkdir(folder, { recursive: true });
+    await page.screenshot({ path: join(folder, `saved-focus-${width}.png`) });
+  });
+}
 
 for (const provider of ["claude", "codex"] as const) {
   test(`${provider} without a summary shows visible text and the no-reasoning line`, async ({
