@@ -48,6 +48,12 @@ export const PARITY_SAMPLE_PATH = "docs/benchmark/upstream/r1-parity-sample.json
 export const PARITY_HARNESS_PATH = "src/benchmark/upstream/fleet/osworld_parity.py";
 export const PARITY_REFERENCE_HYPERVISOR = "UTM (QEMU with HVF)";
 /**
+ * From v4 (lead ruling 2026-12-06 17:10Z): `utmctl` cannot run in the reference run's execution
+ * context, so the reference boots the same image in plain QEMU with HVF, no UTM
+ * (utm_reference_provider.py with MYCO_REFERENCE_HYPERVISOR=qemu). v1 to v3 keep UTM.
+ */
+export const PARITY_REFERENCE_HYPERVISOR_V4 = "QEMU with HVF (plain qemu-system-aarch64, no UTM)";
+/**
  * The lead rulings the record must cite, by time (#700 13:55Z; #741 14:05Z, 14:37Z, 15:21Z,
  * 15:26Z, 18:11Z; the 2026-11-29 00:19Z exception round; and the lead's decision on #741 labelled
  * 06:3xZ, posted 06:29:42Z, comment 7251887798, that split B2 to #817).
@@ -458,7 +464,10 @@ export function preregProblems(
   if (parity.sampleSha256 !== paritySampleSha256) out.push("PARITY_SAMPLE_MISMATCH");
   if (
     reference.provider !== MYCO_FLEET.referenceProvider ||
-    reference.hypervisor !== PARITY_REFERENCE_HYPERVISOR ||
+    reference.hypervisor !==
+      (typeof prereg.version === "number" && prereg.version >= 4
+        ? PARITY_REFERENCE_HYPERVISOR_V4
+        : PARITY_REFERENCE_HYPERVISOR) ||
     typeof reference.deviation !== "string" ||
     !reference.deviation.startsWith("STATED DEVIATION")
   )

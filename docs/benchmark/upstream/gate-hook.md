@@ -878,9 +878,15 @@ by the hook (which itself still does no file access):
     `uncertain` when the persisted state cannot decide. Only `parity-reference-run` stays
     pending: it blocks every live evidence run (`PARITY_NOT_PASSED`) but not these rulings. No
     run data exists under v4, so v4 is amended in place before it is frozen.
+  - Parity reference hypervisor (lead ruling 2026-12-06 17:10Z): `parity.reference.hypervisor`
+    is now plain QEMU with HVF, no UTM, because `utmctl` cannot run in the reference run's
+    execution context; `deviation` states the QEMU setup and `hypervisorNote` dates the change.
+    The provider name `utm-reference`, the adapter file, the image, the in-guest controller and
+    OSWorld's evaluator are unchanged. Amended in place (no run data under v4); the bring-up is
+    [parity-qemu-reference-2026-12-06.md](../../research/experiments/parity-qemu-reference-2026-12-06.md).
 
   Its canonical SHA-256 is
-  `ba765d653cf19eb22971b04db16c81cd7cdcb32941a1b97810cd47e9c7740039`.
+  `f02f29938a43194f2e76c3544d81552ccb36acd530db6ddb2cdd5ad6965142bf`.
 - `wrap_agent` binds it to this one trial (task id, run id) with the evidence root taken from
   this trial's own gate command: its one `--evidence-root <absolute dir>`, after `{taskId}` and
   `{runId}` are filled in. A gate command without exactly one absolute `--evidence-root`, or

@@ -260,6 +260,158 @@ try:
 except ref.ReferenceError as exc:
     report["utm"]["noA11y"] = str(exc)
 report["utm"]["noA11yCalls"] = list(utm_calls)
+# The same UTM calls with the hypervisor switch set to "utm" explicitly.
+os.environ[ref.HYPERVISOR_ENV] = "utm"
+os.environ[ref.ENDPOINT_ENV] = "127.0.0.1:%d:9222:8006:8080" % servers["healthy"].server_address[1]
+utm_calls.clear()
+rp.start_emulator("OSWorld Ubuntu arm", True, "Ubuntu")
+rp.revert_to_snapshot("OSWorld Ubuntu arm", "init_state")
+report["utm"]["explicitCalls"] = list(utm_calls)
+os.environ[ref.HYPERVISOR_ENV] = "vmware"
+try:
+    rp.start_emulator("OSWorld Ubuntu arm", True, "Ubuntu")
+    report["utm"]["badHypervisor"] = None
+except ref.ReferenceError as exc:
+    report["utm"]["badHypervisor"] = str(exc)
+del os.environ[ref.HYPERVISOR_ENV]
+
+# The plain QEMU mode (MYCO_REFERENCE_HYPERVISOR=qemu): never runs QEMU; the launcher, the
+# process table and kill are fakes. The image, firmware and binary are empty stand-in files.
+qd = os.path.join(WORK, "qemu-ref")
+os.makedirs(os.path.join(qd, "image"), exist_ok=True)
+os.makedirs(os.path.join(qd, "bin"), exist_ok=True)
+Q_IMAGE = os.path.join(qd, "image", "Virtual Disk.vmdk")
+Q_BIN = os.path.join(qd, "bin", "qemu-system-aarch64")
+Q_FW = os.path.join(qd, "edk2-aarch64-code.fd")
+Q_VARS = os.path.join(qd, "edk2-arm-vars.fd")
+Q_RUN = os.path.join(qd, "run")
+for path in (Q_IMAGE, Q_BIN, Q_FW, Q_VARS):
+    with open(path, "wb") as f:
+        f.write(b"stand-in")
+os.chmod(Q_BIN, 0o755)
+Q_ENV = {ref.HYPERVISOR_ENV: "qemu", ref.IMAGE_ENV: Q_IMAGE, ref.QEMU_ENV: Q_BIN,
+         ref.FIRMWARE_ENV: Q_FW, ref.VARS_ENV: Q_VARS, ref.RUN_DIR_ENV: Q_RUN}
+
+
+class FakeProcs:
+    """A fake process table: launch writes the pidfile and an overlay file, as QEMU would."""
+
+    def __init__(self, pid=4242, command=None):
+        self.pid = pid
+        self.command = command
+        self.live = set()
+        self.launches = []
+        self.kills = []
+        self.tmp_files = []
+
+    def launch(self, argv, env):
+        self.launches.append({"argv": list(argv), "tmpdir": env.get("TMPDIR")})
+        pidfile = argv[argv.index("-pidfile") + 1]
+        with open(pidfile, "w", encoding="ascii") as f:
+            f.write("%d\n" % self.pid)
+        overlay = os.path.join(env["TMPDIR"], "vl.overlay")
+        with open(overlay, "wb") as f:
+            f.write(b"guest writes")
+        self.tmp_files.append(overlay)
+        self.live.add(self.pid)
+
+    def command_of(self, pid):
+        if self.command is not None:
+            return self.command
+        return "%s -name %s -accel hvf" % (Q_BIN, ref.QEMU_NAME)
+
+    def kill(self, pid, sig):
+        self.kills.append([pid, int(sig)])
+        self.live.discard(pid)
+
+    def alive(self, pid):
+        return pid in self.live
+
+
+def qemu_provider(procs, **kw):
+    return ref.UtmReferenceProvider(launch=procs.launch, command_of=procs.command_of,
+                                    kill=procs.kill, alive=procs.alive, sleep=lambda s: None,
+                                    ready_timeout=0, **kw)
+
+
+def with_env(env, fn):
+    saved = dict(os.environ)
+    os.environ.update(env)
+    try:
+        return fn()
+    finally:
+        os.environ.clear()
+        os.environ.update(saved)
+
+
+def qemu_start(env, path=Q_IMAGE, procs=None):
+    procs = procs or FakeProcs()
+    qp = qemu_provider(procs)
+
+    def go():
+        try:
+            qp.start_emulator(path, True, "Ubuntu")
+            return None
+        except ref.ReferenceError as exc:
+            return str(exc)
+    return with_env(env, go), procs, qp
+
+
+healthy_port = servers["healthy"].server_address[1]
+ENDPOINT_OK = "127.0.0.1:%d:19222:18006:18080" % healthy_port
+qr = {"refused": {}}
+seen_before = len(servers["healthy"].seen)
+err, procs, qp = qemu_start(dict(Q_ENV, **{ref.ENDPOINT_ENV: ENDPOINT_OK}))
+qr["start"] = {"error": err, "launches": procs.launches,
+               "probed": [list(s[:2]) for s in servers["healthy"].seen[seen_before:]],
+               "pidfileAfterStart": os.path.isfile(os.path.join(Q_RUN, "disposable", "qemu.pid")),
+               "overlayAfterStart": all(os.path.isfile(p) for p in procs.tmp_files)}
+qr["ip"] = with_env(dict(Q_ENV, **{ref.ENDPOINT_ENV: ENDPOINT_OK}), lambda: qp.get_ip_address(Q_IMAGE))
+qr["vmPath"] = with_env(Q_ENV, lambda: ref.UtmReferenceVMManager().get_vm_path("Ubuntu"))
+with_env(Q_ENV, lambda: qp.revert_to_snapshot(Q_IMAGE, "init_state"))
+qr["revert"] = {"kills": procs.kills, "disposableLeft": os.path.exists(os.path.join(Q_RUN, "disposable")),
+                "overlayLeft": any(os.path.exists(p) for p in procs.tmp_files)}
+# A second start is the clean image again: a fresh disposable folder and vars copy.
+err2, procs2, qp2 = qemu_start(dict(Q_ENV, **{ref.ENDPOINT_ENV: ENDPOINT_OK}))
+with_env(Q_ENV, lambda: qp2.stop_emulator(Q_IMAGE))
+qr["stop"] = {"error": err2, "kills": procs2.kills,
+              "disposableLeft": os.path.exists(os.path.join(Q_RUN, "disposable")),
+              "serialLogDir": os.path.isdir(Q_RUN)}
+# The pidfile names a live process that is not this QEMU (a reused pid): never signalled.
+err3, procs3, qp3 = qemu_start(dict(Q_ENV, **{ref.ENDPOINT_ENV: ENDPOINT_OK}),
+                               procs=FakeProcs(pid=777, command="/usr/bin/some-other-daemon --x"))
+with_env(Q_ENV, lambda: qp3.stop_emulator(Q_IMAGE))
+qr["stopForeign"] = {"error": err3, "kills": procs3.kills,
+                     "disposableLeft": os.path.exists(os.path.join(Q_RUN, "disposable"))}
+# A guest without the accessibility tree: refused after the wait, stopped and discarded.
+noa11y = "127.0.0.1:%d:19222:18006:18080" % servers["noA11y"].server_address[1]
+err4, procs4, _ = qemu_start(dict(Q_ENV, **{ref.ENDPOINT_ENV: noa11y}))
+qr["noA11y"] = {"error": err4, "kills": procs4.kills, "launches": len(procs4.launches),
+                "disposableLeft": os.path.exists(os.path.join(Q_RUN, "disposable"))}
+refusals = {
+    "imageMissing": (dict(Q_ENV, **{ref.ENDPOINT_ENV: ENDPOINT_OK}), os.path.join(qd, "nope.vmdk")),
+    "imageNotVmdk": (dict(Q_ENV, **{ref.ENDPOINT_ENV: ENDPOINT_OK}), Q_FW),
+    "imageRelative": (dict(Q_ENV, **{ref.ENDPOINT_ENV: ENDPOINT_OK}), "image/Virtual Disk.vmdk"),
+    "firmwareMissing": (dict(Q_ENV, **{ref.ENDPOINT_ENV: ENDPOINT_OK, ref.FIRMWARE_ENV: Q_FW + ".x"}), Q_IMAGE),
+    "varsMissing": (dict(Q_ENV, **{ref.ENDPOINT_ENV: ENDPOINT_OK, ref.VARS_ENV: Q_VARS + ".x"}), Q_IMAGE),
+    "binaryMissing": (dict(Q_ENV, **{ref.ENDPOINT_ENV: ENDPOINT_OK, ref.QEMU_ENV: Q_BIN + ".x"}), Q_IMAGE),
+    "binaryNotExecutable": (dict(Q_ENV, **{ref.ENDPOINT_ENV: ENDPOINT_OK, ref.QEMU_ENV: Q_FW}), Q_IMAGE),
+    "portTooHigh": (dict(Q_ENV, **{ref.ENDPOINT_ENV: "127.0.0.1:70000:19222:18006:18080"}), Q_IMAGE),
+    "portRepeated": (dict(Q_ENV, **{ref.ENDPOINT_ENV: "127.0.0.1:15000:15000:18006:18080"}), Q_IMAGE),
+    "allInterfaces": (dict(Q_ENV, **{ref.ENDPOINT_ENV: "0.0.0.0:15000:19222:18006:18080"}), Q_IMAGE),
+    "runDirRelative": (dict(Q_ENV, **{ref.ENDPOINT_ENV: ENDPOINT_OK, ref.RUN_DIR_ENV: "run"}), Q_IMAGE),
+}
+for name, (env, path) in refusals.items():
+    e, p, _ = qemu_start(env, path=path)
+    qr["refused"][name] = {"error": e, "launches": len(p.launches)}
+qr["vmPathMissing"] = None
+try:
+    with_env(dict(Q_ENV, **{ref.IMAGE_ENV: os.path.join(qd, "nope.vmdk")}),
+             lambda: ref.UtmReferenceVMManager().get_vm_path("Ubuntu"))
+except ref.ReferenceError as exc:
+    qr["vmPathMissing"] = str(exc)
+qr["paths"] = {"image": Q_IMAGE, "bin": Q_BIN, "firmware": Q_FW, "run": Q_RUN}
+report["qemu"] = qr
 
 # Upstream's own registry with the documented patch applied (only with a checkout).
 if OSWORLD:

@@ -405,6 +405,107 @@ describe.runIf(hasPython)(
       expect(report.utm.noA11y).toBe("A11Y_TREE_UNAVAILABLE");
       expect(report.utm.noA11yCalls.at(-1)).toEqual(["stop", "OSWorld Ubuntu arm"]);
       expect(report.constants.ref).toBe(MYCO_FLEET.referenceProvider);
+      // The hypervisor switch set to "utm" is the same UTM path; an unknown value is refused.
+      expect(report.utm.explicitCalls).toEqual(report.utm.calls);
+      expect(report.utm.badHypervisor).toBe("REFERENCE_HYPERVISOR_INVALID");
+    });
+
+    describe("the reference provider's plain QEMU mode (lead ruling 2026-12-06 17:10Z)", () => {
+      const q = report.qemu;
+      const P = q.paths as { image: string; bin: string; firmware: string; run: string };
+      const disposable = `${P.run}/disposable`;
+
+      it("launches exactly this QEMU: HVF, 4096 MiB, 2 vCPU, a disposable (snapshot=on) disk, hostfwd on 127.0.0.1 only, no display", () => {
+        expect(q.start.error).toBeNull();
+        expect(q.start.launches).toHaveLength(1);
+        const port = q.ip.split(":")[1];
+        expect(q.start.launches[0].argv).toEqual([
+          P.bin,
+          ...["-name", "myco-parity-reference"],
+          ...["-accel", "hvf"],
+          ...["-machine", "virt"],
+          ...["-cpu", "host"],
+          ...["-smp", "2"],
+          ...["-m", "4096"],
+          ...["-drive", `if=pflash,format=raw,readonly=on,file=${P.firmware}`],
+          ...["-drive", `if=pflash,format=raw,file=${disposable}/efi-vars.fd`],
+          ...["-drive", `if=none,id=disk0,format=vmdk,snapshot=on,file=${P.image}`],
+          ...["-device", "nvme,serial=myco-ref,drive=disk0"],
+          ...[
+            "-netdev",
+            `user,id=net0,hostfwd=tcp:127.0.0.1:${port}-:5000,hostfwd=tcp:127.0.0.1:19222-:9222,hostfwd=tcp:127.0.0.1:18006-:8006,hostfwd=tcp:127.0.0.1:18080-:8080`,
+          ],
+          ...["-device", "e1000e,netdev=net0,mac=00:0c:29:3f:19:95"],
+          ...["-device", "virtio-gpu-pci,xres=1920,yres=1080"],
+          ...["-device", "qemu-xhci"],
+          ...["-device", "usb-kbd"],
+          ...["-device", "usb-tablet"],
+          ...["-display", "none"],
+          ...["-monitor", "none"],
+          ...["-serial", `file:${P.run}/serial.log`],
+          "-daemonize",
+          ...["-pidfile", `${disposable}/qemu.pid`],
+        ]);
+        // The overlay QEMU makes for snapshot=on goes to TMPDIR: the disposable folder.
+        expect(q.start.launches[0].tmpdir).toBe(`${disposable}/`);
+        expect(q.start.pidfileAfterStart).toBe(true);
+        expect(q.start.overlayAfterStart).toBe(true);
+        // Named checks, so a weakened argv fails on the property, not only on the list.
+        const argv = (q.start.launches[0].argv as string[]).join(" ");
+        expect(argv).toMatch(/format=vmdk,snapshot=on,file=/);
+        expect(argv).not.toMatch(/0\.0\.0\.0|hostfwd=tcp::|hostfwd=tcp:(?!127\.0\.0\.1:)/);
+        expect(argv).not.toMatch(/-display (?!none)|-vnc|-spice|cocoa/);
+      });
+
+      it("waits for desktop_ready before returning, and returns the 127.0.0.1 endpoint", () => {
+        expect(q.start.probed).toContainEqual(["GET", "/screenshot"]);
+        expect(q.start.probed).toContainEqual(["GET", "/accessibility"]);
+        expect(q.start.probed).toContainEqual(["POST", "/execute"]);
+        expect(q.ip).toMatch(/^127\.0\.0\.1:\d+:19222:18006:18080$/);
+        expect(q.vmPath).toBe(P.image);
+        expect(q.vmPathMissing).toBe("REFERENCE_IMAGE_MISSING");
+      });
+
+      it("refuses a guest without the accessibility tree, then stops it and discards the overlay", () => {
+        expect(q.noA11y).toEqual({
+          error: "A11Y_TREE_UNAVAILABLE",
+          kills: [[4242, 15]],
+          launches: 1,
+          disposableLeft: false,
+        });
+      });
+
+      it("revert and stop signal only the pidfile's QEMU and delete the overlay folder", () => {
+        expect(q.revert).toEqual({
+          kills: [[4242, 15]],
+          disposableLeft: false,
+          overlayLeft: false,
+        });
+        expect(q.stop).toEqual({
+          error: null,
+          kills: [[4242, 15]],
+          disposableLeft: false,
+          serialLogDir: true,
+        });
+        // A live pid that is not this QEMU is never signalled; the overlay folder still goes.
+        expect(q.stopForeign).toEqual({ error: null, kills: [], disposableLeft: false });
+      });
+
+      it("refuses a missing image, firmware or binary, a bad endpoint or run dir, before launching anything", () => {
+        expect(q.refused).toEqual({
+          imageMissing: { error: "REFERENCE_IMAGE_MISSING", launches: 0 },
+          imageNotVmdk: { error: "REFERENCE_IMAGE_MISSING", launches: 0 },
+          imageRelative: { error: "REFERENCE_IMAGE_MISSING", launches: 0 },
+          firmwareMissing: { error: "REFERENCE_FIRMWARE_MISSING", launches: 0 },
+          varsMissing: { error: "REFERENCE_FIRMWARE_MISSING", launches: 0 },
+          binaryMissing: { error: "REFERENCE_QEMU_MISSING", launches: 0 },
+          binaryNotExecutable: { error: "REFERENCE_QEMU_MISSING", launches: 0 },
+          portTooHigh: { error: "REFERENCE_ENDPOINT_INVALID", launches: 0 },
+          portRepeated: { error: "REFERENCE_ENDPOINT_INVALID", launches: 0 },
+          allInterfaces: { error: "REFERENCE_ENDPOINT_INVALID", launches: 0 },
+          runDirRelative: { error: "REFERENCE_RUN_DIR_INVALID", launches: 0 },
+        });
+      });
     });
 
     describe("the parity harness", () => {

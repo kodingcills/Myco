@@ -21,24 +21,70 @@ VM, and sets UTM's emulated-VLAN port forwards to the guest's ports 5000, 9222, 
   as forwarded by UTM.
 * ``revert_to_snapshot`` and ``stop_emulator`` run ``utmctl stop <vm>``.
 
+PLAIN QEMU MODE (lead ruling 2026-12-06 17:10Z). ``utmctl`` cannot run in the execution context
+the reference run uses, so ``MYCO_REFERENCE_HYPERVISOR=qemu`` swaps UTM for Homebrew's
+``qemu-system-aarch64`` with HVF, booting the same unmodified split vmdk. Unset (or ``utm``)
+keeps the UTM path above exactly. In QEMU mode:
+
+* ``get_vm_path`` returns ``MYCO_REFERENCE_IMAGE``, the absolute path of the image's
+  ``Virtual Disk.vmdk`` descriptor.
+* ``start_emulator`` launches QEMU daemonised (``qemu_argv``): HVF, ``virt`` machine, host CPU,
+  2 vCPU and 4096 MiB (the image's Ubuntu.vmx), edk2 pflash firmware with a fresh copy of the
+  vars store, the vmdk on an NVMe controller with ``snapshot=on`` (QEMU writes every guest
+  change to a temporary overlay in the run's scratch folder and never to the image, so each
+  start is the clean image, as UTM's ``--disposable`` was), an ``e1000e`` NIC with the MAC the
+  image's Ubuntu.vmx generated (its netplan then gets a DHCP lease unchanged), user-mode
+  networking that forwards ``MYCO_REFERENCE_ENDPOINT``'s four ports on 127.0.0.1 only to the
+  guest's 5000, 9222, 8006 and 8080, a 1920x1080 virtio-gpu, and ``-display none``. Then it waits
+  for ``desktop_ready`` exactly as the UTM path does.
+* ``revert_to_snapshot`` and ``stop_emulator`` stop the process named in the run's pidfile (only
+  when that process is this QEMU) and delete the scratch folder with the overlay.
+* Missing pieces are refused with a code: ``REFERENCE_IMAGE_MISSING``,
+  ``REFERENCE_FIRMWARE_MISSING``, ``REFERENCE_QEMU_MISSING``, ``REFERENCE_RUN_DIR_INVALID``,
+  ``REFERENCE_ENDPOINT_INVALID`` (also for a port over 65535 or a repeated port).
+
 Registered as ``utm-reference`` by desktop_env_providers.patch, in DesktopEnv's dirty-start set
 (as OSWorld's vmware provider), so the first reset reverts before the first task.
 """
 
 import os
 import re
+import shutil
+import signal
 import subprocess
 import time
 
 from desktop_env.providers.base import Provider, VMManager
 
-from myco_fleet_provider import READY_POLL_S, READY_TIMEOUT_S, SCREEN_SIZE, _http, desktop_ready
+from myco_fleet_provider import (GUEST_PORTS, READY_POLL_S, READY_TIMEOUT_S, SCREEN_SIZE, _http,
+                                 desktop_ready)
 
 PROVIDER_NAME = "utm-reference"
 VM_ENV = "MYCO_REFERENCE_VM"
 ENDPOINT_ENV = "MYCO_REFERENCE_ENDPOINT"
 VM_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 ._-]{0,63}$")
 ENDPOINT = re.compile(r"^127\.0\.0\.1(?::[1-9][0-9]{0,4}){4}$")
+
+HYPERVISOR_ENV = "MYCO_REFERENCE_HYPERVISOR"
+IMAGE_ENV = "MYCO_REFERENCE_IMAGE"
+RUN_DIR_ENV = "MYCO_REFERENCE_RUN_DIR"
+QEMU_ENV = "MYCO_REFERENCE_QEMU"
+FIRMWARE_ENV = "MYCO_REFERENCE_FIRMWARE"
+VARS_ENV = "MYCO_REFERENCE_FIRMWARE_VARS"
+QEMU_BINARY = "/opt/homebrew/bin/qemu-system-aarch64"
+QEMU_FIRMWARE = "/opt/homebrew/share/qemu/edk2-aarch64-code.fd"
+QEMU_VARS = "/opt/homebrew/share/qemu/edk2-arm-vars.fd"
+# From the image's Ubuntu.vmx: memsize, numvcpus, ethernet0.virtualDev and generatedAddress.
+GUEST_MEMORY_MIB = 4096
+GUEST_VCPUS = 2
+GUEST_NIC = "e1000e"
+GUEST_MAC = "00:0c:29:3f:19:95"
+QEMU_NAME = "myco-parity-reference"
+# Inside the run directory: everything under DISPOSABLE is deleted on every stop.
+DISPOSABLE = "disposable"
+PIDFILE = "qemu.pid"
+SERIAL_LOG = "serial.log"
+STOP_WAIT_S = 15.0
 
 
 class ReferenceError(RuntimeError):
@@ -70,6 +116,92 @@ def _endpoint():
     return value
 
 
+def _hypervisor():
+    value = os.environ.get(HYPERVISOR_ENV, "") or "utm"
+    if value not in ("utm", "qemu"):
+        raise ReferenceError("REFERENCE_HYPERVISOR_INVALID")
+    return value
+
+
+def _host_ports(endpoint):
+    """The four forwarded host ports, refused unless each is a real port and all differ."""
+    ports = tuple(int(p) for p in endpoint.split(":")[1:])
+    if any(p > 65535 for p in ports) or len(set(ports)) != len(ports):
+        raise ReferenceError("REFERENCE_ENDPOINT_INVALID")
+    return ports
+
+
+def _image(path):
+    if (not isinstance(path, str) or not os.path.isabs(path) or not path.endswith(".vmdk")
+            or not os.path.isfile(path)):
+        raise ReferenceError("REFERENCE_IMAGE_MISSING")
+    return path
+
+
+def _run_dir():
+    value = os.environ.get(RUN_DIR_ENV, "")
+    if not value or not os.path.isabs(value) or os.path.normpath(value) != value or value == "/":
+        raise ReferenceError("REFERENCE_RUN_DIR_INVALID")
+    return value
+
+
+def qemu_argv(qemu, firmware, vars_copy, image, host_ports, run_dir):
+    """The exact QEMU command line for one disposable boot of the reference guest."""
+    disposable = os.path.join(run_dir, DISPOSABLE)
+    forwards = ",".join("hostfwd=tcp:127.0.0.1:%d-:%d" % (host, guest)
+                        for host, guest in zip(host_ports, GUEST_PORTS))
+    return [
+        qemu,
+        "-name", QEMU_NAME,
+        "-accel", "hvf",
+        "-machine", "virt",
+        "-cpu", "host",
+        "-smp", str(GUEST_VCPUS),
+        "-m", str(GUEST_MEMORY_MIB),
+        "-drive", "if=pflash,format=raw,readonly=on,file=%s" % firmware,
+        "-drive", "if=pflash,format=raw,file=%s" % vars_copy,
+        "-drive", "if=none,id=disk0,format=vmdk,snapshot=on,file=%s" % image,
+        "-device", "nvme,serial=myco-ref,drive=disk0",
+        "-netdev", "user,id=net0,%s" % forwards,
+        "-device", "%s,netdev=net0,mac=%s" % (GUEST_NIC, GUEST_MAC),
+        "-device", "virtio-gpu-pci,xres=%d,yres=%d" % SCREEN_SIZE,
+        "-device", "qemu-xhci",
+        "-device", "usb-kbd",
+        "-device", "usb-tablet",
+        "-display", "none",
+        "-monitor", "none",
+        "-serial", "file:%s" % os.path.join(run_dir, SERIAL_LOG),
+        "-daemonize",
+        "-pidfile", os.path.join(disposable, PIDFILE),
+    ]
+
+
+def _launch(argv, env):
+    try:
+        done = subprocess.run(argv, env=env, capture_output=True, text=True, timeout=120,
+                              check=False)
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise ReferenceError("QEMU_START_FAILED") from exc
+    if done.returncode != 0:
+        raise ReferenceError("QEMU_START_FAILED")
+
+
+def _command_of(pid):
+    done = subprocess.run(["ps", "-o", "command=", "-p", str(pid)], capture_output=True,
+                          text=True, timeout=10, check=False)
+    return done.stdout.strip() if done.returncode == 0 else ""
+
+
+def _alive(pid):
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
 class UtmReferenceVMManager(VMManager):
     def __init__(self, registry_path=""):
         pass
@@ -95,12 +227,15 @@ class UtmReferenceVMManager(VMManager):
     def get_vm_path(self, os_type="Ubuntu", region=None, screen_size=SCREEN_SIZE, **kwargs):
         if tuple(screen_size) != SCREEN_SIZE:
             raise ReferenceError("SCREEN_SIZE_UNSUPPORTED")
+        if _hypervisor() == "qemu":
+            return _image(os.environ.get(IMAGE_ENV, ""))
         return _vm_name()
 
 
 class UtmReferenceProvider(Provider):
     def __init__(self, region=None, utmctl=None, http=None, sleep=time.sleep,
-                 clock=time.monotonic, ready_timeout=READY_TIMEOUT_S):
+                 clock=time.monotonic, ready_timeout=READY_TIMEOUT_S, launch=None,
+                 command_of=None, kill=os.kill, alive=None):
         super().__init__(region)
         self.utmctl = utmctl or _utmctl
         self.http = http or _http
@@ -108,12 +243,21 @@ class UtmReferenceProvider(Provider):
         self.clock = clock
         self.ready_timeout = ready_timeout
         self.ready_problems = None
+        self.launch = launch or _launch
+        self.command_of = command_of or _command_of
+        self.kill = kill
+        self.alive = alive or _alive
 
     def start_emulator(self, path_to_vm, headless=True, os_type="Ubuntu"):
+        if _hypervisor() == "qemu":
+            return self._start_qemu(path_to_vm)
         if not isinstance(path_to_vm, str) or not VM_NAME.match(path_to_vm):
             raise ReferenceError("REFERENCE_VM_UNNAMED")
         endpoint = _endpoint()
         self.utmctl(["start", "--disposable", path_to_vm])
+        self._wait_ready(path_to_vm, endpoint)
+
+    def _wait_ready(self, path_to_vm, endpoint):
         base = "http://127.0.0.1:%s" % endpoint.split(":")[1]
         deadline = self.clock() + self.ready_timeout
         while True:
@@ -125,6 +269,34 @@ class UtmReferenceProvider(Provider):
                 raise ReferenceError(self.ready_problems[0])
             self.sleep(READY_POLL_S)
 
+    def _start_qemu(self, path_to_vm):
+        image = _image(path_to_vm)
+        endpoint = _endpoint()
+        ports = _host_ports(endpoint)
+        qemu = os.environ.get(QEMU_ENV, "") or QEMU_BINARY
+        if not os.path.isabs(qemu) or not os.path.isfile(qemu) or not os.access(qemu, os.X_OK):
+            raise ReferenceError("REFERENCE_QEMU_MISSING")
+        firmware = os.environ.get(FIRMWARE_ENV, "") or QEMU_FIRMWARE
+        vars_src = os.environ.get(VARS_ENV, "") or QEMU_VARS
+        if not all(os.path.isabs(f) and os.path.isfile(f) for f in (firmware, vars_src)):
+            raise ReferenceError("REFERENCE_FIRMWARE_MISSING")
+        run_dir = _run_dir()
+        # A clean slate: whatever a previous start left is stopped and discarded first.
+        self._stop_qemu()
+        disposable = os.path.join(run_dir, DISPOSABLE)
+        os.makedirs(disposable)
+        vars_copy = os.path.join(disposable, "efi-vars.fd")
+        shutil.copyfile(vars_src, vars_copy)
+        argv = qemu_argv(qemu, firmware, vars_copy, image, ports, run_dir)
+        # snapshot=on puts QEMU's temporary overlay in TMPDIR: the disposable folder.
+        env = dict(os.environ, TMPDIR=disposable + os.sep)
+        try:
+            self.launch(argv, env)
+            self._wait_ready(path_to_vm, endpoint)
+        except Exception:
+            self._stop_qemu()
+            raise
+
     def get_ip_address(self, path_to_vm):
         return _endpoint()
 
@@ -135,7 +307,34 @@ class UtmReferenceProvider(Provider):
         self.stop_emulator(path_to_vm)
 
     def stop_emulator(self, path_to_vm, *args, **kwargs):
+        if _hypervisor() == "qemu":
+            self._stop_qemu()
+            return
         try:
             self.utmctl(["stop", path_to_vm])
         except ReferenceError:
             pass
+
+    def _stop_qemu(self):
+        """Stop the pidfile's process if it is this QEMU, then delete the disposable folder."""
+        disposable = os.path.join(_run_dir(), DISPOSABLE)
+        pidfile = os.path.join(disposable, PIDFILE)
+        pid = None
+        try:
+            with open(pidfile, encoding="ascii") as f:
+                text = f.read().strip()
+            if text.isdigit() and int(text) > 1:
+                pid = int(text)
+        except OSError:
+            pass
+        if pid is not None and self.alive(pid):
+            command = self.command_of(pid)
+            # Never signal a reused pid: the process must be this provider's QEMU.
+            if QEMU_NAME in command and "qemu-system" in command:
+                self.kill(pid, signal.SIGTERM)
+                deadline = self.clock() + STOP_WAIT_S
+                while self.alive(pid) and self.clock() < deadline:
+                    self.sleep(0.25)
+                if self.alive(pid):
+                    self.kill(pid, signal.SIGKILL)
+        shutil.rmtree(disposable, ignore_errors=True)

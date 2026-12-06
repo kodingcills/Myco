@@ -33,6 +33,8 @@ import {
   canonicalJson,
   isSetupInvalidRow,
   LEAD_RULINGS_954,
+  PARITY_REFERENCE_HYPERVISOR,
+  PARITY_REFERENCE_HYPERVISOR_V4,
   type PublicR1Context,
   type PublicR1Prereg,
   type PublicR1Row,
@@ -1429,7 +1431,7 @@ describe("#1148: r1-public-prereg-v4.json", () => {
     );
   });
 
-  it("supersedes v3 and differs from it only in version, supersedes, amendment, three appended rulings, budget, the SETUP_INVALID threshold text, gateOracle and leadRulingPending (only parity-reference-run left)", () => {
+  it("supersedes v3 and differs from it only in version, supersedes, amendment, three appended rulings, budget, the SETUP_INVALID threshold text, gateOracle, leadRulingPending (only parity-reference-run left) and parity.reference's hypervisor (plain QEMU, 17:10Z)", () => {
     expect(preregProblems(v4, SUBSET.size, SAMPLE_SHA)).toEqual([]);
     expect(v4.version).toBe(4);
     expect(v4.supersedes).toEqual({ path: v3Path, canonicalSha256: preregSha256(v3) });
@@ -1480,8 +1482,39 @@ describe("#1148: r1-public-prereg-v4.json", () => {
     const { failure, ...setup } = taskSetup as Obj;
     const { failure: _v3Failure, ...v3Setup } = (v3.agentRunner as Obj).taskSetup as Obj;
     expect(setup).toEqual(v3Setup);
+    // Lead ruling 2026-12-06 17:10Z: the parity reference's hypervisor is plain QEMU with HVF.
+    // Only parity.reference's hypervisor and deviation change, plus a dated hypervisorNote.
+    const v3Parity = v3.parity as Obj;
+    const v4Parity = v4.parity as Obj;
+    const v3Ref = v3Parity.reference as Obj;
+    const { hypervisor, deviation, hypervisorNote, ...v4RefRest } = v4Parity.reference as Obj;
+    const { hypervisor: _v3Hyp, deviation: _v3Dev, ...v3RefRest } = v3Ref;
+    expect(v4RefRest).toEqual(v3RefRest);
+    expect({ ...v4Parity, reference: v3Ref }).toEqual(v3Parity);
+    expect(_v3Hyp).toBe(PARITY_REFERENCE_HYPERVISOR);
+    expect(hypervisor).toBe(PARITY_REFERENCE_HYPERVISOR_V4);
+    for (const phrase of [
+      "STATED DEVIATION",
+      "2026-12-06 17:10Z",
+      "only the hypervisor differs",
+      "unmodified",
+      "snapshot=on",
+      "127.0.0.1",
+      "MYCO_REFERENCE_HYPERVISOR=qemu",
+    ])
+      expect(deviation as string, phrase).toContain(phrase);
+    expect(hypervisorNote as string).toMatch(
+      /^2026-12-06: plain QEMU with HVF replaces UTM \(lead ruling 2026-12-06 17:10Z\) because utmctl cannot run/,
+    );
+    expect(hypervisorNote as string).toContain(
+      "docs/research/experiments/parity-qemu-reference-2026-12-06.md",
+    );
+    expect(
+      existsSync(join(ROOT, "docs/research/experiments/parity-qemu-reference-2026-12-06.md")),
+    ).toBe(true);
     expect({
       ...v4,
+      parity: v3.parity,
       version: v3.version,
       supersedes: v3.supersedes,
       amendment: v3.amendment,
@@ -1503,6 +1536,23 @@ describe("#1148: r1-public-prereg-v4.json", () => {
       "a dated amendment records the outcome",
     ])
       expect(failure as string, phrase).toContain(phrase);
+  });
+
+  it("requires v4's reference hypervisor to be plain QEMU and v1 to v3's to stay UTM (17:10Z)", () => {
+    const withHypervisor = (p: Prereg, hypervisor: string) => ({
+      ...p,
+      parity: {
+        ...(p.parity as Obj),
+        reference: { ...((p.parity as Obj).reference as Obj), hypervisor },
+      },
+    });
+    expect(
+      preregProblems(withHypervisor(v4, PARITY_REFERENCE_HYPERVISOR), SUBSET.size, SAMPLE_SHA),
+    ).toEqual(["PARITY_REFERENCE_NOT_RULED"]);
+    expect(
+      preregProblems(withHypervisor(v3, PARITY_REFERENCE_HYPERVISOR_V4), SUBSET.size, SAMPLE_SHA),
+    ).toEqual(["PARITY_REFERENCE_NOT_RULED"]);
+    expect(preregProblems(v3, SUBSET.size, SAMPLE_SHA)).toEqual([]);
   });
 
   it("refuses stale v4 asset-license pending data copied from v3 (#682)", () => {
