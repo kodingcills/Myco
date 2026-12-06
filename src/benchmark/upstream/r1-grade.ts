@@ -33,7 +33,7 @@
  *    pinned runtime rewrite module (#1021, OSWORLD_HF_ASSETS), so no score rests on assets
  *    fetched from a moving branch;
  *  - reads the score upstream wrote to `result.txt` and maps it: `pass` iff exactly 1.0
- *    (pending ruling `pass-threshold`), `fail` for any other finite score, `ungradable` when
+ *    (lead ruling `pass-threshold`, 2026-12-06, #1148), `fail` for any other finite score, `ungradable` when
  *    the file is missing or is not one number (an errored task writes no result.txt); a
  *    missing result whose `traj.jsonl` records the shared setup's abort is `SETUP_INVALID`,
  *    not `RESULT_MISSING` (pre-registration v4, #1148);
