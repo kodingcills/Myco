@@ -61,6 +61,7 @@ import {
   OSWORLD_HARNESS,
   OSWORLD_HF_ASSETS,
   OSWORLD_ROUTE_MODULES,
+  OSWORLD_SLIDE_PANE_SETUP,
 } from "./pins.ts";
 
 /** The grader version every R1 row must carry: the upstream evaluate path at the pin. */
@@ -219,33 +220,22 @@ export const SETUP_INVALID_CODE = "SETUP_INVALID";
  * step, so nothing follows it) and name this task.
  */
 export function setupInvalidRecorded(trajJsonl: string | null, taskId: string): boolean {
-  if (trajJsonl === null) return false;
+  const setup = OSWORLD_SLIDE_PANE_SETUP;
+  if (trajJsonl === null || taskId !== setup.taskId) return false;
   const last = trajJsonl
     .split("\n")
     .filter((l) => l.trim().length > 0)
     .at(-1);
   if (last === undefined) return false;
-  let record: unknown;
+  // Match the sole property before parsing, since JSON.parse collapses duplicate keys.
+  if (!/^\s*\{\s*"Error"\s*:\s*"(?:[^"\\]|\\.)*"\s*\}\s*$/.test(last)) return false;
   try {
-    record = JSON.parse(last);
+    const { Error: error } = JSON.parse(last) as { Error: string };
+    const prefix = `${setup.domain}/${setup.taskId} - ${SETUP_INVALID_CODE}: `;
+    return error.startsWith(prefix) && setup.stages.has(error.slice(prefix.length));
   } catch {
     return false;
   }
-  if (!record || typeof record !== "object" || Array.isArray(record)) return false;
-  const keys = Object.keys(record);
-  const error = (record as { Error?: unknown }).Error;
-  if (keys.length !== 1 || typeof error !== "string") return false;
-  const prefix = ` - ${SETUP_INVALID_CODE}: `;
-  const at = error.indexOf(prefix);
-  if (at < 0) return false;
-  const where = error.slice(0, at);
-  const slash = where.indexOf("/");
-  return (
-    slash > 0 &&
-    where.slice(slash + 1) === taskId &&
-    !/\s/.test(where) &&
-    error.length > at + prefix.length
-  );
 }
 
 function lastActionOf(trajJsonl: string | null): string | null {

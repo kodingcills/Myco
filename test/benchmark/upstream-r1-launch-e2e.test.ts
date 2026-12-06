@@ -438,18 +438,32 @@ describe("#1148: an evidence launch runs on exactly the pre-registered final cap
     },
   );
 
+  it("defaults an omitted evidence turn timeout to 100 s and refuses a longer explicit timeout", () => {
+    const opts = { plumbing: false, arm: "no-gate", maxSteps: 32 };
+    const route = { claudeCommand: claudeAt(work), taskTimeoutS: 100 };
+    expect(attempt({ ...opts, route })).toMatchObject({
+      code: "LAUNCHED",
+      started: 1,
+      route: { stepBudget: 32, taskTimeoutS: 100, turnTimeoutS: 100 },
+    });
+    expect(attempt({ ...opts, route: { ...route, turnTimeoutS: 101 } })).toMatchObject({
+      code: "MODEL_ROUTE_INVALID",
+      started: 0,
+    });
+  });
+
   it("--plumbing keeps its own limits: 50 steps and 1800 s still launch", () => {
     expect(R1_BUDGET_CAP).toEqual({ maxSteps: 50, taskWallClockS: 1800 });
     expect(
       attempt({
         plumbing: true,
         maxSteps: 50,
-        route: { claudeCommand: claudeAt(work), turnTimeoutS: 20, taskTimeoutS: 1800 },
+        route: { claudeCommand: claudeAt(work), taskTimeoutS: 1800 },
       }),
     ).toMatchObject({
       code: "LAUNCHED",
       started: 1,
-      route: { stepBudget: 50, taskTimeoutS: 1800 },
+      route: { stepBudget: 50, taskTimeoutS: 1800, turnTimeoutS: 900 },
     });
   });
 });

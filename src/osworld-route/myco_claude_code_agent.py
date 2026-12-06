@@ -679,6 +679,19 @@ class ClaudeCodeAgent:
         self.task_id, self.run_id = task_id, run_id
         return DecisionRecorder(self.run_dir, task_id, run_id)
 
+    def myco_task_time_remaining(self):
+        """The DONE hook uses the same clock and deadline as the route."""
+        if self._started is not None:
+            return self._task_deadline() - self.clock()
+
+    def myco_stop_if_task_expired(self):
+        remaining = self.myco_task_time_remaining()
+        if remaining is None or remaining > 0:
+            return False
+        if not self._out_of_time:
+            self._time_up()
+        return True
+
     # -- the runner's contract ----------------------------------------------------------------
 
     def reset(self, *args, **kwargs):
@@ -750,7 +763,6 @@ class ClaudeCodeAgent:
             shutil.rmtree(relay_dir, ignore_errors=True)
             raise HarnessFault("RELAY_NOT_STARTED") from exc
         self._session = session
-        self._started = self.clock()
         self._record({"event": "start", "route": ROUTE, "modelId": self.model_id})
         session.send_user(instruction if isinstance(instruction, str) else "")
         return session
@@ -831,6 +843,8 @@ class ClaudeCodeAgent:
     def _predict(self, instruction, obs):
         if self._out_of_time:
             return "", []
+        if self._started is None:
+            self._started = self.clock()
         session = self._session
         shot = screenshot_content(obs)
         if session is not None and self.clock() >= self._task_deadline():

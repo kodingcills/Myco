@@ -97,8 +97,8 @@ import {
 
 /**
  * #1122: the trial's own bound. The route's task clock (`taskTimeoutS`, ruling (b)) is the
- * agent's budget: it runs from the session's first turn and ends the episode at the runner's next
- * `predict`. A trial also spends time the agent's clock never sees, and until #1122 nothing bounded
+ * agent's budget: it runs from the first `predict` and includes DONE capture and verification.
+ * A trial also spends time outside that budget, and until #1122 nothing bounded
  * it, so `--task-timeout` could not end a trial (the 2026-12-03/04 plumbing trial was killed by an
  * operator watchdog at 2700 s). The launcher now gives the runner at most `taskTimeoutS` plus
  * this allowance, the sum of the documented worst cases outside the agent's clock:
@@ -107,7 +107,8 @@ import {
  *  - the task's setup steps and OSWorld's own settles (60 s before the loop, 20 s after): 120 s;
  *  - the one action or DONE check in flight when the clock runs out: an action is up to the
  *    controller's 3 x 120 s tries with 5 s pauses plus the observation's 3 x 10 s, about 410 s;
- *    a DONE check is the capture's close, copy and reopen (30 + 120 + 60 s) and the gate (120 s);
+ *    the capture's close, copy and reopen can take up to 30 + 120 + 60 s. The allowance
+ *    conservatively also includes the gate's 120 s timeout, now limited by the remaining task time;
  *  - the evaluation: the setup controller's connection check (60 s) and an accessibility-tree
  *    getter (3 x 60 s with 5 s pauses): 250 s;
  *  - shutting the desktop down (one docker call, 120 s).

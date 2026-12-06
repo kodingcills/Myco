@@ -436,6 +436,11 @@ export function preregProblems(
 
   if (prereg.subsetSize !== subsetSize || prereg.n !== subsetSize) out.push("SUBSET_SIZE_MISMATCH");
   if (prereg.leadRulingPending.some((p) => /^harness\b/.test(p))) out.push("STALE_HARNESS_PENDING");
+  if (
+    prereg.version === 4 &&
+    prereg.leadRulingPending.some((p) => /^asset-license\s*(:|$)/.test(p))
+  )
+    out.push("STALE_ASSET_LICENSE_PENDING");
 
   // 14:05Z: a parity section, and parity must pass before any live run; 15:21Z: the reference
   // is OSWorld's guest image in UTM, recorded as a stated deviation, never VMware.

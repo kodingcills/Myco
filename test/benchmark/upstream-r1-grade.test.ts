@@ -69,9 +69,16 @@ const PINNED: HarnessStamp = pinnedStamp();
 const PROVIDER_PATCH = join(ROOT, "src/benchmark/upstream/fleet/desktop_env_providers.patch");
 /** The digest the pinned stamp's desktops ran, taken as the pre-registered one. */
 const REGISTERED = PINNED.imageDigest as string;
-const grade = (resultTxt: string | null, stamp = PINNED, trajJsonl: string | null = null) =>
+const slidePane = "ef9d12bd-bcee-4ba0-a40e-918400f43ddf";
+const autoRecovery = "2cd43775-7085-45d8-89fa-9e35c0a915cf";
+const grade = (
+  resultTxt: string | null,
+  stamp = PINNED,
+  trajJsonl: string | null = null,
+  taskId = slidePane,
+) =>
   gradeR1Example({
-    taskId: "t",
+    taskId,
     stamp,
     files: { resultTxt, trajJsonl },
     registeredImageDigest: REGISTERED,
@@ -95,20 +102,30 @@ describe("R1 grader: reads the score OSWorld's own evaluate path wrote", () => {
   it("#1148: a missing result whose traj.jsonl records the shared setup's abort is SETUP_INVALID, not RESULT_MISSING", () => {
     // What the pinned runner's task handler appends when prepare_slide_pane raises
     // SetupInvalid("SETUP_INVALID: <stage>"): {"Error": f"{domain}/{example_id} - {e}"}.
-    const record = (taskId: string, text: string) =>
-      `${JSON.stringify({ Error: `libreoffice_impress/${taskId} - ${text}` })}\n`;
-    const setupInvalid = record("t", "SETUP_INVALID: reopened hidden pane");
+    const error = (stage: string, taskId = slidePane, domain = "libreoffice_impress") =>
+      `${domain}/${taskId} - SETUP_INVALID: ${stage}`;
+    const record = (message: string) => `${JSON.stringify({ Error: message })}\n`;
+    const setupError = error("reopened hidden pane");
+    const setupInvalid = record(setupError);
     expect(SETUP_INVALID_CODE).toBe("SETUP_INVALID");
-    expect(grade(null, PINNED, setupInvalid)).toMatchObject({
-      status: "ungradable",
-      upstreamScore: null,
-      codes: ["SETUP_INVALID"],
-    });
+    for (const stage of [
+      "stock setup",
+      "initial hidden pane",
+      "clean close",
+      "reopen",
+      "template picker dismissal",
+      "reopened hidden pane",
+      "explicit persisted ImpressView=false",
+    ]) {
+      expect(grade(null, PINNED, record(error(stage))), stage).toMatchObject({
+        status: "ungradable",
+        upstreamScore: null,
+        codes: ["SETUP_INVALID"],
+      });
+    }
     // Neither a result nor a SETUP_INVALID record: RESULT_MISSING, as before.
     expect(grade(null, PINNED, null).codes).toEqual(["RESULT_MISSING"]);
-    expect(grade(null, PINNED, record("t", "RuntimeError: boom")).codes).toEqual([
-      "RESULT_MISSING",
-    ]);
+    expect(grade(null, PINNED, record("RuntimeError: boom")).codes).toEqual(["RESULT_MISSING"]);
     // A result is graded as before, whatever traj.jsonl says.
     expect(grade("1.0\n", PINNED, setupInvalid)).toMatchObject({
       status: "pass",
@@ -116,23 +133,32 @@ describe("R1 grader: reads the score OSWorld's own evaluate path wrote", () => {
     });
     expect(grade("0\n", PINNED, setupInvalid).status).toBe("fail");
     // Only the runner's own record for this task, as the file's last line, counts.
-    for (const [label, traj] of [
-      ["another task", record("u", "SETUP_INVALID: reopened hidden pane")],
+    for (const [label, traj, taskId] of [
+      ["another task", record(error("reopened hidden pane", autoRecovery))],
+      ["unregistered setup", record(error("reopened hidden pane", autoRecovery)), autoRecovery],
+      ["copied setup record", setupInvalid, autoRecovery],
+      ["other domain", record(error("reopened hidden pane", slidePane, "libreoffice_calc"))],
+      ["other case", record(error("reopened hidden pane", slidePane, "LibreOffice_Impress"))],
       ["followed by a step", `${setupInvalid}{"action":"DONE"}\n`],
-      ["no stage", record("t", "SETUP_INVALID: ")],
-      [
-        "not the Error key",
-        `${JSON.stringify({ error: "libreoffice_impress/t - SETUP_INVALID: x" })}\n`,
-      ],
-      [
-        "an extra key",
-        `${JSON.stringify({ Error: "libreoffice_impress/t - SETUP_INVALID: x", x: 1 })}\n`,
-      ],
-      ["no domain", `${JSON.stringify({ Error: "t - SETUP_INVALID: x" })}\n`],
+      ["followed by malformed JSON", `${setupInvalid}{\n`],
+      ["no stage", record(error(""))],
+      ["whitespace-only stage", record(error(" \t"))],
+      ["unknown stage", record(error("wrong stage"))],
+      ["stage with suffix", record(error("reopened hidden pane "))],
+      ["not the Error key", JSON.stringify({ error: setupError })],
+      ["an extra key", JSON.stringify({ Error: setupError, x: 1 })],
+      ["duplicate Error", `{"Error":"other","Error":${JSON.stringify(setupError)}}`],
+      ["invalid JSON whitespace", `\u00a0${setupInvalid}`],
+      ["no domain", record(`${slidePane} - SETUP_INVALID: reopened hidden pane`)],
       ["not JSON", "SETUP_INVALID: x\n"],
-    ] as const)
-      expect(grade(null, PINNED, traj).codes, label).toEqual(["RESULT_MISSING"]);
-    expect(setupInvalidRecorded(`\n${setupInvalid}\n\n`, "t")).toBe(true);
+    ] as const) {
+      expect(grade(null, PINNED, traj, taskId), label).toMatchObject({
+        status: "ungradable",
+        upstreamScore: null,
+        codes: ["RESULT_MISSING"],
+      });
+    }
+    expect(setupInvalidRecorded(`\n${setupInvalid}\n\n`, slidePane)).toBe(true);
     // A harness problem still comes first: the setup record never masks it.
     const modified = { ...PINNED, commit: "0".repeat(40) };
     expect(grade(null, modified, setupInvalid).codes).toEqual(["HARNESS_COMMIT_MISMATCH"]);

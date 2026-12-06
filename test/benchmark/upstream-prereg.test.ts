@@ -1458,13 +1458,6 @@ describe("#1148: r1-public-prereg-v4.json", () => {
         ),
       },
     ]);
-    // Lead ruling 2026-12-06 (#682): only asset-license leaves the pending list.
-    const pendingIds = (p: Prereg) => p.leadRulingPending.map((x) => x.split(":")[0]);
-    expect(pendingIds(v3)).toContain("asset-license");
-    expect(pendingIds(v4)).toEqual(pendingIds(v3).filter((id) => id !== "asset-license"));
-    expect(v4.leadRulingPending).toEqual(
-      v3.leadRulingPending.filter((p) => !p.startsWith("asset-license:")),
-    );
     const { taskSetup, ...runner } = v4.agentRunner as Obj;
     const { failure, ...setup } = taskSetup as Obj;
     const { failure: _v3Failure, ...v3Setup } = (v3.agentRunner as Obj).taskSetup as Obj;
@@ -1476,9 +1469,11 @@ describe("#1148: r1-public-prereg-v4.json", () => {
       amendment: v3.amendment,
       rulings: v3.rulings,
       budget: v3.budget,
-      leadRulingPending: v3.leadRulingPending,
       agentRunner: { ...runner, taskSetup: { ...setup, failure: _v3Failure } },
-    }).toEqual(v3);
+    }).toEqual({
+      ...v3,
+      leadRulingPending: v3.leadRulingPending.filter((p) => !p.startsWith("asset-license:")),
+    });
     // The threshold text keeps v3's rules and adds the computable stop condition.
     for (const phrase of [
       "ungradable",
@@ -1491,6 +1486,14 @@ describe("#1148: r1-public-prereg-v4.json", () => {
       "a dated amendment records the outcome",
     ])
       expect(failure as string, phrase).toContain(phrase);
+  });
+
+  it("refuses stale v4 asset-license pending data copied from v3 (#682)", () => {
+    expect(preregProblems(v3, SUBSET.size, SAMPLE_SHA)).not.toContain(
+      "STALE_ASSET_LICENSE_PENDING",
+    );
+    const stale = { ...v4, leadRulingPending: v3.leadRulingPending };
+    expect(preregProblems(stale, SUBSET.size, SAMPLE_SHA)).toEqual(["STALE_ASSET_LICENSE_PENDING"]);
   });
 
   it("records the final budget cap: both plumbing measurements, the larger plus 50%, within budgetCap, and the launcher's constant", () => {

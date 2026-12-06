@@ -843,8 +843,10 @@ by the hook (which itself still does no file access):
   `amendment`, two appended `rulings` entries, `budget`, `agentRunner.taskSetup.failure` and
   `leadRulingPending` (asset-license removed).
   - SETUP_INVALID: the grader (`r1-grade.ts`) codes a task whose `traj.jsonl` ends with the
-    runner's `{"Error": "<domain>/<task id> - SETUP_INVALID: <stage>"}` record and that has no
-    `result.txt` as ungradable with `SETUP_INVALID`, not `RESULT_MISSING`. The analysis
+    runner's single-key `{"Error": "<domain>/<task id> - SETUP_INVALID: <stage>"}` record and that
+    has no `result.txt` as ungradable with `SETUP_INVALID`. The grader requires the registered
+    Impress slide-pane task and a stage emitted by its pinned setup. Other missing results use
+    `RESULT_MISSING`. The analysis
     (`analyzePublicR1`) lists each arm's count and task ids in `perArm`. Any SETUP_INVALID in any
     arm refuses the analysis with `SETUP_INVALID_PROTOCOL_FAILURE` until the failure is
     investigated and a dated amendment records the outcome. Such a task is never relaunched
@@ -856,9 +858,11 @@ by the hook (which itself still does no file access):
     `budgetCap` (50 steps, 1800 s) stays the outer bound. `scripts/r1-launch.ts` refuses an
     evidence launch with any other `--max-steps` (`MAX_STEPS_NOT_PREREGISTERED`) or
     `--task-timeout` (`TASK_TIMEOUT_NOT_PREREGISTERED`); `--plumbing` keeps the plumbing limits.
-    The cap changes only by a dated amendment. Evidence launches pass `--turn-timeout`
-    explicitly, at or below the 100 s task cap, and record it in the run record (lead ruling
-    2026-12-06); the launcher's refusal stays as the backstop.
+    The cap changes only by a dated amendment. A turn timeout must fit within the task cap.
+    When omitted, it is the smaller of 900 s and the task cap. The route file records the
+    selected turn timeout. The task clock starts at the first prediction and runs through
+    capture and verification. The gate process gets at most the time remaining. If capture or
+    verification reaches the deadline, the route ends the task before any decision or DONE.
   - Asset licence (lead ruling 2026-12-06, #682): the pending `asset-license` ruling is lifted.
     The dataset card states Apache-2.0, so the 115 tasks that download from
     `xlangai/ubuntu_osworld_file_cache` may run, by runtime download only, never vendored or

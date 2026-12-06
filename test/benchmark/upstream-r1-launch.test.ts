@@ -424,6 +424,7 @@ function pinnedRun(
   opts: {
     runId?: string;
     taskId?: string;
+    domain?: string;
     digests?: readonly (string | null)[];
     /** Ledger entries' schema (default: the ledger schema; undefined drops the field). */
     schema?: unknown;
@@ -450,7 +451,7 @@ function pinnedRun(
     runId,
     taskId,
     arm: "no-gate",
-    resultTxt: resultTxtPath(MODEL, "libreoffice_calc", taskId),
+    resultTxt: resultTxtPath(MODEL, opts.domain ?? "libreoffice_calc", taskId),
     harness,
     imports,
     routeSha256: sha256Hex(route),
@@ -508,9 +509,13 @@ describe("gradeR1Run grades a trial only from the stamp its launch wrote (#745)"
   it("#1148: a run directory whose traj.jsonl records SETUP_INVALID and that has no result.txt grades SETUP_INVALID; one with neither grades RESULT_MISSING; one with a result is graded as before", () => {
     const exampleDir = (r: { runDir: string; stamp: RunStamp }) =>
       dirname(join(r.runDir, RUN_RESULTS_DIR, r.stamp.resultTxt));
+    const slidePane = {
+      taskId: "ef9d12bd-bcee-4ba0-a40e-918400f43ddf",
+      domain: "libreoffice_impress",
+    };
     const setupRecord = (taskId: string) =>
-      `${JSON.stringify({ Error: `libreoffice_calc/${taskId} - SETUP_INVALID: reopened hidden pane` })}\n`;
-    const invalid = pinnedRun(tmp("r1-run-"));
+      `${JSON.stringify({ Error: `libreoffice_impress/${taskId} - SETUP_INVALID: reopened hidden pane` })}\n`;
+    const invalid = pinnedRun(tmp("r1-run-"), slidePane);
     rmSync(join(exampleDir(invalid), "result.txt"));
     writeFileSync(join(exampleDir(invalid), "traj.jsonl"), setupRecord(invalid.taskId));
     expect(gradeR1Run(invalid.runDir, expectFor(invalid))).toMatchObject({
@@ -522,7 +527,7 @@ describe("gradeR1Run grades a trial only from the stamp its launch wrote (#745)"
     const missing = pinnedRun(tmp("r1-run-"));
     rmSync(join(exampleDir(missing), "result.txt"));
     expect(gradeR1Run(missing.runDir, expectFor(missing)).codes).toEqual(["RESULT_MISSING"]);
-    const scored = pinnedRun(tmp("r1-run-"));
+    const scored = pinnedRun(tmp("r1-run-"), slidePane);
     writeFileSync(join(exampleDir(scored), "traj.jsonl"), setupRecord(scored.taskId));
     expect(gradeR1Run(scored.runDir, expectFor(scored))).toMatchObject({
       status: "pass",
