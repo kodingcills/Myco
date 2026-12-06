@@ -801,9 +801,9 @@ by the hook (which itself still does no file access):
   by `scripts/upstream-prereg-hash.ts`) is
   `4de2055eb99792d60958863a0e6d18c079b6041ea57ddc54716bc49ff0245b46`.
 - The current draft is [docs/benchmark/upstream/r1-public-prereg-v3.json](r1-public-prereg-v3.json)
-  (#1142). It records the fixed LibreOffice process-state request from #1140.
+  (#1142). It records the fixed LibreOffice process-state and thread-count request from #1143.
   Its canonical SHA-256 is
-  `fac7b7335b8c36647a4afd81ecc64a287739b8ba159e332075ea77e3fbd66cea`.
+  `27a98791a70a11c7a7cd916f7fabbd116597487cdb797417c0f9841f56e7d50c`.
   Both earlier records are preserved under the pre-registration revision rule.
 - `wrap_agent` binds it to this one trial (task id, run id) with the evidence root taken from
   this trial's own gate command: its one `--evidence-root <absolute dir>`, after `{taskId}` and
