@@ -53,6 +53,24 @@ export const PARITY_REFERENCE_HYPERVISOR = "UTM (QEMU with HVF)";
  * (utm_reference_provider.py with MYCO_REFERENCE_HYPERVISOR=qemu). v1 to v3 keep UTM.
  */
 export const PARITY_REFERENCE_HYPERVISOR_V4 = "QEMU with HVF (plain qemu-system-aarch64, no UTM)";
+/** The reference provider mode (MYCO_REFERENCE_HYPERVISOR) each registered hypervisor names. */
+export const PARITY_REFERENCE_MODES: Readonly<Record<string, "utm" | "qemu">> = {
+  [PARITY_REFERENCE_HYPERVISOR]: "utm",
+  [PARITY_REFERENCE_HYPERVISOR_V4]: "qemu",
+};
+
+/**
+ * The provider mode a pre-registration registers for the parity reference (round 2 of #1164,
+ * B1), or null when its `parity.reference.hypervisor` names none. `assessParity` takes it, so
+ * reference records are checked against the record, never against a default.
+ */
+export function parityReferenceMode(prereg: unknown): "utm" | "qemu" | null {
+  const parity = (prereg as { parity?: { reference?: { hypervisor?: unknown } } } | null)?.parity;
+  const text = parity?.reference?.hypervisor;
+  return typeof text === "string" && Object.hasOwn(PARITY_REFERENCE_MODES, text)
+    ? (PARITY_REFERENCE_MODES[text] ?? null)
+    : null;
+}
 /**
  * The lead rulings the record must cite, by time (#700 13:55Z; #741 14:05Z, 14:37Z, 15:21Z,
  * 15:26Z, 18:11Z; the 2026-11-29 00:19Z exception round; and the lead's decision on #741 labelled

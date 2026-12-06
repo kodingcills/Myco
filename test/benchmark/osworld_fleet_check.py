@@ -31,6 +31,17 @@ FLEET_DIR, WORK = sys.argv[1], sys.argv[2]
 OSWORLD = sys.argv[3] if len(sys.argv) > 3 and sys.argv[3] else None
 PNG = b"\x89PNG\r\n\x1a\n" + b"\0" * 16
 TREE = '<desktop-frame xmlns:st="uri:deskat:state.at-spi.gnome.org"><application name="soffice"/></desktop-frame>'
+# The reference guest mid-boot, as recorded on 2026-12-06 after revert (17:32:15Z): a flat
+# 6,539-byte PNG (here: the magic plus padding to that size) and an empty desktop-frame.
+BOOTING_PNG = PNG + b"\0" * (6539 - len(PNG))
+BOOTING_TREE = ('<desktop-frame xmlns:st="https://accessibility.ubuntu.example.org/ns/state" '
+                'xmlns:attr="https://accessibility.ubuntu.example.org/ns/attributes"/>')
+# A settled GNOME session: a drawn-desktop-sized PNG and gnome-shell in the tree.
+SETTLED_PNG = PNG + b"\1" * 1351969
+SETTLED_TREE = ('<desktop-frame xmlns:st="uri:deskat:state.at-spi.gnome.org">'
+                '<application name="gsd-color"/><application name="gnome-shell"/></desktop-frame>')
+# First boot at desktop_ready: gnome-shell already in the tree, screen still black.
+BLACK_WITH_SHELL = (BOOTING_PNG, SETTLED_TREE)
 
 if OSWORLD:
     sys.path.insert(0, OSWORLD)
@@ -76,7 +87,14 @@ class Controller(http.server.BaseHTTPRequestHandler):
         if self.path == "/screenshot":
             if mode == "noScreenshot":
                 return self._send(500, b"")
+            if mode == "booting":
+                return self._send(200, BOOTING_PNG, "image/png")
+            if mode == "settled":
+                return self._send(200, SETTLED_PNG, "image/png")
             return self._send(200, PNG, "image/png")
+        if self.path == "/accessibility" and mode in ("booting", "settled"):
+            tree = BOOTING_TREE if mode == "booting" else SETTLED_TREE
+            return self._send(200, json.dumps({"AT": tree}).encode())
         if self.path == "/accessibility":
             if mode == "noA11y":  # pyatspi cannot reach the AT-SPI registry: Flask's 500
                 return self._send(500, b"<html>Internal Server Error</html>", "text/html")
@@ -114,7 +132,8 @@ def serve(mode):
     return srv
 
 
-MODES = ["healthy", "noA11y", "a11yNotTree", "noPyautogui", "noXlib", "wrongSize", "noScreenshot"]
+MODES = ["healthy", "noA11y", "a11yNotTree", "noPyautogui", "noXlib", "wrongSize", "noScreenshot",
+         "booting", "settled"]
 servers = {m: serve(m) for m in MODES}
 
 
@@ -174,7 +193,7 @@ report = {"constants": {"provider": fleet.PROVIDER_NAME, "ref": ref.PROVIDER_NAM
                         "guestPorts": list(fleet.GUEST_PORTS), "probe": fleet.PYAUTOGUI_PROBE,
                         "screen": list(fleet.SCREEN_SIZE)}}
 report["ready"] = {m: fleet.desktop_ready("http://127.0.0.1:%d" % s.server_address[1])
-                   for m, s in servers.items()}
+                   for m, s in servers.items() if m not in ("booting", "settled")}
 report["readyUnreachable"] = fleet.desktop_ready("http://127.0.0.1:9")
 report["executeSent"] = [b for (meth, path, b) in servers["healthy"].seen if path == "/execute"][0]
 report["start"] = {m: fleet_start(m) for m in ("healthy", "noA11y", "noPyautogui", "noXlib")}
@@ -245,7 +264,7 @@ rp = ref.UtmReferenceProvider(utmctl=lambda a: utm_calls.append(list(a)) or "",
 rp.start_emulator("OSWorld Ubuntu arm", True, "Ubuntu")
 report["utm"] = {"ip": rp.get_ip_address("OSWorld Ubuntu arm")}
 rp.revert_to_snapshot("OSWorld Ubuntu arm", "init_state")
-report["utm"]["calls"] = utm_calls
+report["utm"]["calls"] = list(utm_calls)
 os.environ[ref.ENDPOINT_ENV] = "10.0.0.5:5000:9222:8006:8080"
 try:
     rp.get_ip_address("OSWorld Ubuntu arm")
@@ -294,44 +313,63 @@ Q_ENV = {ref.HYPERVISOR_ENV: "qemu", ref.IMAGE_ENV: Q_IMAGE, ref.QEMU_ENV: Q_BIN
 
 
 class FakeProcs:
-    """A fake process table: launch writes the pidfile and an overlay file, as QEMU would."""
+    """A fake process table. Launch adds the QEMU (its command line exactly as ps prints it),
+    writes the pidfile and an overlay file, as QEMU would; ``others`` are unrelated processes."""
 
-    def __init__(self, pid=4242, command=None):
+    def __init__(self, pid=4242, others=None, write_pidfile=True, launch_error=None):
         self.pid = pid
-        self.command = command
-        self.live = set()
+        self.table = dict(others or {})
         self.launches = []
         self.kills = []
         self.tmp_files = []
+        self.write_pidfile = write_pidfile
+        self.launch_error = launch_error
 
     def launch(self, argv, env):
         self.launches.append({"argv": list(argv), "tmpdir": env.get("TMPDIR")})
-        pidfile = argv[argv.index("-pidfile") + 1]
-        with open(pidfile, "w", encoding="ascii") as f:
-            f.write("%d\n" % self.pid)
+        self.table[self.pid] = " ".join(argv)
+        if self.write_pidfile:
+            with open(argv[argv.index("-pidfile") + 1], "w", encoding="ascii") as f:
+                f.write("%d\n" % self.pid)
         overlay = os.path.join(env["TMPDIR"], "vl.overlay")
         with open(overlay, "wb") as f:
             f.write(b"guest writes")
         self.tmp_files.append(overlay)
-        self.live.add(self.pid)
+        if self.launch_error:
+            raise ref.ReferenceError(self.launch_error)
 
-    def command_of(self, pid):
-        if self.command is not None:
-            return self.command
-        return "%s -name %s -accel hvf" % (Q_BIN, ref.QEMU_NAME)
+    def ps_list(self):
+        return sorted(self.table.items())
 
     def kill(self, pid, sig):
         self.kills.append([pid, int(sig)])
-        self.live.discard(pid)
+        self.table.pop(pid, None)
 
     def alive(self, pid):
-        return pid in self.live
+        return pid in self.table
 
 
-def qemu_provider(procs, **kw):
-    return ref.UtmReferenceProvider(launch=procs.launch, command_of=procs.command_of,
-                                    kill=procs.kill, alive=procs.alive, sleep=lambda s: None,
-                                    ready_timeout=0, **kw)
+class FakeClock:
+    """Time moves only when the provider sleeps, so a bounded wait is counted in polls."""
+
+    def __init__(self):
+        self.t = 0.0
+        self.sleeps = []
+
+    def __call__(self):
+        return self.t
+
+    def sleep(self, s):
+        self.sleeps.append(s)
+        self.t += s
+
+
+def qemu_provider(procs, clock=None, **kw):
+    clock = clock or FakeClock()
+    kw.setdefault("settle_timeout", 10)
+    return ref.UtmReferenceProvider(launch=procs.launch, ps_list=procs.ps_list,
+                                    kill=procs.kill, alive=procs.alive, sleep=clock.sleep,
+                                    clock=clock, ready_timeout=0, **kw)
 
 
 def with_env(env, fn):
@@ -344,9 +382,9 @@ def with_env(env, fn):
         os.environ.update(saved)
 
 
-def qemu_start(env, path=Q_IMAGE, procs=None):
+def qemu_start(env, path=Q_IMAGE, procs=None, **kw):
     procs = procs or FakeProcs()
-    qp = qemu_provider(procs)
+    qp = qemu_provider(procs, **kw)
 
     def go():
         try:
@@ -357,13 +395,13 @@ def qemu_start(env, path=Q_IMAGE, procs=None):
     return with_env(env, go), procs, qp
 
 
-healthy_port = servers["healthy"].server_address[1]
+healthy_port = servers["settled"].server_address[1]
 ENDPOINT_OK = "127.0.0.1:%d:19222:18006:18080" % healthy_port
 qr = {"refused": {}}
-seen_before = len(servers["healthy"].seen)
+seen_before = len(servers["settled"].seen)
 err, procs, qp = qemu_start(dict(Q_ENV, **{ref.ENDPOINT_ENV: ENDPOINT_OK}))
 qr["start"] = {"error": err, "launches": procs.launches,
-               "probed": [list(s[:2]) for s in servers["healthy"].seen[seen_before:]],
+               "probed": [list(s[:2]) for s in servers["settled"].seen[seen_before:]],
                "pidfileAfterStart": os.path.isfile(os.path.join(Q_RUN, "disposable", "qemu.pid")),
                "overlayAfterStart": all(os.path.isfile(p) for p in procs.tmp_files)}
 qr["ip"] = with_env(dict(Q_ENV, **{ref.ENDPOINT_ENV: ENDPOINT_OK}), lambda: qp.get_ip_address(Q_IMAGE))
@@ -377,12 +415,104 @@ with_env(Q_ENV, lambda: qp2.stop_emulator(Q_IMAGE))
 qr["stop"] = {"error": err2, "kills": procs2.kills,
               "disposableLeft": os.path.exists(os.path.join(Q_RUN, "disposable")),
               "serialLogDir": os.path.isdir(Q_RUN)}
-# The pidfile names a live process that is not this QEMU (a reused pid): never signalled.
-err3, procs3, qp3 = qemu_start(dict(Q_ENV, **{ref.ENDPOINT_ENV: ENDPOINT_OK}),
-                               procs=FakeProcs(pid=777, command="/usr/bin/some-other-daemon --x"))
+# Only exactly this run's QEMU is signalled (N3). The pidfile is overwritten with a live foreign
+# pid (a reused pid); lookalikes hold the name and "qemu-system" but are not this command line.
+PIDFILE_PATH = os.path.join(Q_RUN, "disposable", "qemu.pid")
+lookalikes = {
+    777: "/usr/bin/some-other-daemon --x",
+    778: "vim /x/qemu-system-notes myco-parity-reference.md",
+    779: "%s -name %s -accel hvf -pidfile /elsewhere/qemu.pid" % (Q_BIN, ref.QEMU_NAME),
+    780: "/usr/local/bin/qemu-system-aarch64 -name %s -pidfile %s" % (ref.QEMU_NAME, PIDFILE_PATH),
+    781: "%s -name other-vm -pidfile %s" % (Q_BIN, PIDFILE_PATH),
+}
+procs3 = FakeProcs(others=lookalikes)
+err3, procs3, qp3 = qemu_start(dict(Q_ENV, **{ref.ENDPOINT_ENV: ENDPOINT_OK}), procs=procs3)
+with open(PIDFILE_PATH, "w", encoding="ascii") as f:
+    f.write("777\n")
 with_env(Q_ENV, lambda: qp3.stop_emulator(Q_IMAGE))
-qr["stopForeign"] = {"error": err3, "kills": procs3.kills,
+qr["stopForeign"] = {"error": err3, "kills": procs3.kills, "left": sorted(procs3.table),
                      "disposableLeft": os.path.exists(os.path.join(Q_RUN, "disposable"))}
+# A QEMU that ignores SIGTERM is killed after the stop wait.
+
+
+class StubbornProcs(FakeProcs):
+    def kill(self, pid, sig):
+        self.kills.append([pid, int(sig)])
+        if int(sig) == 9:
+            self.table.pop(pid, None)
+
+
+procs_s = StubbornProcs()
+err_s, procs_s, qp_s = qemu_start(dict(Q_ENV, **{ref.ENDPOINT_ENV: ENDPOINT_OK}), procs=procs_s)
+with_env(Q_ENV, lambda: qp_s.stop_emulator(Q_IMAGE))
+qr["stopStubborn"] = {"error": err_s, "kills": procs_s.kills, "left": sorted(procs_s.table)}
+# N4: a launch that fails after QEMU forked and before the pidfile exists leaves no orphan.
+procs_o = FakeProcs(write_pidfile=False, launch_error="QEMU_START_FAILED")
+err_o, procs_o, _ = qemu_start(dict(Q_ENV, **{ref.ENDPOINT_ENV: ENDPOINT_OK}), procs=procs_o)
+qr["orphan"] = {"error": err_o, "kills": procs_o.kills, "left": sorted(procs_o.table),
+                "disposableLeft": os.path.exists(os.path.join(Q_RUN, "disposable"))}
+# B2: the recorded mid-boot state (flat 6,539-byte PNG, empty desktop-frame) passes
+# desktop_ready but never settles: the provider keeps polling, then refuses and stops.
+booting = "127.0.0.1:%d:19222:18006:18080" % servers["booting"].server_address[1]
+clock_b = FakeClock()
+seen_b = len(servers["booting"].seen)
+err_b, procs_b, _ = qemu_start(dict(Q_ENV, **{ref.ENDPOINT_ENV: booting}), clock=clock_b)
+qr["booting"] = {"error": err_b, "kills": procs_b.kills,
+                 "screenshots": sum(1 for s in servers["booting"].seen[seen_b:] if s[1] == "/screenshot"),
+                 "settleSleeps": [s for s in clock_b.sleeps if s == ref.SETTLE_POLL_S],
+                 "disposableLeft": os.path.exists(os.path.join(Q_RUN, "disposable")),
+                 "readyProbe": fleet.desktop_ready("http://" + booting.split(":")[0] + ":"
+                                                   + booting.split(":")[1])}
+
+
+def scripted_http(states):
+    """A fake controller whose screen and tree move through ``states`` (one per screenshot)."""
+    calls = {"shots": 0}
+
+    def http(method, url, body=None, timeout=10.0):
+        i = min(calls["shots"], len(states) - 1)
+        png, tree = states[i]
+        if url.endswith("/screenshot"):
+            calls["shots"] += 1
+            return 200, png
+        if url.endswith("/accessibility"):
+            return 200, json.dumps({"AT": tree}).encode()
+        return 200, json.dumps({"status": "success", "returncode": 0, "error": "",
+                                "output": "MYCO_PYAUTOGUI_OK 1920x1080\n"}).encode()
+    http.calls = calls
+    return http
+
+
+def scripted_start(states, timeout=60):
+    http = scripted_http(states)
+    procs_x = FakeProcs()
+    err_x, _, _ = qemu_start(dict(Q_ENV, **{ref.ENDPOINT_ENV: ENDPOINT_OK}), procs=procs_x,
+                             http=http, settle_timeout=timeout)
+    return {"error": err_x, "screenshots": http.calls["shots"], "kills": procs_x.kills}
+
+
+BOOT = (BOOTING_PNG, BOOTING_TREE)
+SETTLED = (SETTLED_PNG, SETTLED_TREE)
+qr["settle"] = {
+    # First boot at desktop_ready: gnome-shell in the tree, screen still black.
+    "blackWithShell": scripted_start([BLACK_WITH_SHELL], timeout=10),
+    # Drawn screen without gnome-shell in the tree.
+    "drawnNoShell": scripted_start([(SETTLED_PNG, BOOTING_TREE)], timeout=10),
+    # Boots for 5 screenshots (1 for desktop_ready, 4 settle polls), then settles: 3 more.
+    "settlesLater": scripted_start([BOOT] * 5 + [SETTLED]),
+    # One settled poll between booting ones does not count: the streak restarts.
+    "flicker": scripted_start([BOOT, SETTLED, SETTLED, BOOT, SETTLED, SETTLED, SETTLED]),
+    "readyAtOnce": scripted_start([SETTLED]),
+}
+# The UTM path is unchanged: it returns on the same mid-boot guest (no settle wait there).
+os.environ[ref.ENDPOINT_ENV] = booting
+utm_calls.clear()
+try:
+    rp.start_emulator("OSWorld Ubuntu arm", True, "Ubuntu")
+    qr["utmOnBooting"] = {"error": None, "calls": list(utm_calls)}
+except ref.ReferenceError as exc:
+    qr["utmOnBooting"] = {"error": str(exc), "calls": list(utm_calls)}
+del os.environ[ref.ENDPOINT_ENV]
 # A guest without the accessibility tree: refused after the wait, stopped and discarded.
 noa11y = "127.0.0.1:%d:19222:18006:18080" % servers["noA11y"].server_address[1]
 err4, procs4, _ = qemu_start(dict(Q_ENV, **{ref.ENDPOINT_ENV: noa11y}))
@@ -400,6 +530,12 @@ refusals = {
     "portRepeated": (dict(Q_ENV, **{ref.ENDPOINT_ENV: "127.0.0.1:15000:15000:18006:18080"}), Q_IMAGE),
     "allInterfaces": (dict(Q_ENV, **{ref.ENDPOINT_ENV: "0.0.0.0:15000:19222:18006:18080"}), Q_IMAGE),
     "runDirRelative": (dict(Q_ENV, **{ref.ENDPOINT_ENV: ENDPOINT_OK, ref.RUN_DIR_ENV: "run"}), Q_IMAGE),
+    # N5: the run folder never is, sits inside or holds the image's folder.
+    "runDirIsImageDir": (dict(Q_ENV, **{ref.ENDPOINT_ENV: ENDPOINT_OK,
+                                        ref.RUN_DIR_ENV: os.path.join(qd, "image")}), Q_IMAGE),
+    "runDirInImageDir": (dict(Q_ENV, **{ref.ENDPOINT_ENV: ENDPOINT_OK,
+                                        ref.RUN_DIR_ENV: os.path.join(qd, "image", "run")}), Q_IMAGE),
+    "runDirHoldsImage": (dict(Q_ENV, **{ref.ENDPOINT_ENV: ENDPOINT_OK, ref.RUN_DIR_ENV: qd}), Q_IMAGE),
 }
 for name, (env, path) in refusals.items():
     e, p, _ = qemu_start(env, path=path)
@@ -492,10 +628,15 @@ class FakeEnv:
         FakeEnv.log.append(("close", self.task))
 
 
+QEMU_HV = {"mode": "qemu", "qemuVersion": "QEMU emulator version 11.1.3",
+           "imageDescriptorSha256": "d" * 64}
+
+
 def run_env(env_name, **kw):
     return parity.records_for(sample, osw, env_name, lambda: FakeEnv(**kw), "synthetic-host",
                               "sha256:" + "a" * 64 if env_name == "fleet" else None,
-                              parity.OSWORLD_COMMIT, now=lambda: "2026-11-27T00:00:00Z")
+                              parity.OSWORLD_COMMIT, now=lambda: "2026-11-27T00:00:00Z",
+                              hypervisor=QEMU_HV if env_name == "reference" else None)
 
 
 report["parity"] = {
@@ -634,12 +775,13 @@ except parity.ParityError as exc:
     report["parity"]["taskChanged"] = str(exc)
 
 
-def main_err(argv, env=None):
+def main_err(argv, env=None, version_of=lambda b: "QEMU emulator version 11.1.3"):
     saved = dict(os.environ)
     os.environ.pop("MYCO_FLEET_IMAGE", None)
+    os.environ.pop(parity.HYPERVISOR_ENV, None)
     os.environ.update(env or {})
     try:
-        parity.main(argv, make_env_for=lambda o, p: (lambda: FakeEnv()))
+        parity.main(argv, make_env_for=lambda o, p: (lambda: FakeEnv()), version_of=version_of)
         return "OK"
     except parity.ParityError as exc:
         return str(exc)
@@ -659,6 +801,71 @@ report["parityMain"] = {
                             "--out", os.path.join(WORK, "main.jsonl"), "--host-label", " ",
                             "--env", "fleet"], {"MYCO_FLEET_IMAGE": DIGEST_REF}),
 }
+
+# B1 (round 2): the reference runs only in the mode the current pre-registration registers
+# (v4: qemu), and every reference record names it.
+APPROVED = "https://github.com/kodingcills/Myco/pull/1164#issuecomment-1"
+ref_out = os.path.join(WORK, "main-reference.jsonl")
+ref_args = ["--osworld", osw, "--sample", os.path.join(WORK, "sample.json"), "--out", ref_out,
+            "--host-label", "synthetic-host", "--env", "reference", "--reference-approved", APPROVED,
+            "--task", "writer-b"]  # calc-a's task file was changed above on purpose
+QEMU_RUN_ENV = {parity.HYPERVISOR_ENV: "qemu", parity.IMAGE_ENV: Q_IMAGE}
+report["parityMain"]["referenceModeUnset"] = main_err(ref_args)
+report["parityMain"]["referenceModeUtm"] = main_err(ref_args, {parity.HYPERVISOR_ENV: "utm"})
+report["parityMain"]["referenceQemuNoImage"] = main_err(ref_args, {parity.HYPERVISOR_ENV: "qemu"})
+report["parityMain"]["referenceQemuNoVersion"] = main_err(ref_args, QEMU_RUN_ENV,
+                                                          version_of=lambda b: None)
+wrote_before = os.path.exists(ref_out)
+report["parityMain"]["referenceQemu"] = main_err(ref_args, QEMU_RUN_ENV)
+ref_records = []
+if os.path.exists(ref_out):
+    with open(ref_out, encoding="utf-8") as f:
+        ref_records = [json.loads(line) for line in f if line.strip()]
+with open(Q_IMAGE, "rb") as f:
+    q_image_sha = hashlib.sha256(f.read()).hexdigest()
+
+
+def fake_repo(prereg_ts, prereg_json):
+    root = os.path.join(WORK, "fake-repo-%d" % len(os.listdir(WORK)))
+    os.makedirs(os.path.join(root, "src/benchmark/upstream"))
+    os.makedirs(os.path.join(root, "docs"))
+    with open(os.path.join(root, "src/benchmark/upstream/prereg.ts"), "w", encoding="utf-8") as f:
+        f.write(prereg_ts)
+    if prereg_json is not None:
+        with open(os.path.join(root, "docs/p.json"), "w", encoding="utf-8") as f:
+            json.dump(prereg_json, f)
+    return root
+
+
+def registered(root=None):
+    try:
+        return parity.registered_reference_mode(root) if root else parity.registered_reference_mode()
+    except parity.ParityError as exc:
+        return "ERR:" + str(exc)
+
+
+POINTER = 'x\nexport const R1_CURRENT_PREREG = "docs/p.json";\ny\n'
+report["parityHypervisor"] = {
+    "noRecordWritten": wrote_before,
+    "referenceRecords": len(ref_records),
+    "hypervisors": sorted({json.dumps(r.get("hypervisor"), sort_keys=True, separators=(",", ":"))
+                           for r in ref_records}),
+    "imageSha": q_image_sha,
+    "registeredHere": registered(),
+    "registeredUtm": registered(fake_repo(POINTER, {"parity": {"reference": {"hypervisor": "UTM (QEMU with HVF)"}}})),
+    "registeredOther": registered(fake_repo(POINTER, {"parity": {"reference": {"hypervisor": "VMware Fusion"}}})),
+    "registeredNoPointer": registered(fake_repo("nothing here\n", None)),
+    "registeredNoFile": registered(fake_repo(POINTER, None)),
+    "modes": parity.HYPERVISOR_MODES,
+    "envNames": [parity.HYPERVISOR_ENV == ref.HYPERVISOR_ENV, parity.IMAGE_ENV == ref.IMAGE_ENV,
+                 parity.QEMU_ENV == ref.QEMU_ENV, parity.QEMU_BINARY == ref.QEMU_BINARY],
+}
+try:
+    parity.records_for(sample, osw, "reference", lambda: FakeEnv(), "synthetic-host", None,
+                       parity.OSWORLD_COMMIT)
+    report["parityHypervisor"]["unrecorded"] = None
+except parity.ParityError as exc:
+    report["parityHypervisor"]["unrecorded"] = str(exc)
 
 for s in servers.values():
     s.shutdown()

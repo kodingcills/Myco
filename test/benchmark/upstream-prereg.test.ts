@@ -38,6 +38,7 @@ import {
   type PublicR1Context,
   type PublicR1Prereg,
   type PublicR1Row,
+  parityReferenceMode,
   preregProblems,
   preregSha256,
   R1_ARMS,
@@ -96,11 +97,24 @@ function parityRecords(over: Partial<ParityRecord> = {}): ParityRecord[] {
           sampleSha256: SAMPLE_SHA,
           hostLabel: "synthetic-host",
           stamp: pinnedStamp(env === "fleet" ? "myco-fleet" : "utm-reference"),
+          ...(env === "reference"
+            ? {
+                hypervisor: {
+                  mode: "qemu",
+                  qemuVersion: "QEMU emulator version 11.1.3",
+                  imageDescriptorSha256: "d".repeat(64),
+                },
+              }
+            : {}),
           ...over,
         });
   return out;
 }
-const PASSED: ParityAssessment = assessParity(SAMPLE, SUBSET, parityRecords());
+/** The reference mode the current pre-registration registers (B1 of #1164 round 2). */
+const REFERENCE_MODE = parityReferenceMode(
+  JSON.parse(readFileSync(join(ROOT, R1_CURRENT_PREREG), "utf8")),
+);
+const PASSED: ParityAssessment = assessParity(SAMPLE, SUBSET, parityRecords(), REFERENCE_MODE);
 
 /** The image digest the hypothetical ruled copy pre-registers, and synthetic rows carry. */
 const REGISTERED_DIGEST = `sha256:${"b".repeat(64)}`;
@@ -785,6 +799,7 @@ describe("the public-R1 analysis refuses 'shown' while anything is pending", () 
       SAMPLE,
       SUBSET,
       parityRecords().map((r, i) => (i === 0 ? { ...r, score: 0 } : r)),
+      REFERENCE_MODE,
     );
     expect(gap.passed).toBe(false);
     expect(analyze(ruled(), allRows(), gap).reasons).toEqual(["PARITY_NOT_PASSED"]);
@@ -1431,7 +1446,7 @@ describe("#1148: r1-public-prereg-v4.json", () => {
     );
   });
 
-  it("supersedes v3 and differs from it only in version, supersedes, amendment, three appended rulings, budget, the SETUP_INVALID threshold text, gateOracle, leadRulingPending (only parity-reference-run left) and parity.reference's hypervisor (plain QEMU, 17:10Z)", () => {
+  it("supersedes v3 and differs from it only in version, supersedes, amendment, three appended rulings, budget, the SETUP_INVALID threshold text, gateOracle, leadRulingPending (only parity-reference-run left, naming plain QEMU), parity.reference's hypervisor (plain QEMU, 17:10Z) and parity.status; a fourth appended ruling records 17:10Z", () => {
     expect(preregProblems(v4, SUBSET.size, SAMPLE_SHA)).toEqual([]);
     expect(v4.version).toBe(4);
     expect(v4.supersedes).toEqual({ path: v3Path, canonicalSha256: preregSha256(v3) });
@@ -1467,12 +1482,24 @@ describe("#1148: r1-public-prereg-v4.json", () => {
           /n = 117 tasks x 1 trial approved[\s\S]*exactly 1\.0 is a pass[\s\S]*persisted-state oracles per task family[\s\S]*parity reference run stays held/,
         ),
       },
+      {
+        at: "2026-12-06",
+        ref: "https://github.com/kodingcills/Myco/pull/1164",
+        summary: expect.stringMatching(
+          /^Lead ruling 2026-12-06 17:10Z: the parity reference boots OSWorld's unmodified guest image in plain QEMU with HVF instead of UTM, because utmctl cannot run[\s\S]*deviation is recorded in parity\.reference/,
+        ),
+      },
     ]);
     // Lead rulings 2026-12-06 (#1148): only the parity reference run stays pending, with its
     // dependency stated; the gate oracle family is ruled, no longer PENDING.
     expect(v4.leadRulingPending.map((p) => p.split(":")[0])).toEqual(["parity-reference-run"]);
     expect(v4.leadRulingPending[0]).toContain("blocks every live evidence run");
     expect(v4.leadRulingPending[0]).toContain("PARITY_NOT_PASSED");
+    // #1164 round 2: the pending item names plain QEMU; otherwise it is v3's text.
+    expect(v4.leadRulingPending[0]).toContain(
+      "(OSWorld's Ubuntu-arm.zip in plain QEMU with HVF, lead ruling 2026-12-06 17:10Z; UTM before it)",
+    );
+    expect(v4.leadRulingPending[0]).not.toContain("in UTM)");
     expect(String(v4.gateOracle)).not.toMatch(/^PENDING/);
     for (const phrase of ["Persisted-state oracles per task family", "uncertain (fail-closed)"])
       expect(String(v4.gateOracle)).toContain(phrase);
@@ -1490,7 +1517,11 @@ describe("#1148: r1-public-prereg-v4.json", () => {
     const { hypervisor, deviation, hypervisorNote, ...v4RefRest } = v4Parity.reference as Obj;
     const { hypervisor: _v3Hyp, deviation: _v3Dev, ...v3RefRest } = v3Ref;
     expect(v4RefRest).toEqual(v3RefRest);
-    expect({ ...v4Parity, reference: v3Ref }).toEqual(v3Parity);
+    expect({ ...v4Parity, reference: v3Ref, status: v3Parity.status }).toEqual(v3Parity);
+    expect(v4Parity.status as string).toMatch(
+      /^Not run\. The reference image Ubuntu-arm\.zip is downloaded \(xlangai\/ubuntu_osworld revision a5d9c3eaae98eebf6e3a0beb84e7e47cf72ae133, sha256 c9cb23c14be6f21c1ec4edb138d8c34486f1213c948f8d2683eef57116b89cc9 verified\)[\s\S]*The parity reference run itself has not happened\.$/,
+    );
+    expect(v4Parity.status as string).not.toContain("nothing is downloaded");
     expect(_v3Hyp).toBe(PARITY_REFERENCE_HYPERVISOR);
     expect(hypervisor).toBe(PARITY_REFERENCE_HYPERVISOR_V4);
     for (const phrase of [
@@ -1501,6 +1532,11 @@ describe("#1148: r1-public-prereg-v4.json", () => {
       "snapshot=on",
       "127.0.0.1",
       "MYCO_REFERENCE_HYPERVISOR=qemu",
+      "HD Audio sound card",
+      "DESKTOP_NOT_SETTLED",
+      "gnome-shell",
+      "65,536 bytes",
+      "the fleet and UTM paths are unchanged",
     ])
       expect(deviation as string, phrase).toContain(phrase);
     expect(hypervisorNote as string).toMatch(

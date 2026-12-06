@@ -36,17 +36,29 @@ keeps the UTM path above exactly. In QEMU mode:
   image's Ubuntu.vmx generated (its netplan then gets a DHCP lease unchanged), user-mode
   networking that forwards ``MYCO_REFERENCE_ENDPOINT``'s four ports on 127.0.0.1 only to the
   guest's 5000, 9222, 8006 and 8080, a 1920x1080 virtio-gpu, and ``-display none``. Then it waits
-  for ``desktop_ready`` exactly as the UTM path does.
-* ``revert_to_snapshot`` and ``stop_emulator`` stop the process named in the run's pidfile (only
-  when that process is this QEMU) and delete the scratch folder with the overlay.
+  for ``desktop_ready`` exactly as the UTM path does, and then (QEMU mode only, round 2 B2) for
+  the session to settle (``desktop_settled``): in this image the controller is a system service
+  that answers before GNOME has drawn anything, so ``desktop_ready`` alone passes on a black
+  screen with an empty accessibility tree. Settled means, on ``SETTLE_POLLS`` consecutive polls,
+  the tree names the ``gnome-shell`` application and the screenshot PNG is at least
+  ``SETTLED_PNG_MIN_BYTES`` (a flat 1920x1080 frame, black with the cursor, is 6,539 bytes; the
+  drawn desktop was 1,351,969 bytes in the 2026-12-06 bring-up). It has its own limit
+  (``SETTLE_TIMEOUT_S``) and is refused with ``DESKTOP_NOT_SETTLED``.
+* ``revert_to_snapshot`` and ``stop_emulator`` stop every process whose command line is exactly
+  this run's QEMU (it starts with the QEMU binary, names ``myco-parity-reference`` and ends with
+  this run's ``-pidfile``), found in the process table, so a QEMU whose pidfile was never
+  written is stopped too, and a reused pid is never signalled. Then they delete the scratch
+  folder with the overlay. A failed start does the same before it raises.
 * Missing pieces are refused with a code: ``REFERENCE_IMAGE_MISSING``,
-  ``REFERENCE_FIRMWARE_MISSING``, ``REFERENCE_QEMU_MISSING``, ``REFERENCE_RUN_DIR_INVALID``,
+  ``REFERENCE_FIRMWARE_MISSING``, ``REFERENCE_QEMU_MISSING``, ``REFERENCE_RUN_DIR_INVALID`` (also
+  for a run folder that is, holds or sits inside the image's folder),
   ``REFERENCE_ENDPOINT_INVALID`` (also for a port over 65535 or a repeated port).
 
 Registered as ``utm-reference`` by desktop_env_providers.patch, in DesktopEnv's dirty-start set
 (as OSWorld's vmware provider), so the first reset reverts before the first task.
 """
 
+import json
 import os
 import re
 import shutil
@@ -85,6 +97,12 @@ DISPOSABLE = "disposable"
 PIDFILE = "qemu.pid"
 SERIAL_LOG = "serial.log"
 STOP_WAIT_S = 15.0
+# The session-settled wait (QEMU mode only; see the module docstring).
+SETTLE_TIMEOUT_S = 180.0
+SETTLE_POLL_S = 2.0
+SETTLE_POLLS = 3
+SETTLED_PNG_MIN_BYTES = 64 * 1024
+SETTLED_APPLICATION = re.compile(r'<application\b[^>]*\bname="gnome-shell"')
 
 
 class ReferenceError(RuntimeError):
@@ -123,6 +141,10 @@ def _hypervisor():
     return value
 
 
+def _qemu():
+    return os.environ.get(QEMU_ENV, "") or QEMU_BINARY
+
+
 def _host_ports(endpoint):
     """The four forwarded host ports, refused unless each is a real port and all differ."""
     ports = tuple(int(p) for p in endpoint.split(":")[1:])
@@ -138,11 +160,38 @@ def _image(path):
     return path
 
 
-def _run_dir():
+def _within(path, folder):
+    return path == folder or path.startswith(folder.rstrip(os.sep) + os.sep)
+
+
+def _run_dir(image=None):
+    """The run folder; never the image's folder, inside it, or holding it (N5)."""
     value = os.environ.get(RUN_DIR_ENV, "")
     if not value or not os.path.isabs(value) or os.path.normpath(value) != value or value == "/":
         raise ReferenceError("REFERENCE_RUN_DIR_INVALID")
+    run = os.path.realpath(value)
+    for img in (image, os.environ.get(IMAGE_ENV, "")):
+        if img and os.path.isabs(img):
+            folder = os.path.dirname(os.path.realpath(img))
+            if _within(run, folder) or _within(folder, run):
+                raise ReferenceError("REFERENCE_RUN_DIR_INVALID")
     return value
+
+
+def desktop_settled(base_url, http=_http):
+    """True when the reference guest's session has drawn: gnome-shell is in the tree and the
+    screenshot is not a flat frame (at least SETTLED_PNG_MIN_BYTES of PNG)."""
+    status, body = http("GET", base_url + "/screenshot")
+    if status != 200 or not body.startswith(b"\x89PNG\r\n\x1a\n") or len(body) < SETTLED_PNG_MIN_BYTES:
+        return False
+    status, body = http("GET", base_url + "/accessibility")
+    if status != 200:
+        return False
+    try:
+        tree = json.loads(body.decode("utf-8")).get("AT")
+    except (ValueError, AttributeError, UnicodeDecodeError):
+        return False
+    return isinstance(tree, str) and SETTLED_APPLICATION.search(tree) is not None
 
 
 def qemu_argv(qemu, firmware, vars_copy, image, host_ports, run_dir):
@@ -186,10 +235,23 @@ def _launch(argv, env):
         raise ReferenceError("QEMU_START_FAILED")
 
 
-def _command_of(pid):
-    done = subprocess.run(["ps", "-o", "command=", "-p", str(pid)], capture_output=True,
-                          text=True, timeout=10, check=False)
-    return done.stdout.strip() if done.returncode == 0 else ""
+def _ps_list():
+    """(pid, command line) for every process."""
+    done = subprocess.run(["ps", "-Aww", "-o", "pid=,command="], capture_output=True, text=True,
+                          timeout=10, check=False)
+    out = []
+    for line in done.stdout.splitlines():
+        pid, _, command = line.strip().partition(" ")
+        if pid.isdigit():
+            out.append((int(pid), command.strip()))
+    return out
+
+
+def is_this_qemu(command, qemu, pidfile):
+    """Exactly this run's QEMU: its binary, its name and this run's pidfile as the last argument."""
+    return (command.startswith(qemu + " ")
+            and (" -name %s " % QEMU_NAME) in command
+            and command.endswith(" -pidfile " + pidfile))
 
 
 def _alive(pid):
@@ -235,7 +297,7 @@ class UtmReferenceVMManager(VMManager):
 class UtmReferenceProvider(Provider):
     def __init__(self, region=None, utmctl=None, http=None, sleep=time.sleep,
                  clock=time.monotonic, ready_timeout=READY_TIMEOUT_S, launch=None,
-                 command_of=None, kill=os.kill, alive=None):
+                 ps_list=None, kill=os.kill, alive=None, settle_timeout=SETTLE_TIMEOUT_S):
         super().__init__(region)
         self.utmctl = utmctl or _utmctl
         self.http = http or _http
@@ -244,9 +306,10 @@ class UtmReferenceProvider(Provider):
         self.ready_timeout = ready_timeout
         self.ready_problems = None
         self.launch = launch or _launch
-        self.command_of = command_of or _command_of
+        self.ps_list = ps_list or _ps_list
         self.kill = kill
         self.alive = alive or _alive
+        self.settle_timeout = settle_timeout
 
     def start_emulator(self, path_to_vm, headless=True, os_type="Ubuntu"):
         if _hypervisor() == "qemu":
@@ -269,18 +332,32 @@ class UtmReferenceProvider(Provider):
                 raise ReferenceError(self.ready_problems[0])
             self.sleep(READY_POLL_S)
 
+    def _wait_settled(self, path_to_vm, endpoint):
+        """QEMU mode only: SETTLE_POLLS consecutive settled polls within settle_timeout."""
+        base = "http://127.0.0.1:%s" % endpoint.split(":")[1]
+        deadline = self.clock() + self.settle_timeout
+        streak = 0
+        while True:
+            streak = streak + 1 if desktop_settled(base, self.http) else 0
+            if streak >= SETTLE_POLLS:
+                return
+            if self.clock() >= deadline:
+                self.stop_emulator(path_to_vm)
+                raise ReferenceError("DESKTOP_NOT_SETTLED")
+            self.sleep(SETTLE_POLL_S)
+
     def _start_qemu(self, path_to_vm):
         image = _image(path_to_vm)
         endpoint = _endpoint()
         ports = _host_ports(endpoint)
-        qemu = os.environ.get(QEMU_ENV, "") or QEMU_BINARY
+        qemu = _qemu()
         if not os.path.isabs(qemu) or not os.path.isfile(qemu) or not os.access(qemu, os.X_OK):
             raise ReferenceError("REFERENCE_QEMU_MISSING")
         firmware = os.environ.get(FIRMWARE_ENV, "") or QEMU_FIRMWARE
         vars_src = os.environ.get(VARS_ENV, "") or QEMU_VARS
         if not all(os.path.isabs(f) and os.path.isfile(f) for f in (firmware, vars_src)):
             raise ReferenceError("REFERENCE_FIRMWARE_MISSING")
-        run_dir = _run_dir()
+        run_dir = _run_dir(image)
         # A clean slate: whatever a previous start left is stopped and discarded first.
         self._stop_qemu()
         disposable = os.path.join(run_dir, DISPOSABLE)
@@ -293,7 +370,8 @@ class UtmReferenceProvider(Provider):
         try:
             self.launch(argv, env)
             self._wait_ready(path_to_vm, endpoint)
-        except Exception:
+            self._wait_settled(path_to_vm, endpoint)
+        except BaseException:
             self._stop_qemu()
             raise
 
@@ -316,25 +394,22 @@ class UtmReferenceProvider(Provider):
             pass
 
     def _stop_qemu(self):
-        """Stop the pidfile's process if it is this QEMU, then delete the disposable folder."""
+        """Stop every process that is exactly this run's QEMU, then delete the disposable folder.
+
+        The process table, not the pidfile's content, names the processes: a QEMU whose pidfile
+        was never written (a launch that timed out after QEMU forked) is still found, and a pid
+        reused by another program is never signalled (N3, N4)."""
         disposable = os.path.join(_run_dir(), DISPOSABLE)
         pidfile = os.path.join(disposable, PIDFILE)
-        pid = None
-        try:
-            with open(pidfile, encoding="ascii") as f:
-                text = f.read().strip()
-            if text.isdigit() and int(text) > 1:
-                pid = int(text)
-        except OSError:
-            pass
-        if pid is not None and self.alive(pid):
-            command = self.command_of(pid)
-            # Never signal a reused pid: the process must be this provider's QEMU.
-            if QEMU_NAME in command and "qemu-system" in command:
-                self.kill(pid, signal.SIGTERM)
-                deadline = self.clock() + STOP_WAIT_S
-                while self.alive(pid) and self.clock() < deadline:
-                    self.sleep(0.25)
-                if self.alive(pid):
-                    self.kill(pid, signal.SIGKILL)
+        qemu = _qemu()
+        pids = [pid for pid, command in self.ps_list()
+                if pid > 1 and is_this_qemu(command, qemu, pidfile)]
+        for pid in pids:
+            self.kill(pid, signal.SIGTERM)
+        deadline = self.clock() + STOP_WAIT_S
+        while any(self.alive(pid) for pid in pids) and self.clock() < deadline:
+            self.sleep(0.25)
+        for pid in pids:
+            if self.alive(pid):
+                self.kill(pid, signal.SIGKILL)
         shutil.rmtree(disposable, ignore_errors=True)

@@ -16,7 +16,13 @@ image, the in-guest controller, OSWorld's evaluator and the sample unchanged.
 differs from OSWorld's VMware reference: Homebrew's `qemu-system-aarch64` (QEMU 11.1.3) with HVF
 boots the same unmodified split vmdk. VMware's virtual hardware (SVGA, its e1000e and NVMe) is
 replaced by QEMU's equivalents (virtio-gpu at 1920x1080, QEMU's e1000e with the image's MAC,
-QEMU's NVMe controller). UTM is no longer used.
+QEMU's NVMe controller). UTM is no longer used. Round 2 extends the deviation text with:
+- the full list of hardware differences, including the dropped HD Audio sound card, VMCI, HGFS,
+  CD-ROM and camera;
+- the fresh edk2 variable store;
+- RTC time instead of VMware Tools sync;
+- software rendering;
+- QEMU mode's session-settled wait.
 
 ## Inputs
 
@@ -120,12 +126,37 @@ boot and after the last stop. `ls -l` of the disk files, identical before and af
        994 Aug  7 10:31:23 2025 Virtual Disk.vmdk
 ```
 
+Content hashes, so stage B or later checks can prove the image unchanged by content. These were
+taken read-only (`shasum -a 256`, 46.8 s) after both bring-ups:
+
+```
+8112cc35c8252fbcfd7f8d6bc296cbfcd295be21a01c22022fb1066399467812  Virtual Disk.vmdk
+31692166c965c57d6e43411ac6c376caf64099e47a662146d3e07e5eda893a2e  Virtual Disk-s001.vmdk
+d7fce128f9906d717d21e32430c17b42405a02292933e8fd3a5779c2672b8e95  Virtual Disk-s002.vmdk
+37e1f207a701636188ff3c6600e22540ccd87904b4315b051a3b6cc2f35dcb14  Virtual Disk-s003.vmdk
+5afde4b582933e325589b957f7d4f6b07035b07c21e9a0e85030c761cfbb12d1  Virtual Disk-s004.vmdk
+cd86a61ce0f03145ae93d30f5dcc1a69c0a4bd9ef72b4cb9008d02262d8bdca9  Virtual Disk-s005.vmdk
+3c80b07cb112ac29c8a3edf47b96eb8fb07fec62e069edf7115d020041c9195c  Virtual Disk-s006.vmdk
+abec73a47be9aabd769fc5793e2432cc805349683b6bb1cbc710df3693b029cd  Virtual Disk-s007.vmdk
+508562f55faa811d5a69f0bf1f2d3c42d09116ea58674253cda8c196f0df7ae1  Virtual Disk-s008.vmdk
+91f0f637655da1d738752128fe6aea71ba343d6e5358ed94ecb5da532b3ccc04  Virtual Disk-s009.vmdk
+f7c89323f6e159c85b4280a98861e9bcea940ae15d50f3ff5b4bf60c0b09e75e  Virtual Disk-s010.vmdk
+5cdc57e06cc5899f91eb9005770268f2c29c61b43734fed4e553f1cfc33167e4  Virtual Disk-s011.vmdk
+a91f1841a55731b9928fd5e1001acad8107ab1b705b7ab0ae6dc3a1d33fc7970  Virtual Disk-s012.vmdk
+```
+
+The first line is the descriptor digest a QEMU-mode reference record carries as
+`hypervisor.imageDescriptorSha256`.
+
 ## Observations for stage B
 
 - `desktop_ready` passes about 24 s after launch, while the screen is still black and the
-  session is still loading; the full desktop is drawn by about 60 s later. The fleet uses the same
-  probe. Stage B should check whether the parity tasks' setup steps are sensitive to this (the
-  fleet and the reference get the same probe, so it is not a parity asymmetry in itself).
+  session is still loading. **Corrected in round 2:** the probe is the same as the fleet's, but
+  the state it sees is not. The fleet's `start.sh` starts X, D-Bus, AT-SPI and openbox before it
+  execs the controller, so nothing is still loading when the probe passes. In this image the
+  controller is a system service that starts before the display manager ("Started osworld
+  service" precedes "Started GNOME Display Manager" in the serial log). QEMU mode now waits for
+  the session to settle; see "Round 2" below.
 - Chromium's debug port (guest 9222) does not answer at boot (`curl` gave no response in the
   exploration run). That is expected: OSWorld's task configs launch Chrome when a task needs it.
 - The guest has outbound network through QEMU's user-mode NAT, as it had through VMware's NAT
@@ -135,6 +166,37 @@ boot and after the last stop. `ls -l` of the disk files, identical before and af
 - Two colima VMs (the docker hosts) were already running on the host. They are not VM-lock jobs
   and were not touched; the reference guest was the only job under the lock.
 
+## Round 2 (18:05:20Z to 18:06:33Z): the session-settled wait
+
+After round 1's review (#1164), QEMU mode waits past `desktop_ready` until, on 3 polls in a row
+2 s apart, the accessibility tree names `gnome-shell` and the screenshot PNG is at least 65,536
+bytes. That threshold is about 10 times a flat frame and 20 times smaller than the drawn desktop:
+- a flat 1920x1080 frame, black with only the cursor, was 6,539 bytes in every recorded
+  mid-boot sample;
+- the drawn desktop was 1,351,969 to 1,362,909 bytes.
+
+The tree alone is not enough: the first boot's tree already listed `gnome-shell` while the
+screen was still black. The wait has its own 180 s limit and is refused `DESKTOP_NOT_SETTLED`.
+
+One short run under the VM lock (holder `parity-ref-bringup-round2`), through
+`create_vm_manager_and_provider("utm-reference")`: start, revert, start, stop.
+
+| step | desktop_ready | settled (start returned) | settle wait | at return |
+|---|---|---|---|---|
+| start 1 | 27.7 s | 35.4 s | 7.7 s | `/screenshot` 200, 1,362,909 bytes (the full desktop); AT 149,005 chars, 15 applications incl. gnome-shell, Nautilus, GNOME Software |
+| start 2 (after revert) | 25.1 s | 34.6 s | 9.5 s | `/screenshot` 200, 1,362,715 bytes; AT 149,005 chars, same applications |
+
+Revert and stop each took 0.3 s. The exact process match was checked against the real `ps`:
+- while QEMU ran, it found exactly the running QEMU (pids 4771, then 4786);
+- after revert and after stop, it found nothing;
+- the disposable folder was deleted both times.
+
+Free disk stayed at 32 GiB. `pgrep -fl qemu-system` was empty afterwards. The image metadata
+digest was `7e3b0d08…50ac` before this run and is unchanged after it (see below).
+
+Round 1's after-revert sample (black 6,539-byte PNG, empty desktop-frame) would now be refused by
+the provider, not reported ready. The fake tests replay it.
+
 ## Artefacts (outside the repo)
 
 `~/MycoRuns/parity-ref-20261206/bringup/`:
@@ -143,3 +205,5 @@ boot and after the last stop. `ls -l` of the disk files, identical before and af
   `run/serial.log` (second boot; `run/disposable` was deleted on stop).
 - `a1-e1000e/`: the exploration run's `driver.log`, `serial.log`, `screenshot.png`,
   `accessibility.json`.
+- `round2-settle/`: `bringup.log`, `screenshot-settled-boot1.png`, `screenshot-settled-boot2.png`,
+  `run/serial.log`.

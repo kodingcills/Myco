@@ -40,7 +40,12 @@ import {
   OSWORLD_HF_ASSETS,
   OSWORLD_PIN,
 } from "../../src/benchmark/upstream/pins.ts";
-import { preregSha256 } from "../../src/benchmark/upstream/prereg.ts";
+import {
+  PARITY_REFERENCE_MODES,
+  parityReferenceMode,
+  preregSha256,
+  R1_CURRENT_PREREG,
+} from "../../src/benchmark/upstream/prereg.ts";
 import { OSWORLD_EVALUATE_GRADER } from "../../src/benchmark/upstream/r1-grade.ts";
 
 const ROOT = resolve(import.meta.dirname, "..", "..");
@@ -63,6 +68,14 @@ const commandLine = (command: string) =>
   START.split("\n").findIndex((l) => l.trim().startsWith(command));
 const REQS = read("src/benchmark/upstream/fleet/requirements-fleet.txt");
 const OSW = process.env.MYCO_UPSTREAM_OSWORLD ?? "";
+/** The reference hypervisor mode the current pre-registration registers (B1, round 2). */
+const REGISTERED_MODE = parityReferenceMode(JSON.parse(read(R1_CURRENT_PREREG)));
+/** What the harness stamps into a QEMU-mode reference record. */
+const QEMU_HV = {
+  mode: "qemu",
+  qemuVersion: "QEMU emulator version 11.1.3",
+  imageDescriptorSha256: "d".repeat(64),
+};
 const REQUIRED = process.env.MYCO_UPSTREAM_REQUIRED === "1";
 const hasPython = spawnSync("python3", ["--version"]).status === 0;
 const work = mkdtempSync(join(tmpdir(), "myco-fleet-"));
@@ -487,8 +500,59 @@ describe.runIf(hasPython)(
           disposableLeft: false,
           serialLogDir: true,
         });
-        // A live pid that is not this QEMU is never signalled; the overlay folder still goes.
-        expect(q.stopForeign).toEqual({ error: null, kills: [], disposableLeft: false });
+        // Only the exact command line is signalled: not the pidfile's reused pid (777), not a
+        // lookalike with the name and "qemu-system" (778), another pidfile (779), another binary
+        // (780) or another name (781). The overlay folder still goes.
+        expect(q.stopForeign).toEqual({
+          error: null,
+          kills: [[4242, 15]],
+          left: [777, 778, 779, 780, 781],
+          disposableLeft: false,
+        });
+        // A QEMU that ignores SIGTERM gets SIGKILL after the stop wait.
+        expect(q.stopStubborn).toEqual({
+          error: null,
+          kills: [
+            [4242, 15],
+            [4242, 9],
+          ],
+          left: [],
+        });
+      });
+
+      it("leaves no orphan when a start fails after QEMU forked but before its pidfile exists (N4)", () => {
+        expect(q.orphan).toEqual({
+          error: "QEMU_START_FAILED",
+          kills: [[4242, 15]],
+          left: [],
+          disposableLeft: false,
+        });
+      });
+
+      it("B2: waits past desktop_ready until the session has drawn (gnome-shell in the tree, a non-flat screenshot, 3 polls in a row), else refuses DESKTOP_NOT_SETTLED and stops", () => {
+        // The recorded mid-boot guest passes desktop_ready ...
+        expect(q.booting.readyProbe).toEqual([]);
+        // ... but the provider keeps polling (5 settle sleeps of 2 s in a 10 s limit), then refuses.
+        expect(q.booting).toMatchObject({
+          error: "DESKTOP_NOT_SETTLED",
+          kills: [[4242, 15]],
+          screenshots: 7,
+          disposableLeft: false,
+        });
+        expect(q.booting.settleSleeps).toEqual([2, 2, 2, 2, 2]);
+        const refused = { error: "DESKTOP_NOT_SETTLED", screenshots: 7, kills: [[4242, 15]] };
+        expect(q.settle.blackWithShell).toEqual(refused);
+        expect(q.settle.drawnNoShell).toEqual(refused);
+        expect(q.settle.settlesLater).toEqual({ error: null, screenshots: 8, kills: [] });
+        expect(q.settle.flicker).toEqual({ error: null, screenshots: 7, kills: [] });
+        expect(q.settle.readyAtOnce).toEqual({ error: null, screenshots: 4, kills: [] });
+      });
+
+      it("B2 is QEMU-only: the UTM path still returns on the same mid-boot guest", () => {
+        expect(q.utmOnBooting).toEqual({
+          error: null,
+          calls: [["start", "--disposable", "OSWorld Ubuntu arm"]],
+        });
       });
 
       it("refuses a missing image, firmware or binary, a bad endpoint or run dir, before launching anything", () => {
@@ -504,6 +568,9 @@ describe.runIf(hasPython)(
           portRepeated: { error: "REFERENCE_ENDPOINT_INVALID", launches: 0 },
           allInterfaces: { error: "REFERENCE_ENDPOINT_INVALID", launches: 0 },
           runDirRelative: { error: "REFERENCE_RUN_DIR_INVALID", launches: 0 },
+          runDirIsImageDir: { error: "REFERENCE_RUN_DIR_INVALID", launches: 0 },
+          runDirInImageDir: { error: "REFERENCE_RUN_DIR_INVALID", launches: 0 },
+          runDirHoldsImage: { error: "REFERENCE_RUN_DIR_INVALID", launches: 0 },
         });
       });
     });
@@ -589,7 +656,38 @@ describe.runIf(hasPython)(
           fleetNoImage: "IMAGE_NOT_DIGEST_PINNED",
           fleetTagImage: "IMAGE_NOT_DIGEST_PINNED",
           unlabelled: "HOST_UNLABELLED",
+          referenceModeUnset: "REFERENCE_HYPERVISOR_NOT_REGISTERED",
+          referenceModeUtm: "REFERENCE_HYPERVISOR_NOT_REGISTERED",
+          referenceQemuNoImage: "REFERENCE_IMAGE_MISSING",
+          referenceQemuNoVersion: "REFERENCE_QEMU_MISSING",
+          referenceQemu: "OK",
         });
+      });
+
+      it("B1: runs the reference only in the mode the current pre-registration registers, and stamps it into every reference record", () => {
+        const h = report.parityHypervisor;
+        // Read from the current pre-registration (R1_CURRENT_PREREG), not a default.
+        expect(h.registeredHere).toBe(REGISTERED_MODE);
+        expect(REGISTERED_MODE).toBe("qemu");
+        expect(h.registeredUtm).toBe("utm");
+        for (const k of ["registeredOther", "registeredNoPointer", "registeredNoFile"])
+          expect(h[k], k).toBe("ERR:REFERENCE_HYPERVISOR_NOT_REGISTERED");
+        expect(h.modes).toEqual(PARITY_REFERENCE_MODES);
+        expect(h.envNames).toEqual([true, true, true, true]);
+        // Nothing was written by the refused runs; the qemu run wrote 2 records, both stamped.
+        expect(h.noRecordWritten).toBe(false);
+        expect(h.referenceRecords).toBe(2);
+        expect(h.hypervisors).toEqual([
+          JSON.stringify({
+            imageDescriptorSha256: h.imageSha,
+            mode: "qemu",
+            qemuVersion: "QEMU emulator version 11.1.3",
+          }),
+        ]);
+        expect(h.unrecorded).toBe("REFERENCE_HYPERVISOR_UNRECORDED");
+        for (const r of p.reference as ParityRecord[])
+          expect((r.hypervisor as { mode: string }).mode).toBe("qemu");
+        for (const r of p.fleet as ParityRecord[]) expect(r.hypervisor).toBeUndefined();
       });
 
       it("its records feed parity.ts: matching envs pass; a gap, an ungradable fleet run or a missing env does not", () => {
@@ -597,6 +695,7 @@ describe.runIf(hasPython)(
           sample,
           subset,
           pinned([...(p.fleet as ParityRecord[]), ...(p.reference as ParityRecord[])]),
+          REGISTERED_MODE,
         );
         expect(ok.reasons).toEqual([]);
         expect(ok.passed).toBe(true);
@@ -605,6 +704,7 @@ describe.runIf(hasPython)(
           sample,
           subset,
           pinned([...(p.fleetGap as ParityRecord[]), ...(p.reference as ParityRecord[])]),
+          REGISTERED_MODE,
         );
         expect(gap.passed).toBe(false);
         expect(gap.reasons).toEqual(["TASK_GAP:writer-b"]);
@@ -612,15 +712,32 @@ describe.runIf(hasPython)(
           sample,
           subset,
           pinned([...(p.fleetRaises as ParityRecord[]), ...(p.reference as ParityRecord[])]),
+          REGISTERED_MODE,
         );
         expect(raised.reasons).toEqual(["TASK_GAP:calc-a"]);
-        const fleetOnly = assessParity(sample, subset, pinned(p.fleet as ParityRecord[]));
+        const fleetOnly = assessParity(
+          sample,
+          subset,
+          pinned(p.fleet as ParityRecord[]),
+          REGISTERED_MODE,
+        );
         expect(fleetOnly.reasons).toEqual(["TASK_INCOMPLETE:calc-a", "TASK_INCOMPLETE:writer-b"]);
+        // The same harness records under a pre-registration that registers UTM are refused.
+        const utm = assessParity(
+          sample,
+          subset,
+          pinned([...(p.fleet as ParityRecord[]), ...(p.reference as ParityRecord[])]),
+          "utm",
+        );
+        expect(utm.passed).toBe(false);
+        expect(utm.reasons).toContain("RECORD_HYPERVISOR_WRONG:reference:calc-a:known-good");
         // The harness's own stamps (no OSWorld files in the fake checkout) are refused.
-        const unpinned = assessParity(sample, subset, [
-          ...(p.fleet as ParityRecord[]),
-          ...(p.reference as ParityRecord[]),
-        ]);
+        const unpinned = assessParity(
+          sample,
+          subset,
+          [...(p.fleet as ParityRecord[]), ...(p.reference as ParityRecord[])],
+          REGISTERED_MODE,
+        );
         expect(unpinned.passed).toBe(false);
         expect(unpinned.reasons[0]).toMatch(/^RECORD_HARNESS_NOT_PINNED:fleet:calc-a:known-good$/);
       });
@@ -794,6 +911,7 @@ describe("parity.ts on records (synthetic inputs, not results)", () => {
             sampleSha256: preregSha256(SAMPLE),
             hostLabel: "h",
             stamp: stamp(env === "fleet" ? "myco-fleet" : "utm-reference"),
+            ...(env === "reference" ? { hypervisor: QEMU_HV } : {}),
           }),
         ),
       ),
@@ -824,7 +942,10 @@ describe("parity.ts on records (synthetic inputs, not results)", () => {
   });
 
   it("passes only when every task matches; each inadmissible record or mismatch is a coded reason", () => {
-    expect(assessParity(SAMPLE, SUBSET, records())).toMatchObject({ passed: true, reasons: [] });
+    expect(assessParity(SAMPLE, SUBSET, records(), "qemu")).toMatchObject({
+      passed: true,
+      reasons: [],
+    });
     const cases: [ParityRecord[], string][] = [
       [
         records((e, s, id) =>
@@ -894,8 +1015,26 @@ describe("parity.ts on records (synthetic inputs, not results)", () => {
         "RECORD_NOT_DECLARED:fleet:not-declared:known-good",
       ],
     ];
+    // B1 (round 2): a reference record without the hypervisor, or with another mode, or a QEMU
+    // record missing its version or descriptor digest, is refused.
+    const lastRef = records().length - 1;
+    const lastWhere = `reference:${SAMPLE.tasks.at(-1)?.taskId}:known-bad`;
+    const withHv = (hv: unknown) =>
+      records().map((r, i) => (i === lastRef ? { ...r, hypervisor: hv } : r));
+    cases.push(
+      [withHv(undefined), `RECORD_HYPERVISOR_MISSING:${lastWhere}`],
+      [withHv(null), `RECORD_HYPERVISOR_MISSING:${lastWhere}`],
+      [withHv({}), `RECORD_HYPERVISOR_MISSING:${lastWhere}`],
+      [withHv({ mode: "utm" }), `RECORD_HYPERVISOR_WRONG:${lastWhere}`],
+      [withHv({ ...QEMU_HV, mode: "vmware" }), `RECORD_HYPERVISOR_WRONG:${lastWhere}`],
+      [withHv({ ...QEMU_HV, qemuVersion: "" }), `RECORD_HYPERVISOR_MISSING:${lastWhere}`],
+      [
+        withHv({ ...QEMU_HV, imageDescriptorSha256: "x" }),
+        `RECORD_HYPERVISOR_MISSING:${lastWhere}`,
+      ],
+    );
     for (const [rs, code] of cases) {
-      const a = assessParity(SAMPLE, SUBSET, rs);
+      const a = assessParity(SAMPLE, SUBSET, rs, "qemu");
       expect(a.passed, code).toBe(false);
       expect(a.reasons, code).toContain(code);
     }
@@ -907,7 +1046,33 @@ describe("parity.ts on records (synthetic inputs, not results)", () => {
         SAMPLE,
         SUBSET,
         records().map((r) => ({ ...r, simulated: false })),
+        "qemu",
       ).passed,
+    ).toBe(true);
+  });
+
+  it("B1: the registered mode comes from the pre-registration; an unregistered one refuses the assessment; UTM records pass only where UTM is registered", () => {
+    const dir = "docs/benchmark/upstream";
+    expect(parityReferenceMode(JSON.parse(read(`${dir}/r1-public-prereg-v4.json`)))).toBe("qemu");
+    expect(parityReferenceMode(JSON.parse(read(`${dir}/r1-public-prereg-v3.json`)))).toBe("utm");
+    expect(parityReferenceMode({ parity: { reference: { hypervisor: "VMware Fusion" } } })).toBe(
+      null,
+    );
+    expect(parityReferenceMode(null)).toBe(null);
+    expect(parityReferenceMode({ parity: { reference: { hypervisor: "toString" } } })).toBe(null);
+    const none = assessParity(SAMPLE, SUBSET, records(), null);
+    expect(none.passed).toBe(false);
+    expect(none.reasons).toEqual(["REFERENCE_HYPERVISOR_NOT_REGISTERED"]);
+    const utmRecords = records().map((r) =>
+      r.env === "reference" ? { ...r, hypervisor: { mode: "utm" } } : r,
+    );
+    expect(assessParity(SAMPLE, SUBSET, utmRecords, "utm").passed).toBe(true);
+    expect(assessParity(SAMPLE, SUBSET, utmRecords, "qemu").passed).toBe(false);
+    // Fleet records are not asked for a hypervisor.
+    expect(
+      records()
+        .filter((r) => r.env === "fleet")
+        .every((r) => r.hypervisor === undefined),
     ).toBe(true);
   });
 
@@ -925,7 +1090,7 @@ describe("parity.ts on records (synthetic inputs, not results)", () => {
     expect(bad({ tasks: [{ ...t0, knownBad: [{ action_type: "tool_use" }] }] })).toEqual([
       `PARITY_SEQUENCE_MALFORMED:${t0.taskId}:knownBad`,
     ]);
-    expect(assessParity({ ...SAMPLE, rule: "x" }, SUBSET, records()).reasons).toContain(
+    expect(assessParity({ ...SAMPLE, rule: "x" }, SUBSET, records(), "qemu").reasons).toContain(
       "SAMPLE_INVALID:PARITY_RULE_MISSING",
     );
   });

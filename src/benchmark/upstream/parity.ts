@@ -17,6 +17,13 @@
  * `simulated` must be absent or exactly false), graded by the upstream evaluate path at the pin,
  * for this exact sample (its SHA-256), from that environment's provider, with a harness stamp
  * that passes `harnessStampProblems`, and unique per (env, task, sequence). Reasons are codes.
+ *
+ * The reference's hypervisor (round 2 of #1164, B1): the caller passes the mode the current
+ * pre-registration registers (`parityReferenceMode(prereg)`; plain QEMU from v4). Every reference
+ * record must carry `hypervisor.mode` equal to it (in QEMU mode also QEMU's version line and the
+ * vmdk descriptor's SHA-256), or it is refused: `RECORD_HYPERVISOR_MISSING`,
+ * `RECORD_HYPERVISOR_WRONG`. A null registered mode refuses the assessment
+ * (`REFERENCE_HYPERVISOR_NOT_REGISTERED`).
  */
 import { MYCO_FLEET } from "./pins.ts";
 import { PARITY_RULE_PHRASE, preregSha256 } from "./prereg.ts";
@@ -53,6 +60,29 @@ export interface ParityRecord {
   readonly hostLabel: string;
   readonly stamp: HarnessStamp;
   readonly simulated?: unknown;
+  /** Reference records only: the hypervisor that ran them (B1). */
+  readonly hypervisor?: unknown;
+}
+export type ParityReferenceMode = "utm" | "qemu";
+
+const HEX64 = /^[0-9a-f]{64}$/;
+/** Null when the record names the registered mode completely; else the refusal code. */
+function hypervisorProblem(r: ParityRecord, registered: ParityReferenceMode): string | null {
+  const h = r.hypervisor as
+    | { mode?: unknown; qemuVersion?: unknown; imageDescriptorSha256?: unknown }
+    | null
+    | undefined;
+  if (!h || typeof h !== "object" || typeof h.mode !== "string") return "RECORD_HYPERVISOR_MISSING";
+  if (h.mode !== registered) return "RECORD_HYPERVISOR_WRONG";
+  if (
+    h.mode === "qemu" &&
+    (typeof h.qemuVersion !== "string" ||
+      !h.qemuVersion.startsWith("QEMU emulator version ") ||
+      typeof h.imageDescriptorSha256 !== "string" ||
+      !HEX64.test(h.imageDescriptorSha256))
+  )
+    return "RECORD_HYPERVISOR_MISSING";
+  return null;
 }
 export type ParityStatus = "pass" | "fail" | "ungradable" | "missing";
 export interface ParityTaskResult {
@@ -112,9 +142,12 @@ export function assessParity(
   sample: ParitySample,
   subset: ReadonlySet<string>,
   records: readonly ParityRecord[],
+  referenceMode: ParityReferenceMode | null,
 ): ParityAssessment {
   const sampleSha256 = preregSha256(sample);
   const reasons = paritySampleProblems(sample, subset).map((p) => `SAMPLE_INVALID:${p}`);
+  if (referenceMode !== "utm" && referenceMode !== "qemu")
+    reasons.push("REFERENCE_HYPERVISOR_NOT_REGISTERED");
   const tasks = Array.isArray(sample.tasks) ? sample.tasks : [];
   const declared = new Set(tasks.map((t) => t.taskId));
   const byKey = new Map<string, ParityRecord>();
@@ -130,6 +163,10 @@ export function assessParity(
       reasons.push(`RECORD_PROVIDER_WRONG:${where}`);
     else if (harnessStampProblems(r.stamp, PARITY_ENVS[env]).length > 0)
       reasons.push(`RECORD_HARNESS_NOT_PINNED:${where}`);
+    if (r.env === "reference" && (referenceMode === "utm" || referenceMode === "qemu")) {
+      const problem = hypervisorProblem(r, referenceMode);
+      if (problem !== null) reasons.push(`${problem}:${where}`);
+    }
     if (typeof r.hostLabel !== "string" || r.hostLabel.trim() === "")
       reasons.push(`RECORD_HOST_UNLABELLED:${where}`);
     if (!declared.has(r.taskId) || !(PARITY_SEQUENCES as readonly string[]).includes(r.sequence))
