@@ -1429,7 +1429,7 @@ describe("#1148: r1-public-prereg-v4.json", () => {
     );
   });
 
-  it("supersedes v3 and differs from it only in version, supersedes, amendment, one appended ruling, budget and the SETUP_INVALID threshold text", () => {
+  it("supersedes v3 and differs from it only in version, supersedes, amendment, two appended rulings, budget, the SETUP_INVALID threshold text and asset-license leaving leadRulingPending", () => {
     expect(preregProblems(v4, SUBSET.size, SAMPLE_SHA)).toEqual([]);
     expect(v4.version).toBe(4);
     expect(v4.supersedes).toEqual({ path: v3Path, canonicalSha256: preregSha256(v3) });
@@ -1439,6 +1439,7 @@ describe("#1148: r1-public-prereg-v4.json", () => {
       "agentRunner.taskSetup.failure",
       "budget",
       "rulings",
+      "leadRulingPending",
     ]);
     const v3Rulings = v3.rulings as Obj[];
     const v4Rulings = v4.rulings as Obj[];
@@ -1449,7 +1450,21 @@ describe("#1148: r1-public-prereg-v4.json", () => {
         ref: "https://github.com/kodingcills/Myco/issues/1148",
         summary: expect.stringContaining("32 steps and 100 s"),
       },
+      {
+        at: "2026-12-06",
+        ref: "https://github.com/kodingcills/Myco/issues/682#issuecomment-7454322463",
+        summary: expect.stringMatching(
+          /asset-license ruling is lifted[\s\S]*apache-2\.0[\s\S]*e28460ae734cb1b33901d232cef8747c20ccd677/,
+        ),
+      },
     ]);
+    // Lead ruling 2026-12-06 (#682): only asset-license leaves the pending list.
+    const pendingIds = (p: Prereg) => p.leadRulingPending.map((x) => x.split(":")[0]);
+    expect(pendingIds(v3)).toContain("asset-license");
+    expect(pendingIds(v4)).toEqual(pendingIds(v3).filter((id) => id !== "asset-license"));
+    expect(v4.leadRulingPending).toEqual(
+      v3.leadRulingPending.filter((p) => !p.startsWith("asset-license:")),
+    );
     const { taskSetup, ...runner } = v4.agentRunner as Obj;
     const { failure, ...setup } = taskSetup as Obj;
     const { failure: _v3Failure, ...v3Setup } = (v3.agentRunner as Obj).taskSetup as Obj;
@@ -1461,6 +1476,7 @@ describe("#1148: r1-public-prereg-v4.json", () => {
       amendment: v3.amendment,
       rulings: v3.rulings,
       budget: v3.budget,
+      leadRulingPending: v3.leadRulingPending,
       agentRunner: { ...runner, taskSetup: { ...setup, failure: _v3Failure } },
     }).toEqual(v3);
     // The threshold text keeps v3's rules and adds the computable stop condition.

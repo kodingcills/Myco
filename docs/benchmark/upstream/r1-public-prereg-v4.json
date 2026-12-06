@@ -13,7 +13,8 @@
     "changes": [
       "agentRunner.taskSetup.failure: the grader codes a SETUP_INVALID task on its own, the results list each arm's count and task ids, and any SETUP_INVALID in any arm is a protocol failure: results are not read until it is investigated and a dated amendment records the outcome.",
       "budget: the final cap, 32 steps and 100 s wall clock per task, the same for every task and every arm, from the larger plumbing measurement plus 50%; budgetCap stays the outer bound.",
-      "rulings: the 2026-12-06 lead ruling on the final cap and the SETUP_INVALID threshold (#1148)."
+      "rulings: the 2026-12-06 lead ruling on the final cap and the SETUP_INVALID threshold (#1148), and the 2026-12-06 lead ruling lifting the asset licence (#682).",
+      "leadRulingPending: asset-license removed (ruled 2026-12-06, #682); the other pending items are unchanged."
     ]
   },
   "title": "Confirmatory R1 (false-done gate) on the OSWorld LibreOffice subset, OSWorld's own task configs, controller, evaluator and Claude runner on the Myco Linux fleet, graded by OSWorld's own evaluate path",
@@ -88,6 +89,11 @@
       "at": "2026-12-06",
       "ref": "https://github.com/kodingcills/Myco/issues/1148",
       "summary": "Lead ruling 2026-12-06 (labelled 08:0xZ), applying ruling (b) on #954 and closing the v3 SETUP_INVALID stop condition (#1148). Budget: one shared pre-registered cap for every task and every arm, the larger plumbing measurement plus 50%: task 2cd43775, 21 steps and 67.019 s (run r1p-20261206q), against task ef9d12bd, 4 steps and 13.808 s (run r1p-20261206p), giving 32 steps and 100 s wall clock per task, within budgetCap; it changes only by a dated amendment. SETUP_INVALID: any SETUP_INVALID in any arm is a protocol failure, and results are not read until it is investigated and a dated amendment records the outcome; a SETUP_INVALID task is never relaunched automatically. Recorded before any measured R1 data."
+    },
+    {
+      "at": "2026-12-06",
+      "ref": "https://github.com/kodingcills/Myco/issues/682#issuecomment-7454322463",
+      "summary": "Lead ruling 2026-12-06 (labelled 08:2xZ), by the engineering lead under Tiffany's delegation: the pending asset-license ruling is lifted under ruling (c) on #954. The xlangai/ubuntu_osworld_file_cache dataset card states license apache-2.0 (read at the source on 2026-11-30, #682), which allows research and evaluation use, so the 115 tasks that download from it may run. Conditions: runtime download only, never vendored, committed or redistributed; every fetch pinned to revision e28460ae734cb1b33901d232cef8747c20ccd677 by src/benchmark/upstream/hf_asset_pin.py (#1021), which refuses any other revision. Recorded before any measured R1 data."
     }
   ],
   "taskSet": "osworld-office-v1",
@@ -335,7 +341,6 @@
     "WAA office subset (64 tasks @ eb220c4dcf64) via WAA's own Windows 11 image, in-VM server, evaluators and runner: deferred, not dropped."
   ],
   "leadRulingPending": [
-    "asset-license: OSWorld's own setup downloads the seed and gold files from the xlangai/ubuntu_osworld_file_cache dataset; ruling (c) (2026-11-30, #954 comment 7278713346) lets the two zero-download plumbing tasks run now, and the other 115 tasks wait until the dataset's stated licence is recorded on #682 and allows research and evaluation use (otherwise they stay out and the lead is told)",
     "n: 117 (every task in the three LibreOffice domains, one trial each) is this draft's proposal, not ratified; whether to add repetitions is open",
     "pass-threshold: an upstream score of exactly 1.0 is a pass (most OSWorld metrics are 0/1; a few return fractions)",
     "gate-oracle: which gate oracle family the gate-before-done arm uses on these end states, independent of the upstream evaluator",

@@ -840,7 +840,8 @@ by the hook (which itself still does no file access):
 - The current draft is [docs/benchmark/upstream/r1-public-prereg-v4.json](r1-public-prereg-v4.json)
   (2026-12-06, #1148). Plumbing runs r1p-20261206p and r1p-20261206q exist under v3, so v4 is a
   new file and v1 to v3 stay byte-identical. v4 changes only `version`, `supersedes`,
-  `amendment`, one appended `rulings` entry, `budget` and `agentRunner.taskSetup.failure`.
+  `amendment`, two appended `rulings` entries, `budget`, `agentRunner.taskSetup.failure` and
+  `leadRulingPending` (asset-license removed).
   - SETUP_INVALID: the grader (`r1-grade.ts`) codes a task whose `traj.jsonl` ends with the
     runner's `{"Error": "<domain>/<task id> - SETUP_INVALID: <stage>"}` record and that has no
     `result.txt` as ungradable with `SETUP_INVALID`, not `RESULT_MISSING`. The analysis
@@ -855,10 +856,16 @@ by the hook (which itself still does no file access):
     `budgetCap` (50 steps, 1800 s) stays the outer bound. `scripts/r1-launch.ts` refuses an
     evidence launch with any other `--max-steps` (`MAX_STEPS_NOT_PREREGISTERED`) or
     `--task-timeout` (`TASK_TIMEOUT_NOT_PREREGISTERED`); `--plumbing` keeps the plumbing limits.
-    The cap changes only by a dated amendment.
+    The cap changes only by a dated amendment. Evidence launches pass `--turn-timeout`
+    explicitly, at or below the 100 s task cap, and record it in the run record (lead ruling
+    2026-12-06); the launcher's refusal stays as the backstop.
+  - Asset licence (lead ruling 2026-12-06, #682): the pending `asset-license` ruling is lifted.
+    The dataset card states Apache-2.0, so the 115 tasks that download from
+    `xlangai/ubuntu_osworld_file_cache` may run, by runtime download only, never vendored or
+    redistributed, with every fetch pinned to revision `e28460ae` by `hf_asset_pin.py`.
 
   Its canonical SHA-256 is
-  `b3757afbde5477adfa095edb9d3563e3401c07f0064d230f3aa5ff8cca698eb5`.
+  `f6e3cf90c3dba87d6f9ce214b059403418ed5342fc484fe77dd9276dd631399c`.
 - `wrap_agent` binds it to this one trial (task id, run id) with the evidence root taken from
   this trial's own gate command: its one `--evidence-root <absolute dir>`, after `{taskId}` and
   `{runId}` are filled in. A gate command without exactly one absolute `--evidence-root`, or
