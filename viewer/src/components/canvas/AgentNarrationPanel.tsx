@@ -1,7 +1,14 @@
 import { useId, useLayoutEffect, useRef, useState } from "react";
-import { type NarrationStep, scrubNarration } from "../../canvas/agent-narration.ts";
+import {
+  formatNarrationTime,
+  type NarrationStep,
+  scrubNarration,
+} from "../../canvas/agent-narration.ts";
 
-const noStepReasoning = "This agent shared no reasoning for this step.";
+const nothingThisStep = "Nothing shared for this step.";
+const nothingThisRun = "This agent shared no reasoning for this run.";
+
+const hasVisibleText = ({ blocks }: NarrationStep) => blocks.some(({ text }) => text.trim());
 
 export function AgentNarrationPanel({
   steps,
@@ -57,7 +64,7 @@ export function AgentNarrationPanel({
           evidence.
         </p>
       </header>
-      {steps.length ? (
+      {steps.some(hasVisibleText) ? (
         <ol
           ref={list}
           data-narration-scroll
@@ -87,7 +94,7 @@ export function AgentNarrationPanel({
                     <span>Step {step}</span>
                     {timestamp ? (
                       <time id={`${entryId}-time`} dateTime={timestamp} title={timestamp}>
-                        {timestamp.slice(11, 23)} utc
+                        {formatNarrationTime(timestamp)}
                       </time>
                     ) : (
                       <span>
@@ -107,8 +114,8 @@ export function AgentNarrationPanel({
                         {scrubNarration(text)}
                       </span>
                     ))}
-                    {!blocks.some(({ kind }) => kind === "summary") && (
-                      <span className="type-small text-text-secondary">{noStepReasoning}</span>
+                    {!hasVisibleText(entry) && (
+                      <span className="type-small text-text-secondary">{nothingThisStep}</span>
                     )}
                   </span>
                 </button>
@@ -118,9 +125,7 @@ export function AgentNarrationPanel({
         </ol>
       ) : (
         <p className="type-body text-text-secondary">
-          {onBackToLive
-            ? "Waiting for the first step."
-            : "This agent shared no reasoning for this run."}
+          {onBackToLive && !steps.length ? "Waiting for the first step." : nothingThisRun}
         </p>
       )}
     </section>

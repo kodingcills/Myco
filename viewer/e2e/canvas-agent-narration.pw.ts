@@ -7,7 +7,11 @@ import type { ResultRecord } from "../src/data/types.ts";
 import { generalSansDir, generalSansProof, routeGeneralSans } from "./general-sans-route.ts";
 import { boot, checkOffline, html, screenshotDir, waitForRun } from "./support.ts";
 
-const noReasoning = "This agent shared no reasoning for this step.";
+const nothingThisStep = "Nothing shared for this step.";
+const nothingThisRun = "This agent shared no reasoning for this run.";
+
+// Pin locale and zone so the shown local time does not depend on the machine.
+test.use({ locale: "en-US", timezoneId: "America/New_York" });
 
 function claude(step: number, content: unknown[]) {
   return { step, type: "assistant", message: { role: "assistant", content } };
@@ -108,10 +112,13 @@ test("saved trace groups narration by step, seeks the playhead and loads the mat
   await expect(entries.nth(0)).toContainText("Step 0");
   await expect(entries.nth(0)).toContainText("I’ll open the workbook. KEY=[redacted]");
   await expect(entries.nth(0)).toContainText("I found the first tab.");
-  await expect(entries.nth(0)).toContainText(noReasoning);
+  await expect(entries.nth(0)).not.toContainText(nothingThisStep);
   await expect(entries.nth(2).locator("[data-narration-summary]")).toHaveText("Reasoning summary");
   await expect(entries.nth(1)).toContainText("Step 1");
-  await expect(entries.nth(1).locator("[data-narration-body]")).toHaveText(noReasoning);
+  await expect(entries.nth(1).locator("[data-narration-body]")).toHaveText(nothingThisStep);
+  await expect(entries.nth(2)).not.toContainText(nothingThisStep);
+  await expect(panel.getByText(nothingThisStep)).toHaveCount(1);
+  await expect(panel).not.toContainText(nothingThisRun);
   await expect(entries.nth(2)).toContainText("Step 2");
   await expect(entries.nth(2)).toContainText("The workbook is ready to save.");
   await expect(entries.nth(2).locator("time")).toHaveAttribute(
@@ -146,9 +153,14 @@ test("saved trace groups narration by step, seeks the playhead and loads the mat
 test("saved Focus uses the Canvas font and palette for narration and timeline", async ({
   page,
 }) => {
-  const panel = await openSavedFocus(page, []);
+  const panel = await openSavedFocus(page, [
+    claude(0, [{ type: "text", text: "I’ll open the workbook." }]),
+  ]);
   const time = panel.getByRole("button", { name: "Go to step 0" }).locator("time");
-  await expect(time).toHaveText("12:00:00.000 utc");
+  await expect(time).toHaveText("7:00:00 AM");
+  await expect(time).toHaveAttribute("datetime", "2026-11-21T12:00:00.000Z");
+  await expect(time).toHaveAttribute("title", "2026-11-21T12:00:00.000Z");
+  await expect(panel).not.toContainText(/utc/i);
   await expect(time).toHaveCSS("text-transform", "none");
   expect(await time.evaluate((node) => getComputedStyle(node).fontFamily)).toMatch(
     /^"?General Sans"?,/,
@@ -242,9 +254,15 @@ test("saved Focus keeps raw Claude and Codex thinking out of the DOM", async ({ 
     [claudeThinking, codexThinking],
   );
   expect(thinkingReachedDom, "Raw provider thinking reached the DOM").toBe(false);
-  await expect(
-    panel.getByRole("button", { name: "Go to step 0" }).locator("[data-narration-body]"),
-  ).toHaveText(noReasoning);
+  await expect(panel.getByText(nothingThisRun)).toHaveCount(1);
+  await expect(panel.getByRole("button", { name: /Go to step/ })).toHaveCount(0);
+});
+
+test("a saved run with no narration shows exactly one run-level line", async ({ page }) => {
+  const panel = await openSavedFocus(page, []);
+  await expect(panel.getByText(nothingThisRun)).toHaveCount(1);
+  await expect(panel.getByText(nothingThisStep)).toHaveCount(0);
+  await expect(panel.getByRole("button", { name: /Go to step/ })).toHaveCount(0);
 });
 
 for (const width of [1440, 1280, 1024]) {
@@ -265,7 +283,7 @@ for (const width of [1440, 1280, 1024]) {
 }
 
 for (const provider of ["claude", "codex"] as const) {
-  test(`${provider} without a summary shows visible text and the no-reasoning line`, async ({
+  test(`${provider} message without a summary shows its text and no per-step line`, async ({
     page,
   }) => {
     const panel = await openSavedFocus(page, [
@@ -279,7 +297,8 @@ for (const provider of ["claude", "codex"] as const) {
     ]);
     const first = panel.getByRole("button", { name: "Go to step 0" });
     await expect(first).toContainText("I found the workbook.");
-    await expect(first).toContainText(noReasoning);
+    await expect(first).not.toContainText(nothingThisStep);
+    await expect(panel).not.toContainText(nothingThisRun);
     await expect(panel.locator("[data-narration-summary]")).toHaveCount(0);
   });
 }

@@ -1,7 +1,54 @@
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
-import { providerNarration, scrubNarration } from "../src/canvas/agent-narration.ts";
+import {
+  formatNarrationTime,
+  type NarrationStep,
+  providerNarration,
+  scrubNarration,
+} from "../src/canvas/agent-narration.ts";
+import { AgentNarrationPanel } from "../src/components/canvas/AgentNarrationPanel.tsx";
+
+describe("narration panel empty states", () => {
+  const runLine = "This agent shared no reasoning for this run.";
+  const stepLine = "Nothing shared for this step.";
+  const render = (steps: NarrationStep[]) =>
+    renderToStaticMarkup(createElement(AgentNarrationPanel, { steps, onSeek: () => {} }));
+  const count = (html: string, text: string) => html.split(text).length - 1;
+
+  it("shows one run-level line and no steps when the run has no narration", () => {
+    const html = render([0, 1, 2].map((step) => ({ step, blocks: [] })));
+    expect(count(html, runLine)).toBe(1);
+    expect(count(html, stepLine)).toBe(0);
+    expect(html).not.toContain("Go to step");
+  });
+
+  it("shows the per-step line only under a step with no visible text", () => {
+    const html = render([
+      { step: 0, blocks: [{ kind: "message", text: "I found the workbook." }] },
+      { step: 1, blocks: [] },
+      { step: 2, blocks: [{ kind: "summary", text: "The table is ready." }] },
+    ]);
+    expect(count(html, runLine)).toBe(0);
+    expect(count(html, stepLine)).toBe(1);
+    const [, step0, step1, step2] = html.split('aria-label="Go to step');
+    expect(step0).not.toContain(stepLine);
+    expect(step1).toContain(stepLine);
+    expect(step2).not.toContain(stepLine);
+  });
+});
+
+describe("narration time", () => {
+  it("shows local time without milliseconds or a UTC suffix", () => {
+    const iso = "2026-11-21T12:00:02.345Z";
+    const shown = formatNarrationTime(iso, "en-US", "America/New_York").replace(/\s/g, " ");
+    expect(shown).toBe("7:00:02 AM");
+    expect(formatNarrationTime(iso, "en-GB", "Europe/London")).toBe("12:00:02");
+    expect(shown).not.toMatch(/utc|\.\d{3}/i);
+  });
+});
 
 describe("narration redaction", () => {
   const base64 = "tx7JH2Cf/DBq38nBz19ALOfN0vSUrK47W";

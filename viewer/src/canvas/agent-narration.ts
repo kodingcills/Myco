@@ -10,6 +10,11 @@ export interface NarrationStep {
   blocks: readonly NarrationBlock[];
 }
 
+/** Local wall-clock time without milliseconds, e.g. "7:00:02 AM". */
+export function formatNarrationTime(iso: string, locale?: string, timeZone?: string): string {
+  return new Intl.DateTimeFormat(locale, { timeStyle: "medium", timeZone }).format(new Date(iso));
+}
+
 const redacted = "[redacted]";
 const jwt =
   /\beyJ[a-zA-Z\d_-]*(?:\r?\n[ \t]*[a-zA-Z\d_-]+)*(?:\.[a-zA-Z\d_-]*(?:\r?\n[ \t]*[a-zA-Z\d_-]+)*){2}/g;

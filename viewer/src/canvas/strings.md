@@ -55,5 +55,6 @@ Every visible string in the S3 Run canvas prototype, audited for directness, sen
 - Saved runs open via `Open in Focus` and return via `Back to run`.
 - The rail says `Agent narration`, followed by `The agent’s own account. Separate from run evidence.` or `Simulated agent account. Separate from run evidence.`
 - Each entry shows `Step <number>`, the recorded time (or `Time unrecorded`), and any visible text. Label explicit, user-visible provider summaries `Reasoning summary`. Withhold raw thinking blocks.
-- Use `This agent shared no reasoning for this step.` when a step has no summary and `This agent shared no reasoning for this run.` when the run has no steps. Before live playback produces a step, show `Waiting for the first step.`
+- Show the recorded time as local wall-clock time without milliseconds (`7:00:02 AM`), never UTC or a log-style stamp. Keep the ISO value in the `time` element's `dateTime` and `title`.
+- When the run has no visible narration at all, show only `This agent shared no reasoning for this run.` instead of a list of steps. Otherwise show `Nothing shared for this step.` only under a step with no visible text, never under a message. Before live playback produces a step, show `Waiting for the first step.`
 - Show `Back to live` after the reader scrolls away or seeks an earlier step.
