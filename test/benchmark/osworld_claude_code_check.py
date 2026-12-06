@@ -23,6 +23,7 @@ import tempfile
 import threading
 import time
 import types
+from unittest.mock import patch
 
 ADAPTER, HOOK, WORK = sys.argv[1], sys.argv[2], sys.argv[3]
 
@@ -617,6 +618,57 @@ report["taskClock"] = {
     "lateShimFault": stream_case(late_shim_fault, "late-shim-fault"),
 }
 
+
+def gated_clock_case(name, capture_at, gate_at):
+    run_dir = fresh_dir("gated-clock-" + name)
+    clock = TickClock()
+    start = clock()
+    command, _ = fake_claude(run_dir, [])
+    agent = route.ClaudeCodeAgent(run_dir, "claude-opus-5-5", 32, claude_command=command,
+                                 task_timeout_s=100, turn_timeout_s=100, clock=clock)
+    calls = []
+
+    class Profile:
+        def bind(self, task_id, run_id, evidence_root):
+            return self.capture
+
+        def capture(self, request):
+            calls.append(["capture", clock() - start])
+            clock.t = start + capture_at
+
+    def gate_reply(*args, timeout, **kwargs):
+        calls.append(["gate", clock() - start, timeout])
+        clock.t = start + gate_at
+        msg = {"id": 2, "result": {"structuredContent": reply("verified", True, [])}}
+        return types.SimpleNamespace(stdout=json.dumps(msg))
+
+    run_id = "gated-clock-" + name
+    wrapped = hook.wrap_agent(agent, "gate-before-done", ["gate", "--evidence-root", run_dir],
+                              task_id="slide-pane", run_id=run_id, profile=Profile())
+    result = {"subtype": "success", "is_error": False, "result": "Done."}
+    session = StreamSession(clock, lambda _: ("result", result))
+    agent._started, agent._session = start, session
+    clock.t = start + 98  # StreamSession advances one second before returning DONE at 99 s.
+    with (patch.object(hook.subprocess, "run", side_effect=gate_reply),
+          patch.object(wrapped.gate, "check", wraps=wrapped.gate.check) as checked):
+        returned = wrapped.predict(INSTRUCTION)
+    after = wrapped.predict(INSTRUCTION) if not returned[1] else None
+    return {
+        "returned": returned, "after": after, "calls": calls, "gateChecks": checked.call_count,
+        "closed": session.closed,
+        "decisions": read_jsonl(rec.decisions_path(run_dir, run_id)),
+        "episode": read_jsonl(os.path.join(agent.trial_dir(), "episode.jsonl")),
+    }
+
+
+report["gatedTaskClock"] = {
+    "captureLate": gated_clock_case("capture-late", 101, 101),
+    "captureAtDeadline": gated_clock_case("capture-at-deadline", 100, 100),
+    "gateLate": gated_clock_case("gate-late", 99.25, 101),
+    "gateAtDeadline": gated_clock_case("gate-at-deadline", 99.25, 100),
+    "withinBudget": gated_clock_case("within-budget", 99.25, 99.75),
+}
+
 # Ruling (a): the stock agent never runs. wrap_agent refuses it in every arm before the episode
 # starts, even when it offers a trial binding and a recorder, so its predict (the paid API) never
 # runs. It lives in a module named like OSWorld's, built here because the trap refuses imports.
@@ -878,10 +930,11 @@ def bad_relay(answer):
 
     def serve():
         conn, _ = srv.accept()
-        conn.recv(65536)
-        conn.sendall(answer)
-        conn.close()
-        srv.close()
+        with conn, srv:
+            # Wait for the client's write shutdown before sending and closing the reply.
+            while conn.recv(65536):
+                pass
+            conn.sendall(answer)
 
     threading.Thread(target=serve, daemon=True).start()
     out = shim.relay(path, "run-1", "screenshot", {})

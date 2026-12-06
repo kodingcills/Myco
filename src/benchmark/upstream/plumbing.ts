@@ -45,7 +45,7 @@
  */
 import { type Dirent, lstatSync, readdirSync, readFileSync } from "node:fs";
 import { basename, isAbsolute, join, normalize, resolve } from "node:path";
-import { OSWORLD_PIN } from "./pins.ts";
+import { OSWORLD_PIN, OSWORLD_SLIDE_PANE_SETUP } from "./pins.ts";
 import {
   GATED_ARM,
   LEAD_RULINGS_954,
@@ -69,10 +69,10 @@ export const OSWORLD_PLUMBING_CHECK_SCHEMA = "myco.osworld.plumbing-check/1" as 
 export const PLUMBING_TASK_SET = "osworld-office-v1" as const;
 /** Pinned public tasks that download no asset (#756 attempt, item 5), by domain. */
 export const OSWORLD_PLUMBING_TASKS: Readonly<Record<string, string>> = {
-  "ef9d12bd-bcee-4ba0-a40e-918400f43ddf": "libreoffice_impress",
+  [OSWORLD_SLIDE_PANE_SETUP.taskId]: OSWORLD_SLIDE_PANE_SETUP.domain,
   "2cd43775-7085-45d8-89fa-9e35c0a915cf": "libreoffice_impress",
 };
-export const PLUMBING_DEFAULT_TASK = "ef9d12bd-bcee-4ba0-a40e-918400f43ddf";
+export const PLUMBING_DEFAULT_TASK = OSWORLD_SLIDE_PANE_SETUP.taskId;
 /** Plumbing property (b) needs the gate, so the plumbing trial runs the gated arm. */
 export const PLUMBING_ARM = GATED_ARM;
 
@@ -219,7 +219,7 @@ export function planModelRoute(input: ModelRouteInput): ModelRoutePlan {
     refusals.push(
       `the claude command must be one absolute, normalised executable path named ${CLAUDE_EXECUTABLE_NAME}, with no arguments (no env prefix, no --settings)`,
     );
-  const timeout = input.turnTimeoutS ?? 900;
+  const timeout = input.turnTimeoutS ?? Math.min(900, taskTimeout);
   if (!(Number.isInteger(timeout) && timeout >= 1 && timeout <= taskTimeout))
     refusals.push("the turn timeout must be a positive integer within the task wall clock");
   if (refusals.length > 0) return { refusals };
@@ -669,6 +669,7 @@ export function osworldPlumbingRow(
     graderVersion: r.grade.graderVersion,
     agentClaimedDone: r.grade.lastAction === "DONE",
     upstreamStatus: r.grade.status,
+    upstreamCodes: r.grade.codes,
     gateVerdict: null,
   };
 }

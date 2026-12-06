@@ -15,7 +15,9 @@
  * passes it as `--myco_model_route`, which the patch requires. It starts nothing else.
  *
  * Before anything starts, the launcher refuses any model but the pre-registered R1 model
- * (`R1_MODEL`, #1094), then:
+ * (`R1_MODEL`, #1094) and, for an evidence (non-plumbing) launch, any budget but the final cap
+ * pre-registered in `R1_CURRENT_PREREG` (v4, #1148: `R1_FINAL_BUDGET`, 32 steps and a 100 s task
+ * clock; codes `MAX_STEPS_NOT_PREREGISTERED`, `TASK_TIMEOUT_NOT_PREREGISTERED`), then:
  *  - reads the OSWorld checkout's commit and hashes every pinned harness file in it (the
  *    patched runner, `lib_run_single.py` with the task loop, the provider registry and the
  *    controllers) and every Myco fleet file (the provider and the image files), exactly the
@@ -76,7 +78,7 @@ import {
   planOsworldPlumbing,
   ROUTE_FILE,
 } from "./plumbing.ts";
-import { R1_ARMS, R1_MODEL } from "./prereg.ts";
+import { R1_ARMS, R1_FINAL_BUDGET, R1_MODEL } from "./prereg.ts";
 import {
   DESKTOP_LEDGER_FILE,
   DONE_HOOK,
@@ -95,8 +97,8 @@ import {
 
 /**
  * #1122: the trial's own bound. The route's task clock (`taskTimeoutS`, ruling (b)) is the
- * agent's budget: it runs from the session's first turn and ends the episode at the runner's next
- * `predict`. A trial also spends time the agent's clock never sees, and until #1122 nothing bounded
+ * agent's budget: it runs from the first `predict` and includes DONE capture and verification.
+ * A trial also spends time outside that budget, and until #1122 nothing bounded
  * it, so `--task-timeout` could not end a trial (the 2026-12-03/04 plumbing trial was killed by an
  * operator watchdog at 2700 s). The launcher now gives the runner at most `taskTimeoutS` plus
  * this allowance, the sum of the documented worst cases outside the agent's clock:
@@ -105,7 +107,8 @@ import {
  *  - the task's setup steps and OSWorld's own settles (60 s before the loop, 20 s after): 120 s;
  *  - the one action or DONE check in flight when the clock runs out: an action is up to the
  *    controller's 3 x 120 s tries with 5 s pauses plus the observation's 3 x 10 s, about 410 s;
- *    a DONE check is the capture's close, copy and reopen (30 + 120 + 60 s) and the gate (120 s);
+ *    the capture's close, copy and reopen can take up to 30 + 120 + 60 s. The allowance
+ *    conservatively also includes the gate's 120 s timeout, now limited by the remaining task time;
  *  - the evaluation: the setup controller's connection check (60 s) and an accessibility-tree
  *    getter (3 x 60 s with 5 s pauses): 250 s;
  *  - shutting the desktop down (one docker call, 120 s).
@@ -390,6 +393,13 @@ export function launchR1Trial(
   } else {
     const route = planModelRoute(routeInput);
     if ("refusals" in route) throw new LaunchError("MODEL_ROUTE_INVALID");
+    // Pre-registration v4 (#1148, lead ruling 2026-12-06): an evidence launch runs on exactly
+    // the final cap, 32 steps and 100 s per task, in every arm. A plumbing launch keeps the
+    // plumbing plan's own limits (within the 50-step, 1800 s cap).
+    if (opts.maxSteps !== R1_FINAL_BUDGET.maxSteps)
+      throw new LaunchError("MAX_STEPS_NOT_PREREGISTERED");
+    if (route.taskTimeoutS !== R1_FINAL_BUDGET.taskWallClockS)
+      throw new LaunchError("TASK_TIMEOUT_NOT_PREREGISTERED");
     runFiles = { [ROUTE_FILE]: route.content };
     routeContent = route.content;
     taskTimeoutS = route.taskTimeoutS;
@@ -414,6 +424,12 @@ export function launchR1Trial(
     },
     // #1103: the route file is bound into the stamp; the grader refuses one edited after launch.
     routeSha256: sha256Hex(routeContent),
+    // Lead ruling 2026-12-06: log the effective turn timeout and whether it was passed or
+    // defaulted. The value is the route file's own; the default itself is planModelRoute's.
+    turnTimeout: {
+      seconds: (JSON.parse(routeContent) as { turnTimeoutS: number }).turnTimeoutS,
+      source: opts.route?.turnTimeoutS !== undefined ? "explicit" : "defaulted",
+    },
   };
   const stamp: RunStamp = { ...unsigned, sha256: runStampSha256(unsigned) };
   writeFileSync(join(runDir, RUN_STAMP_FILE), `${JSON.stringify(stamp, null, 2)}\n`, {

@@ -665,8 +665,9 @@ reopens Impress, and dismisses the startup template picker with Escape. It requi
 pane in the reopened presentation and an explicit `ImpressView=false` in the raw XCU read
 through the fleet provider. A failed preflight records `SETUP_INVALID` before trial binding
 and produces no gate verdict or score. That task is ungradable and is never relaunched
-automatically; the results report the `SETUP_INVALID` count for each arm, and a high rate in
-any arm is a protocol failure to investigate. The setup read stays outside the gate's evidence
+automatically; the results report the `SETUP_INVALID` count for each arm, and (v4, #1148) any
+`SETUP_INVALID` in any arm is a protocol failure that stops results being read until it is
+investigated and a dated amendment records the outcome. The setup read stays outside the gate's evidence
 directory. The gate still judges the captured raw profile at DONE.
 
 **Model-free R1 setup probe.** Before any model trial, run one probe against the pinned fleet
@@ -828,7 +829,7 @@ by the hook (which itself still does no file access):
   (b) now holds a call to the same controller server. Its canonical hash (`preregSha256`, printed
   by `scripts/upstream-prereg-hash.ts`) is
   `4de2055eb99792d60958863a0e6d18c079b6041ea57ddc54716bc49ff0245b46`.
-- The current draft is [docs/benchmark/upstream/r1-public-prereg-v3.json](r1-public-prereg-v3.json)
+- The third pre-registration is [docs/benchmark/upstream/r1-public-prereg-v3.json](r1-public-prereg-v3.json)
   (#1142, #1145). It records the fixed LibreOffice process-state and thread-count request
   from #1143 and the shared slide-pane task setup, including the SETUP_INVALID reporting rule
   and the 2026-12-06 lead approval of that setup (by the engineering lead under Tiffany's
@@ -836,6 +837,42 @@ by the hook (which itself still does no file access):
   Its canonical SHA-256 is
   `c99c6c52c33d147fc5d941308599ebfdb149cb508079bc08ea108e6be9395afd`.
   Both earlier records are preserved under the pre-registration revision rule.
+- The current draft is [docs/benchmark/upstream/r1-public-prereg-v4.json](r1-public-prereg-v4.json)
+  (2026-12-06, #1148). Plumbing runs r1p-20261206p and r1p-20261206q exist under v3, so v4 is a
+  new file and v1 to v3 stay byte-identical. v4 changes only `version`, `supersedes`,
+  `amendment`, two appended `rulings` entries, `budget`, `agentRunner.taskSetup.failure` and
+  `leadRulingPending` (asset-license removed).
+  - SETUP_INVALID: the grader (`r1-grade.ts`) codes a task whose `traj.jsonl` ends with the
+    runner's single-key `{"Error": "<domain>/<task id> - SETUP_INVALID: <stage>"}` record and that
+    has no `result.txt` as ungradable with `SETUP_INVALID`. The grader requires the registered
+    Impress slide-pane task and a stage emitted by its pinned setup. Other missing results use
+    `RESULT_MISSING`. The analysis
+    (`analyzePublicR1`) lists each arm's count and task ids in `perArm`. Any SETUP_INVALID in any
+    arm refuses the analysis with `SETUP_INVALID_PROTOCOL_FAILURE` until the failure is
+    investigated and a dated amendment records the outcome. Such a task is never relaunched
+    automatically.
+  - Budget: the final cap is 32 steps and 100 s wall clock per task, the same for every task and
+    every arm. It is the larger plumbing measurement (task 2cd43775, 21 steps and 67.019 s, run
+    r1p-20261206q; task ef9d12bd took 4 steps and 13.808 s, run r1p-20261206p) plus 50%
+    (31.5 steps and 100.5285 s), set by the lead ruling at 32 steps and 100 s.
+    `budgetCap` (50 steps, 1800 s) stays the outer bound. `scripts/r1-launch.ts` refuses an
+    evidence launch with any other `--max-steps` (`MAX_STEPS_NOT_PREREGISTERED`) or
+    `--task-timeout` (`TASK_TIMEOUT_NOT_PREREGISTERED`); `--plumbing` keeps the plumbing limits.
+    The cap changes only by a dated amendment. A turn timeout must fit within the task cap.
+    When omitted, it is the smaller of 900 s and the task cap, so 100 s on an evidence launch
+    (lead ruling 2026-12-06); values over 100 s are refused (`MODEL_ROUTE_INVALID`). The route
+    file records the selected turn timeout, and the run stamp's `turnTimeout` records it with its
+    source, `explicit` or `defaulted`, under the stamp's digest. The operator's RECORD.md for
+    each evidence run copies that line (seconds and source). The task clock starts at the first prediction and runs through
+    capture and verification. The gate process gets at most the time remaining. If capture or
+    verification reaches the deadline, the route ends the task before any decision or DONE.
+  - Asset licence (lead ruling 2026-12-06, #682): the pending `asset-license` ruling is lifted.
+    The dataset card states Apache-2.0, so the 115 tasks that download from
+    `xlangai/ubuntu_osworld_file_cache` may run, by runtime download only, never vendored or
+    redistributed, with every fetch pinned to revision `e28460ae` by `hf_asset_pin.py`.
+
+  Its canonical SHA-256 is
+  `f6e3cf90c3dba87d6f9ce214b059403418ed5342fc484fe77dd9276dd631399c`.
 - `wrap_agent` binds it to this one trial (task id, run id) with the evidence root taken from
   this trial's own gate command: its one `--evidence-root <absolute dir>`, after `{taskId}` and
   `{runId}` are filled in. A gate command without exactly one absolute `--evidence-root`, or

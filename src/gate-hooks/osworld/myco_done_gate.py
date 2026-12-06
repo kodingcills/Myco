@@ -955,6 +955,7 @@ class DoneGate:
         self.clock = clock
         self.recorder = recorder
         self.capture = capture
+        self._task_expired = getattr(agent, "myco_stop_if_task_expired", lambda: False)
         self.started = clock()
         self.decisions = []
         self._pending = None
@@ -975,6 +976,8 @@ class DoneGate:
             self.feedback(self.agent, self._pending)
             self._pending = None
         response, actions = self.agent.predict(instruction, obs, *args, **kwargs)
+        if actions and self._task_expired():
+            return "", []
         if self.arm == "no-gate":
             return response, actions
         out = []
@@ -983,16 +986,23 @@ class DoneGate:
                 out.append(action)
                 continue
             if self.arm == "gate-before-done":
-                if self._capture() == "IMPRESS_UNSAVED_CLOSE_TIMEOUT":
+                capture_result = self._capture()
+                if self._task_expired():
+                    return "", []
+                if capture_result == "IMPRESS_UNSAVED_CLOSE_TIMEOUT":
                     accepted, verdict, codes = False, "refuted", ["IMPRESS_UNSAVED_CLOSE_TIMEOUT"]
                 else:
                     accepted, verdict, codes = self._check(response)
+                    if self._task_expired():
+                        return "", []
                 self._decide({"verdict": verdict, "accepted": accepted, "reasonCodes": codes})
                 pending = feedback_text(verdict, codes)
             elif self.arm == "self-check":
                 accepted, pending = self._reverify()
             else:
                 codes, probe = self._rules_check(instruction)
+                if self._task_expired():
+                    return "", []
                 accepted = not codes
                 self._decide({"selfCheck": "ok" if accepted else "problem",
                               "accepted": accepted, "reasonCodes": codes, "probe": probe})
@@ -1087,9 +1097,10 @@ class StdioGateClient:
     environment here; the server reads its own operator config.
     """
 
-    def __init__(self, argv, timeout=CHECK_TIMEOUT_S):
+    def __init__(self, argv, timeout=CHECK_TIMEOUT_S, task_time_remaining=None):
         self.argv = list(argv)
         self.timeout = timeout
+        self.task_time_remaining = task_time_remaining
 
     def check(self, request):
         lines = [
@@ -1101,9 +1112,16 @@ class StdioGateClient:
              "params": {"name": GATE_TOOL, "arguments": request}},
         ]
         wire = "".join(json.dumps(m) + "\n" for m in lines)
+        timeout = self.timeout
+        if self.task_time_remaining is not None:
+            remaining = self.task_time_remaining()
+            if remaining is not None:
+                if remaining <= 0:
+                    raise GateError("TASK_TIME_EXHAUSTED")
+                timeout = min(timeout, remaining)
         try:
             done = subprocess.run(self.argv, input=wire, capture_output=True, text=True,
-                                  timeout=self.timeout, check=False)
+                                  timeout=timeout, check=False)
         except (OSError, subprocess.SubprocessError) as exc:
             raise GateError("GATE_UNAVAILABLE") from exc
         for line in done.stdout.splitlines():
@@ -1173,7 +1191,8 @@ def wrap_agent(agent, arm, gate_argv=None, task_id=None, run_id=None, controller
         if profile is None:
             raise ValueError(CAPTURE_REQUIRED)
         capture = profile.bind(task_id, run_id, evidence_root)
-        gate = StdioGateClient(argv)
+        gate = StdioGateClient(
+            argv, task_time_remaining=getattr(agent, "myco_task_time_remaining", None))
     if arm not in SELF_CHECK_ARMS:
         controller = None
     # DoneGate refuses a missing or non-callable recorder (RECORDER_REQUIRED): no episode starts.
