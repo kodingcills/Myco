@@ -249,8 +249,8 @@ class CloseOutcome(unittest.TestCase):
                 if url == "http://127.0.0.1:5001/setup/close_window":
                     return 200, b"ok"
                 self.assertEqual(url, "http://127.0.0.1:5001/execute")
-                if body["command"] == ["pgrep", "-x", "soffice.bin"]:
-                    return 200, json.dumps({"returncode": 0, "output": "123\n"}).encode()
+                if body["command"] == ["ps", "-C", "soffice.bin", "-o", "state="]:
+                    return 200, json.dumps({"returncode": 0, "output": "S\n", "error": ""}).encode()
                 # The probe, as the provider expands it: a bounded run of the committed script.
                 self.assertEqual(body, {"command": EXPANDED + [fleet.SAVE_PROMPT_SCRIPT],
                                         "shell": False})

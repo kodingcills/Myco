@@ -779,7 +779,7 @@ by the hook (which itself still does no file access):
   fixed calls, the ones the capture makes, and refuses anything else before any request is
   sent (`DESKTOP_ROUTE_INVALID` for another route, `DESKTOP_BODY_INVALID` for any other body:
   another command, a shell string, an extra or missing key, a value of another type):
-  - `/execute` with `{"command": ["pgrep", "-x", "soffice.bin"], "shell": false}`;
+  - `/execute` with `{"command": ["ps", "-C", "soffice.bin", "-o", "state="], "shell": false}`;
   - `/execute` with `{"command": ["wmctrl", "-l"], "shell": false}`;
   - `/execute` with the fixed `myco-impress-save-prompt` request, expanded by the provider to
     a three-second read-only AT-SPI probe with a code-only result;
@@ -918,8 +918,8 @@ the window manager's close request that a title bar's close button sends. Neithe
 has a postconfig, so the capture does the same itself, on every DONE, through the provider's
 `desktop_call` only (`src/osworld-route/myco_profile_capture.py`):
 
-1. It asks whether `soffice.bin` runs (`pgrep -x` through `/execute`). If not, the profile on
-   disk is final: it is copied as it is, and nothing is closed or reopened.
+1. It checks every `soffice.bin` process state through `/execute`. A zombie has already exited
+   (#1139). With no live process, it copies the final profile without closing or reopening Impress.
 2. Otherwise it sends `close_window` for every window whose title names LibreOffice
    (`{"window_name": "LibreOffice", "strict": false, "by_class": false}`), again on each 0.5 s
    poll while `soffice.bin` runs, and waits at most `CLOSE_TIMEOUT_S` (30 s) for the process to
