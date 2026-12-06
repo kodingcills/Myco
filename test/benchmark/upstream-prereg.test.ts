@@ -821,11 +821,20 @@ describe("the public-R1 analysis refuses 'shown' while anything is pending", () 
     // Assessed under v4 itself, the same UTM records fail.
     expect(gate(assessParity(SAMPLE, SUBSET, utmRecords, CURRENT))).toEqual(["PARITY_NOT_PASSED"]);
     // A forged assessment: passing, this sample, but another mode or none.
-    for (const referenceMode of ["utm", null, undefined] as const)
-      expect(gate({ ...qemu, referenceMode } as ParityAssessment), String(referenceMode)).toEqual([
-        "PARITY_NOT_PASSED",
-        "PARITY_REFERENCE_MODE_MISMATCH",
-      ]);
+    // Non-strings that stringify to "qemu" too (round-3 verifier N3: a String() comparison).
+    const boxed = new String("qemu");
+    for (const referenceMode of [
+      "utm",
+      null,
+      undefined,
+      ["qemu"],
+      boxed,
+      { toString: () => "qemu" },
+    ])
+      expect(
+        gate({ ...qemu, referenceMode } as unknown as ParityAssessment),
+        String(referenceMode),
+      ).toEqual(["PARITY_NOT_PASSED", "PARITY_REFERENCE_MODE_MISMATCH"]);
     // No caller-supplied mode: a bare string is not a pre-registration.
     for (const s of ["qemu", "utm"])
       expect(assessParity(SAMPLE, SUBSET, qemuRecords, s)).toMatchObject({
@@ -834,6 +843,78 @@ describe("the public-R1 analysis refuses 'shown' while anything is pending", () 
         reasons: ["REFERENCE_HYPERVISOR_NOT_REGISTERED"],
       });
     expect(gate(null)).toEqual(["PREREG_INVALID:PARITY_SAMPLE_MISMATCH", "PARITY_NOT_PASSED"]);
+  });
+
+  it("#1164 B1-c: a record whose env is not a string is refused (PARITY_RECORD_ENV_INVALID) and never counted; on v4 the gate does not show such an assessment; the honest string form passes", () => {
+    const v4 = JSON.parse(JSON.stringify(CURRENT)) as Prereg;
+    at(v4 as Obj, "harness", "provider").imageDigest = REGISTERED_DIGEST;
+    const frozen = { ...v4, status: "frozen", leadRulingPending: [] } as Prereg;
+    const gate = (parity: ParityAssessment) =>
+      analyzePublicR1(frozen, SUBSET, allRows(), {
+        parity,
+        committedPreregHashes: new Set([preregSha256(frozen)]),
+      });
+    // Plain JSON, as a records file would hold it.
+    const honest = (): ParityRecord[] => JSON.parse(JSON.stringify(parityRecords({}, "qemu")));
+    const refIdx = honest().flatMap((r, i) => (r.env === "reference" ? [i] : []));
+    expect(refIdx).toHaveLength(10);
+    const lastIdx = refIdx.at(-1) as number;
+    const lastTask = honest()[lastIdx]?.taskId as string;
+    const withEnv = (env: unknown, hv: unknown, only?: number) =>
+      honest().map((r, i) => {
+        if (!refIdx.includes(i) || (only !== undefined && i !== only)) return r;
+        const { hypervisor: _h, ...rest } = r as ParityRecord & { hypervisor?: unknown };
+        return (
+          hv === undefined ? { ...rest, env } : { ...rest, env, hypervisor: hv }
+        ) as ParityRecord;
+      });
+    const envCodes = refIdx.map((i) => `PARITY_RECORD_ENV_INVALID:${i}`);
+    const incomplete = SAMPLE.tasks.map((t) => `TASK_INCOMPLETE:${t.taskId}`);
+
+    // The honest string form passes, and the gate on v4 shows it.
+    const ok = assessParity(SAMPLE, SUBSET, honest(), CURRENT);
+    expect(ok).toMatchObject({ passed: true, reasons: [], referenceMode: "qemu" });
+    expect(gate(ok)).toMatchObject({ verdict: "shown", reasons: [] });
+
+    // Every reference record as env ["reference"], stamped UTM or unstamped, or as [["reference"]].
+    for (const [label, env, hv] of [
+      ["array, stamped utm", ["reference"], { mode: "utm" }],
+      ["array, unstamped", ["reference"], undefined],
+      ["nested array, stamped utm", [["reference"]], { mode: "utm" }],
+      ["array, stamped qemu", ["reference"], { mode: "qemu" }],
+    ] as const) {
+      const a = assessParity(SAMPLE, SUBSET, withEnv(env, hv), CURRENT);
+      expect(a.passed, label).toBe(false);
+      expect(a.reasons, label).toEqual([...envCodes, ...incomplete]);
+      const g = gate(a);
+      expect(g.verdict, label).not.toBe("shown");
+      expect(g.reasons, label).toContain("PARITY_NOT_PASSED");
+    }
+
+    // One such record among nine honest QEMU records is enough to refuse.
+    for (const hv of [{ mode: "utm" }, undefined]) {
+      const a = assessParity(SAMPLE, SUBSET, withEnv(["reference"], hv, lastIdx), CURRENT);
+      expect(a.passed).toBe(false);
+      expect(a.reasons).toEqual([
+        `PARITY_RECORD_ENV_INVALID:${lastIdx}`,
+        `TASK_INCOMPLETE:${lastTask}`,
+      ]);
+      expect(gate(a).verdict).not.toBe("shown");
+      expect(gate(a).reasons).toContain("PARITY_NOT_PASSED");
+    }
+
+    // Other non-strings on either side, fleet records included.
+    for (const env of [null, 7, { toString: () => "reference" }, true]) {
+      const a = assessParity(SAMPLE, SUBSET, withEnv(env, { mode: "utm" }, lastIdx), CURRENT);
+      expect(a.reasons, String(env)).toContain(`PARITY_RECORD_ENV_INVALID:${lastIdx}`);
+    }
+    const fleetArray = honest().map((r, i) =>
+      i === 0 ? ({ ...r, env: ["fleet"] } as unknown as ParityRecord) : r,
+    );
+    expect(assessParity(SAMPLE, SUBSET, fleetArray, CURRENT).reasons).toEqual([
+      "PARITY_RECORD_ENV_INVALID:0",
+      `TASK_INCOMPLETE:${SAMPLE.tasks[0]?.taskId}`,
+    ]);
   });
 
   it("refuses unless parity passed on this record's sample: no assessment, a failed one, or another sample's", () => {

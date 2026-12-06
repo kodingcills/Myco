@@ -515,6 +515,9 @@ describe.runIf(hasPython)(
           left: [777, 778, 779, 780, 781],
           disposableLeft: false,
         });
+        // Round-3 verifier N3: the exact line with one more argument after the pidfile (790),
+        // and the exact line on pid 1, are never signalled.
+        expect(q.stopEdges).toEqual({ error: null, kills: [[4242, 15]], left: [1, 790] });
         // A QEMU that ignores SIGTERM gets SIGKILL after the stop wait.
         expect(q.stopStubborn).toEqual({
           error: null,
@@ -560,6 +563,8 @@ describe.runIf(hasPython)(
         expect(q.settle.partial8k).toEqual(refused);
         expect(q.settle.partial32k).toEqual(refused);
         expect(q.settle.atThreshold).toEqual({ error: null, screenshots: 4, kills: [] });
+        // Round-3 verifier N3: 70,000 bytes that are not a PNG never settle.
+        expect(q.settle.notPng).toEqual(refused);
         expect(q.thresholdConstant).toBe(65536);
       });
 

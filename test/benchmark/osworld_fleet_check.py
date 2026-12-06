@@ -444,6 +444,22 @@ with open(PIDFILE_PATH, "w", encoding="ascii") as f:
 with_env(Q_ENV, lambda: qp3.stop_emulator(Q_IMAGE))
 qr["stopForeign"] = {"error": err3, "kills": procs3.kills, "left": sorted(procs3.table),
                      "disposableLeft": os.path.exists(os.path.join(Q_RUN, "disposable"))}
+
+
+# Round-3 verifier N3: this run's exact command line with one more argument after the pidfile,
+# and the exact line on pid 1, are never signalled.
+class EdgeProcs(FakeProcs):
+    def launch(self, argv, env):
+        super().launch(argv, env)
+        exact = self.table[self.pid]
+        self.table[1] = exact
+        self.table[790] = exact + " -extra"
+
+
+procs_e = EdgeProcs()
+err_e, procs_e, qp_e = qemu_start(dict(Q_ENV, **{ref.ENDPOINT_ENV: ENDPOINT_OK}), procs=procs_e)
+with_env(Q_ENV, lambda: qp_e.stop_emulator(Q_IMAGE))
+qr["stopEdges"] = {"error": err_e, "kills": procs_e.kills, "left": sorted(procs_e.table)}
 # A QEMU that ignores SIGTERM is killed after the stop wait.
 
 
@@ -515,6 +531,9 @@ qr["settle"] = {
     # One settled poll between booting ones does not count: the streak restarts.
     "flicker": scripted_start([BOOT, SETTLED, SETTLED, BOOT, SETTLED, SETTLED, SETTLED]),
     "readyAtOnce": scripted_start([SETTLED]),
+    # Round-3 verifier N3: 64 KiB and more that is not a PNG never settles (desktop_ready sees
+    # a booting PNG first, so it is the settle check that meets the non-PNG frames).
+    "notPng": scripted_start([BOOT, (b"x" * 70000, SETTLED_TREE)], timeout=10),
     # The threshold itself (round 3): one byte under 65,536 is not settled, 65,536 is. A frame
     # between the flat 6,539 bytes and 64 KiB (an 8 KiB or 32 KiB partial draw) is refused.
     "justBelow": scripted_start([(PNG + b"\1" * (65535 - len(PNG)), SETTLED_TREE)], timeout=10),

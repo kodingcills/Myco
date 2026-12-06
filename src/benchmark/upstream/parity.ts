@@ -26,6 +26,8 @@
  * mode refuses the assessment (`REFERENCE_HYPERVISOR_NOT_REGISTERED`). The assessment records the
  * mode it was assessed under (`referenceMode`), and `analyzePublicR1` refuses an assessment whose
  * mode is not its own pre-registration's (`PARITY_REFERENCE_MODE_MISMATCH`, `PARITY_NOT_PASSED`).
+ * A record whose `env` is not a string is refused (`PARITY_RECORD_ENV_INVALID:<index>`) and never
+ * counted for either environment (B1-c).
  */
 import { MYCO_FLEET } from "./pins.ts";
 import { PARITY_RULE_PHRASE, parityReferenceMode, preregSha256 } from "./prereg.ts";
@@ -156,7 +158,14 @@ export function assessParity(
   const tasks = Array.isArray(sample.tasks) ? sample.tasks : [];
   const declared = new Set(tasks.map((t) => t.taskId));
   const byKey = new Map<string, ParityRecord>();
-  for (const r of records) {
+  for (const [index, r] of records.entries()) {
+    // #1164 B1-c: a record's env is used as a key, a lookup and the reference test below; a
+    // non-string (["reference"] stringifies to "reference") would be filed as the reference while
+    // the strict hypervisor test skipped it. Fail closed: such a record is refused and not counted.
+    if (typeof r.env !== "string") {
+      reasons.push(`PARITY_RECORD_ENV_INVALID:${index}`);
+      continue;
+    }
     const env = r.env as ParityEnv;
     const where = `${r.env}:${r.taskId}:${r.sequence}`;
     if (r.label !== "LIVE-SCRIPTED") reasons.push(`RECORD_NOT_LIVE:${where}`);
@@ -164,7 +173,7 @@ export function assessParity(
       reasons.push(`RECORD_SIMULATED:${where}`);
     if (r.graderVersion !== OSWORLD_EVALUATE_GRADER) reasons.push(`RECORD_NOT_UPSTREAM:${where}`);
     if (r.sampleSha256 !== sampleSha256) reasons.push(`RECORD_OTHER_SAMPLE:${where}`);
-    if (!(env in PARITY_ENVS) || r.provider !== PARITY_ENVS[env])
+    if (!Object.hasOwn(PARITY_ENVS, env) || r.provider !== PARITY_ENVS[env])
       reasons.push(`RECORD_PROVIDER_WRONG:${where}`);
     else if (harnessStampProblems(r.stamp, PARITY_ENVS[env]).length > 0)
       reasons.push(`RECORD_HARNESS_NOT_PINNED:${where}`);
