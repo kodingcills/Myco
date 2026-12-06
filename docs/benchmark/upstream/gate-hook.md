@@ -669,6 +669,23 @@ automatically; the results report the `SETUP_INVALID` count for each arm, and a 
 any arm is a protocol failure to investigate. The setup read stays outside the gate's evidence
 directory. The gate still judges the captured raw profile at DONE.
 
+**Model-free R1 setup probe.** Before any model trial, run one probe against the pinned fleet
+image and an OSWorld checkout with both documented patches applied. Use the fleet venv Python
+and a new output directory under an existing parent.
+
+```bash
+bash "$MYCO_CHECKOUT/scripts/r1-setup-probe.sh" \
+  "$OSWORLD_CHECKOUT" "$MYCO_CHECKOUT" "$VENV_PYTHON" "$FLEET_IMAGE" "$PROBE_OUTPUT_DIR"
+```
+
+The driver requires 10 GiB of free disk on `/`, holds the VM lock, uses Docker context
+`colima-myco-r1`, and caps the probe at 600 seconds including up to 30 seconds for shutdown.
+It writes `progress.log` and `report.json` to the output directory. `PASS` means the shared
+setup completed, the reopened Impress accessibility tree showed a hidden pane, and the raw
+XCU had explicit `ImpressView=false` both before and after another clean close. The report
+records only that property's XML and value from each read. On any other result, file an issue
+and hold model trials.
+
 The rule comes from the instruction and LibreOffice's configuration schema, not from
 OSWorld's evaluator. A `default` is the schema's value for a setting the profile has no entry
 for (LibreOffice writes only changed settings); it is an operator input, like a sealed
