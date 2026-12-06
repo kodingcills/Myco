@@ -6,29 +6,41 @@
 #     TASK_ID ARM RUN_PREFIX RESULTS_ROOT CLAUDE GATE_CMD
 #
 # - Refuses an existing run directory (<results root>/<run prefix>-<task id>) or driver log
-#   directory before it takes the VM lock or launches anything (exit 3), and a results root with
-#   less than 10 GiB free (exit 3).
-# - Holds the VM lock (scripts/vm-lock.sh) for the whole trial; the EXIT trap releases it on
-#   every exit path. A held lock is refused with vm-lock's exit 10.
+#   directory (exit 3), and a results root with less than 10 GiB free (exit 3). It creates
+#   neither before it holds the VM lock, so a refused lock leaves the run id free for a retry.
+# - Holds the VM lock (scripts/vm-lock.sh) for the whole trial. A held lock is refused with
+#   vm-lock's exit 10.
 # - Calls scripts/r1-launch.ts once, without --plumbing, with --max-steps 32, --task-timeout 100
 #   and an explicit --turn-timeout 100, under a hard wall cap (scripts/r1-runner-bound.mjs).
 #   The cap is above the launcher's own bound (the 100 s task clock plus TRIAL_OVERHEAD_S,
 #   1500 s, plus its kill grace of at most 30 s). It never relaunches, whatever the outcome.
+# - The lock is never released while a process of the trial is alive. The launcher's runner
+#   starts in a session of its own and can outlive the launcher, and it does not inherit the
+#   lock descriptor, so the driver tracks every process of the trial by the process table
+#   (scripts/r1-trial-procs.py: the outer bound, its descendants and their process groups,
+#   rescanned every second). When the launch ends, is interrupted (SIGHUP, SIGINT, SIGTERM) or
+#   reaches the wall cap, every tracked process still alive is sent SIGTERM, then SIGKILL with
+#   its group after a 60 s grace, and the lock is released only once none is left. If one
+#   survives SIGKILL, a keeper process holds the lock until it is gone and the driver exits 125.
 # - GATE_CMD is passed as --gate-cmd. It is required for gate-before-done; pass "" for an arm
 #   without one.
-# - After the launch, whatever its exit code, it reads the run's myco-run-stamp.json and
-#   appends one line to <results root>/RECORD.md: run id, task, arm, the stamp's turn timeout
-#   and its source, the launch exit code and the stamp's sha256. A missing stamp (20), an
-#   unparseable one (21), one without a turn timeout (22), one whose turn timeout is not
-#   explicit (23) or one naming another run, task or arm (24) is refused with that exit code
-#   and no RECORD.md line.
+# - After the launch, whatever its exit code, it checks the run's myco-run-stamp.json exactly as
+#   the grader does (scripts/r1-stamp-check.ts: schema, digest, run, task, arm) and appends one
+#   line to <results root>/RECORD.md: run id, task, arm, the stamp's turn timeout and its
+#   source, the launch exit code and the stamp's sha256. A stamp that is missing (20),
+#   unparseable (21), without a turn timeout (22), not explicit (23), for another run, task or
+#   arm (24), edited after it was written (25), not a run stamp (26) or with a turn timeout that
+#   is not a whole number of seconds from 1 to 100 (27) is refused with that exit code and no
+#   RECORD.md line; 28 when the check itself could not run.
 #
 # Exit: the launch's exit code (0 ran, 1 runner failed, 2 launcher refusal, 124 stopped at the
 # wall cap) when the stamp is accepted; 2 usage; 3 run directory, output or disk refusal; 10
-# lock held; 20 to 24 stamp refusals; 129, 130, 143 on SIGHUP, SIGINT, SIGTERM.
+# lock held; 20 to 28 stamp refusals; 125 a trial process survived SIGKILL (the lock is kept
+# until it exits); 129, 130, 143 on SIGHUP, SIGINT, SIGTERM.
 #
-# MYCO_R1_DRIVE_WALL_CAP_S replaces the wall cap, for the driver's own tests. Any override is
-# written to progress.log and to the trial's RECORD.md line.
+# For the driver's own tests only: MYCO_R1_DRIVE_WALL_CAP_S lowers the wall cap (1 to 1800 s)
+# and MYCO_R1_DRIVE_KILL_GRACE_S lowers the kill grace (1 to 60 s). Either override is written
+# to progress.log and to the trial's RECORD.md line.
 set -euo pipefail
 
 readonly MAX_STEPS=32
@@ -40,8 +52,9 @@ readonly GATED_ARM=gate-before-done
 # The launcher bounds its runner at TASK_TIMEOUT_S + TRIAL_OVERHEAD_S (1600 s) and kills its
 # group at most 30 s later; this cap sits above both.
 readonly WALL_CAP_DEFAULT_S=1800
-readonly KILL_GRACE_S=60
+readonly KILL_GRACE_DEFAULT_S=60
 readonly DISK_FLOOR_KIB=10485760
+readonly LOCK_KEPT_EXIT=125
 
 usage() {
   echo 'Usage: r1-evidence-drive.sh OSWORLD_CHECKOUT MYCO_CHECKOUT VENV_PYTHON IMAGE TASK_ID ARM RUN_PREFIX RESULTS_ROOT CLAUDE GATE_CMD' >&2
@@ -93,49 +106,84 @@ for path in "$python" "$claude"; do
   [[ $path == /* ]] && [ -f "$path" ] && [ -x "$path" ] || refuse EXECUTABLE_MISSING 2
 done
 tsx=$myco/node_modules/.bin/tsx
-for path in scripts/r1-launch.ts scripts/vm-lock.sh scripts/r1-runner-bound.mjs; do
+procs=$myco/scripts/r1-trial-procs.py
+for path in scripts/r1-launch.ts scripts/vm-lock.sh scripts/r1-runner-bound.mjs \
+  scripts/r1-trial-procs.py scripts/r1-stamp-check.ts; do
   [ -f "$myco/$path" ] || refuse MYCO_CHECKOUT_INCOMPLETE 2
 done
 [ -x "$tsx" ] || refuse MYCO_CHECKOUT_INCOMPLETE 2
 wall_cap=${MYCO_R1_DRIVE_WALL_CAP_S:-$WALL_CAP_DEFAULT_S}
-[[ $wall_cap =~ ^[1-9][0-9]*$ ]] || refuse WALL_CAP_INVALID 2
+[[ $wall_cap =~ ^[1-9][0-9]{0,3}$ ]] || refuse WALL_CAP_INVALID 2
+[ "$wall_cap" -le "$WALL_CAP_DEFAULT_S" ] || refuse WALL_CAP_ABOVE_DEFAULT 2
+kill_grace=${MYCO_R1_DRIVE_KILL_GRACE_S:-$KILL_GRACE_DEFAULT_S}
+[[ $kill_grace =~ ^[1-9][0-9]{0,1}$ ]] || refuse KILL_GRACE_INVALID 2
+[ "$kill_grace" -le "$KILL_GRACE_DEFAULT_S" ] || refuse KILL_GRACE_INVALID 2
 
 mkdir -p -- "$8"
 results_root=$(cd -- "$8" && pwd -P)
 run_id=$prefix-$task
 run_dir=$results_root/$run_id
 logs_dir=$results_root/drive-logs/$run_id
-if [ -e "$run_dir" ] || [ -L "$run_dir" ]; then refuse RUN_DIR_EXISTS 3; fi
-if [ -e "$logs_dir" ] || [ -L "$logs_dir" ]; then refuse OUTPUT_EXISTS 3; fi
+outputs_free() {
+  if [ -e "$run_dir" ] || [ -L "$run_dir" ]; then refuse RUN_DIR_EXISTS 3; fi
+  if [ -e "$logs_dir" ] || [ -L "$logs_dir" ]; then refuse OUTPUT_EXISTS 3; fi
+}
+outputs_free
 free=$(df -Pk "$results_root" | awk 'NR == 2 {print $4}')
 if ! [[ ${free:-} =~ ^[0-9]+$ ]] || [ "$free" -lt "$DISK_FLOOR_KIB" ]; then
   refuse DISK_FLOOR 3
 fi
-mkdir -p -- "$results_root/drive-logs"
-mkdir -- "$logs_dir"
-progress=$logs_dir/progress.log
-launch_log=$logs_dir/launch.log
 record=$results_root/RECORD.md
+driver_pgid=$(ps -o pgid= -p "$$" | tr -d ' ')
+[[ $driver_pgid =~ ^[0-9]+$ ]] || refuse PROCESS_TABLE_UNREADABLE 2
 
 source "$myco/scripts/vm-lock.sh"
+
+# The trial's processes, as r1-trial-procs.py tokens; bound_pid is the outer bound while it runs.
+launched=
 bound_pid=
+trial=
+# scan SIGNAL: refresh the tracked set (and send SIGNAL to it unless it is -). Fails, leaving
+# the set as it was, when the process table could not be read.
+scan() {
+  local out
+  # shellcheck disable=SC2086 # tokens are [0-9A-Za-z:_] words
+  out=$(python3 -I "$procs" scan "$1" "${bound_pid:-0}" "$$" "$driver_pgid" $trial) || return 1
+  trial=$out
+}
+# Stop every tracked process still alive: SIGTERM, the grace, then SIGKILL with its group.
+# Succeeds only when a fresh scan finds none left.
+reap() {
+  local i
+  if scan - && [ -z "$trial" ]; then return 0; fi
+  note "TRIAL_STOP SIGTERM to $trial"
+  scan TERM || true
+  for ((i = 0; i < kill_grace * 5; i++)); do
+    if scan - && [ -z "$trial" ]; then return 0; fi
+    sleep 0.2
+  done
+  note "TRIAL_STOP SIGKILL to $trial"
+  scan KILL || true
+  for ((i = 0; i < 50; i++)); do
+    if scan - && [ -z "$trial" ]; then return 0; fi
+    if [ "$i" -gt 0 ] && [ $((i % 10)) -eq 0 ]; then scan KILL || true; fi
+    sleep 0.2
+  done
+  return 1
+}
+# A tracked process survived SIGKILL (or the table could not be read): a keeper in its own
+# session keeps the lock descriptor until the last one is gone, and the driver exits 125.
+keep_lock() {
+  note "LOCK_KEPT trial processes alive: ${trial:-unknown}; a keeper holds the lock until they exit"
+  # shellcheck disable=SC2086
+  nohup python3 -I "$procs" hold "$driver_pgid" ${trial:-0:unknown} </dev/null >/dev/null 2>&1 &
+  exit "$LOCK_KEPT_EXIT"
+}
 terminate() {
-  local child i
-  if [ -n "$bound_pid" ]; then
+  trap '' HUP INT TERM
+  if [ -n "$launched" ]; then
     note "INTERRUPTED signal exit=$1"
-    # The bound passes SIGTERM on to the launcher's process group. A group still running after
-    # the grace is killed with the bound, so nothing that inherited the lock outlives the driver.
-    child=$(pgrep -P "$bound_pid" 2>/dev/null || true)
-    kill -TERM "$bound_pid" 2>/dev/null || true
-    for ((i = 0; i < KILL_GRACE_S; i++)); do
-      kill -0 "$bound_pid" 2>/dev/null || break
-      sleep 1
-    done
-    if kill -0 "$bound_pid" 2>/dev/null; then
-      if [ -n "$child" ]; then kill -KILL -- "-$child" 2>/dev/null || true; fi
-      kill -KILL "$bound_pid" 2>/dev/null || true
-    fi
-    wait "$bound_pid" 2>/dev/null || true
+    reap || keep_lock
   fi
   exit "$1"
 }
@@ -144,13 +192,27 @@ trap 'terminate 129' HUP
 trap 'terminate 130' INT
 trap 'terminate 143' TERM
 
-vm_lock_acquire "r1-evidence-drive-$run_id" "$progress" || {
+vm_lock_acquire "r1-evidence-drive-$run_id" || {
   status=$?
   note LOCK_REFUSED
   exit "$status"
 }
+# Created only now, so a refused lock leaves nothing behind for this run id.
+outputs_free
+mkdir -p -- "$results_root/drive-logs"
+mkdir -- "$logs_dir"
+progress=$logs_dir/progress.log
+launch_log=$logs_dir/launch.log
 note "LOCK_ACQUIRED pid $$ disk ${free}KiB"
-if [ "$wall_cap" != "$WALL_CAP_DEFAULT_S" ]; then note "WALL_CAP_OVERRIDE ${wall_cap}s"; fi
+overrides=
+if [ "$wall_cap" != "$WALL_CAP_DEFAULT_S" ]; then
+  note "WALL_CAP_OVERRIDE ${wall_cap}s"
+  overrides="$overrides, wall cap override ${wall_cap} s"
+fi
+if [ "$kill_grace" != "$KILL_GRACE_DEFAULT_S" ]; then
+  note "KILL_GRACE_OVERRIDE ${kill_grace}s"
+  overrides="$overrides, kill grace override ${kill_grace} s"
+fi
 export DOCKER_CONTEXT=colima-myco-r1
 cd "$myco"
 
@@ -173,9 +235,15 @@ launch=(
 if [ -n "$gate" ]; then launch+=(--gate-cmd "$gate"); fi
 
 note "LAUNCH_START run $run_id task $task arm $arm wall cap ${wall_cap}s"
-node "$myco/scripts/r1-runner-bound.mjs" "$wall_cap" "$KILL_GRACE_S" "${launch[@]}" \
+launched=1
+node "$myco/scripts/r1-runner-bound.mjs" "$wall_cap" "$kill_grace" "${launch[@]}" \
   3>>"$progress" >>"$launch_log" 2>&1 </dev/null &
 bound_pid=$!
+while kill -0 "$bound_pid" 2>/dev/null; do
+  scan - || true
+  sleep 1 &
+  wait "$!" 2>/dev/null || true
+done
 status=0
 wait "$bound_pid" || status=$?
 bound_pid=
@@ -184,53 +252,29 @@ if grep -qx RUNNER_TIMED_OUT "$progress"; then
   note LAUNCH_WALL_CAP_REACHED
 fi
 note "LAUNCH_END exit=$status"
+reap || keep_lock
+note "TRIAL_PROCESSES_GONE"
 
-# Read the stamp the launcher wrote. Every value on the RECORD.md line except the exit code
-# comes from it, never from this driver's own options.
+# Check the stamp the launcher wrote, as the grader does. Every value on the RECORD.md line
+# except the exit code comes from it, never from this driver's own options.
 stamp_status=0
-stamp=$(python3 -I -c '
-import json, re, sys
-path, run_id, task, arm = sys.argv[1:]
-try:
-    with open(path, encoding="utf-8") as f:
-        text = f.read()
-except FileNotFoundError:
-    sys.exit(20)
-except (OSError, UnicodeDecodeError):
-    sys.exit(21)
-try:
-    stamp = json.loads(text)
-except ValueError:
-    sys.exit(21)
-if not isinstance(stamp, dict):
-    sys.exit(21)
-sha = stamp.get("sha256")
-if not isinstance(sha, str) or not re.fullmatch(r"[0-9a-f]{64}", sha):
-    sys.exit(21)
-if stamp.get("runId") != run_id or stamp.get("taskId") != task or stamp.get("arm") != arm:
-    sys.exit(24)
-tt = stamp.get("turnTimeout")
-if not isinstance(tt, dict):
-    sys.exit(22)
-seconds = tt.get("seconds")
-if isinstance(seconds, bool) or not isinstance(seconds, (int, float)) or not seconds > 0:
-    sys.exit(22)
-if tt.get("source") != "explicit":
-    sys.exit(23)
-print("\t".join((format(seconds, "g"), tt["source"], sha)))
-' "$run_dir/myco-run-stamp.json" "$run_id" "$task" "$arm") || stamp_status=$?
+stamp=$("$tsx" "$myco/scripts/r1-stamp-check.ts" "$run_dir" "$run_id" "$task" "$arm" 2>/dev/null) ||
+  stamp_status=$?
 case "$stamp_status" in
   0) ;;
   20) refuse STAMP_MISSING 20 ;;
+  21) refuse STAMP_UNPARSEABLE 21 ;;
   22) refuse TURN_TIMEOUT_MISSING 22 ;;
   23) refuse TURN_TIMEOUT_NOT_EXPLICIT 23 ;;
   24) refuse STAMP_MISMATCH 24 ;;
-  *) refuse STAMP_UNPARSEABLE 21 ;;
+  25) refuse STAMP_DIGEST_MISMATCH 25 ;;
+  26) refuse STAMP_INVALID 26 ;;
+  27) refuse TURN_TIMEOUT_OUT_OF_RANGE 27 ;;
+  *) refuse STAMP_CHECK_FAILED 28 ;;
 esac
 IFS=$'\t' read -r seconds source sha <<< "$stamp"
 
-line="- run $run_id, task $task, arm $arm: turn-timeout $seconds s ($source), launch exit $status, stamp sha256 $sha"
-if [ "$wall_cap" != "$WALL_CAP_DEFAULT_S" ]; then line="$line, wall cap override ${wall_cap} s"; fi
+line="- run $run_id, task $task, arm $arm: turn-timeout $seconds s ($source), launch exit $status, stamp sha256 $sha$overrides"
 printf '%s\n' "$line" >> "$record"
 note "RECORDED $line"
 exit "$status"
