@@ -1,24 +1,43 @@
-"""Track and stop every process of one R1 evidence trial (#1158 round 2, B1).
+"""Track and stop every process of one R1 evidence trial (#1158 rounds 2 and 3, B1).
 
-scripts/r1-evidence-drive.sh holds the VM lock for a trial. The launcher's runner starts in a
-new session (scripts/r1-runner-bound.mjs), so it is in no process group of the driver's, and it
-can outlive the launcher. The driver therefore tracks the trial by the process table, with this
-file, and releases the lock only when nothing it tracked is left.
+scripts/r1-evidence-drive.sh holds the VM lock for a trial. Each of the trial's two bounds
+(scripts/r1-runner-bound.mjs: the driver's wall cap around the launcher, and the launcher's own
+bound around the runner) starts its child in a new session, so the trial's processes are in no
+process group of the driver's and can outlive the launcher. The driver therefore tracks the
+trial by the process table, with this file, and releases the lock only when nothing of the
+trial is left.
 
-  python3 -I r1-trial-procs.py scan SIGNAL ROOT DRIVER DRIVER_PGID [TOKEN...]
-  python3 -I r1-trial-procs.py hold DRIVER_PGID TOKEN...
+  python3 -I r1-trial-procs.py scan SIGNAL ROOT DRIVER DRIVER_PGID REGISTER RETIRED [TOKEN...]
+  python3 -I r1-trial-procs.py hold DRIVER_PGID REGISTER RETIRED [TOKEN...]
+
+The trial's identity is its register, REGISTER: a file the driver creates empty before the
+launch and names in MYCO_R1_TRIAL_GROUPS. A bound that finds that variable starts its child
+through a /bin/sh shim that, as the leader of the new session, appends its own pid (the new
+process group's id) to the register before it execs the real command. So every process group
+the trial creates is in the register before any code of the launcher or the runner runs, and a
+member of one is found however many of its ancestors have died. A group can never gain a
+member once it is empty, so a registered group that a scan finds empty is retired for good
+(RETIRED, a comma-separated list, `-` for none, carried by the driver from scan to scan) and
+its id is never signalled again, even if the system reuses it. The register is read before the
+process table, so a group registered after the table was read is never mistaken for an empty one.
 
 - A token is `<pid>:<start time>`, so a reused pid is never mistaken for a tracked process.
-- `scan` prints, on one line, the tokens of every live (non-zombie) process of the trial: ROOT
-  (the driver's outer bound, counted only while its parent is DRIVER), every still-live process
-  named by a TOKEN, and, to a fixed point, every child of one of those and every member of one
-  of their process groups other than DRIVER_PGID. When SIGNAL is not `-` it then sends it to
-  each of those processes and to each of those groups. It exits 1 when the process table
-  cannot be read, so the driver never mistakes an unread table for an empty trial.
+- `scan` prints two lines: the tokens of every live (non-zombie) process of the trial, then the
+  retired groups. A process belongs to the trial when it is ROOT (the driver's outer bound,
+  counted only while its parent is DRIVER), a still-live process named by a TOKEN, a member of
+  a registered group that is not retired, or, to a fixed point, a child of a member or a member
+  of a member's process group other than DRIVER_PGID. When SIGNAL is not `-` it then sends it
+  to each of those processes and to each of those groups. It exits 1 when the process table or
+  the register cannot be read, so the driver never mistakes an unread table for an empty trial.
 - `hold` is the keeper the driver leaves behind when SIGKILL did not end the trial. It starts
   its own session, keeps the descriptors it inherited (the driver's lock descriptor among them)
   and exits only when no process of the trial is left; while the table cannot be read it keeps
   holding.
+
+Known limit: a descendant that leaves its group (setsid or setpgid) is followed only through its
+parent, so it escapes when its parent dies before a scan (once a second) has seen it. Nothing
+in the real trial tree does this as far as the round-2 review found: the two places that start
+a new session (the agent's `claude`, the fleet provider's `docker cp`) keep a live parent.
 """
 
 import os
@@ -49,10 +68,25 @@ def table():
     return rows
 
 
-def trial(rows, root, driver, driver_pgid, tokens):
+def registered(path):
+    """The process groups named in the register; an unreadable register raises OSError."""
+    if path == "-":
+        return set()
+    with open(path, encoding="ascii", errors="replace") as f:
+        return {int(word) for word in f.read().split() if word.isdigit() and int(word) > 1}
+
+
+def parse_retired(arg):
+    return {int(word) for word in arg.split(",") if word.isdigit()}
+
+
+def trial(rows, root, driver, driver_pgid, tokens, register, retired):
     def live(pid):
         return pid in rows and "Z" not in rows[pid][2]
 
+    live_groups = {rows[p][1] for p in rows if live(p)}
+    retired = retired | {g for g in register if g not in live_groups}
+    registry = register - retired - {driver_pgid, 0, 1}
     members = set()
     for token in tokens:
         pid, _, start = token.partition(":")
@@ -64,29 +98,37 @@ def trial(rows, root, driver, driver_pgid, tokens):
     changed = True
     while changed:
         changed = False
-        groups = {rows[p][1] for p in members} - {driver_pgid, 0, 1}
+        groups = ({rows[p][1] for p in members} | registry) - {driver_pgid, 0, 1}
         for pid, (ppid, pgid, _, _) in rows.items():
             if pid in members or pid in excluded or not live(pid):
                 continue
             if ppid in members or pgid in groups:
                 members.add(pid)
                 changed = True
-    groups = {rows[p][1] for p in members} - {driver_pgid, 0, 1}
-    return members, groups
+    groups = ({rows[p][1] for p in members} | registry) - {driver_pgid, 0, 1}
+    return members, groups, retired
 
 
 def tokens_of(rows, members):
     return " ".join(f"{pid}:{rows[pid][3]}" for pid in sorted(members))
 
 
+def retired_of(retired):
+    return ",".join(str(g) for g in sorted(retired)) or "-"
+
+
 def scan(argv):
     sig, root, driver, driver_pgid = argv[0], int(argv[1]), int(argv[2]), int(argv[3])
     try:
+        register = registered(argv[4])
         rows = table()
     except (OSError, subprocess.SubprocessError):
         return 1
-    members, groups = trial(rows, root, driver, driver_pgid, argv[4:])
+    members, groups, retired = trial(
+        rows, root, driver, driver_pgid, argv[6:], register, parse_retired(argv[5])
+    )
     print(tokens_of(rows, members))
+    print(retired_of(retired))
     if sig != "-":
         number = getattr(signal, f"SIG{sig}")
         for pid in members:
@@ -103,18 +145,19 @@ def scan(argv):
 
 
 def hold(argv):
-    driver_pgid, tokens = int(argv[0]), argv[1:]
+    driver_pgid, path, retired, tokens = int(argv[0]), argv[1], parse_retired(argv[2]), argv[3:]
     try:
         os.setsid()
     except OSError:
         pass
     while True:
         try:
+            register = registered(path)
             rows = table()
         except (OSError, subprocess.SubprocessError):
             time.sleep(1)
             continue
-        members, _ = trial(rows, 0, 0, driver_pgid, tokens)
+        members, _, retired = trial(rows, 0, 0, driver_pgid, tokens, register, retired)
         if not members:
             return 0
         tokens = tokens_of(rows, members).split()
@@ -123,9 +166,13 @@ def hold(argv):
 
 if __name__ == "__main__":
     command, rest = (sys.argv[1], sys.argv[2:]) if len(sys.argv) > 1 else ("", [])
-    if command == "scan" and len(rest) >= 4:
+    if command == "scan" and len(rest) >= 6:
         sys.exit(scan(rest))
-    if command == "hold" and len(rest) >= 2:
+    if command == "hold" and len(rest) >= 3:
         sys.exit(hold(rest))
-    print("Usage: r1-trial-procs.py scan SIGNAL ROOT DRIVER DRIVER_PGID [TOKEN...] | hold DRIVER_PGID TOKEN...", file=sys.stderr)
+    print(
+        "Usage: r1-trial-procs.py scan SIGNAL ROOT DRIVER DRIVER_PGID REGISTER RETIRED [TOKEN...]"
+        " | hold DRIVER_PGID REGISTER RETIRED [TOKEN...]",
+        file=sys.stderr,
+    )
     sys.exit(2)

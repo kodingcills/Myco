@@ -14,14 +14,25 @@
 #   and an explicit --turn-timeout 100, under a hard wall cap (scripts/r1-runner-bound.mjs).
 #   The cap is above the launcher's own bound (the 100 s task clock plus TRIAL_OVERHEAD_S,
 #   1500 s, plus its kill grace of at most 30 s). It never relaunches, whatever the outcome.
-# - The lock is never released while a process of the trial is alive. The launcher's runner
-#   starts in a session of its own and can outlive the launcher, and it does not inherit the
-#   lock descriptor, so the driver tracks every process of the trial by the process table
-#   (scripts/r1-trial-procs.py: the outer bound, its descendants and their process groups,
-#   rescanned every second). When the launch ends, is interrupted (SIGHUP, SIGINT, SIGTERM) or
-#   reaches the wall cap, every tracked process still alive is sent SIGTERM, then SIGKILL with
-#   its group after a 60 s grace, and the lock is released only once none is left. If one
-#   survives SIGKILL, a keeper process holds the lock until it is gone and the driver exits 125.
+# - The lock is held until no process of the trial is left. The launcher starts in a session
+#   of its own under the wall cap, the runner in another under the launcher's bound, either can
+#   outlive its parent, and the runner does not inherit the lock descriptor. So the trial has an
+#   identity every process of it carries from its first instant: its process groups. The driver
+#   creates an empty register (drive-logs/<run id>/trial-groups) and names it in
+#   MYCO_R1_TRIAL_GROUPS; each bound (scripts/r1-runner-bound.mjs) starts its child through a
+#   shim that, as the new session's leader, appends the new group's id to the register before
+#   it execs anything, so both groups are registered before the launcher or the runner runs.
+#   Group ids work the same on macOS and Linux, and a process stays in its group when its
+#   parent dies. scripts/r1-trial-procs.py enumerates the trial as the outer bound, the members
+#   of every registered group, and, to a fixed point, their children and the members of their
+#   groups (rescanned every second). When the launch ends, is interrupted (SIGHUP, SIGINT,
+#   SIGTERM), reaches the wall cap, or the driver exits for any other reason after the launch,
+#   every process so enumerated is sent SIGTERM, then SIGKILL with its group after a 60 s grace,
+#   and the lock is released only after a fresh enumeration finds none left. If one survives
+#   SIGKILL, a keeper process holds the lock until it is gone and the driver exits 125.
+#   Known limit: a descendant that leaves its group (setsid or setpgid) is followed only through
+#   its parent, so it escapes if its parent dies before a scan has seen it. Nothing in the real
+#   trial tree does this (#1160 round-2 review): its new sessions keep a live parent.
 # - GATE_CMD is passed as --gate-cmd. It is required for gate-before-done; pass "" for an arm
 #   without one.
 # - After the launch, whatever its exit code, it checks the run's myco-run-stamp.json exactly as
@@ -139,55 +150,85 @@ driver_pgid=$(ps -o pgid= -p "$$" | tr -d ' ')
 
 source "$myco/scripts/vm-lock.sh"
 
-# The trial's processes, as r1-trial-procs.py tokens; bound_pid is the outer bound while it runs.
+# The trial's processes, as r1-trial-procs.py tokens; bound_pid is the outer bound while it runs;
+# groups is the trial's register and retired the registered groups already found empty.
 launched=
+settled=
 bound_pid=
 trial=
+groups=
+retired=-
 # scan SIGNAL: refresh the tracked set (and send SIGNAL to it unless it is -). Fails, leaving
-# the set as it was, when the process table could not be read.
+# the set as it was, when the process table or the register could not be read.
 scan() {
   local out
   # shellcheck disable=SC2086 # tokens are [0-9A-Za-z:_] words
-  out=$(python3 -I "$procs" scan "$1" "${bound_pid:-0}" "$$" "$driver_pgid" $trial) || return 1
-  trial=$out
+  out=$(python3 -I "$procs" scan "$1" "${bound_pid:-0}" "$$" "$driver_pgid" "$groups" \
+    "$retired" $trial) || return 1
+  trial=${out%%$'\n'*}
+  retired=${out#*$'\n'}
 }
-# Stop every tracked process still alive: SIGTERM, the grace, then SIGKILL with its group.
-# Succeeds only when a fresh scan finds none left.
+# Stop every process of the trial: SIGTERM, the grace, then SIGKILL with its group. Succeeds,
+# and settles the trial, only when a fresh enumeration (registered groups included) finds none.
 reap() {
-  local i
-  if scan - && [ -z "$trial" ]; then return 0; fi
-  note "TRIAL_STOP SIGTERM to $trial"
+  local i end
+  if scan - && [ -z "$trial" ]; then settled=1; return 0; fi
+  note "TRIAL_STOP SIGTERM to $trial" || true
   scan TERM || true
-  for ((i = 0; i < kill_grace * 5; i++)); do
-    if scan - && [ -z "$trial" ]; then return 0; fi
+  # SECONDS counts whole seconds, so the grace runs between kill_grace and kill_grace + 1 s
+  # (round 2 measured 1.4 times the nominal grace when it was counted in polls).
+  end=$((SECONDS + kill_grace + 1))
+  while [ "$SECONDS" -lt "$end" ]; do
+    if scan - && [ -z "$trial" ]; then settled=1; return 0; fi
     sleep 0.2
   done
-  note "TRIAL_STOP SIGKILL to $trial"
+  note "TRIAL_STOP SIGKILL to $trial" || true
   scan KILL || true
   for ((i = 0; i < 50; i++)); do
-    if scan - && [ -z "$trial" ]; then return 0; fi
+    if scan - && [ -z "$trial" ]; then settled=1; return 0; fi
     if [ "$i" -gt 0 ] && [ $((i % 10)) -eq 0 ]; then scan KILL || true; fi
     sleep 0.2
   done
   return 1
 }
-# A tracked process survived SIGKILL (or the table could not be read): a keeper in its own
-# session keeps the lock descriptor until the last one is gone, and the driver exits 125.
-keep_lock() {
-  note "LOCK_KEPT trial processes alive: ${trial:-unknown}; a keeper holds the lock until they exit"
+# A process of the trial survived SIGKILL (or the table could not be read): a keeper in its own
+# session keeps the lock descriptor until the register and the tokens name nothing alive.
+start_keeper() {
+  settled=1
+  note "LOCK_KEPT trial processes alive: ${trial:-unknown}; a keeper holds the lock until they exit" || true
   # shellcheck disable=SC2086
-  nohup python3 -I "$procs" hold "$driver_pgid" ${trial:-0:unknown} </dev/null >/dev/null 2>&1 &
+  nohup python3 -I "$procs" hold "$driver_pgid" "$groups" "$retired" $trial \
+    </dev/null >/dev/null 2>&1 &
+  note "KEEPER pid $!" || true
+}
+keep_lock() {
+  start_keeper
   exit "$LOCK_KEPT_EXIT"
 }
 terminate() {
   trap '' HUP INT TERM
   if [ -n "$launched" ]; then
-    note "INTERRUPTED signal exit=$1"
+    note "INTERRUPTED signal exit=$1" || true
     reap || keep_lock
   fi
   exit "$1"
 }
-trap vm_lock_release EXIT
+# Whatever ends the driver after the launch (a failed command under set -e included), the trial
+# is enumerated and stopped before the lock is released.
+finish() {
+  local status=$?
+  if [ -n "$launched" ] && [ -z "$settled" ]; then
+    trap '' HUP INT TERM
+    note "TRIAL_STOP_ON_EXIT exit=$status" || true
+    if ! reap; then
+      start_keeper
+      status=$LOCK_KEPT_EXIT
+    fi
+  fi
+  vm_lock_release
+  exit "$status"
+}
+trap finish EXIT
 trap 'terminate 129' HUP
 trap 'terminate 130' INT
 trap 'terminate 143' TERM
@@ -234,10 +275,12 @@ launch=(
 )
 if [ -n "$gate" ]; then launch+=(--gate-cmd "$gate"); fi
 
+groups=$logs_dir/trial-groups
+: > "$groups"
 note "LAUNCH_START run $run_id task $task arm $arm wall cap ${wall_cap}s"
 launched=1
-node "$myco/scripts/r1-runner-bound.mjs" "$wall_cap" "$kill_grace" "${launch[@]}" \
-  3>>"$progress" >>"$launch_log" 2>&1 </dev/null &
+MYCO_R1_TRIAL_GROUPS=$groups node "$myco/scripts/r1-runner-bound.mjs" "$wall_cap" "$kill_grace" \
+  "${launch[@]}" 3>>"$progress" >>"$launch_log" 2>&1 </dev/null &
 bound_pid=$!
 while kill -0 "$bound_pid" 2>/dev/null; do
   scan - || true

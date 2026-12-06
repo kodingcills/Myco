@@ -8,6 +8,7 @@
  */
 import { type ChildProcess, spawn, spawnSync } from "node:child_process";
 import {
+  chmodSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -19,7 +20,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, dirname, join, resolve } from "node:path";
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it } from "vitest";
 import {
   RUN_STAMP_SCHEMA,
   resultTxtPath,
@@ -94,6 +95,10 @@ mkdir "$run"
 if [ -f "$STUB_DIR/stamp.json" ]; then cat "$STUB_DIR/stamp.json" > "$run/myco-run-stamp.json"; fi
 touch "$STUB_DIR/started"
 if [ -n "\${STUB_RUNNER:-}" ]; then
+  if [ -n "\${STUB_GATE:-}" ]; then
+    touch "$STUB_DIR/at-gate"
+    while [ ! -f "$STUB_DIR/go" ]; do sleep 0.01; done
+  fi
   bound="$(cd "$(dirname "$0")/../.." && pwd)/scripts/r1-runner-bound.mjs"
   exec node -e '
 const { spawnSync } = require("node:child_process");
@@ -109,10 +114,34 @@ exit "\${STUB_EXIT:-0}"
  * The stub runner, in its own session under the real bound. "ignore" ignores SIGTERM, SIGINT
  * and SIGHUP, and so does its grandchild; "slow" takes 6 s to stop after its first signal and
  * its grandchild dies at once. It records its pid, its parent's (the inner bound) and the
- * grandchild's.
+ * grandchild's. "orphan" leaves an orphan in its own group (a child forks it and exits at once,
+ * so its parent is never a live process of the trial), an orphan that ignores SIGTERM, SIGINT
+ * and SIGHUP, and then exits 0 itself.
  */
 const RUNNER_PY = `import os, signal, sys, time
 mode, d = sys.argv[1], sys.argv[2]
+def note(name, value=""):
+    path = os.path.join(d, name)
+    with open(path + ".tmp", "w") as f:
+        f.write(value)
+    os.rename(path + ".tmp", path)
+if mode == "orphan":
+    a = os.fork()
+    if a == 0:
+        if os.fork() == 0:
+            for s in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+                signal.signal(s, signal.SIG_IGN)
+            note("orphan.pid", str(os.getpid()))
+            while True:
+                time.sleep(1)
+        os._exit(0)
+    os.waitpid(a, 0)
+    while not os.path.exists(os.path.join(d, "orphan.pid")):
+        time.sleep(0.01)
+    note("runner.pid", str(os.getpid()))
+    note("inner-bound.pid", str(os.getppid()))
+    note("runner-started")
+    sys.exit(0)
 stopping = False
 def slow(*_):
     global stopping
@@ -153,6 +182,12 @@ if [ "$*" = "-A -o pid=,ppid=,pgid=,stat=,lstart=" ] && [ -f "$STUB_DIR/ghost" ]
 fi
 `;
 
+/** ps that records each full-table read (one per driver scan) before running the real one. */
+const SCAN_PS = `#!/bin/bash
+if [ "$*" = "-A -o pid=,ppid=,pgid=,stat=,lstart=" ]; then echo scan >> "$STUB_DIR/scans"; fi
+exec /bin/ps "$@"
+`;
+
 interface Fixture {
   dir: string;
   bin: string;
@@ -173,7 +208,14 @@ interface FixtureOptions {
   stamp?: string | null;
   /** Replaces the real stamp check in the fake checkout (a mutant). */
   stampCheck?: string;
+  /** Replaces the real scripts/r1-trial-procs.py in the fake checkout (a mutant). */
+  procs?: string;
 }
+
+/** Every fixture made by the running test, so afterEach can stop what a failed case left. */
+const made: Fixture[] = [];
+/** Drivers started with spawn by the running test, each the leader of its own group. */
+const drivers: ChildProcess[] = [];
 
 function fixture(opts: FixtureOptions = {}): Fixture {
   const dir = realpathSync(mkdtempSync(join(tmpdir(), "myco-r1-drive-")));
@@ -190,8 +232,11 @@ function fixture(opts: FixtureOptions = {}): Fixture {
     join(bin, "df"),
     '#!/bin/bash\necho "Filesystem 1024-blocks Used Available Capacity Mounted"\nfree=$FAKE_DF_FREE_KIB\necho "fake 99999999 1 $free 1% /"\n',
   );
-  for (const s of ["vm-lock.sh", "r1-runner-bound.mjs", "r1-trial-procs.py"])
+  for (const s of ["vm-lock.sh", "r1-runner-bound.mjs"])
     symlinkSync(join(ROOT, "scripts", s), join(myco, "scripts", s));
+  if (opts.procs) writeFileSync(join(myco, "scripts/r1-trial-procs.py"), opts.procs);
+  else
+    symlinkSync(join(ROOT, "scripts/r1-trial-procs.py"), join(myco, "scripts/r1-trial-procs.py"));
   if (opts.stampCheck) writeFileSync(join(myco, "scripts/r1-stamp-check.ts"), opts.stampCheck);
   else symlinkSync(STAMP_CHECK, join(myco, "scripts/r1-stamp-check.ts"));
   writeFileSync(join(myco, "scripts/r1-launch.ts"), "// stub: never run\n");
@@ -216,8 +261,49 @@ function fixture(opts: FixtureOptions = {}): Fixture {
     ...opts.env,
   };
   const args = [osworld, myco, python, IMAGE, TASK, ARM, PREFIX, results, claude, GATE];
-  return { dir, bin, stub, lock, myco, osworld, python, claude, results, env, args };
+  const f = { dir, bin, stub, lock, myco, osworld, python, claude, results, env, args };
+  made.push(f);
+  return f;
 }
+
+/**
+ * Stops whatever a case left: its drivers' groups, the stub processes it recorded, the members
+ * of the groups in its trial register (moments after the case, so no id has been reused), and
+ * the ghost file a keeper waits on. A green case leaves nothing; this matters when one fails.
+ */
+function stopLeftovers(): void {
+  const kill = (target: number) => {
+    try {
+      process.kill(target, "SIGKILL");
+    } catch {
+      // Already gone.
+    }
+  };
+  for (const d of drivers.splice(0)) if (d.pid && d.exitCode === null) kill(-d.pid);
+  const table = spawnSync("ps", ["-A", "-o", "pid=,pgid="], { encoding: "utf8" }).stdout;
+  for (const f of made.splice(0)) {
+    rmSync(join(f.stub, "ghost"), { force: true });
+    for (const n of ["stub", "inner-bound", "runner", "grandchild", "orphan"]) {
+      const path = join(f.stub, `${n}.pid`);
+      const pid = existsSync(path) ? Number(readFileSync(path, "utf8")) : 0;
+      if (pid > 1) kill(pid);
+    }
+    const register = join(f.results, "drive-logs", RUN_ID, "trial-groups");
+    const groups = new Set(
+      existsSync(register)
+        ? readFileSync(register, "utf8")
+            .split(/\s+/)
+            .filter((w) => /^\d+$/.test(w))
+            .map(Number)
+        : [],
+    );
+    for (const line of table.split("\n")) {
+      const [pid, pgid] = line.trim().split(/\s+/).map(Number);
+      if (pid && pgid && groups.has(pgid)) kill(pid);
+    }
+  }
+}
+afterEach(stopLeftovers);
 
 function drive(f: Fixture, driver = DRIVER, env: Record<string, string> = {}, bash = "bash") {
   return spawnSync(bash, [driver, ...f.args], {
@@ -335,11 +421,11 @@ function refusesEditedStamp(stampCheck?: string): boolean {
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
-async function waitFor(path: string, ms = 30_000): Promise<void> {
+async function waitFor(path: string, ms = 30_000, every = 50): Promise<void> {
   const until = Date.now() + ms;
   while (!existsSync(path)) {
     if (Date.now() > until) throw new Error(`timed out waiting for ${path}`);
-    await sleep(50);
+    await sleep(every);
   }
 }
 
@@ -362,28 +448,83 @@ const readPid = (f: Fixture, name: string) =>
   Number(readFileSync(join(f.stub, `${name}.pid`), "utf8"));
 
 /**
- * Runs the driver with a stub runner under the real bound, optionally signals it once the
- * runner and its grandchild are up, and polls until it exits: every poll checks the lock first
+ * What a case does once the runner is up. A bare signal goes to the driver alone. The others
+ * reproduce the round-2 window (B1a): the stub launcher waits at a gate until a driver scan has
+ * just read the process table, then starts the inner bound and the runner, and `afterMs` after
+ * the runner is up the case sends `group` to the driver's whole process group (a closed
+ * terminal), SIGKILLs the launcher, or makes progress.log read-only and then SIGKILLs the
+ * launcher (so the driver's next log line fails under set -e). `inWindow` then says whether the
+ * action landed before the driver's next scan, i.e. while no scan had yet seen the runner.
+ */
+type Action =
+  | NodeJS.Signals
+  | null
+  | { group: NodeJS.Signals; afterMs: number }
+  | { killLauncher: true; afterMs: number; readOnlyLog?: boolean };
+
+const scanCount = (f: Fixture) => {
+  const path = join(f.stub, "scans");
+  return existsSync(path) ? readFileSync(path, "utf8").split("\n").length - 1 : 0;
+};
+
+/**
+ * Runs the driver (the leader of its own process group) with a stub runner under the real
+ * bound, acts once the runner is up, and polls until it exits: every poll checks the lock first
  * and the stub processes second, so a poll that sees the lock free and a stub alive proves the
  * lock was free while the stub lived.
  */
 async function runWithRunner(
-  mode: "ignore" | "slow",
-  signal: NodeJS.Signals | null,
+  mode: "ignore" | "slow" | "orphan",
+  action: Action,
   env: Record<string, string>,
   driver = DRIVER,
+  procs?: string,
 ) {
-  const f = fixture({ env: { STUB_RUNNER: mode, ...env } });
-  const child = spawn("bash", [driver, ...f.args], { env: f.env, stdio: "ignore" });
+  const aligned = action !== null && typeof action === "object";
+  const f = fixture({
+    env: { STUB_RUNNER: mode, ...(aligned ? { STUB_GATE: "1" } : {}), ...env },
+    procs,
+  });
+  writeFileSync(join(f.bin, "ps"), SCAN_PS, { mode: 0o755 });
+  const child = spawn("bash", [driver, ...f.args], {
+    env: f.env,
+    stdio: "ignore",
+    detached: true,
+  });
+  drivers.push(child);
   let done = false;
   const exit = exited(child).then((e) => {
     done = true;
     return e;
   });
-  await waitFor(join(f.stub, "runner-started"));
-  const pids = ["stub", "inner-bound", "runner", "grandchild"].map((n) => readPid(f, n));
-  expect(lockFree(f.lock)).toBe(false);
-  if (signal) child.kill(signal);
+  let inWindow = true;
+  let afterScan = 0;
+  if (aligned) {
+    await waitFor(join(f.stub, "at-gate"), 30_000, 5);
+    const before = scanCount(f);
+    const until = Date.now() + 10_000;
+    while (scanCount(f) === before) {
+      if (Date.now() > until) throw new Error("the driver never scanned");
+      await sleep(5);
+    }
+    afterScan = scanCount(f);
+    writeFileSync(join(f.stub, "go"), "");
+  }
+  await waitFor(join(f.stub, "runner-started"), 30_000, aligned ? 5 : 50);
+  const last = mode === "orphan" ? "orphan" : "grandchild";
+  const pids = ["stub", "inner-bound", "runner", last].map((n) => readPid(f, n));
+  if (mode !== "orphan") expect(lockFree(f.lock)).toBe(false);
+  if (typeof action === "string") child.kill(action);
+  else if (action !== null) {
+    await sleep(action.afterMs);
+    if ("group" in action) process.kill(-(child.pid as number), action.group);
+    else {
+      if (action.readOnlyLog)
+        chmodSync(join(f.results, "drive-logs", RUN_ID, "progress.log"), 0o444);
+      process.kill(readPid(f, "stub"), "SIGKILL");
+    }
+    inWindow = scanCount(f) === afterScan;
+  }
   let violations = 0;
   let polls = 0;
   while (!done) {
@@ -395,7 +536,8 @@ async function runWithRunner(
   const { code } = await exit;
   const survivors = pids.filter(alive);
   for (const pid of survivors) process.kill(pid, "SIGKILL");
-  return { f, code, violations, polls, survivors, freeAfter: lockFree(f.lock) };
+  const progress = readFileSync(join(f.results, "drive-logs", RUN_ID, "progress.log"), "utf8");
+  return { f, code, violations, polls, survivors, inWindow, progress, freeAfter: lockFree(f.lock) };
 }
 
 describe("r1-evidence-drive.sh launch", SLOW, () => {
@@ -546,6 +688,79 @@ describe("r1-evidence-drive.sh lock and exit paths", SLOW, () => {
       expect(calls(r.f)).toHaveLength(1);
     },
   );
+
+  it("B1b. an orphan left in the runner's group after its parent exited is found, killed, and holds the lock until it is gone", async () => {
+    const r = await runWithRunner("orphan", null, { MYCO_R1_DRIVE_KILL_GRACE_S: "1" });
+    expect(r.code).toBe(0);
+    expect(r.survivors).toEqual([]);
+    expect(r.violations).toBe(0);
+    expect(r.polls).toBeGreaterThan(5);
+    expect(r.freeAfter).toBe(true);
+    // It ignores SIGTERM, so only the SIGKILL that followed the grace ended it.
+    expect(r.progress).toContain("TRIAL_STOP SIGKILL");
+    expect(record(r.f)).toBe(recordLine(100, 0, shaOf(), ", kill grace override 1 s"));
+  });
+
+  // B1a: the launcher dies right after a driver scan, before any scan has seen the inner bound
+  // or the runner. Only the registered groups find them.
+  it.each([
+    ["ignore", "1"],
+    ["slow", "10"],
+  ] as const)(
+    "B1a. %s runner, launcher SIGKILLed 0.3 s after the runner started, before a scan saw it: no survivor, lock held until the last is gone",
+    async (mode, grace) => {
+      const r = await runWithRunner(
+        mode,
+        { killLauncher: true, afterMs: 300 },
+        { MYCO_R1_DRIVE_KILL_GRACE_S: grace },
+      );
+      expect(r.inWindow).toBe(true);
+      expect(r.code).toBe(1);
+      expect(r.survivors).toEqual([]);
+      expect(r.violations).toBe(0);
+      expect(r.freeAfter).toBe(true);
+      expect(r.progress).toContain("TRIAL_STOP SIGTERM");
+      if (mode === "slow") expect(r.progress).not.toContain("SIGKILL");
+      expect(record(r.f)).toBe(recordLine(100, 1, shaOf(), `, kill grace override ${grace} s`));
+    },
+  );
+
+  it.each([
+    ["slow", 100, "10"],
+    ["slow", 300, "10"],
+    ["slow", 600, "10"],
+    ["ignore", 300, "1"],
+  ] as const)(
+    "B1a. %s runner, SIGHUP to the driver's whole group %i ms after the runner started: exits 129, no survivor, lock held until the last is gone",
+    async (mode, afterMs, grace) => {
+      const r = await runWithRunner(
+        mode,
+        { group: "SIGHUP", afterMs },
+        { MYCO_R1_DRIVE_KILL_GRACE_S: grace },
+      );
+      expect(r.inWindow).toBe(true);
+      expect(r.code).toBe(129);
+      expect(r.survivors).toEqual([]);
+      expect(r.violations).toBe(0);
+      expect(r.freeAfter).toBe(true);
+      expect(r.progress).toContain("TRIAL_STOP SIGTERM");
+      if (mode === "slow") expect(r.progress).not.toContain("SIGKILL");
+      expect(record(r.f)).toBeNull();
+    },
+  );
+
+  it("B1a. a driver that fails under set -e after the launch still stops the trial before it frees the lock", async () => {
+    const r = await runWithRunner(
+      "ignore",
+      { killLauncher: true, afterMs: 100, readOnlyLog: true },
+      { MYCO_R1_DRIVE_KILL_GRACE_S: "1" },
+    );
+    expect(r.code).toBe(1);
+    expect(r.survivors).toEqual([]);
+    expect(r.violations).toBe(0);
+    expect(r.freeAfter).toBe(true);
+    expect(record(r.f)).toBeNull();
+  });
 
   it("B1. a trial process that survives SIGKILL keeps the lock after the driver exits 125, until it is gone", async () => {
     const f = fixture({ env: { STUB_SLEEP: "2", MYCO_R1_DRIVE_KILL_GRACE_S: "1" } });
@@ -733,11 +948,12 @@ describe("r1-evidence-drive.sh mutants", SLOW, () => {
     expect(r.violations).toBeGreaterThan(0);
   });
 
+  // The two mutants below mark the trial settled, so the EXIT trap's own sweep does not run.
   it("B1. exiting on a signal without stopping the trial fails the signal case", async () => {
     const m = mutant(
       "no-reap-on-signal",
       "    reap || keep_lock\n  fi\n  exit",
-      "    true\n  fi\n  exit",
+      "    settled=1\n  fi\n  exit",
     );
     const r = await runWithRunner("ignore", "SIGTERM", { MYCO_R1_DRIVE_KILL_GRACE_S: "1" }, m);
     expect(r.survivors.length > 0 || r.violations > 0).toBe(true);
@@ -747,7 +963,7 @@ describe("r1-evidence-drive.sh mutants", SLOW, () => {
     const m = mutant(
       "no-reap-after-launch",
       'reap || keep_lock\nnote "TRIAL_PROCESSES_GONE"',
-      'note "TRIAL_PROCESSES_GONE"',
+      'settled=1\nnote "TRIAL_PROCESSES_GONE"',
     );
     const r = await runWithRunner(
       "ignore",
@@ -756,5 +972,84 @@ describe("r1-evidence-drive.sh mutants", SLOW, () => {
       m,
     );
     expect(r.survivors.length > 0 || r.violations > 0).toBe(true);
+  });
+
+  // Round 3 (B1a, B1b): the trial's identity, its registered process groups.
+  const procsSource = readFileSync(join(ROOT, "scripts/r1-trial-procs.py"), "utf8");
+  function procsMutant(name: string, edits: [string, string][]): string {
+    let text = procsSource;
+    for (const [from, to] of edits) {
+      expect(text.includes(from), `${name}: mutation target not found: ${from}`).toBe(true);
+      text = text.replace(from, to);
+    }
+    return text;
+  }
+  const escaped = (r: { survivors: number[]; violations: number }) =>
+    r.survivors.length > 0 || r.violations > 0;
+  const killLauncher = { killLauncher: true, afterMs: 50 } as const;
+  const grace1 = { MYCO_R1_DRIVE_KILL_GRACE_S: "1" };
+
+  it("B1b. tracking by parent only, without killpg, fails the orphan case and the launcher-kill case", async () => {
+    const procs = procsMutant("parent-only", [
+      ["            if ppid in members or pgid in groups:\n", "            if ppid in members:\n"],
+      [
+        "        for pgid in groups:\n            try:\n                os.killpg(pgid, number)\n            except OSError:\n                pass\n",
+        "",
+      ],
+    ]);
+    expect(escaped(await runWithRunner("orphan", null, grace1, DRIVER, procs))).toBe(true);
+    const r = await runWithRunner("ignore", killLauncher, grace1, DRIVER, procs);
+    expect(r.inWindow).toBe(true);
+    expect(escaped(r)).toBe(true);
+  });
+
+  it("B1a. dropping the registered-group enumeration fails the launcher-kill and group-SIGHUP cases", async () => {
+    const procs = procsMutant("no-registry", [
+      ["    registry = register - retired - {driver_pgid, 0, 1}\n", "    registry = set()\n"],
+    ]);
+    const killed = await runWithRunner("ignore", killLauncher, grace1, DRIVER, procs);
+    expect(killed.inWindow).toBe(true);
+    expect(escaped(killed)).toBe(true);
+    const hup = await runWithRunner(
+      "slow",
+      { group: "SIGHUP", afterMs: 100 },
+      { MYCO_R1_DRIVE_KILL_GRACE_S: "10" },
+      DRIVER,
+      procs,
+    );
+    expect(hup.inWindow).toBe(true);
+    expect(escaped(hup)).toBe(true);
+  });
+
+  it("B1a. a launch without the register (no MYCO_R1_TRIAL_GROUPS) fails the launcher-kill case", async () => {
+    const m = mutant(
+      "no-register-env",
+      'MYCO_R1_TRIAL_GROUPS=$groups node "$myco/scripts/r1-runner-bound.mjs"',
+      'node "$myco/scripts/r1-runner-bound.mjs"',
+    );
+    const r = await runWithRunner("ignore", killLauncher, grace1, m);
+    expect(r.inWindow).toBe(true);
+    expect(escaped(r)).toBe(true);
+  });
+
+  it("B1a. releasing the lock when the launcher exits, before the final sweep, fails the launcher-kill case", async () => {
+    const m = mutant(
+      "release-before-final-sweep",
+      'note "LAUNCH_END exit=$status"\nreap || keep_lock',
+      'note "LAUNCH_END exit=$status"\nvm_lock_release\nreap || keep_lock',
+    );
+    const r = await runWithRunner("ignore", killLauncher, grace1, m);
+    expect(r.violations).toBeGreaterThan(0);
+  });
+
+  it("B1a. an EXIT trap that only frees the lock fails the set -e case", async () => {
+    const m = mutant("exit-trap-release-only", "trap finish EXIT", "trap vm_lock_release EXIT");
+    const r = await runWithRunner(
+      "ignore",
+      { killLauncher: true, afterMs: 100, readOnlyLog: true },
+      grace1,
+      m,
+    );
+    expect(r.violations).toBeGreaterThan(0);
   });
 });

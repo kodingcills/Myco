@@ -16,6 +16,13 @@
  *   timed out from that line alone, whatever the runner exited with (OSWorld's handler exits 0
  *   after SIGTERM).
  * - SIGINT, SIGTERM and SIGHUP sent to this process are passed on to the runner's group.
+ * - When MYCO_R1_TRIAL_GROUPS names a file (scripts/r1-evidence-drive.sh sets it to the trial's
+ *   register, #1158 round 3), the runner is started through a /bin/sh shim that, as the leader
+ *   of the new session, appends its own pid (the new group's id) to that file and only then
+ *   execs the command. The group is therefore registered before any code of the runner runs,
+ *   and the driver finds its members even after this process and the launcher have died. A
+ *   shim that cannot register exits 127 without starting the runner; a command the shim cannot
+ *   exec exits 127 (not found) or 126 (not executable).
  *
  * Plain JavaScript and node builtins only, so the operator's node runs it without a loader.
  */
@@ -38,7 +45,13 @@ if (
 )
   process.exit(USAGE_EXIT);
 
-const child = spawn(command, args, { stdio: "inherit", detached: true });
+const REGISTER_SHIM = 'printf "%s\\n" "$$" >> "$MYCO_R1_TRIAL_GROUPS" || exit 127; exec "$@"';
+const child = process.env.MYCO_R1_TRIAL_GROUPS
+  ? spawn("/bin/sh", ["-c", REGISTER_SHIM, "r1-trial-group", command, ...args], {
+      stdio: "inherit",
+      detached: true,
+    })
+  : spawn(command, args, { stdio: "inherit", detached: true });
 let timedOut = false;
 let killTimer;
 
