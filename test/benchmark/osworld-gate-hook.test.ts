@@ -393,7 +393,11 @@ describe.runIf(hasPython)("OSWorld DONE gate hook (MOCK, fakes only)", () => {
 
   it("B2 (18:11Z, 00:19Z): the runner patch hands wrap_agent a ControllerHandle built from the provider's address getter and the image reference only; no controller class, nothing that closes over env, the task config or the cache dir", () => {
     const patch = readFileSync(join(HOOK_DIR, "run_multienv_claude.gate.patch"), "utf8");
-    const call = patch.slice(patch.indexOf("+                        myco_wrap_agent("));
+    const callStart = patch.indexOf("+                        myco_wrap_agent(");
+    expect(callStart).toBeGreaterThanOrEqual(0);
+    const callEnd = patch.indexOf("\n                         env,", callStart);
+    expect(callEnd).toBeGreaterThan(callStart);
+    const call = patch.slice(callStart, callEnd);
     const added = call
       .split("\n")
       .filter((l) => l.startsWith("+"))
