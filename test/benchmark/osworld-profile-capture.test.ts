@@ -452,6 +452,27 @@ describe.runIf(hasPython)(
       expect(d.windowAfter).toBe(true);
     });
 
+    it("#1141: a defunct leader with a live sibling blocks profile capture", () => {
+      const d = closing.liveSibling as Closing;
+      expect(d.raised, "live sibling").toBe("StateNotCaptured");
+      expect(d.cause).toEqual(["CaptureFault", "CLOSE_TIMEOUT"]);
+      expect(d.closeRequests.length).toBeGreaterThan(0);
+      expect(d.timeline).not.toContain("copy");
+      expect(d.copiedFrom).toEqual([]);
+      expect(d.gateCalls).toBe(0);
+      expect(d.launches).toEqual([]);
+    });
+
+    it("#1141: capture proceeds after the last sibling exits and the leader remains a zombie", () => {
+      const d = closing.siblingExited as Closing;
+      expect(d.raised).toBeNull();
+      expect(d.gate).toEqual(VERIFIED);
+      expect(d.copy).toBe(shas[SLIDES]?.verified);
+      expect(d.timeline.indexOf("exited")).toBeGreaterThanOrEqual(0);
+      expect(d.timeline.indexOf("copy")).toBeGreaterThan(d.timeline.indexOf("exited"));
+      expect(d.launches).toEqual([REOPEN]);
+    });
+
     it("#1122: after a refused DONE the episode goes on in the reopened Impress, and the next DONE is judged from what that LibreOffice wrote as it closed", () => {
       const first = closing.refusedThenFixed;
       expect(first.gate).toEqual(REFUTED);
@@ -532,6 +553,9 @@ describe.runIf(hasPython)(
         "processProbeFailsAfterClose3",
         "processProbeStderr",
         "processProbeUnknownState",
+        "processProbeMissingCount",
+        "processProbeZeroCount",
+        "processProbeExtraColumn",
         "processProbeFailedWithZombie",
         "processProbeExit1WithZombie",
         "processProbeExit1WithLive",
@@ -612,7 +636,10 @@ describe.runIf(hasPython)(
       });
     });
 
-    const PROCESS_STATE = { command: ["ps", "-C", "soffice.bin", "-o", "state="], shell: false };
+    const PROCESS_STATE = {
+      command: ["ps", "-C", "soffice.bin", "-o", "state=,nlwp="],
+      shell: false,
+    };
     const WMCTRL = { command: ["wmctrl", "-l"], shell: false };
     const SAVE_PROMPT = { command: ["myco-impress-save-prompt"], shell: false };
     const FIXED_CALLS = [
@@ -664,6 +691,7 @@ describe.runIf(hasPython)(
           "launchShellLine",
           "missingKey",
           "notJson",
+          "oldProcessProbe",
           "otherCommand",
           "otherLaunch",
           "otherWindow",
