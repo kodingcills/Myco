@@ -24,12 +24,14 @@ const acmeNarration: Record<string, readonly NarrationBlock[]> = {
 export function DemoAgentNarration({
   actions,
   live,
+  running,
   timeline,
   onSeek,
   onResume,
 }: {
   actions: readonly SemanticAction[];
   live: boolean;
+  running: boolean;
   timeline: number;
   onSeek: (offset: number) => void;
   onResume: (offset: number) => void;
@@ -57,6 +59,7 @@ export function DemoAgentNarration({
         if (offset !== undefined) onSeek(offset);
       }}
       onBackToLive={live ? () => onResume(seen.timeline) : undefined}
+      running={running}
       simulated
     />
   );

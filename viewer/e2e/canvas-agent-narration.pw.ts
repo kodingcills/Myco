@@ -9,6 +9,7 @@ import { boot, checkOffline, html, screenshotDir, waitForRun } from "./support.t
 
 const nothingThisStep = "Nothing shared for this step.";
 const nothingThisRun = "This agent shared no reasoning for this run.";
+const nothingYet = "Nothing shared yet.";
 
 // Pin locale and zone so the shown local time does not depend on the machine.
 test.use({ locale: "en-US", timezoneId: "America/New_York" });
@@ -310,14 +311,25 @@ for (const provider of ["claude", "codex"] as const) {
   });
 }
 
-async function openDemoFocus(page: Page, time: number) {
+async function openDemoFocus(page: Page, time: number, nodeId = "extract-acme") {
   await page.goto(`${html.href}#/canvas?t=${time}`);
   await expect(page.locator("[data-canvas-app]")).toBeVisible();
-  await page.evaluate(() => window.__MYCO_CANVAS__?.openFocusWithOrigin("extract-acme"));
+  await page.evaluate((id) => window.__MYCO_CANVAS__?.openFocusWithOrigin(id), nodeId);
   const panel = page.getByRole("region", { name: "Agent narration" });
   await expect(panel).toBeVisible();
   return panel;
 }
+
+test("a running node without narration says nothing is shared yet, never the run-level line", async ({
+  page,
+}) => {
+  // initech runs from 4s to 41s and has no demo narration.
+  const panel = await openDemoFocus(page, 13, "extract-initech");
+  await expect(page.locator("[data-canvas-focus-header]")).toContainText("Running");
+  await expect(panel.getByText(nothingYet)).toHaveCount(1);
+  await expect(panel).not.toContainText(nothingThisRun);
+  await expect(panel.getByRole("button", { name: /Go to step/ })).toHaveCount(0);
+});
 
 test("live playback follows new steps until a wheel scroll and resumes on Back to live", async ({
   page,

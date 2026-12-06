@@ -7,6 +7,7 @@ import {
 
 const nothingThisStep = "Nothing shared for this step.";
 const nothingThisRun = "This agent shared no reasoning for this run.";
+const nothingYet = "Nothing shared yet.";
 
 const hasVisibleText = ({ blocks }: NarrationStep) => blocks.some(({ text }) => text.trim());
 
@@ -16,8 +17,11 @@ export function AgentNarrationPanel({
   onSeek,
   onBackToLive,
   simulated,
+  running,
 }: {
   steps: readonly NarrationStep[];
+  /** The node is still working, so an empty transcript is not final. */
+  running?: boolean;
   selectedStep?: number;
   onSeek: (step: NarrationStep) => void;
   onBackToLive?: () => void;
@@ -125,7 +129,7 @@ export function AgentNarrationPanel({
         </ol>
       ) : (
         <p className="type-body text-text-secondary">
-          {onBackToLive && !steps.length ? "Waiting for the first step." : nothingThisRun}
+          {running ? (steps.length ? nothingYet : "Waiting for the first step.") : nothingThisRun}
         </p>
       )}
     </section>

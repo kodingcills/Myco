@@ -25,6 +25,18 @@ describe("narration panel empty states", () => {
     expect(html).not.toContain("Go to step");
   });
 
+  it("says nothing is shared yet, not the run-level line, while the node is running", () => {
+    const html = renderToStaticMarkup(
+      createElement(AgentNarrationPanel, {
+        steps: [{ step: 1, blocks: [] }],
+        onSeek: () => {},
+        running: true,
+      }),
+    );
+    expect(count(html, "Nothing shared yet.")).toBe(1);
+    expect(count(html, runLine)).toBe(0);
+  });
+
   it("shows the per-step line only under a step with no visible text", () => {
     const html = render([
       { step: 0, blocks: [{ kind: "message", text: "I found the workbook." }] },

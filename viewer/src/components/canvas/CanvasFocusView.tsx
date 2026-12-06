@@ -634,6 +634,7 @@ export function CanvasFocusView({
               actions={node.actions}
               timeline={timelineT}
               live={scenario === "w1"}
+              running={node.status !== "verified" && node.status !== "failed"}
               onSeek={(offset) => {
                 setPlaying(false);
                 setTimelineT(offset);
