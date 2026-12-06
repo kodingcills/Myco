@@ -1,9 +1,9 @@
 import { spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
+import { join } from "node:path";
 import { parseArgs } from "node:util";
+import { isEntryPoint } from "./entry-point.ts";
 
 const repo = "kodingcills/Myco";
 const buckets = [
@@ -461,7 +461,7 @@ function run() {
   if (values.json) process.stdout.write(`${JSON.stringify(data, null, 2)}\n`);
 }
 
-if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+if (isEntryPoint(import.meta.url)) {
   try {
     run();
   } catch (error) {
