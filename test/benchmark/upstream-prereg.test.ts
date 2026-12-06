@@ -822,19 +822,23 @@ describe("the public-R1 analysis refuses 'shown' while anything is pending", () 
     expect(gate(assessParity(SAMPLE, SUBSET, utmRecords, CURRENT))).toEqual(["PARITY_NOT_PASSED"]);
     // A forged assessment: passing, this sample, but another mode or none.
     // Non-strings that stringify to "qemu" too (round-3 verifier N3: a String() comparison).
-    const boxed = new String("qemu");
-    for (const referenceMode of [
-      "utm",
-      null,
-      undefined,
-      ["qemu"],
-      boxed,
-      { toString: () => "qemu" },
-    ])
+    for (const referenceMode of ["utm", null, undefined, ["qemu"], [["qemu"]], { 0: "qemu" }])
       expect(
         gate({ ...qemu, referenceMode } as unknown as ParityAssessment),
         String(referenceMode),
       ).toEqual(["PARITY_NOT_PASSED", "PARITY_REFERENCE_MODE_MISMATCH"]);
+    // #1167 round 3: an assessment that is not plain data is refused at the gate's copy.
+    const boxed = new String("qemu");
+    expect(gate({ ...qemu, referenceMode: boxed } as unknown as ParityAssessment)).toEqual([
+      "PARITY_INPUT_NOT_PLAIN:parity.referenceMode:PROTOTYPE",
+      "PARITY_NOT_PASSED",
+    ]);
+    expect(
+      gate({ ...qemu, referenceMode: { toString: () => "qemu" } } as unknown as ParityAssessment),
+    ).toEqual([
+      "PARITY_INPUT_NOT_PLAIN:parity.referenceMode.toString:FUNCTION",
+      "PARITY_NOT_PASSED",
+    ]);
     // No caller-supplied mode: a bare string is not a pre-registration.
     for (const s of ["qemu", "utm"])
       expect(assessParity(SAMPLE, SUBSET, qemuRecords, s)).toMatchObject({
@@ -904,10 +908,19 @@ describe("the public-R1 analysis refuses 'shown' while anything is pending", () 
     }
 
     // Other non-strings on either side, fleet records included.
-    for (const env of [null, 7, { toString: () => "reference" }, true]) {
+    for (const env of [null, 7, { 0: "reference" }, true]) {
       const a = assessParity(SAMPLE, SUBSET, withEnv(env, { mode: "utm" }, lastIdx), CURRENT);
       expect(a.reasons, String(env)).toContain(`PARITY_RECORD_ENV_INVALID:${lastIdx}`);
     }
+    // #1167 round 3: an env holding a function is not plain data; refused at the copy.
+    expect(
+      assessParity(
+        SAMPLE,
+        SUBSET,
+        withEnv({ toString: () => "reference" }, { mode: "utm" }, lastIdx),
+        CURRENT,
+      ).reasons,
+    ).toEqual([`PARITY_INPUT_NOT_PLAIN:records[${lastIdx}].env.toString:FUNCTION`]);
     const fleetArray = honest().map((r, i) =>
       i === 0 ? ({ ...r, env: ["fleet"] } as unknown as ParityRecord) : r,
     );
@@ -917,7 +930,7 @@ describe("the public-R1 analysis refuses 'shown' while anything is pending", () 
     ]);
   });
 
-  it("#1167 B1: a record whose fields answer differently on each read (accessors or a Proxy) is checked and counted on one read; the verifier's live env and a live hypervisor.mode are refused and the gate does not show them", () => {
+  it("#1167 round 3: one plain-data copy at assessParity's entry refuses a getter or Proxy in any input (a record, its stamp and stamp.fleetFiles, its hypervisor, the records list, the sample's task list, the pre-registration's hypervisor) and the gate never shows them", () => {
     const v4 = JSON.parse(JSON.stringify(CURRENT)) as Prereg;
     at(v4 as Obj, "harness", "provider").imageDigest = REGISTERED_DIGEST;
     const frozen = { ...v4, status: "frozen", leadRulingPending: [] } as Prereg;
@@ -929,112 +942,340 @@ describe("the public-R1 analysis refuses 'shown' while anything is pending", () 
     const honest = (): ParityRecord[] => JSON.parse(JSON.stringify(parityRecords({}, "qemu")));
     const refIdx = honest().flatMap((r, i) => (r.env === "reference" ? [i] : []));
     const lastIdx = refIdx.at(-1) as number;
-    const where = (r: ParityRecord) => `reference:${r.taskId}:${r.sequence}`;
-    /** The verifier's record: env reads "reference" three times, then "fleet". */
-    const liveEnv = (r: ParityRecord, hv: unknown): ParityRecord => {
-      const { env: _e, hypervisor: _h, ...rest } = r as ParityRecord & { hypervisor?: unknown };
-      const rec: Record<string, unknown> = { ...rest };
-      if (hv !== undefined) rec.hypervisor = hv;
+    const firstRef = refIdx[0] as number;
+    const PROVIDER = "src/benchmark/upstream/fleet/utm_reference_provider.py";
+    // main's provider file: it has no QEMU mode
+    const OLD_PROVIDER = "515cafae189b00b28380e3ad327783928860f2c2b5a82b11ba81ac10469d0150";
+    /** `obj[key]` as a getter that answers `values` in turn (the last one from then on). */
+    const getter = <T extends object>(o: T, key: string, ...values: unknown[]): T => {
       let n = 0;
-      Object.defineProperty(rec, "env", {
+      Object.defineProperty(o, key, {
         enumerable: true,
-        get: () => (++n <= 3 ? "reference" : "fleet"),
+        configurable: true,
+        get: () => values[Math.min(n++, values.length - 1)],
       });
-      return rec as unknown as ParityRecord;
+      return o;
     };
-    /** The same as a Proxy: no accessor in sight, a different answer on each read. */
-    const proxyEnv = (r: ParityRecord, hv: unknown): ParityRecord => {
-      const { hypervisor: _h, ...rest } = r as ParityRecord & { hypervisor?: unknown };
-      const target: Record<string, unknown> =
-        hv === undefined ? { ...rest } : { ...rest, hypervisor: hv };
+    /** `obj` behind a Proxy whose `key` answers `values` in turn; nothing else is changed. */
+    const proxied = <T extends object>(o: T, key: string, ...values: unknown[]): T => {
       let n = 0;
-      return new Proxy(target, {
-        get: (t, k) => (k === "env" ? (++n <= 3 ? "reference" : "fleet") : t[k as string]),
-      }) as unknown as ParityRecord;
+      return new Proxy(o, {
+        get: (t, k, rcv) =>
+          k === key ? values[Math.min(n++, values.length - 1)] : Reflect.get(t, k, rcv),
+      });
     };
-    const expectRefused = (records: ParityRecord[], codes: string[], label: string) => {
-      const a = assessParity(SAMPLE, SUBSET, records, CURRENT);
-      expect(a.passed, label).toBe(false);
-      expect(a.reasons, label).toEqual(codes);
+    const assess = (sample: unknown, records: unknown, prereg: unknown) =>
+      assessParity(sample as ParitySample, SUBSET, records as ParityRecord[], prereg);
+    const expectRefused = (a: ParityAssessment, code: string, label: string) => {
+      expect(a, label).toEqual({
+        passed: false,
+        sampleSha256: "",
+        reasons: [`PARITY_INPUT_NOT_PLAIN:${code}`],
+        tasks: [],
+        referenceMode: null,
+      });
       const g = gate(a);
       expect(g.verdict, label).not.toBe("shown");
       expect(g.reasons, label).toContain("PARITY_NOT_PASSED");
     };
-    for (const [build, name] of [
-      [liveEnv, "accessor"],
-      [proxyEnv, "proxy"],
+    const goodFleetFiles = honest()[lastIdx]?.stamp.fleetFiles as Record<string, string>;
+    const badFleetFiles = { ...goodFleetFiles, [PROVIDER]: OLD_PROVIDER };
+    const atRecord = (
+      i: number | number[],
+      change: (r: ParityRecord & Record<string, unknown>) => unknown,
+    ) =>
+      honest().map((r, j) =>
+        (Array.isArray(i) ? i.includes(j) : i === j)
+          ? (change(r as ParityRecord & Record<string, unknown>) as ParityRecord)
+          : r,
+      );
+    // The honest plain-JSON form passes, and the gate shows it.
+    const ok = assess(SAMPLE, honest(), CURRENT);
+    expect(ok).toMatchObject({ passed: true, reasons: [], referenceMode: "qemu" });
+    expect(gate(ok).verdict).toBe("shown");
+
+    const bad = badFleetFiles;
+    const good = goodFleetFiles;
+    const flipFleet = (stamp: object) => getter(stamp, "fleetFiles", bad, good, bad);
+    const utm = (r: ParityRecord) => ({ ...r, hypervisor: { mode: "utm" } });
+    const fleetProxy = () => proxied({ ...bad }, PROVIDER, OLD_PROVIDER, good[PROVIDER]);
+    const cloneCurrent = () => JSON.parse(JSON.stringify(CURRENT)) as Obj;
+    const V4H = PARITY_REFERENCE_HYPERVISOR_V4;
+    const UTMH = PARITY_REFERENCE_HYPERVISOR;
+    const throwing = (r: ParityRecord) =>
+      Object.defineProperty({ ...r }, "env", {
+        enumerable: true,
+        get: () => {
+          throw new Error("boom");
+        },
+      });
+    const L = lastIdx;
+    type Change = (r: ParityRecord & Record<string, unknown>) => unknown;
+    const onLast = (change: Change) => assess(SAMPLE, atRecord(L, change), CURRENT);
+    const onRefs = (change: Change) => assess(SAMPLE, atRecord(refIdx, change), CURRENT);
+    const cases: [string, ParityAssessment, string][] = [
+      // Round 2's B1: stamp.fleetFiles names the pinned provider only on its second read.
+      [
+        "stamp.fleetFiles getter, one record",
+        onLast((r) => flipFleet(r.stamp) && r),
+        `records[${L}].stamp.fleetFiles:ACCESSOR`,
+      ],
+      [
+        "stamp.fleetFiles getter, all ten",
+        onRefs((r) => flipFleet(r.stamp) && r),
+        `records[${firstRef}].stamp.fleetFiles:ACCESSOR`,
+      ],
+      [
+        "stamp as a Proxy, one record",
+        onLast((r) => ({ ...r, stamp: proxied(r.stamp, "fleetFiles", bad, good, bad) })),
+        `records[${L}].stamp:PROXY`,
+      ],
+      [
+        "stamp.fleetFiles as a Proxy, all ten",
+        onRefs((r) => ({ ...r, stamp: { ...r.stamp, fleetFiles: fleetProxy() } })),
+        `records[${firstRef}].stamp.fleetFiles:PROXY`,
+      ],
+      // Round 1's B1: env reads "reference" three times, then "fleet"; stamped utm.
+      [
+        "record env getter",
+        onLast((r) => getter(utm(r), "env", "reference", "reference", "reference", "fleet")),
+        `records[${L}].env:ACCESSOR`,
+      ],
+      [
+        "record as a Proxy",
+        onLast((r) => proxied(utm(r), "env", "reference", "fleet")),
+        `records[${L}]:PROXY`,
+      ],
+      [
+        "hypervisor.mode getter",
+        onLast((r) => ({ ...r, hypervisor: getter({}, "mode", "qemu", "qemu", "utm") })),
+        `records[${L}].hypervisor.mode:ACCESSOR`,
+      ],
+      [
+        "records list as a Proxy",
+        assess(SAMPLE, proxied(honest(), String(L), honest()[L]), CURRENT),
+        "records:PROXY",
+      ],
+      // Round 2's N2: the sample's task list flips to [] after its first read.
+      [
+        "sample.tasks getter",
+        assess(getter({ ...SAMPLE }, "tasks", SAMPLE.tasks, []), [], CURRENT),
+        "sample.tasks:ACCESSOR",
+      ],
+      [
+        "sample as a Proxy",
+        assess(proxied({ ...SAMPLE }, "tasks", SAMPLE.tasks, []), [], CURRENT),
+        "sample:PROXY",
+      ],
+      // Round 2's N1: the pre-registration's hypervisor answers QEMU first and UTM later.
+      [
+        "prereg parity.reference.hypervisor getter",
+        assess(
+          SAMPLE,
+          honest(),
+          (() => {
+            const p = cloneCurrent();
+            getter(at(p, "parity", "reference"), "hypervisor", V4H, UTMH);
+            return p;
+          })(),
+        ),
+        "prereg.parity.reference.hypervisor:ACCESSOR",
+      ],
+      [
+        "prereg as a Proxy",
+        assess(SAMPLE, honest(), proxied(cloneCurrent(), "version", 4, 3)),
+        "prereg:PROXY",
+      ],
+      // Other values that are not plain data.
+      [
+        "a record built on a prototype",
+        onLast((r) => Object.assign(Object.create(r), utm(r))),
+        `records[${L}]:PROTOTYPE`,
+      ],
+      ["a cycle", onLast((r) => Object.assign(r, { self: r })), `records[${L}].self:CYCLE`],
+      [
+        "a non-finite score",
+        onLast((r) => ({ ...r, score: Number.POSITIVE_INFINITY })),
+        `records[${L}].score:NON_FINITE_NUMBER`,
+      ],
+      ["a symbol key", onLast((r) => ({ ...r, [Symbol("x")]: 1 })), `records[${L}]:SYMBOL_KEY`],
+      ["a getter that throws", onLast(throwing), `records[${L}].env:ACCESSOR`],
+    ];
+    for (const [label, a, code] of cases) expectRefused(a, code, label);
+
+    // At the gate: the same pre-registration getter, and an assessment that is not plain data.
+    const gateRefusal = (prereg: unknown, parity: unknown) =>
+      analyzePublicR1(prereg as Prereg, SUBSET, allRows(), {
+        parity: parity as ParityAssessment,
+        committedPreregHashes: new Set([preregSha256(frozen)]),
+      });
+    const utmUnderV1 = assessParity(SAMPLE, SUBSET, parityRecords({}, "utm"), PREREG);
+    expect(utmUnderV1.referenceMode).toBe("utm");
+    const frozenParity = frozen.parity as Obj;
+    const utmParity = {
+      ...frozenParity,
+      reference: { ...(frozenParity.reference as Obj), hypervisor: UTMH },
+    };
+    const flipping = getter(
+      JSON.parse(JSON.stringify(frozen)) as Obj,
+      "parity",
+      frozenParity,
+      utmParity,
+    );
+    const proxyFrozen = proxied(JSON.parse(JSON.stringify(frozen)), "status", "frozen");
+    for (const [label, prereg, parity, code] of [
+      ["gate: flipping prereg, UTM assessment", flipping, utmUnderV1, "prereg.parity:ACCESSOR"],
+      ["gate: flipping prereg, QEMU assessment", flipping, ok, "prereg.parity:ACCESSOR"],
+      ["gate: prereg as a Proxy", proxyFrozen, ok, "prereg:PROXY"],
+      ["gate: passed getter", frozen, getter({ ...ok }, "passed", true), "parity.passed:ACCESSOR"],
+      [
+        "gate: assessment as a Proxy",
+        frozen,
+        proxied({ ...utmUnderV1 }, "referenceMode", "qemu", "utm"),
+        "parity:PROXY",
+      ],
     ] as const) {
-      // One such record among nine honest QEMU records, stamped utm or unstamped.
-      const base = honest();
-      const r = base[lastIdx] as ParityRecord;
-      expectRefused(
-        base.map((x, i) => (i === lastIdx ? build(x, { mode: "utm" }) : x)),
-        [`RECORD_HYPERVISOR_WRONG:${where(r)}`],
-        `${name}, one, utm`,
+      const g = gateRefusal(prereg, parity);
+      expect(g.verdict, label).toBe("refused");
+      expect(g.reasons, label).toEqual([`PARITY_INPUT_NOT_PLAIN:${code}`, "PARITY_NOT_PASSED"]);
+    }
+  });
+
+  it("#1167 round 3: the copy reads no getter and runs no Proxy trap: counters on every input object stay at zero", () => {
+    const honest = (): ParityRecord[] => JSON.parse(JSON.stringify(parityRecords({}, "qemu")));
+    let calls = 0;
+    const count = <V>(v: V): V => {
+      calls++;
+      return v;
+    };
+    const counting = <T extends object>(o: T): T =>
+      new Proxy(o, {
+        get: (t, k, r) => count(Reflect.get(t, k, r)),
+        has: (t, k) => count(Reflect.has(t, k)),
+        ownKeys: (t) => count(Reflect.ownKeys(t)),
+        getOwnPropertyDescriptor: (t, k) => count(Reflect.getOwnPropertyDescriptor(t, k)),
+        getPrototypeOf: (t) => count(Reflect.getPrototypeOf(t)),
+      });
+    const everyKeyAGetter = <T extends object>(o: T): T => {
+      const out: Record<string, unknown> = {};
+      for (const [k, v] of Object.entries(o))
+        Object.defineProperty(out, k, { enumerable: true, get: () => count(v) });
+      return out as T;
+    };
+    const lastIdx = honest().length - 1;
+    const onLast = (change: (r: ParityRecord) => unknown) =>
+      assessParity(
+        SAMPLE,
+        SUBSET,
+        honest().map((r, i) => (i === lastIdx ? (change(r) as ParityRecord) : r)),
+        CURRENT,
       );
-      expectRefused(
-        honest().map((x, i) => (i === lastIdx ? build(x, undefined) : x)),
-        [`RECORD_HYPERVISOR_MISSING:${where(r)}`],
-        `${name}, one, unstamped`,
-      );
-      // All ten reference records in this form.
-      expectRefused(
-        honest().map((x, i) => (refIdx.includes(i) ? build(x, { mode: "utm" }) : x)),
-        refIdx.map((i) => `RECORD_HYPERVISOR_WRONG:${where(honest()[i] as ParityRecord)}`),
-        `${name}, all ten, utm`,
+    const v4 = JSON.parse(JSON.stringify(CURRENT)) as Obj;
+    const ok = assessParity(SAMPLE, SUBSET, honest(), CURRENT);
+    const inputs: [string, () => unknown][] = [];
+    for (const [name, wrap] of [
+      ["Proxy", counting],
+      ["getters", everyKeyAGetter],
+    ] as const) {
+      inputs.push(
+        [`records list (${name})`, () => assessParity(SAMPLE, SUBSET, wrap(honest()), CURRENT)],
+        [`a record (${name})`, () => onLast((r) => wrap(r))],
+        [`a stamp (${name})`, () => onLast((r) => ({ ...r, stamp: wrap(r.stamp) }))],
+        [
+          `stamp.fleetFiles (${name})`,
+          () =>
+            onLast((r) => ({
+              ...r,
+              stamp: { ...r.stamp, fleetFiles: wrap({ ...r.stamp.fleetFiles }) },
+            })),
+        ],
+        [
+          `the sample (${name})`,
+          () => assessParity(wrap({ ...SAMPLE }), SUBSET, honest(), CURRENT),
+        ],
+        [
+          `the pre-registration (${name})`,
+          () => assessParity(SAMPLE, SUBSET, honest(), wrap({ ...v4 })),
+        ],
+        [
+          `the gate's pre-registration (${name})`,
+          () =>
+            analyzePublicR1(wrap({ ...v4 }) as Prereg, SUBSET, allRows(), {
+              parity: ok,
+              committedPreregHashes: new Set(),
+            }),
+        ],
+        [
+          `the gate's assessment (${name})`,
+          () =>
+            analyzePublicR1(v4 as Prereg, SUBSET, allRows(), {
+              parity: wrap({ ...ok }),
+              committedPreregHashes: new Set(),
+            }),
+        ],
       );
     }
-    // A getter on hypervisor.mode that says "qemu" twice and then something else: read once, it
-    // is "qemu", so QEMU's version and digest are required and, absent, refused.
-    let m = 0;
-    const liveMode = Object.defineProperty({}, "mode", {
-      enumerable: true,
-      get: () => (++m <= 2 ? "qemu" : "utm"),
+    for (const [label, run] of inputs) {
+      calls = 0;
+      const out = run() as { reasons: readonly string[] };
+      expect(out.reasons[0], label).toMatch(/^PARITY_INPUT_NOT_PLAIN:.*:(PROXY|ACCESSOR)$/);
+      expect(calls, label).toBe(0);
+    }
+  });
+
+  it("#1167 round 3: a sample with zero tasks is refused outright, with or without records", () => {
+    const empty = { ...SAMPLE, tasks: [] } as ParitySample;
+    for (const records of [[], parityRecords({}, "qemu")]) {
+      const a = assessParity(empty, SUBSET, records, CURRENT);
+      expect(a.passed).toBe(false);
+      expect(a.reasons).toContain("SAMPLE_INVALID:PARITY_SAMPLE_EMPTY");
+      expect(a.tasks).toEqual([]);
+    }
+  });
+
+  it("#1167 round 3: only the copies are read: fields a polluted Object.prototype supplies (simulated, a stamp's hfAssets, the pre-registration's parity, the sample's tasks) change nothing", () => {
+    const honest = (): ParityRecord[] => JSON.parse(JSON.stringify(parityRecords({}, "qemu")));
+    const lastIdx = honest().length - 1;
+    /** Runs `fn` with `Object.prototype[key] = value` (hidden, removed afterwards). */
+    const polluted = <T>(key: string, value: unknown, fn: () => T): T => {
+      Object.defineProperty(Object.prototype, key, { value, configurable: true, writable: true });
+      try {
+        return fn();
+      } finally {
+        delete (Object.prototype as Record<string, unknown>)[key];
+      }
+    };
+    // simulated: honest records stay admissible; a live re-read would see simulated = true.
+    const simulated = polluted("simulated", true, () =>
+      assessParity(SAMPLE, SUBSET, honest(), CURRENT),
+    );
+    expect(simulated).toMatchObject({ passed: true, reasons: [] });
+    // A stamp without its own hfAssets is refused; a live stamp would find the polluted pin.
+    const noHf = honest().map((r, i) => {
+      if (i !== lastIdx) return r;
+      const { hfAssets: _h, ...stamp } = r.stamp;
+      return { ...r, stamp } as ParityRecord;
     });
-    const r = honest()[lastIdx] as ParityRecord;
-    expectRefused(
-      honest().map((x, i) =>
-        i === lastIdx ? ({ ...x, hypervisor: liveMode } as ParityRecord) : x,
-      ),
-      [`RECORD_HYPERVISOR_MISSING:${where(r)}`],
-      "live hypervisor.mode",
+    const r = noHf[lastIdx] as ParityRecord;
+    const hf = polluted("hfAssets", { ...honest()[0]?.stamp.hfAssets }, () =>
+      assessParity(SAMPLE, SUBSET, noHf, CURRENT),
     );
-    // A live mode that answers "utm" first and "qemu" afterwards is refused as UTM.
-    let k = 0;
-    const flipMode = Object.defineProperty(
-      { qemuVersion: "QEMU emulator version 11.1.3", imageDescriptorSha256: "d".repeat(64) },
-      "mode",
-      { enumerable: true, get: () => (++k <= 1 ? "utm" : "qemu") },
+    expect(hf.reasons).toEqual([`RECORD_HARNESS_NOT_PINNED:reference:${r.taskId}:${r.sequence}`]);
+    // A pre-registration without its own parity registers no mode; a live read would find QEMU.
+    const { parity: _p, ...noParity } = JSON.parse(JSON.stringify(CURRENT)) as Obj;
+    const prereg = polluted("parity", (CURRENT as Obj).parity, () =>
+      assessParity(SAMPLE, SUBSET, honest(), noParity),
     );
-    expectRefused(
-      honest().map((x, i) =>
-        i === lastIdx ? ({ ...x, hypervisor: flipMode } as ParityRecord) : x,
-      ),
-      [`RECORD_HYPERVISOR_WRONG:${where(r)}`],
-      "live hypervisor.mode, utm first",
+    expect(prereg.referenceMode).toBeNull();
+    expect(prereg.reasons).toContain("REFERENCE_HYPERVISOR_NOT_REGISTERED");
+    // A sample without its own tasks is empty; a live read would find the real task list.
+    const { tasks: _t, ...noTasks } = SAMPLE;
+    const hashedToNoTasks = honest().map((x) => ({ ...x, sampleSha256: preregSha256(noTasks) }));
+    const sample = polluted("tasks", SAMPLE.tasks, () =>
+      assessParity(noTasks as unknown as ParitySample, SUBSET, hashedToNoTasks, CURRENT),
     );
-    // Each field of every record is read once: count the reads through a Proxy.
-    const reads = new Map<string, number>();
-    const counted = honest().map(
-      (x) =>
-        new Proxy(x as unknown as Record<string, unknown>, {
-          get: (t, key) => {
-            reads.set(String(key), (reads.get(String(key)) ?? 0) + 1);
-            return t[key as string];
-          },
-        }) as unknown as ParityRecord,
-    );
-    expect(assessParity(SAMPLE, SUBSET, counted, CURRENT).passed).toBe(true);
-    for (const field of [
-      "env",
-      "provider",
-      "taskId",
-      "sequence",
-      "hypervisor",
-      "hostLabel",
-      "score",
-    ])
-      expect(reads.get(field), field).toBe(counted.length);
+    expect(sample.passed).toBe(false);
+    expect(sample.reasons).toContain("SAMPLE_INVALID:PARITY_SAMPLE_EMPTY");
   });
 
   it("refuses unless parity passed on this record's sample: no assessment, a failed one, or another sample's", () => {

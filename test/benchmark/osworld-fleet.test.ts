@@ -1071,13 +1071,15 @@ describe("parity.ts on records (synthetic inputs, not results)", () => {
       // #1167 B2: stamp fields that are not strings but stringify to valid ones are refused.
       [withHv({ ...QEMU_HV, mode: ["qemu"] }), `RECORD_HYPERVISOR_MISSING:${lastWhere}`],
       [withHv({ ...QEMU_HV, mode: [["qemu"]] }), `RECORD_HYPERVISOR_MISSING:${lastWhere}`],
+      // #1167 round 3: a stamp field holding a function is not plain data, so the whole input is
+      // refused at the copy before any check reads it.
       [
         withHv({ ...QEMU_HV, mode: { toString: () => "qemu" } }),
-        `RECORD_HYPERVISOR_MISSING:${lastWhere}`,
+        `PARITY_INPUT_NOT_PLAIN:records[${lastRef}].hypervisor.mode.toString:FUNCTION`,
       ],
       [
         withHv({ ...QEMU_HV, mode: { valueOf: () => "qemu", toString: () => "qemu" } }),
-        `RECORD_HYPERVISOR_MISSING:${lastWhere}`,
+        `PARITY_INPUT_NOT_PLAIN:records[${lastRef}].hypervisor.mode.valueOf:FUNCTION`,
       ],
       [
         withHv({ ...QEMU_HV, qemuVersion: [QEMU_HV.qemuVersion] }),
@@ -1092,6 +1094,12 @@ describe("parity.ts on records (synthetic inputs, not results)", () => {
           ...QEMU_HV,
           imageDescriptorSha256: { toString: () => QEMU_HV.imageDescriptorSha256 },
         }),
+        `PARITY_INPUT_NOT_PLAIN:records[${lastRef}].hypervisor.imageDescriptorSha256.toString:FUNCTION`,
+      ],
+      // Plain objects in place of the strings (no function): refused by the stamp check itself.
+      [withHv({ ...QEMU_HV, mode: { mode: "qemu" } }), `RECORD_HYPERVISOR_MISSING:${lastWhere}`],
+      [
+        withHv({ ...QEMU_HV, imageDescriptorSha256: { 0: QEMU_HV.imageDescriptorSha256 } }),
         `RECORD_HYPERVISOR_MISSING:${lastWhere}`,
       ],
     );

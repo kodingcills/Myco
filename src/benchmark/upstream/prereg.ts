@@ -38,6 +38,7 @@
 import { createHash } from "node:crypto";
 import type { ParityAssessment } from "./parity.ts";
 import { MYCO_FLEET, OSWORLD_HARNESS } from "./pins.ts";
+import { NotPlainData, plainCopy } from "./plain-data.ts";
 import { OSWORLD_EVALUATE_GRADER, SETUP_INVALID_CODE } from "./r1-grade.ts";
 
 /** The action-layer statement the 14:05Z ruling requires, verbatim. */
@@ -534,11 +535,34 @@ export interface PublicR1Context {
 }
 
 export function analyzePublicR1(
-  prereg: PublicR1Prereg,
+  preregInput: PublicR1Prereg,
   subsetTaskIds: ReadonlySet<string>,
   rows: readonly PublicR1Row[],
-  context: PublicR1Context,
+  contextInput: PublicR1Context,
 ): PublicR1Analysis {
+  // #1167 round 3 (lead ruling: invariant 1 covers the final gate's inputs too): one plain-data
+  // copy of the pre-registration and of the parity assessment, here, refusing anything that is
+  // not plain data (plain-data.ts). Nothing below reads either input again.
+  let prereg: PublicR1Prereg;
+  let context: PublicR1Context;
+  try {
+    prereg = plainCopy<PublicR1Prereg>(preregInput, "prereg");
+    const parityCopy =
+      contextInput.parity === null
+        ? null
+        : plainCopy<ParityAssessment>(contextInput.parity, "parity");
+    context = { parity: parityCopy, committedPreregHashes: contextInput.committedPreregHashes };
+  } catch (e) {
+    if (!(e instanceof NotPlainData)) throw e;
+    return {
+      verdict: "refused",
+      reasons: [`PARITY_INPUT_NOT_PLAIN:${e.where}:${e.why}`, "PARITY_NOT_PASSED"],
+      falseDone: 0,
+      falseAccepts: 0,
+      caught: 0,
+      perArm: summarizeArms(rows),
+    };
+  }
   const reasons: string[] = [];
   const parity = obj(prereg.parity);
   for (const p of preregProblems(prereg, subsetTaskIds.size, String(context.parity?.sampleSha256)))
