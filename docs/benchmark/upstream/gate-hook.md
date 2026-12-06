@@ -813,9 +813,11 @@ by the hook (which itself still does no file access):
   `4de2055eb99792d60958863a0e6d18c079b6041ea57ddc54716bc49ff0245b46`.
 - The current draft is [docs/benchmark/upstream/r1-public-prereg-v3.json](r1-public-prereg-v3.json)
   (#1142, #1145). It records the fixed LibreOffice process-state and thread-count request
-  from #1143 and the shared slide-pane task setup, including the SETUP_INVALID reporting rule.
+  from #1143 and the shared slide-pane task setup, including the SETUP_INVALID reporting rule
+  and the 2026-12-06 lead approval of that setup (by the engineering lead under Tiffany's
+  delegation, recorded in `amendment.taskSetup.approval` and `rulings`).
   Its canonical SHA-256 is
-  `1aca8df0cc59cc469f6bafd8a71969ea8ee1ffc52a35945848dac302f318aa28`.
+  `c99c6c52c33d147fc5d941308599ebfdb149cb508079bc08ea108e6be9395afd`.
   Both earlier records are preserved under the pre-registration revision rule.
 - `wrap_agent` binds it to this one trial (task id, run id) with the evidence root taken from
   this trial's own gate command: its one `--evidence-root <absolute dir>`, after `{taskId}` and

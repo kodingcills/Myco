@@ -1286,8 +1286,27 @@ describe("#1142: r1-public-prereg-v3.json", () => {
     expect(v3.supersedes).toEqual({ path: v2Path, canonicalSha256: preregSha256(v2) });
     expect(v3.amendment).toMatchObject({
       issue: "#1142",
-      taskSetup: { date: "2026-12-05", issue: "#1145" },
+      taskSetup: {
+        date: "2026-12-05",
+        issue: "#1145",
+        approval: {
+          date: "2026-12-06",
+          decidedBy: "The engineering lead, under Tiffany's delegation.",
+          rationale: expect.stringContaining("No measured R1 data exists"),
+        },
+      },
     });
+    // The approval is the one ruling v3 adds; every v2 ruling is kept unchanged and in order.
+    const v3Rulings = v3.rulings as Obj[];
+    const v2Rulings = v2.rulings as Obj[];
+    expect(v3Rulings.slice(0, v2Rulings.length)).toEqual(v2Rulings);
+    expect(v3Rulings.slice(v2Rulings.length)).toEqual([
+      {
+        at: "2026-12-06",
+        ref: "https://github.com/kodingcills/Myco/issues/1145",
+        summary: expect.stringContaining("under Tiffany's delegation"),
+      },
+    ]);
     const { taskSetup, ...runner } = v3.agentRunner as Obj;
     expect(taskSetup).toMatchObject({
       taskId: "ef9d12bd-bcee-4ba0-a40e-918400f43ddf",
@@ -1295,7 +1314,7 @@ describe("#1142: r1-public-prereg-v3.json", () => {
       procedure: expect.stringContaining("ImpressView=false"),
       failure: expect.stringContaining("SETUP_INVALID"),
     });
-    // Lead ruling 2026-12-05: ungradable, no automatic relaunch, counted per arm.
+    // Lead ruling 2026-12-06: ungradable, no automatic relaunch, counted per arm.
     for (const phrase of [
       "ungradable",
       "never relaunched automatically",
@@ -1309,6 +1328,7 @@ describe("#1142: r1-public-prereg-v3.json", () => {
       version: v2.version,
       supersedes: v2.supersedes,
       amendment: v2.amendment,
+      rulings: v2.rulings,
       agentRunner: {
         ...runner,
         modifications: modifications.replace(
