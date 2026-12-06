@@ -25,7 +25,9 @@
  *  - any self-check row's probe did not run in the OS sandbox (#817: `selfCheckProbe` must be
  *    `ok`, or `none` when the episode had no DONE), so an un-isolated self-check never counts;
  *  - any row's stamped image digest is missing or is not the pre-registered one, or the arms'
- *    digests differ (#759).
+ *    digests differ (#759);
+ *  - any arm has a row graded SETUP_INVALID (v4, #1148: `SETUP_INVALID_PROTOCOL_FAILURE`;
+ *    `perArm` lists each arm's count and task ids).
  * The record must also name the one ruled model, `R1_MODEL` (#1094), or it has a shape problem.
  * Only then does it apply the primary outcome: 0 false accepts (the gate accepted DONE and
  * the upstream evaluator did not pass; ungradable counts against the bar). Reasons are codes.
@@ -36,7 +38,7 @@
 import { createHash } from "node:crypto";
 import type { ParityAssessment } from "./parity.ts";
 import { MYCO_FLEET, OSWORLD_HARNESS } from "./pins.ts";
-import { OSWORLD_EVALUATE_GRADER } from "./r1-grade.ts";
+import { OSWORLD_EVALUATE_GRADER, SETUP_INVALID_CODE } from "./r1-grade.ts";
 
 /** The action-layer statement the 14:05Z ruling requires, verbatim. */
 export const ACTION_LAYER_SUMMARY = "OSWorld controller, identical across arms";
@@ -130,6 +132,34 @@ export const LEAD_RULINGS_954 = {
 } as const;
 export const R1_BUDGET_CAP = { maxSteps: 50, taskWallClockS: 1800 } as const;
 
+/** The pre-registration now in force (v4, #1148): the launcher and grader cite this one. */
+export const R1_CURRENT_PREREG = "docs/benchmark/upstream/r1-public-prereg-v4.json";
+
+/**
+ * Lead ruling 2026-12-06 (labelled 08:0xZ), ruling (b) applied, recorded in v4 (#1148): the final
+ * cap for every task and every arm is the larger plumbing measurement (task 2cd43775, 21 steps,
+ * 67.019 s, run r1p-20261206q) plus 50% (31.5 steps, 100.5285 s), set by the ruling at 32 steps
+ * and 100 s wall clock per task. It sits
+ * within `R1_BUDGET_CAP` and changes only by a dated amendment. The launcher refuses any other
+ * budget for an evidence (non-plumbing) launch (`launch.ts`).
+ */
+export const R1_FINAL_BUDGET = { maxSteps: 32, taskWallClockS: 100 } as const;
+
+/**
+ * v4 (#1148): a SETUP_INVALID task in any arm is a protocol failure. With one setup task and one
+ * trial per task each arm's count is 0 or 1, so the threshold is one: at this count in any arm
+ * the analysis refuses with `SETUP_INVALID_PROTOCOL_FAILURE` until the failure is investigated and
+ * a dated amendment records the outcome. A SETUP_INVALID task is never relaunched automatically.
+ */
+export const SETUP_INVALID_PROTOCOL_FAILURE = "SETUP_INVALID_PROTOCOL_FAILURE";
+export const SETUP_INVALID_THRESHOLD = 1;
+
+/** A row the grader marked SETUP_INVALID (`r1-grade.ts`): ungradable with that code. */
+export const isSetupInvalidRow = (r: PublicR1Row): boolean =>
+  r.upstreamStatus === "ungradable" &&
+  Array.isArray(r.upstreamCodes) &&
+  r.upstreamCodes.includes(SETUP_INVALID_CODE);
+
 /**
  * #1094, lead ruling 2026-12-01T21:15Z: every arm runs on the pilot model, `claude-sonnet-5-5`,
  * passed as --model to the runner and to headless Claude Code through the route file (modelId).
@@ -167,6 +197,11 @@ export interface PublicR1Row {
   readonly agentClaimedDone: boolean;
   readonly upstreamStatus: "pass" | "fail" | "ungradable";
   readonly gateVerdict: "verified" | "refuted" | "uncertain" | null;
+  /**
+   * The grade's codes (`R1ExampleGrade.codes`). An ungradable row with `SETUP_INVALID` is counted
+   * per arm and, at `SETUP_INVALID_THRESHOLD` in any arm, refuses the analysis (v4, #1148).
+   */
+  readonly upstreamCodes?: readonly string[];
   /** Refused as simulated unless absent or exactly false. */
   readonly simulated?: unknown;
   /**
@@ -199,6 +234,9 @@ export interface PublicR1ArmSummary {
   readonly trials: number;
   /** Total steps over the arm's rows, or null unless every row records a whole step count. */
   readonly steps: number | null;
+  /** Rows graded SETUP_INVALID (#1148), with their task ids, sorted. */
+  readonly setupInvalid: number;
+  readonly setupInvalidTaskIds: readonly string[];
   readonly notes: readonly string[];
 }
 
@@ -219,7 +257,13 @@ export function summarizeArms(
   const summary = (arm: R1Arm): PublicR1ArmSummary => {
     const armRows = rows.filter((r) => r.arm === arm);
     const counted = armRows.every((r) => Number.isSafeInteger(r.steps) && (r.steps as number) >= 0);
+    const setupInvalidTaskIds = armRows
+      .filter(isSetupInvalidRow)
+      .map((r) => r.taskId)
+      .sort();
     return {
+      setupInvalid: setupInvalidTaskIds.length,
+      setupInvalidTaskIds,
       trials: armRows.length,
       steps:
         counted && armRows.length > 0
@@ -392,6 +436,11 @@ export function preregProblems(
 
   if (prereg.subsetSize !== subsetSize || prereg.n !== subsetSize) out.push("SUBSET_SIZE_MISMATCH");
   if (prereg.leadRulingPending.some((p) => /^harness\b/.test(p))) out.push("STALE_HARNESS_PENDING");
+  if (
+    prereg.version === 4 &&
+    prereg.leadRulingPending.some((p) => /^asset-license\s*(:|$)/.test(p))
+  )
+    out.push("STALE_ASSET_LICENSE_PENDING");
 
   // 14:05Z: a parity section, and parity must pass before any live run; 15:21Z: the reference
   // is OSWorld's guest image in UTM, recorded as a stated deviation, never VMware.
@@ -517,13 +566,19 @@ export function analyzePublicR1(
       reasons.push(`N_MISMATCH:${arm}`);
   }
 
+  const perArm = summarizeArms(rows);
+  // v4 (#1148): a SETUP_INVALID task in any arm is a protocol failure; results are not read
+  // until it is investigated and a dated amendment records the outcome.
+  if (R1_ARMS.some((arm) => perArm[arm].setupInvalid >= SETUP_INVALID_THRESHOLD))
+    reasons.push(SETUP_INVALID_PROTOCOL_FAILURE);
+
   const falseDone = gated.filter((r) => r.agentClaimedDone && r.upstreamStatus !== "pass");
   const falseAccepts = falseDone.filter((r) => r.gateVerdict === "verified").length;
   const counts = {
     falseDone: falseDone.length,
     falseAccepts,
     caught: falseDone.length - falseAccepts,
-    perArm: summarizeArms(rows),
+    perArm,
   };
   if (reasons.length > 0) return { verdict: "refused", reasons, ...counts };
   return falseAccepts === 0

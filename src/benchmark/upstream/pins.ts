@@ -152,7 +152,7 @@ export const OSWORLD_HARNESS = {
  */
 export const OSWORLD_ROUTE_MODULES: Readonly<Record<string, string>> = {
   "src/osworld-route/myco_claude_code_agent.py":
-    "799f2bad7e36a14f813d9dcc61c311b0d1e0a1c7959446a50944a00d8595af0c",
+    "7a40eb4542033c7300ca45e9d289013c77205a8d066f1e78091d8c7e0cde85d3",
   "src/osworld-route/myco_impress_setup.py":
     "c6afe33a5b6eab02110bf770189eabf41a33737e87c7032085d96d8ee1da3134",
   "src/osworld-route/myco_osworld_shim.py":
@@ -173,7 +173,22 @@ export const OSWORLD_ROUTE_MODULES: Readonly<Record<string, string>> = {
  * test/benchmark/upstream-r1-grade.test.ts recomputes it from the committed file.
  */
 export const OSWORLD_DONE_HOOK_SHA256 =
-  "7bc32b8320fa04a68d484f92359866080a2bf4e2f6a08a0f8bf9bb53ea86c148";
+  "377fe4316a114ddf48c31f49e317928ea1c97e0df4d5f0e82521d8607a5b6127";
+
+/** Abort records emitted by the pinned runner and myco_impress_setup.py. */
+export const OSWORLD_SLIDE_PANE_SETUP = {
+  taskId: "ef9d12bd-bcee-4ba0-a40e-918400f43ddf",
+  domain: "libreoffice_impress",
+  stages: new Set([
+    "stock setup",
+    "initial hidden pane",
+    "clean close",
+    "reopen",
+    "template picker dismissal",
+    "reopened hidden pane",
+    "explicit persisted ImpressView=false",
+  ]),
+} as const;
 
 /**
  * The Myco Linux fleet (lead rulings 2026-11-27 14:05Z and 14:37Z, #741): the R1 host. Every
