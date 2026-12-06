@@ -1295,6 +1295,15 @@ describe("#1142: r1-public-prereg-v3.json", () => {
       procedure: expect.stringContaining("ImpressView=false"),
       failure: expect.stringContaining("SETUP_INVALID"),
     });
+    // Lead ruling 2026-12-05: ungradable, no automatic relaunch, counted per arm.
+    for (const phrase of [
+      "ungradable",
+      "never relaunched automatically",
+      "for each arm",
+      "protocol failure",
+    ]) {
+      expect((taskSetup as Obj).failure).toContain(phrase);
+    }
     expect({
       ...v3,
       version: v2.version,

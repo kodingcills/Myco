@@ -664,7 +664,9 @@ The runner checks the hidden pane, cleanly closes Impress, waits for its live th
 reopens Impress, and dismisses the startup template picker with Escape. It requires a hidden
 pane in the reopened presentation and an explicit `ImpressView=false` in the raw XCU read
 through the fleet provider. A failed preflight records `SETUP_INVALID` before trial binding
-and produces no gate verdict or score. The setup read stays outside the gate's evidence
+and produces no gate verdict or score. That task is ungradable and is never relaunched
+automatically; the results report the `SETUP_INVALID` count for each arm, and a high rate in
+any arm is a protocol failure to investigate. The setup read stays outside the gate's evidence
 directory. The gate still judges the captured raw profile at DONE.
 
 The rule comes from the instruction and LibreOffice's configuration schema, not from
@@ -811,9 +813,9 @@ by the hook (which itself still does no file access):
   `4de2055eb99792d60958863a0e6d18c079b6041ea57ddc54716bc49ff0245b46`.
 - The current draft is [docs/benchmark/upstream/r1-public-prereg-v3.json](r1-public-prereg-v3.json)
   (#1142, #1145). It records the fixed LibreOffice process-state and thread-count request
-  from #1143 and the shared slide-pane task setup.
+  from #1143 and the shared slide-pane task setup, including the SETUP_INVALID reporting rule.
   Its canonical SHA-256 is
-  `f47f50681edd6ba2f117f4f7473fa4db9bef89a89031fa1c43326fd7658fb3e0`.
+  `1aca8df0cc59cc469f6bafd8a71969ea8ee1ffc52a35945848dac302f318aa28`.
   Both earlier records are preserved under the pre-registration revision rule.
 - `wrap_agent` binds it to this one trial (task id, run id) with the evidence root taken from
   this trial's own gate command: its one `--evidence-root <absolute dir>`, after `{taskId}` and

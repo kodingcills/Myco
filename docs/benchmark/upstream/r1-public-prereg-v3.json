@@ -112,7 +112,7 @@
       "taskId": "ef9d12bd-bcee-4ba0-a40e-918400f43ddf",
       "arms": "Identical in every arm, including ablations.",
       "procedure": "After OSWorld's stock setup hides the pane, require a single active Impress presentation with the pane hidden. Close Impress cleanly and wait until all live LibreOffice threads exit. Reopen Impress and dismiss the startup template picker with Escape. Before binding a trial or starting the agent, require both a hidden pane in the reopened Impress accessibility tree and explicit /org.openoffice.Office.Impress/MultiPaneGUI/SlideSorterBar/Visible ImpressView=false in the raw user XCU.",
-      "failure": "SETUP_INVALID aborts the task before the route or gate can run. It produces no score or gate verdict.",
+      "failure": "SETUP_INVALID aborts the task before the route or gate can run. It produces no score or gate verdict. A SETUP_INVALID task is ungradable and is never relaunched automatically. The results report the SETUP_INVALID count for each arm, and a high SETUP_INVALID rate in any arm is a protocol failure to investigate before results are read (lead ruling 2026-12-05).",
       "evidence": "Setup checks establish the starting state. The gate still judges the captured raw XCU at DONE, with no default resolution."
     }
   },
