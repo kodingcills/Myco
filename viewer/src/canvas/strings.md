@@ -49,3 +49,12 @@ Every visible string in the S3 Run canvas prototype, audited for directness, sen
 - Moved `Follow`, `Cmd+K`, and `?` out of the top bar into one quiet right menu, and reduced the needs-you strip to one line with one primary action.
 - Moved `Example data`, node counts, scenario toggles, `Previews`, `Demo data / Worst case`, and keyboard hints out of the bottom bar into one quiet `Demo` popover so the bottom bar shows only playback, zoom, and `Demo`.
 - Replaced `keyPress ctrl+s` and long paths in card action rows with concise verb + target labels (`save workbook`, `open acme.xlsx`, `open old-prices.xlsx` with `⊘ deny`).
+
+## Agent narration in Focus
+
+- Saved runs open via `Open in Focus` and return via `Back to run`.
+- The rail says `Agent narration`, followed by `The agent’s own account. Separate from run evidence.` or `Simulated agent account. Separate from run evidence.`
+- Each entry shows `Step <number>`, the recorded time (or `Time unrecorded`), and any visible text. Label explicit, user-visible provider summaries `Reasoning summary`. Withhold raw thinking blocks.
+- Show the recorded time as local wall-clock time without milliseconds (`7:00:02 AM`), never UTC or a log-style stamp. Keep the ISO value in the `time` element's `dateTime` and `title`.
+- When a finished or saved run has no visible narration at all, show only `This agent shared no reasoning for this run.` instead of a list of steps. While the node is still running (not verified or failed), show `Nothing shared yet.` instead; never the past-tense run-level line. Otherwise show `Nothing shared for this step.` only under a step with no visible text, never under a message. Before live playback produces a step, show `Waiting for the first step.`
+- Show `Back to live` after the reader scrolls away or seeks an earlier step.

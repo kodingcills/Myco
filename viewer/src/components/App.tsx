@@ -1,12 +1,13 @@
 import { Popover } from "@base-ui/react/popover";
 import { Tabs } from "@base-ui/react/tabs";
 import { PanelLeft, PanelRight } from "lucide-react";
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { parseHeadToHead, resolveSameOriginReportUrl } from "../data/head-to-head.ts";
 import { joinSteps } from "../data/steps.ts";
 import { droppedFiles, selectionName } from "../open-files.ts";
 import { type Mode, useActiveRun, useViewer } from "../store.ts";
 import { CanvasApp } from "./canvas/CanvasApp.tsx";
+import { SavedCanvasFocus } from "./canvas/SavedCanvasFocus.tsx";
 import { CompareApp } from "./HeadToHead.tsx";
 import { Inspector } from "./Inspector.tsx";
 import { OpenPicker, OpenScreen } from "./OpenScreen.tsx";
@@ -108,6 +109,9 @@ export function App() {
 
 function ViewerApp() {
   const run = useActiveRun();
+  const [focusedRun, setFocusedRun] = useState<string>();
+  const savedFocus = focusedRun !== undefined && focusedRun === run?.key;
+  const closeSavedFocus = useCallback(() => setFocusedRun(undefined), []);
   const mode = useViewer((state) => state.mode);
   const setMode = useViewer((state) => state.setMode);
   const source = useViewer((state) => state.selection.source);
@@ -225,6 +229,7 @@ function ViewerApp() {
       useViewer.setState(panel === "runs" ? { sidebarOpen: !open } : { inspectorOpen: !open });
     }
     function keys(event: KeyboardEvent) {
+      if (savedFocus) return;
       setMod(event.metaKey || event.ctrlKey);
       if (
         event.defaultPrevented ||
@@ -357,7 +362,7 @@ function ViewerApp() {
       window.removeEventListener("keyup", modifiers);
       window.removeEventListener("blur", blur);
     };
-  }, [help, narrow, picker, showSidebar, index, rows, flagged]);
+  }, [help, narrow, picker, showSidebar, index, rows, flagged, savedFocus]);
 
   // biome-ignore lint/correctness/useExhaustiveDependencies: The shared center resets on run or mode changes.
   useEffect(() => {
@@ -367,6 +372,18 @@ function ViewerApp() {
   const parseError = run?.data.parseErrors[0];
   const error = compareError ?? dropError ?? run?.error;
   if (comparison) return <CompareApp />;
+  if (run && savedFocus) {
+    return (
+      <SavedCanvasFocus
+        key={run.key}
+        run={run}
+        rows={rows}
+        index={index}
+        digits={digits}
+        onClose={closeSavedFocus}
+      />
+    );
+  }
 
   return (
     // biome-ignore lint/a11y/noStaticElementInteractions: The window-wide drop zone has an equivalent keyboard picker.
@@ -488,6 +505,19 @@ function ViewerApp() {
             }
           }}
         />
+        {run && (
+          <button
+            type="button"
+            data-button
+            disabled={run.loading || Boolean(run.error)}
+            onClick={() => {
+              if (!index.has(step ?? -1) && rows[0]) useViewer.getState().selectStep(rows[0].step);
+              setFocusedRun(run.key);
+            }}
+          >
+            Open in Focus
+          </button>
+        )}
         <OpenPicker trigger={openTrigger} open={picker} setOpen={setPicker}>
           Open
         </OpenPicker>
