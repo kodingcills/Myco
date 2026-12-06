@@ -499,7 +499,7 @@ export function renderCanvasWorld(params: {
   previewsEnabled: boolean;
   nowMs: number;
   reducedMotion: boolean;
-  streamPool: MockStreamPool;
+  streamPool: Pick<MockStreamPool, "getThumbnail"> & Partial<Pick<MockStreamPool, "prune">>;
   motionState: CanvasMotionState;
 }): RenderOutput {
   const {
@@ -566,7 +566,7 @@ export function renderCanvasWorld(params: {
     liveShelfNodeIds: snapshot.liveShelfNodeIds,
   });
   const activeStreamSet = new Set(activeStreamIds);
-  streamPool.prune(activeStreamSet);
+  streamPool.prune?.(activeStreamSet);
 
   const hitBoxes: ScreenBox[] = [];
 
@@ -1552,7 +1552,7 @@ function drawGroupLevelScreenSpace(params: {
   hoveredNodeId?: string;
   previewsEnabled: boolean;
   activeStreamSet: ReadonlySet<string>;
-  streamPool: MockStreamPool;
+  streamPool: Pick<MockStreamPool, "getThumbnail"> & Partial<Pick<MockStreamPool, "prune">>;
   nowMs: number;
   hitBoxes: ScreenBox[];
 }) {
@@ -1732,7 +1732,7 @@ function drawGroupLevelScreenSpace(params: {
     const shelfX = frameX + STAGE_PAD + stripW + shelfGap;
     setCanvasFont(ctx, FONT_BODY_STRONG);
     ctx.fillStyle = color.text.secondary;
-    ctx.fillText("Live", shelfX, headerY);
+    ctx.fillText("Previews", shelfX, headerY);
 
     const nodeById = new Map<string, CanvasNode>();
     for (const n of snapshot.nodes) nodeById.set(n.id, n);

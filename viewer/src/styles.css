@@ -1525,3 +1525,26 @@
     transform: none;
   }
 }
+
+[data-live-desktop][data-interactive="true"] {
+  touch-action: none;
+}
+
+[data-desktop-image] {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  pointer-events: none;
+}
+
+[data-live-desktop]:not([data-stream-status="Live"]) [data-desktop-image] {
+  opacity: 0.35;
+}
+
+[data-desktop-status] {
+  border-radius: var(--radius-control);
+  padding: var(--spacing-1) var(--spacing-2);
+  background-color: var(--color-bg-surface1);
+  color: var(--color-text-secondary);
+  pointer-events: none;
+}

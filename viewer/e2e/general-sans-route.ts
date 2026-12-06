@@ -20,12 +20,19 @@ export interface GeneralSansRoute {
   served: string[];
 }
 
-export async function routeGeneralSans(context: BrowserContext): Promise<GeneralSansRoute> {
+export async function routeGeneralSans(
+  context: BrowserContext,
+  loopbackOrigin?: string,
+): Promise<GeneralSansRoute> {
   const result: GeneralSansRoute = { enabled: Boolean(generalSansDir), unexpected: [], served: [] };
   if (!generalSansDir) return result;
   const dir = generalSansDir;
   await context.route(/^https?:\/\//, async (route) => {
     const url = route.request().url();
+    if (loopbackOrigin && new URL(url).origin === loopbackOrigin) {
+      await route.continue();
+      return;
+    }
     if (/^https:\/\/api\.fontshare\.com\/v2\/css/.test(url)) {
       result.served.push(url);
       await route.fulfill({

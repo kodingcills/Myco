@@ -13,9 +13,17 @@ import {
   Play,
   X,
 } from "lucide-react";
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from "react";
 import { statusStyleFor } from "../../canvas/canvas-renderer.ts";
 import { useCanvasStore } from "../../canvas/canvas-store.ts";
+import type { DesktopStreams } from "../../canvas/desktop-streams.ts";
 import { type MorphHandle, runFocusEnterMorph } from "../../canvas/focus-morph.ts";
 import { drawSpreadsheetMockFrame } from "../../canvas/mock-streams.ts";
 import { recoveryLocked } from "../../canvas/run-verdict.ts";
@@ -27,6 +35,10 @@ import {
   TIMELINE_DURATION_SEC,
 } from "../../canvas/w1-timeline.ts";
 import { GuardedButton } from "./GuardedButton.tsx";
+import { LiveDesktopControl, LiveDesktopFrame } from "./LiveDesktop.tsx";
+
+const noSubscription = () => () => {};
+const noRevision = () => 0;
 
 function StateGlyph({ status }: { status: NodeStatus }) {
   switch (status) {
@@ -100,13 +112,24 @@ function TreeRows({
 
 export function CanvasFocusView({
   node,
+  desktopStreams,
   stageRef,
   onRegisterClose,
 }: {
   node: CanvasNode;
+  desktopStreams?: DesktopStreams;
   stageRef: React.RefObject<HTMLDivElement | null>;
   onRegisterClose: (fn: ((instant: boolean) => void) | null) => void;
 }) {
+  useSyncExternalStore(
+    desktopStreams?.subscribe ?? noSubscription,
+    desktopStreams?.snapshot ?? noRevision,
+    noRevision,
+  );
+  useLayoutEffect(
+    () => () => desktopStreams?.focusClosed(node.desktopId),
+    [desktopStreams, node.desktopId],
+  );
   const focusOriginRect = useCanvasStore((s) => s.focusOriginRect);
   const focusInstant = useCanvasStore((s) => s.focusInstant);
   const focusExpandTree = useCanvasStore((s) => s.focusExpandTree);
@@ -157,6 +180,7 @@ export function CanvasFocusView({
   const requestClose = useCallback(
     (instant: boolean) => {
       if (closingRef.current) return;
+      desktopStreams?.handBack();
       if (instant || !morphHandleRef.current) {
         morphHandleRef.current?.cancel();
         closeFocus(true);
@@ -168,7 +192,7 @@ export function CanvasFocusView({
         closeFocus(false);
       });
     },
-    [closeFocus],
+    [closeFocus, desktopStreams],
   );
 
   useEffect(() => {
@@ -210,6 +234,7 @@ export function CanvasFocusView({
 
   // Live mock desktop frame at 10 fps (100ms); paused completely in Pixel mode
   useEffect(() => {
+    if (desktopStreams) return;
     let raf = 0;
     let lastDraw = -Infinity;
     const isPixel = pixelMode && Boolean(node.pixelTarget);
@@ -247,7 +272,7 @@ export function CanvasFocusView({
     };
     raf = requestAnimationFrame(render);
     return () => cancelAnimationFrame(raf);
-  }, [node, pixelMode]);
+  }, [node, pixelMode, desktopStreams]);
 
   const scrubAtClientX = useCallback(
     (clientX: number) => {
@@ -323,17 +348,21 @@ export function CanvasFocusView({
               </div>
 
               <div className="flex items-center gap-2 shrink-0">
-                <button
-                  type="button"
-                  data-canvas-btn
-                  aria-pressed={Boolean(node.paused)}
-                  className="type-small"
-                  onClick={() => togglePauseNode(node.id)}
-                >
-                  {node.paused ? <Play aria-hidden="true" /> : <Pause aria-hidden="true" />}
-                  {node.paused ? "Resume" : "Pause"}
-                </button>
-                {isTakeover ? (
+                {!desktopStreams && (
+                  <button
+                    type="button"
+                    data-canvas-btn
+                    aria-pressed={Boolean(node.paused)}
+                    className="type-small"
+                    onClick={() => togglePauseNode(node.id)}
+                  >
+                    {node.paused ? <Play aria-hidden="true" /> : <Pause aria-hidden="true" />}
+                    {node.paused ? "Resume" : "Pause"}
+                  </button>
+                )}
+                {desktopStreams ? (
+                  <LiveDesktopControl streams={desktopStreams} id={node.desktopId} />
+                ) : isTakeover ? (
                   <GuardedButton
                     action={`handback:${node.id}`}
                     data-canvas-btn
@@ -354,7 +383,7 @@ export function CanvasFocusView({
                     Take over <kbd data-canvas-kbd>⌘⇧T</kbd>
                   </GuardedButton>
                 )}
-                {!recoveryLocked(node) && (
+                {!desktopStreams && !recoveryLocked(node) && (
                   <GuardedButton
                     action={`fork:${node.id}`}
                     data-canvas-btn
@@ -364,7 +393,7 @@ export function CanvasFocusView({
                     Fork from checkpoint 1
                   </GuardedButton>
                 )}
-                {node.pixelTarget && (
+                {!desktopStreams && node.pixelTarget && (
                   <button
                     type="button"
                     data-canvas-btn
@@ -380,30 +409,34 @@ export function CanvasFocusView({
             </header>
 
             <div data-canvas-focus-stage>
-              <div
-                data-focus-frame
-                role="application"
-                // biome-ignore lint/a11y/noNoninteractiveTabindex: live desktop frame captures operator input during takeover
-                tabIndex={0}
-                aria-label={
-                  isTakeover
-                    ? `Interactive desktop frame for ${node.name}`
-                    : `Live desktop frame for ${node.name}`
-                }
-                onClick={() => {
-                  if (isTakeover) recordOperatorInput(node.id, "click");
-                }}
-                onKeyDown={(event) => {
-                  if (isTakeover && event.key !== "Escape") {
-                    event.stopPropagation();
-                    recordOperatorInput(node.id, "key");
+              {desktopStreams ? (
+                <LiveDesktopFrame streams={desktopStreams} id={node.desktopId} name={node.name} />
+              ) : (
+                <div
+                  data-focus-frame
+                  role="application"
+                  // biome-ignore lint/a11y/noNoninteractiveTabindex: live desktop frame captures operator input during takeover
+                  tabIndex={0}
+                  aria-label={
+                    isTakeover
+                      ? `Interactive desktop frame for ${node.name}`
+                      : `Live desktop frame for ${node.name}`
                   }
-                }}
-              >
-                <canvas ref={frameCanvasRef} className="w-full h-full block" />
-              </div>
+                  onClick={() => {
+                    if (isTakeover) recordOperatorInput(node.id, "click");
+                  }}
+                  onKeyDown={(event) => {
+                    if (isTakeover && event.key !== "Escape") {
+                      event.stopPropagation();
+                      recordOperatorInput(node.id, "key");
+                    }
+                  }}
+                >
+                  <canvas ref={frameCanvasRef} className="w-full h-full block" />
+                </div>
+              )}
 
-              {pixelMode && node.pixelTarget && (
+              {!desktopStreams && pixelMode && node.pixelTarget && (
                 <p data-pixel-caption className="type-data text-text-primary">
                   {node.pixelTarget.caption}
                 </p>
@@ -491,7 +524,9 @@ export function CanvasFocusView({
                     <summary data-canvas-text-link className="text-text-secondary">
                       Details
                     </summary>
-                    <p className="type-small text-text-tertiary">Error code {node.errorCode}</p>
+                    <p className="type-small text-text-tertiary">
+                      Error code {node.errorCode.toLowerCase().replaceAll("_", " ")}
+                    </p>
                   </details>
                 )}
                 {node.supersededBy ? (
@@ -520,15 +555,17 @@ export function CanvasFocusView({
                     >
                       Fork from checkpoint 1
                     </GuardedButton>
-                    <GuardedButton
-                      action={`takeover:${node.id}`}
-                      data-canvas-btn
-                      data-compact="true"
-                      className="type-small"
-                      onActivate={() => takeOverNode(node.id)}
-                    >
-                      Take over
-                    </GuardedButton>
+                    {!desktopStreams && (
+                      <GuardedButton
+                        action={`takeover:${node.id}`}
+                        data-canvas-btn
+                        data-compact="true"
+                        className="type-small"
+                        onActivate={() => takeOverNode(node.id)}
+                      >
+                        Take over
+                      </GuardedButton>
+                    )}
                   </div>
                 )}
               </section>
@@ -613,15 +650,17 @@ export function CanvasFocusView({
                   >
                     Answer
                   </GuardedButton>
-                  <GuardedButton
-                    action={`takeover:${node.id}`}
-                    data-canvas-btn
-                    data-compact="true"
-                    className="type-small"
-                    onActivate={() => takeOverNode(node.id)}
-                  >
-                    Take over
-                  </GuardedButton>
+                  {!desktopStreams && (
+                    <GuardedButton
+                      action={`takeover:${node.id}`}
+                      data-canvas-btn
+                      data-compact="true"
+                      className="type-small"
+                      onActivate={() => takeOverNode(node.id)}
+                    >
+                      Take over
+                    </GuardedButton>
+                  )}
                 </div>
               </section>
             )}

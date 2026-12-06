@@ -27,6 +27,7 @@ import {
 } from "../../canvas/canvas-renderer.ts";
 import { nodeSortOrder, startAutoplayLoop, useCanvasStore } from "../../canvas/canvas-store.ts";
 import { ActionGuards, CONSENT_GUARD_MS } from "../../canvas/consent-guard.ts";
+import { DesktopStreams, desktopStreamRequested } from "../../canvas/desktop-streams.ts";
 import { MockStreamPool } from "../../canvas/mock-streams.ts";
 import { deriveRunVerdict, recoveryLocked } from "../../canvas/run-verdict.ts";
 import type { CanvasNode, NodeOverride, NodeStatus, ZoomLevel } from "../../canvas/types.ts";
@@ -255,6 +256,27 @@ function takeOverShortcutId(node: CanvasNode): string | undefined {
 }
 
 export function CanvasApp() {
+  const [desktopStreams, setDesktopStreams] = useState(() =>
+    typeof location !== "undefined" && desktopStreamRequested(location)
+      ? new DesktopStreams()
+      : undefined,
+  );
+  useEffect(() => {
+    const sync = () =>
+      setDesktopStreams((current) =>
+        desktopStreamRequested(location) ? (current ?? new DesktopStreams()) : undefined,
+      );
+    window.addEventListener("hashchange", sync);
+    return () => window.removeEventListener("hashchange", sync);
+  }, []);
+  useEffect(() => {
+    if (!desktopStreams) return;
+    window.addEventListener("pagehide", desktopStreams.handBack);
+    return () => {
+      window.removeEventListener("pagehide", desktopStreams.handBack);
+      desktopStreams.close();
+    };
+  }, [desktopStreams]);
   const scenario = useCanvasStore((s) => s.scenario);
   const worstCase = useCanvasStore((s) => s.worstCase);
   const forkParam = useCanvasStore((s) => s.forkParam);
@@ -568,6 +590,7 @@ export function CanvasApp() {
     hoveredEdgeId,
     focusedNodeId,
     previewsEnabled,
+    desktopStreams,
   });
   renderParamsRef.current = {
     snapshot,
@@ -576,6 +599,7 @@ export function CanvasApp() {
     hoveredEdgeId,
     focusedNodeId,
     previewsEnabled,
+    desktopStreams,
   };
 
   const drawFrameNow = useCallback((now: number) => {
@@ -613,6 +637,7 @@ export function CanvasApp() {
       typeof window !== "undefined" &&
       window.matchMedia("(prefers-reduced-motion: reduce)").matches;
     const rp = renderParamsRef.current;
+    const desktopStreams = rp.desktopStreams;
     const t0 = performance.now();
     const out = renderCanvasWorld({
       ctx,
@@ -628,9 +653,20 @@ export function CanvasApp() {
       previewsEnabled: rp.previewsEnabled,
       nowMs: frozenMotionNowRef.current ?? now,
       reducedMotion,
-      streamPool: streamPoolRef.current!,
+      streamPool: desktopStreams ?? streamPoolRef.current!,
       motionState: motionStateRef.current,
     });
+    let streamCount = out.activeStreamIds.length;
+    if (desktopStreams) {
+      const activeIds = new Set(out.activeStreamIds);
+      const desktops = rp.snapshot.nodes
+        .filter((node) => activeIds.has(node.id))
+        .map((node) => node.desktopId);
+      const unique = [...new Set(desktops)];
+      const mode = unique.length === 0 ? "off" : rp.focusedNodeId ? "focus" : "thumbnails";
+      desktopStreams.setView(mode, unique);
+      streamCount = unique.filter((id) => desktopStreams.isLive(id)).length;
+    }
     const frameMs = performance.now() - t0;
     frameTimesRef.current.push(frameMs);
     if (frameTimesRef.current.length > 1200) frameTimesRef.current.shift();
@@ -640,7 +676,7 @@ export function CanvasApp() {
     lastRenderMetricsRef.current = {
       zoomLevel: out.zoomLevel,
       zoomPercent: out.zoomPercent,
-      activeStreamCount: out.activeStreamIds.length,
+      activeStreamCount: streamCount,
       visibleNodeCount: out.visibleNodeIds.size,
     };
     if (zoomReadoutRef.current) {
@@ -649,11 +685,9 @@ export function CanvasApp() {
     if (
       prev.zoomLevel !== out.zoomLevel ||
       prev.zoomPercent !== out.zoomPercent ||
-      prev.activeStreamCount !== out.activeStreamIds.length
+      prev.activeStreamCount !== streamCount
     ) {
-      useCanvasStore
-        .getState()
-        .setZoomMetrics(out.zoomPercent, out.zoomLevel, out.activeStreamIds.length);
+      useCanvasStore.getState().setZoomMetrics(out.zoomPercent, out.zoomLevel, streamCount);
     }
 
     if (!dragRef.current && !panAnim) {
@@ -1055,7 +1089,7 @@ export function CanvasApp() {
         return;
       }
 
-      if (mod && event.shiftKey && key === "t") {
+      if (!desktopStreams && mod && event.shiftKey && key === "t") {
         event.preventDefault();
         const targetId = store.focusedNodeId ?? store.selectedNodeId;
         if (targetId) {
@@ -1163,7 +1197,7 @@ export function CanvasApp() {
         return;
       }
 
-      if (key === "t") {
+      if (!desktopStreams && key === "t") {
         event.preventDefault();
         const targetId = store.focusedNodeId ?? store.selectedNodeId;
         if (targetId) {
@@ -1199,7 +1233,7 @@ export function CanvasApp() {
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [snapshot, applyNamedZoomLevel, zoomAt]);
+  }, [snapshot, applyNamedZoomLevel, zoomAt, desktopStreams]);
 
   const focusedNode = focusedNodeId
     ? snapshot.nodes.find((n) => n.id === focusedNodeId)
@@ -1209,6 +1243,8 @@ export function CanvasApp() {
     .map((id) => snapshot.nodes.find((n) => n.id === id))
     .filter((n): n is CanvasNode => Boolean(n));
   const needsYouCount = needsYouNodes.length;
+  const needsYouTopNode =
+    needsYouNodes[0]?.status === "takeover" && desktopStreams ? undefined : needsYouNodes[0];
   // Each strip item is its own keyed element (node and status).
   const needsYouTopKey = needsYouNodes[0]
     ? `${needsYouNodes[0].id}:${needsYouNodes[0].status}`
@@ -1230,7 +1266,7 @@ export function CanvasApp() {
     (n) => n.status === "running" || n.status === "vision-fallback" || n.status === "takeover",
   ).length;
   const statusLiveCount =
-    scenario === "scale"
+    desktopStreams || scenario === "scale"
       ? activeStreamCount
       : previewsEnabled
         ? activeStreamCount
@@ -1389,7 +1425,9 @@ export function CanvasApp() {
                   Shortcuts
                 </Popover.Title>
                 <dl data-shortcuts>
-                  {CANVAS_SHORTCUTS.map(([k, desc]) => (
+                  {CANVAS_SHORTCUTS.filter(
+                    ([, desc]) => !desktopStreams || !desc.includes("Take over"),
+                  ).map(([k, desc]) => (
                     <div key={k}>
                       <dt className="type-small text-text-secondary">{k}</dt>
                       <dd className="type-small text-text-tertiary">{desc}</dd>
@@ -1403,14 +1441,14 @@ export function CanvasApp() {
       </header>
 
       {/* Needs-you strip: one quiet line, one primary action; secondary actions live on the card */}
-      {needsYouCount > 0 && needsYouNodes[0] && (
+      {needsYouTopNode && (
         <section data-canvas-needs-you aria-label="Needs you" ref={needsYouStripRef} tabIndex={-1}>
           <span data-needs-you-count className="type-small text-text-secondary shrink-0">
             {needsYouCountText(needsYouCount)}
           </span>
           <NeedsYouItem
             key={needsYouTopKey}
-            node={needsYouNodes[0]}
+            node={needsYouTopNode}
             onActed={() => {
               needsYouStripRef.current?.focus({ preventScroll: true });
             }}
@@ -1619,15 +1657,17 @@ export function CanvasApp() {
                 >
                   Fork
                 </GuardedButton>
-                <GuardedButton
-                  action={`takeover:${node.id}`}
-                  data-canvas-btn
-                  data-compact="true"
-                  className="type-small"
-                  onActivate={() => useCanvasStore.getState().takeOverNode(node.id)}
-                >
-                  Take over
-                </GuardedButton>
+                {!desktopStreams && (
+                  <GuardedButton
+                    action={`takeover:${node.id}`}
+                    data-canvas-btn
+                    data-compact="true"
+                    className="type-small"
+                    onActivate={() => useCanvasStore.getState().takeOverNode(node.id)}
+                  >
+                    Take over
+                  </GuardedButton>
+                )}
               </>
             )}
             {node.status === "hold" && node.hold?.resolution === "rejected" && (
@@ -1697,18 +1737,20 @@ export function CanvasApp() {
                 >
                   Answer
                 </GuardedButton>
-                <GuardedButton
-                  action={`takeover:${node.id}`}
-                  data-canvas-btn
-                  data-compact="true"
-                  className="type-small"
-                  onActivate={() => useCanvasStore.getState().takeOverNode(node.id)}
-                >
-                  Take over
-                </GuardedButton>
+                {!desktopStreams && (
+                  <GuardedButton
+                    action={`takeover:${node.id}`}
+                    data-canvas-btn
+                    data-compact="true"
+                    className="type-small"
+                    onActivate={() => useCanvasStore.getState().takeOverNode(node.id)}
+                  >
+                    Take over
+                  </GuardedButton>
+                )}
               </>
             )}
-            {node.status === "takeover" && (
+            {!desktopStreams && node.status === "takeover" && (
               <GuardedButton
                 action={`handback:${node.id}`}
                 data-canvas-btn
@@ -1728,6 +1770,7 @@ export function CanvasApp() {
         {toolbarNode && toolbarBox && (
           <CanvasQuickToolbar
             node={toolbarNode}
+            liveDesktop={Boolean(desktopStreams)}
             box={toolbarBox}
             allBoxes={renderedBoxes}
             stageWidth={stageSize.width}
@@ -1750,7 +1793,9 @@ export function CanvasApp() {
         {/* In-place Focus view (no scrim) */}
         {focusedNode && (
           <CanvasFocusView
+            key={desktopStreams ? focusedNode.id : undefined}
             node={focusedNode}
+            desktopStreams={desktopStreams}
             stageRef={stageRef}
             onRegisterClose={(fn) => {
               focusCloseFnRef.current = fn;
