@@ -714,7 +714,7 @@ run_mutant PD4b-grader-accepts-stamp-without-route-digest "$R" '  if (typeof s.r
 run_mutant PD5-launcher-stages-module-off-pin "$L" 'if (sha256Hex(bytes) !== pin.sha256) throw new LaunchError(`MODULE_NOT_AT_PIN:${name}`);' '' "$TL" "#1103: refuses an extra module"
 run_mutant PD6-launcher-stages-unpinned-module "$L" '    const pin = Object.hasOwn(ROUTE_MODULES, name) ? ROUTE_MODULES[name] : undefined;' '    const pin = ROUTE_MODULES[name] ?? { sha256: sha256Hex(bytes) };' "$TL" "#1103: refuses an extra module"
 run_mutant PD7-grade-ignores-route-file "$R" 'const before = [...ledger.codes, ...imports, ...route];' 'const before = [...ledger.codes, ...imports];' "$TL" "F3: refuses a run whose route file"
-run_mutant PD8-route-module-pin-wrong "src/benchmark/upstream/pins.ts" '"63e64df007b38f67f3d55749222a2b2706f111140e249a36a238d29dfc440ed4"' '"03e64df007b38f67f3d55749222a2b2706f111140e249a36a238d29dfc440ed4"' "$TG" "pinned by SHA-256"
+run_mutant PD8-route-module-pin-wrong "src/benchmark/upstream/pins.ts" '"4a756a93ee500165e648ffa8834956ebb8ba1b49b0ab2d200d38aa172a1fe6a5"' '"0a756a93ee500165e648ffa8834956ebb8ba1b49b0ab2d200d38aa172a1fe6a5"' "$TG" "pinned by SHA-256"
 # The DONE hook is pinned by digest only (pins.ts OSWORLD_DONE_HOOK_SHA256, r1-grade.ts
 # DONE_HOOK), so nothing under src/benchmark/upstream names a gate module: exactly one further
 # myco_*.py module, at that digest, in the launcher and in the grader.

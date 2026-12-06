@@ -154,7 +154,7 @@ export const OSWORLD_ROUTE_MODULES: Readonly<Record<string, string>> = {
   "src/osworld-route/myco_osworld_shim.py":
     "8f51ae980c21d428d3d833e83a3c1d9ad4ae8194f970a2f3862eff2aeebd0063",
   "src/osworld-route/myco_profile_capture.py":
-    "63e64df007b38f67f3d55749222a2b2706f111140e249a36a238d29dfc440ed4",
+    "4a756a93ee500165e648ffa8834956ebb8ba1b49b0ab2d200d38aa172a1fe6a5",
   "src/osworld-route/myco_run_record.py":
     "b184da3d40c53048c58af9187b99c4fa3a5cbfae502e36d17db2bd100acebd70",
 };
@@ -195,13 +195,13 @@ export const MYCO_FLEET = {
     "src/benchmark/upstream/fleet/server.sha256":
       "7310403b5101629194d409b6f36b6bac3cd292bcfef0580a3b0de604aefd7ac1",
     "src/benchmark/upstream/fleet/myco_fleet_provider.py":
-      "afe3544d113e1a0d9fd2ca47f5f7fbb45f97f7872f9669095b2c1c95c2f89766",
+      "3602a477ca9de17848eec46256bd5273c1949c715797c904f5791d7865684310",
     "src/benchmark/upstream/fleet/desktop_env_providers.patch":
       "70222e0cc0cda0397958b94e4f7fd0370bcbf98aab463551cdf87eac897b2e7d",
   } as Readonly<Record<string, string>>,
   referenceFiles: {
     "src/benchmark/upstream/fleet/myco_fleet_provider.py":
-      "afe3544d113e1a0d9fd2ca47f5f7fbb45f97f7872f9669095b2c1c95c2f89766",
+      "3602a477ca9de17848eec46256bd5273c1949c715797c904f5791d7865684310",
     "src/benchmark/upstream/fleet/utm_reference_provider.py":
       "515cafae189b00b28380e3ad327783928860f2c2b5a82b11ba81ac10469d0150",
     "src/benchmark/upstream/fleet/desktop_env_providers.patch":

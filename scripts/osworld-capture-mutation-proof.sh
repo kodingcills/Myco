@@ -233,13 +233,14 @@ run_mutant B2d-not-json-body-not-a-code "$F" '    except (TypeError, ValueError)
         return None' "$TC"
 run_mutant B2e-capture-call-not-allowed "$F" '    ("/execute", {"command": ["wmctrl", "-l"], "shell": False}),' '    ("/execute", {"command": ["wmctrl", "-lx"], "shell": False}),' "$TC"
 # Round 2, B4: the capture's own guards on the close and the reopen.
-run_mutant G1-process-probe-failure-is-not-running "$C" '    if code != 0 or not states or any(' '    if not states or any(' "$TC"
-run_mutant G1b-empty-process-probe-is-not-running "$C" '    if code != 0 or not states or any(' '    if code != 0 or any(' "$TC" "processProbeEmptySuccess: expected null to be 'StateNotCaptured'"
+run_mutant G1-process-probe-failure-is-not-running "$C" '    if code != 0 or not rows or any(' '    if not rows or any(' "$TC"
+run_mutant G1b-empty-process-probe-is-not-running "$C" '    if code != 0 or not rows or any(' '    if code != 0 or any(' "$TC" "processProbeEmptySuccess: expected null to be 'StateNotCaptured'"
 # Round 3 (#1140): exit 1 with rows is invalid and only Z is an exited state.
-run_mutant V6-exit-1-with-rows-is-not-running "$C" '    if code == 1 and not states:' '    if code == 1:' "$TC" "processProbeExit1WithZombie: expected null to be 'StateNotCaptured'"
-run_mutant V9-x-is-exited "$C" '    return any(state != "Z" for state in states)' '    return any(state not in "ZX" for state in states)' "$TC" "X: expected null to be 'StateNotCaptured'"
-run_mutant V10-stopped-is-exited "$C" '    return any(state != "Z" for state in states)' '    return any(state not in "ZTt" for state in states)' "$TC" "T: expected null to be 'StateNotCaptured'"
-run_mutant V11-only-s-is-live "$C" '    return any(state != "Z" for state in states)' '    return any(state == "S" for state in states)' "$TC" "D: expected null to be 'StateNotCaptured'"
+run_mutant V6-exit-1-with-rows-is-not-running "$C" '    if code == 1 and not rows:' '    if code == 1:' "$TC" "processProbeExit1WithZombie: expected null to be 'StateNotCaptured'"
+run_mutant V9-x-is-exited "$C" '    return any(row.split() != ["Z", "1"] for row in rows)' '    return any(row.split()[0] not in "ZX" or row.split()[1] != "1" for row in rows)' "$TC" "X: expected null to be 'StateNotCaptured'"
+run_mutant V10-stopped-is-exited "$C" '    return any(row.split() != ["Z", "1"] for row in rows)' '    return any(row.split()[0] not in "ZTt" or row.split()[1] != "1" for row in rows)' "$TC" "T: expected null to be 'StateNotCaptured'"
+run_mutant V11-only-s-is-live "$C" '    return any(row.split() != ["Z", "1"] for row in rows)' '    return any(row.split()[0] == "S" or row.split()[1] != "1" for row in rows)' "$TC" "D: expected null to be 'StateNotCaptured'"
+run_mutant V12-leader-only-liveness "$C" '    return any(row.split() != ["Z", "1"] for row in rows)' '    return any(row.split()[0] != "Z" for row in rows)' "$TC" "live sibling: expected null to be 'StateNotCaptured'"
 run_mutant G2-close-wait-unbounded-above "$C" '        if clock() >= deadline:
             try:
                 if impress_save_prompt_open(base):' '        if clock() >= deadline + 6:

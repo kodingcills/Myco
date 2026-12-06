@@ -42,7 +42,7 @@ Behaviour:
   member named as asked) raises ``FleetError``: a harness fault, never a guest state.
 * ``desktop_call`` (#1122) posts one JSON body to the desktop's own controller server and
   returns ``(status, bytes)``, status 0 when no answer came back. It accepts only the fixed
-  calls in ``DESKTOP_CALLS`` (``ps -C soffice.bin -o state=`` and ``wmctrl -l`` on ``/execute``,
+  calls in ``DESKTOP_CALLS`` (``ps -C soffice.bin -o state=,nlwp=`` and ``wmctrl -l`` on ``/execute``,
   OSWorld's close_window request, the R1 Impress tasks' launch and the save-prompt probe)
   and refuses any other route or body with a code before anything is sent. The arm (b) capture
   closes LibreOffice through it before copying the profile and starts Impress again after, so
@@ -137,7 +137,7 @@ for app in a.Registry.getDesktop(0):
 # launch step. Each body is compared in canonical JSON, so another command, a shell string, an
 # extra or missing key or a value of another type (0 for false) is refused.
 DESKTOP_CALLS = (
-    ("/execute", {"command": ["ps", "-C", "soffice.bin", "-o", "state="], "shell": False}),
+    ("/execute", {"command": ["ps", "-C", "soffice.bin", "-o", "state=,nlwp="], "shell": False}),
     ("/execute", {"command": ["wmctrl", "-l"], "shell": False}),
     ("/execute", SAVE_PROMPT_REQUEST),
     ("/setup/close_window", {"window_name": "LibreOffice", "strict": False, "by_class": False}),
