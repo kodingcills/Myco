@@ -1050,6 +1050,8 @@ describe("r1-evidence-drive.sh mutants", SLOW, () => {
       grace1,
       m,
     );
-    expect(r.violations).toBeGreaterThan(0);
+    // The driver frees the lock as it exits, so the poll may miss the moment; the runner it
+    // left alive does not.
+    expect(escaped(r)).toBe(true);
   });
 });
