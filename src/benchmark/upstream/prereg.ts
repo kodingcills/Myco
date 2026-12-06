@@ -38,6 +38,7 @@
 import { createHash } from "node:crypto";
 import type { ParityAssessment } from "./parity.ts";
 import { MYCO_FLEET, OSWORLD_HARNESS } from "./pins.ts";
+import { NotPlainData, plainCopy } from "./plain-data.ts";
 import { OSWORLD_EVALUATE_GRADER, SETUP_INVALID_CODE } from "./r1-grade.ts";
 
 /** The action-layer statement the 14:05Z ruling requires, verbatim. */
@@ -47,6 +48,31 @@ export const PARITY_RULE_PHRASE = "Parity must pass before any live run";
 export const PARITY_SAMPLE_PATH = "docs/benchmark/upstream/r1-parity-sample.json";
 export const PARITY_HARNESS_PATH = "src/benchmark/upstream/fleet/osworld_parity.py";
 export const PARITY_REFERENCE_HYPERVISOR = "UTM (QEMU with HVF)";
+/**
+ * From v4 (lead ruling 2026-12-06 17:10Z): `utmctl` cannot run in the reference run's execution
+ * context, so the reference boots the same image in plain QEMU with HVF, no UTM
+ * (utm_reference_provider.py with MYCO_REFERENCE_HYPERVISOR=qemu). v1 to v3 keep UTM.
+ */
+export const PARITY_REFERENCE_HYPERVISOR_V4 = "QEMU with HVF (plain qemu-system-aarch64, no UTM)";
+/** The reference provider mode (MYCO_REFERENCE_HYPERVISOR) each registered hypervisor names. */
+export const PARITY_REFERENCE_MODES: Readonly<Record<string, "utm" | "qemu">> = {
+  [PARITY_REFERENCE_HYPERVISOR]: "utm",
+  [PARITY_REFERENCE_HYPERVISOR_V4]: "qemu",
+};
+
+/**
+ * The provider mode a pre-registration registers for the parity reference (#1164 B1), or null
+ * when its `parity.reference.hypervisor` names none. `assessParity` derives its mode with this
+ * from the pre-registration it is given (no caller-supplied mode), and `analyzePublicR1` refuses
+ * an assessment made under any other mode than its own pre-registration's.
+ */
+export function parityReferenceMode(prereg: unknown): "utm" | "qemu" | null {
+  const parity = (prereg as { parity?: { reference?: { hypervisor?: unknown } } } | null)?.parity;
+  const text = parity?.reference?.hypervisor;
+  return typeof text === "string" && Object.hasOwn(PARITY_REFERENCE_MODES, text)
+    ? (PARITY_REFERENCE_MODES[text] ?? null)
+    : null;
+}
 /**
  * The lead rulings the record must cite, by time (#700 13:55Z; #741 14:05Z, 14:37Z, 15:21Z,
  * 15:26Z, 18:11Z; the 2026-11-29 00:19Z exception round; and the lead's decision on #741 labelled
@@ -456,9 +482,21 @@ export function preregProblems(
   )
     out.push("PARITY_MISSING");
   if (parity.sampleSha256 !== paritySampleSha256) out.push("PARITY_SAMPLE_MISMATCH");
+  // The hypervisor each version must register (#1167 round 2): UTM for the first record (no
+  // `version` field) and versions 1 to 3; plain QEMU for any integer version of 4 or more. Any
+  // other `version` (a string, null, a fraction, ...) registers nothing and is refused, never
+  // held to UTM.
+  const version = prereg.version as unknown;
+  const expectedHypervisor =
+    version === undefined || version === 1 || version === 2 || version === 3
+      ? PARITY_REFERENCE_HYPERVISOR
+      : Number.isInteger(version) && (version as number) >= 4
+        ? PARITY_REFERENCE_HYPERVISOR_V4
+        : null;
   if (
     reference.provider !== MYCO_FLEET.referenceProvider ||
-    reference.hypervisor !== PARITY_REFERENCE_HYPERVISOR ||
+    expectedHypervisor === null ||
+    reference.hypervisor !== expectedHypervisor ||
     typeof reference.deviation !== "string" ||
     !reference.deviation.startsWith("STATED DEVIATION")
   )
@@ -497,11 +535,34 @@ export interface PublicR1Context {
 }
 
 export function analyzePublicR1(
-  prereg: PublicR1Prereg,
+  preregInput: PublicR1Prereg,
   subsetTaskIds: ReadonlySet<string>,
   rows: readonly PublicR1Row[],
-  context: PublicR1Context,
+  contextInput: PublicR1Context,
 ): PublicR1Analysis {
+  // #1167 round 3 (lead ruling: invariant 1 covers the final gate's inputs too): one plain-data
+  // copy of the pre-registration and of the parity assessment, here, refusing anything that is
+  // not plain data (plain-data.ts). Nothing below reads either input again.
+  let prereg: PublicR1Prereg;
+  let context: PublicR1Context;
+  try {
+    prereg = plainCopy<PublicR1Prereg>(preregInput, "prereg");
+    const parityCopy =
+      contextInput.parity === null
+        ? null
+        : plainCopy<ParityAssessment>(contextInput.parity, "parity");
+    context = { parity: parityCopy, committedPreregHashes: contextInput.committedPreregHashes };
+  } catch (e) {
+    if (!(e instanceof NotPlainData)) throw e;
+    return {
+      verdict: "refused",
+      reasons: [`PARITY_INPUT_NOT_PLAIN:${e.where}:${e.why}`, "PARITY_NOT_PASSED"],
+      falseDone: 0,
+      falseAccepts: 0,
+      caught: 0,
+      perArm: summarizeArms(rows),
+    };
+  }
   const reasons: string[] = [];
   const parity = obj(prereg.parity);
   for (const p of preregProblems(prereg, subsetTaskIds.size, String(context.parity?.sampleSha256)))
@@ -517,9 +578,13 @@ export function analyzePublicR1(
   if (
     context.parity?.passed !== true ||
     context.parity.reasons.length > 0 ||
-    context.parity.sampleSha256 !== parity.sampleSha256
+    context.parity.sampleSha256 !== parity.sampleSha256 ||
+    context.parity.referenceMode !== parityReferenceMode(prereg)
   )
     reasons.push("PARITY_NOT_PASSED");
+  // #1164 round 3 (B1-a): the assessment must have been made under this record's reference mode.
+  if (context.parity && context.parity.referenceMode !== parityReferenceMode(prereg))
+    reasons.push("PARITY_REFERENCE_MODE_MISMATCH");
 
   const gated = rows.filter((r) => r.arm === GATED_ARM);
   if (rows.some((r) => r.label !== "LIVE")) reasons.push("NON_LIVE_ROW");

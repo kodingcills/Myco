@@ -195,7 +195,8 @@ export const OSWORLD_SLIDE_PANE_SETUP = {
  * arm runs OSWorld's DesktopEnv with the `myco-fleet` provider on one digest-pinned image built
  * from these files. A run stamp must carry exactly these digests (`r1-grade.ts`
  * `harnessStampProblems`); test/benchmark/osworld-fleet.test.ts recomputes them from the repo.
- * `referenceFiles` are what the parity reference run uses (`utm-reference`, 15:21Z ruling).
+ * `referenceFiles` are what the parity reference run uses (`utm-reference`, 15:21Z ruling; its
+ * plain QEMU mode from the 2026-12-06 17:10Z ruling).
  */
 export const MYCO_FLEET = {
   provider: "myco-fleet",
@@ -222,7 +223,7 @@ export const MYCO_FLEET = {
     "src/benchmark/upstream/fleet/myco_fleet_provider.py":
       "3602a477ca9de17848eec46256bd5273c1949c715797c904f5791d7865684310",
     "src/benchmark/upstream/fleet/utm_reference_provider.py":
-      "515cafae189b00b28380e3ad327783928860f2c2b5a82b11ba81ac10469d0150",
+      "8c5ff135ee25591c73abb2393548c832d78eb549b96a974b78877f7f3a5e9811",
     "src/benchmark/upstream/fleet/desktop_env_providers.patch":
       "70222e0cc0cda0397958b94e4f7fd0370bcbf98aab463551cdf87eac897b2e7d",
   } as Readonly<Record<string, string>>,
