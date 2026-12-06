@@ -112,7 +112,7 @@ runner at the pin. That call does three things:
 `lib_run_single.run_single_example` writes the score to `result.txt`.
 `src/benchmark/upstream/r1-grade.ts` only reads that file:
 
-- **Pass.** A score of exactly 1.0 passes (pending `pass-threshold`).
+- **Pass.** A score of exactly 1.0 passes (lead ruling `pass-threshold`, 2026-12-06, #1148).
 - **Fail.** Any other finite score fails.
 - **Ungradable.** A missing score or a malformed one is ungradable, never a pass.
 - **Harness check first.** It refuses (as ungradable) any run whose recorded harness differs
