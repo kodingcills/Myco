@@ -213,6 +213,7 @@ describe("R1 grader: reads the score OSWorld's own evaluate path wrote", () => {
     expect(Object.keys(OSWORLD_HARNESS.patchedFiles).sort()).toEqual([
       "desktop_env/desktop_env.py",
       "desktop_env/providers/__init__.py",
+      "lib_run_single.py",
       "scripts/python/run_multienv_claude.py",
     ]);
     expect(OSWORLD_HARNESS.patchedFiles[OSWORLD_HARNESS.agentRunner]).toBe(
@@ -351,11 +352,39 @@ describe.runIf(Boolean(OSW) || REQUIRED)("against a fresh OSWorld clone at the p
     dirs.push(d);
     mkdirSync(join(d, "scripts/python"), { recursive: true });
     copyFileSync(join(root, OSWORLD_HARNESS.agentRunner), join(d, OSWORLD_HARNESS.agentRunner));
+    copyFileSync(join(root, "lib_run_single.py"), join(d, "lib_run_single.py"));
     const applied = spawnSync("git", ["apply", PATCH], { cwd: d, encoding: "utf8" });
     expect(applied.status, applied.stderr).toBe(0);
     expect(sha256Hex(readFileSync(join(d, OSWORLD_HARNESS.agentRunner)))).toBe(
       OSWORLD_HARNESS.patchedAgentRunnerSha256,
     );
+    expect(sha256Hex(readFileSync(join(d, "lib_run_single.py")))).toBe(
+      OSWORLD_HARNESS.patchedFiles["lib_run_single.py"],
+    );
+  });
+
+  it("#1145: all arms run the same Impress preflight and reject unproved setup before any agent or gate call", () => {
+    const d = mkdtempSync(join(tmpdir(), "impress-setup-"));
+    dirs.push(d);
+    mkdirSync(join(d, "scripts/python"), { recursive: true });
+    for (const rel of [OSWORLD_HARNESS.agentRunner, "lib_run_single.py"])
+      copyFileSync(join(root, rel), join(d, rel));
+    const applied = spawnSync("git", ["apply", PATCH], { cwd: d, encoding: "utf8" });
+    expect(applied.status, applied.stderr).toBe(0);
+    const result = spawnSync(
+      "python3",
+      [
+        "-I",
+        "-B",
+        join(ROOT, "test/benchmark/osworld_impress_setup_check.py"),
+        join(d, OSWORLD_HARNESS.agentRunner),
+        join(d, "lib_run_single.py"),
+        join(ROOT, "src/osworld-route"),
+      ],
+      { encoding: "utf8", timeout: 15_000 },
+    );
+    expect(result.status, result.stderr).toBe(0);
+    expect(result.stdout).toContain("all rejection cases precede route and gate");
   });
 
   it("ruling (a) on #954: the patched runner cannot reach the paid client; it imports neither the Anthropic SDK nor the stock agent, makes no API sample call, constructs no AnthropicAgent, and builds the $0 route from its route file", () => {
@@ -363,6 +392,7 @@ describe.runIf(Boolean(OSW) || REQUIRED)("against a fresh OSWorld clone at the p
     dirs.push(d);
     mkdirSync(join(d, "scripts/python"), { recursive: true });
     copyFileSync(join(root, OSWORLD_HARNESS.agentRunner), join(d, OSWORLD_HARNESS.agentRunner));
+    copyFileSync(join(root, "lib_run_single.py"), join(d, "lib_run_single.py"));
     const check = (file: string) => {
       const out = spawnSync(
         "python3",
@@ -398,6 +428,7 @@ describe.runIf(Boolean(OSW) || REQUIRED)("against a fresh OSWorld clone at the p
     mkdirSync(join(d, "scripts/python"), { recursive: true });
     mkdirSync(join(d, "cwd"));
     copyFileSync(join(root, OSWORLD_HARNESS.agentRunner), join(d, OSWORLD_HARNESS.agentRunner));
+    copyFileSync(join(root, "lib_run_single.py"), join(d, "lib_run_single.py"));
     expect(spawnSync("git", ["apply", PATCH], { cwd: d, encoding: "utf8" }).status).toBe(0);
     const route = join(d, "route.json");
     // The launcher's flags (src/benchmark/upstream/launch.ts), parsed by the runner's own config().
@@ -470,8 +501,8 @@ describe.runIf(Boolean(OSW) || REQUIRED)("against a fresh OSWorld clone at the p
       region: "us-east-1",
       snapshot_name: "init_state",
     });
-    expect(fleet.agentRoute).toBe(route);
-    expect(fleet.agentClosed).toBe(true);
+    expect(fleet.agentRoute).toBeNull();
+    expect(fleet.agentClosed).toBe(false);
     expect(fleet.envClosed).toBe(true);
     // Bite: the same harness sees the import on aws, where upstream's AMI lookup is kept.
     const aws = setUp("aws");
@@ -505,9 +536,10 @@ describe("#1103 F1: the route, DONE hook and capture modules are pinned by SHA-2
       );
   });
 
-  it("pins exactly the four route and capture modules the patched runner imports by name, each at the digest of the committed file", () => {
+  it("pins the route, setup and capture modules the patched runner imports by name", () => {
     expect(Object.keys(OSWORLD_ROUTE_MODULES).sort()).toEqual([
       "src/osworld-route/myco_claude_code_agent.py",
+      "src/osworld-route/myco_impress_setup.py",
       "src/osworld-route/myco_osworld_shim.py",
       "src/osworld-route/myco_profile_capture.py",
       "src/osworld-route/myco_run_record.py",
@@ -519,6 +551,7 @@ describe("#1103 F1: the route, DONE hook and capture modules are pinned by SHA-2
     // The grader's view of the pins, by the file name the launcher stages each one under.
     expect(Object.keys(ROUTE_MODULES).sort()).toEqual([
       "myco_claude_code_agent.py",
+      "myco_impress_setup.py",
       "myco_osworld_shim.py",
       "myco_profile_capture.py",
       "myco_run_record.py",
@@ -532,7 +565,7 @@ describe("#1103 F1: the route, DONE hook and capture modules are pinned by SHA-2
       expect(Object.hasOwn(STAGED_MODULES, name), name).toBe(false);
   });
 
-  it("the import record must stage all five at their pins; the expected digests are the pins alone", () => {
+  it("the import record must stage all extra modules at their pins", () => {
     const listing = JSON.parse(
       readFileSync(join(ROOT, OSWORLD_HARNESS.importSurface), "utf8"),
     ) as Record<string, string>;

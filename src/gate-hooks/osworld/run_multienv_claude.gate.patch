@@ -1,6 +1,6 @@
 --- a/scripts/python/run_multienv_claude.py
 +++ b/scripts/python/run_multienv_claude.py
-@@ -17,7 +17,12 @@
+@@ -17,7 +17,13 @@
  import lib_run_single
  from lib_results_logger import log_task_error
  from desktop_env.desktop_env import DesktopEnv
@@ -8,13 +8,14 @@
 +from myco_claude_code_agent import ClaudeCodeAgent as MycoClaudeCodeAgent  # Myco $0 model route (#954 ruling (a)): never the paid API
 +from myco_done_gate import RUNNER_ARMS as MYCO_ARMS, ControllerHandle as MycoControllerHandle, wrap_agent as myco_wrap_agent  # Myco DONE gate hook
 +from myco_profile_capture import GuestProfile as MycoGuestProfile  # Myco arm (b) state capture (#1092)
++from myco_impress_setup import SLIDE_PANE_TASK, prepare_slide_pane  # Shared R1 setup (#1145)
 +from hf_asset_pin import install_fetch_guard as myco_hf_fetch_guard, pin_example as myco_pin_hf_assets  # Myco HF asset pin (#1021)
 +myco_hf_fetch_guard()
 +import shlex
 
  # Global variables for signal handling
  active_environments = []
-@@ -49,7 +54,7 @@
+@@ -49,7 +55,7 @@
          help="Observation type",
      )
      parser.add_argument(
@@ -23,7 +24,7 @@
      )
      parser.add_argument(
          "--client_password", type=str, default="", help="Client password"
-@@ -98,6 +103,10 @@
+@@ -98,6 +104,10 @@
                          help="Step-prompt mode: full (system warning + per-turn reminder, default), system-only (warning only), none")
      parser.add_argument("--system-prompt", type=str, default=None,
                         help="Custom system prompt: inline string, or file path if it exists on disk")
@@ -34,7 +35,7 @@
 
      # example config
      parser.add_argument("--domain", type=str, default="all")
-@@ -145,21 +154,6 @@
+@@ -145,21 +155,6 @@
      print("Available models can be found in mm_agents/anthropic/utils.py")
      sys.exit(1)
 
@@ -56,7 +57,8 @@
  logger = logging.getLogger()
  log_level = getattr(logging, args.log_level.upper())
  logger.setLevel(log_level)
-@@ -246,10 +240,13 @@
+@@ -245,11 +240,14 @@
+         time.sleep(_stagger)
      active_environments = []
      env = None
 +    agent = None
@@ -72,10 +74,11 @@
          env = DesktopEnv(
              path_to_vm=args.path_to_vm,
              action_space=args.action_space,
-@@ -265,26 +262,7 @@
+@@ -264,27 +262,6 @@
+             client_password=args.client_password
          )
          active_environments.append(env)
-         if True:
+-        if True:
 -            agent = AnthropicAgent(
 -                env=env,
 -                model=args.model,
@@ -96,15 +99,19 @@
 -                system_prompt=getattr(args, '_system_prompt_text', None),
 -                api_resolution=getattr(args, 'api_resolution', '720p'),
 -            )
-+            agent = MycoClaudeCodeAgent.from_route_file(args.myco_model_route)
          logger.info(f"Process {current_process().name} started.")
          while True:
              try:
-@@ -311,8 +289,15 @@
+@@ -311,8 +288,20 @@
                  )
                  os.makedirs(example_result_dir, exist_ok=True)
                  try:
 +                    example = myco_pin_hf_assets(example)
++                    task_prepared = example_id == SLIDE_PANE_TASK
++                    if task_prepared:
++                        prepare_slide_pane(env, example)
++                    if agent is None:
++                        agent = MycoClaudeCodeAgent.from_route_file(args.myco_model_route)
                      lib_run_single.run_single_example(
 -                        agent,
 +                        myco_wrap_agent(
@@ -117,7 +124,15 @@
                          env,
                          example,
                          args.max_steps,
-@@ -356,6 +341,12 @@
+@@ -320,6 +309,7 @@
+                         args,
+                         example_result_dir,
+                         shared_scores,
++                        task_prepared=task_prepared,
+                     )
+                 except Exception as e:
+                     import traceback
+@@ -356,6 +346,12 @@
          import traceback
          logger.error(traceback.format_exc())
      finally:
@@ -130,3 +145,20 @@
          logger.info(f"{current_process().name} cleaning up environment...")
          try:
              if env:
+--- a/lib_run_single.py
++++ b/lib_run_single.py
+@@ -12,11 +12,12 @@
+ logger = logging.getLogger("desktopenv.experiment")
+
+
+-def run_single_example(agent, env, example, max_steps, instruction, args, example_result_dir, scores):
++def run_single_example(agent, env, example, max_steps, instruction, args, example_result_dir, scores, *, task_prepared=False):
+     runtime_logger = setup_logger(example, example_result_dir)
+
+     # Reset environment first to get fresh VM IP
+-    env.reset(task_config=example)
++    if not task_prepared:
++        env.reset(task_config=example)
+
+     # Reset agent with fresh VM IP (for snapshot reverts)
+     try:

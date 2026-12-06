@@ -170,7 +170,7 @@ run_mutant C8-plan-whitespace-in-claude "$PL" '    /[\s\p{Cc}]/u.test(claude) ||
 run_mutant A1-wrap-accepts-stock-agent "$H" '    if getattr(type(agent), "myco_model_route", None) != MODEL_ROUTE or not callable(bind):' '    if not callable(bind):' "$TC"
 run_mutant A2-wrap-trusts-instance-attribute "$H" 'getattr(type(agent), "myco_model_route", None)' 'getattr(agent, "myco_model_route", None)' "$TC"
 run_mutant A3-prereg-accepts-stock-agent "$P" '  if (runner.agent !== OSWORLD_HARNESS.agent) out.push("AGENT_NOT_ZERO_COST_ROUTE");' '' "$TP"
-run_mutant A4-patch-builds-stock-agent src/gate-hooks/osworld/run_multienv_claude.gate.patch '+            agent = MycoClaudeCodeAgent.from_route_file(args.myco_model_route)' '+            agent = AnthropicAgent(env=env, model=args.model)' "$TC"
+run_mutant A4-patch-builds-stock-agent src/gate-hooks/osworld/run_multienv_claude.gate.patch '+                        agent = MycoClaudeCodeAgent.from_route_file(args.myco_model_route)' '+                        agent = AnthropicAgent(env=env, model=args.model)' "$TC"
 # N2: the session's key source.
 run_mutant A5-any-key-source "$A" '        if source != SUBSCRIPTION_KEY_SOURCE:' '        if False:' "$TC"
 run_mutant A6-init-line-not-required "$A" '            if not session.init_seen:' '            if False:' "$TC"

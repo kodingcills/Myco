@@ -428,7 +428,7 @@ describe("ruling (a): the paid client cannot be reached; the route is the only m
       "-    if not validate_model_support(args.model, **validation_kwargs):",
     );
     expect(added).toContain(
-      "+            agent = MycoClaudeCodeAgent.from_route_file(args.myco_model_route)",
+      "+                        agent = MycoClaudeCodeAgent.from_route_file(args.myco_model_route)",
     );
     expect(added).toContain(
       '+    parser.add_argument("--myco_model_route", type=str, required=True)',
@@ -1239,15 +1239,18 @@ describe("the route is independent of the evaluator and the gate (#954)", () => 
     "threading",
     "time",
     "myco_osworld_shim",
+    "myco_profile_capture",
     "myco_run_record",
+    "xml.etree.ElementTree",
   ]);
   /** The evaluator, its outputs and ground truth; the gate, its oracle and the hook. */
   const FORBIDDEN =
     /desktop_env|evaluat|result\.txt|\bgold\b|cache_dir|task_config|evaluation_examples|oracle|myco_done_gate|import\s+mm_agents|anthropic\s+import|requests|urllib|http\.client/;
 
-  it("has the four route files (#1092 adds the arm (b) state capture)", () => {
+  it("has the route, task setup and profile capture files", () => {
     expect(files.sort()).toEqual([
       "myco_claude_code_agent.py",
+      "myco_impress_setup.py",
       "myco_osworld_shim.py",
       "myco_profile_capture.py",
       "myco_run_record.py",

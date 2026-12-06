@@ -49,7 +49,7 @@ export const OSWORLD_HF_ASSETS = {
  * The public-benchmark R1 harness (lead ruling 2026-11-27 ~13:55Z, #700 comment 7220110528):
  * OSWorld's OWN DesktopEnv, controller and its server, evaluator and Claude runner, at
  * OSWORLD_PIN.commit. Myco adds only the DONE gate and (14:05Z ruling, #741) the `myco-fleet`
- * provider registration (see docs/benchmark/upstream and MYCO_FLEET below). Each file is
+ * provider registration and the preregistered shared Impress setup (#1145). Each file is
  * pinned by SHA-256; the R1 grader (`./r1-grade.ts`) refuses a run whose recorded harness is
  * not exactly this, and the upstream CI job re-hashes the files in a fresh clone.
  */
@@ -79,20 +79,22 @@ export const OSWORLD_HARNESS = {
    * state capture's profile source (#1092), the `myco-fleet` provider choice and the AWS image
    * lookup kept to `aws` only (#1117), and the route close on worker exit (#1130). All three arms
    * run this same patched runner; arms no-gate and
-   * self-check bypass the gate by configuration. A run stamp must carry this digest for the
-   * runner file and the upstream digest for every other harness file.
+   * self-check bypass the gate by configuration. The runner also performs the shared Impress
+   * setup before binding a trial (#1145). A run stamp must carry the actual patched pins below.
    */
-  patchedAgentRunnerSha256: "b177889dadf9215d3d89961c2630f18186325fc31af3ef87b9fceacd1327c460",
+  patchedAgentRunnerSha256: "7ed088acf302b20a1007fb0a4985bab3271e05c6bc0b70e9e0674c6bf9c025fe",
   /**
    * Every harness file a run uses patched, with its patched SHA-256: the runner ($0 route, gate
-   * hook and the `myco-fleet` provider choice) and the two files the provider registration patch
+   * hook and the `myco-fleet` provider choice), the task loop's skip for already-prepared
+   * Impress setup, and the two files the provider registration patch
    * (src/benchmark/upstream/fleet/desktop_env_providers.patch) touches. In
    * `desktop_env/desktop_env.py` that patch changes only the two provider-name sets, never
    * `evaluate`. Every other harness file must carry its upstream digest.
    */
   patchedFiles: {
     "scripts/python/run_multienv_claude.py":
-      "b177889dadf9215d3d89961c2630f18186325fc31af3ef87b9fceacd1327c460",
+      "7ed088acf302b20a1007fb0a4985bab3271e05c6bc0b70e9e0674c6bf9c025fe",
+    "lib_run_single.py": "1acb49e64ec46684c20e350016d6c8ed13ab6d72ebe0b9ea316973a457a22864",
     "desktop_env/desktop_env.py":
       "383fc1e64c5aaa22de779645ab7911180878242379413d38fb59e002ed75340d",
     "desktop_env/providers/__init__.py":
@@ -106,7 +108,7 @@ export const OSWORLD_HARNESS = {
    * added, changed, removed or linked) is refused; the upstream CI job recomputes it.
    */
   importSurface: "src/benchmark/upstream/osworld-import-surface.json",
-  importSurfaceSha256: "7a6596a0c753eb1f5ef8080963854fe74eb114cab79db0d97333494103ad1710",
+  importSurfaceSha256: "11e4435726f71e94e1776a66ac9a3f5a5fe23eae7dee82f6a1ef28bd9b974a48",
   /** Providers the patched runner's --provider_name accepts (upstream's six plus the fleet). */
   providers: ["aws", "virtualbox", "vmware", "docker", "azure", "pyromind", "myco-fleet"],
   files: {
@@ -140,9 +142,9 @@ export const OSWORLD_HARNESS = {
 } as const;
 
 /**
- * The route and capture modules the patched runner imports from the run's module directory
+ * The route, setup and capture modules the patched runner imports from the run's module directory
  * (#1103, #1097 F1; docs/benchmark/upstream/gate-hook.md "Staging the modules for a launch"):
- * repo path -> SHA-256. Every arm imports all four, and the DONE hook (`OSWORLD_DONE_HOOK_SHA256`
+ * repo path -> SHA-256. Every arm imports these and the DONE hook (`OSWORLD_DONE_HOOK_SHA256`
  * below). The launcher refuses to stage one at any other digest (`launch.ts`), and the R1 grader
  * and the plumbing check take the expected digests from here only, never from their caller or
  * the run stamp (`r1-grade.ts` `importSurfaceProblems`). Re-pin whenever a file changes:
@@ -151,6 +153,8 @@ export const OSWORLD_HARNESS = {
 export const OSWORLD_ROUTE_MODULES: Readonly<Record<string, string>> = {
   "src/osworld-route/myco_claude_code_agent.py":
     "799f2bad7e36a14f813d9dcc61c311b0d1e0a1c7959446a50944a00d8595af0c",
+  "src/osworld-route/myco_impress_setup.py":
+    "c6afe33a5b6eab02110bf770189eabf41a33737e87c7032085d96d8ee1da3134",
   "src/osworld-route/myco_osworld_shim.py":
     "8f51ae980c21d428d3d833e83a3c1d9ad4ae8194f970a2f3862eff2aeebd0063",
   "src/osworld-route/myco_profile_capture.py":

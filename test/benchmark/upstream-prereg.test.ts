@@ -1277,21 +1277,31 @@ describe("#1142: r1-public-prereg-v3.json", () => {
   const modifications = (v3.agentRunner as Obj).modifications as string;
   const processProbe = /five fixed request bodies \(`([^`]+)` and wmctrl -l on (\/execute),/;
 
-  it("preserves v2 byte-for-byte and changes only the registered process probe and revision metadata", () => {
+  it("preserves v2 byte-for-byte and changes only the registered probe, task setup and revision metadata", () => {
     expect(createHash("sha256").update(v2Bytes).digest("hex")).toBe(
       "d8643bb53fd6a37dd1570c5892ce4de93b7a67c0cad2acb61e4650b981b854ae",
     );
     expect(preregProblems(v3, SUBSET.size, SAMPLE_SHA)).toEqual([]);
     expect(v3.version).toBe(3);
     expect(v3.supersedes).toEqual({ path: v2Path, canonicalSha256: preregSha256(v2) });
-    expect(v3.amendment).toMatchObject({ issue: "#1142" });
+    expect(v3.amendment).toMatchObject({
+      issue: "#1142",
+      taskSetup: { date: "2026-12-05", issue: "#1145" },
+    });
+    const { taskSetup, ...runner } = v3.agentRunner as Obj;
+    expect(taskSetup).toMatchObject({
+      taskId: "ef9d12bd-bcee-4ba0-a40e-918400f43ddf",
+      arms: expect.stringContaining("every arm"),
+      procedure: expect.stringContaining("ImpressView=false"),
+      failure: expect.stringContaining("SETUP_INVALID"),
+    });
     expect({
       ...v3,
       version: v2.version,
       supersedes: v2.supersedes,
       amendment: v2.amendment,
       agentRunner: {
-        ...(v3.agentRunner as Obj),
+        ...runner,
         modifications: modifications.replace(
           processProbe,
           "five fixed request bodies (pgrep -x soffice.bin and wmctrl -l on /execute,",

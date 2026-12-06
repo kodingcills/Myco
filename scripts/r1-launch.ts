@@ -48,12 +48,13 @@ export const REPO_ROOT = resolve(import.meta.dirname, "..");
 
 /**
  * The single-file modules the patched runner imports beyond the launcher's own pinned ones
- * (docs/benchmark/upstream/gate-hook.md): the DONE hook, model route and profile capture.
+ * (docs/benchmark/upstream/gate-hook.md): the DONE hook, model route, setup and profile capture.
  * Repository-relative. Staged and stamped on every launch.
  */
 export const R1_ROUTE_MODULES: readonly string[] = [
   "src/gate-hooks/osworld/myco_done_gate.py",
   "src/osworld-route/myco_claude_code_agent.py",
+  "src/osworld-route/myco_impress_setup.py",
   "src/osworld-route/myco_osworld_shim.py",
   "src/osworld-route/myco_profile_capture.py",
   "src/osworld-route/myco_run_record.py",

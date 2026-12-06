@@ -89,8 +89,8 @@ The pinned runner constructs `AnthropicAgent` inline and passes it straight to
 changing upstream code. This repository vendors and modifies no upstream code. The change
 is therefore recorded as a patch,
 [`src/gate-hooks/osworld/run_multienv_claude.gate.patch`](../../../src/gate-hooks/osworld/run_multienv_claude.gate.patch),
-to be applied to a pinned checkout only when a run is approved. It makes seven changes to
-`scripts/python/run_multienv_claude.py`:
+to be applied to a pinned checkout only when a run is approved. It patches
+`scripts/python/run_multienv_claude.py` and the reset entry in `lib_run_single.py`:
 
 0. **Provider choice.** `--provider_name` also accepts `myco-fleet`, the Myco Linux fleet
    provider every arm uses (14:05Z ruling).
@@ -240,12 +240,12 @@ boundary is the kernel's.
 No controller class or object is in the hook's process any more, so there is no in-process
 route that runs a command on the desktop.
 
-Nothing else changes: not the environment, not the controller, not the loop, not the
-evaluator. All arms run this same patched runner. The patched runner's SHA-256 is pinned
-(`OSWORLD_HARNESS.patchedAgentRunnerSha256`,
-`b177889dadf9215d3d89961c2630f18186325fc31af3ef87b9fceacd1327c460`), and the R1 grader refuses a
-run whose recorded runner digest is anything else. The CI job checks that the patch applies to
-a fresh pinned clone and produces exactly that digest (`test/benchmark/upstream-r1-grade.test.ts`).
+All arms run the same patched runner and use the same environment, controller and evaluator.
+For `ef9d12bd`, the runner completes the setup below before binding a trial, and the task loop
+skips the reset that would recreate the stock starting state. The loop performs its usual
+reset for other tasks. The runner and loop digests are pinned in `OSWORLD_HARNESS.patchedFiles`.
+CI applies the patch to a fresh pinned clone and recomputes both digests
+(`test/benchmark/upstream-r1-grade.test.ts`).
 
 A second patch,
 [`src/benchmark/upstream/fleet/desktop_env_providers.patch`](../../../src/benchmark/upstream/fleet/desktop_env_providers.patch),
@@ -600,7 +600,8 @@ calls the paid API, so it never runs (ruling (a)). The route is the only model r
   ef9d12bd-bcee-4ba0-a40e-918400f43ddf --arm gate-before-done --provider myco-fleet
   --plumbing`. The extra modules it stages are one committed list (`R1_ROUTE_MODULES`): the
   DONE hook (`myco_done_gate.py`) and the route (`myco_claude_code_agent.py`,
-  `myco_osworld_shim.py`, `myco_run_record.py`), plus `myco_profile_capture.py` in every arm.
+  `myco_osworld_shim.py`, `myco_run_record.py`), plus `myco_impress_setup.py` and
+  `myco_profile_capture.py` in every arm.
 - It plans exactly one pinned Impress task that downloads no asset (`ef9d12bd…` by default,
   or `2cd43775…`, the two tasks ruling (c) names), in the gated arm, on the $0 route.
 - The step budget and the task clock are at most the ruled cap (50 steps, 1800 s), and
@@ -657,6 +658,14 @@ inputs or output, not the accessibility tree.
 |---|---|---|
 | `ef9d12bd-bcee-4ba0-a40e-918400f43ddf` | restore the left slide panel | `/org.openoffice.Office.Impress/MultiPaneGUI/SlideSorterBar/Visible` `ImpressView` = `true` (no default: no entry is `uncertain`) |
 | `2cd43775-7085-45d8-89fa-9e35c0a915cf` | auto-save every 3 minutes | `/org.openoffice.Office.Recovery/AutoSave` `TimeIntervall` = `3` (default 10) and `Enabled` = `true` (default `true`) |
+
+**Slide-pane setup (#1145).** In every arm, OSWorld first runs the task's existing GUI setup.
+The runner checks the hidden pane, cleanly closes Impress, waits for its live threads to exit,
+reopens Impress, and dismisses the startup template picker with Escape. It requires a hidden
+pane in the reopened presentation and an explicit `ImpressView=false` in the raw XCU read
+through the fleet provider. A failed preflight records `SETUP_INVALID` before trial binding
+and produces no gate verdict or score. The setup read stays outside the gate's evidence
+directory. The gate still judges the captured raw profile at DONE.
 
 The rule comes from the instruction and LibreOffice's configuration schema, not from
 OSWorld's evaluator. A `default` is the schema's value for a setting the profile has no entry
@@ -801,9 +810,10 @@ by the hook (which itself still does no file access):
   by `scripts/upstream-prereg-hash.ts`) is
   `4de2055eb99792d60958863a0e6d18c079b6041ea57ddc54716bc49ff0245b46`.
 - The current draft is [docs/benchmark/upstream/r1-public-prereg-v3.json](r1-public-prereg-v3.json)
-  (#1142). It records the fixed LibreOffice process-state and thread-count request from #1143.
+  (#1142, #1145). It records the fixed LibreOffice process-state and thread-count request
+  from #1143 and the shared slide-pane task setup.
   Its canonical SHA-256 is
-  `27a98791a70a11c7a7cd916f7fabbd116597487cdb797417c0f9841f56e7d50c`.
+  `f47f50681edd6ba2f117f4f7473fa4db9bef89a89031fa1c43326fd7658fb3e0`.
   Both earlier records are preserved under the pre-registration revision rule.
 - `wrap_agent` binds it to this one trial (task id, run id) with the evidence root taken from
   this trial's own gate command: its one `--evidence-root <absolute dir>`, after `{taskId}` and
@@ -885,25 +895,26 @@ pipes and sleeps on is killed at the deadline (-9). Mutants:
 a launch that does not stage it fails at import, a harness fault before any episode. The
 launcher (`src/benchmark/upstream/launch.ts`) stages its fixed `STAGED_MODULES`
 (`myco_fleet_provider.py`, `hf_asset_pin.py`) and the caller's `extraModules`. The operator
-command passes the following five files as `extraModules`:
+command passes the following files as `extraModules`:
 
 - `src/gate-hooks/osworld/myco_done_gate.py`
 - `src/osworld-route/myco_claude_code_agent.py`
+- `src/osworld-route/myco_impress_setup.py` (#1145)
 - `src/osworld-route/myco_osworld_shim.py` (imported by the route)
 - `src/osworld-route/myco_run_record.py` (imported by the route)
 - `src/osworld-route/myco_profile_capture.py` (#1092)
 
-**The five are pinned by SHA-256 (#1103)** in `src/benchmark/upstream/pins.ts`. Re-pin one
+**The extra modules are pinned by SHA-256 (#1103)** in `src/benchmark/upstream/pins.ts`. Re-pin one
 whenever it changes: `sha256Hex` (or `sha256sum`) of the committed file;
 `test/benchmark/upstream-r1-grade.test.ts` recomputes every pin from the repo.
-- The four route and capture modules are pinned by path in `OSWORLD_ROUTE_MODULES`.
+- The route, setup and capture modules are pinned by path in `OSWORLD_ROUTE_MODULES`.
 - The DONE hook is pinned **by digest only**, in `OSWORLD_DONE_HOOK_SHA256`. Nothing under
   `src/benchmark/upstream` spells the hook's path or module name: the R1 grader stays
   independent of the gate and names no gate-side module
   (`test/benchmark/independence.test.ts`). The grader and the plumbing check report it under
   the neutral label `done-hook` (`r1-grade.ts` `DONE_HOOK`).
 - The launcher refuses a route or capture module whose bytes are not at its pin
-  (`MODULE_NOT_AT_PIN:<name>`). Beyond those four it accepts exactly one further `myco_*.py`
+  (`MODULE_NOT_AT_PIN:<name>`). Beyond those modules it accepts exactly one further `myco_*.py`
   module, the DONE hook, and only at the hook's digest (`MODULE_NOT_AT_PIN:done-hook`
   otherwise). A second further module is `EXTRA_MODULE_NOT_PINNED:<name>`, even at the
   hook's digest. It refuses before it writes or starts anything.
