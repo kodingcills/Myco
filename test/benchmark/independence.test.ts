@@ -342,7 +342,16 @@ describe("myco verify never shares code with the benchmark grader (spec #589 VA-
 describe("the upstream-evaluator grader is independent of the gate, both ways (#682)", () => {
   const UPSTREAM = join(ROOT, "src", "benchmark", "upstream");
   const SRC = join(ROOT, "src");
-  const ALLOWED = new Set(["node:crypto", "node:child_process", "node:fs", "node:os", "node:path"]);
+  // node:util: plain-data.ts detects a Proxy with util.types.isProxy (runs no trap), for the
+  // parity inputs' plain-data copy (#1167 round 3 lead ruling). It reaches no gate-side code.
+  const ALLOWED = new Set([
+    "node:crypto",
+    "node:child_process",
+    "node:fs",
+    "node:os",
+    "node:path",
+    "node:util",
+  ]);
   const tsUnder = (dir: string): string[] =>
     readdirSync(dir, { withFileTypes: true }).flatMap((e) =>
       e.isDirectory()

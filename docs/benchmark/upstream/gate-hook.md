@@ -878,9 +878,27 @@ by the hook (which itself still does no file access):
     `uncertain` when the persisted state cannot decide. Only `parity-reference-run` stays
     pending: it blocks every live evidence run (`PARITY_NOT_PASSED`) but not these rulings. No
     run data exists under v4, so v4 is amended in place before it is frozen.
+  - Parity reference hypervisor (lead ruling 2026-12-06 17:10Z): `parity.reference.hypervisor`
+    is now plain QEMU with HVF, no UTM, because `utmctl` cannot run in the reference run's
+    execution context; `deviation` states the QEMU setup and `hypervisorNote` dates the change.
+    The provider name `utm-reference`, the adapter file, the image, the in-guest controller and
+    OSWorld's evaluator are unchanged. Amended in place (no run data under v4); the bring-up is
+    [parity-qemu-reference-2026-12-06.md](../../research/experiments/parity-qemu-reference-2026-12-06.md).
+    With it (#1164 round 2): a fourth appended `rulings` entry records the 17:10Z ruling;
+    `deviation` lists the hardware differences and QEMU mode's session-settled wait;
+    `parity.status` says the image is downloaded and verified and the run has not happened;
+    `leadRulingPending` names plain QEMU instead of UTM. Every reference parity record now
+    carries `hypervisor` (mode, QEMU version, vmdk descriptor SHA-256); `osworld_parity.py`
+    refuses a reference run, and `assessParity` a reference record, in any mode other than the one
+    this record registers (`parityReferenceMode`).
+    Round 3: `amendment.changes` gains a line for this amendment, and the parity-reference-run
+    pending item no longer waits on the disk question (the image is downloaded and verified;
+    the run itself remains). `assessParity` takes the pre-registration, never a mode, and
+    records the mode it assessed under; `analyzePublicR1` refuses an assessment made under any
+    other mode than its own record's (`PARITY_REFERENCE_MODE_MISMATCH`, `PARITY_NOT_PASSED`).
 
   Its canonical SHA-256 is
-  `ba765d653cf19eb22971b04db16c81cd7cdcb32941a1b97810cd47e9c7740039`.
+  `a6d6fe4dbe2144fe2818b6e3135878754e52cd320f7de6d6291fe9692a791246`.
 - `wrap_agent` binds it to this one trial (task id, run id) with the evidence root taken from
   this trial's own gate command: its one `--evidence-root <absolute dir>`, after `{taskId}` and
   `{runId}` are filled in. A gate command without exactly one absolute `--evidence-root`, or

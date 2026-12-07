@@ -201,3 +201,29 @@ export function useScreenshotAsset(
   const snapshot = () => (path ? (images?.get(path, size, view) ?? loading) : unrecorded);
   return useSyncExternalStore(subscribe, snapshot, snapshot);
 }
+
+export function BitmapCanvas({
+  bitmap,
+  label,
+  ...attributes
+}: { bitmap: ImageBitmap; label: string } & React.CanvasHTMLAttributes<HTMLCanvasElement>) {
+  const draw = useCallback(
+    (canvas: HTMLCanvasElement | null) => {
+      const context = canvas?.getContext("2d", { willReadFrequently: true });
+      if (!context) return;
+      context.globalCompositeOperation = "copy";
+      context.drawImage(bitmap, 0, 0);
+    },
+    [bitmap],
+  );
+  return (
+    <canvas
+      ref={draw}
+      width={bitmap.width}
+      height={bitmap.height}
+      role="img"
+      aria-label={label}
+      {...attributes}
+    />
+  );
+}
