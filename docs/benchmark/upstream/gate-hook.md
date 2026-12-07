@@ -841,7 +841,7 @@ by the hook (which itself still does no file access):
   Its canonical SHA-256 is
   `c99c6c52c33d147fc5d941308599ebfdb149cb508079bc08ea108e6be9395afd`.
   Both earlier records are preserved under the pre-registration revision rule.
-- The current draft is [docs/benchmark/upstream/r1-public-prereg-v4.json](r1-public-prereg-v4.json)
+- The fourth pre-registration is [docs/benchmark/upstream/r1-public-prereg-v4.json](r1-public-prereg-v4.json)
   (2026-12-06, #1148). Plumbing runs r1p-20261206p and r1p-20261206q exist under v3, so v4 is a
   new file and v1 to v3 stay byte-identical. v4 changes only `version`, `supersedes`,
   `amendment`, three appended `rulings` entries, `budget`, `agentRunner.taskSetup.failure`,
@@ -915,6 +915,26 @@ by the hook (which itself still does no file access):
 
   Its canonical SHA-256 is
   `6c0574615b6f9dbce40b8e3bb1a28d00df226219668cc536279d802afcc89a7d`.
+- The current draft is [docs/benchmark/upstream/r1-public-prereg-v5.json](r1-public-prereg-v5.json)
+  (2026-12-07, lead ruling option 1 after parity attempt 4). Parity attempt 4 ran under v4 with
+  the first parity sample ([r1-parity-sample.json](r1-parity-sample.json)) and `assessParity`
+  returned `TASK_SEQUENCE_INVALID:1334ca3e-f9e3-4db8-9ca7-b4c653be7d17`: that task's scripted
+  sequences were no-ops on both arms. Parity data exists under v4, so v5 is a new file and v1 to
+  v4 stay byte-identical. v5 changes only `version`, `supersedes`, `amendment`, one appended
+  `rulings` entry, `parity.sample` and `parity.sampleSha256` (the second sample,
+  [r1-parity-sample-v2.json](r1-parity-sample-v2.json), canonical SHA-256
+  `5cad5ed84b21e588a16ab40a27ce7f15b69b7bd4a100b3d15dc65ad5f65ff994`), `parity.status` and the
+  parity-reference-run item of `leadRulingPending`. The second sample differs from the first
+  (`b1329c467cf3a07f1e12ff7ece5cb6e76ad0d57a4441b56cc9e51a3ece692e35`, unchanged) only in task
+  1334ca3e's known-good (Ctrl+scroll down three times over the grid) and known-bad (Ctrl+scroll
+  up once) sequences and a dated `amendment`; the task list is the same. `preregProblems` holds
+  the first record and v1 to v4 to the first sample and v5 on to the second
+  (`paritySamplePathFor`). Parity records carry their sample's hash and `assessParity` refuses
+  a record from any other sample (`RECORD_OTHER_SAMPLE`), so attempt 4's records do not count
+  under v5: a v5 parity verdict needs v2 records for all five tasks, both sequences, both arms.
+  `osworld_parity.py --sample` and `scripts/fleet-setup-probe.py` default to the second sample.
+  Its canonical SHA-256 is
+  `3dcea5a3387896afc2ba2d07c739e10bf82d6b254fdb9175b85ff2af2f5c79e6`.
 - `wrap_agent` binds it to this one trial (task id, run id) with the evidence root taken from
   this trial's own gate command: its one `--evidence-root <absolute dir>`, after `{taskId}` and
   `{runId}` are filled in. A gate command without exactly one absolute `--evidence-root`, or

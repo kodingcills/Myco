@@ -45,7 +45,24 @@ import { OSWORLD_EVALUATE_GRADER, SETUP_INVALID_CODE } from "./r1-grade.ts";
 export const ACTION_LAYER_SUMMARY = "OSWorld controller, identical across arms";
 /** Same phrase as parity.ts PARITY_RULE_PHRASE (kept here so prereg.ts imports no values from it). */
 export const PARITY_RULE_PHRASE = "Parity must pass before any live run";
+/** The first parity sample: the one the first record and v2 to v4 pin (parity attempt 4 ran on it). */
 export const PARITY_SAMPLE_PATH = "docs/benchmark/upstream/r1-parity-sample.json";
+/**
+ * From v5 (lead ruling 2026-12-07, option 1): the second parity sample. It changes only task
+ * 1334ca3e's known-good and known-bad sequences (parity attempt 4 under v4 found both no-ops on
+ * both arms, TASK_SEQUENCE_INVALID); the first sample stays byte-identical as attempt 4's record.
+ */
+export const PARITY_SAMPLE_PATH_V2 = "docs/benchmark/upstream/r1-parity-sample-v2.json";
+/**
+ * The parity sample a pre-registration must name, by its `version`: the first sample for the
+ * first record (no `version`) and versions 1 to 4, the second for any integer version of 5 or
+ * more, and none (null, refused) for any other `version`.
+ */
+export function paritySamplePathFor(version: unknown): string | null {
+  if (version === undefined || version === 1 || version === 2 || version === 3 || version === 4)
+    return PARITY_SAMPLE_PATH;
+  return Number.isInteger(version) && (version as number) >= 5 ? PARITY_SAMPLE_PATH_V2 : null;
+}
 export const PARITY_HARNESS_PATH = "src/benchmark/upstream/fleet/osworld_parity.py";
 export const PARITY_REFERENCE_HYPERVISOR = "UTM (QEMU with HVF)";
 /**
@@ -158,8 +175,11 @@ export const LEAD_RULINGS_954 = {
 } as const;
 export const R1_BUDGET_CAP = { maxSteps: 50, taskWallClockS: 1800 } as const;
 
-/** The pre-registration now in force (v4, #1148): the launcher and grader cite this one. */
-export const R1_CURRENT_PREREG = "docs/benchmark/upstream/r1-public-prereg-v4.json";
+/**
+ * The pre-registration now in force (v5, lead ruling 2026-12-07: v4 with the second parity sample;
+ * budget and everything else as v4, #1148): the launcher, grader and parity harness cite this one.
+ */
+export const R1_CURRENT_PREREG = "docs/benchmark/upstream/r1-public-prereg-v5.json";
 
 /**
  * Lead ruling 2026-12-06 (labelled 08:0xZ), ruling (b) applied, recorded in v4 (#1148): the final
@@ -327,7 +347,8 @@ const obj = (v: unknown): Record<string, unknown> =>
  * Codes for every way the record misses what the rulings require (13:55Z harness, 14:05Z
  * retarget to the fleet, 14:37Z scope, 15:21Z UTM reference, 15:26Z and 18:11Z self-check arm: no arm
  * changes the prompt, and arm (c) is the pre-registered dump and model re-verify, the probe rules and suffix only labelled ablations). `paritySampleSha256` is the hash
- * of the committed parity sample (docs/benchmark/upstream/r1-parity-sample.json).
+ * of the committed parity sample the record's version names (`paritySamplePathFor`: the first
+ * sample to v4, docs/benchmark/upstream/r1-parity-sample-v2.json from v5).
  */
 export function preregProblems(
   prereg: PublicR1Prereg,
@@ -475,7 +496,8 @@ export function preregProblems(
   if (
     typeof parity.rule !== "string" ||
     !parity.rule.includes(PARITY_RULE_PHRASE) ||
-    parity.sample !== PARITY_SAMPLE_PATH ||
+    // From v5 the second sample (lead ruling 2026-12-07); v1 to v4 keep the first.
+    parity.sample !== paritySamplePathFor(prereg.version as unknown) ||
     parity.harness !== PARITY_HARNESS_PATH ||
     parity.grader !== OSWORLD_EVALUATE_GRADER ||
     obj(parity.fleet).provider !== MYCO_FLEET.provider
