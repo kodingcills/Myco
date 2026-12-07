@@ -50,6 +50,14 @@ Every visible string in the S3 Run canvas prototype, audited for directness, sen
 - Moved `Example data`, node counts, scenario toggles, `Previews`, `Demo data / Worst case`, and keyboard hints out of the bottom bar into one quiet `Demo` popover so the bottom bar shows only playback, zoom, and `Demo`.
 - Replaced `keyPress ctrl+s` and long paths in card action rows with concise verb + target labels (`save workbook`, `open acme.xlsx`, `open old-prices.xlsx` with `⊘ deny`).
 
+## Desktop streams
+
+- Focus and previews: `Live`, `Reconnecting`, `No desktop connected`
+- Focus controls: `Take over`, `Hand back`
+- In control (after `Take over`, until `Hand back`, a drop, or the grant expires): header state `You` with the hand glyph, pill `You have control`, and a still 1px focus ring on the frame
+- Quick action for a live desktop: `Focus desktop`
+- Demo frames: `Mock · Not evidence`
+
 ## Agent narration in Focus
 
 - Saved runs open via `Open in Focus` and return via `Back to run`.

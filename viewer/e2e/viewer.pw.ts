@@ -5,6 +5,7 @@ import {
   boot,
   checkOffline,
   openFolder,
+  pickerByKeyboard,
   runs,
   screenshotDir,
   waitForRun,
@@ -12,19 +13,6 @@ import {
 } from "./support.ts";
 
 const mod = process.platform === "darwin" ? "Meta" : "Control";
-
-async function pickerByKeyboard(page: Page, kind: "files" | "folder") {
-  await page.keyboard.press(`${mod}+o`);
-  const item = page.getByRole("menuitem", { name: `Open ${kind}…` });
-  await expect(item).toBeVisible();
-  await expect(page.locator('[role="menu"] :focus, [role="menu"]:focus')).toHaveCount(1);
-  await page.keyboard.press("Home");
-  if (kind === "folder") await page.keyboard.press("ArrowDown");
-  await expect(item).toBeFocused();
-  const picker = page.waitForEvent("filechooser");
-  await page.keyboard.press("Enter");
-  return picker;
-}
 
 async function shot(page: Page, name: string) {
   await page.screenshot({ path: join(screenshotDir, `${name}.png`), animations: "disabled" });
