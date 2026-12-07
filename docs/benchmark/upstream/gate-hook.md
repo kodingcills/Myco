@@ -132,7 +132,11 @@ to be applied to a pinned checkout only when a run is approved. It patches
    whitespace), raises with a code (`HF_*`), so the task errors before setup and writes no
    score: a harness fault, never an agent outcome. The fetch guard checks both the URL the
    caller gives (`Session.request`) and the prepared request (`Session.send`), so it judges
-   the exact URL `requests` sends, for the first hop and every redirect hop. The task JSONs on disk are not edited. The gate and the hook never see the
+   the exact URL `requests` sends, for the first hop and every redirect hop. Redirect hops
+   are judged as a chain (#1169): a pinned resolve URL may continue only to its own
+   same-revision `/api/resolve-cache/datasets/<repo>/<revision>/…` hop on `huggingface.co` or
+   to a recorded content delivery host (`us.aws.cdn.hf.co`), and both are refused as a first
+   hop or after an unpinned start. The task JSONs on disk are not edited. The gate and the hook never see the
    pin; this change is independent of them.
 6. **AWS image lookup only on `aws` (#1117).** Upstream's `run_env_tasks` imports
    `IMAGE_ID_MAP` from `desktop_env.providers.aws.manager` and looks up an AMI for every

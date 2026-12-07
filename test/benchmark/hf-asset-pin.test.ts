@@ -100,6 +100,13 @@ const ENCODED_SEGMENT_CASES = [
 const ENCODED_FILE_NAME = "libreoffice_writer/0a0faba3/04%20Purchasing%20info%23.docx";
 
 type Obj = Record<string, unknown>;
+type Hops = { result: string; sent: string[] };
+type Chains = {
+  recorded: { start: string; location: string; cdnLocation: string };
+  cases: Record<string, Hops>;
+  cacheMutations: string[];
+  cdnMutations: string[];
+};
 function refusedAll<T>(names: string[], value: T): Record<string, T> {
   return Object.fromEntries(names.map((n) => [n, value]));
 }
@@ -145,7 +152,7 @@ describe("the Hugging Face asset pin is recorded beside the OSWorld pin", () => 
     const imports = [...code.matchAll(/^\s*(?:from\s+([\w.]+)\s+import|import\s+([\w.]+))/gm)]
       .map((m) => m[1] ?? m[2])
       .sort();
-    expect(imports).toEqual(["copy", "re", "requests", "urllib.parse"]);
+    expect(imports).toEqual(["copy", "re", "requests", "threading", "urllib.parse"]);
   });
 });
 
@@ -354,6 +361,7 @@ describe.runIf(hasPython)("hf_asset_pin.py (fakes only, no network)", () => {
 
   it("guards the prepared request in Session.send: the exact URL the adapter gets, on the first hop and every redirect hop; a hop to an unpinned hub URL is refused unsent, a pinned hop to the CDN passes (round 3, B5 option 2, N1)", () => {
     const s = (report.guard as { send: Obj }).send;
+    const chainsReport = report.chains as Chains;
     const pinnedFile = `${PINNED_PREFIX}${FILE}`;
     const refusedNothingSent = { result: "refused:HF_FETCH_UNPINNED", sent: [] };
     expect(s).toEqual({
@@ -364,12 +372,14 @@ describe.runIf(hasPython)("hf_asset_pin.py (fakes only, no network)", () => {
         result: "refused:HF_FETCH_UNPINNED",
         sent: ["https://example.invalid/redirects-to-hub-main"],
       },
+      // #1169: a pinned hop to the recorded CDN host passes; another HF CDN host does not.
       pinnedRedirectToCdn: {
         result: "response",
-        sent: [
-          `${PINNED_PREFIX}redirects/to-cdn.xlsx`,
-          "https://cdn-lfs.huggingface.co/repos/ab/cd/blob",
-        ],
+        sent: [`${PINNED_PREFIX}redirects/to-cdn.xlsx`, chainsReport.recorded.cdnLocation],
+      },
+      pinnedRedirectToOldCdn: {
+        result: "refused:HF_FETCH_UNPINNED",
+        sent: [`${PINNED_PREFIX}redirects/to-old-cdn.xlsx`],
       },
       pinnedRedirectToHubMain: {
         result: "refused:HF_FETCH_UNPINNED",
@@ -380,6 +390,84 @@ describe.runIf(hasPython)("hf_asset_pin.py (fakes only, no network)", () => {
       directSendBackslash: refusedNothingSent,
       directSendUnparsable: refusedNothingSent,
       directSendNoUrl: refusedNothingSent,
+    });
+  });
+
+  // #1169: redirect chains recorded from the real hub (location headers only; see the check
+  // script). A relative location is joined to the hop's URL before it is judged, as requests does.
+  describe("#1169: Hugging Face's own same-revision redirects (recorded chains)", () => {
+    const chains = report.chains as Chains;
+    const c = chains.cases;
+    const start = chains.recorded.start;
+    const cache = `https://huggingface.co${chains.recorded.location}`;
+    const refusedAfterStart = (first: string): Hops => ({
+      result: "refused:HF_FETCH_UNPINNED",
+      sent: [first],
+    });
+
+    it("the recorded pinned chains pass: 307 to the relative resolve-cache location (plain, %20 and %23 file names), and 302 to the recorded CDN host", () => {
+      expect(c.recordedCache).toEqual({ result: "response", sent: [start, cache] });
+      for (const name of ["recordedCacheSpace", "recordedCacheHash", "recordedCdn"]) {
+        expect(c[name]?.result, name).toBe("response");
+        expect(c[name]?.sent, name).toHaveLength(2);
+      }
+      expect(c.recordedCdn?.sent[1]).toBe(chains.recorded.cdnLocation);
+      // The same hop given as an absolute URL on the hub host is the same URL after the join.
+      expect(c.absoluteSameHost).toEqual({ result: "response", sent: [start, cache] });
+      // A pinned hop reached from a non-HF start still continues to its own cache hop.
+      expect(c.unpinnedStartToPinnedToCache?.result).toBe("response");
+      expect(c.cacheThenCdn?.result).toBe("response");
+    });
+
+    it("MUTANT-ANY-RESOLVE-CACHE: refuses a resolve-cache hop of another repo, revision, branch, short revision, path prefix or file, or with an encoding trick in any segment, absolute or relative; the pinned hop goes, the mutated hop does not", () => {
+      expect(chains.cacheMutations.length).toBeGreaterThanOrEqual(40);
+      for (const name of chains.cacheMutations)
+        expect(c[`cache_${name}`], name).toEqual(refusedAfterStart(start));
+      // The ones a mutant accepting any resolve-cache path would let through, named.
+      for (const name of [
+        "otherRepo",
+        "otherOwner",
+        "otherRevision",
+        "mainRevision",
+        "shortRevision",
+        "branchRevision",
+        "encodedRepoSlash",
+        "encodedRevision",
+        "doubleEncodedRevision",
+        "prefixModels",
+        "otherFile",
+        "otherFileSameQuery",
+        "fileDoubleEncodedSlash",
+        "queryOtherRevisionKey",
+      ])
+        expect(c[`cache_${name}`], name).toEqual(refusedAfterStart(start));
+    });
+
+    it("a CDN hop passes only on the recorded host, exactly, and only after a pinned or resolve-cache hop; a resolve-cache or CDN URL is refused as a first hop or from an unpinned start", () => {
+      const xetStart = c.recordedCdn?.sent[0] as string;
+      for (const name of chains.cdnMutations)
+        expect(c[`cdn_${name}`], name).toEqual(refusedAfterStart(xetStart));
+      const none: Hops = { result: "refused:HF_FETCH_UNPINNED", sent: [] };
+      expect(c.cacheFirstHop).toEqual(none);
+      expect(c.cdnFirstHop).toEqual(none);
+      expect(c.cacheDirectSend).toEqual(none);
+      expect(c.cdnDirectSend).toEqual(none);
+      expect(c.cacheFromUnpinnedStart).toEqual(
+        refusedAfterStart("https://example.invalid/redirects-to-cache"),
+      );
+      expect(c.cdnFromUnpinnedStart).toEqual(
+        refusedAfterStart("https://example.invalid/redirects-to-cdn"),
+      );
+    });
+
+    it("after a resolve-cache hop only a CDN hop may follow, after a CDN hop nothing, and a pinned hop may not leave Hugging Face", () => {
+      for (const name of ["cacheThenCache", "cacheThenOtherHost", "cacheThenHubMain"])
+        expect(c[name], name).toEqual({ result: "refused:HF_FETCH_UNPINNED", sent: [start, cache] });
+      for (const name of ["cdnThenCdn", "cdnThenCache"]) {
+        expect(c[name]?.result, name).toBe("refused:HF_FETCH_UNPINNED");
+        expect(c[name]?.sent, name).toHaveLength(2);
+      }
+      expect(c.pinnedThenOtherHost).toEqual(refusedAfterStart(start));
     });
   });
 
@@ -472,9 +560,10 @@ describe.runIf(hasPython)("hf_asset_pin.py (fakes only, no network)", () => {
       plainHttpPinned: refused,
       apiInfo: refused,
       bytesMain: refused,
-      cdn: sent,
+      // #1169: a CDN host reached from no pinned hop is refused.
+      cdn: refused,
       notHf: sent,
-      cdnTrailingDot: sent,
+      cdnTrailingDot: refused,
       notHfTrailingDot: sent,
       notHfSpace: refused,
       pinnedEncodedFileName: sent,

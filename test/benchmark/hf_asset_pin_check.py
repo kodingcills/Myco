@@ -12,6 +12,7 @@ import json
 import os
 import sys
 import types
+from urllib.parse import urljoin
 
 UPSTREAM_DIR, TASKS_JSONL = sys.argv[1], sys.argv[2]
 OSWORLD = sys.argv[3] if len(sys.argv) > 3 else ""
@@ -271,12 +272,122 @@ PREPARE = {
         "https://example.invalid/%5C@huggingface.co" + MAIN_PATH,
     "https://example.invalid/seed file.xlsx": "https://example.invalid/seed%20file.xlsx",
 }
-# The fake server's redirects: url -> Location of the next hop.
+# #1169: redirect chains recorded from the real hub on 2026-12-07 (HEAD requests, redirects not
+# followed; location headers only). The CDN's signed query is replaced by its parameter names
+# with placeholder values. Nothing here is fetched.
+REV = pin.HF_REVISION
+REC_PATH = "libreoffice_calc/1334ca3e-f9e3-4db8-9ca7-b4c653be7d17/Zoom_Out_Oversized_Cells.xlsx"
+REC_START = BASE + REV + "/" + REC_PATH
+CACHE_BASE = "/api/resolve-cache/datasets/xlangai/ubuntu_osworld_file_cache/"
+QKEY_BASE = "%2Fdatasets%2Fxlangai%2Fubuntu_osworld_file_cache%2Fresolve%2F" + REV + "%2F"
+REC_ETAG = "&etag=%2267778a414a652ed80a00ef39567b14994f379018%22"
+REC_SEGMENT = "libreoffice_calc%2F1334ca3e-f9e3-4db8-9ca7-b4c653be7d17%2FZoom_Out_Oversized_Cells.xlsx"
+REC_QUERY = "?" + QKEY_BASE + REC_SEGMENT + "=" + REC_ETAG
+# HTTP/2 307, relative location (plain git file, x-linked-size 7176); the next hop answers 200.
+REC_LOCATION = CACHE_BASE + REV + "/" + REC_SEGMENT + REC_QUERY
+# A file name with %20: the path keeps %20, the form-encoded query key has "+".
+SPACE_PATH = ("libreoffice_writer/0a0faba3-5580-44df-965d-f562a99b291c/"
+              "04%20CHIN9505%20EBook%20Purchasing%20info%202021%20Jan.docx")
+SPACE_LOCATION = (CACHE_BASE + REV + "/libreoffice_writer%2F0a0faba3-5580-44df-965d-f562a99b291c%2F"
+                  "04%20CHIN9505%20EBook%20Purchasing%20info%202021%20Jan.docx?" + QKEY_BASE
+                  + "libreoffice_writer%2F0a0faba3-5580-44df-965d-f562a99b291c%2F"
+                  "04+CHIN9505+EBook+Purchasing+info+2021+Jan.docx="
+                  "&etag=%225929f87bf5ca2c304e10f082fdd87703fed52b8e%22")
+# A file name with %23.
+HASH_PATH = "libreoffice_calc/7efeb4b1-3d19-4762-b163-63328d66303b/Order_Sales_Serial%23.xlsx"
+HASH_SEGMENT = "libreoffice_calc%2F7efeb4b1-3d19-4762-b163-63328d66303b%2FOrder_Sales_Serial%23.xlsx"
+HASH_LOCATION = (CACHE_BASE + REV + "/" + HASH_SEGMENT + "?" + QKEY_BASE + HASH_SEGMENT
+                 + "=&etag=%22010ed9680b3f80e2c684deff4f2ff9aef4efb9d4%22")
+# HTTP/2 302 to an absolute content delivery URL (an Xet file); the next hop answers 200.
+XET_PATH = "libreoffice_writer/88fe4b2d-3040-4c70-9a70-546a47764b48/CCCH9003_Tutorial_guidelines.docx"
+CDN_PATH = "/xet-bridge-us/6835d7e81900f053ee3c7c9e/d06a0392dce4f3a9fc1a5f74c520179d8dd723b424688929c96de0ae255f3627"
+CDN_QUERY = ("?response-content-disposition=x&xip=x&user_id=x&X-Xet-Cas-Uid=x&response-content-type=x"
+             "&Expires=1&Policy=x&Signature=x&Key-Pair-Id=x&Hash-Algorithm=SHA256")
+XET_LOCATION = "https://us.aws.cdn.hf.co" + CDN_PATH + CDN_QUERY
+
+# Mutations of the recorded resolve-cache location (each must be refused, the pinned hop sent
+# and the mutated hop not).
+OTHER_FILE_SEGMENT = REC_SEGMENT.replace(".xlsx", "_gold.xlsx")
+CACHE_MUTATIONS = {
+    # the repo segment
+    "otherRepo": REC_LOCATION.replace("/ubuntu_osworld_file_cache/", "/ubuntu_osworld/", 1),
+    "otherOwner": REC_LOCATION.replace("/xlangai/", "/someone/", 1),
+    "encodedRepoSlash": REC_LOCATION.replace("xlangai/ubuntu", "xlangai%2Fubuntu", 1),
+    "encodedRepoChar": REC_LOCATION.replace("/xlangai/", "/%78langai/", 1),
+    "doubleEncodedRepoChar": REC_LOCATION.replace("/xlangai/", "/%2578langai/", 1),
+    # the revision segment
+    "otherRevision": REC_LOCATION.replace("/" + REV + "/", "/" + OTHER_SHA + "/", 1),
+    "mainRevision": REC_LOCATION.replace("/" + REV + "/", "/main/", 1),
+    "shortRevision": REC_LOCATION.replace("/" + REV + "/", "/" + REV[:7] + "/", 1),
+    "branchRevision": REC_LOCATION.replace("/" + REV + "/", "/refs%2Fpr%2F1/", 1),
+    "encodedRevision": REC_LOCATION.replace("/" + REV + "/", "/%65" + REV[1:] + "/", 1),
+    "doubleEncodedRevision": REC_LOCATION.replace("/" + REV + "/", "/%2565" + REV[1:] + "/", 1),
+    "revisionDotHop": REC_LOCATION.replace("/" + REV + "/", "/" + REV + "/../main/", 1),
+    "revisionEncodedDotHop": REC_LOCATION.replace("/" + REV + "/", "/" + REV + "%2F..%2Fmain/", 1),
+    # the path prefix
+    "prefixModels": REC_LOCATION.replace("/resolve-cache/datasets/", "/resolve-cache/models/", 1),
+    "prefixSpaces": REC_LOCATION.replace("/resolve-cache/datasets/", "/resolve-cache/spaces/", 1),
+    "prefixNoDatasets": REC_LOCATION.replace("/resolve-cache/datasets/", "/resolve-cache/", 1),
+    "prefixUpperApi": REC_LOCATION.replace("/api/", "/API/", 1),
+    "prefixResolve": REC_LOCATION.replace("/api/resolve-cache/", "/api/resolve/", 1),
+    "prefixEncodedSlash": REC_LOCATION.replace("/api/resolve-cache/", "/api%2Fresolve-cache/", 1),
+    # the file part
+    "otherFile": REC_LOCATION.replace(REC_SEGMENT, OTHER_FILE_SEGMENT),
+    "otherFileSameQuery": CACHE_BASE + REV + "/" + OTHER_FILE_SEGMENT + REC_QUERY,
+    "fileLiteralSlashes": REC_LOCATION.replace(REC_SEGMENT, REC_PATH, 1),
+    "fileDotHop": REC_LOCATION.replace(REC_SEGMENT, "libreoffice_calc%2F..%2F" + REC_SEGMENT, 1),
+    "fileEncodedDotHop": REC_LOCATION.replace(REC_SEGMENT, "%2e%2e%2F" + REC_SEGMENT, 1),
+    "fileDoubleEncodedSlash": REC_LOCATION.replace(REC_SEGMENT, REC_SEGMENT.replace("%2F", "%252F"), 1),
+    "fileDoubleEncodedChar": REC_LOCATION.replace(REC_SEGMENT, REC_SEGMENT.replace("Zoom", "%255Aoom"), 1),
+    # absolute vs relative location
+    "absoluteAliasHost": "https://hf.co" + REC_LOCATION,
+    "absoluteWwwHost": "https://www.huggingface.co" + REC_LOCATION,
+    "absolutePlainHttp": "http://huggingface.co" + REC_LOCATION,
+    "absoluteOtherHost": "https://example.invalid" + REC_LOCATION,
+    "absolutePort": "https://huggingface.co:443" + REC_LOCATION,
+    "absoluteUserinfo": "https://x@huggingface.co" + REC_LOCATION,
+    "protocolRelativeOtherHost": "//example.invalid" + REC_LOCATION,
+    "relativeNoLeadingSlash": REC_LOCATION.lstrip("/"),
+    # the query
+    "queryMissing": REC_LOCATION.split("?")[0],
+    "queryOtherKey": REC_LOCATION.replace("&etag=", "&xtag=", 1),
+    "queryExtra": REC_LOCATION + "&download=true",
+    "queryOtherRevisionKey": REC_LOCATION.replace("%2F" + REV + "%2F", "%2Fmain%2F", 1),
+    "queryOtherFileKey": REC_LOCATION.replace("Cells.xlsx=", "Cells_gold.xlsx=", 1),
+    "queryBadEtag": REC_LOCATION.replace("%2267778a", "%22zz778a", 1),
+    "fragment": REC_LOCATION + "#x",
+}
+# Content delivery hops after a pinned hop: only the recorded host, exactly.
+CDN_MUTATIONS = {
+    "cdnOtherRegion": "https://eu.aws.cdn.hf.co" + CDN_PATH + CDN_QUERY,
+    "cdnOldLfsHost": "https://cdn-lfs.huggingface.co/repos/ab/cd/blob",
+    "cdnXethubHost": "https://cas-bridge.xethub.hf.co" + CDN_PATH + CDN_QUERY,
+    "cdnPlainHttp": "http://us.aws.cdn.hf.co" + CDN_PATH + CDN_QUERY,
+    "cdnPort": "https://us.aws.cdn.hf.co:443" + CDN_PATH + CDN_QUERY,
+    "cdnUserinfo": "https://x@us.aws.cdn.hf.co" + CDN_PATH + CDN_QUERY,
+    "cdnTrailingDot": "https://us.aws.cdn.hf.co." + CDN_PATH + CDN_QUERY,
+    "cdnUpperCase": "https://US.AWS.CDN.HF.CO" + CDN_PATH + CDN_QUERY,
+    "cdnLookalike": "https://us.aws.cdn.hf.co.example.invalid" + CDN_PATH + CDN_QUERY,
+    "cdnOtherNonHf": "https://example.invalid" + CDN_PATH + CDN_QUERY,
+}
+
+# The fake server's redirects: url -> Location of the next hop (relative locations are joined to
+# the hop's URL, as requests does).
 REDIRECTS = {
     "https://example.invalid/redirects-to-hub-main": BASE + "main/" + FILE,
-    BASE + pin.HF_REVISION + "/redirects/to-cdn.xlsx": "https://cdn-lfs.huggingface.co/repos/ab/cd/blob",
+    BASE + pin.HF_REVISION + "/redirects/to-cdn.xlsx": XET_LOCATION,
+    BASE + pin.HF_REVISION + "/redirects/to-old-cdn.xlsx": "https://cdn-lfs.huggingface.co/repos/ab/cd/blob",
     BASE + pin.HF_REVISION + "/redirects/to-hub-main.xlsx": BASE + "main/" + FILE,
+    REC_START: REC_LOCATION,
+    BASE + REV + "/" + SPACE_PATH: SPACE_LOCATION,
+    BASE + REV + "/" + HASH_PATH: HASH_LOCATION,
+    BASE + REV + "/" + XET_PATH: XET_LOCATION,
+    "https://example.invalid/redirects-to-pinned": REC_START,
+    "https://example.invalid/redirects-to-cache": "https://huggingface.co" + REC_LOCATION,
+    "https://example.invalid/redirects-to-cdn": XET_LOCATION,
 }
+# The routes the fake server answers with; a chain case swaps some in for one request.
+ROUTES = dict(REDIRECTS)
 
 
 class FakeSession:
@@ -289,8 +400,9 @@ class FakeSession:
 
     def send(self, prepared, *args, **kwargs):
         FakeSession.calls.append(prepared.url)
-        if prepared.url in REDIRECTS:
-            return self.send(Prepared(REDIRECTS[prepared.url]))
+        nxt = ROUTES.get(prepared.url)
+        if nxt is not None:
+            return self.send(Prepared(urljoin(prepared.url, nxt)), allow_redirects=False)
         return "response"
 
 
@@ -345,6 +457,8 @@ send = {
     "preparedToHubMain": via_send(s.request, "GET", "https://example.invalid/prepares-to-hub-main"),
     "redirectToHubMain": via_send(s.request, "GET", "https://example.invalid/redirects-to-hub-main"),
     "pinnedRedirectToCdn": via_send(s.request, "GET", BASE + pin.HF_REVISION + "/redirects/to-cdn.xlsx"),
+    "pinnedRedirectToOldCdn": via_send(s.request, "GET",
+                                       BASE + pin.HF_REVISION + "/redirects/to-old-cdn.xlsx"),
     "pinnedRedirectToHubMain": via_send(s.request, "GET",
                                         BASE + pin.HF_REVISION + "/redirects/to-hub-main.xlsx"),
     "directSendMain": via_send(s.send, Prepared(BASE + "main/" + FILE)),
@@ -352,6 +466,56 @@ send = {
     "directSendBackslash": via_send(s.send, Prepared(UNSAFE_CASES["backslashOtherUserinfo"])),
     "directSendUnparsable": via_send(s.send, Prepared(HOST_CASES["unparsableOpenBracket"])),
     "directSendNoUrl": via_send(s.send, NoUrl()),
+}
+
+
+# #1169: whole redirect chains. "sent" lists every hop that went out, in order.
+def chain_case(start, routes=None):
+    ROUTES.clear()
+    ROUTES.update(REDIRECTS)
+    ROUTES.update(routes or {})
+    try:
+        return via_send(s.request, "GET", start)
+    finally:
+        ROUTES.clear()
+        ROUTES.update(REDIRECTS)
+
+
+CDN_DIRECT = "https://us.aws.cdn.hf.co" + CDN_PATH + CDN_QUERY
+CACHE_ABSOLUTE = "https://huggingface.co" + REC_LOCATION
+chains = {
+    "recordedCache": chain_case(REC_START),
+    "recordedCacheSpace": chain_case(BASE + REV + "/" + SPACE_PATH),
+    "recordedCacheHash": chain_case(BASE + REV + "/" + HASH_PATH),
+    "recordedCdn": chain_case(BASE + REV + "/" + XET_PATH),
+    "absoluteSameHost": chain_case(REC_START, {REC_START: CACHE_ABSOLUTE}),
+    "cacheThenCdn": chain_case(REC_START, {CACHE_ABSOLUTE: CDN_DIRECT}),
+    "unpinnedStartToPinnedToCache": chain_case("https://example.invalid/redirects-to-pinned"),
+    # refused: a hop the pinned chain does not allow
+    "cacheThenCache": chain_case(REC_START, {CACHE_ABSOLUTE: REC_LOCATION + "&x"}),
+    "cacheThenOtherHost": chain_case(REC_START, {CACHE_ABSOLUTE: "https://example.invalid/x"}),
+    "cacheThenHubMain": chain_case(REC_START, {CACHE_ABSOLUTE: BASE + "main/" + REC_PATH}),
+    "cdnThenCdn": chain_case(BASE + REV + "/" + XET_PATH, {CDN_DIRECT: CDN_DIRECT + "&x=1"}),
+    "cdnThenCache": chain_case(BASE + REV + "/" + XET_PATH, {CDN_DIRECT: CACHE_ABSOLUTE}),
+    "pinnedThenOtherHost": chain_case(REC_START, {REC_START: "https://example.invalid/x"}),
+    # refused: a resolve-cache or CDN hop with no pinned hop before it
+    "cacheFirstHop": chain_case(CACHE_ABSOLUTE),
+    "cdnFirstHop": chain_case(CDN_DIRECT),
+    "cacheFromUnpinnedStart": chain_case("https://example.invalid/redirects-to-cache"),
+    "cdnFromUnpinnedStart": chain_case("https://example.invalid/redirects-to-cdn"),
+    "cacheDirectSend": via_send(s.send, Prepared(CACHE_ABSOLUTE)),
+    "cdnDirectSend": via_send(s.send, Prepared(CDN_DIRECT)),
+}
+for name, location in CACHE_MUTATIONS.items():
+    chains["cache_" + name] = chain_case(REC_START, {REC_START: location})
+for name, location in CDN_MUTATIONS.items():
+    chains["cdn_" + name] = chain_case(BASE + REV + "/" + XET_PATH, {BASE + REV + "/" + XET_PATH: location})
+
+report["chains"] = {
+    "recorded": {"start": REC_START, "location": REC_LOCATION, "cdnLocation": XET_LOCATION},
+    "cases": chains,
+    "cacheMutations": sorted(CACHE_MUTATIONS),
+    "cdnMutations": sorted(CDN_MUTATIONS),
 }
 report["guard"] = {
     "cases": guard,
