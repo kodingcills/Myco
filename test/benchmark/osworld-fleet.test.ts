@@ -243,6 +243,37 @@ describe("fleet image definition: the a11y stack and OSWorld's action interface 
     expect(DOCKERFILE).not.toMatch(/huggingface|\.qcow2|\.vmdk|Ubuntu-arm|happysixd/i);
     expect(DOCKERFILE).toMatch(/^EXPOSE 5000$/m);
   });
+
+  it("#1172: open_file's xdg-open is installed and opens each office format in its LibreOffice app", () => {
+    // OSWorld's server runs `xdg-open <path>`; with no desktop session xdg-mime types the file
+    // with `mimetype` (libfile-mimeinfo-perl; `file` types python-docx/python-pptx output as
+    // application/octet-stream) and reads the default app from /etc/xdg/mimeapps.list.
+    for (const pkg of ["xdg-utils", "libfile-mimeinfo-perl"]) expect(APT.has(pkg), pkg).toBe(true);
+    const stage = DOCKERFILE.slice(DOCKERFILE.lastIndexOf("\nFROM "));
+    const run = stage.match(/^RUN printf '%s\\n' '\[Default Applications\]'([\s\S]*?)\n(?!\s)/m);
+    expect(run, "the RUN that writes the MIME defaults").not.toBeNull();
+    const body = run?.[1] ?? "";
+    expect(body.trimEnd().endsWith("> /etc/xdg/mimeapps.list")).toBe(true);
+    const entries = Object.fromEntries(
+      [...body.matchAll(/'([a-z0-9.+-]+\/[a-z0-9.+-]+)=([a-z0-9-]+\.desktop)'/g)].map((m) => [
+        m[1],
+        m[2],
+      ]),
+    );
+    expect(entries).toEqual({
+      "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet":
+        "libreoffice-calc.desktop",
+      "application/vnd.oasis.opendocument.spreadsheet": "libreoffice-calc.desktop",
+      "application/vnd.openxmlformats-officedocument.wordprocessingml.document":
+        "libreoffice-writer.desktop",
+      "application/vnd.oasis.opendocument.text": "libreoffice-writer.desktop",
+      "application/vnd.openxmlformats-officedocument.presentationml.presentation":
+        "libreoffice-impress.desktop",
+      "application/vnd.oasis.opendocument.presentation": "libreoffice-impress.desktop",
+    });
+    // Written before the image drops to the guest user (root owns /etc/xdg).
+    expect(stage.indexOf("> /etc/xdg/mimeapps.list")).toBeLessThan(stage.indexOf("\nUSER user"));
+  });
 });
 
 describe("fleet pins", () => {
