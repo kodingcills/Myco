@@ -22,6 +22,7 @@ import type {
   ReaderId,
   UncertainReason,
 } from "../src/gate/osworld-instruction.ts";
+import { isEntryPoint } from "./entry-point.ts";
 
 const ROOT = resolve(import.meta.dirname, "..");
 export const TASKS_JSON = join(ROOT, "src", "gate", "osworld-tasks.json");
@@ -455,7 +456,7 @@ export function buildTasksJson(current: string): string {
   return `${formatJson({ tasks: [...others, ...INSTRUCTION_SPECS] })}\n`;
 }
 
-if (import.meta.url === `file://${process.argv[1]}`) {
+if (isEntryPoint(import.meta.url)) {
   const current = readFileSync(TASKS_JSON, "utf8");
   const built = buildTasksJson(current);
   if (process.argv.includes("--check")) {
