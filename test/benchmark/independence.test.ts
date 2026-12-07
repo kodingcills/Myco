@@ -849,7 +849,14 @@ describe("#1184: the instruction specs and their builder never read the evaluato
     ),
   ];
   const GATE_DIR = join(ROOT, "src", "gate");
-  const strip = (code: string) => code.replace(/^\s*(\/\/|\*|\/\*\*).*$/gm, "");
+  /**
+   * The repo's one entry-point helper (#801): the builder must use it rather than a hand-written
+   * argv check (test/entry-point.test.ts). It reads only `import.meta.url` and `process.argv[1]`
+   * (node:url, node:fs, node:path), so it is the single module outside src/gate a spec module may
+   * reach. It is still scanned for forbidden names like every other reached module.
+   */
+  const ENTRY_HELPER = join(ROOT, "scripts", "entry-point.ts");
+  const strip =(code: string) => code.replace(/^\s*(\/\/|\*|\/\*\*).*$/gm, "");
   /** Names of the evaluator, its config, getters, gold assets, output, or the task file. */
   const FORBIDDEN_CODE =
     /desktop_env|evaluat|\bmetrics\b|\bgetters?\b|cloud_file|\bgold\b|\bexpected\b|result\.txt|evaluation_examples|tasks\.jsonl|benchmark\/upstream|osworld-office-v1|huggingface/i;
@@ -904,6 +911,7 @@ describe("#1184: the instruction specs and their builder never read the evaluato
     for (const [mod, specs] of runtimeWalk(file)) {
       if (
         mod !== file &&
+        mod !== ENTRY_HELPER &&
         !mod.startsWith(`${GATE_DIR}/`) &&
         !mod.startsWith(join(ROOT, "src", "core"))
       )
@@ -911,7 +919,8 @@ describe("#1184: the instruction specs and their builder never read the evaluato
       for (const spec of specs)
         if (
           !spec.startsWith(".") &&
-          !["node:fs", "node:path", "node:zlib", "node:crypto"].includes(spec)
+          !["node:fs", "node:path", "node:zlib", "node:crypto"].includes(spec) &&
+          !(mod === ENTRY_HELPER && spec === "node:url")
         )
           out.push(`${relative(ROOT, mod)} imports ${spec}`);
     }
