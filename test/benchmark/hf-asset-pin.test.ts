@@ -462,7 +462,10 @@ describe.runIf(hasPython)("hf_asset_pin.py (fakes only, no network)", () => {
 
     it("after a resolve-cache hop only a CDN hop may follow, after a CDN hop nothing, and a pinned hop may not leave Hugging Face", () => {
       for (const name of ["cacheThenCache", "cacheThenOtherHost", "cacheThenHubMain"])
-        expect(c[name], name).toEqual({ result: "refused:HF_FETCH_UNPINNED", sent: [start, cache] });
+        expect(c[name], name).toEqual({
+          result: "refused:HF_FETCH_UNPINNED",
+          sent: [start, cache],
+        });
       for (const name of ["cdnThenCdn", "cdnThenCache"]) {
         expect(c[name]?.result, name).toBe("refused:HF_FETCH_UNPINNED");
         expect(c[name]?.sent, name).toHaveLength(2);
