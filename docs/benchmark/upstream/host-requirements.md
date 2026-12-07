@@ -124,6 +124,55 @@ reference: only the hypervisor differs. UTM is $0, needs no account and is alrea
 Never VMware Fusion: its download needs a Broadcom account, which breaks the "$0, no
 accounts" condition.
 
+**Hypervisor change (lead ruling 2026-12-06 17:10Z): plain QEMU with HVF, no UTM.** `utmctl`
+fails in the execution context the reference run uses (OSStatus -1743, although the Automation
+permission is granted), so the reference boots the same image in Homebrew's
+`qemu-system-aarch64` (QEMU 11.1.3) with HVF instead of UTM. UTM and the macOS permission
+system are not touched. The image, its in-guest controller, OSWorld's evaluator and the parity
+sample are unchanged. This is recorded in the v4 pre-registration
+(`parity.reference.hypervisor`, `deviation`, `hypervisorNote`). The provider is still
+`utm-reference` (`utm_reference_provider.py`); `MYCO_REFERENCE_HYPERVISOR=qemu` selects its plain
+QEMU mode:
+
+| setting | value | why |
+|---|---|---|
+| Accelerator, machine, CPU | `-accel hvf -machine virt -cpu host` | Apple-silicon guest at native speed |
+| vCPU, RAM | `-smp 2 -m 4096` | the image's `Ubuntu.vmx` (`numvcpus 2`, `memsize 4096`) |
+| Firmware | edk2 `edk2-aarch64-code.fd` (read-only pflash) and a fresh copy of `edk2-arm-vars.fd` per start | the image boots by EFI |
+| Disk | the unmodified split `Virtual Disk.vmdk` on an NVMe controller, `snapshot=on` | every guest write goes to QEMU's temporary overlay in the run's scratch folder (`TMPDIR`), deleted on stop, so each start is the clean image and the image is never written (UTM's `--disposable` did the same) |
+| NIC | `e1000e`, MAC `00:0c:29:3f:19:95` | the image's `Ubuntu.vmx` NIC model and MAC; the guest's own network config gets a DHCP lease (`enp0s2`, 10.0.2.15) unchanged |
+| Network | user-mode, `hostfwd` from `127.0.0.1` only to guest 5000, 9222, 8006, 8080 | the ports DesktopEnv reads from `MYCO_REFERENCE_ENDPOINT` |
+| Display | `virtio-gpu-pci` at 1920x1080, `-display none` | headless; OSWorld's screen size |
+| Process | `-daemonize -pidfile`, serial console to `serial.log` in the run folder | stop signals only processes whose command line is exactly this run's QEMU (its binary, its name, this run's `-pidfile` last), found in the process table, so a QEMU with no pidfile is stopped too and a reused pid never is; then it deletes the scratch folder. A failed start does the same. |
+| Readiness | the fleet's `desktop_ready`, then a session-settled wait (QEMU mode only) | the guest's controller is a system service that answers before GNOME draws, so `desktop_ready` alone passes on a black screen. QEMU mode also waits, with its own 180 s limit (`DESKTOP_NOT_SETTLED`), until 3 polls in a row, 2 s apart, show `gnome-shell` in the accessibility tree and a screenshot PNG of at least 65,536 bytes (a flat 1920x1080 frame is 6,539 bytes, the drawn desktop about 1.36 MB). Measured 2026-12-06: ready at 25 to 28 s, settled at 35 s. |
+
+Hardware differences from the image's `Ubuntu.vmx` (all stated in v4's `deviation`): virtio-gpu
+without 3D acceleration (GNOME renders in software) for VMware SVGA; `usb-kbd` and `usb-tablet`
+on xHCI; a fresh edk2 variable store instead of `Ubuntu.nvram`; the guest clock from QEMU's RTC
+and the guest's own time service instead of VMware Tools sync; no sound card (VMware's HD Audio
+is dropped), VMCI, HGFS shared folder, SATA CD-ROM or USB camera. CPU (host, 2 vCPU), RAM and
+the NVMe disk bus match.
+
+**The hypervisor is recorded and checked.** `osworld_parity.py --env reference` reads the
+current pre-registration (`R1_CURRENT_PREREG`) and refuses (`REFERENCE_HYPERVISOR_NOT_REGISTERED`)
+unless `MYCO_REFERENCE_HYPERVISOR` selects the mode it registers (`qemu` under v4). Every
+reference record carries `hypervisor`: the mode, QEMU's version line and the SHA-256 of the vmdk
+descriptor. `assessParity` takes the pre-registration itself (never a mode), derives the
+registered mode from it (`parityReferenceMode`), refuses a reference record without it or with
+another (`RECORD_HYPERVISOR_MISSING`, `RECORD_HYPERVISOR_WRONG`) and records the mode it assessed
+under; `analyzePublicR1` refuses an assessment made under any mode but its own pre-registration's
+(`PARITY_REFERENCE_MODE_MISMATCH`, `PARITY_NOT_PASSED`).
+
+**Guest to host.** The forwards are inbound and bound to 127.0.0.1 only, but QEMU's user-mode
+network also lets the guest reach the host's own loopback services at 10.0.2.2, as UTM's
+emulated VLAN did. No agent runs in the guest during parity, only the scripted sequences.
+
+The provider refuses with a code when the image (`REFERENCE_IMAGE_MISSING`), firmware
+(`REFERENCE_FIRMWARE_MISSING`) or QEMU binary (`REFERENCE_QEMU_MISSING`) is missing, the
+endpoint or its ports are invalid (`REFERENCE_ENDPOINT_INVALID`), or the run folder is not an
+absolute path or is, holds or sits inside the image's folder (`REFERENCE_RUN_DIR_INVALID`). Bring-up (2026-12-06, one run under the VM lock):
+[parity-qemu-reference-2026-12-06.md](../../research/experiments/parity-qemu-reference-2026-12-06.md).
+
 **The image, exactly** (coordinator, from OSWorld's own sources, nothing downloaded;
 [#741 comment 7221627161](https://github.com/kodingcills/Myco/pull/741#issuecomment-7221627161)):
 
@@ -152,8 +201,17 @@ not viable for parity.
    or from an external disk. Nothing downloads until Tiffany answers this disk question.
 2. **4 GiB guest RAM, 2 vCPU**, and **one heavy VM at a time** under the VM lock: not alongside
    the Windows VM or a fleet measurement.
-3. **$0 and no accounts:** UTM, already installed. No paid box.
-4. **Operator steps (by hand, after the OK):** unzip `Ubuntu-arm.zip`; import the split vmdk
+3. **$0 and no accounts:** Homebrew QEMU (UTM before the 17:10Z ruling), already installed. No
+   paid box.
+4. **Operator steps, plain QEMU (from 2026-12-06 17:10Z):** with the image unzipped (it is, at
+   the operator's VM folder, sha256-verified), hold the VM lock and run
+   `osworld_parity.py --env reference --reference-approved <the approving comment URL>` with
+   `MYCO_REFERENCE_HYPERVISOR=qemu`, `MYCO_REFERENCE_IMAGE` (the absolute path of
+   `Virtual Disk.vmdk`), `MYCO_REFERENCE_RUN_DIR` (an absolute scratch folder) and
+   `MYCO_REFERENCE_ENDPOINT` (`127.0.0.1:<server>:<chromium>:<vnc>:<vlc>`, four distinct free
+   ports). `MYCO_REFERENCE_QEMU`, `MYCO_REFERENCE_FIRMWARE` and
+   `MYCO_REFERENCE_FIRMWARE_VARS` override the Homebrew paths.
+5. **Operator steps, UTM (superseded by 17:10Z, kept for the record):** unzip `Ubuntu-arm.zip`; import the split vmdk
    into a new UTM VM (QEMU backend, HVF) with 4 GiB and 2 vCPU; set UTM's emulated-VLAN port
    forwards from 127.0.0.1 to the guest's ports 5000, 9222, 8006 and 8080; then run
    `osworld_parity.py --env reference --reference-approved <the approving comment URL>` with

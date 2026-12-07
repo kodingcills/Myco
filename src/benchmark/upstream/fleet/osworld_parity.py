@@ -15,11 +15,19 @@ FAIL-action rule). It appends one JSON record per (task, sequence) to ``--out``.
   python3 -I osworld_parity.py --osworld <checkout at the pin, providers patch applied> \
       --env fleet --host-label "<host>" --out parity-fleet.jsonl [--task <id>]
 
-``--env reference`` runs against OSWorld's guest image in UTM (utm-reference provider; stated
-deviation, 15:21Z). It is refused unless ``--reference-approved`` names the comment that
+``--env reference`` runs against OSWorld's guest image (utm-reference provider; stated
+deviation, 15:21Z; plain QEMU with HVF from 2026-12-06 17:10Z, see below). It is refused unless ``--reference-approved`` names the comment that
 approved the run: the reference run waits for Tiffany's OK and the ~40 GB disk question
 (14:37Z ruling). Myco's tooling and CI never run either environment; the tests drive
 ``run_sequence`` and ``main`` with fakes.
+
+The reference's hypervisor (round 2 of #1164, B1). The current pre-registration
+(``R1_CURRENT_PREREG`` in src/benchmark/upstream/prereg.ts) names it in
+``parity.reference.hypervisor``; from v4 (lead ruling 2026-12-06 17:10Z) that is plain QEMU with
+HVF. ``--env reference`` is refused (``REFERENCE_HYPERVISOR_NOT_REGISTERED``) unless the
+provider's mode (``MYCO_REFERENCE_HYPERVISOR``, unset meaning ``utm``) is the one registered, and
+every reference record carries ``hypervisor``: the mode, and in QEMU mode QEMU's version line
+and the SHA-256 of the image's vmdk descriptor (``MYCO_REFERENCE_IMAGE``).
 """
 
 import argparse
@@ -28,6 +36,7 @@ import hashlib
 import json
 import os
 import re
+import subprocess
 import sys
 
 OSWORLD_COMMIT = "0ad41bee56565efe7bb3c3a5ebc67590a1b8276f"
@@ -73,6 +82,20 @@ FLEET_FILES = {
     ),
 }
 REPO_ROOT = os.path.abspath(os.path.join(HERE, "..", "..", "..", ".."))
+# The reference provider's mode switch and settings (utm_reference_provider.py; the tests check
+# the names agree).
+HYPERVISOR_ENV = "MYCO_REFERENCE_HYPERVISOR"
+IMAGE_ENV = "MYCO_REFERENCE_IMAGE"
+QEMU_ENV = "MYCO_REFERENCE_QEMU"
+QEMU_BINARY = "/opt/homebrew/bin/qemu-system-aarch64"
+# The pre-registered parity.reference.hypervisor text -> the provider mode it names
+# (prereg.ts PARITY_REFERENCE_HYPERVISOR and PARITY_REFERENCE_HYPERVISOR_V4).
+HYPERVISOR_MODES = {
+    "UTM (QEMU with HVF)": "utm",
+    "QEMU with HVF (plain qemu-system-aarch64, no UTM)": "qemu",
+}
+PREREG_MODULE = "src/benchmark/upstream/prereg.ts"
+CURRENT_PREREG = re.compile(r'^export const R1_CURRENT_PREREG = "([^"]+)";$', re.M)
 # #1021: the Hugging Face asset pin (src/benchmark/upstream/hf_asset_pin.py). Every task config
 # is pinned before env.reset, a real run installs the fetch guard, and the stamp records the pin.
 UPSTREAM_DIR = os.path.dirname(HERE)
@@ -120,6 +143,56 @@ def stamp(osworld_dir, commit, provider, image_digest):
             "imageDigest": image_digest, "fleetFiles": fleet, "hfAssets": hf_assets}
 
 
+def registered_reference_mode(repo_root=REPO_ROOT):
+    """The hypervisor mode the current pre-registration registers for the reference."""
+    try:
+        with open(os.path.join(repo_root, PREREG_MODULE), encoding="utf-8") as f:
+            found = CURRENT_PREREG.search(f.read())
+        if found is None:
+            raise ParityError("REFERENCE_HYPERVISOR_NOT_REGISTERED")
+        with open(os.path.join(repo_root, found.group(1)), encoding="utf-8") as f:
+            prereg = json.load(f)
+        text = prereg["parity"]["reference"]["hypervisor"]
+    except (OSError, ValueError, KeyError, TypeError):
+        raise ParityError("REFERENCE_HYPERVISOR_NOT_REGISTERED") from None
+    mode = HYPERVISOR_MODES.get(text) if isinstance(text, str) else None
+    if mode is None:
+        raise ParityError("REFERENCE_HYPERVISOR_NOT_REGISTERED")
+    return mode
+
+
+def provider_mode():
+    """The reference provider's mode, read as the provider reads it (unset means utm)."""
+    return os.environ.get(HYPERVISOR_ENV, "") or "utm"
+
+
+def qemu_version(binary):
+    """QEMU's first version line, or None."""
+    try:
+        done = subprocess.run([binary, "--version"], capture_output=True, text=True, timeout=30,
+                              check=False)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    line = done.stdout.splitlines()[0].strip() if done.returncode == 0 and done.stdout else ""
+    return line or None
+
+
+def reference_hypervisor(mode, version_of=qemu_version):
+    """What each reference record says about the hypervisor that ran it."""
+    out = {"mode": mode}
+    if mode == "qemu":
+        image = os.environ.get(IMAGE_ENV, "")
+        digest = sha256_file(image) if os.path.isabs(image) else None
+        if digest is None:
+            raise ParityError("REFERENCE_IMAGE_MISSING")
+        version = version_of(os.environ.get(QEMU_ENV, "") or QEMU_BINARY)
+        if not version:
+            raise ParityError("REFERENCE_QEMU_MISSING")
+        out["qemuVersion"] = version
+        out["imageDescriptorSha256"] = digest
+    return out
+
+
 def run_sequence(make_env, task_config, actions):
     """Run one scripted sequence through upstream's env; return (score or None, error code or None)."""
     env = make_env()
@@ -153,8 +226,11 @@ def load_task(osworld_dir, task):
 
 
 def records_for(sample, osworld_dir, env_name, make_env, host_label, image_digest, commit,
-                task_id=None, now=None):
+                task_id=None, now=None, hypervisor=None):
     provider = PROVIDERS[env_name]
+    if env_name == "reference" and not (isinstance(hypervisor, dict)
+                                        and hypervisor.get("mode") in HYPERVISOR_MODES.values()):
+        raise ParityError("REFERENCE_HYPERVISOR_UNRECORDED")
     run_stamp = stamp(osworld_dir, commit, provider, image_digest)
     digest = sample_sha256(sample)
     out = []
@@ -165,7 +241,7 @@ def records_for(sample, osworld_dir, env_name, make_env, host_label, image_diges
         config = load_task(osworld_dir, task)
         for sequence, key in SEQUENCES:
             score, error = run_sequence(make_env, config, task[key])
-            out.append({
+            record = {
                 "schema": "myco.parity.record/1",
                 "label": LABEL,
                 "env": env_name,
@@ -180,7 +256,10 @@ def records_for(sample, osworld_dir, env_name, make_env, host_label, image_diges
                 "at": (now or (lambda: datetime.datetime.now(datetime.timezone.utc)
                                 .strftime("%Y-%m-%dT%H:%M:%SZ")))(),
                 "stamp": run_stamp,
-            })
+            }
+            if env_name == "reference":
+                record["hypervisor"] = dict(hypervisor)
+            out.append(record)
     return out
 
 
@@ -208,7 +287,9 @@ def git_head(osworld_dir):
     return value if re.match(r"^[0-9a-f]{40}$", value) else None
 
 
-def main(argv=None, make_env_for=real_env_factory):
+def main(argv=None, make_env_for=real_env_factory, version_of=qemu_version, repo_root=REPO_ROOT):
+    """``repo_root`` is where the current pre-registration is read (the tests point it at a
+    stand-in repository); the command line has no way to name a mode or a pre-registration."""
     p = argparse.ArgumentParser(description=__doc__.split("\n", 1)[0])
     p.add_argument("--osworld", required=True)
     p.add_argument("--sample", default=os.path.join(REPO_ROOT, "docs/benchmark/upstream/r1-parity-sample.json"))
@@ -231,11 +312,18 @@ def main(argv=None, make_env_for=real_env_factory):
         image_digest = ref.rpartition("@")[2] if "@sha256:" in ref else None
         if image_digest is None:
             raise ParityError("IMAGE_NOT_DIGEST_PINNED")
+    hypervisor = None
+    if args.env == "reference":
+        mode = provider_mode()
+        if mode != registered_reference_mode(repo_root):
+            raise ParityError("REFERENCE_HYPERVISOR_NOT_REGISTERED")
+        hypervisor = reference_hypervisor(mode, version_of)
     with open(args.sample, encoding="utf-8") as f:
         sample = json.load(f)
     records = records_for(sample, args.osworld, args.env,
                           make_env_for(args.osworld, PROVIDERS[args.env]),
-                          args.host_label, image_digest, commit, args.task)
+                          args.host_label, image_digest, commit, args.task,
+                          hypervisor=hypervisor)
     with open(args.out, "a", encoding="utf-8") as f:
         for r in records:
             f.write(json.dumps(r, sort_keys=True) + "\n")

@@ -33,6 +33,12 @@ const brushTop = ruler + filmstrip + marker;
 const { color, layout, border, font } = tokens;
 const height = layout.scrubber;
 const thumbWidth = layout.filmstripThumb.width;
+const canvasMarkColor: Record<Marker, string> = {
+  failed: color.canvas.verdict.failed,
+  recovered: color.canvas.verdict.needsYou,
+  unknown: color.canvas.verdict.retired,
+  fault: color.canvas.text.secondary,
+};
 const markColor: Record<Marker, string> = {
   failed: color.verdict.failed.fg,
   recovered: color.verdict.recovered.fg,
@@ -80,11 +86,17 @@ export function Scrubber({
   rows,
   index,
   digits,
+  fontFamily = font.family.mono,
+  canvasPalette = false,
 }: {
   rows: StepRow[];
   index: Map<number, number>;
   digits: number;
+  fontFamily?: string;
+  canvasPalette?: boolean;
 }) {
+  const palette = canvasPalette ? color.canvas : color;
+  const surface = canvasPalette ? color.canvas.surface3 : color.bg.surface3;
   const selected = useViewer((state) => state.selection.step);
   const root = useRef<HTMLElement>(null);
   const rulerCanvas = useRef<HTMLCanvasElement>(null);
@@ -149,9 +161,9 @@ export function Scrubber({
     const context = canvasContext(rulerCanvas.current, width, scale);
     if (!context || !positions.length) return;
     const visible: Span = [from, to];
-    context.font = `${font.size.dataSmall.size}px ${font.family.mono}`;
+    context.font = `${font.size.dataSmall.size}px ${fontFamily}`;
     context.textBaseline = "top";
-    context.fillStyle = color.text.tertiary;
+    context.fillStyle = palette.text.tertiary;
     const labelWidth =
       context.measureText(timed ? "0000.00s" : `#${"0".repeat(digits)}`).width + tokens.space["2"];
     const ticks = Math.max(1, Math.floor(width / labelWidth));
@@ -165,14 +177,14 @@ export function Scrubber({
       if (x + labelWidth <= width) context.fillText(label, x + tokens.space["1"], 0);
       context.fillRect(x, ruler - tokens.space["1"], border.width, tokens.space["1"]);
     }
-    context.fillStyle = color.border.subtle;
+    context.fillStyle = palette.border.subtle;
     context.fillRect(0, ruler + filmstrip, width, border.width);
     context.fillRect(0, brushTop, width, border.width);
     const brushX = toX(from, domain, width);
     const brushWidth = toX(to, domain, width) - brushX;
-    context.fillStyle = color.bg.surface3;
+    context.fillStyle = surface;
     context.fillRect(brushX, brushTop, Math.max(brushWidth, border.width), brush);
-    context.fillStyle = color.border.strong;
+    context.fillStyle = palette.border.strong;
     context.fillRect(clamp(brushX, 0, width - markerWidth), brushTop, markerWidth, brush);
     context.fillRect(
       clamp(brushX + brushWidth - markerWidth, 0, width - markerWidth),
@@ -192,36 +204,51 @@ export function Scrubber({
     }
     // Draw higher-priority marks last where dense markers overlap.
     for (const { type, positions } of marks.toReversed()) {
-      context.fillStyle = markColor[type];
+      context.fillStyle = (canvasPalette ? canvasMarkColor : markColor)[type];
       drawMarks(positions, visible, brushTop - markerHeight - tokens.space["0.5"]);
       drawMarks(positions, domain, brushTop + (brush - markerHeight) / 2);
     }
-  }, [width, scale, from, to, marks, positions, domain, timed, rows, digits]);
+  }, [
+    width,
+    scale,
+    from,
+    to,
+    marks,
+    positions,
+    domain,
+    timed,
+    rows,
+    digits,
+    fontFamily,
+    canvasPalette,
+    palette,
+    surface,
+  ]);
 
   useLayoutEffect(() => {
     const context = canvasContext(playheadCanvas.current, width, scale);
     if (!context) return;
     if (hover !== undefined) {
-      context.fillStyle = color.border.strong;
+      context.fillStyle = palette.border.strong;
       context.fillRect(hover, 0, border.width, brushTop);
       const at = fromX(hover, [from, to], width);
       const row = rows[nearestStep(positions, at)];
       if (row) {
         const label = timed ? `${at.toFixed(2)}s` : stepLabel(row.step, digits);
         const pad = tokens.space["1"];
-        context.font = `${font.size.dataSmall.size}px ${font.family.mono}`;
+        context.font = `${font.size.dataSmall.size}px ${fontFamily}`;
         const box = context.measureText(label).width + pad * 2;
         const x = clamp(hover + pad, 0, Math.max(0, width - box));
-        context.fillStyle = color.bg.surface3;
+        context.fillStyle = surface;
         context.fillRect(x, ruler, box, font.size.dataSmall.lineHeight);
-        context.fillStyle = color.text.primary;
+        context.fillStyle = palette.text.primary;
         context.textBaseline = "top";
         context.fillText(label, x + pad, ruler);
       }
     }
     if (position === undefined || position < from || position > to) return;
     const x = clamp(toX(position, [from, to], width), 0, width - border.width);
-    context.fillStyle = color.text.primary;
+    context.fillStyle = palette.text.primary;
     context.fillRect(x, 0, border.width, brushTop);
     context.fillRect(
       clamp(toX(position, domain, width), 0, width - border.width),
@@ -234,7 +261,22 @@ export function Scrubber({
     context.lineTo(x + playheadCap / 2, 0);
     context.lineTo(x, playheadCap);
     context.fill();
-  }, [width, scale, hover, from, to, position, domain, rows, positions, timed, digits]);
+  }, [
+    width,
+    scale,
+    hover,
+    from,
+    to,
+    position,
+    domain,
+    rows,
+    positions,
+    timed,
+    digits,
+    fontFamily,
+    palette,
+    surface,
+  ]);
 
   useEffect(() => {
     const node = root.current;

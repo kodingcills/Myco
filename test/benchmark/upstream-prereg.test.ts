@@ -33,6 +33,8 @@ import {
   canonicalJson,
   isSetupInvalidRow,
   LEAD_RULINGS_954,
+  PARITY_REFERENCE_HYPERVISOR,
+  PARITY_REFERENCE_HYPERVISOR_V4,
   type PublicR1Context,
   type PublicR1Prereg,
   type PublicR1Row,
@@ -78,7 +80,10 @@ const at = (p: Obj, ...path: (string | number)[]): Obj =>
 const NO_SETUP_INVALID = { setupInvalid: 0, setupInvalidTaskIds: [] as string[] };
 
 /** A passing parity assessment over admissible synthetic records (fleet matches reference). */
-function parityRecords(over: Partial<ParityRecord> = {}): ParityRecord[] {
+function parityRecords(
+  over: Partial<ParityRecord> = {},
+  mode: "utm" | "qemu" = "utm",
+): ParityRecord[] {
   const out: ParityRecord[] = [];
   for (const env of ["fleet", "reference"] as const)
     for (const t of SAMPLE.tasks)
@@ -94,11 +99,29 @@ function parityRecords(over: Partial<ParityRecord> = {}): ParityRecord[] {
           sampleSha256: SAMPLE_SHA,
           hostLabel: "synthetic-host",
           stamp: pinnedStamp(env === "fleet" ? "myco-fleet" : "utm-reference"),
+          ...(env === "reference"
+            ? {
+                hypervisor:
+                  mode === "qemu"
+                    ? {
+                        mode: "qemu",
+                        qemuVersion: "QEMU emulator version 11.1.3",
+                        imageDescriptorSha256: "d".repeat(64),
+                      }
+                    : { mode: "utm" },
+              }
+            : {}),
           ...over,
         });
   return out;
 }
-const PASSED: ParityAssessment = assessParity(SAMPLE, SUBSET, parityRecords());
+/** The current pre-registration (v4: the reference runs in plain QEMU). */
+const CURRENT = JSON.parse(readFileSync(join(ROOT, R1_CURRENT_PREREG), "utf8")) as Prereg;
+/**
+ * A passing assessment for `ruled()`, which is built from the first pre-registration (UTM): the
+ * assessment is made under that record, so its mode is UTM (#1164 round 3, B1-a).
+ */
+const PASSED: ParityAssessment = assessParity(SAMPLE, SUBSET, parityRecords(), PREREG);
 
 /** The image digest the hypothetical ruled copy pre-registers, and synthetic rows carry. */
 const REGISTERED_DIGEST = `sha256:${"b".repeat(64)}`;
@@ -774,6 +797,487 @@ describe("the public-R1 analysis refuses 'shown' while anything is pending", () 
     });
   });
 
+  it("#1164 B1-a: on v4 the gate refuses a parity assessment made under any mode but plain QEMU; a QEMU assessment passes", () => {
+    // v4 frozen as the lead would freeze it, with the image digest filled.
+    const v4 = JSON.parse(JSON.stringify(CURRENT)) as Prereg;
+    at(v4 as Obj, "harness", "provider").imageDigest = REGISTERED_DIGEST;
+    const frozen = { ...v4, status: "frozen", leadRulingPending: [] } as Prereg;
+    const gate = (parity: ParityAssessment | null) =>
+      analyzePublicR1(frozen, SUBSET, allRows(), {
+        parity,
+        committedPreregHashes: new Set([preregSha256(frozen)]),
+      }).reasons;
+    const qemuRecords = parityRecords({}, "qemu");
+    const utmRecords = parityRecords({}, "utm");
+    // A correct QEMU assessment under the current pre-registration passes the parity check.
+    const qemu = assessParity(SAMPLE, SUBSET, qemuRecords, CURRENT);
+    expect(qemu).toMatchObject({ passed: true, reasons: [], referenceMode: "qemu" });
+    expect(gate(qemu)).toEqual([]);
+    // UTM records assessed under a pre-registration that registers UTM pass there ...
+    const utm = assessParity(SAMPLE, SUBSET, utmRecords, PREREG);
+    expect(utm).toMatchObject({ passed: true, reasons: [], referenceMode: "utm" });
+    // ... and are refused by the gate on v4.
+    expect(gate(utm)).toEqual(["PARITY_NOT_PASSED", "PARITY_REFERENCE_MODE_MISMATCH"]);
+    // Assessed under v4 itself, the same UTM records fail.
+    expect(gate(assessParity(SAMPLE, SUBSET, utmRecords, CURRENT))).toEqual(["PARITY_NOT_PASSED"]);
+    // A forged assessment: passing, this sample, but another mode or none.
+    // Non-strings that stringify to "qemu" too (round-3 verifier N3: a String() comparison).
+    for (const referenceMode of ["utm", null, undefined, ["qemu"], [["qemu"]], { 0: "qemu" }])
+      expect(
+        gate({ ...qemu, referenceMode } as unknown as ParityAssessment),
+        String(referenceMode),
+      ).toEqual(["PARITY_NOT_PASSED", "PARITY_REFERENCE_MODE_MISMATCH"]);
+    // #1167 round 3: an assessment that is not plain data is refused at the gate's copy.
+    const boxed = new String("qemu");
+    expect(gate({ ...qemu, referenceMode: boxed } as unknown as ParityAssessment)).toEqual([
+      "PARITY_INPUT_NOT_PLAIN:parity.referenceMode:PROTOTYPE",
+      "PARITY_NOT_PASSED",
+    ]);
+    expect(
+      gate({ ...qemu, referenceMode: { toString: () => "qemu" } } as unknown as ParityAssessment),
+    ).toEqual([
+      "PARITY_INPUT_NOT_PLAIN:parity.referenceMode.toString:FUNCTION",
+      "PARITY_NOT_PASSED",
+    ]);
+    // No caller-supplied mode: a bare string is not a pre-registration.
+    for (const s of ["qemu", "utm"])
+      expect(assessParity(SAMPLE, SUBSET, qemuRecords, s)).toMatchObject({
+        passed: false,
+        referenceMode: null,
+        reasons: ["REFERENCE_HYPERVISOR_NOT_REGISTERED"],
+      });
+    expect(gate(null)).toEqual(["PREREG_INVALID:PARITY_SAMPLE_MISMATCH", "PARITY_NOT_PASSED"]);
+  });
+
+  it("#1164 B1-c: a record whose env is not a string is refused (PARITY_RECORD_ENV_INVALID) and never counted; on v4 the gate does not show such an assessment; the honest string form passes", () => {
+    const v4 = JSON.parse(JSON.stringify(CURRENT)) as Prereg;
+    at(v4 as Obj, "harness", "provider").imageDigest = REGISTERED_DIGEST;
+    const frozen = { ...v4, status: "frozen", leadRulingPending: [] } as Prereg;
+    const gate = (parity: ParityAssessment) =>
+      analyzePublicR1(frozen, SUBSET, allRows(), {
+        parity,
+        committedPreregHashes: new Set([preregSha256(frozen)]),
+      });
+    // Plain JSON, as a records file would hold it.
+    const honest = (): ParityRecord[] => JSON.parse(JSON.stringify(parityRecords({}, "qemu")));
+    const refIdx = honest().flatMap((r, i) => (r.env === "reference" ? [i] : []));
+    expect(refIdx).toHaveLength(10);
+    const lastIdx = refIdx.at(-1) as number;
+    const lastTask = honest()[lastIdx]?.taskId as string;
+    const withEnv = (env: unknown, hv: unknown, only?: number) =>
+      honest().map((r, i) => {
+        if (!refIdx.includes(i) || (only !== undefined && i !== only)) return r;
+        const { hypervisor: _h, ...rest } = r as ParityRecord & { hypervisor?: unknown };
+        return (
+          hv === undefined ? { ...rest, env } : { ...rest, env, hypervisor: hv }
+        ) as ParityRecord;
+      });
+    const envCodes = refIdx.map((i) => `PARITY_RECORD_ENV_INVALID:${i}`);
+    const incomplete = SAMPLE.tasks.map((t) => `TASK_INCOMPLETE:${t.taskId}`);
+
+    // The honest string form passes, and the gate on v4 shows it.
+    const ok = assessParity(SAMPLE, SUBSET, honest(), CURRENT);
+    expect(ok).toMatchObject({ passed: true, reasons: [], referenceMode: "qemu" });
+    expect(gate(ok)).toMatchObject({ verdict: "shown", reasons: [] });
+
+    // Every reference record as env ["reference"], stamped UTM or unstamped, or as [["reference"]].
+    for (const [label, env, hv] of [
+      ["array, stamped utm", ["reference"], { mode: "utm" }],
+      ["array, unstamped", ["reference"], undefined],
+      ["nested array, stamped utm", [["reference"]], { mode: "utm" }],
+      ["array, stamped qemu", ["reference"], { mode: "qemu" }],
+    ] as const) {
+      const a = assessParity(SAMPLE, SUBSET, withEnv(env, hv), CURRENT);
+      expect(a.passed, label).toBe(false);
+      expect(a.reasons, label).toEqual([...envCodes, ...incomplete]);
+      const g = gate(a);
+      expect(g.verdict, label).not.toBe("shown");
+      expect(g.reasons, label).toContain("PARITY_NOT_PASSED");
+    }
+
+    // One such record among nine honest QEMU records is enough to refuse.
+    for (const hv of [{ mode: "utm" }, undefined]) {
+      const a = assessParity(SAMPLE, SUBSET, withEnv(["reference"], hv, lastIdx), CURRENT);
+      expect(a.passed).toBe(false);
+      expect(a.reasons).toEqual([
+        `PARITY_RECORD_ENV_INVALID:${lastIdx}`,
+        `TASK_INCOMPLETE:${lastTask}`,
+      ]);
+      expect(gate(a).verdict).not.toBe("shown");
+      expect(gate(a).reasons).toContain("PARITY_NOT_PASSED");
+    }
+
+    // Other non-strings on either side, fleet records included.
+    for (const env of [null, 7, { 0: "reference" }, true]) {
+      const a = assessParity(SAMPLE, SUBSET, withEnv(env, { mode: "utm" }, lastIdx), CURRENT);
+      expect(a.reasons, String(env)).toContain(`PARITY_RECORD_ENV_INVALID:${lastIdx}`);
+    }
+    // #1167 round 3: an env holding a function is not plain data; refused at the copy.
+    expect(
+      assessParity(
+        SAMPLE,
+        SUBSET,
+        withEnv({ toString: () => "reference" }, { mode: "utm" }, lastIdx),
+        CURRENT,
+      ).reasons,
+    ).toEqual([`PARITY_INPUT_NOT_PLAIN:records[${lastIdx}].env.toString:FUNCTION`]);
+    const fleetArray = honest().map((r, i) =>
+      i === 0 ? ({ ...r, env: ["fleet"] } as unknown as ParityRecord) : r,
+    );
+    expect(assessParity(SAMPLE, SUBSET, fleetArray, CURRENT).reasons).toEqual([
+      "PARITY_RECORD_ENV_INVALID:0",
+      `TASK_INCOMPLETE:${SAMPLE.tasks[0]?.taskId}`,
+    ]);
+  });
+
+  it("#1167 round 3: one plain-data copy at assessParity's entry refuses a getter or Proxy in any input (a record, its stamp and stamp.fleetFiles, its hypervisor, the records list, the sample's task list, the pre-registration's hypervisor) and the gate never shows them", () => {
+    const v4 = JSON.parse(JSON.stringify(CURRENT)) as Prereg;
+    at(v4 as Obj, "harness", "provider").imageDigest = REGISTERED_DIGEST;
+    const frozen = { ...v4, status: "frozen", leadRulingPending: [] } as Prereg;
+    const gate = (parity: ParityAssessment) =>
+      analyzePublicR1(frozen, SUBSET, allRows(), {
+        parity,
+        committedPreregHashes: new Set([preregSha256(frozen)]),
+      });
+    const honest = (): ParityRecord[] => JSON.parse(JSON.stringify(parityRecords({}, "qemu")));
+    const refIdx = honest().flatMap((r, i) => (r.env === "reference" ? [i] : []));
+    const lastIdx = refIdx.at(-1) as number;
+    const firstRef = refIdx[0] as number;
+    const PROVIDER = "src/benchmark/upstream/fleet/utm_reference_provider.py";
+    // main's provider file: it has no QEMU mode
+    const OLD_PROVIDER = "515cafae189b00b28380e3ad327783928860f2c2b5a82b11ba81ac10469d0150";
+    /** `obj[key]` as a getter that answers `values` in turn (the last one from then on). */
+    const getter = <T extends object>(o: T, key: string, ...values: unknown[]): T => {
+      let n = 0;
+      Object.defineProperty(o, key, {
+        enumerable: true,
+        configurable: true,
+        get: () => values[Math.min(n++, values.length - 1)],
+      });
+      return o;
+    };
+    /** `obj` behind a Proxy whose `key` answers `values` in turn; nothing else is changed. */
+    const proxied = <T extends object>(o: T, key: string, ...values: unknown[]): T => {
+      let n = 0;
+      return new Proxy(o, {
+        get: (t, k, rcv) =>
+          k === key ? values[Math.min(n++, values.length - 1)] : Reflect.get(t, k, rcv),
+      });
+    };
+    const assess = (sample: unknown, records: unknown, prereg: unknown) =>
+      assessParity(sample as ParitySample, SUBSET, records as ParityRecord[], prereg);
+    const expectRefused = (a: ParityAssessment, code: string, label: string) => {
+      expect(a, label).toEqual({
+        passed: false,
+        sampleSha256: "",
+        reasons: [`PARITY_INPUT_NOT_PLAIN:${code}`],
+        tasks: [],
+        referenceMode: null,
+      });
+      const g = gate(a);
+      expect(g.verdict, label).not.toBe("shown");
+      expect(g.reasons, label).toContain("PARITY_NOT_PASSED");
+    };
+    const goodFleetFiles = honest()[lastIdx]?.stamp.fleetFiles as Record<string, string>;
+    const badFleetFiles = { ...goodFleetFiles, [PROVIDER]: OLD_PROVIDER };
+    const atRecord = (
+      i: number | number[],
+      change: (r: ParityRecord & Record<string, unknown>) => unknown,
+    ) =>
+      honest().map((r, j) =>
+        (Array.isArray(i) ? i.includes(j) : i === j)
+          ? (change(r as ParityRecord & Record<string, unknown>) as ParityRecord)
+          : r,
+      );
+    // The honest plain-JSON form passes, and the gate shows it.
+    const ok = assess(SAMPLE, honest(), CURRENT);
+    expect(ok).toMatchObject({ passed: true, reasons: [], referenceMode: "qemu" });
+    expect(gate(ok).verdict).toBe("shown");
+
+    const bad = badFleetFiles;
+    const good = goodFleetFiles;
+    const flipFleet = (stamp: object) => getter(stamp, "fleetFiles", bad, good, bad);
+    const utm = (r: ParityRecord) => ({ ...r, hypervisor: { mode: "utm" } });
+    const fleetProxy = () => proxied({ ...bad }, PROVIDER, OLD_PROVIDER, good[PROVIDER]);
+    const cloneCurrent = () => JSON.parse(JSON.stringify(CURRENT)) as Obj;
+    const V4H = PARITY_REFERENCE_HYPERVISOR_V4;
+    const UTMH = PARITY_REFERENCE_HYPERVISOR;
+    const throwing = (r: ParityRecord) =>
+      Object.defineProperty({ ...r }, "env", {
+        enumerable: true,
+        get: () => {
+          throw new Error("boom");
+        },
+      });
+    const L = lastIdx;
+    type Change = (r: ParityRecord & Record<string, unknown>) => unknown;
+    const onLast = (change: Change) => assess(SAMPLE, atRecord(L, change), CURRENT);
+    const onRefs = (change: Change) => assess(SAMPLE, atRecord(refIdx, change), CURRENT);
+    const cases: [string, ParityAssessment, string][] = [
+      // Round 2's B1: stamp.fleetFiles names the pinned provider only on its second read.
+      [
+        "stamp.fleetFiles getter, one record",
+        onLast((r) => flipFleet(r.stamp) && r),
+        `records[${L}].stamp.fleetFiles:ACCESSOR`,
+      ],
+      [
+        "stamp.fleetFiles getter, all ten",
+        onRefs((r) => flipFleet(r.stamp) && r),
+        `records[${firstRef}].stamp.fleetFiles:ACCESSOR`,
+      ],
+      [
+        "stamp as a Proxy, one record",
+        onLast((r) => ({ ...r, stamp: proxied(r.stamp, "fleetFiles", bad, good, bad) })),
+        `records[${L}].stamp:PROXY`,
+      ],
+      [
+        "stamp.fleetFiles as a Proxy, all ten",
+        onRefs((r) => ({ ...r, stamp: { ...r.stamp, fleetFiles: fleetProxy() } })),
+        `records[${firstRef}].stamp.fleetFiles:PROXY`,
+      ],
+      // Round 1's B1: env reads "reference" three times, then "fleet"; stamped utm.
+      [
+        "record env getter",
+        onLast((r) => getter(utm(r), "env", "reference", "reference", "reference", "fleet")),
+        `records[${L}].env:ACCESSOR`,
+      ],
+      [
+        "record as a Proxy",
+        onLast((r) => proxied(utm(r), "env", "reference", "fleet")),
+        `records[${L}]:PROXY`,
+      ],
+      [
+        "hypervisor.mode getter",
+        onLast((r) => ({ ...r, hypervisor: getter({}, "mode", "qemu", "qemu", "utm") })),
+        `records[${L}].hypervisor.mode:ACCESSOR`,
+      ],
+      [
+        "records list as a Proxy",
+        assess(SAMPLE, proxied(honest(), String(L), honest()[L]), CURRENT),
+        "records:PROXY",
+      ],
+      // Round 2's N2: the sample's task list flips to [] after its first read.
+      [
+        "sample.tasks getter",
+        assess(getter({ ...SAMPLE }, "tasks", SAMPLE.tasks, []), [], CURRENT),
+        "sample.tasks:ACCESSOR",
+      ],
+      [
+        "sample as a Proxy",
+        assess(proxied({ ...SAMPLE }, "tasks", SAMPLE.tasks, []), [], CURRENT),
+        "sample:PROXY",
+      ],
+      // Round 2's N1: the pre-registration's hypervisor answers QEMU first and UTM later.
+      [
+        "prereg parity.reference.hypervisor getter",
+        assess(
+          SAMPLE,
+          honest(),
+          (() => {
+            const p = cloneCurrent();
+            getter(at(p, "parity", "reference"), "hypervisor", V4H, UTMH);
+            return p;
+          })(),
+        ),
+        "prereg.parity.reference.hypervisor:ACCESSOR",
+      ],
+      [
+        "prereg as a Proxy",
+        assess(SAMPLE, honest(), proxied(cloneCurrent(), "version", 4, 3)),
+        "prereg:PROXY",
+      ],
+      // Other values that are not plain data.
+      [
+        "a record built on a prototype",
+        onLast((r) => Object.assign(Object.create(r), utm(r))),
+        `records[${L}]:PROTOTYPE`,
+      ],
+      ["a cycle", onLast((r) => Object.assign(r, { self: r })), `records[${L}].self:CYCLE`],
+      [
+        "a non-finite score",
+        onLast((r) => ({ ...r, score: Number.POSITIVE_INFINITY })),
+        `records[${L}].score:NON_FINITE_NUMBER`,
+      ],
+      ["a symbol key", onLast((r) => ({ ...r, [Symbol("x")]: 1 })), `records[${L}]:SYMBOL_KEY`],
+      ["a getter that throws", onLast(throwing), `records[${L}].env:ACCESSOR`],
+    ];
+    for (const [label, a, code] of cases) expectRefused(a, code, label);
+
+    // At the gate: the same pre-registration getter, and an assessment that is not plain data.
+    const gateRefusal = (prereg: unknown, parity: unknown) =>
+      analyzePublicR1(prereg as Prereg, SUBSET, allRows(), {
+        parity: parity as ParityAssessment,
+        committedPreregHashes: new Set([preregSha256(frozen)]),
+      });
+    const utmUnderV1 = assessParity(SAMPLE, SUBSET, parityRecords({}, "utm"), PREREG);
+    expect(utmUnderV1.referenceMode).toBe("utm");
+    const frozenParity = frozen.parity as Obj;
+    const utmParity = {
+      ...frozenParity,
+      reference: { ...(frozenParity.reference as Obj), hypervisor: UTMH },
+    };
+    const flipping = getter(
+      JSON.parse(JSON.stringify(frozen)) as Obj,
+      "parity",
+      frozenParity,
+      utmParity,
+    );
+    const proxyFrozen = proxied(JSON.parse(JSON.stringify(frozen)), "status", "frozen");
+    for (const [label, prereg, parity, code] of [
+      ["gate: flipping prereg, UTM assessment", flipping, utmUnderV1, "prereg.parity:ACCESSOR"],
+      ["gate: flipping prereg, QEMU assessment", flipping, ok, "prereg.parity:ACCESSOR"],
+      ["gate: prereg as a Proxy", proxyFrozen, ok, "prereg:PROXY"],
+      ["gate: passed getter", frozen, getter({ ...ok }, "passed", true), "parity.passed:ACCESSOR"],
+      [
+        "gate: assessment as a Proxy",
+        frozen,
+        proxied({ ...utmUnderV1 }, "referenceMode", "qemu", "utm"),
+        "parity:PROXY",
+      ],
+    ] as const) {
+      const g = gateRefusal(prereg, parity);
+      expect(g.verdict, label).toBe("refused");
+      expect(g.reasons, label).toEqual([`PARITY_INPUT_NOT_PLAIN:${code}`, "PARITY_NOT_PASSED"]);
+    }
+  });
+
+  it("#1167 round 3: the copy reads no getter and runs no Proxy trap: counters on every input object stay at zero", () => {
+    const honest = (): ParityRecord[] => JSON.parse(JSON.stringify(parityRecords({}, "qemu")));
+    let calls = 0;
+    const count = <V>(v: V): V => {
+      calls++;
+      return v;
+    };
+    const counting = <T extends object>(o: T): T =>
+      new Proxy(o, {
+        get: (t, k, r) => count(Reflect.get(t, k, r)),
+        has: (t, k) => count(Reflect.has(t, k)),
+        ownKeys: (t) => count(Reflect.ownKeys(t)),
+        getOwnPropertyDescriptor: (t, k) => count(Reflect.getOwnPropertyDescriptor(t, k)),
+        getPrototypeOf: (t) => count(Reflect.getPrototypeOf(t)),
+      });
+    const everyKeyAGetter = <T extends object>(o: T): T => {
+      const out: Record<string, unknown> = {};
+      for (const [k, v] of Object.entries(o))
+        Object.defineProperty(out, k, { enumerable: true, get: () => count(v) });
+      return out as T;
+    };
+    const lastIdx = honest().length - 1;
+    const onLast = (change: (r: ParityRecord) => unknown) =>
+      assessParity(
+        SAMPLE,
+        SUBSET,
+        honest().map((r, i) => (i === lastIdx ? (change(r) as ParityRecord) : r)),
+        CURRENT,
+      );
+    const v4 = JSON.parse(JSON.stringify(CURRENT)) as Obj;
+    const ok = assessParity(SAMPLE, SUBSET, honest(), CURRENT);
+    const inputs: [string, () => unknown][] = [];
+    for (const [name, wrap] of [
+      ["Proxy", counting],
+      ["getters", everyKeyAGetter],
+    ] as const) {
+      inputs.push(
+        [`records list (${name})`, () => assessParity(SAMPLE, SUBSET, wrap(honest()), CURRENT)],
+        [`a record (${name})`, () => onLast((r) => wrap(r))],
+        [`a stamp (${name})`, () => onLast((r) => ({ ...r, stamp: wrap(r.stamp) }))],
+        [
+          `stamp.fleetFiles (${name})`,
+          () =>
+            onLast((r) => ({
+              ...r,
+              stamp: { ...r.stamp, fleetFiles: wrap({ ...r.stamp.fleetFiles }) },
+            })),
+        ],
+        [
+          `the sample (${name})`,
+          () => assessParity(wrap({ ...SAMPLE }), SUBSET, honest(), CURRENT),
+        ],
+        [
+          `the pre-registration (${name})`,
+          () => assessParity(SAMPLE, SUBSET, honest(), wrap({ ...v4 })),
+        ],
+        [
+          `the gate's pre-registration (${name})`,
+          () =>
+            analyzePublicR1(wrap({ ...v4 }) as Prereg, SUBSET, allRows(), {
+              parity: ok,
+              committedPreregHashes: new Set(),
+            }),
+        ],
+        [
+          `the gate's assessment (${name})`,
+          () =>
+            analyzePublicR1(v4 as Prereg, SUBSET, allRows(), {
+              parity: wrap({ ...ok }),
+              committedPreregHashes: new Set(),
+            }),
+        ],
+      );
+    }
+    for (const [label, run] of inputs) {
+      calls = 0;
+      const out = run() as { reasons: readonly string[] };
+      expect(out.reasons[0], label).toMatch(/^PARITY_INPUT_NOT_PLAIN:.*:(PROXY|ACCESSOR)$/);
+      expect(calls, label).toBe(0);
+    }
+  });
+
+  it("#1167 round 3: a sample with zero tasks is refused outright, with or without records", () => {
+    const empty = { ...SAMPLE, tasks: [] } as ParitySample;
+    for (const records of [[], parityRecords({}, "qemu")]) {
+      const a = assessParity(empty, SUBSET, records, CURRENT);
+      expect(a.passed).toBe(false);
+      expect(a.reasons).toContain("SAMPLE_INVALID:PARITY_SAMPLE_EMPTY");
+      expect(a.tasks).toEqual([]);
+    }
+  });
+
+  it("#1167 round 3: only the copies are read: fields a polluted Object.prototype supplies (simulated, a stamp's hfAssets, the pre-registration's parity, the sample's tasks) change nothing", () => {
+    const honest = (): ParityRecord[] => JSON.parse(JSON.stringify(parityRecords({}, "qemu")));
+    const lastIdx = honest().length - 1;
+    /** Runs `fn` with `Object.prototype[key] = value` (hidden, removed afterwards). */
+    const polluted = <T>(key: string, value: unknown, fn: () => T): T => {
+      Object.defineProperty(Object.prototype, key, { value, configurable: true, writable: true });
+      try {
+        return fn();
+      } finally {
+        delete (Object.prototype as Record<string, unknown>)[key];
+      }
+    };
+    // simulated: honest records stay admissible; a live re-read would see simulated = true.
+    const simulated = polluted("simulated", true, () =>
+      assessParity(SAMPLE, SUBSET, honest(), CURRENT),
+    );
+    expect(simulated).toMatchObject({ passed: true, reasons: [] });
+    // A stamp without its own hfAssets is refused; a live stamp would find the polluted pin.
+    const noHf = honest().map((r, i) => {
+      if (i !== lastIdx) return r;
+      const { hfAssets: _h, ...stamp } = r.stamp;
+      return { ...r, stamp } as ParityRecord;
+    });
+    const r = noHf[lastIdx] as ParityRecord;
+    const hf = polluted("hfAssets", { ...honest()[0]?.stamp.hfAssets }, () =>
+      assessParity(SAMPLE, SUBSET, noHf, CURRENT),
+    );
+    expect(hf.reasons).toEqual([`RECORD_HARNESS_NOT_PINNED:reference:${r.taskId}:${r.sequence}`]);
+    // A pre-registration without its own parity registers no mode; a live read would find QEMU.
+    const { parity: _p, ...noParity } = JSON.parse(JSON.stringify(CURRENT)) as Obj;
+    const prereg = polluted("parity", (CURRENT as Obj).parity, () =>
+      assessParity(SAMPLE, SUBSET, honest(), noParity),
+    );
+    expect(prereg.referenceMode).toBeNull();
+    expect(prereg.reasons).toContain("REFERENCE_HYPERVISOR_NOT_REGISTERED");
+    // A sample without its own tasks is empty; a live read would find the real task list.
+    const { tasks: _t, ...noTasks } = SAMPLE;
+    const hashedToNoTasks = honest().map((x) => ({ ...x, sampleSha256: preregSha256(noTasks) }));
+    const sample = polluted("tasks", SAMPLE.tasks, () =>
+      assessParity(noTasks as unknown as ParitySample, SUBSET, hashedToNoTasks, CURRENT),
+    );
+    expect(sample.passed).toBe(false);
+    expect(sample.reasons).toContain("SAMPLE_INVALID:PARITY_SAMPLE_EMPTY");
+  });
+
   it("refuses unless parity passed on this record's sample: no assessment, a failed one, or another sample's", () => {
     expect(analyze(ruled(), allRows(), null).reasons).toEqual([
       "PREREG_INVALID:PARITY_SAMPLE_MISMATCH",
@@ -783,6 +1287,7 @@ describe("the public-R1 analysis refuses 'shown' while anything is pending", () 
       SAMPLE,
       SUBSET,
       parityRecords().map((r, i) => (i === 0 ? { ...r, score: 0 } : r)),
+      PREREG,
     );
     expect(gap.passed).toBe(false);
     expect(analyze(ruled(), allRows(), gap).reasons).toEqual(["PARITY_NOT_PASSED"]);
@@ -1429,7 +1934,7 @@ describe("#1148: r1-public-prereg-v4.json", () => {
     );
   });
 
-  it("supersedes v3 and differs from it only in version, supersedes, amendment, three appended rulings, budget, the SETUP_INVALID threshold text, gateOracle and leadRulingPending (only parity-reference-run left)", () => {
+  it("supersedes v3 and differs from it only in version, supersedes, amendment, three appended rulings, budget, the SETUP_INVALID threshold text, gateOracle, leadRulingPending (only parity-reference-run left, naming plain QEMU), parity.reference's hypervisor (plain QEMU, 17:10Z) and parity.status; a fourth appended ruling records 17:10Z", () => {
     expect(preregProblems(v4, SUBSET.size, SAMPLE_SHA)).toEqual([]);
     expect(v4.version).toBe(4);
     expect(v4.supersedes).toEqual({ path: v3Path, canonicalSha256: preregSha256(v3) });
@@ -1441,7 +1946,12 @@ describe("#1148: r1-public-prereg-v4.json", () => {
       "rulings",
       "leadRulingPending",
       "rulings, gateOracle and leadRulingPending (2026-12-06, #1148)",
+      "parity.reference, parity.status, rulings and leadRulingPending (2026-12-06, #1164)",
     ]);
+    // #1164 round 3: the 17:10Z in-place amendment has its own change line.
+    expect((v4.amendment as { changes: string[] }).changes.at(-1)).toMatch(
+      /^parity\.reference, parity\.status, rulings and leadRulingPending \(2026-12-06, #1164\): the lead ruling of 2026-12-06 17:10Z replaces UTM with plain QEMU with HVF/,
+    );
     const v3Rulings = v3.rulings as Obj[];
     const v4Rulings = v4.rulings as Obj[];
     expect(v4Rulings.slice(0, v3Rulings.length)).toEqual(v3Rulings);
@@ -1465,12 +1975,29 @@ describe("#1148: r1-public-prereg-v4.json", () => {
           /n = 117 tasks x 1 trial approved[\s\S]*exactly 1\.0 is a pass[\s\S]*persisted-state oracles per task family[\s\S]*parity reference run stays held/,
         ),
       },
+      {
+        at: "2026-12-06",
+        ref: "https://github.com/kodingcills/Myco/pull/1164",
+        summary: expect.stringMatching(
+          /^Lead ruling 2026-12-06 17:10Z: the parity reference boots OSWorld's unmodified guest image in plain QEMU with HVF instead of UTM, because utmctl cannot run[\s\S]*deviation is recorded in parity\.reference/,
+        ),
+      },
     ]);
     // Lead rulings 2026-12-06 (#1148): only the parity reference run stays pending, with its
     // dependency stated; the gate oracle family is ruled, no longer PENDING.
     expect(v4.leadRulingPending.map((p) => p.split(":")[0])).toEqual(["parity-reference-run"]);
     expect(v4.leadRulingPending[0]).toContain("blocks every live evidence run");
     expect(v4.leadRulingPending[0]).toContain("PARITY_NOT_PASSED");
+    // #1164 round 2: the pending item names plain QEMU; otherwise it is v3's text.
+    expect(v4.leadRulingPending[0]).toContain(
+      "(OSWorld's Ubuntu-arm.zip in plain QEMU with HVF, lead ruling 2026-12-06 17:10Z; UTM before it)",
+    );
+    expect(v4.leadRulingPending[0]).not.toContain("in UTM)");
+    // #1164 round 3: the image is downloaded and verified; only the run itself remains.
+    expect(v4.leadRulingPending[0]).toContain(
+      "has not happened; the image is downloaded and sha256-verified, so what remains is the run itself",
+    );
+    expect(v4.leadRulingPending[0]).not.toMatch(/disk question|40 GB|Tiffany's OK/);
     expect(String(v4.gateOracle)).not.toMatch(/^PENDING/);
     for (const phrase of ["Persisted-state oracles per task family", "uncertain (fail-closed)"])
       expect(String(v4.gateOracle)).toContain(phrase);
@@ -1480,8 +2007,48 @@ describe("#1148: r1-public-prereg-v4.json", () => {
     const { failure, ...setup } = taskSetup as Obj;
     const { failure: _v3Failure, ...v3Setup } = (v3.agentRunner as Obj).taskSetup as Obj;
     expect(setup).toEqual(v3Setup);
+    // Lead ruling 2026-12-06 17:10Z: the parity reference's hypervisor is plain QEMU with HVF.
+    // Only parity.reference's hypervisor and deviation change, plus a dated hypervisorNote.
+    const v3Parity = v3.parity as Obj;
+    const v4Parity = v4.parity as Obj;
+    const v3Ref = v3Parity.reference as Obj;
+    const { hypervisor, deviation, hypervisorNote, ...v4RefRest } = v4Parity.reference as Obj;
+    const { hypervisor: _v3Hyp, deviation: _v3Dev, ...v3RefRest } = v3Ref;
+    expect(v4RefRest).toEqual(v3RefRest);
+    expect({ ...v4Parity, reference: v3Ref, status: v3Parity.status }).toEqual(v3Parity);
+    expect(v4Parity.status as string).toMatch(
+      /^Not run\. The reference image Ubuntu-arm\.zip is downloaded \(xlangai\/ubuntu_osworld revision a5d9c3eaae98eebf6e3a0beb84e7e47cf72ae133, sha256 c9cb23c14be6f21c1ec4edb138d8c34486f1213c948f8d2683eef57116b89cc9 verified\)[\s\S]*The parity reference run itself has not happened\.$/,
+    );
+    expect(v4Parity.status as string).not.toContain("nothing is downloaded");
+    expect(_v3Hyp).toBe(PARITY_REFERENCE_HYPERVISOR);
+    expect(hypervisor).toBe(PARITY_REFERENCE_HYPERVISOR_V4);
+    for (const phrase of [
+      "STATED DEVIATION",
+      "2026-12-06 17:10Z",
+      "only the hypervisor differs",
+      "unmodified",
+      "snapshot=on",
+      "127.0.0.1",
+      "MYCO_REFERENCE_HYPERVISOR=qemu",
+      "HD Audio sound card",
+      "DESKTOP_NOT_SETTLED",
+      "gnome-shell",
+      "65,536 bytes",
+      "the fleet and UTM paths are unchanged",
+    ])
+      expect(deviation as string, phrase).toContain(phrase);
+    expect(hypervisorNote as string).toMatch(
+      /^2026-12-06: plain QEMU with HVF replaces UTM \(lead ruling 2026-12-06 17:10Z\) because utmctl cannot run/,
+    );
+    expect(hypervisorNote as string).toContain(
+      "docs/research/experiments/parity-qemu-reference-2026-12-06.md",
+    );
+    expect(
+      existsSync(join(ROOT, "docs/research/experiments/parity-qemu-reference-2026-12-06.md")),
+    ).toBe(true);
     expect({
       ...v4,
+      parity: v3.parity,
       version: v3.version,
       supersedes: v3.supersedes,
       amendment: v3.amendment,
@@ -1503,6 +2070,59 @@ describe("#1148: r1-public-prereg-v4.json", () => {
       "a dated amendment records the outcome",
     ])
       expect(failure as string, phrase).toContain(phrase);
+  });
+
+  it("requires v4's reference hypervisor to be plain QEMU and v1 to v3's to stay UTM (17:10Z)", () => {
+    const withHypervisor = (p: Prereg, hypervisor: string) => ({
+      ...p,
+      parity: {
+        ...(p.parity as Obj),
+        reference: { ...((p.parity as Obj).reference as Obj), hypervisor },
+      },
+    });
+    expect(
+      preregProblems(withHypervisor(v4, PARITY_REFERENCE_HYPERVISOR), SUBSET.size, SAMPLE_SHA),
+    ).toEqual(["PARITY_REFERENCE_NOT_RULED"]);
+    expect(
+      preregProblems(withHypervisor(v3, PARITY_REFERENCE_HYPERVISOR_V4), SUBSET.size, SAMPLE_SHA),
+    ).toEqual(["PARITY_REFERENCE_NOT_RULED"]);
+    expect(preregProblems(v3, SUBSET.size, SAMPLE_SHA)).toEqual([]);
+  });
+
+  it("#1167 round 2: a version that is not missing or an integer registers no hypervisor and is refused, never held to UTM", () => {
+    const withVersion = (p: Prereg, version: unknown, hypervisor?: string) => ({
+      ...p,
+      version,
+      parity: {
+        ...(p.parity as Obj),
+        reference: {
+          ...((p.parity as Obj).reference as Obj),
+          ...(hypervisor === undefined ? {} : { hypervisor }),
+        },
+      },
+    });
+    for (const version of ["3", "4", null, 3.5, 4.5, -1, 0, [4], { valueOf: () => 4 }, true])
+      for (const hypervisor of [PARITY_REFERENCE_HYPERVISOR, PARITY_REFERENCE_HYPERVISOR_V4])
+        expect(
+          preregProblems(withVersion(v3, version, hypervisor) as Prereg, SUBSET.size, SAMPLE_SHA),
+          `${JSON.stringify(version)} ${hypervisor}`,
+        ).toContain("PARITY_REFERENCE_NOT_RULED");
+    // The committed records keep their registrations: the first (no version), v2 and v3 UTM, v4 QEMU.
+    expect(PREREG.version).toBeUndefined();
+    expect(preregProblems(PREREG, SUBSET.size, SAMPLE_SHA)).toEqual([]);
+    expect(preregProblems(v3, SUBSET.size, SAMPLE_SHA)).toEqual([]);
+    expect(preregProblems(v4, SUBSET.size, SAMPLE_SHA)).toEqual([]);
+    // A later integer version must register QEMU.
+    expect(preregProblems(withVersion(v4, 5) as Prereg, SUBSET.size, SAMPLE_SHA)).not.toContain(
+      "PARITY_REFERENCE_NOT_RULED",
+    );
+    expect(
+      preregProblems(
+        withVersion(v4, 5, PARITY_REFERENCE_HYPERVISOR) as Prereg,
+        SUBSET.size,
+        SAMPLE_SHA,
+      ),
+    ).toContain("PARITY_REFERENCE_NOT_RULED");
   });
 
   it("refuses stale v4 asset-license pending data copied from v3 (#682)", () => {
