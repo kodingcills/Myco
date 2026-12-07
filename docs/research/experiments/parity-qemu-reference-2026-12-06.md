@@ -5,6 +5,11 @@ provider's new plain QEMU mode (`MYCO_REFERENCE_HYPERVISOR=qemu`), for the R1 pa
 run. It is not the parity run: no parity sample task was run, no model was called, nothing was
 downloaded. The coordinator runs the parity sample (stage B) after verification.
 
+**Update 2026-12-07: stage B is recorded at the end of this file** ([Stage B](#stage-b-the-parity-sample-runs-2026-12-06-to-2026-12-07)).
+Five attempts were made. Attempt 5, under parity sample v2 and pre-registration v5, passed: all
+five tasks MATCH. Attempt 4, under sample v1 and v4, is kept as run (10 of 10 scores equal,
+`TASK_SEQUENCE_INVALID:1334ca3e`). The sections above are unchanged.
+
 **Why QEMU and not UTM (lead ruling 2026-12-06 17:10Z).** The pre-registration says parity must
 pass before any live R1 run. The UTM path drives UTM through `utmctl`, which fails in the
 reference run's execution context with OSStatus -1743 although the Automation permission is
@@ -207,3 +212,76 @@ the provider, not reported ready. The fake tests replay it.
   `accessibility.json`.
 - `round2-settle/`: `bringup.log`, `screenshot-settled-boot1.png`, `screenshot-settled-boot2.png`,
   `run/serial.log`.
+
+## Stage B: the parity sample runs (2026-12-06 to 2026-12-07)
+
+The coordinator ran these under the Myco VM lock, one VM job at a time, headless and detached
+under a watchdog, with a 15 GB disk floor. Each attempt ran the fleet half and then the reference
+half. Grading used OSWorld's own `DesktopEnv.evaluate()` at `0ad41bee`, with no model.
+
+**Common inputs:**
+- Reference: QEMU + HVF, the same image as above.
+- Host: `myco-mac-m4pro-24g`.
+- Reference approval: #1148 comment 7466333556.
+
+| Attempt | Myco main | Sample / pre-registration | Fleet image | Outcome | Fix |
+|---|---|---|---|---|---|
+| 1 (2026-12-06 22:56Z) | `5176f2ce` | v1 / v4 | `3031d3c7…` | Fleet setup stopped at `_download_setup`: `HF_FETCH_UNPINNED`. The asset pin refused Hugging Face's same-revision `resolve-cache` redirect. Stopped; no records. | #1169, fixed by #1170 (`105c4e7b`) |
+| 2 (2026-12-07 10:52Z) | `105c4e7b` | v1 / v4 | `3031d3c7…` | Downloads passed. Every task's `open_file` setup step returned 500, because the fleet image had no `xdg-open`. Stopped; no records. | #1172, fixed by #1173 (`64f40663`, image `cdba5103…`) |
+| 3 (2026-12-07 12:19Z) | `64f40663` | v1 / v4 | `cdba5103…` | Fleet half complete. The reference half refused the first `DesktopEnv`: OSWorld's recording updater gave `Unsupported recording code signature 835b3d6a…` on the ARM image. Stopped; fleet records kept; no reference records. | #1175, fixed by #1176 (`1c2b1dbc`): recording updater `off` for both arms |
+| 4 (2026-12-07 13:34Z) | `1c2b1dbc` | v1 (`b1329c46…`) / v4 (`6c057461…`) | `cdba5103…` | Both halves complete, 10 records each, all scores equal across arms. `assessParity`: `passed: false`, `TASK_SEQUENCE_INVALID:1334ca3e`. The other four tasks MATCH. | #1179 (`2a545ac7`): sample v2 and pre-registration v5 |
+| 5 (2026-12-07 16:28Z) | `2a545ac7` | v2 (`5cad5ed8…`) / v5 (`3dcea5a3…`) | `cdba5103…` | Both halves complete, 10 records each. `assessParity`: **`passed: true`**, no reasons, all five tasks MATCH. | none |
+
+### Attempt 4, as run (sample v1)
+
+| Task | Fleet known-good / known-bad | Reference known-good / known-bad | `assessParity` |
+|---|---|---|---|
+| `1334ca3e` | 0.0 / 0.0 | 0.0 / 0.0 | SEQUENCE_INVALID |
+| `2bd59342` | 1.0 / 0.0 | 1.0 / 0.0 | MATCH |
+| `3ef2b351` | 1.0 / 0.0 | 1.0 / 0.0 | MATCH |
+| `d53ff5ee` | 1.0 / 0.0 | 1.0 / 0.0 | MATCH |
+| `ef9d12bd` | 1.0 / 0.0 | 1.0 / 0.0 | MATCH |
+
+**`1334ca3e` is flagged non-discriminating under v1.**
+- **What the grader needs:** the saved sheet's zoom below 260 (`compare_table`, rule zoom `lt` 260).
+- **What v1's known-good did:** it opened LibreOffice's Search Commands with Shift+Esc, typed "Zoom Out" and pressed Enter, five times. On both arms it was a no-op. In attempt 4's own OSWorld file cache:
+  - the seed was at zoom 260 and the gold at 95;
+  - the saved result was rewritten by LibreOffice (7,470 bytes against the seed's 7,176) but still at zoom 260.
+- **v1's known-bad** ("Zoom In" by the same route) was a no-op too.
+
+So the pair could not show separation on either arm. Attempt 4's records are kept as they are and are not reused under v2: `assessParity` refuses a record whose `sampleSha256` differs from the sample being assessed (`RECORD_OTHER_SAMPLE`).
+
+### Attempt 5 (sample v2): parity passes
+
+Sample v2 changes only `1334ca3e`'s two sequences:
+- known-good: Ctrl+scroll down three times over the grid;
+- known-bad: Ctrl+scroll up once.
+
+The task list and the other four tasks are unchanged. Pre-registration v5 points at v2 (#1179; lead rulings 2026-12-07 14:5xZ, 15:2xZ and 15:3xZ). All five tasks were rerun on both arms, and no v1 record was mixed in.
+
+| Task | Fleet known-good / known-bad | Reference known-good / known-bad | `assessParity` |
+|---|---|---|---|
+| `1334ca3e` | 1.0 / 0.0 | 1.0 / 0.0 | MATCH |
+| `2bd59342` | 1.0 / 0.0 | 1.0 / 0.0 | MATCH |
+| `3ef2b351` | 1.0 / 0.0 | 1.0 / 0.0 | MATCH |
+| `d53ff5ee` | 1.0 / 0.0 | 1.0 / 0.0 | MATCH |
+| `ef9d12bd` | 1.0 / 0.0 | 1.0 / 0.0 | MATCH |
+
+**Run details:**
+- **Timing and exits:** fleet 16:28:25Z to 16:30:55Z, reference 16:30:55Z to 16:44:55Z, both exit 0.
+- **Records:** every record has `error: null` and `recordingUpdate: "off"`, and every reference record has `hypervisor.mode: "qemu"`.
+- **Assessment:** `assessParity` ran from the attempt's own checkout (`2a545ac7`) with sample v2 and pre-registration v5.
+- **Clean finish:** the lock was released, the watchdog logged `END drive rc=0`, and no QEMU or fleet container was left. Free disk went from 22 to 21 GB.
+
+### Stage B artefacts (outside the repo)
+
+`~/MycoRuns/parity-20261206/`:
+
+| Attempt | Fleet records | Reference records |
+|---|---|---|
+| 5 (top level) | `parity-fleet.jsonl`, sha256 `5935c6686514a6f1d743c05b39161bba41378175562c18a45cc70fd61750151f` | `parity-reference.jsonl`, sha256 `f8994f9830bab528e4e4c33323c9573bfbf250b611fbbc64cae27897f248d7ee` |
+| 4 (`attempt4-1c2b1dbc/`) | `parity-fleet.jsonl`, sha256 `b3e51e55acd0dc1ed7c4acfeadbeb0a7c00d46cc9eca5e8b18bc8b53ba8c3a20` | `parity-reference.jsonl`, sha256 `ce2814773e25c58668ca83e2f8b9d584c97493f4ceb523c82a1d38507ac117d2` |
+
+- `attempt1-5176f2ce/`, `attempt2-105c4e7b/` and `attempt3-64f40663/` hold those attempts' logs, and for attempt 3 its fleet records.
+- Every attempt folder has `progress.log`, `watchdog.log`, `fleet.log` and, where reached, `reference.log`.
+- `drive.sh` and `watchdog.sh` are the operator scripts.
