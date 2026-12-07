@@ -70,6 +70,46 @@ echo "Filesystem 1024-blocks Used Available Capacity Mounted on"
 echo "fake 209715200 1 $free 1% /"
 `;
 
+/**
+ * The real date, except that while stub/date-stall exists it marks stub/date-stalled and takes
+ * 1 s first, so the watchdog is inside a note (waiting for it) for a known second (#1166).
+ */
+const FAKE_DATE = `#!/bin/bash
+if [ -f "$STUB_DIR/date-stall" ]; then
+  touch "$STUB_DIR/date-stalled"
+  sleep 1
+fi
+exec /bin/date "$@"
+`;
+
+/**
+ * A BASH_ENV hook (the round-1 verifier's, #1166): in the watchdog's own shell (not the driver,
+ * not a subshell) a DEBUG trap sends SIGTERM to the watchdog just before the command RACE_MODE
+ * names runs, once, and marks stub/race-fired. "a" is recording the driver's pid; "c" is arming
+ * the EXIT trap right after the log is created. Bash 3.2 runs no such hook, so the cases using
+ * it are skipped there.
+ */
+const RACE_HOOK = `case "$0" in
+  *r1-evidence-drive.sh) ;;
+  *)
+    set -o functrace
+    trap '
+      if [ -z "\${RACE_DONE:-}" ] && [ "\${BASHPID:-}" = "$$" ]; then
+        case "\${RACE_MODE:-}" in
+          a) if [[ $BASH_COMMAND == driver_pid=?* ]]; then RACE_DONE=1; touch "$STUB_DIR/race-fired"; kill -TERM $$; fi ;;
+          c) if [[ $BASH_COMMAND == trap*on_exit*EXIT ]]; then RACE_DONE=1; touch "$STUB_DIR/race-fired"; kill -TERM $$; fi ;;
+        esac
+      fi
+    ' DEBUG
+    ;;
+esac
+`;
+
+/** The major version of the bash these tests run the watchdog with (the one on PATH). */
+const BASH_MAJOR = Number(
+  spawnSync("bash", ["-c", 'echo "$BASH_VERSINFO"'], { encoding: "utf8" }).stdout.trim(),
+);
+
 interface Fixture {
   dir: string;
   stub: string;
@@ -92,6 +132,9 @@ function fixture(opts: { env?: Record<string, string>; driver?: boolean } = {}):
   for (const d of [bin, stub, join(myco, "scripts")]) mkdirSync(d, { recursive: true });
   writeFileSync(join(bin, "df"), FAKE_DF);
   chmodSync(join(bin, "df"), 0o755);
+  writeFileSync(join(bin, "date"), FAKE_DATE);
+  chmodSync(join(bin, "date"), 0o755);
+  writeFileSync(join(dir, "race-hook.bash"), RACE_HOOK);
   if (opts.driver !== false) writeFileSync(join(myco, "scripts/r1-evidence-drive.sh"), STUB_DRIVER);
   const env: NodeJS.ProcessEnv = {
     PATH: `${bin}${delimiter}${process.env.PATH ?? ""}`,
@@ -375,6 +418,134 @@ async function endsWithin(
   return first;
 }
 
+/**
+ * #1166 races (a) and (c), hit on purpose with the BASH_ENV hook. (a): SIGTERM just before the
+ * driver's pid is recorded must still stop the driver and log END for SIGNAL_TERM. (c): SIGTERM
+ * just after the log is created must still log END (driver_exit=unknown) and start no driver.
+ */
+async function raceHandled(mode: "a" | "c", script = WATCHDOG): Promise<boolean> {
+  const f = fixture({
+    env: { RACE_MODE: mode, STUB_SLEEP: "4", MYCO_R1_WATCHDOG_KILL_GRACE_S: "5" },
+  });
+  f.env.BASH_ENV = join(f.dir, "race-hook.bash");
+  const r = await run(f, script);
+  await sleep(300);
+  const fired = existsSync(join(f.stub, "race-fired"));
+  const ends = endLine(r.log);
+  if (mode === "a") {
+    // The SIGTERM lands while the driver is still starting (often before the shim's setsid),
+    // so it may never have run: the stopped pid is the one the STOP line names.
+    const stopped = Number(/WATCHDOG STOP SIGTERM to group (\d+)/.exec(r.log)?.[1] ?? 0);
+    return (
+      fired &&
+      r.code === 143 &&
+      ends.length === 1 &&
+      /driver_exit=(143|137) reason=SIGNAL_TERM/.test(ends[0] ?? "") &&
+      stopped > 1 &&
+      !isAlive(stopped) &&
+      calls(f).length <= 1 &&
+      stubPids(f).every((p) => !isAlive(p))
+    );
+  }
+  return (
+    fired &&
+    r.code === 143 &&
+    ends.length === 1 &&
+    (ends[0] ?? "").includes("driver_exit=unknown reason=SIGNAL_TERM") &&
+    calls(f).length === 0
+  );
+}
+
+/**
+ * #1166 (verifier N3): the mask in on_exit, alone. At the wall cap, with a driver that ignores
+ * SIGTERM, a SIGHUP during the kill grace must change nothing: one END for WALL_CAP, SIGKILL
+ * still sent, exit 70.
+ */
+async function signalInBreachGraceIgnored(script = WATCHDOG): Promise<boolean> {
+  const f = fixture({
+    env: {
+      STUB_IGNORE_TERM: "1",
+      MYCO_R1_WATCHDOG_WALL_CAP_S: "2",
+      MYCO_R1_WATCHDOG_KILL_GRACE_S: "3",
+    },
+  });
+  let pids: number[] = [];
+  const r = await run(f, script, async (child) => {
+    pids = stubPids(f);
+    const until = Date.now() + 15_000;
+    while (!readLog(f).includes("WATCHDOG STOP SIGTERM")) {
+      if (Date.now() > until) throw new Error("the watchdog never stopped the driver");
+      await sleep(20);
+    }
+    await sleep(300);
+    child.kill("SIGHUP");
+  });
+  await sleep(300);
+  const ends = endLine(r.log);
+  return (
+    pids.length === 2 &&
+    r.code === 70 &&
+    ends.length === 1 &&
+    (ends[0] ?? "").includes("driver_exit=137 reason=WALL_CAP") &&
+    r.log.includes("WATCHDOG STOP SIGKILL to group") &&
+    !r.log.includes("WATCHDOG SIGNAL HUP") &&
+    pids.every((p) => !isAlive(p))
+  );
+}
+
+/**
+ * #1166: the mask in on_signal, alone. SIGTERM to the watchdog while date is slow (so the
+ * watchdog sits in its SIGNAL note for a second), then SIGHUP inside that second: END is for
+ * SIGNAL_TERM, exit 143, and no SIGNAL HUP line.
+ */
+async function signalInSignalNoteIgnored(script = WATCHDOG): Promise<boolean> {
+  const f = fixture({ env: { MYCO_R1_WATCHDOG_INTERVAL_S: "300" } });
+  const r = await run(f, script, async (child) => {
+    const until = Date.now() + 15_000;
+    while (!readLog(f).includes("WATCHDOG DRIVER_START")) {
+      if (Date.now() > until) throw new Error("no DRIVER_START line");
+      await sleep(20);
+    }
+    writeFileSync(join(f.stub, "date-stall"), "");
+    child.kill("SIGTERM");
+    await waitFor(join(f.stub, "date-stalled"));
+    await sleep(200);
+    child.kill("SIGHUP");
+    await sleep(100);
+    rmSync(join(f.stub, "date-stall"), { force: true });
+  });
+  const ends = endLine(r.log);
+  return (
+    r.code === 143 &&
+    ends.length === 1 &&
+    (ends[0] ?? "").includes("driver_exit=143 reason=SIGNAL_TERM") &&
+    !r.log.includes("WATCHDOG SIGNAL HUP")
+  );
+}
+
+/**
+ * One group SIGINT to a watchdog (run with `bash`) that leads its own group, sent the moment
+ * the stub driver has started: whether it acted on it (exit 130, SIGNAL INT, END for
+ * SIGNAL_INT, driver stopped). Bounded at 30 s, like the case above.
+ */
+async function groupSigintActedOn(bash: string): Promise<boolean> {
+  const f = fixture({ env: { STUB_SLEEP: "300", MYCO_R1_WATCHDOG_KILL_GRACE_S: "5" } });
+  const child = spawn(bash, [WATCHDOG, ...f.args], { env: f.env, stdio: "ignore", detached: true });
+  running.push(child);
+  const done = new Promise<number | null>((r) => child.on("close", (code) => r(code)));
+  await waitFor(join(f.stub, "started"));
+  const [pid] = ids(f);
+  process.kill(-(child.pid as number), "SIGINT");
+  const code = await endsWithin(done, 30_000, f, [child.pid as number, pid as number]);
+  const log = readLog(f);
+  return (
+    code === 130 &&
+    log.includes("WATCHDOG SIGNAL INT") &&
+    (endLine(log)[0] ?? "").includes("driver_exit=143 reason=SIGNAL_INT") &&
+    !isAlive(pid as number)
+  );
+}
+
 describe("r1-evidence-watchdog.sh session", SLOW, () => {
   it("starts the driver in a new session and group, apart from the watchdog's", async () => {
     expect(await startsInNewSession()).toBe(true);
@@ -464,6 +635,40 @@ describe("r1-evidence-watchdog.sh signalled", SLOW, () => {
 
   it("a second signal during the kill grace gives one END, for the first signal, and the SIGKILL is still sent", async () => {
     expect(await secondSignalInGraceEndsOnce()).toBe(true);
+  });
+
+  it.skipIf(BASH_MAJOR < 4)(
+    "race (a): SIGTERM just before the driver's pid is recorded still stops the driver and logs END",
+    async () => {
+      expect(await raceHandled("a")).toBe(true);
+    },
+  );
+
+  it.skipIf(BASH_MAJOR < 4)(
+    "race (c): SIGTERM just after the log is created still logs END and starts no driver",
+    async () => {
+      expect(await raceHandled("c")).toBe(true);
+    },
+  );
+
+  it("a signal during the kill grace of a wall-cap stop changes nothing (the on_exit mask)", async () => {
+    expect(await signalInBreachGraceIgnored()).toBe(true);
+  });
+
+  it("a second signal while the first is being logged changes nothing (the on_signal mask)", async () => {
+    expect(await signalInSignalNoteIgnored()).toBe(true);
+  });
+
+  it("40 group SIGINTs under /bin/bash, sent the moment the driver started, are all acted on", {
+    timeout: 180_000,
+  }, async () => {
+    const bash = existsSync("/bin/bash") ? "/bin/bash" : "bash";
+    let acted = 0;
+    for (let batch = 0; batch < 10; batch++) {
+      const results = await Promise.all([0, 1, 2, 3].map(() => groupSigintActedOn(bash)));
+      acted += results.filter(Boolean).length;
+    }
+    expect(acted).toBe(40);
   });
 
   it("SIGINT to the watchdog's own group never reaches the driver", async () => {
@@ -592,6 +797,57 @@ describe("r1-evidence-watchdog.sh mutants", SLOW, () => {
     expect(await keeperOutlivesExit125(m)).toBe(false);
   });
 
+  it("removing only the on_exit mask fails the wall-cap grace case", async () => {
+    const m = mutant(
+      "no-exit-mask",
+      "  trap '' HUP INT QUIT TERM\n  local status=$1\n",
+      "  local status=$1\n",
+    );
+    expect(await signalInBreachGraceIgnored(m)).toBe(false);
+  });
+
+  it("removing only the on_signal mask fails the signal-note case", async () => {
+    const m = mutant(
+      "no-signal-mask",
+      "  trap '' HUP INT QUIT TERM\n  reason=SIGNAL_$1\n",
+      "  reason=SIGNAL_$1\n",
+    );
+    expect(await signalInSignalNoteIgnored(m)).toBe(false);
+  });
+
+  it.skipIf(BASH_MAJOR < 4)(
+    "acting on a remembered signal only after the launch (no first dispatch) fails race (c)",
+    async () => {
+      const m = mutant(
+        "no-first-dispatch",
+        "trap 'on_exit $?' EXIT\ndispatch\n",
+        "trap 'on_exit $?' EXIT\n",
+      );
+      expect(await raceHandled("c", m)).toBe(false);
+    },
+  );
+
+  it.skipIf(BASH_MAJOR < 4)(
+    "never acting on a signal remembered during the launch (no second dispatch) fails race (a)",
+    async () => {
+      const m = mutant(
+        "no-second-dispatch",
+        "trap 'on_signal TERM 143' TERM\ndispatch\n",
+        "trap 'on_signal TERM 143' TERM\n",
+      );
+      expect(await raceHandled("a", m)).toBe(false);
+    },
+  );
+
+  it.skipIf(BASH_MAJOR < 4)("no deferral traps at all (round 1) fails race (c)", async () => {
+    const m = mutant(
+      "no-deferral",
+      "trap 'defer HUP 129' HUP\ntrap 'defer INT 130' INT\ntrap 'defer QUIT 131' QUIT\ntrap 'defer TERM 143' TERM\n",
+      "",
+    );
+    expect(await raceHandled("c", m)).toBe(false);
+  });
+
   it("B. removing the signal masks fails the second-signal-in-grace case", async () => {
     const m = mutant("no-signal-masks", "  trap '' HUP INT QUIT TERM\n", "", true);
     expect(source.split("  trap '' HUP INT QUIT TERM\n")).toHaveLength(3);
@@ -625,8 +881,8 @@ describe("r1-evidence-watchdog.sh mutants", SLOW, () => {
   it("dropping the kill on the wall cap fails the wall-cap case", async () => {
     const m = mutant(
       "no-kill-on-wall-cap",
-      '    breach WALL_CAP "$WALL_CAP_EXIT"',
-      '    driver_pid=\n    breach WALL_CAP "$WALL_CAP_EXIT"',
+      '"$WALL_CAP_EXIT") reason=WALL_CAP',
+      '"$WALL_CAP_EXIT") driver_pid= reason=WALL_CAP',
     );
     expect(await wallCapKills(m)).toBe(false);
   });

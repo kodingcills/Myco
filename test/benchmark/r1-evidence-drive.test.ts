@@ -748,6 +748,22 @@ async function runWithRunner(
   return { f, code, violations, polls, survivors, inWindow, progress, freeAfter: lockFree(f.lock) };
 }
 
+/**
+ * runWithRunner for a case whose action must land in the window (before the next driver scan).
+ * On a loaded machine the action can miss it (#1166: a 600 ms SIGQUIT case once landed after a
+ * scan on macOS CI), and the case would then test something else; the attempt is retried, at
+ * most 3 times in all. A missed attempt must still leave no survivor and never free the lock
+ * early. The last attempt is returned whatever its window, so a case that never lands fails.
+ */
+async function runInWindow(...args: Parameters<typeof runWithRunner>) {
+  for (let attempt = 1; ; attempt++) {
+    const r = await runWithRunner(...args);
+    if (r.inWindow || attempt === 3) return r;
+    expect(r.survivors).toEqual([]);
+    expect(r.violations).toBe(0);
+  }
+}
+
 const registerOf = (f: Fixture) => join(f.results, "drive-logs", RUN_ID, "trial-groups");
 
 /** A child that records the first signal it receives (by name) and exits 0. */
@@ -1091,7 +1107,7 @@ describe("r1-evidence-drive.sh lock and exit paths", SLOW, () => {
   ] as const)(
     "B1a. %s runner, launcher SIGKILLed 0.3 s after the runner started, before a scan saw it: no survivor, lock held until the last is gone",
     async (mode, grace) => {
-      const r = await runWithRunner(
+      const r = await runInWindow(
         mode,
         { killLauncher: true, afterMs: 300 },
         { MYCO_R1_DRIVE_KILL_GRACE_S: grace },
@@ -1115,7 +1131,7 @@ describe("r1-evidence-drive.sh lock and exit paths", SLOW, () => {
   ] as const)(
     "B1a. %s runner, SIGHUP to the driver's whole group %i ms after the runner started: exits 129, no survivor, lock held until the last is gone",
     async (mode, afterMs, grace) => {
-      const r = await runWithRunner(
+      const r = await runInWindow(
         mode,
         { group: "SIGHUP", afterMs },
         { MYCO_R1_DRIVE_KILL_GRACE_S: grace },
@@ -1158,7 +1174,7 @@ describe("r1-evidence-drive.sh lock and exit paths", SLOW, () => {
   ] as const)(
     "signals. %s to the driver's whole group %i ms after the agent session started: exits %i, claude stopped, lock held until the last process is gone",
     async (signal, afterMs, status) => {
-      const r = await runWithRunner(
+      const r = await runInWindow(
         "session",
         { group: signal, afterMs },
         { MYCO_R1_DRIVE_KILL_GRACE_S: "10" },
@@ -1233,7 +1249,7 @@ describe("r1-evidence-drive.sh lock and exit paths", SLOW, () => {
   ] as const)(
     "docker. %s to the driver's whole group 100 ms after a hung docker cp started: exits %i, docker cp stopped, lock held until it is gone",
     async (signal, status) => {
-      const r = await runWithRunner(
+      const r = await runInWindow(
         "docker",
         { group: signal, afterMs: 100 },
         { MYCO_R1_DRIVE_KILL_GRACE_S: "10" },
