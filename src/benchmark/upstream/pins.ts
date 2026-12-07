@@ -205,7 +205,7 @@ export const MYCO_FLEET = {
   image: "src/benchmark/upstream/fleet/Dockerfile",
   files: {
     "src/benchmark/upstream/fleet/Dockerfile":
-      "ccf23028199f72832be1e31490a65889350ae280f4c3097a6771750d08b5c53b",
+      "23906fa8fb363b683b42c03add0dbeb27c7093d7ca7d51519a2fb72ee821dcec",
     "src/benchmark/upstream/fleet/start.sh":
       "34118797ba24b2b04b60a716514f461a7c20ce1cb1bda800304d13c9e4bc514d",
     "src/benchmark/upstream/fleet/registrymodifications.xcu":

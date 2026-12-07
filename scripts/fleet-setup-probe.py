@@ -30,7 +30,8 @@ MYCO = Path(__file__).resolve().parents[1]
 FLEET = MYCO / "src/benchmark/upstream/fleet"
 SAMPLE = MYCO / "docs/benchmark/upstream/r1-parity-sample.json"
 OPEN_TIMEOUT_S = 300
-PROBE_FILES = ("myco_probe_1172.xlsx", "myco_probe_1172.docx", "myco_probe_1172.pptx")
+# Distinct stems: the server also matches a window title on the name without its extension.
+PROBE_FILES = ("myco_probe_calc.xlsx", "myco_probe_writer.docx", "myco_probe_impress.pptx")
 
 
 def utc_now():
@@ -106,6 +107,7 @@ def part_b(make_env, osworld_parity, osworld, cache_root, report):
         try:
             entry["runtimeImageDigest"] = getattr(env.provider, "image_digest", None)
             cache = os.path.join(cache_root, task["taskId"])
+            os.makedirs(cache, exist_ok=True)  # as DesktopEnv._set_task_info does before setup
             env.setup_controller.reset_cache_dir(cache)
             entry["ok"] = env.setup_controller.setup(config["config"], False) is True
             opened = [c["parameters"]["path"] for c in config["config"] if c["type"] == "open"]

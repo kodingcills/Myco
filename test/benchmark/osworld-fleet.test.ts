@@ -246,8 +246,9 @@ describe("fleet image definition: the a11y stack and OSWorld's action interface 
 
   it("#1172: open_file's xdg-open is installed and opens each office format in its LibreOffice app", () => {
     // OSWorld's server runs `xdg-open <path>`; with no desktop session xdg-mime types the file
-    // with `file --mime-type` and reads the default app from /etc/xdg/mimeapps.list.
-    for (const pkg of ["xdg-utils", "file"]) expect(APT.has(pkg), pkg).toBe(true);
+    // with `mimetype` (libfile-mimeinfo-perl; `file` types python-docx/python-pptx output as
+    // application/octet-stream) and reads the default app from /etc/xdg/mimeapps.list.
+    for (const pkg of ["xdg-utils", "libfile-mimeinfo-perl"]) expect(APT.has(pkg), pkg).toBe(true);
     const stage = DOCKERFILE.slice(DOCKERFILE.lastIndexOf("\nFROM "));
     const run = stage.match(/^RUN printf '%s\\n' '\[Default Applications\]'([\s\S]*?)\n(?!\s)/m);
     expect(run, "the RUN that writes the MIME defaults").not.toBeNull();
