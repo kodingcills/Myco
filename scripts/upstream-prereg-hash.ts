@@ -8,7 +8,11 @@
  */
 import { readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
-import { PARITY_SAMPLE_PATH, preregSha256 } from "../src/benchmark/upstream/prereg.ts";
+import {
+  PARITY_SAMPLE_PATH,
+  PARITY_SAMPLE_PATH_V2,
+  preregSha256,
+} from "../src/benchmark/upstream/prereg.ts";
 
 const root = resolve(import.meta.dirname, "..");
 const read = (rel: string) => JSON.parse(readFileSync(join(root, rel), "utf8"));
@@ -24,4 +28,8 @@ process.stdout.write(
 process.stdout.write(
   `prereg-v4 ${preregSha256(read("docs/benchmark/upstream/r1-public-prereg-v4.json"))}\n`,
 );
+process.stdout.write(
+  `prereg-v5 ${preregSha256(read("docs/benchmark/upstream/r1-public-prereg-v5.json"))}\n`,
+);
 process.stdout.write(`parity-sample ${preregSha256(read(PARITY_SAMPLE_PATH))}\n`);
+process.stdout.write(`parity-sample-v2 ${preregSha256(read(PARITY_SAMPLE_PATH_V2))}\n`);

@@ -5,7 +5,7 @@ Part A, one fresh myco-fleet desktop: upload a small .xlsx, .docx and .pptx (mad
 openpyxl, python-docx and python-pptx from OSWorld's requirements), POST /setup/open_file for each
 and record the HTTP status and the `wmctrl -l` line whose title contains the file name.
 
-Part B: for each task in docs/benchmark/upstream/r1-parity-sample.json, a fresh desktop runs only
+Part B: for each task in docs/benchmark/upstream/r1-parity-sample-v2.json, a fresh desktop runs only
 the task's setup steps through OSWorld's own SetupController (task file checked against the
 sample's SHA-256 and pinned by hf_asset_pin, as the parity harness does). No agent step, no
 evaluation, no model.
@@ -28,7 +28,7 @@ import time
 
 MYCO = Path(__file__).resolve().parents[1]
 FLEET = MYCO / "src/benchmark/upstream/fleet"
-SAMPLE = MYCO / "docs/benchmark/upstream/r1-parity-sample.json"
+SAMPLE = MYCO / "docs/benchmark/upstream/r1-parity-sample-v2.json"
 OPEN_TIMEOUT_S = 300
 # Distinct stems: the server also matches a window title on the name without its extension.
 PROBE_FILES = ("myco_probe_calc.xlsx", "myco_probe_writer.docx", "myco_probe_impress.pptx")

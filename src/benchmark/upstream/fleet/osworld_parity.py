@@ -1,7 +1,8 @@
 """Parity harness: score scripted action sequences with upstream DesktopEnv.evaluate() (#741).
 
 Lead ruling 14:05Z: before any live run, a pre-declared small sample of OSWorld LibreOffice
-tasks (docs/benchmark/upstream/r1-parity-sample.json) must score the same on the Myco fleet as
+tasks (docs/benchmark/upstream/r1-parity-sample-v2.json from pre-registration v5; the first
+sample, r1-parity-sample.json, is parity attempt 4's record) must score the same on the Myco fleet as
 on OSWorld's reference environment, with the same scripted known-good and known-bad action
 sequences on both, graded by the upstream evaluator, recorded per task. No model is involved.
 
@@ -323,7 +324,10 @@ def main(argv=None, make_env_for=real_env_factory, version_of=qemu_version, repo
     stand-in repository); the command line has no way to name a mode or a pre-registration."""
     p = argparse.ArgumentParser(description=__doc__.split("\n", 1)[0])
     p.add_argument("--osworld", required=True)
-    p.add_argument("--sample", default=os.path.join(REPO_ROOT, "docs/benchmark/upstream/r1-parity-sample.json"))
+    # The sample the current pre-registration (v5) pins: v2, lead ruling 2026-12-07. The first
+    # sample stays as parity attempt 4's record; records carry the sample's hash and
+    # assessParity refuses a record from any other sample (RECORD_OTHER_SAMPLE).
+    p.add_argument("--sample", default=os.path.join(REPO_ROOT, "docs/benchmark/upstream/r1-parity-sample-v2.json"))
     p.add_argument("--env", required=True, choices=sorted(PROVIDERS))
     p.add_argument("--host-label", required=True)
     p.add_argument("--out", required=True)

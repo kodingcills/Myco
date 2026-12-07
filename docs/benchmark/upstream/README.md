@@ -22,7 +22,8 @@ VCL plugin) and pyautogui/python-xlib, driven by OSWorld's own `DesktopEnv` thro
 `myco-fleet` provider (`myco_fleet_provider.py`), the same in every arm. OSWorld's task configs,
 setup steps, controller and evaluator are unchanged. OSWorld's own VM image is only the
 **parity reference** (OSWorld's `Ubuntu-arm.zip` in UTM, a stated deviation from its VMware
-reference): a pre-declared sample ([`r1-parity-sample.json`](r1-parity-sample.json)) must score
+reference): a pre-declared sample ([`r1-parity-sample-v2.json`](r1-parity-sample-v2.json) from
+pre-registration v5; [`r1-parity-sample.json`](r1-parity-sample.json) before it) must score
 the same on both before any live run (`osworld_parity.py`, `src/benchmark/upstream/parity.ts`).
 Nothing in this repository builds, pulls or starts the image or the VM.
 
@@ -192,3 +193,7 @@ controller serves the getters, and its evaluate path runs the postconfig.
   requirement for the parity reference run. Nothing has been pulled or started.
 - [`r1-parity-sample.json`](r1-parity-sample.json) is the pre-declared parity sample: five
   tasks (calc 2, writer 2, impress 1) with scripted known-good and known-bad sequences.
+  Parity attempt 4 ran on it under pre-registration v4 and it stays unchanged as that record.
+- [`r1-parity-sample-v2.json`](r1-parity-sample-v2.json) is the parity sample pre-registration
+  v5 pins (2026-12-07): the same five tasks, with only task 1334ca3e's two sequences replaced
+  (attempt 4 found the first ones no-ops on both arms) and a dated `amendment` saying why.

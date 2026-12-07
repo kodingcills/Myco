@@ -1,6 +1,6 @@
 #!/bin/bash
-# One measured R1 evidence trial (#1158) under pre-registration v4
-# (docs/benchmark/upstream/r1-public-prereg-v4.json: 32 steps, 100 s per task).
+# One measured R1 evidence trial (#1158) under pre-registration v5
+# (docs/benchmark/upstream/r1-public-prereg-v5.json: 32 steps, 100 s per task, as v4).
 #
 #   bash scripts/r1-evidence-drive.sh OSWORLD_CHECKOUT MYCO_CHECKOUT VENV_PYTHON IMAGE \
 #     TASK_ID ARM RUN_PREFIX RESULTS_ROOT CLAUDE GATE_CMD
