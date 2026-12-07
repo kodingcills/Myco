@@ -47,6 +47,7 @@
     "scripts/r-v1-analysis.ts",
     "scripts/s-v1-freeze.ts",
     "scripts/s-v1-analysis.ts",
-    "scripts/archive-to-drive.ts"
+    "scripts/archive-to-drive.ts",
+    "scripts/r1-stamp-check.ts"
   ]
 }
