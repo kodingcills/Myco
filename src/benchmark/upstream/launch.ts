@@ -16,7 +16,7 @@
  *
  * Before anything starts, the launcher refuses any model but the pre-registered R1 model
  * (`R1_MODEL`, #1094) and, for an evidence (non-plumbing) launch, any budget but the final cap
- * pre-registered in `R1_CURRENT_PREREG` (v4, #1148: `R1_FINAL_BUDGET`, 32 steps and a 100 s task
+ * pre-registered in `R1_CURRENT_PREREG` (v5, the v4 cap, #1148: `R1_FINAL_BUDGET`, 32 steps and a 100 s task
  * clock; codes `MAX_STEPS_NOT_PREREGISTERED`, `TASK_TIMEOUT_NOT_PREREGISTERED`), then:
  *  - reads the OSWorld checkout's commit and hashes every pinned harness file in it (the
  *    patched runner, `lib_run_single.py` with the task loop, the provider registry and the

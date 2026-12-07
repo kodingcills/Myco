@@ -21,6 +21,7 @@ import {
   type ParityAssessment,
   type ParityRecord,
   type ParitySample,
+  paritySampleProblems,
 } from "../../src/benchmark/upstream/parity.ts";
 import { MYCO_FLEET, OSWORLD_HARNESS, OSWORLD_PIN } from "../../src/benchmark/upstream/pins.ts";
 import {
@@ -35,9 +36,12 @@ import {
   LEAD_RULINGS_954,
   PARITY_REFERENCE_HYPERVISOR,
   PARITY_REFERENCE_HYPERVISOR_V4,
+  PARITY_SAMPLE_PATH,
+  PARITY_SAMPLE_PATH_V2,
   type PublicR1Context,
   type PublicR1Prereg,
   type PublicR1Row,
+  paritySamplePathFor,
   preregProblems,
   preregSha256,
   R1_ARMS,
@@ -89,10 +93,12 @@ const parityStamp = (provider: "myco-fleet" | "utm-reference") => ({
 function parityRecords(
   over: Partial<ParityRecord> = {},
   mode: "utm" | "qemu" = "utm",
+  sample: ParitySample = SAMPLE,
 ): ParityRecord[] {
   const out: ParityRecord[] = [];
+  const sampleSha256 = preregSha256(sample);
   for (const env of ["fleet", "reference"] as const)
-    for (const t of SAMPLE.tasks)
+    for (const t of sample.tasks)
       for (const sequence of ["known-good", "known-bad"] as const)
         out.push({
           label: "LIVE-SCRIPTED",
@@ -102,7 +108,7 @@ function parityRecords(
           sequence,
           score: sequence === "known-good" ? 1 : 0,
           graderVersion: OSWORLD_EVALUATE_GRADER,
-          sampleSha256: SAMPLE_SHA,
+          sampleSha256,
           hostLabel: "synthetic-host",
           recordingUpdate: "off",
           stamp: parityStamp(env === "fleet" ? "myco-fleet" : "utm-reference"),
@@ -122,8 +128,12 @@ function parityRecords(
         });
   return out;
 }
-/** The current pre-registration (v4: the reference runs in plain QEMU). */
+/** The current pre-registration (v5: the reference runs in plain QEMU; the second parity sample). */
 const CURRENT = JSON.parse(readFileSync(join(ROOT, R1_CURRENT_PREREG), "utf8")) as Prereg;
+/** The parity sample the current pre-registration pins (v5: r1-parity-sample-v2.json). */
+const CURRENT_SAMPLE = JSON.parse(
+  readFileSync(join(ROOT, (CURRENT.parity as { sample: string }).sample), "utf8"),
+) as ParitySample;
 /**
  * A passing assessment for `ruled()`, which is built from the first pre-registration (UTM): the
  * assessment is made under that record, so its mode is UTM (#1164 round 3, B1-a).
@@ -814,8 +824,10 @@ describe("the public-R1 analysis refuses 'shown' while anything is pending", () 
         parity,
         committedPreregHashes: new Set([preregSha256(frozen)]),
       }).reasons;
-    const qemuRecords = parityRecords({}, "qemu");
-    const utmRecords = parityRecords({}, "utm");
+    // The gate checks the assessment's sample against the record's: the current one's (v5: v2).
+    const SAMPLE = CURRENT_SAMPLE;
+    const qemuRecords = parityRecords({}, "qemu", SAMPLE);
+    const utmRecords = parityRecords({}, "utm", SAMPLE);
     // A correct QEMU assessment under the current pre-registration passes the parity check.
     const qemu = assessParity(SAMPLE, SUBSET, qemuRecords, CURRENT);
     expect(qemu).toMatchObject({ passed: true, reasons: [], referenceMode: "qemu" });
@@ -865,8 +877,11 @@ describe("the public-R1 analysis refuses 'shown' while anything is pending", () 
         parity,
         committedPreregHashes: new Set([preregSha256(frozen)]),
       });
+    // The gate checks the assessment's sample against the record's: the current one's (v5: v2).
+    const SAMPLE = CURRENT_SAMPLE;
     // Plain JSON, as a records file would hold it.
-    const honest = (): ParityRecord[] => JSON.parse(JSON.stringify(parityRecords({}, "qemu")));
+    const honest = (): ParityRecord[] =>
+      JSON.parse(JSON.stringify(parityRecords({}, "qemu", SAMPLE)));
     const refIdx = honest().flatMap((r, i) => (r.env === "reference" ? [i] : []));
     expect(refIdx).toHaveLength(10);
     const lastIdx = refIdx.at(-1) as number;
@@ -946,7 +961,10 @@ describe("the public-R1 analysis refuses 'shown' while anything is pending", () 
         parity,
         committedPreregHashes: new Set([preregSha256(frozen)]),
       });
-    const honest = (): ParityRecord[] => JSON.parse(JSON.stringify(parityRecords({}, "qemu")));
+    // The gate checks the assessment's sample against the record's: the current one's (v5: v2).
+    const SAMPLE = CURRENT_SAMPLE;
+    const honest = (): ParityRecord[] =>
+      JSON.parse(JSON.stringify(parityRecords({}, "qemu", SAMPLE)));
     const refIdx = honest().flatMap((r, i) => (r.env === "reference" ? [i] : []));
     const lastIdx = refIdx.at(-1) as number;
     const firstRef = refIdx[0] as number;
@@ -1945,7 +1963,8 @@ describe("#1148: r1-public-prereg-v4.json", () => {
     expect(preregProblems(v4, SUBSET.size, SAMPLE_SHA)).toEqual([]);
     expect(v4.version).toBe(4);
     expect(v4.supersedes).toEqual({ path: v3Path, canonicalSha256: preregSha256(v3) });
-    expect(R1_CURRENT_PREREG).toBe(v4Path);
+    // v5 (lead ruling 2026-12-07) is now current; see the r1-public-prereg-v5.json tests.
+    expect(R1_CURRENT_PREREG).not.toBe(v4Path);
     expect(v4.amendment).toMatchObject({ date: "2026-12-06", issue: "#1148" });
     expect((v4.amendment as { changes: string[] }).changes.map((c) => c.split(":")[0])).toEqual([
       "agentRunner.taskSetup.failure",
@@ -2212,6 +2231,306 @@ describe("#1148: r1-public-prereg-v4.json", () => {
     );
     expect(printed).toContain(`prereg-v4 ${preregSha256(v4)}\n`);
     expect(printed).toContain(`prereg-v3 ${preregSha256(v3)}\n`);
+  });
+});
+
+describe("r1-public-prereg-v5.json and r1-parity-sample-v2.json (lead ruling 2026-12-07, option 1)", () => {
+  const dir = "docs/benchmark/upstream";
+  const v4Path = `${dir}/r1-public-prereg-v4.json`;
+  const v5Path = `${dir}/r1-public-prereg-v5.json`;
+  const sampleV1Path = `${dir}/r1-parity-sample.json`;
+  const sampleV2Path = `${dir}/r1-parity-sample-v2.json`;
+  const readJson = (rel: string) => JSON.parse(readFileSync(join(ROOT, rel), "utf8"));
+  const v4 = readJson(v4Path) as Prereg;
+  const v5 = readJson(v5Path) as Prereg;
+  const sampleV1 = readJson(sampleV1Path) as ParitySample;
+  const sampleV2 = readJson(sampleV2Path) as ParitySample;
+  const V1_SHA = "b1329c467cf3a07f1e12ff7ece5cb6e76ad0d57a4441b56cc9e51a3ece692e35";
+  const V2_SHA = preregSha256(sampleV2);
+  const TASK = "1334ca3e-f9e3-4db8-9ca7-b4c653be7d17";
+  const bytesSha = (rel: string) =>
+    createHash("sha256")
+      .update(readFileSync(join(ROOT, rel)))
+      .digest("hex");
+  const KNOWN_GOOD = [
+    {
+      action_type: "tool_use",
+      command:
+        "w, h = pyautogui.size(); pyautogui.moveTo(w // 2, h // 2); time.sleep(0.5); pyautogui.keyDown('ctrl'); time.sleep(0.2); pyautogui.scroll(-1); time.sleep(0.5); pyautogui.scroll(-1); time.sleep(0.5); pyautogui.scroll(-1); time.sleep(0.5); pyautogui.keyUp('ctrl'); time.sleep(1.0)",
+    },
+    { action_type: "DONE" },
+  ];
+  const KNOWN_BAD = [
+    {
+      action_type: "tool_use",
+      command:
+        "w, h = pyautogui.size(); pyautogui.moveTo(w // 2, h // 2); time.sleep(0.5); pyautogui.keyDown('ctrl'); time.sleep(0.2); pyautogui.scroll(1); time.sleep(0.5); pyautogui.keyUp('ctrl'); time.sleep(1.0)",
+    },
+    { action_type: "DONE" },
+  ];
+
+  it("keeps v4 and the first parity sample byte-identical (parity attempt 4 ran on them)", () => {
+    expect(bytesSha(v4Path)).toBe(
+      "17d9e3cf9e32d9407e0cb71410c7242ae0007a2e29976ed81fe292358bedd0b7",
+    );
+    expect(preregSha256(v4)).toBe(
+      "6c0574615b6f9dbce40b8e3bb1a28d00df226219668cc536279d802afcc89a7d",
+    );
+    expect(bytesSha(sampleV1Path)).toBe(
+      "bbd7a9cbaee584da7237624942b23944430ad472fdae431a5bc692529e63901c",
+    );
+    expect(preregSha256(sampleV1)).toBe(V1_SHA);
+    expect((v4.parity as Obj).sampleSha256).toBe(V1_SHA);
+    expect((v4.parity as Obj).sample).toBe(sampleV1Path);
+  });
+
+  it("sample v2 differs from v1 only in 1334ca3e's two sequences (the ruled Ctrl+scroll ones) and a dated amendment; the task list is unchanged", () => {
+    const { amendment, ...rest } = sampleV2 as ParitySample & { amendment: Obj };
+    const restored = {
+      ...rest,
+      tasks: rest.tasks.map((t) =>
+        t.taskId === TASK
+          ? {
+              ...t,
+              knownGood: sampleV1.tasks[0]?.knownGood,
+              knownBad: sampleV1.tasks[0]?.knownBad,
+            }
+          : t,
+      ),
+    };
+    expect(restored).toEqual(sampleV1);
+    // Same key order as v1, with the amendment after schema.
+    expect(Object.keys(sampleV2)).toEqual([
+      "schema",
+      "amendment",
+      ...Object.keys(sampleV1).filter((k) => k !== "schema"),
+    ]);
+    expect(sampleV2.tasks.map((t) => t.taskId)).toEqual(sampleV1.tasks.map((t) => t.taskId));
+    const task = sampleV2.tasks.find((t) => t.taskId === TASK);
+    expect(task?.knownGood).toEqual(KNOWN_GOOD);
+    expect(task?.knownBad).toEqual(KNOWN_BAD);
+    expect(task?.knownGood).not.toEqual(sampleV1.tasks[0]?.knownGood);
+    expect(task?.knownBad).not.toEqual(sampleV1.tasks[0]?.knownBad);
+    expect(paritySampleProblems(sampleV2, SUBSET)).toEqual([]);
+    expect(V2_SHA).not.toBe(V1_SHA);
+
+    expect(amendment.date).toBe("2026-12-07");
+    expect(amendment.supersedes).toEqual({ path: sampleV1Path, canonicalSha256: V1_SHA });
+    const reason = amendment.reason as string;
+    for (const phrase of [
+      "Parity attempt 4 ran under pre-registration v4",
+      `TASK_SEQUENCE_INVALID:${TASK}`,
+      "the other four tasks were MATCH",
+      "needs the saved sheet's zoom below 260",
+      "was a no-op on both the fleet and the reference",
+      "kept as attempt 4's record",
+      "the first sample stays byte-identical",
+    ])
+      expect(reason, phrase).toContain(phrase);
+    const changes = amendment.changes as string[];
+    expect(changes.map((c) => c.split(":")[0])).toEqual([
+      `tasks[${TASK}].knownGood`,
+      `tasks[${TASK}].knownBad`,
+      "Nothing else changes",
+    ]);
+    expect(changes[2]).toContain(
+      "This version changes only task 1334ca3e's two sequences, not which tasks are in the sample.",
+    );
+  });
+
+  it("v5 supersedes v4 and differs from it only in version, supersedes, amendment, one appended ruling, parity.sample, parity.sampleSha256, parity.status and the parity-reference-run pending item", () => {
+    expect(R1_CURRENT_PREREG).toBe(v5Path);
+    expect(v5.version).toBe(5);
+    expect(v5.supersedes).toEqual({ path: v4Path, canonicalSha256: preregSha256(v4) });
+    expect(preregProblems(v5, SUBSET.size, V2_SHA)).toEqual([]);
+    const v5Parity = v5.parity as Obj;
+    const v4Parity = v4.parity as Obj;
+    expect(v5Parity.sample).toBe(sampleV2Path);
+    expect(v5Parity.sample).toBe(PARITY_SAMPLE_PATH_V2);
+    expect(v5Parity.sampleSha256).toBe(V2_SHA);
+    expect(v5Parity.sampleSha256).toBe(
+      "5cad5ed84b21e588a16ab40a27ce7f15b69b7bd4a100b3d15dc65ad5f65ff994",
+    );
+    expect(v5Parity.taskIds).toEqual(sampleV2.tasks.map((t) => t.taskId));
+
+    const amendment = v5.amendment as { date: string; reason: string; changes: string[] };
+    expect(Object.keys(amendment)).toEqual(["date", "reason", "changes"]);
+    expect(amendment.date).toBe("2026-12-07");
+    for (const phrase of [
+      "Parity data exists under v4",
+      "so this change is a new file and v4 stays as it is",
+      `TASK_SEQUENCE_INVALID:${TASK}`,
+      sampleV2Path,
+      "No R1 run data exists under v4 or v5.",
+    ])
+      expect(amendment.reason, phrase).toContain(phrase);
+    expect(amendment.changes.map((c) => c.split(":")[0])).toEqual([
+      "parity.sample and parity.sampleSha256",
+      "parity.status",
+      "rulings",
+      "leadRulingPending",
+    ]);
+
+    const v4Rulings = v4.rulings as Obj[];
+    const v5Rulings = v5.rulings as Obj[];
+    expect(v5Rulings.slice(0, v4Rulings.length)).toEqual(v4Rulings);
+    expect(v5Rulings).toHaveLength(v4Rulings.length + 1);
+    expect(v5Rulings.at(-1)).toEqual({
+      at: "2026-12-07",
+      ref: expect.stringMatching(/^Lead ruling 2026-12-07 \(option 1\)/),
+      summary: expect.stringMatching(
+        /first parity sample stays unchanged as attempt 4's record[\s\S]*Ctrl\+scroll down three times over the grid[\s\S]*Ctrl\+scroll up once[\s\S]*v4 stays byte-identical/,
+      ),
+    });
+
+    const status = v5Parity.status as string;
+    for (const phrase of [
+      "Not run under v5.",
+      "Parity attempt 4 ran under v4",
+      V1_SHA,
+      "All ten fleet scores equalled the reference scores.",
+      `passed: false with TASK_SEQUENCE_INVALID:${TASK} and the other four tasks MATCH`,
+      "That result is kept as attempt 4's record.",
+      "RECORD_OTHER_SAMPLE",
+      "needs records made with the v2 sample for all five tasks, both sequences, on both arms",
+    ])
+      expect(status, phrase).toContain(phrase);
+
+    expect(v5.leadRulingPending.map((p) => p.split(":")[0])).toEqual(["parity-reference-run"]);
+    const pending = v5.leadRulingPending[0] as string;
+    for (const phrase of [
+      "has happened under v4 (parity attempt 4",
+      "what remains is a parity pass with the v2 sample",
+      "blocks every live evidence run",
+      "PARITY_NOT_PASSED",
+    ])
+      expect(pending, phrase).toContain(phrase);
+    expect(pending).not.toContain("has not happened");
+
+    // Everything else is v4's, byte for byte in canonical form.
+    expect({
+      ...v5,
+      version: v4.version,
+      supersedes: v4.supersedes,
+      amendment: v4.amendment,
+      rulings: v4.rulings,
+      leadRulingPending: v4.leadRulingPending,
+      parity: {
+        ...v5Parity,
+        sample: v4Parity.sample,
+        sampleSha256: v4Parity.sampleSha256,
+        status: v4Parity.status,
+      },
+    }).toEqual(v4);
+    expect(Object.keys(v5)).toEqual(Object.keys(v4));
+  });
+
+  it("each record version names its own sample: the first record and v1 to v4 the first, v5 on the second; the other sample or its hash is refused", () => {
+    expect(paritySamplePathFor(undefined)).toBe(PARITY_SAMPLE_PATH);
+    for (const v of [1, 2, 3, 4]) expect(paritySamplePathFor(v)).toBe(PARITY_SAMPLE_PATH);
+    for (const v of [5, 6]) expect(paritySamplePathFor(v)).toBe(PARITY_SAMPLE_PATH_V2);
+    for (const v of ["5", null, 4.5, 0, -1, [5], true])
+      expect(paritySamplePathFor(v), JSON.stringify(v)).toBeNull();
+    // v4 still checks clean against the first sample; v5 against the second.
+    expect(preregProblems(v4, SUBSET.size, V1_SHA)).toEqual([]);
+    expect(preregProblems(v5, SUBSET.size, V2_SHA)).toEqual([]);
+    // The mutant: v5 still pinning the first sample's hash.
+    const v1Hash = { ...v5, parity: { ...(v5.parity as Obj), sampleSha256: V1_SHA } } as Prereg;
+    expect(preregProblems(v1Hash, SUBSET.size, V2_SHA)).toEqual(["PARITY_SAMPLE_MISMATCH"]);
+    // v5 naming the first sample's path, or v4 the second's, is refused.
+    const v1Path = { ...v5, parity: { ...(v5.parity as Obj), sample: sampleV1Path } } as Prereg;
+    expect(preregProblems(v1Path, SUBSET.size, V2_SHA)).toEqual(["PARITY_MISSING"]);
+    const v4OnV2 = {
+      ...v4,
+      parity: { ...(v4.parity as Obj), sample: sampleV2Path, sampleSha256: V2_SHA },
+    } as Prereg;
+    expect(preregProblems(v4OnV2, SUBSET.size, V2_SHA)).toEqual(["PARITY_MISSING"]);
+    // An assessment of the first sample does not satisfy v5.
+    expect(preregProblems(v5, SUBSET.size, V1_SHA)).toEqual(["PARITY_SAMPLE_MISMATCH"]);
+  });
+
+  it("under the v2 sample assessParity accepts only v2 records: attempt 4's v1 records are refused, alone or mixed in, and a v1 assessment never passes the v5 gate", () => {
+    const v2Records = parityRecords({}, "qemu", sampleV2);
+    const v1Records = parityRecords({}, "qemu", sampleV1);
+    expect(assessParity(sampleV2, SUBSET, v2Records, v5)).toMatchObject({
+      passed: true,
+      reasons: [],
+      sampleSha256: V2_SHA,
+      referenceMode: "qemu",
+    });
+    // Every v1 record is refused under v2 (scores alone would match).
+    const allV1 = assessParity(sampleV2, SUBSET, v1Records, v5);
+    expect(allV1.passed).toBe(false);
+    expect(allV1.reasons).toEqual(
+      v1Records.map((r) => `RECORD_OTHER_SAMPLE:${r.env}:${r.taskId}:${r.sequence}`),
+    );
+    // Rerunning only 1334ca3e under v2 and keeping attempt 4's records for the other four tasks
+    // is refused: each of those 16 records names the v1 sample.
+    const mixed = [
+      ...v2Records.filter((r) => r.taskId === TASK),
+      ...v1Records.filter((r) => r.taskId !== TASK),
+    ];
+    const mixedResult = assessParity(sampleV2, SUBSET, mixed, v5);
+    expect(mixedResult.passed).toBe(false);
+    expect(mixedResult.reasons).toHaveLength(16);
+    expect(mixedResult.reasons.every((r) => r.startsWith("RECORD_OTHER_SAMPLE:"))).toBe(true);
+    expect(mixedResult.reasons.some((r) => r.includes(TASK))).toBe(false);
+    // One v1 record among v2 records is enough to refuse.
+    const oneV1 = v2Records.map((r, i) => (i === 0 ? { ...r, sampleSha256: V1_SHA } : r));
+    expect(assessParity(sampleV2, SUBSET, oneV1, v5).reasons).toEqual([
+      `RECORD_OTHER_SAMPLE:fleet:${TASK}:known-good`,
+    ]);
+    // A passing assessment of the first sample (as if attempt 4 had passed) does not open v5.
+    const frozen = {
+      ...v5,
+      status: "frozen",
+      leadRulingPending: [],
+      harness: {
+        ...(v5.harness as Obj),
+        provider: { ...((v5.harness as Obj).provider as Obj), imageDigest: REGISTERED_DIGEST },
+      },
+    } as Prereg;
+    const gate = (parity: ParityAssessment) =>
+      analyzePublicR1(frozen, SUBSET, allRows(), {
+        parity,
+        committedPreregHashes: new Set([preregSha256(frozen)]),
+      });
+    const v1Pass = assessParity(sampleV1, SUBSET, v1Records, v5);
+    expect(v1Pass).toMatchObject({ passed: true, sampleSha256: V1_SHA });
+    expect(gate(v1Pass)).toMatchObject({
+      verdict: "refused",
+      reasons: ["PREREG_INVALID:PARITY_SAMPLE_MISMATCH", "PARITY_NOT_PASSED"],
+    });
+    expect(gate(assessParity(sampleV2, SUBSET, v2Records, v5))).toMatchObject({
+      verdict: "shown",
+      reasons: [],
+    });
+  });
+
+  it("the harness, the setup probe and the docs point at the v2 sample; gate-hook.md records v5 and its hash; the hash script prints both samples and v5", () => {
+    const parityPy = readFileSync(
+      join(ROOT, "src/benchmark/upstream/fleet/osworld_parity.py"),
+      "utf8",
+    );
+    expect(parityPy).toContain(
+      'p.add_argument("--sample", default=os.path.join(REPO_ROOT, "docs/benchmark/upstream/r1-parity-sample-v2.json"))',
+    );
+    const probe = readFileSync(join(ROOT, "scripts/fleet-setup-probe.py"), "utf8");
+    expect(probe).toContain('SAMPLE = MYCO / "docs/benchmark/upstream/r1-parity-sample-v2.json"');
+    const gateHook = readFileSync(join(ROOT, `${dir}/gate-hook.md`), "utf8");
+    expect(gateHook).toContain(`[${v5Path}](r1-public-prereg-v5.json)`);
+    expect(gateHook).toContain(`\`${preregSha256(v5)}\``);
+    expect(gateHook).toContain(`\`${V2_SHA}\``);
+    expect(gateHook).toContain(`\`${V1_SHA}\``);
+    const printed = execFileSync(
+      join(ROOT, "node_modules/.bin/tsx"),
+      [join(ROOT, "scripts/upstream-prereg-hash.ts")],
+      { cwd: ROOT, encoding: "utf8", timeout: 30_000 },
+    );
+    expect(printed).toContain(`prereg-v4 ${preregSha256(v4)}\n`);
+    expect(printed).toContain(`prereg-v5 ${preregSha256(v5)}\n`);
+    expect(printed).toContain(`parity-sample ${V1_SHA}\n`);
+    expect(printed).toContain(`parity-sample-v2 ${V2_SHA}\n`);
   });
 });
 

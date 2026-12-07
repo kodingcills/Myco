@@ -795,6 +795,15 @@ run_mutant P3-v2-refused-done-still-no-op "$J2" "which becomes upstream's own WA
 run_mutant P4-v2-only-self-check-handle "$J2" 'Two arms get a call to the same desktop_env/server as env.controller.' 'Only the self-check arm gets a controller handle.' "$TP2" 'r1-public-prereg-v2' 'not to contain'
 run_mutant P5-v2-other-field-changed "$J2" '"trialsPerTask": 1' '"trialsPerTask": 2' "$TP2" 'r1-public-prereg-v2' 'expected .* to be .cc4358f5'
 
+echo "Pre-registration v5 and parity sample v2 (lead ruling 2026-12-07, option 1)"
+J5=docs/benchmark/upstream/r1-public-prereg-v5.json
+S2=docs/benchmark/upstream/r1-parity-sample-v2.json
+N5='r1-public-prereg-v5.json and r1-parity-sample-v2.json'
+run_mutant P6-v5-still-v1-sample-hash "$J5" '"sampleSha256": "5cad5ed84b21e588a16ab40a27ce7f15b69b7bd4a100b3d15dc65ad5f65ff994"' '"sampleSha256": "b1329c467cf3a07f1e12ff7ece5cb6e76ad0d57a4441b56cc9e51a3ece692e35"' "$TP2" "$N5" 'PARITY_SAMPLE_MISMATCH'
+run_mutant P7-v5-still-v1-sample-path "$J5" '"sample": "docs/benchmark/upstream/r1-parity-sample-v2.json"' '"sample": "docs/benchmark/upstream/r1-parity-sample.json"' "$TP2" "$N5" 'PARITY_MISSING'
+run_mutant P8-sample-v2-other-task-changed "$S2" "pyautogui.hotkey('ctrl', 'home'); time.sleep(0.5); pyautogui.hotkey('ctrl', 'e')" "pyautogui.hotkey('ctrl', 'home'); time.sleep(0.5); pyautogui.hotkey('ctrl', 'l')" "$TP2" "$N5" 'toEqual'
+run_mutant P9-assess-other-sample-unchecked src/benchmark/upstream/parity.ts 'if (r.sampleSha256 !== sampleSha256)' 'if (false)' "$TP2" "$N5" 'RECORD_OTHER_SAMPLE'
+
 if ! git diff --quiet -- src/benchmark/upstream benchmark/upstream src/gate-hooks src/gate docs/benchmark/upstream test/benchmark scripts/r1-launch.ts scripts/r1-runner-bound.mjs scripts/osworld-plumbing.ts; then
   echo "FILES LEFT MODIFIED"
   survived=1
