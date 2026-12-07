@@ -900,9 +900,21 @@ by the hook (which itself still does no file access):
     the run itself remains). `assessParity` takes the pre-registration, never a mode, and
     records the mode it assessed under; `analyzePublicR1` refuses an assessment made under any
     other mode than its own record's (`PARITY_REFERENCE_MODE_MISMATCH`, `PARITY_NOT_PASSED`).
+  - OSWorld's recording updater (lead ruling 2026-12-07 on #1175, option 1):
+    `parity.reference.recordingUpdate` records that the updater is `off` for both parity arms.
+    `osworld_parity.py` passes `recording_update="off"` to every `DesktopEnv`, refuses a run when
+    `OSWORLD_RECORDING_UPDATE` names another mode (`PARITY_RECORDING_UPDATE_MISMATCH`), and writes
+    `recordingUpdate: "off"` in every parity record and run stamp; `assessParity` refuses a
+    record without it or with another value. Amended in place (no parity run data under v4).
+  - Amendment entry for that change (lead must-fix on #1176, 2026-12-07): v4 was merged as
+    frozen in #1156, so the change is not silent. `amendment.changes` gains a dated line,
+    `parity.reference.recordingUpdate (2026-12-07, #1175)`, that states the ruling and that no
+    parity or run data existed under v4 when it was made. The canonical hash below includes
+    `amendment.changes`; it supersedes `a875830d22fa0ebf82f8f0a2b04b10e0c7fd8d8c92f4d9617b1ca2bbd8b0259e`
+    (the round-1 value without this line).
 
   Its canonical SHA-256 is
-  `a6d6fe4dbe2144fe2818b6e3135878754e52cd320f7de6d6291fe9692a791246`.
+  `6c0574615b6f9dbce40b8e3bb1a28d00df226219668cc536279d802afcc89a7d`.
 - `wrap_agent` binds it to this one trial (task id, run id) with the evidence root taken from
   this trial's own gate command: its one `--evidence-root <absolute dir>`, after `{taskId}` and
   `{runId}` are filled in. A gate command without exactly one absolute `--evidence-root`, or
