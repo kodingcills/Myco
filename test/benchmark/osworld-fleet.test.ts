@@ -261,7 +261,8 @@ describe("fleet image definition: the a11y stack and OSWorld's action interface 
       ]),
     );
     expect(entries).toEqual({
-      "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet": "libreoffice-calc.desktop",
+      "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet":
+        "libreoffice-calc.desktop",
       "application/vnd.oasis.opendocument.spreadsheet": "libreoffice-calc.desktop",
       "application/vnd.openxmlformats-officedocument.wordprocessingml.document":
         "libreoffice-writer.desktop",
