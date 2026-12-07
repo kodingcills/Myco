@@ -720,7 +720,7 @@ report["parity"]["recordingEnv"] = {
     "fleetCheck": with_recording_env("check", lambda: run_env("fleet")),
     "fleetEmpty": with_recording_env("", lambda: run_env("fleet")),
     "referenceAuto": with_recording_env("auto", lambda: run_env("reference")),
-    "fleetOff": with_recording_env("off", lambda: [r["recordingUpdate"] for r in run_env("fleet")]),
+    "fleetOff": with_recording_env("off", lambda: [r.get("recordingUpdate") for r in run_env("fleet")]),
 }
 
 
