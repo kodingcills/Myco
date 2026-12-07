@@ -343,6 +343,38 @@ async function secondSignalInGraceEndsOnce(script = WATCHDOG): Promise<boolean> 
   );
 }
 
+/** The ps state of each pid still alive, for a failure message. */
+function psState(pids: number[]): string {
+  const r = spawnSync("ps", ["-o", "pid=,stat=,command=", "-p", pids.join(",")], {
+    encoding: "utf8",
+  });
+  return r.stdout.trim() || "(none alive)";
+}
+
+/**
+ * Waits up to `ms` for `done`. On a timeout it throws with the watchdog's log and the ps state
+ * of the watchdog and the driver, so a case that cannot end fails with its evidence instead of
+ * at vitest's timeout with none (#1166: the group-SIGINT case once timed out on macOS CI).
+ */
+async function endsWithin(
+  done: Promise<number | null>,
+  ms: number,
+  f: Fixture,
+  pids: number[],
+): Promise<number | null> {
+  let timer: NodeJS.Timeout | undefined;
+  const late = new Promise<"late">((r) => {
+    timer = setTimeout(() => r("late"), ms);
+  });
+  const first = await Promise.race([done, late]);
+  clearTimeout(timer);
+  if (first === "late")
+    throw new Error(
+      `the watchdog did not exit within ${ms} ms\n--- ps\n${psState(pids)}\n--- log\n${readLog(f)}`,
+    );
+  return first;
+}
+
 describe("r1-evidence-watchdog.sh session", SLOW, () => {
   it("starts the driver in a new session and group, apart from the watchdog's", async () => {
     expect(await startsInNewSession()).toBe(true);
@@ -436,18 +468,20 @@ describe("r1-evidence-watchdog.sh signalled", SLOW, () => {
 
   it("SIGINT to the watchdog's own group never reaches the driver", async () => {
     // The watchdog leads its own group here, so a group signal is what a terminal would send.
-    const f = fixture({ env: { STUB_SLEEP: "300" } });
+    // A 5 s kill grace: a driver that outlived the watchdog's SIGTERM fails the driver_exit=143
+    // check below within seconds, instead of hiding behind the default 120 s grace (#1166).
+    const f = fixture({ env: { STUB_SLEEP: "300", MYCO_R1_WATCHDOG_KILL_GRACE_S: "5" } });
     const child = spawn("bash", [WATCHDOG, ...f.args], {
       env: f.env,
       stdio: "ignore",
       detached: true,
     });
     running.push(child);
-    const done = new Promise((r) => child.on("close", (code) => r(code)));
+    const done = new Promise<number | null>((r) => child.on("close", (code) => r(code)));
     await waitFor(join(f.stub, "started"));
     const [pid] = ids(f);
     process.kill(-(child.pid as number), "SIGINT");
-    expect(await done).toBe(130);
+    expect(await endsWithin(done, 30_000, f, [child.pid as number, pid as number])).toBe(130);
     const log = readLog(f);
     expect(log).toContain("WATCHDOG SIGNAL INT");
     // The driver was stopped by the watchdog's SIGTERM, not by the group SIGINT.
