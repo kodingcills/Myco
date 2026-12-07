@@ -81,8 +81,10 @@ CODES = (UNPINNED_REVISION, OTHER_REPO, BAD_URL, EMBEDDED_URL, FETCH_UNPINNED)
 
 _URL_TOKEN = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://[^\s\"'<>]+")
 _HF_MENTION = re.compile(r"(?i)huggingface\.co")
-_SEGMENT = re.compile(r"^[A-Za-z0-9._~%+()=,@-]+$")
-_ETAG = re.compile(r'^"[0-9a-f]{40}(?:[0-9a-f]{24})?"$')
+# Both are used only with ``fullmatch``: ``$`` with ``match`` also accepts a final newline
+# (#1170 round 1, B1).
+_SEGMENT = re.compile(r"[A-Za-z0-9._~%+()=,@-]+")
+_ETAG = re.compile(r'"[0-9a-f]{40}(?:[0-9a-f]{24})?"')
 
 
 class HfPinRefused(Exception):
@@ -145,7 +147,7 @@ def _file_path_ok(rest):
     if not rest or "?" in rest or "#" in rest:
         return False
     for s in rest.split("/"):
-        if not _SEGMENT.match(s):
+        if not _SEGMENT.fullmatch(s):
             return False
         decoded = unquote(s)
         if decoded in (".", "..") or any(c in "/\\" or ord(c) < 0x20 or ord(c) == 0x7F for c in decoded):
@@ -237,7 +239,7 @@ def _cache_hop_ok(url, path):
     if not url.startswith(CACHE_PREFIX) or "#" in url:
         return False
     segment, sep, query = url[len(CACHE_PREFIX):].partition("?")
-    if not sep or "/" in segment or not _SEGMENT.match(segment):
+    if not sep or "/" in segment or not _SEGMENT.fullmatch(segment):
         return False
     decoded = unquote(segment)
     if decoded != path or "%" in decoded:
@@ -248,7 +250,7 @@ def _cache_hop_ok(url, path):
         return False
     resolve_path = "/datasets/" + HF_REPO + "/resolve/" + HF_REVISION + "/" + path
     return (len(pairs) == 2 and pairs[0] == (resolve_path, "") and pairs[1][0] == "etag"
-            and bool(_ETAG.match(pairs[1][1])))
+            and bool(_ETAG.fullmatch(pairs[1][1])))
 
 
 def _cdn_hop_ok(url):
@@ -320,6 +322,9 @@ def install_fetch_guard(requests_module=None):
     ``send`` (``resolve_redirects`` calls ``send`` once per hop), so a ``send`` made while
     another is running on the same thread is the next hop of that chain and is judged by
     ``check_hop`` against the previous hop's state; an outermost ``send`` is a first hop.
+    So in-process code running inside a pinned hop (a response hook, an adapter) could send a
+    CDN URL as if it were that hop's redirect; the pinned OSWorld checkout has no such hooks or
+    nested sessions.
     A prepared request without a ``url`` is refused.
     """
     if requests_module is None:

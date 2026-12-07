@@ -443,6 +443,19 @@ describe.runIf(hasPython)("hf_asset_pin.py (fakes only, no network)", () => {
         expect(c[`cache_${name}`], name).toEqual(refusedAfterStart(start));
     });
 
+    it("ETAG-FULLMATCH: refuses an encoded trailing newline (%0A) after the etag and at the end of the repo, revision and file segments (#1170 round 1, B1: `$` with `.match` accepts a final newline)", () => {
+      for (const name of [
+        "queryEtagTrailingNewline",
+        "repoSegmentNewline",
+        "revisionSegmentNewline",
+        "fileSegmentNewline",
+        "fileAndQueryKeyNewline",
+      ]) {
+        expect(chains.cacheMutations, name).toContain(name);
+        expect(c[`cache_${name}`], name).toEqual(refusedAfterStart(start));
+      }
+    });
+
     it("a CDN hop passes only on the recorded host, exactly, and only after a pinned or resolve-cache hop; a resolve-cache or CDN URL is refused as a first hop or from an unpinned start", () => {
       const xetStart = c.recordedCdn?.sent[0] as string;
       for (const name of chains.cdnMutations)

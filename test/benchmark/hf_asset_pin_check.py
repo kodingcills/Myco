@@ -355,6 +355,13 @@ CACHE_MUTATIONS = {
     "queryOtherRevisionKey": REC_LOCATION.replace("%2F" + REV + "%2F", "%2Fmain%2F", 1),
     "queryOtherFileKey": REC_LOCATION.replace("Cells.xlsx=", "Cells_gold.xlsx=", 1),
     "queryBadEtag": REC_LOCATION.replace("%2267778a", "%22zz778a", 1),
+    # #1170 round 1, B1: an encoded trailing newline in each part. (A raw newline never reaches
+    # the guard as such: URL joining strips it, and _unsafe refuses one in any URL it judges.)
+    "queryEtagTrailingNewline": REC_LOCATION + "%0A",
+    "repoSegmentNewline": REC_LOCATION.replace("/ubuntu_osworld_file_cache/", "/ubuntu_osworld_file_cache%0A/", 1),
+    "revisionSegmentNewline": REC_LOCATION.replace("/" + REV + "/", "/" + REV + "%0A/", 1),
+    "fileSegmentNewline": CACHE_BASE + REV + "/" + REC_SEGMENT + "%0A" + REC_QUERY,
+    "fileAndQueryKeyNewline": REC_LOCATION.replace(REC_SEGMENT, REC_SEGMENT + "%0A"),
     "fragment": REC_LOCATION + "#x",
 }
 # Content delivery hops after a pinned hop: only the recorded host, exactly.
