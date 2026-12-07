@@ -15,7 +15,19 @@
  *   it first writes the line `RUNNER_TIMED_OUT` on fd 3, and `spawnRunner` reports the trial as
  *   timed out from that line alone, whatever the runner exited with (OSWorld's handler exits 0
  *   after SIGTERM).
- * - SIGINT, SIGTERM and SIGHUP sent to this process are passed on to the runner's group.
+ * - SIGINT and SIGTERM sent to this process are passed on to the runner's group unchanged.
+ *   SIGHUP and SIGQUIT are passed on as SIGTERM (#1158): the pinned OSWorld runner and the
+ *   agent's `Session` handle only SIGINT and SIGTERM, so a forwarded hangup would kill every
+ *   process of the runner's group at once and `Session.close()` would never stop `claude`,
+ *   which runs in a session of its own. As SIGTERM, the runner shuts down through its own
+ *   handlers and `claude` is stopped through its normal path.
+ * - When MYCO_R1_TRIAL_GROUPS names a file (scripts/r1-evidence-drive.sh sets it to the trial's
+ *   register, #1158 round 3), the runner is started through a /bin/sh shim that, as the leader
+ *   of the new session, appends its own pid (the new group's id) to that file and only then
+ *   execs the command. The group is therefore registered before any code of the runner runs,
+ *   and the driver finds its members even after this process and the launcher have died. A
+ *   shim that cannot register exits 127 without starting the runner; a command the shim cannot
+ *   exec exits 127 (not found) or 126 (not executable).
  *
  * Plain JavaScript and node builtins only, so the operator's node runs it without a loader.
  */
@@ -38,7 +50,13 @@ if (
 )
   process.exit(USAGE_EXIT);
 
-const child = spawn(command, args, { stdio: "inherit", detached: true });
+const REGISTER_SHIM = 'printf "%s\\n" "$$" >> "$MYCO_R1_TRIAL_GROUPS" || exit 127; exec "$@"';
+const child = process.env.MYCO_R1_TRIAL_GROUPS
+  ? spawn("/bin/sh", ["-c", REGISTER_SHIM, "r1-trial-group", command, ...args], {
+      stdio: "inherit",
+      detached: true,
+    })
+  : spawn(command, args, { stdio: "inherit", detached: true });
 let timedOut = false;
 let killTimer;
 
@@ -57,7 +75,10 @@ const boundTimer = setTimeout(() => {
   killTimer = setTimeout(() => signalGroup("SIGKILL"), graceS * 1000);
 }, timeoutS * 1000);
 
-for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"]) process.on(signal, () => signalGroup(signal));
+/** What each signal sent to this process becomes when it is passed on to the runner's group. */
+const FORWARDED = { SIGINT: "SIGINT", SIGTERM: "SIGTERM", SIGHUP: "SIGTERM", SIGQUIT: "SIGTERM" };
+for (const [signal, forwarded] of Object.entries(FORWARDED))
+  process.on(signal, () => signalGroup(forwarded));
 
 child.on("error", () => {
   clearTimeout(boundTimer);
