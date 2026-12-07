@@ -1948,10 +1948,19 @@ describe("#1148: r1-public-prereg-v4.json", () => {
       "leadRulingPending",
       "rulings, gateOracle and leadRulingPending (2026-12-06, #1148)",
       "parity.reference, parity.status, rulings and leadRulingPending (2026-12-06, #1164)",
+      "parity.reference.recordingUpdate (2026-12-07, #1175)",
     ]);
     // #1164 round 3: the 17:10Z in-place amendment has its own change line.
-    expect((v4.amendment as { changes: string[] }).changes.at(-1)).toMatch(
+    expect((v4.amendment as { changes: string[] }).changes.at(-2)).toMatch(
       /^parity\.reference, parity\.status, rulings and leadRulingPending \(2026-12-06, #1164\): the lead ruling of 2026-12-06 17:10Z replaces UTM with plain QEMU with HVF/,
+    );
+    // #1175 (lead must-fix on #1176): the recording-updater amendment is not silent either.
+    const recordingChange = (v4.amendment as { changes: string[] }).changes.at(-1) as string;
+    expect(recordingChange).toMatch(
+      /^parity\.reference\.recordingUpdate \(2026-12-07, #1175\): the lead ruling of 2026-12-07 on #1175 \(option 1\) sets OSWorld's guest recording updater to "off" for both parity arms/,
+    );
+    expect(recordingChange).toMatch(
+      /No parity or run data existed under v4 when this change was made, so v4 is amended in place\.$/,
     );
     const v3Rulings = v3.rulings as Obj[];
     const v4Rulings = v4.rulings as Obj[];
