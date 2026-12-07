@@ -36,13 +36,13 @@ process table, so a group registered after the table was read is never mistaken 
 
 Known limit: a descendant that leaves its group (setsid or setpgid) is followed only through its
 parent, so it escapes when its parent dies before a scan (once a second) has seen it. In the
-real trial tree two places start a new session. The agent's `claude` keeps a live parent on
-SIGINT, SIGTERM, SIGHUP and SIGQUIT, because the bounds pass a hangup or a quit on as SIGTERM
-and the runner's worker stops `claude` through Session's close before it exits. The fleet
-provider's `docker cp` does not: on any of those signals the worker exits without stopping it,
-so a `docker cp` still running when the signal arrives escapes if no scan has seen it yet, and
-the lock can be freed while it runs. A SIGKILL of the runner's processes is not covered either. The register is re-read on every scan, so truncating or
-rewriting it mid-trial loses the trial's identity.
+real trial tree two places start a new session, and neither escapes this way. The agent's
+`claude` keeps a live parent on SIGINT, SIGTERM, SIGHUP and SIGQUIT, because the bounds pass a
+hangup or a quit on as SIGTERM and the runner's worker stops `claude` through Session's close
+before it exits. The fleet provider's `docker cp` registers its new group in the register
+before docker starts (#1166), so a copy still running after its worker died is found as a
+member of a registered group. A SIGKILL of the runner's processes is not covered. The register
+is re-read on every scan, so truncating or rewriting it mid-trial loses the trial's identity.
 """
 
 import os

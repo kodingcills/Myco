@@ -14,6 +14,13 @@
 #   made (OUTPUT_EXISTS) and creates only once it holds the VM lock. A watchdog log that already
 #   exists is refused (exit 3), so a run id is watched once. The driver's stdout and stderr are
 #   appended to the same log; every line the watchdog writes carries the word WATCHDOG.
+# - A driver refusal uses up the run id here too, although the driver itself leaves it free:
+#   after a held lock (END driver_exit=10) or a disk refusal (driver_exit=3), with no
+#   drive-logs/<run id>/ directory, a retry with the same run id is refused with exit 3 because
+#   this log exists. To retry, rename the log aside first (keep it: it records the refusal), for
+#   example to <run id>.watchdog.refused-1.log, or use a new run prefix. The watchdog does not do
+#   this itself, so the noclobber check below stays the one guard that two watchdogs never
+#   share a log.
 # - The driver starts in a new session (python3's os.setsid, then exec, so its pid is its
 #   session and process group id), with stdin from /dev/null. A hangup on the operator's
 #   terminal, or a signal to the watchdog's group, never reaches it. SIGINT and SIGQUIT, which
@@ -28,7 +35,8 @@
 #   - Wall cap, 2400 s from the driver's start. The driver's own bound ends the launch at
 #     1800 s, the runner bound kills its group at most 60 s later, the driver's sweep takes at
 #     most its 60 s grace plus about 11 s, and the stamp check and the RECORD line follow. So the
-#     cap leaves about 9 minutes above the driver's worst case and never pre-empts it; it acts
+#     cap leaves about 8 minutes (2400 - 1931 s) above the driver's worst case and never
+#     pre-empts it; it acts
 #     only on a driver that hangs.
 #   - Disk floor, 2 GiB free on the results root. The driver refuses to start below 10 GiB
 #     (DISK_FLOOR_KIB); the watchdog's floor is lower so a trial that starts above 10 GiB is
@@ -48,6 +56,16 @@
 # - Known limits: SIGKILL to the watchdog cannot be trapped and leaves the driver running
 #   unwatched, with no END line. A SIGKILL to the driver's group kills its trial sweep; the
 #   trial's own processes, in sessions of their own, then hold the lock until they die.
+#   Three signal races, each a window of one shell command (bash runs a trap only between
+#   commands), found by reading and not reproduced (#1166); none can be hit on purpose by a
+#   test, so they are listed here rather than fixed blind:
+#   - a signal between starting the shim and recording driver_pid ($!) ends the watchdog with
+#     END driver_exit=unknown and the driver running unwatched (as the driver's own launch
+#     window);
+#   - a signal in the one command between the EXIT trap starting and its trap '' exits inside
+#     the trap, with no END line;
+#   - a signal between creating the log and installing the traps leaves an empty log and no END
+#     line; no driver has been started then.
 #
 # Exit: the driver's exit code when it exited by itself; 2 usage or missing driver; 3 watchdog
 # log exists; 70 wall cap; 71 disk floor; 129, 130, 131, 143 on SIGHUP, SIGINT, SIGQUIT, SIGTERM;

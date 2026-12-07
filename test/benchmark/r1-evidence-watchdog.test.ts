@@ -14,6 +14,7 @@ import {
   mkdtempSync,
   readFileSync,
   realpathSync,
+  renameSync,
   rmSync,
   writeFileSync,
 } from "node:fs";
@@ -32,12 +33,19 @@ const SLOW = { timeout: 60_000 };
 /**
  * The stub driver. STUB_IGNORE_TERM makes it and its child ignore SIGTERM, SIGHUP and SIGINT,
  * so only SIGKILL stops them; STUB_SLEEP (default 300 s) and STUB_EXIT set how long it runs and
- * what it exits with.
+ * what it exits with. STUB_KEEPER makes it answer SIGTERM as the driver does when a trial
+ * process survived SIGKILL: it leaves a keeper behind in its own group and exits 125.
+ * STUB_REFUSE exits with that code at once, before it makes the driver's log directory, as the
+ * driver refuses a held lock (10).
  */
 const STUB_DRIVER = `#!/bin/bash
 echo "--- call" >> "$STUB_DIR/calls"
 printf '%s\\n' "$@" >> "$STUB_DIR/calls"
+if [ -n "\${STUB_REFUSE:-}" ]; then exit "$STUB_REFUSE"; fi
 if [ -n "\${STUB_IGNORE_TERM:-}" ]; then trap '' TERM HUP INT; fi
+if [ -n "\${STUB_KEEPER:-}" ]; then
+  trap 'sleep 300 </dev/null >/dev/null 2>&1 & echo $! > "$STUB_DIR/keeper.pid"; exit 125' TERM
+fi
 python3 -I -c '
 import os, signal, sys
 me, pp = int(sys.argv[1]), int(sys.argv[2])
@@ -73,6 +81,7 @@ interface Fixture {
 
 const made: Fixture[] = [];
 const running: ChildProcess[] = [];
+const mutantDirs: string[] = [];
 
 function fixture(opts: { env?: Record<string, string>; driver?: boolean } = {}): Fixture {
   const dir = realpathSync(mkdtempSync(join(tmpdir(), "myco-r1-watchdog-")));
@@ -130,8 +139,10 @@ function stubPids(f: Fixture): number[] {
   const out: number[] = [];
   const p = join(f.stub, "ids");
   if (existsSync(p)) out.push(ids(f)[0] as number);
-  const c = join(f.stub, "child.pid");
-  if (existsSync(c)) out.push(Number(readFileSync(c, "utf8").trim()));
+  for (const name of ["child.pid", "keeper.pid"]) {
+    const c = join(f.stub, name);
+    if (existsSync(c)) out.push(Number(readFileSync(c, "utf8").trim()));
+  }
   return out;
 }
 function isAlive(pid: number): boolean {
@@ -198,6 +209,7 @@ afterEach(() => {
     }
     rmSync(f.dir, { recursive: true, force: true });
   }
+  for (const dir of mutantDirs.splice(0)) rmSync(dir, { recursive: true, force: true });
 });
 
 // Case checks, shared with the mutation block: each returns whether the watchdog passed.
@@ -271,6 +283,66 @@ async function wallCapKills(script = WATCHDOG, ignoreTerm = false): Promise<bool
   );
 }
 
+const sleep = (ms: number) => new Promise((res) => setTimeout(res, ms));
+
+/**
+ * #1166 (mutant A of the #1178 verifier): at the wall cap the stub answers SIGTERM by leaving a
+ * keeper in its own group and exiting 125. SIGKILL is sent only while the driver lives, so the
+ * keeper must outlive the watchdog.
+ */
+async function keeperOutlivesExit125(script = WATCHDOG): Promise<boolean> {
+  const f = fixture({
+    env: {
+      STUB_KEEPER: "1",
+      MYCO_R1_WATCHDOG_WALL_CAP_S: "2",
+      MYCO_R1_WATCHDOG_KILL_GRACE_S: "2",
+    },
+  });
+  const r = await run(f, script);
+  await sleep(300);
+  const keeper = join(f.stub, "keeper.pid");
+  const keeperAlive = existsSync(keeper) && isAlive(Number(readFileSync(keeper, "utf8").trim()));
+  const ends = endLine(r.log);
+  return (
+    keeperAlive &&
+    r.code === 70 &&
+    !r.log.includes("WATCHDOG STOP SIGKILL") &&
+    ends.length === 1 &&
+    (ends[0] ?? "").includes("driver_exit=125 reason=WALL_CAP")
+  );
+}
+
+/**
+ * #1166 (mutant B of the #1178 verifier): SIGTERM to the watchdog while the driver ignores it,
+ * then SIGHUP during the kill grace. The second signal must change nothing: one END, for the
+ * first signal, and the SIGKILL still sent.
+ */
+async function secondSignalInGraceEndsOnce(script = WATCHDOG): Promise<boolean> {
+  const f = fixture({ env: { STUB_IGNORE_TERM: "1", MYCO_R1_WATCHDOG_KILL_GRACE_S: "3" } });
+  let pids: number[] = [];
+  const r = await run(f, script, async (child) => {
+    pids = stubPids(f);
+    child.kill("SIGTERM");
+    const until = Date.now() + 15_000;
+    while (!readLog(f).includes("WATCHDOG STOP SIGTERM")) {
+      if (Date.now() > until) throw new Error("the watchdog never stopped the driver");
+      await sleep(20);
+    }
+    await sleep(300);
+    child.kill("SIGHUP");
+  });
+  await sleep(300);
+  const ends = endLine(r.log);
+  return (
+    pids.length === 2 &&
+    r.code === 143 &&
+    ends.length === 1 &&
+    (ends[0] ?? "").includes("driver_exit=137 reason=SIGNAL_TERM") &&
+    r.log.includes("WATCHDOG STOP SIGKILL to group") &&
+    pids.every((p) => !isAlive(p))
+  );
+}
+
 describe("r1-evidence-watchdog.sh session", SLOW, () => {
   it("starts the driver in a new session and group, apart from the watchdog's", async () => {
     expect(await startsInNewSession()).toBe(true);
@@ -320,6 +392,10 @@ describe("r1-evidence-watchdog.sh outer bounds", SLOW, () => {
     expect(await wallCapKills(WATCHDOG, true)).toBe(true);
   });
 
+  it("never SIGKILLs the group after the driver exited 125: its lock keeper outlives the watchdog", async () => {
+    expect(await keeperOutlivesExit125()).toBe(true);
+  });
+
   it("stops the driver's group below the disk floor and logs the reason", async () => {
     const f = fixture({ env: { MYCO_R1_WATCHDOG_KILL_GRACE_S: "1" } });
     let pids: number[] = [];
@@ -352,6 +428,10 @@ describe("r1-evidence-watchdog.sh signalled", SLOW, () => {
 
   it("SIGHUP to the watchdog is logged, stops the driver's group and still writes END", async () => {
     expect(await signalStopsAndEnds("SIGHUP")).toBe(true);
+  });
+
+  it("a second signal during the kill grace gives one END, for the first signal, and the SIGKILL is still sent", async () => {
+    expect(await secondSignalInGraceEndsOnce()).toBe(true);
   });
 
   it("SIGINT to the watchdog's own group never reaches the driver", async () => {
@@ -397,6 +477,27 @@ describe("r1-evidence-watchdog.sh refusals", SLOW, () => {
     expect(calls(f)).toHaveLength(0);
   });
 
+  it("after a driver refusal the run id is used up (exit 3) until the log is renamed aside, as the header says", async () => {
+    const f = fixture({ env: { STUB_REFUSE: "10" } });
+    const first = await run(f);
+    expect(first.code).toBe(10);
+    expect(endLine(first.log)[0]).toContain("driver_exit=10 reason=DRIVER_EXIT");
+    expect(existsSync(join(f.results, "drive-logs", RUN_ID))).toBe(false);
+    delete f.env.STUB_REFUSE;
+    f.env.STUB_SLEEP = "0";
+    const retry = await run(f);
+    expect(retry.code).toBe(3);
+    expect(retry.stderr).toContain("REFUSED: WATCHDOG_LOG_EXISTS");
+    expect(calls(f)).toHaveLength(1);
+    const aside = join(f.results, "drive-logs", `${RUN_ID}.watchdog.refused-1.log`);
+    renameSync(logPath(f), aside);
+    const renamed = await run(f);
+    expect(renamed.code).toBe(0);
+    expect(endLine(renamed.log)[0]).toContain("driver_exit=0 reason=DRIVER_EXIT");
+    expect(calls(f)).toHaveLength(2);
+    expect(readFileSync(aside, "utf8")).toBe(first.log);
+  });
+
   it("refuses a wrong argument count, a bad run id and bad overrides with exit 2", async () => {
     const cases: [(f: Fixture) => void, string][] = [
       [(f) => f.args.pop(), "USAGE"],
@@ -438,13 +539,30 @@ describe("r1-evidence-watchdog.sh refusals", SLOW, () => {
 
 describe("r1-evidence-watchdog.sh mutants", SLOW, () => {
   const source = readFileSync(WATCHDOG, "utf8");
-  function mutant(name: string, from: string, to: string): string {
+  /** A mutant copy of the watchdog in a temp directory removed after the test (#1166). */
+  function mutant(name: string, from: string, to: string, all = false): string {
     expect(source.includes(from), `${name}: mutation target not found`).toBe(true);
     const dir = mkdtempSync(join(tmpdir(), "myco-r1-watchdog-mutant-"));
+    mutantDirs.push(dir);
     const path = join(dir, `${name}.sh`);
-    writeFileSync(path, source.replace(from, to));
+    writeFileSync(path, all ? source.replaceAll(from, to) : source.replace(from, to));
     return path;
   }
+
+  it("A. sending SIGKILL whether or not the driver lives fails the exit-125 keeper case", async () => {
+    const m = mutant(
+      "kill-after-exit",
+      '  if alive; then\n    note "STOP SIGKILL',
+      '  if true; then\n    note "STOP SIGKILL',
+    );
+    expect(await keeperOutlivesExit125(m)).toBe(false);
+  });
+
+  it("B. removing the signal masks fails the second-signal-in-grace case", async () => {
+    const m = mutant("no-signal-masks", "  trap '' HUP INT QUIT TERM\n", "", true);
+    expect(source.split("  trap '' HUP INT QUIT TERM\n")).toHaveLength(3);
+    expect(await secondSignalInGraceEndsOnce(m)).toBe(false);
+  });
 
   it("dropping the new session fails the session case", async () => {
     const m = mutant("no-new-session", "os.setsid()\nos.execvp", "os.execvp");

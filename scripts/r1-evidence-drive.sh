@@ -35,6 +35,13 @@
 #   as SIGTERM, which the pinned OSWorld runner and the agent's Session handle. So a closed
 #   terminal or Ctrl-\ stops `claude` (which runs in a session of its own) through Session's
 #   normal close, while its parent is still alive for the sweep to follow.
+# - Only a new session shields the driver from a hangup: setsid, or the shim
+#   scripts/r1-evidence-watchdog.sh starts it through. nohup does not. Under nohup the driver
+#   ignores SIGHUP (so its trap never runs), but the outer bound still handles it, so a SIGHUP
+#   to the driver's whole group stops the launch with SIGTERM. The driver then exits with the
+#   launch's code and appends its RECORD.md line (with the real launcher, "launch exit 143"),
+#   which nothing downstream can tell apart from a launch that ended on SIGTERM for another
+#   reason.
 # - Operating rule: an evidence driver always runs under scripts/r1-evidence-watchdog.sh (same
 #   arguments, itself under nohup), which starts it in a session of its own, logs liveness,
 #   enforces an outer wall cap and disk floor, and always logs an END line; never from an
@@ -42,12 +49,11 @@
 # - Known limits:
 #   - A descendant that leaves its group (setsid or setpgid) is followed only through its
 #     parent, so it escapes if its parent dies before a scan has seen it. In the real trial tree
-#     two places start a new session. `claude` keeps a live parent on SIGINT, SIGTERM, SIGHUP
-#     and SIGQUIT: the runner's worker stops it through Session's close before it exits. The
-#     fleet provider's `docker cp` does not: on any of those signals the worker exits without
-#     stopping it, so a `docker cp` still running when the signal arrives escapes if no scan has
-#     seen it yet (within about a second of its start), and the lock can be freed while it
-#     runs. A SIGKILL of the runner's processes is not covered either.
+#     two places start a new session, and neither escapes this way. `claude` keeps a live parent
+#     on SIGINT, SIGTERM, SIGHUP and SIGQUIT: the runner's worker stops it through Session's
+#     close before it exits. The fleet provider's `docker cp` registers its new group in the
+#     register before docker starts (#1166), as the bounds do, so the sweep stops a copy still
+#     running after its worker died. A SIGKILL of the runner's processes is not covered.
 #   - SIGKILL to the driver cannot be trapped; with the driver's group SIGKILLed, the trial's
 #     processes outlive it and the lock is freed when the outer bound dies.
 #   - A SIGTERM to the driver alone within about a millisecond of the launch (between starting

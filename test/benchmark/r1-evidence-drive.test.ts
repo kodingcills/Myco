@@ -97,8 +97,12 @@ if [ -f "$STUB_DIR/stamp.json" ]; then cat "$STUB_DIR/stamp.json" > "$run/myco-r
 touch "$STUB_DIR/started"
 if [ -n "\${STUB_RUNNER:-}" ]; then
   script=runner.py
-  if [ "$STUB_RUNNER" = session ]; then script=session_runner.py; fi
-  if [ -n "\${STUB_GATE:-}" ] && [ "$STUB_RUNNER" != session ]; then
+  inner_gate=
+  case "$STUB_RUNNER" in
+    session) script=session_runner.py inner_gate=1 ;;
+    docker) script=docker_runner.py inner_gate=1 ;;
+  esac
+  if [ -n "\${STUB_GATE:-}" ] && [ -z "$inner_gate" ]; then
     touch "$STUB_DIR/at-gate"
     while [ ! -f "$STUB_DIR/go" ]; do sleep 0.01; done
   fi
@@ -236,6 +240,78 @@ if __name__ == "__main__":
         time.sleep(1)
 `;
 
+/**
+ * The pinned runner's shape again (#1166), with no agent session open: the worker calls the
+ * fleet provider's own `_docker_copy` (STUB_FLEET_DIR, the repo's by default), unchanged,
+ * against the hung stub docker (DOCKER_HUNG), as a setup-time guest read would. docker cp runs
+ * in a session of its own and dies with the worker's SIGTERM only if the driver can find it.
+ * With STUB_GATE set the worker waits at the gate just before the copy.
+ */
+const DOCKER_RUNNER_PY = `import multiprocessing, os, signal, sys, time
+d = sys.argv[2]
+pkgs = os.path.join(d, "pkgs")
+sys.path[:0] = [pkgs, os.environ["STUB_FLEET_DIR"]]
+
+def note(name, value=""):
+    path = os.path.join(d, name)
+    with open(path + ".tmp", "w") as f:
+        f.write(value)
+    os.rename(path + ".tmp", path)
+
+def worker():
+    import myco_fleet_provider
+    note("worker.pid", str(os.getpid()))
+    if os.environ.get("STUB_GATE"):
+        note("at-gate")
+        while not os.path.exists(os.path.join(d, "go")):
+            time.sleep(0.005)
+    myco_fleet_provider._docker_copy(["cp", "desktop:/x", "-"], 1 << 20)
+    while True:
+        time.sleep(1)
+
+workers = []
+
+def stop(signum, frame):
+    for p in workers:
+        p.terminate()
+    time.sleep(1)
+    for p in workers:
+        if p.is_alive():
+            p.kill()
+    sys.exit(0)
+
+if __name__ == "__main__":
+    os.makedirs(os.path.join(pkgs, "desktop_env", "providers"), exist_ok=True)
+    for name, text in (
+        ("__init__.py", ""),
+        ("providers/__init__.py", ""),
+        ("providers/base.py", "class Provider:\\n    def __init__(self, region=None):\\n        self.region = region\\nclass VMManager:\\n    pass\\n"),
+    ):
+        with open(os.path.join(pkgs, "desktop_env", name), "w") as f:
+            f.write(text)
+    signal.signal(signal.SIGINT, stop)
+    signal.signal(signal.SIGTERM, stop)
+    manager = multiprocessing.Manager()
+    note("manager.pid", str(manager._process.pid))
+    note("runner.pid", str(os.getpid()))
+    note("inner-bound.pid", str(os.getppid()))
+    p = multiprocessing.Process(target=worker, daemon=True)
+    p.start()
+    workers.append(p)
+    while not os.path.exists(os.path.join(d, "docker.pid")):
+        time.sleep(0.005)
+    note("runner-started")
+    while True:
+        time.sleep(1)
+`;
+
+/** A docker that records its pid and hangs, as one whose daemon never answers. */
+const DOCKER_HUNG = `#!/bin/bash
+echo $$ > "$STUB_DIR/docker.pid.tmp"
+mv "$STUB_DIR/docker.pid.tmp" "$STUB_DIR/docker.pid"
+exec sleep 60
+`;
+
 /** The stub claude: it and one child in its group each exit 0.5 s after SIGTERM. */
 const CLAUDE_PY = `import os, signal, sys, time
 d = sys.argv[1]
@@ -312,15 +388,24 @@ const PID_NAMES = [
   "worker",
   "claude",
   "claude-child",
+  "docker",
 ];
 
 /** Every fixture made by the running test, so afterEach can stop what a failed case left. */
 const made: Fixture[] = [];
 /** Drivers started with spawn by the running test, each the leader of its own group. */
 const drivers: ChildProcess[] = [];
+/** Temp directories made by the running test (fixtures and mutants), removed after it. */
+const scratch: string[] = [];
+
+function scratchDir(prefix: string): string {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), prefix)));
+  scratch.push(dir);
+  return dir;
+}
 
 function fixture(opts: FixtureOptions = {}): Fixture {
-  const dir = realpathSync(mkdtempSync(join(tmpdir(), "myco-r1-drive-")));
+  const dir = scratchDir("myco-r1-drive-");
   const bin = join(dir, "bin");
   const stub = join(dir, "stub");
   const myco = join(dir, "myco");
@@ -351,6 +436,7 @@ function fixture(opts: FixtureOptions = {}): Fixture {
   writeFileSync(join(stub, "runner.py"), RUNNER_PY);
   writeFileSync(join(stub, "session_runner.py"), SESSION_RUNNER_PY);
   writeFileSync(join(stub, "claude.py"), CLAUDE_PY);
+  writeFileSync(join(stub, "docker_runner.py"), DOCKER_RUNNER_PY);
   const stamp = opts.stamp === undefined ? stampJson() : opts.stamp;
   if (stamp !== null) writeFileSync(join(stub, "stamp.json"), stamp);
   const python = join(dir, "python");
@@ -365,6 +451,7 @@ function fixture(opts: FixtureOptions = {}): Fixture {
     HOME: dir,
     STUB_DIR: stub,
     STUB_AGENT_DIR: join(ROOT, "src/osworld-route"),
+    STUB_FLEET_DIR: join(ROOT, "src/benchmark/upstream/fleet"),
     REAL_TSX,
     MYCO_VM_LOCK_PATH: lock,
     FAKE_DF_FREE_KIB: String(50 * 1024 * 1024),
@@ -412,6 +499,7 @@ function stopLeftovers(): void {
       if (pid && pgid && groups.has(pgid)) kill(pid);
     }
   }
+  for (const dir of scratch.splice(0)) rmSync(dir, { recursive: true, force: true });
 }
 afterEach(stopLeftovers);
 
@@ -584,7 +672,7 @@ const scanCount = (f: Fixture) => {
  * lock was free while the stub lived.
  */
 async function runWithRunner(
-  mode: "ignore" | "slow" | "orphan" | "session",
+  mode: "ignore" | "slow" | "orphan" | "session" | "docker",
   action: Action,
   env: Record<string, string>,
   driver = DRIVER,
@@ -598,6 +686,7 @@ async function runWithRunner(
     bound,
   });
   writeFileSync(join(f.bin, "ps"), SCAN_PS, { mode: 0o755 });
+  if (mode === "docker") writeFileSync(join(f.bin, "docker"), DOCKER_HUNG, { mode: 0o755 });
   const child = spawn("bash", [driver, ...f.args], {
     env: f.env,
     stdio: "ignore",
@@ -614,7 +703,8 @@ async function runWithRunner(
   if (aligned) {
     await waitFor(join(f.stub, "at-gate"), 30_000, 5);
     const before = scanCount(f);
-    const until = Date.now() + 10_000;
+    // Scans are a second apart; under load one python start can take far longer (#1166).
+    const until = Date.now() + 30_000;
     while (scanCount(f) === before) {
       if (Date.now() > until) throw new Error("the driver never scanned");
       await sleep(5);
@@ -628,6 +718,7 @@ async function runWithRunner(
     slow: ["grandchild"],
     orphan: ["orphan"],
     session: ["manager", "worker", "claude", "claude-child"],
+    docker: ["manager", "worker", "docker"],
   }[mode];
   const pids = ["stub", "inner-bound", "runner", ...names].map((n) => readPid(f, n));
   if (mode !== "orphan") expect(lockFree(f.lock)).toBe(false);
@@ -658,6 +749,112 @@ async function runWithRunner(
 }
 
 const registerOf = (f: Fixture) => join(f.results, "drive-logs", RUN_ID, "trial-groups");
+
+/** A child that records the first signal it receives (by name) and exits 0. */
+const RELAY_CHILD_PY = `import os, signal, sys, time
+d = sys.argv[1]
+def got(signum, frame):
+    with open(os.path.join(d, "got"), "w") as f:
+        f.write(signal.Signals(signum).name)
+    os._exit(0)
+for s in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP, signal.SIGQUIT):
+    signal.signal(s, got)
+with open(os.path.join(d, "child.pid.tmp"), "w") as f:
+    f.write(str(os.getpid()))
+os.rename(os.path.join(d, "child.pid.tmp"), os.path.join(d, "child.pid"))
+while True:
+    time.sleep(1)
+`;
+
+/**
+ * #1166: the fleet provider's `_docker_copy` (from `fleetDir`, the repo's by default) run once
+ * with MYCO_R1_TRIAL_GROUPS naming a register (made read-only when `readOnly`), against a
+ * docker that records its pid and its process group and prints "archive". Returns the copy's
+ * code and output, what docker recorded ("" when it never ran) and the register's contents.
+ */
+function copyUnderRegister(
+  readOnly: boolean,
+  fleetDir = join(ROOT, "src/benchmark/upstream/fleet"),
+) {
+  const dir = scratchDir("myco-r1-drive-copy-");
+  const bin = join(dir, "bin");
+  const providers = join(dir, "pkgs", "desktop_env", "providers");
+  mkdirSync(bin);
+  mkdirSync(providers, { recursive: true });
+  writeFileSync(join(dir, "pkgs", "desktop_env", "__init__.py"), "");
+  writeFileSync(join(providers, "__init__.py"), "");
+  writeFileSync(
+    join(providers, "base.py"),
+    "class Provider:\n    def __init__(self, region=None):\n        self.region = region\nclass VMManager:\n    pass\n",
+  );
+  writeFileSync(
+    join(bin, "docker"),
+    `#!/bin/bash\necho "$$ $(ps -o pgid= -p $$ | tr -d ' ')" > "${dir}/docker-ran"\nprintf archive\n`,
+    { mode: 0o755 },
+  );
+  const register = join(dir, "trial-groups");
+  writeFileSync(register, "");
+  if (readOnly) chmodSync(register, 0o444);
+  const r = spawnSync(
+    "python3",
+    [
+      "-I",
+      "-c",
+      "import sys\nsys.path[:0] = sys.argv[1:3]\nimport myco_fleet_provider as fp\ncode, out, err = fp._docker_copy(['cp', 'desktop:/x', '-'], 1000)\nprint(code, (out or b'').decode())",
+      join(dir, "pkgs"),
+      fleetDir,
+    ],
+    {
+      encoding: "utf8",
+      env: {
+        PATH: [bin, "/usr/bin", "/bin"].join(delimiter),
+        HOME: dir,
+        MYCO_R1_TRIAL_GROUPS: register,
+      },
+    },
+  );
+  const ran = join(dir, "docker-ran");
+  return {
+    status: r.status,
+    stdout: r.stdout.trim(),
+    docker: existsSync(ran) ? readFileSync(ran, "utf8").trim() : "",
+    register: readFileSync(register, "utf8"),
+  };
+}
+
+/**
+ * #1166: `signal` sent to a bound alone (scripts/r1-runner-bound.mjs, or `bound`, a mutant's
+ * text), with no register. Returns the signal its child received ("" for none), and whether
+ * the child outlived the bound (then it is killed here).
+ */
+async function boundRelay(signal: NodeJS.Signals, bound?: string) {
+  const dir = scratchDir("myco-r1-drive-bound-");
+  writeFileSync(join(dir, "child.py"), RELAY_CHILD_PY);
+  let path = join(ROOT, "scripts/r1-runner-bound.mjs");
+  if (bound) {
+    path = join(dir, "bound.mjs");
+    writeFileSync(path, bound);
+  }
+  const env = { ...process.env };
+  delete env.MYCO_R1_TRIAL_GROUPS;
+  const child = spawn(process.execPath, [path, "60", "1", "python3", "-I", "child.py", dir], {
+    cwd: dir,
+    env,
+    stdio: "ignore",
+    detached: true,
+  });
+  drivers.push(child);
+  const exit = exited(child);
+  await waitFor(join(dir, "child.pid"), 30_000, 10);
+  child.kill(signal);
+  const { code } = await exit;
+  const pid = Number(readFileSync(join(dir, "child.pid"), "utf8"));
+  await sleep(300);
+  const childAlive = alive(pid);
+  if (childAlive) process.kill(pid, "SIGKILL");
+  const got = existsSync(join(dir, "got")) ? readFileSync(join(dir, "got"), "utf8") : "";
+  return { code, got, childAlive };
+}
 
 /**
  * The shim fails closed: the register is made read-only while the launcher waits at its gate,
@@ -824,14 +1021,15 @@ describe("r1-evidence-drive.sh lock and exit paths", SLOW, () => {
   });
 
   // B1: the runner is in its own session under the real bound, a group below the launcher.
-  // "ignore" survives every SIGTERM and must be SIGKILLed; "slow" needs 6 s inside the grace.
+  // "ignore" survives every SIGTERM and must be SIGKILLed; "slow" needs 6 s inside the grace,
+  // which is 30 s so a loaded machine still fits the 6 s (#1166; a passing case waits only 6 s).
   it.each([
     ["ignore", "SIGTERM", 143, "1"],
     ["ignore", "SIGHUP", 129, "1"],
     ["ignore", "SIGINT", 130, "1"],
-    ["slow", "SIGTERM", 143, "10"],
-    ["slow", "SIGHUP", 129, "10"],
-    ["slow", "SIGINT", 130, "10"],
+    ["slow", "SIGTERM", 143, "30"],
+    ["slow", "SIGHUP", 129, "30"],
+    ["slow", "SIGINT", 130, "30"],
   ] as const)(
     "B1. %s runner, %s: exits %i, no stub process survives, the lock is held until the last is gone",
     async (mode, signal, status, grace) => {
@@ -854,7 +1052,7 @@ describe("r1-evidence-drive.sh lock and exit paths", SLOW, () => {
 
   it.each([
     ["ignore", "1"],
-    ["slow", "10"],
+    ["slow", "30"],
   ] as const)(
     "B1. %s runner at the wall cap: exits 124 with a line, no stub process survives, lock held until the last is gone",
     async (mode, grace) => {
@@ -889,7 +1087,7 @@ describe("r1-evidence-drive.sh lock and exit paths", SLOW, () => {
   // or the runner. Only the registered groups find them.
   it.each([
     ["ignore", "1"],
-    ["slow", "10"],
+    ["slow", "30"],
   ] as const)(
     "B1a. %s runner, launcher SIGKILLed 0.3 s after the runner started, before a scan saw it: no survivor, lock held until the last is gone",
     async (mode, grace) => {
@@ -910,9 +1108,9 @@ describe("r1-evidence-drive.sh lock and exit paths", SLOW, () => {
   );
 
   it.each([
-    ["slow", 100, "10"],
-    ["slow", 300, "10"],
-    ["slow", 600, "10"],
+    ["slow", 100, "30"],
+    ["slow", 300, "30"],
+    ["slow", 600, "30"],
     ["ignore", 300, "1"],
   ] as const)(
     "B1a. %s runner, SIGHUP to the driver's whole group %i ms after the runner started: exits 129, no survivor, lock held until the last is gone",
@@ -971,6 +1169,83 @@ describe("r1-evidence-drive.sh lock and exit paths", SLOW, () => {
       expect(r.violations).toBe(0);
       expect(r.freeAfter).toBe(true);
       expect(r.progress).toContain("INTERRUPTED");
+      expect(record(r.f)).toBeNull();
+    },
+  );
+
+  // #1166: the header's claim that nohup does not shield a hangup (only a new session does).
+  // The stub launcher dies from the SIGTERM, so the bound reports 1; the real one under tsx
+  // reports 143 (the #1165 round-1 verifier). Either way it is a launch exit with its line,
+  // never the driver's own 129.
+  it("signals. under nohup, SIGHUP to the driver's whole group stops the launch, recorded as a launch exit, not 129", async () => {
+    const f = fixture({ env: { STUB_SLEEP: "60", MYCO_R1_DRIVE_KILL_GRACE_S: "1" } });
+    const child = spawn("nohup", ["bash", DRIVER, ...f.args], {
+      env: f.env,
+      stdio: "ignore",
+      detached: true,
+    });
+    drivers.push(child);
+    const exit = exited(child);
+    await waitFor(join(f.stub, "started"));
+    process.kill(-(child.pid as number), "SIGHUP");
+    const { code } = await exit;
+    expect(code).toBe(1);
+    expect(record(f)).toBe(recordLine(100, 1, shaOf(), ", kill grace override 1 s"));
+    expect(calls(f)).toHaveLength(1);
+    expect(lockFree(f.lock)).toBe(true);
+  });
+
+  // #1166: the translation itself, pinned on one bound with nothing else in the way.
+  it.each([
+    ["SIGHUP", "SIGTERM"],
+    ["SIGQUIT", "SIGTERM"],
+    ["SIGINT", "SIGINT"],
+    ["SIGTERM", "SIGTERM"],
+  ] as const)("signals. %s to a bound alone reaches its runner as %s", async (signal, seen) => {
+    const r = await boundRelay(signal);
+    expect(r.got).toBe(seen);
+    expect(r.code).toBe(0);
+    expect(r.childAlive).toBe(false);
+  });
+
+  it("docker. under the driver's register a docker cp leads its own group and registers it before docker runs", () => {
+    const r = copyUnderRegister(false);
+    expect(r.status, r.stdout).toBe(0);
+    expect(r.stdout).toBe("0 archive");
+    const [pid, pgid] = r.docker.split(" ");
+    expect(pgid).toBe(pid);
+    expect(r.register).toBe(`${pid}\n`);
+  });
+
+  it("docker. a register it cannot write stops the copy before docker runs: code 127", () => {
+    const r = copyUnderRegister(true);
+    expect(r.status, r.stdout).toBe(0);
+    expect(r.stdout).toBe("127");
+    expect(r.docker).toBe("");
+  });
+
+  // #1166, from the #1165 round-1 verifier: a docker cp in a session of its own, still running
+  // when its worker dies, right after a scan and before any scan saw it. Its group is in the
+  // register, so the sweep stops it before the lock is freed.
+  it.each([
+    ["SIGHUP", 129],
+    ["SIGINT", 130],
+  ] as const)(
+    "docker. %s to the driver's whole group 100 ms after a hung docker cp started: exits %i, docker cp stopped, lock held until it is gone",
+    async (signal, status) => {
+      const r = await runWithRunner(
+        "docker",
+        { group: signal, afterMs: 100 },
+        { MYCO_R1_DRIVE_KILL_GRACE_S: "10" },
+      );
+      expect(r.inWindow).toBe(true);
+      expect(r.code).toBe(status);
+      expect(r.survivors).toEqual([]);
+      expect(r.violations).toBe(0);
+      expect(r.freeAfter).toBe(true);
+      expect(readFileSync(registerOf(r.f), "utf8").split("\n")).toContain(
+        String(readPid(r.f, "docker")),
+      );
       expect(record(r.f)).toBeNull();
     },
   );
@@ -1125,7 +1400,7 @@ describe("r1-evidence-drive.sh mutants", SLOW, () => {
   const source = readFileSync(DRIVER, "utf8");
   function mutant(name: string, from: string, to: string, text = source, ext = "sh"): string {
     expect(text.includes(from), `${name}: mutation target not found`).toBe(true);
-    const dir = mkdtempSync(join(tmpdir(), "myco-r1-drive-mutant-"));
+    const dir = scratchDir("myco-r1-drive-mutant-");
     const path = join(dir, `${name}.${ext}`);
     writeFileSync(path, text.replace(from, to));
     return path;
@@ -1295,10 +1570,46 @@ describe("r1-evidence-drive.sh mutants", SLOW, () => {
     expect(escaped(r)).toBe(true);
   });
 
+  it("signals. bounds that do not handle SIGHUP or SIGQUIT at all (O3) fail the bound-alone SIGHUP and SIGQUIT cases", async () => {
+    const bound = boundMutant("no-hup-quit", ', SIGHUP: "SIGTERM", SIGQUIT: "SIGTERM" }', " }");
+    for (const signal of ["SIGHUP", "SIGQUIT"] as const) {
+      const r = await boundRelay(signal, bound);
+      expect(r.got).not.toBe("SIGTERM");
+    }
+  });
+
   it("signals. a driver without the SIGQUIT trap fails the session SIGQUIT case", async () => {
     const m = mutant("no-quit-trap", "trap 'terminate 131' QUIT\n", "");
     const r = await runWithRunner("session", { group: "SIGQUIT", afterMs: 100 }, sessionGrace, m);
     expect(r.code !== 131 || escaped(r)).toBe(true);
+  });
+
+  function providerMutant(from: string, to: string): string {
+    const provider = readFileSync(
+      join(ROOT, "src/benchmark/upstream/fleet/myco_fleet_provider.py"),
+      "utf8",
+    );
+    expect(provider.includes(from), "provider mutation target not found").toBe(true);
+    const dir = scratchDir("myco-r1-drive-mutant-");
+    writeFileSync(join(dir, "myco_fleet_provider.py"), provider.replace(from, to));
+    return dir;
+  }
+
+  it("docker. a docker shim that does not fail closed fails the unwritable-register case", () => {
+    const dir = providerMutant(' || exit 127; exec "$@"', '; exec "$@"');
+    const r = copyUnderRegister(true, dir);
+    expect(r.stdout === "127" && r.docker === "").toBe(false);
+  });
+
+  it("docker. a docker cp started without registering its group fails the docker SIGHUP case", async () => {
+    const dir = providerMutant("    if os.environ.get(TRIAL_GROUPS_ENV):\n", "    if False:\n");
+    const r = await runWithRunner(
+      "docker",
+      { group: "SIGHUP", afterMs: 100 },
+      { MYCO_R1_DRIVE_KILL_GRACE_S: "10", STUB_FLEET_DIR: dir },
+    );
+    expect(r.inWindow).toBe(true);
+    expect(escaped(r)).toBe(true);
   });
 
   it("B1. a shim that starts the runner without registering its group fails the shim case", async () => {

@@ -60,6 +60,7 @@ import json
 import os
 import re
 import selectors
+import shutil
 import signal
 import socket
 import subprocess
@@ -101,6 +102,12 @@ GUEST_PATH = re.compile(r"^(/[A-Za-z0-9._-]+)+$")
 ARCHIVE_SLACK = 64 * 1024
 COPY_TIMEOUT_S = 120
 STDERR_LIMIT = 65536
+# The R1 evidence driver's trial register (scripts/r1-evidence-drive.sh, #1166). When it is
+# set, ``docker cp`` starts through this shim, which as the new session's leader appends its
+# group's id to the register before it execs docker (as scripts/r1-runner-bound.mjs does for
+# the runner), so the driver's sweep finds and stops a copy still running after the worker died.
+TRIAL_GROUPS_ENV = "MYCO_R1_TRIAL_GROUPS"
+REGISTER_SHIM = 'printf "%s\\n" "$$" >> "$MYCO_R1_TRIAL_GROUPS" || exit 127; exec "$@"'
 # What docker prints when the path does not exist in the container (CLI and daemon wordings).
 COPY_MISSING = re.compile(r"No such container:path|Could not find the file")
 # This fixed probe runs with the controller's desktop D-Bus session. Only a visible modal
@@ -314,9 +321,19 @@ def _docker_copy(args, limit):
     a writer that still holds a pipe open (a child docker left behind, even one outside the
     group) can never keep this call waiting. A docker that closes both pipes but does not exit
     is waited for only until the same deadline, then killed with its group and reported as -9.
+
+    docker runs in a new session (its own process group, killed whole above). Under the R1
+    evidence driver (``MYCO_R1_TRIAL_GROUPS`` set) that group is registered in the trial's
+    register before docker starts (REGISTER_SHIM), so the driver can stop a copy that outlives
+    this worker; a shim that cannot register exits 127 without starting docker.
     """
+    argv = ["docker"] + list(args)
+    if os.environ.get(TRIAL_GROUPS_ENV):
+        if shutil.which("docker") is None:
+            raise FleetError("DOCKER_UNAVAILABLE")
+        argv = ["/bin/sh", "-c", REGISTER_SHIM, "myco-docker-copy"] + argv
     try:
-        proc = subprocess.Popen(["docker"] + list(args), stdout=subprocess.PIPE,
+        proc = subprocess.Popen(argv, stdout=subprocess.PIPE,
                                 stderr=subprocess.PIPE, start_new_session=True)
     except OSError as exc:
         raise FleetError("DOCKER_UNAVAILABLE") from exc
