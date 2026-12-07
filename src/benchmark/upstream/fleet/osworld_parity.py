@@ -28,6 +28,17 @@ HVF. ``--env reference`` is refused (``REFERENCE_HYPERVISOR_NOT_REGISTERED``) un
 provider's mode (``MYCO_REFERENCE_HYPERVISOR``, unset meaning ``utm``) is the one registered, and
 every reference record carries ``hypervisor``: the mode, and in QEMU mode QEMU's version line
 and the SHA-256 of the image's vmdk descriptor (``MYCO_REFERENCE_IMAGE``).
+
+OSWorld's guest recording updater (#1175, lead ruling 2026-12-07, option 1): at the pin every
+``DesktopEnv`` boot and restore runs ``ensure_recording_server`` in the mode its
+``recording_update`` argument names, falling back to ``OSWORLD_RECORDING_UPDATE`` and then
+``auto`` (``desktop_env/desktop_env.py:106-141``); in ``auto`` it refuses the ARM reference
+image's recording code. The updater touches only screen recording, which
+``DesktopEnv.evaluate()`` never reads. The harness turns it ``off`` for BOTH arms, so both run
+the same OSWorld code path: every ``DesktopEnv`` it builds gets ``recording_update="off"``
+explicitly, a run is refused (``PARITY_RECORDING_UPDATE_MISMATCH``) when
+``OSWORLD_RECORDING_UPDATE`` is set to anything else, and every record and run stamp carries
+``recordingUpdate: "off"`` (``assessParity`` refuses a record without it).
 """
 
 import argparse
@@ -94,6 +105,11 @@ HYPERVISOR_MODES = {
     "UTM (QEMU with HVF)": "utm",
     "QEMU with HVF (plain qemu-system-aarch64, no UTM)": "qemu",
 }
+# #1175: OSWorld's recording updater mode for every DesktopEnv of both arms, and the variable
+# upstream falls back to (desktop_env/desktop_env.py at the pin). parity.ts
+# PARITY_RECORDING_UPDATE is the same value.
+RECORDING_UPDATE = "off"
+RECORDING_UPDATE_ENV = "OSWORLD_RECORDING_UPDATE"
 PREREG_MODULE = "src/benchmark/upstream/prereg.ts"
 CURRENT_PREREG = re.compile(r'^export const R1_CURRENT_PREREG = "([^"]+)";$', re.M)
 # #1021: the Hugging Face asset pin (src/benchmark/upstream/hf_asset_pin.py). Every task config
@@ -140,7 +156,17 @@ def stamp(osworld_dir, commit, provider, image_digest):
     hf_assets = {"repo": hf_asset_pin.HF_REPO, "revision": hf_asset_pin.HF_REVISION,
                  "moduleSha256": sha256_file(os.path.join(REPO_ROOT, HF_PIN_MODULE))}
     return {"repo": OSWORLD_REPO, "commit": commit, "files": files, "provider": provider,
-            "imageDigest": image_digest, "fleetFiles": fleet, "hfAssets": hf_assets}
+            "imageDigest": image_digest, "fleetFiles": fleet, "hfAssets": hf_assets,
+            "recordingUpdate": RECORDING_UPDATE}
+
+
+def check_recording_update():
+    """#1175: refuse a run whose environment names another recording updater mode. The harness
+    passes ``recording_update="off"`` explicitly, so upstream never reads the variable; a
+    conflicting value still means the operator expected something else, so nothing runs."""
+    value = os.environ.get(RECORDING_UPDATE_ENV)
+    if value is not None and value != RECORDING_UPDATE:
+        raise ParityError("PARITY_RECORDING_UPDATE_MISMATCH")
 
 
 def registered_reference_mode(repo_root=REPO_ROOT):
@@ -231,6 +257,7 @@ def records_for(sample, osworld_dir, env_name, make_env, host_label, image_diges
     if env_name == "reference" and not (isinstance(hypervisor, dict)
                                         and hypervisor.get("mode") in HYPERVISOR_MODES.values()):
         raise ParityError("REFERENCE_HYPERVISOR_UNRECORDED")
+    check_recording_update()
     run_stamp = stamp(osworld_dir, commit, provider, image_digest)
     digest = sample_sha256(sample)
     out = []
@@ -253,6 +280,7 @@ def records_for(sample, osworld_dir, env_name, make_env, host_label, image_diges
                 "graderVersion": GRADER_VERSION,
                 "sampleSha256": digest,
                 "hostLabel": host_label,
+                "recordingUpdate": RECORDING_UPDATE,
                 "at": (now or (lambda: datetime.datetime.now(datetime.timezone.utc)
                                 .strftime("%Y-%m-%dT%H:%M:%SZ")))(),
                 "stamp": run_stamp,
@@ -264,7 +292,9 @@ def records_for(sample, osworld_dir, env_name, make_env, host_label, image_diges
 
 
 def real_env_factory(osworld_dir, provider):
-    """Upstream DesktopEnv with the patched provider registry. Imported only when running."""
+    """Upstream DesktopEnv with the patched provider registry. Imported only when running.
+    Every env it makes has OSWorld's recording updater off (#1175), named explicitly."""
+    check_recording_update()
     for path in (HERE, osworld_dir):
         if path not in sys.path:
             sys.path.insert(0, path)
@@ -274,7 +304,8 @@ def real_env_factory(osworld_dir, provider):
     def make():
         return DesktopEnv(provider_name=provider, action_space="claude_computer_use",
                           screen_size=(1920, 1080), headless=True, os_type="Ubuntu",
-                          require_a11y_tree=False, enable_proxy=False)
+                          require_a11y_tree=False, enable_proxy=False,
+                          recording_update=RECORDING_UPDATE)
     return make
 
 
@@ -303,6 +334,7 @@ def main(argv=None, make_env_for=real_env_factory, version_of=qemu_version, repo
         raise ParityError("REFERENCE_RUN_NOT_APPROVED")
     if not args.host_label.strip():
         raise ParityError("HOST_UNLABELLED")
+    check_recording_update()
     commit = git_head(args.osworld)
     if commit != OSWORLD_COMMIT:
         raise ParityError("OSWORLD_NOT_AT_PIN")

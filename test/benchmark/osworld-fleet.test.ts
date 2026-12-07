@@ -30,6 +30,7 @@ import type { UpstreamTask } from "../../src/benchmark/upstream/import.ts";
 import { sha256Hex } from "../../src/benchmark/upstream/import.ts";
 import {
   assessParity,
+  PARITY_RECORDING_UPDATE,
   type ParityRecord,
   type ParitySample,
   paritySampleProblems,
@@ -715,6 +716,39 @@ describe.runIf(hasPython)(
         });
       });
 
+      it("#1175: turns OSWorld's recording updater off for both arms: refuses a conflicting OSWORLD_RECORDING_UPDATE before any env or record, and every record and stamp says off", () => {
+        const PY = report.parity.recordingEnv as Record<string, unknown>;
+        expect(PY.constants).toEqual([PARITY_RECORDING_UPDATE, "OSWORLD_RECORDING_UPDATE"]);
+        expect(PY).toMatchObject({
+          fleetAuto: "PARITY_RECORDING_UPDATE_MISMATCH",
+          fleetCheck: "PARITY_RECORDING_UPDATE_MISMATCH",
+          fleetEmpty: "PARITY_RECORDING_UPDATE_MISMATCH",
+          referenceAuto: "PARITY_RECORDING_UPDATE_MISMATCH",
+          fleetOff: ["off", "off", "off", "off"],
+        });
+        for (const r of [
+          ...(p.fleet as ParityRecord[]),
+          ...(p.reference as ParityRecord[]),
+          ...(p.fleetGap as ParityRecord[]),
+          ...(p.fleetRaises as ParityRecord[]),
+        ]) {
+          expect(r.recordingUpdate).toBe("off");
+          expect((r.stamp as unknown as { recordingUpdate: unknown }).recordingUpdate).toBe("off");
+        }
+        expect(report.parityRecording).toEqual({
+          fleetAuto: "PARITY_RECORDING_UPDATE_MISMATCH",
+          fleetCheck: "PARITY_RECORDING_UPDATE_MISMATCH",
+          fleetEmpty: "PARITY_RECORDING_UPDATE_MISMATCH",
+          referenceAuto: "PARITY_RECORDING_UPDATE_MISMATCH",
+          refusedMadeNoEnv: true,
+          refusedWroteNothing: true,
+          fleetOff: "OK",
+          fleetUnset: "OK",
+          written: ["fleet:off:off", "reference:off:off"],
+          writtenCount: 6,
+        });
+      });
+
       it("B1: runs the reference only in the mode the current pre-registration registers, and stamps it into every reference record", () => {
         const h = report.parityHypervisor;
         // Read from the current pre-registration (R1_CURRENT_PREREG), not a default.
@@ -816,6 +850,13 @@ describe.runIf(hasPython)(
         guardInstalled: true,
         guardAtImport: true,
         provider: "myco-fleet",
+        // #1175: every DesktopEnv the real factory builds, for both arms, names the recording
+        // updater "off" explicitly; a conflicting OSWORLD_RECORDING_UPDATE is refused.
+        recordingUpdate: {
+          "utm-reference": ["utm-reference", "off"],
+          "myco-fleet": ["myco-fleet", "off"],
+        },
+        recordingConflict: "PARITY_RECORDING_UPDATE_MISMATCH",
         fetch: {
           main: refused,
           pinned: { result: "response", sent: true },
@@ -977,6 +1018,7 @@ describe("parity.ts on records (synthetic inputs, not results)", () => {
             graderVersion: OSWORLD_EVALUATE_GRADER,
             sampleSha256: preregSha256(SAMPLE),
             hostLabel: "h",
+            recordingUpdate: "off",
             stamp: stamp(env === "fleet" ? "myco-fleet" : "utm-reference"),
             ...(env === "reference" ? { hypervisor: QEMU_HV } : {}),
           }),
@@ -1086,6 +1128,24 @@ describe("parity.ts on records (synthetic inputs, not results)", () => {
     // record missing its version or descriptor digest, is refused.
     const lastRef = records().length - 1;
     const lastWhere = `reference:${SAMPLE.tasks.at(-1)?.taskId}:known-bad`;
+    // #1175: every record, fleet and reference, names OSWorld's recording updater mode as off.
+    const withRec = (i: number, value: unknown) =>
+      records().map((r, j) => {
+        if (j !== i) return r;
+        const { recordingUpdate: _drop, ...rest } = r;
+        return (value === undefined ? rest : { ...rest, recordingUpdate: value }) as ParityRecord;
+      });
+    const fleetWhere = `fleet:${first}:known-good`;
+    cases.push(
+      [withRec(0, undefined), `RECORD_RECORDING_UPDATE_MISSING:${fleetWhere}`],
+      [withRec(0, null), `RECORD_RECORDING_UPDATE_MISSING:${fleetWhere}`],
+      [withRec(0, ["off"]), `RECORD_RECORDING_UPDATE_MISSING:${fleetWhere}`],
+      [withRec(0, "auto"), `RECORD_RECORDING_UPDATE_WRONG:${fleetWhere}`],
+      [withRec(0, "check"), `RECORD_RECORDING_UPDATE_WRONG:${fleetWhere}`],
+      [withRec(0, "OFF"), `RECORD_RECORDING_UPDATE_WRONG:${fleetWhere}`],
+      [withRec(lastRef, undefined), `RECORD_RECORDING_UPDATE_MISSING:${lastWhere}`],
+      [withRec(lastRef, "auto"), `RECORD_RECORDING_UPDATE_WRONG:${lastWhere}`],
+    );
     const withHv = (hv: unknown) =>
       records().map((r, i) => (i === lastRef ? { ...r, hypervisor: hv } : r));
     cases.push(

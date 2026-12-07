@@ -235,6 +235,14 @@ run_mutant FC6-parity-counts-mock-records "$A" 'if (r.label !== "LIVE-SCRIPTED")
 run_mutant FC7-parity-simulated-only-if-true "$A" 'if (r.simulated !== undefined && r.simulated !== false)' 'if (r.simulated === true)' "$TF"
 run_mutant FC8-parity-stamp-unchecked "$A" 'else if (harnessStampProblems(r.stamp, PARITY_ENVS[env]).length > 0)' 'else if (false)' "$TF"
 run_mutant FC9-parity-other-sample "$A" 'if (r.sampleSha256 !== sampleSha256)' 'if (false)' "$TF"
+# #1175: OSWorld's recording updater is off for both parity arms.
+run_mutant FR1-desktopenv-recording-kwarg-dropped "$Q" ',
+                          recording_update=RECORDING_UPDATE)' ')' "$TF" "a real parity run"
+run_mutant FR2-parity-accepts-recording-auto "$A" 'else if (r.recordingUpdate !== PARITY_RECORDING_UPDATE)' 'else if (r.recordingUpdate !== PARITY_RECORDING_UPDATE && r.recordingUpdate !== "auto")' "$TF" "passes only when every task matches"
+run_mutant FR3-recording-env-conflict-unchecked "$Q" 'if value is not None and value != RECORDING_UPDATE:' 'if False:' "$TF" "#1175"
+run_mutant FR4-record-recording-field-dropped "$Q" '                "recordingUpdate": RECORDING_UPDATE,
+' '' "$TF" "#1175"
+run_mutant FR5-parity-recording-missing-accepted "$A" 'if (typeof r.recordingUpdate !== "string")' 'if (false)' "$TF" "passes only when every task matches"
 # B1(d): the measurement's host memory guard and host label.
 run_mutant FD1-guard-swap-floor "$MS" 'HOST_SWAP_FREE_MIN_MIB=300' 'HOST_SWAP_FREE_MIN_MIB=200' "$TF" "$MEAS"
 run_mutant FD2-guard-free-pct-ignored "$MS" 'if [ "$pct" -lt "$HOST_FREE_PCT_MIN" ]' 'if false' "$TF" "$MEAS"

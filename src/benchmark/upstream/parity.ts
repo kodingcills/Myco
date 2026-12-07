@@ -29,6 +29,10 @@
  * A record whose `env` is not a string is refused (`PARITY_RECORD_ENV_INVALID:<index>`) and never
  * counted for either environment (B1-c).
  *
+ * OSWorld's recording updater (#1175): every record, fleet and reference, must carry
+ * `recordingUpdate: "off"` (`PARITY_RECORDING_UPDATE`), or it is refused:
+ * `RECORD_RECORDING_UPDATE_MISSING` (absent or not a string), `RECORD_RECORDING_UPDATE_WRONG`.
+ *
  * Inputs (#1167 round 3; lead ruling: invariant 1 covers every input): `assessParity` makes one
  * plain-data copy of the sample, the records (stamps and hypervisor stamps included) and the
  * pre-registration at its entry (`plain-data.ts`), and every check, including
@@ -75,7 +79,15 @@ export interface ParityRecord {
   readonly simulated?: unknown;
   /** Reference records only: the hypervisor that ran them (B1). */
   readonly hypervisor?: unknown;
+  /** OSWorld's recording updater mode the run used; must be `PARITY_RECORDING_UPDATE` (#1175). */
+  readonly recordingUpdate?: unknown;
 }
+/**
+ * #1175 (lead ruling 2026-12-07, option 1): OSWorld's guest recording updater is `off` for both
+ * parity arms, so both run the same OSWorld code path. The harness passes it to every
+ * `DesktopEnv` (osworld_parity.py RECORDING_UPDATE, the same value) and writes it in every record.
+ */
+export const PARITY_RECORDING_UPDATE = "off";
 export type ParityReferenceMode = "utm" | "qemu";
 
 const HEX64 = /^[0-9a-f]{64}$/;
@@ -236,6 +248,11 @@ function assessPlain(
       const problem = hypervisorProblem(r.hypervisor, referenceMode);
       if (problem !== null) reasons.push(`${problem}:${where}`);
     }
+    // #1175: every record, both envs, names the recording updater mode, and it is `off`.
+    if (typeof r.recordingUpdate !== "string")
+      reasons.push(`RECORD_RECORDING_UPDATE_MISSING:${where}`);
+    else if (r.recordingUpdate !== PARITY_RECORDING_UPDATE)
+      reasons.push(`RECORD_RECORDING_UPDATE_WRONG:${where}`);
     if (typeof r.hostLabel !== "string" || r.hostLabel.trim() === "")
       reasons.push(`RECORD_HOST_UNLABELLED:${where}`);
     if (

@@ -614,6 +614,8 @@ if OSWORLD:
                           "stderr": done.stderr[-2000:]}
 
 # The parity harness with fake DesktopEnv objects. Its own task-file hash check and stamping run.
+# #1175: start with OSWorld's recording updater variable unset; the cases below set it.
+os.environ.pop(parity.RECORDING_UPDATE_ENV, None)
 osw = os.path.join(WORK, "osworld")
 os.makedirs(os.path.join(osw, ".git"), exist_ok=True)
 with open(os.path.join(osw, ".git", "HEAD"), "w") as f:
@@ -692,6 +694,36 @@ report["parity"] = {
 }
 
 
+def with_recording_env(value, fn):
+    """Run ``fn`` with OSWORLD_RECORDING_UPDATE set to ``value`` (None: unset); its result or
+    the ParityError code."""
+    saved = os.environ.get(parity.RECORDING_UPDATE_ENV)
+    if value is None:
+        os.environ.pop(parity.RECORDING_UPDATE_ENV, None)
+    else:
+        os.environ[parity.RECORDING_UPDATE_ENV] = value
+    try:
+        return fn()
+    except parity.ParityError as exc:
+        return str(exc)
+    finally:
+        if saved is None:
+            os.environ.pop(parity.RECORDING_UPDATE_ENV, None)
+        else:
+            os.environ[parity.RECORDING_UPDATE_ENV] = saved
+
+
+# #1175: records_for refuses a conflicting variable for both envs; "off" itself is accepted.
+report["parity"]["recordingEnv"] = {
+    "constants": [parity.RECORDING_UPDATE, parity.RECORDING_UPDATE_ENV],
+    "fleetAuto": with_recording_env("auto", lambda: run_env("fleet")),
+    "fleetCheck": with_recording_env("check", lambda: run_env("fleet")),
+    "fleetEmpty": with_recording_env("", lambda: run_env("fleet")),
+    "referenceAuto": with_recording_env("auto", lambda: run_env("reference")),
+    "fleetOff": with_recording_env("off", lambda: [r["recordingUpdate"] for r in run_env("fleet")]),
+}
+
+
 def hf_load(url):
     """#1021: what the parity harness hands env.reset for a task whose download names ``url``."""
     rel = "evaluation_examples/examples/x/hf.json"
@@ -764,8 +796,13 @@ def real_factory_report():
     sys.modules["requests"] = fake_requests
     sys.meta_path.insert(0, finder)
     try:
-        make = parity.real_env_factory(osw, "myco-fleet")
-        make()
+        # #1175: the env each provider's factory builds, and a conflicting variable refused.
+        made = {}
+        for provider in ("utm-reference", "myco-fleet"):
+            parity.real_env_factory(osw, provider)()
+            made[provider] = dict(seen["made"] or {})
+        conflict = with_recording_env(
+            "auto", lambda: (parity.real_env_factory(osw, "myco-fleet")(), "OK")[1])
         session = FakeSession()
         fetch = {}
         for name, url in (("main", HF_BASE + "main/libreoffice_calc/t/a.xlsx"),
@@ -791,6 +828,9 @@ def real_factory_report():
             and getattr(FakeSession.send, "myco_hf_guard", False) is True,
             "guardAtImport": seen["guardAtImport"],
             "provider": (seen["made"] or {}).get("provider_name"),
+            "recordingUpdate": {p: [kw.get("provider_name"), kw.get("recording_update")]
+                                for p, kw in made.items()},
+            "recordingConflict": conflict,
             "fetch": fetch,
         }
     finally:
@@ -818,6 +858,7 @@ def main_err(argv, env=None, version_of=lambda b: "QEMU emulator version 11.1.3"
     saved = dict(os.environ)
     os.environ.pop("MYCO_FLEET_IMAGE", None)
     os.environ.pop(parity.HYPERVISOR_ENV, None)
+    os.environ.pop(parity.RECORDING_UPDATE_ENV, None)
     os.environ.update(env or {})
 
     def factory(o, p):
@@ -870,6 +911,39 @@ if os.path.exists(ref_out):
         ref_records = [json.loads(line) for line in f if line.strip()]
 with open(Q_IMAGE, "rb") as f:
     q_image_sha = hashlib.sha256(f.read()).hexdigest()
+
+
+# #1175: main refuses a conflicting OSWORLD_RECORDING_UPDATE for both envs before any env is made
+# or any record written; "off" runs, and every written record and stamp says "off".
+def jsonl(path):
+    if not os.path.exists(path):
+        return []
+    with open(path, encoding="utf-8") as f:
+        return [json.loads(line) for line in f if line.strip()]
+
+
+REC = parity.RECORDING_UPDATE_ENV
+fleet_out = os.path.join(WORK, "main-fleet-recording.jsonl")
+fleet_args = ["--osworld", osw, "--sample", os.path.join(WORK, "sample.json"), "--out", fleet_out,
+              "--host-label", "synthetic-host", "--env", "fleet", "--task", "writer-b"]
+FLEET_RUN_ENV = {"MYCO_FLEET_IMAGE": DIGEST_REF}
+rec_made = []
+ref_before = len(jsonl(ref_out))
+report["parityRecording"] = {
+    "fleetAuto": main_err(fleet_args, {**FLEET_RUN_ENV, REC: "auto"}, envs_made=rec_made),
+    "fleetCheck": main_err(fleet_args, {**FLEET_RUN_ENV, REC: "check"}, envs_made=rec_made),
+    "fleetEmpty": main_err(fleet_args, {**FLEET_RUN_ENV, REC: ""}, envs_made=rec_made),
+    "referenceAuto": main_err(ref_args, {**QEMU_RUN_ENV, REC: "auto"}, envs_made=rec_made),
+}
+report["parityRecording"]["refusedMadeNoEnv"] = rec_made == []
+report["parityRecording"]["refusedWroteNothing"] = (not os.path.exists(fleet_out)
+                                                    and len(jsonl(ref_out)) == ref_before)
+report["parityRecording"]["fleetOff"] = main_err(fleet_args, {**FLEET_RUN_ENV, REC: "off"})
+report["parityRecording"]["fleetUnset"] = main_err(fleet_args, FLEET_RUN_ENV)
+report["parityRecording"]["written"] = sorted(
+    {"%s:%s:%s" % (r["env"], r.get("recordingUpdate"), r["stamp"].get("recordingUpdate"))
+     for r in jsonl(fleet_out) + jsonl(ref_out)})
+report["parityRecording"]["writtenCount"] = len(jsonl(fleet_out)) + len(jsonl(ref_out))
 
 
 def fake_repo(prereg_ts, prereg_json):

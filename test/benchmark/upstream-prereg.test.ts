@@ -98,6 +98,7 @@ function parityRecords(
           graderVersion: OSWORLD_EVALUATE_GRADER,
           sampleSha256: SAMPLE_SHA,
           hostLabel: "synthetic-host",
+          recordingUpdate: "off",
           stamp: pinnedStamp(env === "fleet" ? "myco-fleet" : "utm-reference"),
           ...(env === "reference"
             ? {
@@ -2012,9 +2013,23 @@ describe("#1148: r1-public-prereg-v4.json", () => {
     const v3Parity = v3.parity as Obj;
     const v4Parity = v4.parity as Obj;
     const v3Ref = v3Parity.reference as Obj;
-    const { hypervisor, deviation, hypervisorNote, ...v4RefRest } = v4Parity.reference as Obj;
+    // #1175 (lead ruling 2026-12-07, option 1): parity.reference also records, in place and
+    // before any v4 parity run data, that OSWorld's recording updater is off for both arms.
+    const { hypervisor, deviation, hypervisorNote, recordingUpdate, ...v4RefRest } =
+      v4Parity.reference as Obj;
     const { hypervisor: _v3Hyp, deviation: _v3Dev, ...v3RefRest } = v3Ref;
     expect(v4RefRest).toEqual(v3RefRest);
+    expect(recordingUpdate as string).toMatch(/^off, for BOTH parity arms, fleet and reference/);
+    for (const phrase of [
+      "#1175",
+      'recording_update="off"',
+      "PARITY_RECORDING_UPDATE_MISMATCH",
+      'recordingUpdate: "off"',
+      "RECORD_RECORDING_UPDATE_MISSING",
+      "RECORD_RECORDING_UPDATE_WRONG",
+      "DesktopEnv.evaluate() never reads",
+    ])
+      expect(recordingUpdate as string, phrase).toContain(phrase);
     expect({ ...v4Parity, reference: v3Ref, status: v3Parity.status }).toEqual(v3Parity);
     expect(v4Parity.status as string).toMatch(
       /^Not run\. The reference image Ubuntu-arm\.zip is downloaded \(xlangai\/ubuntu_osworld revision a5d9c3eaae98eebf6e3a0beb84e7e47cf72ae133, sha256 c9cb23c14be6f21c1ec4edb138d8c34486f1213c948f8d2683eef57116b89cc9 verified\)[\s\S]*The parity reference run itself has not happened\.$/,
