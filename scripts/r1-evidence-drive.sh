@@ -1,6 +1,7 @@
 #!/bin/bash
-# One measured R1 evidence trial (#1158) under pre-registration v5
-# (docs/benchmark/upstream/r1-public-prereg-v5.json: 32 steps, 100 s per task, as v4).
+# One measured R1 evidence trial (#1158) under pre-registration v6
+# (docs/benchmark/upstream/r1-public-prereg-v6.json: 32 steps, 100 s per task, as v4; the fleet
+# image digest pinned and the recording updater off, #1177).
 #
 #   bash scripts/r1-evidence-drive.sh OSWORLD_CHECKOUT MYCO_CHECKOUT VENV_PYTHON IMAGE \
 #     TASK_ID ARM RUN_PREFIX RESULTS_ROOT CLAUDE GATE_CMD
@@ -70,12 +71,13 @@
 #   source, the launch exit code and the stamp's sha256. A stamp that is missing (20),
 #   unparseable (21), without a turn timeout (22), not explicit (23), for another run, task or
 #   arm (24), edited after it was written (25), not a run stamp (26) or with a turn timeout that
-#   is not a whole number of seconds from 1 to 100 (27) is refused with that exit code and no
-#   RECORD.md line; 28 when the check itself could not run.
+#   is not a whole number of seconds from 1 to 100 (27), without recordingUpdate "off" (29), or
+#   whose desktop ledger names an image digest other than the pre-registered one (30) is refused
+#   with that exit code and no RECORD.md line; 28 when the check itself could not run.
 #
 # Exit: the launch's exit code (0 ran, 1 runner failed, 2 launcher refusal, 124 stopped at the
 # wall cap) when the stamp is accepted; 2 usage; 3 run directory, output or disk refusal; 10
-# lock held; 20 to 28 stamp refusals; 125 a trial process survived SIGKILL (the lock is kept
+# lock held; 20 to 30 stamp refusals; 125 a trial process survived SIGKILL (the lock is kept
 # until it exits); 129, 130, 131, 143 on SIGHUP, SIGINT, SIGQUIT, SIGTERM.
 #
 # For the driver's own tests only: MYCO_R1_DRIVE_WALL_CAP_S lowers the wall cap (1 to 1800 s)
@@ -343,6 +345,8 @@ case "$stamp_status" in
   25) refuse STAMP_DIGEST_MISMATCH 25 ;;
   26) refuse STAMP_INVALID 26 ;;
   27) refuse TURN_TIMEOUT_OUT_OF_RANGE 27 ;;
+  29) refuse RECORDING_UPDATE_NOT_OFF 29 ;;
+  30) refuse IMAGE_DIGEST_NOT_REGISTERED 30 ;;
   *) refuse STAMP_CHECK_FAILED 28 ;;
 esac
 IFS=$'\t' read -r seconds source sha <<< "$stamp"

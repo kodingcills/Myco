@@ -39,7 +39,7 @@ import { createHash } from "node:crypto";
 import type { ParityAssessment } from "./parity.ts";
 import { MYCO_FLEET, OSWORLD_HARNESS } from "./pins.ts";
 import { NotPlainData, plainCopy } from "./plain-data.ts";
-import { OSWORLD_EVALUATE_GRADER, SETUP_INVALID_CODE } from "./r1-grade.ts";
+import { OSWORLD_EVALUATE_GRADER, R1_RECORDING_UPDATE, SETUP_INVALID_CODE } from "./r1-grade.ts";
 
 /** The action-layer statement the 14:05Z ruling requires, verbatim. */
 export const ACTION_LAYER_SUMMARY = "OSWorld controller, identical across arms";
@@ -176,10 +176,30 @@ export const LEAD_RULINGS_954 = {
 export const R1_BUDGET_CAP = { maxSteps: 50, taskWallClockS: 1800 } as const;
 
 /**
- * The pre-registration now in force (v5, lead ruling 2026-12-07: v4 with the second parity sample;
- * budget and everything else as v4, #1148): the launcher, grader and parity harness cite this one.
+ * The pre-registration now in force (v6, lead rulings 2026-12-07 15:2xZ, 17:0xZ and 17:1xZ: v5
+ * with the fleet image digest pinned to the image parity passed on, the recording updater off for
+ * the R1 setup probe and the live runner, and parity-reference-run cleared after parity attempt 5,
+ * #1181): the launcher, grader and parity harness cite this one.
  */
-export const R1_CURRENT_PREREG = "docs/benchmark/upstream/r1-public-prereg-v5.json";
+export const R1_CURRENT_PREREG = "docs/benchmark/upstream/r1-public-prereg-v6.json";
+
+/**
+ * From v6: the fleet image digest every arm runs, the image that passed parity (attempt 5's fleet
+ * stamp, #1181). A v6-or-later pre-registration registering any other `harness.provider.imageDigest`
+ * is refused (`IMAGE_DIGEST_NOT_PARITY_IMAGE`); with it registered, the grader refuses a fleet run
+ * on any other digest (`r1-grade.ts` `HARNESS_IMAGE_NOT_REGISTERED`), the evidence driver's stamp
+ * check refuses one (`scripts/r1-stamp-check.ts` `IMAGE_DIGEST_NOT_REGISTERED`), and the analysis
+ * refuses a row on one (`ROW_IMAGE_DIGEST_NOT_REGISTERED`).
+ */
+export const R1_FLEET_IMAGE_DIGEST =
+  "sha256:cdba5103b20057d151949488b5046c1d13176130a1d08251dd1d1be07e475526";
+
+/**
+ * Whether a pre-registration's `version` is 6 or later (an integer): from v6 the fleet image
+ * digest must be `R1_FLEET_IMAGE_DIGEST` and `harness.recordingUpdate` must register the
+ * recording updater off (#1177).
+ */
+const fromV6 = (version: unknown): boolean => Number.isInteger(version) && (version as number) >= 6;
 
 /**
  * Lead ruling 2026-12-06 (labelled 08:0xZ), ruling (b) applied, recorded in v4 (#1148): the final
@@ -368,6 +388,16 @@ export function preregProblems(
     typeof provider.imageDigest !== "string"
   )
     out.push("HARNESS_PROVIDER_NOT_FLEET");
+  // v6 (lead ruling 2026-12-07 15:2xZ): the digest is the image that passed parity, nothing else.
+  if (fromV6(prereg.version) && provider.imageDigest !== R1_FLEET_IMAGE_DIGEST)
+    out.push("IMAGE_DIGEST_NOT_PARITY_IMAGE");
+  // v6 (#1177, lead ruling 2026-12-07 17:1xZ): the recording updater is registered off.
+  if (
+    fromV6(prereg.version) &&
+    (typeof harness.recordingUpdate !== "string" ||
+      !harness.recordingUpdate.startsWith(`${R1_RECORDING_UPDATE},`))
+  )
+    out.push("RECORDING_UPDATE_NOT_OFF");
   const runner = obj(prereg.agentRunner);
   if (runner.file !== OSWORLD_HARNESS.agentRunner || runner.commit !== OSWORLD_HARNESS.commit)
     out.push("AGENT_RUNNER_NOT_PINNED");

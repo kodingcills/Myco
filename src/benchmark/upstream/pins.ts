@@ -80,9 +80,11 @@ export const OSWORLD_HARNESS = {
    * lookup kept to `aws` only (#1117), and the route close on worker exit (#1130). All three arms
    * run this same patched runner; arms no-gate and
    * self-check bypass the gate by configuration. The runner also performs the shared Impress
-   * setup before binding a trial (#1145). A run stamp must carry the actual patched pins below.
+   * setup before binding a trial (#1145), and builds its DesktopEnv with OSWorld's recording
+   * updater off, explicitly (`recording_update="off"`, #1177; pre-registration v6). A run stamp
+   * must carry the actual patched pins below.
    */
-  patchedAgentRunnerSha256: "7ed088acf302b20a1007fb0a4985bab3271e05c6bc0b70e9e0674c6bf9c025fe",
+  patchedAgentRunnerSha256: "852b4cf3f91c0d4c0c1a27c5721936c5a21a0cfc884f0e88d4f11d85aaa3023f",
   /**
    * Every harness file a run uses patched, with its patched SHA-256: the runner ($0 route, gate
    * hook and the `myco-fleet` provider choice), the task loop's skip for already-prepared
@@ -93,7 +95,7 @@ export const OSWORLD_HARNESS = {
    */
   patchedFiles: {
     "scripts/python/run_multienv_claude.py":
-      "7ed088acf302b20a1007fb0a4985bab3271e05c6bc0b70e9e0674c6bf9c025fe",
+      "852b4cf3f91c0d4c0c1a27c5721936c5a21a0cfc884f0e88d4f11d85aaa3023f",
     "lib_run_single.py": "1acb49e64ec46684c20e350016d6c8ed13ab6d72ebe0b9ea316973a457a22864",
     "desktop_env/desktop_env.py":
       "383fc1e64c5aaa22de779645ab7911180878242379413d38fb59e002ed75340d",
@@ -108,7 +110,7 @@ export const OSWORLD_HARNESS = {
    * added, changed, removed or linked) is refused; the upstream CI job recomputes it.
    */
   importSurface: "src/benchmark/upstream/osworld-import-surface.json",
-  importSurfaceSha256: "11e4435726f71e94e1776a66ac9a3f5a5fe23eae7dee82f6a1ef28bd9b974a48",
+  importSurfaceSha256: "0797bd895b91d3d7750907d52cfc43fef5ec5b1cfe34910832cc70ae7b091d21",
   /** Providers the patched runner's --provider_name accepts (upstream's six plus the fleet). */
   providers: ["aws", "virtualbox", "vmware", "docker", "azure", "pyromind", "myco-fleet"],
   files: {

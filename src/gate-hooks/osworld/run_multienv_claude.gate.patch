@@ -74,8 +74,13 @@
          env = DesktopEnv(
              path_to_vm=args.path_to_vm,
              action_space=args.action_space,
-@@ -264,27 +262,6 @@
-             client_password=args.client_password
+@@ -261,30 +259,10 @@
+             os_type="Ubuntu",
+             require_a11y_tree=args.observation_type in ["a11y_tree", "screenshot_a11y_tree", "som"],
+             enable_proxy=False,
+-            client_password=args.client_password
++            client_password=args.client_password,
++            recording_update="off",  # Myco R1 (#1177): the recording updater off, explicitly, as parity ran
          )
          active_environments.append(env)
 -        if True:
@@ -102,7 +107,7 @@
          logger.info(f"Process {current_process().name} started.")
          while True:
              try:
-@@ -311,8 +288,20 @@
+@@ -311,8 +289,20 @@
                  )
                  os.makedirs(example_result_dir, exist_ok=True)
                  try:
@@ -124,7 +129,7 @@
                          env,
                          example,
                          args.max_steps,
-@@ -320,6 +309,7 @@
+@@ -320,6 +310,7 @@
                          args,
                          example_result_dir,
                          shared_scores,
@@ -132,7 +137,7 @@
                      )
                  except Exception as e:
                      import traceback
-@@ -356,6 +346,12 @@
+@@ -356,6 +347,12 @@
          import traceback
          logger.error(traceback.format_exc())
      finally:
