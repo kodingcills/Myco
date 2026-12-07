@@ -1,0 +1,512 @@
+/**
+ * The gate's own `.docx` reader (#1184): the persisted-state reader for Writer tasks of the
+ * R1 public path. It turns a saved WordprocessingML package into paragraphs of runs with
+ * their EFFECTIVE properties (direct formatting, then the character style, then the paragraph
+ * style chain, then the document defaults), plus tables and page footers. The instruction
+ * specs (`osworld-instruction.ts`) judge that model.
+ *
+ * Fail closed. The reader refuses (an `OoxmlError`, code only; the family answers `uncertain`
+ * STATE_CORRUPT) anything whose text or formatting it would otherwise read wrong:
+ *  - tracked changes (`w:ins`, `w:del`, `w:moveFrom`, `w:moveTo`, deleted text);
+ *  - text boxes and shapes holding text (`w:txbxContent`), sub-documents, `w:sym`;
+ *  - hidden text (effective `w:vanish`);
+ *  - any `w:t` in the main part that the walk did not read (a safety net: text in a place
+ *    the reader does not model is never silently skipped).
+ * A property set through the theme (`w:asciiTheme`) is unknown, never a value.
+ *
+ * Independence: gate code only. It reads the persisted document and nothing else.
+ */
+import {
+  childElements,
+  descendants,
+  kid,
+  kids,
+  nsAttr,
+  type OoxmlPackage,
+  ooxmlFail,
+  openPackage,
+  ownText,
+  REL_NS,
+} from "./ooxml-package.ts";
+import type { XmlElement } from "./xlsx-document.ts";
+
+export const W_NS = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
+const A_NS = "http://schemas.openxmlformats.org/drawingml/2006/main";
+
+const DOCX_MAIN_TYPES: ReadonlySet<string> = new Set([
+  "application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml",
+  "application/vnd.openxmlformats-officedocument.wordprocessingml.template.main+xml",
+]);
+
+/** Effective run properties. `null` = set through something the gate does not resolve. */
+export interface RunProps {
+  readonly font: string | null | undefined;
+  /** Half-points (`w:sz`). */
+  readonly size: number | undefined;
+  readonly bold: boolean;
+  readonly italic: boolean;
+  readonly strike: boolean;
+  readonly caps: boolean;
+  readonly vertAlign: string | undefined;
+  /** Upper-case hex (`FF0000`), `auto`, or undefined when unset everywhere. */
+  readonly color: string | undefined;
+  readonly highlight: string | undefined;
+}
+
+export interface DocxRun {
+  readonly text: string;
+  readonly props: RunProps;
+}
+
+export interface DocxParagraph {
+  readonly runs: readonly DocxRun[];
+  /** The paragraph's text: run text, `\t` for a tab, `\n` for a line break, `\f` for a page break. */
+  readonly text: string;
+  /** Effective alignment, normalized: left, center, right, both (`left` when unset everywhere). */
+  readonly align: string;
+  /** Effective line spacing (`w:spacing` `line`/`lineRule`), undefined when unset everywhere. */
+  readonly line: number | undefined;
+  readonly lineRule: string | undefined;
+  /** Effective tab stops (style chain then direct; a `clear` removes one). */
+  readonly tabs: readonly { readonly val: string; readonly pos: number }[];
+  /** Field instructions in the paragraph (`w:fldSimple`, `w:instrText`). */
+  readonly fields: readonly string[];
+  readonly images: number;
+  readonly inTable: boolean;
+}
+
+export interface DocxTable {
+  /** Cell texts by row (paragraph texts joined with `\n`). */
+  readonly rows: readonly (readonly string[])[];
+}
+
+export interface DocxFooter {
+  readonly type: string;
+  readonly paragraphs: readonly DocxParagraph[];
+}
+
+export interface DocxSection {
+  readonly titlePage: boolean;
+  readonly footers: readonly DocxFooter[];
+}
+
+export interface DocxDocument {
+  /** Every paragraph of the body, in order, table cells included (`inTable`). */
+  readonly paragraphs: readonly DocxParagraph[];
+  readonly tables: readonly DocxTable[];
+  readonly sections: readonly DocxSection[];
+}
+
+// ---------------------------------------------------------------------------
+// Properties
+// ---------------------------------------------------------------------------
+
+interface RawRun {
+  font?: string | null;
+  size?: number;
+  bold?: boolean;
+  italic?: boolean;
+  strike?: boolean;
+  caps?: boolean;
+  vanish?: boolean;
+  vertAlign?: string;
+  color?: string;
+  highlight?: string;
+}
+
+interface RawPara {
+  align?: string;
+  line?: number;
+  lineRule?: string;
+  tabs?: { val: string; pos: number }[];
+}
+
+function wAttr(el: XmlElement | undefined, local: string): string | undefined {
+  return el ? nsAttr(el, W_NS, local) : undefined;
+}
+
+function onOff(el: XmlElement | undefined): boolean | undefined {
+  if (!el) return undefined;
+  const v = wAttr(el, "val");
+  if (v === undefined || v === "true" || v === "1" || v === "on") return true;
+  if (v === "false" || v === "0" || v === "off") return false;
+  ooxmlFail("DOCX_PROPERTY");
+}
+
+function intAttr(el: XmlElement | undefined, local: string): number | undefined {
+  const v = wAttr(el, local);
+  if (v === undefined) return undefined;
+  if (!/^-?\d{1,9}$/.test(v)) ooxmlFail("DOCX_PROPERTY");
+  return Number(v);
+}
+
+function readRunProps(rPr: XmlElement | undefined): RawRun {
+  const out: RawRun = {};
+  if (!rPr) return out;
+  const fonts = kid(rPr, "rFonts", W_NS);
+  if (fonts) {
+    if (wAttr(fonts, "asciiTheme") !== undefined || wAttr(fonts, "hAnsiTheme") !== undefined)
+      out.font = null;
+    else {
+      const ascii = wAttr(fonts, "ascii");
+      const hAnsi = wAttr(fonts, "hAnsi");
+      if (ascii !== undefined && hAnsi !== undefined && ascii !== hAnsi) out.font = null;
+      else if (ascii !== undefined || hAnsi !== undefined) out.font = ascii ?? hAnsi;
+    }
+  }
+  const sz = intAttr(kid(rPr, "sz", W_NS), "val");
+  if (sz !== undefined) out.size = sz;
+  const flags: [keyof RawRun, string][] = [
+    ["bold", "b"],
+    ["italic", "i"],
+    ["caps", "caps"],
+    ["vanish", "vanish"],
+  ];
+  for (const [key, local] of flags) {
+    const v = onOff(kid(rPr, local, W_NS));
+    if (v !== undefined) (out as Record<string, unknown>)[key] = v;
+  }
+  const strike = onOff(kid(rPr, "strike", W_NS));
+  const dstrike = onOff(kid(rPr, "dstrike", W_NS));
+  if (strike !== undefined || dstrike !== undefined) out.strike = Boolean(strike || dstrike);
+  const smallCaps = onOff(kid(rPr, "smallCaps", W_NS));
+  if (smallCaps) out.caps = true;
+  const va = wAttr(kid(rPr, "vertAlign", W_NS), "val");
+  if (va !== undefined) out.vertAlign = va;
+  const color = kid(rPr, "color", W_NS);
+  if (color) {
+    if (wAttr(color, "themeColor") !== undefined) out.color = "theme";
+    else {
+      const v = wAttr(color, "val");
+      if (v !== undefined) out.color = v.toUpperCase() === "AUTO" ? "auto" : v.toUpperCase();
+    }
+  }
+  const hl = wAttr(kid(rPr, "highlight", W_NS), "val");
+  if (hl !== undefined) out.highlight = hl;
+  if (kid(rPr, "shd", W_NS)) {
+    const fill = wAttr(kid(rPr, "shd", W_NS), "fill");
+    if (fill !== undefined && fill.toLowerCase() !== "auto") out.highlight ??= `shd:${fill}`;
+  }
+  return out;
+}
+
+const ALIGN: Record<string, string> = {
+  left: "left",
+  start: "left",
+  center: "center",
+  right: "right",
+  end: "right",
+  both: "both",
+  distribute: "both",
+};
+
+function readParaProps(pPr: XmlElement | undefined): RawPara {
+  const out: RawPara = {};
+  if (!pPr) return out;
+  const jc = wAttr(kid(pPr, "jc", W_NS), "val");
+  if (jc !== undefined) out.align = ALIGN[jc] ?? jc;
+  const spacing = kid(pPr, "spacing", W_NS);
+  const line = intAttr(spacing, "line");
+  if (line !== undefined) out.line = line;
+  const rule = wAttr(spacing, "lineRule");
+  if (rule !== undefined) out.lineRule = rule;
+  const tabs = kid(pPr, "tabs", W_NS);
+  if (tabs)
+    out.tabs = kids(tabs, "tab", W_NS).map((t) => ({
+      val: wAttr(t, "val") ?? "",
+      pos: intAttr(t, "pos") ?? 0,
+    }));
+  return out;
+}
+
+interface Style {
+  readonly type: string;
+  readonly basedOn: string | undefined;
+  readonly run: RawRun;
+  readonly para: RawPara;
+}
+
+interface Styles {
+  readonly byId: ReadonlyMap<string, Style>;
+  readonly defaultPara: string | undefined;
+  readonly defaultRun: RawRun;
+  readonly defaultParaProps: RawPara;
+}
+
+function readStyles(root: XmlElement | undefined): Styles {
+  const byId = new Map<string, Style>();
+  let defaultPara: string | undefined;
+  let defaultRun: RawRun = {};
+  let defaultParaProps: RawPara = {};
+  if (root) {
+    const docDefaults = kid(root, "docDefaults", W_NS);
+    defaultRun = readRunProps(kid(kid(docDefaults, "rPrDefault", W_NS), "rPr", W_NS));
+    defaultParaProps = readParaProps(kid(kid(docDefaults, "pPrDefault", W_NS), "pPr", W_NS));
+    for (const s of kids(root, "style", W_NS)) {
+      const id = wAttr(s, "styleId");
+      if (id === undefined) continue;
+      const type = wAttr(s, "type") ?? "paragraph";
+      byId.set(id, {
+        type,
+        basedOn: wAttr(kid(s, "basedOn", W_NS), "val"),
+        run: readRunProps(kid(s, "rPr", W_NS)),
+        para: readParaProps(kid(s, "pPr", W_NS)),
+      });
+      const isDefault = wAttr(s, "default");
+      if (type === "paragraph" && (isDefault === "1" || isDefault === "true")) defaultPara = id;
+    }
+  }
+  return { byId, defaultPara, defaultRun, defaultParaProps };
+}
+
+/** A style and its `basedOn` ancestors, most general first. A cycle is refused. */
+function chain(styles: Styles, id: string | undefined): Style[] {
+  const out: Style[] = [];
+  const seen = new Set<string>();
+  let at = id;
+  while (at !== undefined) {
+    if (seen.has(at)) ooxmlFail("DOCX_STYLE_CYCLE");
+    seen.add(at);
+    const s = styles.byId.get(at);
+    if (!s) break;
+    out.unshift(s);
+    at = s.basedOn;
+  }
+  return out;
+}
+
+function mergeRun(layers: readonly RawRun[]): RawRun {
+  const out: RawRun = {};
+  for (const layer of layers)
+    for (const [k, v] of Object.entries(layer))
+      if (v !== undefined) (out as Record<string, unknown>)[k] = v;
+  return out;
+}
+
+function mergeTabs(layers: readonly RawPara[]): { val: string; pos: number }[] {
+  const byPos = new Map<number, string>();
+  for (const layer of layers)
+    for (const t of layer.tabs ?? []) {
+      if (t.val === "clear") byPos.delete(t.pos);
+      else byPos.set(t.pos, t.val);
+    }
+  return [...byPos].map(([pos, val]) => ({ pos, val })).sort((a, b) => a.pos - b.pos);
+}
+
+// ---------------------------------------------------------------------------
+// The walk
+// ---------------------------------------------------------------------------
+
+const REFUSED: Record<string, string> = {
+  ins: "DOCX_TRACKED_CHANGES",
+  del: "DOCX_TRACKED_CHANGES",
+  moveFrom: "DOCX_TRACKED_CHANGES",
+  moveTo: "DOCX_TRACKED_CHANGES",
+  delText: "DOCX_TRACKED_CHANGES",
+  txbxContent: "DOCX_TEXT_BOX",
+  subDoc: "DOCX_SUBDOCUMENT",
+  sym: "DOCX_SYMBOL",
+};
+
+/** Containers inside a paragraph whose runs belong to the paragraph. */
+const RUN_CONTAINERS = new Set(["hyperlink", "smartTag", "customXml", "fldSimple", "sdtContent"]);
+
+interface Walk {
+  readonly styles: Styles;
+  /** Count of `w:t` elements read, for the unread-text safety net. */
+  textNodes: number;
+}
+
+function readParagraph(p: XmlElement, walk: Walk, inTable: boolean): DocxParagraph {
+  const { styles } = walk;
+  const pPr = kid(p, "pPr", W_NS);
+  const pStyleId = wAttr(kid(pPr, "pStyle", W_NS), "val") ?? styles.defaultPara;
+  const pChain = chain(styles, pStyleId);
+  const paraLayers = [styles.defaultParaProps, ...pChain.map((s) => s.para), readParaProps(pPr)];
+  const para: RawPara = {};
+  for (const layer of paraLayers) Object.assign(para, stripUndef(layer));
+  const baseRun = [styles.defaultRun, ...pChain.map((s) => s.run)];
+  const runs: DocxRun[] = [];
+  const fields: string[] = [];
+  let images = 0;
+  let text = "";
+  if (onOff(kid(pPr, "pageBreakBefore", W_NS))) text += "\f";
+
+  const readRun = (r: XmlElement) => {
+    const rPr = kid(r, "rPr", W_NS);
+    const rStyle = wAttr(kid(rPr, "rStyle", W_NS), "val");
+    const raw = mergeRun([
+      ...baseRun,
+      ...chain(styles, rStyle).map((s) => s.run),
+      readRunProps(rPr),
+    ]);
+    if (raw.vanish) ooxmlFail("DOCX_HIDDEN_TEXT");
+    let runText = "";
+    for (const c of childElements(r)) {
+      if (c.ns !== W_NS) {
+        if (c.local === "AlternateContent") images += descendants(c).some(isBlip) ? 1 : 0;
+        continue;
+      }
+      const refused = REFUSED[c.local];
+      if (refused) ooxmlFail(refused);
+      switch (c.local) {
+        case "t":
+          walk.textNodes++;
+          runText += ownText(c);
+          break;
+        case "tab":
+          runText += "\t";
+          break;
+        case "br":
+          runText += wAttr(c, "type") === "page" ? "\f" : "\n";
+          break;
+        case "cr":
+          runText += "\n";
+          break;
+        case "noBreakHyphen":
+          runText += "-";
+          break;
+        case "instrText":
+          fields.push(ownText(c));
+          break;
+        case "drawing":
+        case "pict":
+        case "object":
+          if (descendants(c).some((d) => d.local === "txbxContent")) ooxmlFail("DOCX_TEXT_BOX");
+          if (descendants(c).some(isBlip) || c.local !== "drawing") images++;
+          break;
+        default:
+          break;
+      }
+    }
+    text += runText;
+    runs.push({ text: runText, props: finalRun(raw) });
+  };
+
+  const visit = (el: XmlElement) => {
+    for (const c of childElements(el)) {
+      if (c.ns !== W_NS) continue;
+      const refused = REFUSED[c.local];
+      if (refused) ooxmlFail(refused);
+      if (c.local === "r") readRun(c);
+      else if (c.local === "fldSimple") {
+        fields.push(wAttr(c, "instr") ?? "");
+        visit(c);
+      } else if (c.local === "sdt") visit(kid(c, "sdtContent", W_NS) ?? c);
+      else if (RUN_CONTAINERS.has(c.local)) visit(c);
+    }
+  };
+  visit(p);
+  return {
+    runs,
+    text,
+    align: para.align ?? "left",
+    line: para.line,
+    lineRule: para.lineRule,
+    tabs: mergeTabs(paraLayers),
+    fields,
+    images,
+    inTable,
+  };
+}
+
+function isBlip(el: XmlElement): boolean {
+  return el.local === "blip" && el.ns === A_NS;
+}
+
+function stripUndef<T extends object>(o: T): Partial<T> {
+  return Object.fromEntries(Object.entries(o).filter(([, v]) => v !== undefined)) as Partial<T>;
+}
+
+function finalRun(raw: RawRun): RunProps {
+  return {
+    font: raw.font,
+    size: raw.size,
+    bold: raw.bold ?? false,
+    italic: raw.italic ?? false,
+    strike: raw.strike ?? false,
+    caps: raw.caps ?? false,
+    vertAlign: raw.vertAlign,
+    color: raw.color,
+    highlight: raw.highlight,
+  };
+}
+
+interface Block {
+  paragraphs: DocxParagraph[];
+  tables: DocxTable[];
+  sectPrs: XmlElement[];
+}
+
+function readBlocks(container: XmlElement, walk: Walk, inTable: boolean, out: Block): void {
+  for (const c of childElements(container)) {
+    if (c.ns !== W_NS) {
+      if (c.local === "AlternateContent") ooxmlFail("DOCX_ALTERNATE_CONTENT");
+      continue;
+    }
+    const refused = REFUSED[c.local];
+    if (refused) ooxmlFail(refused);
+    if (c.local === "p") {
+      out.paragraphs.push(readParagraph(c, walk, inTable));
+      const sect = kid(kid(c, "pPr", W_NS), "sectPr", W_NS);
+      if (sect) out.sectPrs.push(sect);
+    } else if (c.local === "tbl") {
+      const rows: string[][] = [];
+      for (const tr of kids(c, "tr", W_NS)) {
+        const cells: string[] = [];
+        for (const tc of kids(tr, "tc", W_NS)) {
+          const inner: Block = { paragraphs: [], tables: out.tables, sectPrs: [] };
+          readBlocks(tc, walk, true, inner);
+          out.paragraphs.push(...inner.paragraphs);
+          cells.push(inner.paragraphs.map((p) => p.text).join("\n"));
+        }
+        rows.push(cells);
+      }
+      out.tables.push({ rows });
+    } else if (c.local === "sdt") {
+      readBlocks(kid(c, "sdtContent", W_NS) ?? c, walk, inTable, out);
+    } else if (c.local === "customXml") {
+      readBlocks(c, walk, inTable, out);
+    } else if (c.local === "sectPr") {
+      out.sectPrs.push(c);
+    }
+  }
+}
+
+function countText(root: XmlElement): number {
+  return descendants(root).filter((d) => d.local === "t" && d.ns === W_NS).length;
+}
+
+function readPart(pkg: OoxmlPackage, name: string, styles: Styles, rootLocal: string): Block {
+  const root = pkg.xml(name);
+  if (!root || root.ns !== W_NS || root.local !== rootLocal) ooxmlFail("DOCX_PART");
+  const walk: Walk = { styles, textNodes: 0 };
+  const container = rootLocal === "document" ? kid(root, "body", W_NS) : root;
+  if (!container) ooxmlFail("DOCX_PART");
+  const out: Block = { paragraphs: [], tables: [], sectPrs: [] };
+  readBlocks(container, walk, false, out);
+  if (walk.textNodes !== countText(root)) ooxmlFail("DOCX_TEXT_UNREAD");
+  return out;
+}
+
+/** Read a saved Writer document. Throws `OoxmlError` (a code only) on anything it refuses. */
+export function readDocxDocument(bytes: Uint8Array): DocxDocument {
+  const pkg = openPackage(bytes, DOCX_MAIN_TYPES);
+  const rels = pkg.rels(pkg.main);
+  const stylesRel = [...rels.values()].find((r) => r.type === `${REL_NS}/styles`);
+  const styles = readStyles(stylesRel ? pkg.xml(stylesRel.target) : undefined);
+  const body = readPart(pkg, pkg.main, styles, "document");
+  const sections: DocxSection[] = body.sectPrs.map((sect) => ({
+    titlePage: onOff(kid(sect, "titlePg", W_NS)) ?? false,
+    footers: kids(sect, "footerReference", W_NS).map((ref) => {
+      const id = nsAttr(ref, REL_NS, "id");
+      const rel = id === undefined ? undefined : rels.get(id);
+      if (!rel || rel.external) ooxmlFail("DOCX_FOOTER");
+      return {
+        type: wAttr(ref, "type") ?? "default",
+        paragraphs: readPart(pkg, rel.target, styles, "ftr").paragraphs,
+      };
+    }),
+  }));
+  return { paragraphs: body.paragraphs, tables: body.tables, sections };
+}

@@ -830,3 +830,145 @@ describe("the gate and its OSWorld DONE hook are independent of the upstream eva
     }
   });
 });
+
+/**
+ * #1184 (pre-registration v6 `gateOracleConstraint`): the per-task instruction specs for the
+ * 115 HF-dependent tasks, and the code that builds and applies them, are independent of the
+ * upstream evaluator. No spec and no spec-building or spec-applying module names or reads
+ * the evaluator config, its getters, `expected` / `cloud_file` gold assets, evaluator output
+ * or the task configuration; every spec reads only the agent's persisted state (a guest file
+ * under `osworld/home/user/` or the captured LibreOffice profile).
+ */
+describe("#1184: the instruction specs and their builder never read the evaluator, its getters, gold assets or output", () => {
+  const SPEC_FILE = join(ROOT, "src", "gate", "osworld-tasks.json");
+  const BUILDER = join(ROOT, "scripts", "build-osworld-instruction-specs.ts");
+  const SPEC_CODE = [
+    BUILDER,
+    ...["osworld-instruction.ts", "docx-document.ts", "pptx-document.ts", "ooxml-package.ts"].map(
+      (f) => join(ROOT, "src", "gate", f),
+    ),
+  ];
+  const GATE_DIR = join(ROOT, "src", "gate");
+  const strip = (code: string) => code.replace(/^\s*(\/\/|\*|\/\*\*).*$/gm, "");
+  /** Names of the evaluator, its config, getters, gold assets, output, or the task file. */
+  const FORBIDDEN_CODE =
+    /desktop_env|evaluat|\bmetrics\b|\bgetters?\b|cloud_file|\bgold\b|\bexpected\b|result\.txt|evaluation_examples|tasks\.jsonl|benchmark\/upstream|osworld-office-v1|huggingface/i;
+  /** In a spec: anything that points at gold, the evaluator, a cache or a download. */
+  const FORBIDDEN_SPEC =
+    /evaluat|cloud_file|\bgold\b|expected|getter|result\.txt|https?:|huggingface|\bcache\b|evaluation_examples|\bscore/i;
+  const ENTRY_KEYS = ["family", "id", "spec", "stateFile", "title"];
+  const SPEC_KEYS = new Set(["reader", "instructionSha256", "checks", "uncertain", "limits"]);
+  const STATE = /^osworld\/(home\/user\/[^/][^\0]*|libreoffice\/registrymodifications\.xcu)$/;
+
+  /** Problems in a tasks file's instruction specs: each a "<id>: <why>" line. */
+  const specProblems = (text: string): string[] => {
+    const out: string[] = [];
+    const tasks = (JSON.parse(text) as { tasks: Record<string, unknown>[] }).tasks;
+    for (const t of tasks.filter((x) => x.family === "osworld-instruction")) {
+      const id = String(t.id);
+      if (JSON.stringify(Object.keys(t).sort()) !== JSON.stringify(ENTRY_KEYS))
+        out.push(`${id}: entry fields ${Object.keys(t).join(",")}`);
+      const spec = t.spec as Record<string, unknown>;
+      for (const k of Object.keys(spec ?? {}))
+        if (!SPEC_KEYS.has(k)) out.push(`${id}: spec field ${k}`);
+      const state = String(t.stateFile);
+      if (!STATE.test(state) || state.split("/").includes(".."))
+        out.push(`${id}: stateFile ${state}`);
+      const hit = JSON.stringify(t).match(FORBIDDEN_SPEC);
+      if (hit) out.push(`${id}: names ${hit[0]}`);
+    }
+    return out;
+  };
+
+  /** The runtime import graph: `import type` is erased, so it is not followed. */
+  const runtimeWalk = (
+    entry: string,
+    seen = new Map<string, string[]>(),
+  ): Map<string, string[]> => {
+    if (seen.has(entry)) return seen;
+    const source = readFileSync(entry, "utf8").replace(/^import\s+type\s[^;]*;/gm, "");
+    const specs = specifiers(source);
+    seen.set(entry, specs);
+    for (const spec of specs)
+      if (spec.startsWith(".")) runtimeWalk(resolve(dirname(entry), spec), seen);
+    return seen;
+  };
+
+  /** Problems in a spec module: a forbidden name (in it or anything it runs), or code outside src/gate. */
+  const codeProblems = (file: string): string[] => {
+    const out: string[] = [];
+    for (const [mod] of runtimeWalk(file)) {
+      const hit = strip(readFileSync(mod, "utf8")).match(FORBIDDEN_CODE);
+      if (hit) out.push(`${relative(ROOT, mod)} names ${hit[0]}`);
+    }
+    for (const [mod, specs] of runtimeWalk(file)) {
+      if (
+        mod !== file &&
+        !mod.startsWith(`${GATE_DIR}/`) &&
+        !mod.startsWith(join(ROOT, "src", "core"))
+      )
+        out.push(`${relative(ROOT, mod)} reached from ${relative(ROOT, file)}`);
+      for (const spec of specs)
+        if (
+          !spec.startsWith(".") &&
+          !["node:fs", "node:path", "node:zlib", "node:crypto"].includes(spec)
+        )
+          out.push(`${relative(ROOT, mod)} imports ${spec}`);
+    }
+    return out;
+  };
+
+  it("has the spec file, its builder and its readers to check, and 115 specs", () => {
+    for (const f of [SPEC_FILE, ...SPEC_CODE]) expect(existsSync(f), relative(ROOT, f)).toBe(true);
+    const tasks = (JSON.parse(readFileSync(SPEC_FILE, "utf8")) as { tasks: { family: string }[] })
+      .tasks;
+    expect(tasks.filter((t) => t.family === "osworld-instruction")).toHaveLength(115);
+  });
+
+  it("no spec names the evaluator, a getter, a gold asset, a cache or a download; every spec reads only the agent's persisted state", () => {
+    expect(specProblems(readFileSync(SPEC_FILE, "utf8"))).toEqual([]);
+  });
+
+  it("no spec-building or spec-applying module names the evaluator, its config, gold assets or output, or reaches code outside src/gate", () => {
+    expect(SPEC_CODE.flatMap(codeProblems)).toEqual([]);
+  });
+
+  it("the checks bite: a spec reading a gold file, a spec with a gold input, and a builder reading the evaluator are reported", () => {
+    const text = readFileSync(SPEC_FILE, "utf8");
+    const parsed = JSON.parse(text) as { tasks: Record<string, unknown>[] };
+    const target = parsed.tasks.find((t) => t.family === "osworld-instruction");
+    const id = String(target?.id);
+    // Mutant: the spec reads a gold file instead of the agent's document.
+    const goldState = structuredClone(parsed);
+    (goldState.tasks.find((t) => t.id === id) as Record<string, unknown>).stateFile =
+      `osworld/home/user/../cache/${id}/gold.xlsx`;
+    expect(specProblems(JSON.stringify(goldState))).toEqual(
+      expect.arrayContaining([expect.stringContaining(`${id}: stateFile`)]),
+    );
+    // Mutant: the spec carries a gold asset as an extra input.
+    const goldInput = structuredClone(parsed);
+    const spec = (goldInput.tasks.find((t) => t.id === id) as { spec: Record<string, unknown> })
+      .spec;
+    spec.reference = "https://huggingface.co/datasets/x/resolve/main/expected.xlsx";
+    expect(specProblems(JSON.stringify(goldInput))).toEqual(
+      expect.arrayContaining([
+        `${id}: spec field reference`,
+        expect.stringContaining(`${id}: names`),
+      ]),
+    );
+    // Mutant: a builder that reads the evaluator out of the task file.
+    const dir = mkdtempSync(join(tmpdir(), "spec-bite-"));
+    try {
+      const planted = join(dir, "builder.ts");
+      writeFileSync(
+        planted,
+        'import { readFileSync } from "node:fs";\nconst rows = readFileSync("tasks.jsonl", "utf8");\nconst e = JSON.parse(rows).evaluator;\n',
+      );
+      expect(codeProblems(planted)).toEqual([
+        expect.stringMatching(/names (tasks\.jsonl|evaluat)/i),
+      ]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
