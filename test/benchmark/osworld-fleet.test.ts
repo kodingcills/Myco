@@ -1000,6 +1000,7 @@ describe("parity.ts on records (synthetic inputs, not results)", () => {
       revision: OSWORLD_HF_ASSETS.revision,
       moduleSha256: OSWORLD_HF_ASSETS.moduleSha256,
     },
+    recordingUpdate: "off",
   });
   const records = (
     score: (env: string, seq: string, id: string) => number | null = (_e, s) =>
@@ -1145,6 +1146,23 @@ describe("parity.ts on records (synthetic inputs, not results)", () => {
       [withRec(0, "OFF"), `RECORD_RECORDING_UPDATE_WRONG:${fleetWhere}`],
       [withRec(lastRef, undefined), `RECORD_RECORDING_UPDATE_MISSING:${lastWhere}`],
       [withRec(lastRef, "auto"), `RECORD_RECORDING_UPDATE_WRONG:${lastWhere}`],
+    );
+    // #1176 verifier note: the record's run stamp must say off too, on both envs.
+    const withStampRec = (i: number, value: unknown) =>
+      records().map((r, j) => {
+        if (j !== i) return r;
+        const { recordingUpdate: _drop, ...stampRest } = r.stamp as typeof r.stamp & {
+          recordingUpdate?: unknown;
+        };
+        const s = value === undefined ? stampRest : { ...stampRest, recordingUpdate: value };
+        return { ...r, stamp: s } as ParityRecord;
+      });
+    cases.push(
+      [withStampRec(0, undefined), `RECORD_STAMP_RECORDING_UPDATE_WRONG:${fleetWhere}`],
+      [withStampRec(0, "auto"), `RECORD_STAMP_RECORDING_UPDATE_WRONG:${fleetWhere}`],
+      [withStampRec(0, ["off"]), `RECORD_STAMP_RECORDING_UPDATE_WRONG:${fleetWhere}`],
+      [withStampRec(lastRef, undefined), `RECORD_STAMP_RECORDING_UPDATE_WRONG:${lastWhere}`],
+      [withStampRec(lastRef, "check"), `RECORD_STAMP_RECORDING_UPDATE_WRONG:${lastWhere}`],
     );
     const withHv = (hv: unknown) =>
       records().map((r, i) => (i === lastRef ? { ...r, hypervisor: hv } : r));

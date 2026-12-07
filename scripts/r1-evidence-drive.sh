@@ -35,8 +35,10 @@
 #   as SIGTERM, which the pinned OSWorld runner and the agent's Session handle. So a closed
 #   terminal or Ctrl-\ stops `claude` (which runs in a session of its own) through Session's
 #   normal close, while its parent is still alive for the sweep to follow.
-# - Operating rule: an evidence driver always runs detached (nohup or setsid) under a watchdog,
-#   never from an interactive terminal.
+# - Operating rule: an evidence driver always runs under scripts/r1-evidence-watchdog.sh (same
+#   arguments, itself under nohup), which starts it in a session of its own, logs liveness,
+#   enforces an outer wall cap and disk floor, and always logs an END line; never from an
+#   interactive terminal.
 # - Known limits:
 #   - A descendant that leaves its group (setsid or setpgid) is followed only through its
 #     parent, so it escapes if its parent dies before a scan has seen it. In the real trial tree

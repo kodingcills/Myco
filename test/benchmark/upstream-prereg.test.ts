@@ -79,6 +79,12 @@ const at = (p: Obj, ...path: (string | number)[]): Obj =>
 /** An arm's SETUP_INVALID count and task ids when it has none (#1148). */
 const NO_SETUP_INVALID = { setupInvalid: 0, setupInvalidTaskIds: [] as string[] };
 
+/** A parity record's run stamp: the pinned harness stamp, with the recording updater off. */
+const parityStamp = (provider: "myco-fleet" | "utm-reference") => ({
+  ...pinnedStamp(provider),
+  recordingUpdate: "off",
+});
+
 /** A passing parity assessment over admissible synthetic records (fleet matches reference). */
 function parityRecords(
   over: Partial<ParityRecord> = {},
@@ -99,7 +105,7 @@ function parityRecords(
           sampleSha256: SAMPLE_SHA,
           hostLabel: "synthetic-host",
           recordingUpdate: "off",
-          stamp: pinnedStamp(env === "fleet" ? "myco-fleet" : "utm-reference"),
+          stamp: parityStamp(env === "fleet" ? "myco-fleet" : "utm-reference"),
           ...(env === "reference"
             ? {
                 hypervisor:
