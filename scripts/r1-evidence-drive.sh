@@ -40,8 +40,12 @@
 # - Known limits:
 #   - A descendant that leaves its group (setsid or setpgid) is followed only through its
 #     parent, so it escapes if its parent dies before a scan has seen it. In the real trial tree
-#     the new sessions (`claude`, `docker cp`) keep a live parent on SIGINT, SIGTERM, SIGHUP and
-#     SIGQUIT; a SIGKILL of the runner's processes is not covered.
+#     two places start a new session. `claude` keeps a live parent on SIGINT, SIGTERM, SIGHUP
+#     and SIGQUIT: the runner's worker stops it through Session's close before it exits. The
+#     fleet provider's `docker cp` does not: on any of those signals the worker exits without
+#     stopping it, so a `docker cp` still running when the signal arrives escapes if no scan has
+#     seen it yet (within about a second of its start), and the lock can be freed while it
+#     runs. A SIGKILL of the runner's processes is not covered either.
 #   - SIGKILL to the driver cannot be trapped; with the driver's group SIGKILLed, the trial's
 #     processes outlive it and the lock is freed when the outer bound dies.
 #   - A SIGTERM to the driver alone within about a millisecond of the launch (between starting
