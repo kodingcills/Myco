@@ -49,8 +49,11 @@ ENV DEBIAN_FRONTEND=noninteractive LANG=C.UTF-8 LC_ALL=C.UTF-8
 #  - scrot, ffmpeg: screenshots (pyscreeze fallback) and the server's screen recording.
 #  - libglib2.0-bin, dconf-gsettings-backend, gsettings-desktop-schemas: gsettings, which
 #    DesktopEnv and some setup steps call.
+#  - xdg-utils, file: the server's open_file route runs `xdg-open <path>` (#1172). With no desktop
+#    session xdg-open runs in generic mode: xdg-mime types the file with `file --mime-type` and
+#    looks up the default app in /etc/xdg/mimeapps.list (written below).
 RUN apt-get update && apt-get install -y --no-install-recommends \
-      xvfb xauth x11-utils x11-xserver-utils xdotool wmctrl openbox \
+      xvfb xauth x11-utils x11-xserver-utils xdotool wmctrl openbox xdg-utils file \
       dbus dbus-x11 at-spi2-core libatk-adaptor libatk-bridge2.0-0 python3-pyatspi gir1.2-atspi-2.0 \
       libreoffice-calc libreoffice-writer libreoffice-impress libreoffice-gtk3 python3-uno \
       python3 python3-pip python3-setuptools python3-wheel python-is-python3 \
@@ -63,6 +66,17 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 COPY requirements-fleet.txt /tmp/requirements-fleet.txt
 RUN pip install --no-cache-dir --require-hashes --no-deps --no-build-isolation -r /tmp/requirements-fleet.txt \
   && rm /tmp/requirements-fleet.txt
+# xdg-open's MIME defaults (#1172): explicit, system-wide (XDG_CONFIG_DIRS defaults to /etc/xdg),
+# so OSWorld's open_file opens each office file in the matching LibreOffice app, whose window
+# title then carries the file name the route waits for.
+RUN printf '%s\n' '[Default Applications]' \
+      'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet=libreoffice-calc.desktop' \
+      'application/vnd.oasis.opendocument.spreadsheet=libreoffice-calc.desktop' \
+      'application/vnd.openxmlformats-officedocument.wordprocessingml.document=libreoffice-writer.desktop' \
+      'application/vnd.oasis.opendocument.text=libreoffice-writer.desktop' \
+      'application/vnd.openxmlformats-officedocument.presentationml.presentation=libreoffice-impress.desktop' \
+      'application/vnd.oasis.opendocument.presentation=libreoffice-impress.desktop' \
+      > /etc/xdg/mimeapps.list
 # OSWorld's guest user. "password" is DesktopEnv's own default client password for non-AWS
 # providers (desktop_env/desktop_env.py at the pin); setup steps that use sudo send it.
 #
