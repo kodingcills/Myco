@@ -32,6 +32,8 @@
  * OSWorld's recording updater (#1175): every record, fleet and reference, must carry
  * `recordingUpdate: "off"` (`PARITY_RECORDING_UPDATE`), or it is refused:
  * `RECORD_RECORDING_UPDATE_MISSING` (absent or not a string), `RECORD_RECORDING_UPDATE_WRONG`.
+ * Its run stamp must say `recordingUpdate: "off"` too, or the record is refused with
+ * `RECORD_STAMP_RECORDING_UPDATE_WRONG` (absent, another value, or no stamp object).
  *
  * Inputs (#1167 round 3; lead ruling: invariant 1 covers every input): `assessParity` makes one
  * plain-data copy of the sample, the records (stamps and hypervisor stamps included) and the
@@ -253,6 +255,9 @@ function assessPlain(
       reasons.push(`RECORD_RECORDING_UPDATE_MISSING:${where}`);
     else if (r.recordingUpdate !== PARITY_RECORDING_UPDATE)
       reasons.push(`RECORD_RECORDING_UPDATE_WRONG:${where}`);
+    // #1176 verifier note: the record's run stamp says `off` too (the harness writes both).
+    if ((r.stamp as Plain | null | undefined)?.recordingUpdate !== PARITY_RECORDING_UPDATE)
+      reasons.push(`RECORD_STAMP_RECORDING_UPDATE_WRONG:${where}`);
     if (typeof r.hostLabel !== "string" || r.hostLabel.trim() === "")
       reasons.push(`RECORD_HOST_UNLABELLED:${where}`);
     if (
