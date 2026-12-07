@@ -85,6 +85,7 @@ export function computeToolbarPosition(
 
 export function CanvasQuickToolbar({
   node,
+  liveDesktop,
   box,
   allBoxes,
   stageWidth,
@@ -95,6 +96,7 @@ export function CanvasQuickToolbar({
   onPointerLeave,
 }: {
   node: CanvasNode;
+  liveDesktop?: boolean;
   box: ScreenBox;
   allBoxes: readonly ScreenBox[];
   stageWidth: number;
@@ -156,11 +158,21 @@ export function CanvasQuickToolbar({
     },
     {
       id: "takeover",
-      label: isTakeover ? "Hand back" : "Take over",
+      label: liveDesktop ? "Focus desktop" : isTakeover ? "Hand back" : "Take over",
       icon: <Hand aria-hidden="true" />,
-      pressed: isTakeover,
-      guarded: true,
-      onClick: () => (isTakeover ? handBackFixedIt(node.id) : takeOverNode(node.id)),
+      pressed: !liveDesktop && isTakeover,
+      guarded: !liveDesktop,
+      onClick: () => {
+        if (liveDesktop) {
+          openFocus(node.id, {
+            originRect: { left: box.x, top: box.y, width: box.w, height: box.h },
+          });
+        } else if (isTakeover) {
+          handBackFixedIt(node.id);
+        } else {
+          takeOverNode(node.id);
+        }
+      },
     },
     {
       id: "inject",
@@ -201,7 +213,7 @@ export function CanvasQuickToolbar({
   ].filter(
     (action) =>
       (action.id !== "fork" || (!node.replacementRunning && !node.supersededBy)) &&
-      (action.id !== "takeover" || isTakeover || !recoveryLocked(node)),
+      (action.id !== "takeover" || liveDesktop || isTakeover || !recoveryLocked(node)),
   );
 
   const activeTip = actions.find((a) => a.id === shownTooltipId && a.id === hoveredId);

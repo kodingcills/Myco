@@ -1526,6 +1526,39 @@
   }
 }
 
+[data-live-desktop][data-interactive="true"] {
+  touch-action: none;
+}
+
+/* In control: a still hairline ring drawn over the frame image, gone the instant control ends. */
+[data-live-desktop][data-interactive="true"]::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  box-shadow: inset 0 0 0 var(--border-width) var(--color-focus);
+  pointer-events: none;
+}
+
+[data-desktop-image] {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  pointer-events: none;
+}
+
+[data-live-desktop]:not([data-stream-status="Live"]) [data-desktop-image] {
+  opacity: 0.35;
+}
+
+[data-desktop-status] {
+  border-radius: var(--radius-control);
+  padding: var(--spacing-1) var(--spacing-2);
+  background-color: var(--color-bg-surface1);
+  color: var(--color-text-secondary);
+  pointer-events: none;
+}
+
 [data-agent-narration] {
   display: flex;
   flex-direction: column;

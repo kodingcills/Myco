@@ -557,7 +557,7 @@ test("font and case audit: every visible text node is General Sans or its system
     await expect(details).toHaveCount(1);
     await expect(details).not.toHaveAttribute("open", "");
     await details.locator("summary").click();
-    await expect(details).toContainText("TARGET_MISMATCH");
+    await expect(details).toContainText("Error code target mismatch");
     const focusAudit = await auditText(page, canvasFamily);
     await page.keyboard.press("Escape");
     await page.getByRole("button", { name: "Run menu" }).click();
@@ -574,7 +574,7 @@ test("font and case audit: every visible text node is General Sans or its system
       expect(audit.checked, `${width} ${name}`).toBeGreaterThan(10);
       expect(audit.issues, `${width} ${name}`).toEqual([]);
     }
-    expect(focusAudit.texts.some((t) => t.includes("TARGET_MISMATCH"))).toBe(true);
+    expect(focusAudit.texts).toContain("Error code target mismatch");
     // Canvas-drawn text uses the same family (the 2D context records every font it set).
     const canvasFonts = await page.evaluate(
       () => window.__MYCO_CANVAS__!.getState().minCanvasFontPx,
