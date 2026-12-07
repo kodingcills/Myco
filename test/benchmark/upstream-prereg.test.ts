@@ -9,10 +9,11 @@
  * simulated row, or unless every arm covers exactly the n tasks (#652 rule). Rows and parity
  * records below are synthetic inputs to the analysis functions, not results.
  */
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, readFileSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join, resolve } from "node:path";
 import { describe, expect, it } from "vitest";
 import { UPSTREAM_METRIC_MOCK_VERSION } from "../../src/benchmark/upstream/evaluate.ts";
 import type { UpstreamTask } from "../../src/benchmark/upstream/import.ts";
@@ -48,6 +49,7 @@ import {
   R1_BUDGET_CAP,
   R1_CURRENT_PREREG,
   R1_FINAL_BUDGET,
+  R1_FLEET_IMAGE_DIGEST,
   R1_MODEL,
   SELF_CHECK_ARM_NOTES,
   SELF_CHECK_DUMP_LIMITS_NOTE,
@@ -58,9 +60,16 @@ import {
   summarizeArms,
   WAA_PHASE2_ENTRY,
 } from "../../src/benchmark/upstream/prereg.ts";
-import { OSWORLD_EVALUATE_GRADER } from "../../src/benchmark/upstream/r1-grade.ts";
+import {
+  gradeR1Example,
+  type HarnessStamp,
+  harnessStampProblems,
+  OSWORLD_EVALUATE_GRADER,
+  R1_RECORDING_UPDATE,
+  runStampProblems,
+} from "../../src/benchmark/upstream/r1-grade.ts";
 import { PILOT_MODEL } from "../../src/pilot/claude-cli.ts";
-import { pinnedStamp } from "./upstream-fixture.ts";
+import { pinnedStamp, writePinnedRunStamp } from "./upstream-fixture.ts";
 
 const ROOT = resolve(import.meta.dirname, "..", "..");
 const RAW = readFileSync(join(ROOT, "docs/benchmark/upstream/r1-public-prereg.json"), "utf8");
@@ -140,8 +149,11 @@ const CURRENT_SAMPLE = JSON.parse(
  */
 const PASSED: ParityAssessment = assessParity(SAMPLE, SUBSET, parityRecords(), PREREG);
 
-/** The image digest the hypothetical ruled copy pre-registers, and synthetic rows carry. */
-const REGISTERED_DIGEST = `sha256:${"b".repeat(64)}`;
+/**
+ * The image digest the hypothetical ruled copy pre-registers, and synthetic rows carry: from v6
+ * the one digest a pre-registration may register, the image that passed parity (#1181).
+ */
+const REGISTERED_DIGEST = R1_FLEET_IMAGE_DIGEST;
 /** A hypothetical fully-ruled, frozen copy, to show the analysis is not refusing for its own sake. */
 function ruled(): Prereg {
   const p = clone() as Obj;
@@ -2339,7 +2351,8 @@ describe("r1-public-prereg-v5.json and r1-parity-sample-v2.json (lead ruling 202
   });
 
   it("v5 supersedes v4 and differs from it only in version, supersedes, amendment, one appended ruling, parity.sample, parity.sampleSha256, parity.status and the parity-reference-run pending item", () => {
-    expect(R1_CURRENT_PREREG).toBe(v5Path);
+    // v6 (lead rulings 2026-12-07 15:2xZ, 17:0xZ, 17:1xZ) is now current; see the v6 tests.
+    expect(R1_CURRENT_PREREG).not.toBe(v5Path);
     expect(v5.version).toBe(5);
     expect(v5.supersedes).toEqual({ path: v4Path, canonicalSha256: preregSha256(v4) });
     expect(preregProblems(v5, SUBSET.size, V2_SHA)).toEqual([]);
@@ -2531,6 +2544,301 @@ describe("r1-public-prereg-v5.json and r1-parity-sample-v2.json (lead ruling 202
     expect(printed).toContain(`prereg-v5 ${preregSha256(v5)}\n`);
     expect(printed).toContain(`parity-sample ${V1_SHA}\n`);
     expect(printed).toContain(`parity-sample-v2 ${V2_SHA}\n`);
+  });
+});
+
+describe("r1-public-prereg-v6.json (lead rulings 2026-12-07 15:2xZ, 17:0xZ, 17:1xZ; #1177, #1181)", () => {
+  const dir = "docs/benchmark/upstream";
+  const v5Path = `${dir}/r1-public-prereg-v5.json`;
+  const v6Path = `${dir}/r1-public-prereg-v6.json`;
+  const readJson = (rel: string) => JSON.parse(readFileSync(join(ROOT, rel), "utf8"));
+  const v5 = readJson(v5Path) as Prereg;
+  const v6 = readJson(v6Path) as Prereg;
+  const V2_SHA = "5cad5ed84b21e588a16ab40a27ce7f15b69b7bd4a100b3d15dc65ad5f65ff994";
+  const V5_SHA = "3dcea5a3387896afc2ba2d07c739e10bf82d6b254fdb9175b85ff2af2f5c79e6";
+  const DIGEST = "sha256:cdba5103b20057d151949488b5046c1d13176130a1d08251dd1d1be07e475526";
+  const OTHER_DIGEST = `sha256:${"c".repeat(64)}`;
+  const bytesSha = (rel: string) =>
+    createHash("sha256")
+      .update(readFileSync(join(ROOT, rel)))
+      .digest("hex");
+  const withProvider = (p: Prereg, over: Obj) =>
+    ({
+      ...p,
+      harness: {
+        ...(p.harness as Obj),
+        provider: { ...((p.harness as Obj).provider as Obj), ...over },
+      },
+    }) as Prereg;
+  const withHarness = (p: Prereg, over: Obj) =>
+    ({ ...p, harness: { ...(p.harness as Obj), ...over } }) as Prereg;
+
+  it("v6 is current; v5 stays byte-identical to main (it has parity data under it, attempt 5)", () => {
+    expect(R1_CURRENT_PREREG).toBe(v6Path);
+    expect(bytesSha(v5Path)).toBe(
+      "9438fe4a0dfc2fbe187ffef25dc854421eeb03fe67875fac670f84cafb675b00",
+    );
+    expect(preregSha256(v5)).toBe(V5_SHA);
+    expect(v6.version).toBe(6);
+    expect(v6.supersedes).toEqual({ path: v5Path, canonicalSha256: V5_SHA });
+    expect(preregProblems(v6, SUBSET.size, V2_SHA)).toEqual([]);
+    // v5 still checks clean: the v6 rules are version-dependent.
+    expect(preregProblems(v5, SUBSET.size, V2_SHA)).toEqual([]);
+  });
+
+  it("the v5 -> v6 diff is exactly the listed changes", () => {
+    const amendment = v6.amendment as { date: string; reason: string; changes: string[] };
+    expect(Object.keys(amendment)).toEqual(["date", "reason", "changes"]);
+    expect(amendment.date).toBe("2026-12-07");
+    for (const phrase of [
+      "Parity data exists under v5",
+      "so this change is a new file and v5 stays byte-identical",
+      "15:2xZ, 17:0xZ and 17:1xZ",
+      "#1177",
+      "#1181",
+      "No R1 run data exists under v4 or v5.",
+    ])
+      expect(amendment.reason, phrase).toContain(phrase);
+    expect(amendment.changes.map((c) => c.split(":")[0])).toEqual([
+      "harness.provider.imageDigest",
+      "harness.recordingUpdate",
+      "agentRunner.modifications",
+      "parity.status",
+      "rulings",
+      "leadRulingPending",
+    ]);
+
+    // One appended ruling.
+    const v5Rulings = v5.rulings as Obj[];
+    const v6Rulings = v6.rulings as Obj[];
+    expect(v6Rulings.slice(0, v5Rulings.length)).toEqual(v5Rulings);
+    expect(v6Rulings).toHaveLength(v5Rulings.length + 1);
+    const ruling = v6Rulings.at(-1) as { at: string; ref: string; summary: string };
+    expect(ruling.at).toBe("2026-12-07");
+    expect(ruling.ref).toContain("15:2xZ, 17:0xZ and 17:1xZ");
+    expect(ruling.ref).toContain("https://github.com/kodingcills/Myco/issues/1177");
+    for (const phrase of [
+      "v5 stays byte-identical",
+      "No R1 runs have happened under v4 or v5.",
+      DIGEST,
+      'recording_update="off"',
+      "parity-reference-run is cleared",
+    ])
+      expect(ruling.summary, phrase).toContain(phrase);
+
+    // harness.provider.imageDigest and the new harness.recordingUpdate.
+    const v6Harness = v6.harness as Obj;
+    expect((v6Harness.provider as Obj).imageDigest).toBe(DIGEST);
+    expect(DIGEST).toBe(R1_FLEET_IMAGE_DIGEST);
+    expect(((v5.harness as Obj).provider as Obj).imageDigest).toMatch(/^PENDING: /);
+    expect(v6Harness.recordingUpdate).toMatch(
+      /^off, for both the R1 setup probe and the live R1 runner/,
+    );
+    expect("recordingUpdate" in (v5.harness as Obj)).toBe(false);
+    expect(Object.keys(v6Harness)).toEqual([...Object.keys(v5.harness as Obj), "recordingUpdate"]);
+
+    // agentRunner.modifications: v5's text and one appended sentence.
+    const v5Mods = (v5.agentRunner as Obj).modifications as string;
+    const v6Mods = (v6.agentRunner as Obj).modifications as string;
+    expect(v6Mods.startsWith(`${v5Mods} `)).toBe(true);
+    expect(v6Mods.slice(v5Mods.length + 1)).toBe(
+      'From v6 (#1177, lead ruling 2026-12-07 17:1xZ) the patch also builds the runner\'s DesktopEnv with recording_update="off" (harness.recordingUpdate), in every arm.',
+    );
+
+    // parity.status states attempt 5 and its pass; leadRulingPending is empty.
+    const status = (v6.parity as Obj).status as string;
+    for (const phrase of [
+      "Passed under v5 (parity attempt 5",
+      "#1181",
+      "main 2a545ac7",
+      V2_SHA,
+      V5_SHA,
+      DIGEST,
+      "assessParity returned passed: true with no reasons, all five tasks MATCH",
+      "fleet sha256 5935c6686514a6f1d743c05b39161bba41378175562c18a45cc70fd61750151f",
+      "reference sha256 f8994f9830bab528e4e4c33323c9573bfbf250b611fbbc64cae27897f248d7ee",
+      "kept as attempt 4's record",
+    ])
+      expect(status, phrase).toContain(phrase);
+    expect(v5.leadRulingPending.map((p) => p.split(":")[0])).toEqual(["parity-reference-run"]);
+    expect(v6.leadRulingPending).toEqual([]);
+
+    // Everything else is v5's, in canonical form, with the same top-level key order.
+    const { recordingUpdate: _added, ...v6HarnessRest } = v6Harness;
+    expect({
+      ...v6,
+      version: v5.version,
+      supersedes: v5.supersedes,
+      amendment: v5.amendment,
+      rulings: v5.rulings,
+      leadRulingPending: v5.leadRulingPending,
+      harness: {
+        ...v6HarnessRest,
+        provider: {
+          ...(v6Harness.provider as Obj),
+          imageDigest: ((v5.harness as Obj).provider as Obj).imageDigest,
+        },
+      },
+      agentRunner: { ...(v6.agentRunner as Obj), modifications: v5Mods },
+      parity: { ...(v6.parity as Obj), status: (v5.parity as Obj).status },
+    }).toEqual(v5);
+    expect(Object.keys(v6)).toEqual(Object.keys(v5));
+  });
+
+  it("from v6 the fleet image digest is the parity image only (IMAGE_DIGEST_NOT_PARITY_IMAGE); v5 and earlier are not held to it", () => {
+    for (const digest of [OTHER_DIGEST, `sha256:${"b".repeat(64)}`, "PENDING: later", null])
+      expect(
+        preregProblems(withProvider(v6, { imageDigest: digest }), SUBSET.size, V2_SHA),
+        String(digest),
+      ).toEqual(
+        digest === null
+          ? ["HARNESS_PROVIDER_NOT_FLEET", "IMAGE_DIGEST_NOT_PARITY_IMAGE"]
+          : ["IMAGE_DIGEST_NOT_PARITY_IMAGE"],
+      );
+    // A later version is held to it too; v5 with another digest is not.
+    expect(
+      preregProblems(
+        { ...withProvider(v6, { imageDigest: OTHER_DIGEST }), version: 7 } as Prereg,
+        SUBSET.size,
+        V2_SHA,
+      ),
+    ).toContain("IMAGE_DIGEST_NOT_PARITY_IMAGE");
+    expect(
+      preregProblems(withProvider(v5, { imageDigest: OTHER_DIGEST }), SUBSET.size, V2_SHA),
+    ).toEqual([]);
+  });
+
+  it("from v6 the recording updater must be registered off (RECORDING_UPDATE_NOT_OFF)", () => {
+    const { recordingUpdate: _r, ...noField } = v6.harness as Obj;
+    expect(preregProblems({ ...v6, harness: noField } as Prereg, SUBSET.size, V2_SHA)).toEqual([
+      "RECORDING_UPDATE_NOT_OFF",
+    ]);
+    for (const text of ["auto, as upstream defaults", "check", "", "offline", 7])
+      expect(
+        preregProblems(withHarness(v6, { recordingUpdate: text }), SUBSET.size, V2_SHA),
+        String(text),
+      ).toEqual(["RECORDING_UPDATE_NOT_OFF"]);
+    expect(R1_RECORDING_UPDATE).toBe("off");
+  });
+
+  it("with v6's registered digest the grader refuses a fleet run on any other digest, and the frozen analysis refuses a row on one", () => {
+    const registered = ((v6.harness as Obj).provider as Obj).imageDigest as string;
+    const stamp = (imageDigest: string): HarnessStamp => ({ ...pinnedStamp(), imageDigest });
+    expect(harnessStampProblems(stamp(DIGEST), "myco-fleet", registered)).toEqual([]);
+    expect(harnessStampProblems(stamp(OTHER_DIGEST), "myco-fleet", registered)).toEqual([
+      "HARNESS_IMAGE_NOT_REGISTERED",
+    ]);
+    const graded = gradeR1Example({
+      taskId: "ef9d12bd-bcee-4ba0-a40e-918400f43ddf",
+      stamp: stamp(OTHER_DIGEST),
+      files: { resultTxt: "1.0\n", trajJsonl: null },
+      registeredImageDigest: registered,
+    });
+    expect(graded).toMatchObject({ status: "ungradable", codes: ["HARNESS_IMAGE_NOT_REGISTERED"] });
+    expect(
+      gradeR1Example({
+        taskId: "ef9d12bd-bcee-4ba0-a40e-918400f43ddf",
+        stamp: stamp(DIGEST),
+        files: { resultTxt: "1.0\n", trajJsonl: null },
+        registeredImageDigest: registered,
+      }),
+    ).toMatchObject({ status: "pass" });
+
+    const frozen = { ...v6, status: "frozen" } as Prereg;
+    const sampleV2 = readJson(`${dir}/r1-parity-sample-v2.json`) as ParitySample;
+    const parity = assessParity(sampleV2, SUBSET, parityRecords({}, "qemu", sampleV2), v6);
+    const gate = (rows: readonly PublicR1Row[]) =>
+      analyzePublicR1(frozen, SUBSET, rows, {
+        parity,
+        committedPreregHashes: new Set([preregSha256(frozen)]),
+      });
+    expect(gate(allRows())).toMatchObject({ verdict: "shown", reasons: [] });
+    expect(gate(allRows(() => ({ imageDigest: OTHER_DIGEST }))).reasons).toContain(
+      "ROW_IMAGE_DIGEST_NOT_REGISTERED",
+    );
+  });
+
+  it("the run stamp check refuses a stamp without recordingUpdate or with another value", () => {
+    const base = {
+      schema: "myco.r1.run-stamp/1",
+      runId: "r-t",
+      taskId: "t",
+      resultTxt: "claude_computer_use/screenshot/m/d/t/result.txt",
+      harness: {},
+      routeSha256: "d".repeat(64),
+    };
+    const problems = (over: Obj) =>
+      runStampProblems(
+        { ...base, ...over },
+        { runId: "r-t", taskId: "t", runDirName: "r-t" },
+      ).filter((p) => p.startsWith("RUN_STAMP_RECORDING_UPDATE"));
+    expect(problems({ recordingUpdate: "off" })).toEqual([]);
+    expect(problems({})).toEqual(["RUN_STAMP_RECORDING_UPDATE_MISSING"]);
+    expect(problems({ recordingUpdate: 0 })).toEqual(["RUN_STAMP_RECORDING_UPDATE_MISSING"]);
+    for (const mode of ["auto", "check", "OFF", ""])
+      expect(problems({ recordingUpdate: mode }), mode).toEqual([
+        "RUN_STAMP_RECORDING_UPDATE_WRONG",
+      ]);
+  });
+
+  it("the evidence driver's stamp check refuses a ledger on another digest (exit 30) and a stamp without recordingUpdate off (exit 29); it accepts v6's digest", () => {
+    const check = (opts: { digest?: string; edit?: (s: Obj) => void; noLedger?: boolean }) => {
+      const runDir = join(mkdtempSync(join(tmpdir(), "r1-stamp-check-")), "r1-x-t");
+      mkdirSync(runDir);
+      try {
+        writePinnedRunStamp(runDir, {
+          runId: "r1-x-t",
+          taskId: "t",
+          arm: "no-gate",
+          model: "m",
+          domain: "d",
+          imageDigest: opts.digest ?? DIGEST,
+          edit: (s) => {
+            s.turnTimeout = { seconds: 100, source: "explicit" };
+            opts.edit?.(s);
+          },
+        });
+        if (opts.noLedger) rmSync(join(runDir, "myco-fleet-desktops.jsonl"));
+        const r = spawnSync(
+          join(ROOT, "node_modules/.bin/tsx"),
+          [join(ROOT, "scripts/r1-stamp-check.ts"), runDir, "r1-x-t", "t", "no-gate"],
+          { cwd: ROOT, encoding: "utf8", timeout: 30_000 },
+        );
+        return { status: r.status, stderr: r.stderr };
+      } finally {
+        rmSync(dirname(runDir), { recursive: true, force: true });
+      }
+    };
+    expect(check({}).status).toBe(0);
+    expect(check({ noLedger: true }).status).toBe(0);
+    expect(check({ digest: OTHER_DIGEST })).toEqual({
+      status: 30,
+      stderr: "IMAGE_DIGEST_NOT_REGISTERED\n",
+    });
+    expect(check({ edit: (s) => Reflect.deleteProperty(s, "recordingUpdate") })).toEqual({
+      status: 29,
+      stderr: "RECORDING_UPDATE_NOT_OFF\n",
+    });
+    expect(check({ edit: (s) => Object.assign(s, { recordingUpdate: "auto" }) })).toEqual({
+      status: 29,
+      stderr: "RECORDING_UPDATE_NOT_OFF\n",
+    });
+  }, 120_000);
+
+  it("gate-hook.md records v6 and its hash; the hash script prints v6", () => {
+    const gateHook = readFileSync(join(ROOT, `${dir}/gate-hook.md`), "utf8");
+    expect(gateHook).toContain(`- The current draft is [${v6Path}](r1-public-prereg-v6.json)`);
+    expect(gateHook).toContain(`\`${preregSha256(v6)}\``);
+    expect(gateHook).toContain(
+      `- The fifth pre-registration is [${v5Path}](r1-public-prereg-v5.json)`,
+    );
+    const printed = execFileSync(
+      join(ROOT, "node_modules/.bin/tsx"),
+      [join(ROOT, "scripts/upstream-prereg-hash.ts")],
+      { cwd: ROOT, encoding: "utf8", timeout: 30_000 },
+    );
+    expect(printed).toContain(`prereg-v5 ${V5_SHA}\n`);
+    expect(printed).toContain(`prereg-v6 ${preregSha256(v6)}\n`);
   });
 });
 

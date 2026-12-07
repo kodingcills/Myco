@@ -55,6 +55,7 @@ function stampFields(over: Fields = {}): Fields {
     imports: { layout: "x", staged: {}, checkout: {} },
     routeSha256: "d".repeat(64),
     turnTimeout: { seconds: 100, source: "explicit" },
+    recordingUpdate: "off",
     ...over,
   };
   for (const [k, v] of Object.entries(body)) if (v === undefined) delete body[k];
@@ -772,6 +773,18 @@ describe("r1-evidence-drive.sh RECORD.md", SLOW, () => {
     ["a digest that does not verify", 25, "STAMP_DIGEST_MISMATCH", badDigest],
     ["another schema", 26, "STAMP_INVALID", stampJson({ schema: "not-a-run-stamp" })],
     ["no route digest", 26, "STAMP_INVALID", stampJson({ routeSha256: undefined })],
+    [
+      "no recordingUpdate (#1177)",
+      29,
+      "RECORDING_UPDATE_NOT_OFF",
+      stampJson({ recordingUpdate: undefined }),
+    ],
+    [
+      "recordingUpdate auto (#1177)",
+      29,
+      "RECORDING_UPDATE_NOT_OFF",
+      stampJson({ recordingUpdate: "auto" }),
+    ],
     ["a turn timeout above 100 s", 27, "TURN_TIMEOUT_OUT_OF_RANGE", tt(500)],
     ["a fractional turn timeout", 27, "TURN_TIMEOUT_OUT_OF_RANGE", tt(2.5)],
     ["a zero turn timeout", 27, "TURN_TIMEOUT_OUT_OF_RANGE", tt(0)],
@@ -1151,10 +1164,15 @@ describe("r1-evidence-drive.sh mutants", SLOW, () => {
   });
 
   it("B2. a stamp check that skips the digest fails the edited-stamp case", () => {
-    const check = readFileSync(STAMP_CHECK, "utf8").replace(
-      '"../src/benchmark/upstream/r1-grade.ts"',
-      JSON.stringify(join(ROOT, "src/benchmark/upstream/r1-grade.ts")),
-    );
+    const check = readFileSync(STAMP_CHECK, "utf8")
+      .replace(
+        '"../src/benchmark/upstream/r1-grade.ts"',
+        JSON.stringify(join(ROOT, "src/benchmark/upstream/r1-grade.ts")),
+      )
+      .replace(
+        '"../src/benchmark/upstream/prereg.ts"',
+        JSON.stringify(join(ROOT, "src/benchmark/upstream/prereg.ts")),
+      );
     const from = "const problems = runStampProblems(parsed, {";
     expect(check.includes(from)).toBe(true);
     const skipped = check
