@@ -122,6 +122,8 @@ export function writePinnedRunStamp(
     harness: structuredClone(harness),
     imports: structuredClone(pinnedImports(opts.extra)),
     routeSha256: createHash("sha256").update(readFileSync(routeFile)).digest("hex"),
+    // #1177 (v6): the launcher writes the recording updater mode.
+    recordingUpdate: "off",
   };
   opts.edit?.(unsigned);
   const stamp = {

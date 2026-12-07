@@ -16,7 +16,7 @@
  *
  * Before anything starts, the launcher refuses any model but the pre-registered R1 model
  * (`R1_MODEL`, #1094) and, for an evidence (non-plumbing) launch, any budget but the final cap
- * pre-registered in `R1_CURRENT_PREREG` (v5, the v4 cap, #1148: `R1_FINAL_BUDGET`, 32 steps and a 100 s task
+ * pre-registered in `R1_CURRENT_PREREG` (v6, the v4 cap, #1148: `R1_FINAL_BUDGET`, 32 steps and a 100 s task
  * clock; codes `MAX_STEPS_NOT_PREREGISTERED`, `TASK_TIMEOUT_NOT_PREREGISTERED`), then:
  *  - reads the OSWorld checkout's commit and hashes every pinned harness file in it (the
  *    patched runner, `lib_run_single.py` with the task loop, the provider registry and the
@@ -53,6 +53,12 @@
  * reports for that container, with that SHA-256 (#759). `r1-grade.ts` `gradeR1Run` grades
  * the trial from these two files only.
  *
+ * #1177 (lead ruling 2026-12-07 17:1xZ, pre-registration v6): OSWorld's recording updater is off
+ * for the live runner, as for both parity arms. The patched runner passes
+ * `recording_update="off"` to its DesktopEnv explicitly; the launcher refuses a base environment
+ * whose `OSWORLD_RECORDING_UPDATE` names any other mode (`RECORDING_UPDATE_MISMATCH`), sets it to
+ * `off` in the runner's environment, and writes `recordingUpdate: "off"` in the run stamp.
+ *
  * The runner is started through the injected `run`, so tests use a fake; nothing here starts a
  * process, reads a secret or touches the network. Errors are codes. The invocation carries the
  * trial's bound (`timeoutS`: the route's task clock plus `TRIAL_OVERHEAD_S`, #1122), which `run`
@@ -83,6 +89,8 @@ import {
   DESKTOP_LEDGER_FILE,
   DONE_HOOK,
   IMPORT_LAYOUT,
+  R1_RECORDING_UPDATE,
+  RECORDING_UPDATE_ENV,
   ROUTE_MODULES,
   RUN_RESULTS_DIR,
   RUN_STAMP_FILE,
@@ -302,6 +310,11 @@ export function launchR1Trial(
   if (!Number.isInteger(opts.maxSteps) || opts.maxSteps < 1)
     throw new LaunchError("MAX_STEPS_INVALID");
   if (!IMAGE_REF.test(opts.imageRef)) throw new LaunchError("IMAGE_NOT_DIGEST_PINNED");
+  // #1177: the recording updater is off; an operator environment naming another mode is refused
+  // before anything starts (the variable's value is compared, never printed).
+  const recordingEnv = baseEnv[RECORDING_UPDATE_ENV];
+  if (recordingEnv !== undefined && recordingEnv !== R1_RECORDING_UPDATE)
+    throw new LaunchError("RECORDING_UPDATE_MISMATCH");
 
   const osworldDir = resolve(opts.osworldDir);
   const repoRoot = resolve(opts.repoRoot);
@@ -430,6 +443,8 @@ export function launchR1Trial(
       seconds: (JSON.parse(routeContent) as { turnTimeoutS: number }).turnTimeoutS,
       source: opts.route?.turnTimeoutS !== undefined ? "explicit" : "defaulted",
     },
+    // #1177 (v6): the patched runner's DesktopEnv runs with the recording updater off.
+    recordingUpdate: R1_RECORDING_UPDATE,
   };
   const stamp: RunStamp = { ...unsigned, sha256: runStampSha256(unsigned) };
   writeFileSync(join(runDir, RUN_STAMP_FILE), `${JSON.stringify(stamp, null, 2)}\n`, {
@@ -447,6 +462,7 @@ export function launchR1Trial(
   env[IMAGE_ENV] = opts.imageRef;
   env[DESKTOP_LEDGER_ENV] = join(runDir, DESKTOP_LEDGER_FILE);
   env[RUN_STAMP_ENV] = stamp.sha256;
+  env[RECORDING_UPDATE_ENV] = R1_RECORDING_UPDATE;
   const args = [
     "-P",
     join(osworldDir, OSWORLD_HARNESS.agentRunner),

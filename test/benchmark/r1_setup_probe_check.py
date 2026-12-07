@@ -165,8 +165,9 @@ class SetupProbeTest(unittest.TestCase):
         os.chdir(self.osworld)
         self.addCleanup(os.chdir, old_cwd)
 
-    def run_scenario(self, failure=None, *, extra_close_result=True, interrupt=None):
+    def run_scenario(self, failure=None, *, extra_close_result=True, interrupt=None, extra_env=None):
         desktop = FakeDesktop(failure, interrupt)
+        created = []
 
         class Session:
             def request(self, *_args):
@@ -183,7 +184,10 @@ class SetupProbeTest(unittest.TestCase):
                 "region": "us-east-1", "snapshot_name": "init_state", "screen_size": (1920, 1080),
                 "headless": True, "os_type": "Ubuntu", "require_a11y_tree": False, "enable_proxy": False,
                 "client_password": "",
+                # #1177 (v6): the recording updater off, explicitly, never the environment default.
+                "recording_update": "off",
             })
+            created.append(kwargs)
             return desktop
 
         desktop_module = ModuleType("desktop_env.desktop_env")
@@ -199,7 +203,8 @@ class SetupProbeTest(unittest.TestCase):
             return extra_close_result if closed is True else closed
 
         with (patch.object(probe, "MYCO", self.myco), patch.object(sys, "path", sys.path.copy()),
-              patch.dict(sys.modules, modules), patch.dict(os.environ, MYCO_FLEET_DESKTOP_LEDGER=PRIVATE),
+              patch.dict(sys.modules, modules),
+              patch.dict(os.environ, {"MYCO_FLEET_DESKTOP_LEDGER": PRIVATE, **(extra_env or {})}),
               patch.object(probe, "checkout_commit", side_effect=[MYCO_COMMIT, COMMIT]),
               patch.object(setup, "prepare_slide_pane", prepare_fast),
               patch.object(setup, "close_libreoffice", close_fast),
@@ -210,11 +215,14 @@ class SetupProbeTest(unittest.TestCase):
         if desktop.events:
             self.assertEqual(desktop.events.count("close env"), 1)
             self.assertEqual(desktop.events[-1], "close env")
+        self.created = created
         return code, json.loads(raw), desktop.events
 
     def test_pass_when_entry_persists(self):
         code, report, events = self.run_scenario()
         self.assertEqual((code, report["verdict"], report["reasonCodes"]), (0, "PASS", []))
+        self.assertEqual(report["recordingUpdate"], "off")
+        self.assertEqual(len(self.created), 1)
         self.assertEqual(report["paneState"], "hidden")
         self.assertEqual(report["schema"], "myco.r1-setup-probe.v1")
         self.assertEqual(report["taskId"], probe.TASK_ID)
@@ -235,6 +243,20 @@ class SetupProbeTest(unittest.TestCase):
             self.assertEqual(item.attrib, {setup.OOR + "path": setup.PANE_PATH})
             self.assertEqual(len(item), 1)
             self.assertEqual(item[0].get(setup.OOR + "name"), "ImpressView")
+
+    def test_recording_update_off_in_environment_is_accepted(self):
+        code, report, _ = self.run_scenario(extra_env={"OSWORLD_RECORDING_UPDATE": "off"})
+        self.assertEqual((code, report["verdict"], report["recordingUpdate"]), (0, "PASS", "off"))
+
+    def test_conflicting_recording_update_refused_before_desktop(self):
+        for mode in ("auto", "check", ""):
+            with self.subTest(mode=mode):
+                self.out.unlink(missing_ok=True)
+                code, report, _ = self.run_scenario(extra_env={"OSWORLD_RECORDING_UPDATE": mode})
+                self.assertEqual((code, report["verdict"], report["reasonCodes"]),
+                                 (1, "FAIL", ["RECORDING_UPDATE_MISMATCH"]))
+                self.assertEqual(self.created, [])
+                self.assertIsNone(report["runtimeImageDigest"])
 
     def test_extra_close_requires_true(self):
         for result in (False, None):

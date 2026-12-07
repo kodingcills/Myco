@@ -342,6 +342,13 @@ export const RUN_ROUTE_FILE = "model-route.json";
 export const RUN_RESULTS_DIR = "results";
 export const RUN_STAMP_SCHEMA = "myco.r1.run-stamp/1";
 /**
+ * #1177 (lead ruling 2026-12-07 17:1xZ, pre-registration v6): OSWorld's recording updater is off
+ * for every live R1 runner, as for both parity arms (`parity.ts` `PARITY_RECORDING_UPDATE`, #1176).
+ */
+export const R1_RECORDING_UPDATE = "off";
+/** The variable upstream's DesktopEnv falls back to when no `recording_update` is passed. */
+export const RECORDING_UPDATE_ENV = "OSWORLD_RECORDING_UPDATE";
+/**
  * The desktop ledger (#759): the fleet provider appends one line per desktop it starts, with
  * the image digest the container runtime reports for that container and the run stamp's
  * SHA-256 (both passed by the launcher through the environment, as a path and a digest).
@@ -371,6 +378,15 @@ export interface RunStamp {
    * both. Stamps written before this field have none.
    */
   readonly turnTimeout?: { readonly seconds: number; readonly source: "explicit" | "defaulted" };
+  /**
+   * OSWorld's guest recording updater mode the runner's DesktopEnv used (#1177, pre-registration
+   * v6): always `R1_RECORDING_UPDATE` ("off"), the mode parity passed under (#1176). The patched
+   * runner passes `recording_update="off"` explicitly; the launcher refuses a conflicting
+   * `OSWORLD_RECORDING_UPDATE` and writes this field. `runStampProblems` refuses a stamp without
+   * it (`RUN_STAMP_RECORDING_UPDATE_MISSING`) or with another value
+   * (`RUN_STAMP_RECORDING_UPDATE_WRONG`).
+   */
+  readonly recordingUpdate?: string;
   /** SHA-256 of the canonical JSON of every other field: an edited stamp no longer matches. */
   readonly sha256: string;
 }
@@ -540,6 +556,10 @@ export function runStampProblems(
   if (!s.harness || typeof s.harness !== "object") out.push("RUN_STAMP_NO_HARNESS");
   if (typeof s.routeSha256 !== "string" || !SHA256.test(s.routeSha256))
     out.push("RUN_STAMP_NO_ROUTE");
+  // #1177 (v6): the runner ran with the recording updater off, as parity did.
+  if (!Object.hasOwn(s, "recordingUpdate") || typeof s.recordingUpdate !== "string")
+    out.push("RUN_STAMP_RECORDING_UPDATE_MISSING");
+  else if (s.recordingUpdate !== R1_RECORDING_UPDATE) out.push("RUN_STAMP_RECORDING_UPDATE_WRONG");
   return out;
 }
 

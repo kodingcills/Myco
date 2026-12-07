@@ -55,6 +55,8 @@ import {
   gradeR1Run,
   IMPORT_LAYOUT,
   importSurfaceSha256,
+  R1_RECORDING_UPDATE,
+  RECORDING_UPDATE_ENV,
   ROUTE_MODULES,
   RUN_RESULTS_DIR,
   RUN_STAMP_FILE,
@@ -167,6 +169,88 @@ function fakeUpstream(score: string, digests: readonly string[]) {
   };
   return { run, seen };
 }
+
+describe("#1177 (pre-registration v6): the live runner runs with OSWorld's recording updater off", () => {
+  it('the runner patch builds the runner\'s DesktopEnv with recording_update="off", explicitly', () => {
+    const patch = readFileSync(
+      join(ROOT, "src/gate-hooks/osworld/run_multienv_claude.gate.patch"),
+      "utf8",
+    );
+    // The added line sits inside the DesktopEnv(...) call the runner builds, in the patch's
+    // own hunk, never as an environment default.
+    const call = /\n {9}env = DesktopEnv\(\n([\s\S]*?)\n {9}\)\n/.exec(
+      patch.replaceAll(/\n[-+ ]/g, "\n "),
+    );
+    expect(call).not.toBeNull();
+    expect(patch).toContain(
+      '\n+            recording_update="off",  # Myco R1 (#1177): the recording updater off, explicitly, as parity ran\n',
+    );
+    expect(call?.[1]).toContain('recording_update="off"');
+    expect(patch).not.toMatch(/OSWORLD_RECORDING_UPDATE/);
+    expect(OSWORLD_HARNESS.patchedFiles["scripts/python/run_multienv_claude.py"]).toBe(
+      OSWORLD_HARNESS.patchedAgentRunnerSha256,
+    );
+  });
+
+  it('writes recordingUpdate: "off" in the stamp and OSWORLD_RECORDING_UPDATE=off in the runner\'s environment; the grader accepts that stamp', () => {
+    const osw = fakeCheckout();
+    const results = tmp("r1-launch-recording-");
+    const up = fakeUpstream("1.0\n", [REGISTERED]);
+    const out = launchR1Trial(launchOpts(osw, results), up.run, { PATH: "/usr/bin" });
+    expect(out.stamp.recordingUpdate).toBe(R1_RECORDING_UPDATE);
+    expect(out.stamp.recordingUpdate).toBe("off");
+    expect(out.stamp.sha256).toBe(runStampSha256(out.stamp));
+    expect(up.seen[0]?.inv.env[RECORDING_UPDATE_ENV]).toBe("off");
+    // An operator environment that already says off is accepted and kept off.
+    const same = launchR1Trial(
+      launchOpts(osw, tmp("r1-launch-recording-same-")),
+      fakeUpstream("1.0\n", [REGISTERED]).run,
+      { [RECORDING_UPDATE_ENV]: "off" },
+    );
+    expect(same.stamp.recordingUpdate).toBe("off");
+  });
+
+  it("refuses a conflicting OSWORLD_RECORDING_UPDATE before anything starts (RECORDING_UPDATE_MISMATCH)", () => {
+    const osw = fakeCheckout();
+    for (const mode of ["auto", "check", "", "OFF"]) {
+      const results = tmp("r1-launch-recording-bad-");
+      const up = fakeUpstream("1.0\n", [REGISTERED]);
+      expect(
+        () => launchR1Trial(launchOpts(osw, results), up.run, { [RECORDING_UPDATE_ENV]: mode }),
+        mode,
+      ).toThrow(new LaunchError("RECORDING_UPDATE_MISMATCH"));
+      expect(up.seen, mode).toHaveLength(0);
+      expect(existsSync(join(results, "r1-a-task-1")), mode).toBe(false);
+    }
+  });
+
+  it("the grader refuses a stamp without recordingUpdate or with another value, even when re-hashed", () => {
+    for (const [edit, code] of [
+      [
+        (s: Record<string, unknown>) => Reflect.deleteProperty(s, "recordingUpdate"),
+        "RUN_STAMP_RECORDING_UPDATE_MISSING",
+      ],
+      [
+        (s: Record<string, unknown>) => Object.assign(s, { recordingUpdate: "auto" }),
+        "RUN_STAMP_RECORDING_UPDATE_WRONG",
+      ],
+      [
+        (s: Record<string, unknown>) => Object.assign(s, { recordingUpdate: "check" }),
+        "RUN_STAMP_RECORDING_UPDATE_WRONG",
+      ],
+      [
+        (s: Record<string, unknown>) => Object.assign(s, { recordingUpdate: null }),
+        "RUN_STAMP_RECORDING_UPDATE_MISSING",
+      ],
+    ] as const) {
+      const r = pinnedRun(tmp("r1-run-recording-"), { digests: [REGISTERED] });
+      editStamp(r.runDir, edit, true);
+      const g = gradeR1Run(r.runDir, expectFor(r));
+      expect(g.status, code).toBe("ungradable");
+      expect(g.codes, code).toEqual([code]);
+    }
+  });
+});
 
 describe("the launcher computes the stamp from the files it runs (#745)", () => {
   it("writes the stamp into the trial's run directory before the runner starts, bound to the run id and the result.txt path", () => {
@@ -455,6 +539,8 @@ function pinnedRun(
     harness,
     imports,
     routeSha256: sha256Hex(route),
+    // #1177 (v6): the launcher writes the recording updater mode.
+    recordingUpdate: "off",
   } as unknown as Omit<RunStamp, "sha256">;
   const stamp: RunStamp = { ...unsigned, sha256: runStampSha256(unsigned) };
   writeFileSync(join(runDir, RUN_STAMP_FILE), JSON.stringify(stamp));

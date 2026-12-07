@@ -28,6 +28,18 @@ SETUP_STAGES = {
     "template picker dismissal", "reopened hidden pane", "explicit persisted ImpressView=false",
 }
 PROBE_SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
+# #1177 (lead ruling 2026-12-07 17:1xZ, pre-registration v6): OSWorld's recording updater is off
+# for the setup probe, as for the live runner and both parity arms (#1176). Passed explicitly to
+# DesktopEnv; a conflicting OSWORLD_RECORDING_UPDATE is refused; the report records the mode.
+RECORDING_UPDATE = "off"
+RECORDING_UPDATE_ENV = "OSWORLD_RECORDING_UPDATE"
+
+
+def check_recording_update():
+    """Refuse an environment naming another recording updater mode (the value is never printed)."""
+    value = os.environ.get(RECORDING_UPDATE_ENV)
+    if value is not None and value != RECORDING_UPDATE:
+        raise ProbeError("RECORDING_UPDATE_MISMATCH")
 
 
 class ProbeError(Exception):
@@ -159,10 +171,12 @@ def run_probe(report, osworld):
             # An operator shell can also have variables left over from a trial.
             for name in ("MYCO_FLEET_DESKTOP_LEDGER", "MYCO_FLEET_RUN_STAMP"):
                 os.environ.pop(name, None)
+            check_recording_update()
             env = DesktopEnv(
                 path_to_vm=None, action_space="claude_computer_use", provider_name="myco-fleet",
                 region="us-east-1", snapshot_name="init_state", screen_size=(1920, 1080), headless=True,
                 os_type="Ubuntu", require_a11y_tree=False, enable_proxy=False, client_password="",
+                recording_update=RECORDING_UPDATE,
             )
             digest = getattr(env.provider, "image_digest", None)
             if not isinstance(digest, str) or not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
@@ -222,7 +236,7 @@ def main(argv=None):
         report = {
             "schema": "myco.r1-setup-probe.v1", "startedAt": utc_now(), "finishedAt": None,
             "osworldCommit": None, "mycoCommit": None, "patchedFileSha256": {}, "imageRef": args.image,
-            "runtimeImageDigest": None, "setupStage": None, "taskId": TASK_ID, "steps": [],
+            "runtimeImageDigest": None, "recordingUpdate": RECORDING_UPDATE, "setupStage": None, "taskId": TASK_ID, "steps": [],
             "paneState": None, "xcuBeforeClose": None,
             "xcuAfterClose": None, "verdict": "FAIL", "reasonCodes": [],
         }

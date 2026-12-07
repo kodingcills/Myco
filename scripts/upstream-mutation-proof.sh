@@ -804,7 +804,19 @@ run_mutant P7-v5-still-v1-sample-path "$J5" '"sample": "docs/benchmark/upstream/
 run_mutant P8-sample-v2-other-task-changed "$S2" "pyautogui.hotkey('ctrl', 'home'); time.sleep(0.5); pyautogui.hotkey('ctrl', 'e')" "pyautogui.hotkey('ctrl', 'home'); time.sleep(0.5); pyautogui.hotkey('ctrl', 'l')" "$TP2" "$N5" 'toEqual'
 run_mutant P9-assess-other-sample-unchecked src/benchmark/upstream/parity.ts 'if (r.sampleSha256 !== sampleSha256)' 'if (false)' "$TP2" "$N5" 'RECORD_OTHER_SAMPLE'
 
-if ! git diff --quiet -- src/benchmark/upstream benchmark/upstream src/gate-hooks src/gate docs/benchmark/upstream test/benchmark scripts/r1-launch.ts scripts/r1-runner-bound.mjs scripts/osworld-plumbing.ts; then
+echo "Pre-registration v6: the fleet image digest pinned, the recording updater off for R1 (#1177)"
+N6='r1-public-prereg-v6.json'
+PATCH6=src/gate-hooks/osworld/run_multienv_claude.gate.patch
+run_mutant Q1-v6-accepts-any-digest "$P" 'if (fromV6(prereg.version) && provider.imageDigest !== R1_FLEET_IMAGE_DIGEST)' 'if (false)' "$TP2" "$N6" 'IMAGE_DIGEST_NOT_PARITY_IMAGE'
+run_mutant Q2-live-runner-drops-recording-update "$PATCH6" '+            recording_update="off",  # Myco R1 (#1177): the recording updater off, explicitly, as parity ran' '+            # Myco R1: the recording updater left to the environment default' "$TL" '#1177' 'recording_update'
+run_mutant Q3-stamp-check-accepts-auto "$R" 'else if (s.recordingUpdate !== R1_RECORDING_UPDATE) out.push("RUN_STAMP_RECORDING_UPDATE_WRONG");' 'else if (s.recordingUpdate !== R1_RECORDING_UPDATE && s.recordingUpdate !== "auto") out.push("RUN_STAMP_RECORDING_UPDATE_WRONG");' "$TP2" 'the run stamp check refuses' 'RUN_STAMP_RECORDING_UPDATE_WRONG'
+run_mutant Q4-launcher-stamp-drops-recording-update src/benchmark/upstream/launch.ts '    recordingUpdate: R1_RECORDING_UPDATE,' '' "$TL" '#1177'
+run_mutant Q5-launcher-env-conflict-unchecked src/benchmark/upstream/launch.ts 'if (recordingEnv !== undefined && recordingEnv !== R1_RECORDING_UPDATE)' 'if (false)' "$TL" '#1177' 'RECORDING_UPDATE_MISMATCH'
+run_mutant Q6-prereg-recording-not-off-unchecked "$P" '!harness.recordingUpdate.startsWith(`${R1_RECORDING_UPDATE},`))' '!harness.recordingUpdate.startsWith(""))' "$TP2" "$N6" 'RECORDING_UPDATE_NOT_OFF'
+run_mutant Q7-stamp-check-digest-unchecked scripts/r1-stamp-check.ts 'if (typeof registered !== "string" || digest !== registered)' 'if (false)' "$TP2" "$N6" 'IMAGE_DIGEST_NOT_REGISTERED'
+run_mutant Q8-setup-probe-drops-recording-update scripts/r1-setup-probe.py '                recording_update=RECORDING_UPDATE,' '' test/benchmark/r1-setup-probe.test.ts '' 'recording_update'
+
+if ! git diff --quiet -- src/benchmark/upstream benchmark/upstream src/gate-hooks src/gate docs/benchmark/upstream test/benchmark scripts/r1-launch.ts scripts/r1-runner-bound.mjs scripts/osworld-plumbing.ts scripts/r1-stamp-check.ts scripts/r1-setup-probe.py; then
   echo "FILES LEFT MODIFIED"
   survived=1
 fi

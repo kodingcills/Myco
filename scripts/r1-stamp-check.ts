@@ -16,15 +16,23 @@
  *   25 STAMP_DIGEST_MISMATCH (edited after the launcher wrote it)
  *   26 STAMP_INVALID (not a run stamp: schema, result path, harness or route)
  *   27 TURN_TIMEOUT_OUT_OF_RANGE (not a whole number of seconds from 1 to 100)
+ *   29 RECORDING_UPDATE_NOT_OFF (#1177, v6: no `recordingUpdate`, or not "off")
+ *   30 IMAGE_DIGEST_NOT_REGISTERED (v6: a desktop ledger line names an image digest other than
+ *      the current pre-registration's `harness.provider.imageDigest`; no ledger is not refused
+ *      here, the grader refuses it as IMAGE_DIGEST_MISSING)
  *   2  usage
  */
 import { readFileSync } from "node:fs";
 import { basename, join, resolve } from "node:path";
+import { R1_CURRENT_PREREG } from "../src/benchmark/upstream/prereg.ts";
 import {
+  DESKTOP_LEDGER_FILE,
   RUN_STAMP_FILE,
   type RunStamp,
   runStampProblems,
 } from "../src/benchmark/upstream/r1-grade.ts";
+
+const REPO_ROOT = resolve(import.meta.dirname, "..");
 
 const TURN_TIMEOUT_CAP_S = 100;
 
@@ -37,6 +45,8 @@ const REFUSALS = {
   STAMP_DIGEST_MISMATCH: 25,
   STAMP_INVALID: 26,
   TURN_TIMEOUT_OUT_OF_RANGE: 27,
+  RECORDING_UPDATE_NOT_OFF: 29,
+  IMAGE_DIGEST_NOT_REGISTERED: 30,
 } as const;
 
 function refuse(code: keyof typeof REFUSALS): never {
@@ -78,7 +88,36 @@ if (
   stamp.arm !== arm
 )
   refuse("STAMP_MISMATCH");
+if (
+  problems.includes("RUN_STAMP_RECORDING_UPDATE_MISSING") ||
+  problems.includes("RUN_STAMP_RECORDING_UPDATE_WRONG")
+)
+  refuse("RECORDING_UPDATE_NOT_OFF");
 if (problems.length > 0) refuse("STAMP_INVALID");
+
+// v6: every desktop the run started ran the pre-registered fleet image digest.
+let ledger: string | null = null;
+try {
+  ledger = readFileSync(join(runDir, DESKTOP_LEDGER_FILE), "utf8");
+} catch {
+  ledger = null;
+}
+if (ledger !== null) {
+  const prereg = JSON.parse(readFileSync(join(REPO_ROOT, R1_CURRENT_PREREG), "utf8")) as {
+    harness?: { provider?: { imageDigest?: unknown } };
+  };
+  const registered = prereg.harness?.provider?.imageDigest;
+  for (const line of ledger.split("\n").filter((l) => l.trim().length > 0)) {
+    let digest: unknown = null;
+    try {
+      digest = (JSON.parse(line) as { imageDigest?: unknown }).imageDigest;
+    } catch {
+      digest = null;
+    }
+    if (typeof registered !== "string" || digest !== registered)
+      refuse("IMAGE_DIGEST_NOT_REGISTERED");
+  }
+}
 
 const tt: unknown = stamp.turnTimeout;
 if (!tt || typeof tt !== "object" || Array.isArray(tt)) refuse("TURN_TIMEOUT_MISSING");

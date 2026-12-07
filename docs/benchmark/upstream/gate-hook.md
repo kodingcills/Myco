@@ -147,6 +147,15 @@ to be applied to a pinned checkout only when a run is approved. It patches
    under `desktop_env.providers.aws` is imported. Against a fresh pinned clone, the test drives
    the patched `run_env_tasks` with `--provider_name myco-fleet` and no AWS variables, and
    asserts no such import is attempted (`test/benchmark/upstream-r1-grade.test.ts`).
+7. **Recording updater off (#1177, lead ruling 2026-12-07 17:1xZ, pre-registration v6).** The
+   runner's `DesktopEnv(...)` gets `recording_update="off"` explicitly, so OSWorld's guest
+   recording updater runs in the mode both parity arms ran in (#1176), never the environment
+   default (`auto`). The launcher (`src/benchmark/upstream/launch.ts`) also refuses a launch whose
+   environment sets `OSWORLD_RECORDING_UPDATE` to another mode (`RECORDING_UPDATE_MISMATCH`),
+   sets it to `off` in the runner's environment and writes `recordingUpdate: "off"` in the run
+   stamp; the grader refuses a stamp without it (`RUN_STAMP_RECORDING_UPDATE_MISSING`) or with
+   another value (`RUN_STAMP_RECORDING_UPDATE_WRONG`). `scripts/r1-setup-probe.py` does the same
+   for the setup probe's desktop and records `recordingUpdate` in its report.
 
 The paid client cannot be reached, failing closed (ruling (a)):
 
@@ -915,7 +924,7 @@ by the hook (which itself still does no file access):
 
   Its canonical SHA-256 is
   `6c0574615b6f9dbce40b8e3bb1a28d00df226219668cc536279d802afcc89a7d`.
-- The current draft is [docs/benchmark/upstream/r1-public-prereg-v5.json](r1-public-prereg-v5.json)
+- The fifth pre-registration is [docs/benchmark/upstream/r1-public-prereg-v5.json](r1-public-prereg-v5.json)
   (2026-12-07, lead ruling option 1 after parity attempt 4). Parity attempt 4 ran under v4 with
   the first parity sample ([r1-parity-sample.json](r1-parity-sample.json)) and `assessParity`
   returned `TASK_SEQUENCE_INVALID:1334ca3e-f9e3-4db8-9ca7-b4c653be7d17`: that task's scripted
@@ -935,6 +944,23 @@ by the hook (which itself still does no file access):
   `osworld_parity.py --sample` and `scripts/fleet-setup-probe.py` default to the second sample.
   Its canonical SHA-256 is
   `3dcea5a3387896afc2ba2d07c739e10bf82d6b254fdb9175b85ff2af2f5c79e6`.
+- The current draft is [docs/benchmark/upstream/r1-public-prereg-v6.json](r1-public-prereg-v6.json)
+  (2026-12-07, lead rulings 15:2xZ, 17:0xZ and 17:1xZ, the pre-measured-R1 change). Parity
+  attempt 5 ran under v5 with the second sample and `assessParity` passed with all five tasks
+  MATCH (#1181), so parity data exists under v5: v6 is a new file and v1 to v5 stay
+  byte-identical. No R1 runs have happened under v4 or v5. v6 changes only `version`,
+  `supersedes`, `amendment`, one appended `rulings` entry, `harness.provider.imageDigest` (the
+  image that passed parity,
+  `sha256:cdba5103b20057d151949488b5046c1d13176130a1d08251dd1d1be07e475526`, attempt 5's fleet
+  stamp), the new `harness.recordingUpdate` (the recording updater `off` for the R1 setup probe
+  and the live runner, #1177; patch item 7 above), one sentence appended to
+  `agentRunner.modifications`, `parity.status` (attempt 5 and its records' SHA-256) and
+  `leadRulingPending`, now empty (parity-reference-run cleared). From v6 `preregProblems`
+  refuses any other image digest (`IMAGE_DIGEST_NOT_PARITY_IMAGE`) and a missing or other
+  recording mode (`RECORDING_UPDATE_NOT_OFF`); the evidence driver's stamp check
+  (`scripts/r1-stamp-check.ts`) refuses a stamp without `recordingUpdate: "off"` (exit 29) and a
+  desktop ledger on any other digest (exit 30). Its canonical SHA-256 is
+  `ee9d6f2d9a8be537f3b96bfc12e1e333d551a8e3d68b440a6fa27f06a8e6acd1`.
 - `wrap_agent` binds it to this one trial (task id, run id) with the evidence root taken from
   this trial's own gate command: its one `--evidence-root <absolute dir>`, after `{taskId}` and
   `{runId}` are filled in. A gate command without exactly one absolute `--evidence-root`, or
