@@ -856,7 +856,7 @@ describe("#1184: the instruction specs and their builder never read the evaluato
    * reach. It is still scanned for forbidden names like every other reached module.
    */
   const ENTRY_HELPER = join(ROOT, "scripts", "entry-point.ts");
-  const strip =(code: string) => code.replace(/^\s*(\/\/|\*|\/\*\*).*$/gm, "");
+  const strip = (code: string) => code.replace(/^\s*(\/\/|\*|\/\*\*).*$/gm, "");
   /** Names of the evaluator, its config, getters, gold assets, output, or the task file. */
   const FORBIDDEN_CODE =
     /desktop_env|evaluat|\bmetrics\b|\bgetters?\b|cloud_file|\bgold\b|\bexpected\b|result\.txt|evaluation_examples|tasks\.jsonl|benchmark\/upstream|osworld-office-v1|huggingface/i;
