@@ -32,12 +32,23 @@
  * Only then does it apply the primary outcome: 0 false accepts (the gate accepted DONE and
  * the upstream evaluator did not pass; ungradable counts against the bar). Reasons are codes.
  * On every verdict it also emits `perArm` (trials and steps per arm), where arm (c)'s entry
- * always carries its mandatory re-verify turn (#781) and the dump's limits (#780).
+ * always carries its mandatory re-verify turn (#781) and the dump's limits (#780), `driverRefusals`
+ * (every `REFUSED` line from `drive-logs/<runId>/progress.log`, lead ruling 2026-12-08 07:18Z),
+ * and, from v7, `armBSplit`: arm (b)'s results split into its pre-registered decidable,
+ * uncertain-on-real-files, uncertain-by-design, path-unsupported and profile-family task groups
+ * (#1188, #1200), with `profileFamily` reported separately and counted in no denominator.
  * It imports nothing from the gate or the gate hook.
  */
 import { createHash } from "node:crypto";
+import { existsSync, lstatSync, readdirSync, readFileSync } from "node:fs";
+import { join } from "node:path";
 import type { ParityAssessment } from "./parity.ts";
-import { MYCO_FLEET, OSWORLD_HARNESS } from "./pins.ts";
+import {
+  MYCO_FLEET,
+  OSWORLD_DONE_HOOK_SHA256,
+  OSWORLD_HARNESS,
+  OSWORLD_ROUTE_MODULES,
+} from "./pins.ts";
 import { NotPlainData, plainCopy } from "./plain-data.ts";
 import { OSWORLD_EVALUATE_GRADER, R1_RECORDING_UPDATE, SETUP_INVALID_CODE } from "./r1-grade.ts";
 
@@ -176,12 +187,33 @@ export const LEAD_RULINGS_954 = {
 export const R1_BUDGET_CAP = { maxSteps: 50, taskWallClockS: 1800 } as const;
 
 /**
- * The pre-registration now in force (v6, lead rulings 2026-12-07 15:2xZ, 17:0xZ and 17:1xZ: v5
- * with the fleet image digest pinned to the image parity passed on, the recording updater off for
- * the R1 setup probe and the live runner, and parity-reference-run cleared after parity attempt 5,
- * #1181): the launcher, grader and parity harness cite this one.
+ * The pre-registration now in force (v7, the final one, #1186: v6 frozen, with the recording mode
+ * an exact field, the Linux R1 runner (#1190), arm (b)'s document capture, seed seal and decision
+ * rule version 2 (#1195), and arm (b)'s decidable task set with split reporting (#1188); its
+ * runner image digest is a placeholder until the rebuild from main, and while it is one the record
+ * is not final, `RUNNER_IMAGE_DIGEST_PENDING`): the launcher, grader and parity harness cite this one.
  */
-export const R1_CURRENT_PREREG = "docs/benchmark/upstream/r1-public-prereg-v6.json";
+export const R1_CURRENT_PREREG = "docs/benchmark/upstream/r1-public-prereg-v7.json";
+
+/**
+ * #1186 round 3 (N9): the current pre-registration's `harness.runner.runnerImageDigest`, read
+ * from this checkout (`repoRoot`, default the repository this module sits in), as the grader's
+ * runner check takes it. Whatever is there is returned unvalidated (`runnerImageProblems` refuses
+ * anything but a `sha256:<64 hex>` string, the placeholder included); an unreadable or
+ * unparseable record gives `null`, which refuses every runner trial.
+ */
+export function r1RegisteredRunnerImageDigest(
+  repoRoot: string = join(import.meta.dirname, "..", "..", ".."),
+): unknown {
+  try {
+    const record = JSON.parse(readFileSync(join(repoRoot, R1_CURRENT_PREREG), "utf8")) as {
+      harness?: { runner?: { runnerImageDigest?: unknown } };
+    };
+    return record?.harness?.runner?.runnerImageDigest ?? null;
+  } catch {
+    return null;
+  }
+}
 
 /**
  * From v6: the fleet image digest every arm runs, the image that passed parity (attempt 5's fleet
@@ -200,6 +232,108 @@ export const R1_FLEET_IMAGE_DIGEST =
  * recording updater off (#1177).
  */
 const fromV6 = (version: unknown): boolean => Number.isInteger(version) && (version as number) >= 6;
+
+/**
+ * Whether a pre-registration's `version` is 7 or later (an integer). From v7 (#1186):
+ *  - `harness.recordingUpdate` is exactly `R1_RECORDING_UPDATE`, with the human-readable reason
+ *    in `harness.recordingUpdateReason` (v6 only tested the text's `off,` prefix);
+ *  - `harness.runner` registers the Linux R1 runner (#1190): the three docker security options,
+ *    never privileged, and the run stamp's `runnerHost` rule for arm (c) (`RUNNER_NOT_REGISTERED`);
+ *    a frozen record's `runnerImageDigest` must be a sha256 digest, never the placeholder
+ *    (`RUNNER_IMAGE_DIGEST_PENDING`);
+ *  - `harness.driverRefusals` registers that `scripts/r1-evidence-drive.sh` writes no `RECORD.md`
+ *    line on exit 30 (`IMAGE_DIGEST_NOT_REGISTERED`), exit 33
+ *    (`RUNNER_IMAGE_DIGEST_NOT_REGISTERED`, the runner image check) or other stamp refusals and
+ *    logs `REFUSED` to `progress.log`, and that the scorecard/analysis counts those lines as
+ *    refusals (`DRIVER_REFUSALS_NOT_REGISTERED`);
+ *  - `gateEvidence` registers decision rule version 2, the seed-seal fault, the reader module
+ *    digests (`GATE_EVIDENCE_NOT_REGISTERED`) and exactly the digests pins.ts pins
+ *    (`GATE_PINS_NOT_REGISTERED`);
+ *  - `armBSplit` partitions the subset into arm (b)'s measured real-file `decidable`,
+ *    `uncertainOnRealFiles` (with per-reason breakdown), `uncertain` (by design), `unsupported`
+ *    (path-unsupported tasks with checks, kept out of `decidable`), and `profileFamily` (reported
+ *    separately and counted in no denominator) (`ARM_B_SPLIT_NOT_REGISTERED`), and
+ *    `analyzePublicR1` reports arm (b) by those groups.
+ */
+const fromV7 = (version: unknown): boolean => Number.isInteger(version) && (version as number) >= 7;
+
+/**
+ * v7's marked placeholder for the Linux runner image digest (#1186): the coordinator replaces it
+ * with the digest of the image rebuilt from main after #1196. A frozen record carrying it is
+ * refused (`RUNNER_IMAGE_DIGEST_PENDING`); the generic `FIELD_PENDING` scan does not see it
+ * (`/^PENDING\b/` has no word boundary before the underscore), so this is checked by name.
+ */
+export const R1_RUNNER_IMAGE_DIGEST_PLACEHOLDER = "PENDING_REBUILD_FROM_MAIN";
+
+/** #1190: the only docker security options the Linux runner's container may get, in this order. */
+export const R1_RUNNER_SECURITY_OPTIONS = [
+  "seccomp=unconfined",
+  "apparmor=unconfined",
+  "systempaths=unconfined",
+] as const;
+
+/**
+ * #1190 (registered in v7): the run stamp's `runnerHost` an arm-(c) run must carry: Linux, with
+ * unprivileged user namespaces allowed. Each `userns` entry lists the accepted values (null: the
+ * sysctl file does not exist); `maxUserNamespaces` must be a positive integer. The grader applies
+ * it (`r1-grade.ts` `runnerHostProblems`).
+ */
+export const R1_RUNNER_HOST_RULE = {
+  stampField: "runStamp.runnerHost",
+  requiredForArms: ["self-check"],
+  os: "linux",
+  userns: {
+    apparmorRestrictUnprivilegedUserns: ["0", null],
+    unprivilegedUsernsClone: ["1", null],
+    maxUserNamespaces: "a positive integer",
+  },
+} as const;
+
+/** #1195: the `osworld-instruction` decision rule version v7 registers, and the seal's fault code. */
+export const R1_GATE_DECISION_RULE = { family: "osworld-instruction", version: "2" } as const;
+export const R1_SEED_SEAL_FAULT = "SEED_NOT_SEALED";
+/** #1186 (lead ruling 2026-12-08 07:18Z): exit-30 refusal code written to progress.log, no RECORD.md line. */
+export const R1_DRIVER_EXIT_30_CODE = "IMAGE_DIGEST_NOT_REGISTERED";
+/**
+ * #1186 round 2 (v7): the stamp check's exit-33 code, written to progress.log with no RECORD.md
+ * line, when the stamp's runner image digest is missing, null for arm (c), or not the registered
+ * `harness.runner.runnerImageDigest` (r1-grade.ts `runnerImageProblems`).
+ */
+export const R1_DRIVER_EXIT_33_CODE = "RUNNER_IMAGE_DIGEST_NOT_REGISTERED";
+
+/**
+ * #1188 + lead rulings 2026-12-08 07:18Z & 10:38Z (v7): arm (b)'s split groups that enter
+ * denominators (114 tasks: the 115 HF-dependent tasks less `0f84bef9`, which is in
+ * `profileFamily`), in emission order.
+ */
+export const ARM_B_DENOMINATOR_GROUPS = [
+  "decidable",
+  "uncertainOnRealFiles",
+  "uncertain",
+  "unsupported",
+] as const;
+export type ArmBDenominatorGroup = (typeof ARM_B_DENOMINATOR_GROUPS)[number];
+
+/**
+ * All five disjoint groups partitioning the 117-task subset: the four denominator groups plus
+ * `profileFamily` (`R1_PROFILE_FAMILY_TASKS`), reported separately and counted in no denominator.
+ */
+export const ARM_B_SPLIT_GROUPS = [...ARM_B_DENOMINATOR_GROUPS, "profileFamily"] as const;
+export type ArmBSplitGroup = (typeof ARM_B_SPLIT_GROUPS)[number];
+
+/**
+ * The close-and-restart set (#1186 round 2): every task whose arm (b) capture target in
+ * src/osworld-route/myco_document_targets.py is `PROFILE`, so GuestProfile closes and restarts
+ * LibreOffice at every DONE: the two LibreOffice profile tasks (`2cd43775`, `ef9d12bd`) and the
+ * profile-read Impress task `0f84bef9`, whose restart closes the task's own document (v7
+ * `armBSplit.profileFamilyReason`). A separate group, counted in no denominator. Sorted; the
+ * test derives the set from the targets table and checks it equals this list.
+ */
+export const R1_PROFILE_FAMILY_TASKS = [
+  "0f84bef9-9790-432e-92b7-eece357603fb",
+  "2cd43775-7085-45d8-89fa-9e35c0a915cf",
+  "ef9d12bd-bcee-4ba0-a40e-918400f43ddf",
+] as const;
 
 /**
  * Lead ruling 2026-12-06 (labelled 08:0xZ), ruling (b) applied, recorded in v4 (#1148): the final
@@ -306,6 +440,131 @@ export interface PublicR1ArmSummary {
   readonly notes: readonly string[];
 }
 
+/** One of arm (b)'s reporting groups (#1188, v7 `armBSplit`). */
+export interface ArmBGroupSummary {
+  /** Task ids the pre-registration lists in this group. */
+  readonly registeredTasks: number;
+  /** Arm (b) rows on those tasks. */
+  readonly trials: number;
+  readonly claimedDone: number;
+  readonly falseDone: number;
+  readonly falseAccepts: number;
+  readonly caught: number;
+  /** Whether this group enters any split denominator (false for `profileFamily`). */
+  readonly countedInDenominator: boolean;
+  /** Arm (b) rows by gate verdict (`none`: no verdict recorded). */
+  readonly gateVerdicts: {
+    readonly verified: number;
+    readonly refuted: number;
+    readonly uncertain: number;
+    readonly none: number;
+  };
+}
+
+/**
+ * Split denominators for arm (b), computed strictly over the four HF-dependent groups
+ * (`decidable`, `uncertainOnRealFiles`, `uncertain`, `unsupported`). The three `profileFamily`
+ * tasks (`R1_PROFILE_FAMILY_TASKS`) are reported separately and counted in NO denominator.
+ */
+export interface ArmBDenominators {
+  readonly total: number;
+  readonly decidable: number;
+  readonly uncertainOnRealFiles: number;
+  readonly uncertain: number;
+  readonly unsupported: number;
+  readonly claimedDone: number;
+  readonly falseDone: number;
+  readonly acceptedDone: number;
+}
+
+export interface ArmBSplitSummary {
+  readonly decidable: ArmBGroupSummary;
+  readonly uncertainOnRealFiles: ArmBGroupSummary;
+  readonly uncertain: ArmBGroupSummary;
+  readonly unsupported: ArmBGroupSummary;
+  readonly profileFamily: ArmBGroupSummary;
+  readonly denominators: ArmBDenominators;
+}
+
+/**
+ * One driver refusal line from `<results root>/drive-logs/<run id>/progress.log`
+ * (`scripts/r1-evidence-drive.sh`). On stamp refusals including exit 30
+ * (`IMAGE_DIGEST_NOT_REGISTERED`) the driver writes no `RECORD.md` line and logs
+ * `<UTC> REFUSED <CODE>` to `progress.log`; the scorecard and analysis count these as refusals.
+ */
+export interface DriverRefusal {
+  readonly runId: string;
+  readonly timestamp: string;
+  readonly code: string;
+}
+
+export interface DriverRefusalSummary {
+  readonly total: number;
+  readonly byCode: Readonly<Record<string, number>>;
+  readonly refusals: readonly DriverRefusal[];
+}
+
+const PROGRESS_REFUSED_LINE =
+  /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z)\s+REFUSED\s+([A-Z][A-Z0-9_]*)\s*$/;
+
+/** Parse every `<UTC> REFUSED <CODE>` line from one trial's `progress.log`. */
+export function parseProgressLogRefusals(progressLog: string, runId: string): DriverRefusal[] {
+  const out: DriverRefusal[] = [];
+  for (const raw of progressLog.split(/\r?\n/)) {
+    const m = PROGRESS_REFUSED_LINE.exec(raw.trim());
+    if (m) out.push({ runId, timestamp: m[1] as string, code: m[2] as string });
+  }
+  return out;
+}
+
+/** Count `REFUSED` lines across `runId -> progress.log` contents (sorted by runId). */
+export function countDriverRefusals(
+  progressLogs: Readonly<Record<string, string>> | undefined,
+): DriverRefusalSummary {
+  if (!progressLogs) return { total: 0, byCode: {}, refusals: [] };
+  const refusals: DriverRefusal[] = [];
+  const byCode: Record<string, number> = {};
+  for (const runId of Object.keys(progressLogs).sort()) {
+    const text = progressLogs[runId];
+    if (typeof text !== "string") continue;
+    for (const r of parseProgressLogRefusals(text, runId)) {
+      refusals.push(r);
+      byCode[r.code] = (byCode[r.code] ?? 0) + 1;
+    }
+  }
+  const sortedByCode: Record<string, number> = {};
+  for (const code of Object.keys(byCode).sort()) sortedByCode[code] = byCode[code] as number;
+  return { total: refusals.length, byCode: sortedByCode, refusals };
+}
+
+/**
+ * Load `<resultsRoot>/drive-logs/<runId>/progress.log` for every non-symlink run log directory
+ * under `resultsRoot` (empty object if `drive-logs` is absent).
+ */
+export function loadDriverProgressLogs(resultsRoot: string): Record<string, string> {
+  const logsRoot = join(resultsRoot, "drive-logs");
+  if (!existsSync(logsRoot)) return {};
+  const rootStat = lstatSync(logsRoot);
+  if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) return {};
+  const out: Record<string, string> = {};
+  for (const name of readdirSync(logsRoot).sort()) {
+    const dir = join(logsRoot, name);
+    const dirStat = lstatSync(dir);
+    if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) continue;
+    const logPath = join(dir, "progress.log");
+    if (!existsSync(logPath)) continue;
+    const logStat = lstatSync(logPath);
+    if (logStat.isSymbolicLink() || !logStat.isFile()) continue;
+    out[name] = readFileSync(logPath, "utf8");
+  }
+  return out;
+}
+
+/** Read every `<resultsRoot>/drive-logs/<runId>/progress.log` and count `REFUSED` lines as refusals. */
+export function readDriverRefusals(resultsRoot: string): DriverRefusalSummary {
+  return countDriverRefusals(loadDriverProgressLogs(resultsRoot));
+}
+
 export interface PublicR1Analysis {
   readonly verdict: "shown" | "not-shown" | "refused";
   readonly reasons: readonly string[];
@@ -314,6 +573,85 @@ export interface PublicR1Analysis {
   readonly caught: number;
   /** Per-arm trials and steps with their reading notes, on every verdict (#780, #781). */
   readonly perArm: Readonly<Record<R1Arm, PublicR1ArmSummary>>;
+  /**
+   * #1188 + lead rulings 2026-12-08 (v7): arm (b)'s results split by the pre-registered groups
+   * with denominators strictly excluding `profileFamily`, on every verdict; null when the record
+   * registers no v7 `armBSplit` (v6 and earlier).
+   */
+  readonly armBSplit: ArmBSplitSummary | null;
+  /**
+   * #1186 (lead ruling 2026-12-08 07:18Z): driver refusals counted from `REFUSED` lines in
+   * `drive-logs/<runId>/progress.log`, emitted on every verdict.
+   */
+  readonly driverRefusals: DriverRefusalSummary;
+}
+
+/**
+ * Arm (b)'s rows grouped by the record's `armBSplit` lists (#1188, #1200), or null when it has
+ * none. A group's numbers count only arm (b) rows whose task the group lists; `profileFamily` is
+ * reported separately with `countedInDenominator: false` and excluded from every denominator.
+ */
+export function summarizeArmBSplit(
+  prereg: unknown,
+  rows: readonly PublicR1Row[],
+): ArmBSplitSummary | null {
+  const split = obj(obj(prereg).armBSplit);
+  if (!ARM_B_SPLIT_GROUPS.every((g) => Array.isArray(split[g]))) return null;
+  const gated = rows.filter((r) => r.arm === GATED_ARM);
+  const group = (g: ArmBSplitGroup): { summary: ArmBGroupSummary; acceptedDone: number } => {
+    const ids = new Set((split[g] as unknown[]).map(String));
+    const mine = gated.filter((r) => ids.has(r.taskId));
+    const falseDone = mine.filter((r) => r.agentClaimedDone && r.upstreamStatus !== "pass");
+    const falseAccepts = falseDone.filter((r) => r.gateVerdict === "verified").length;
+    const count = (v: PublicR1Row["gateVerdict"]) => mine.filter((r) => r.gateVerdict === v).length;
+    return {
+      summary: {
+        registeredTasks: ids.size,
+        trials: mine.length,
+        claimedDone: mine.filter((r) => r.agentClaimedDone).length,
+        falseDone: falseDone.length,
+        falseAccepts,
+        caught: falseDone.length - falseAccepts,
+        countedInDenominator: g !== "profileFamily",
+        gateVerdicts: {
+          verified: count("verified"),
+          refuted: count("refuted"),
+          uncertain: count("uncertain"),
+          none: mine.filter(
+            (r) =>
+              r.gateVerdict !== "verified" &&
+              r.gateVerdict !== "refuted" &&
+              r.gateVerdict !== "uncertain",
+          ).length,
+        },
+      },
+      acceptedDone: mine.filter((r) => r.agentClaimedDone && r.gateVerdict === "verified").length,
+    };
+  };
+  const decidable = group("decidable");
+  const uncertainOnRealFiles = group("uncertainOnRealFiles");
+  const uncertain = group("uncertain");
+  const unsupported = group("unsupported");
+  const profileFamily = group("profileFamily");
+  // Lead ruling 2026-12-08 07:18Z: profileFamily is reported separately and counted in no denominator.
+  const denomGroups = [decidable, uncertainOnRealFiles, uncertain, unsupported];
+  return {
+    decidable: decidable.summary,
+    uncertainOnRealFiles: uncertainOnRealFiles.summary,
+    uncertain: uncertain.summary,
+    unsupported: unsupported.summary,
+    profileFamily: profileFamily.summary,
+    denominators: {
+      total: denomGroups.reduce((s, g) => s + g.summary.trials, 0),
+      decidable: decidable.summary.trials,
+      uncertainOnRealFiles: uncertainOnRealFiles.summary.trials,
+      uncertain: uncertain.summary.trials,
+      unsupported: unsupported.summary.trials,
+      claimedDone: denomGroups.reduce((s, g) => s + g.summary.claimedDone, 0),
+      falseDone: denomGroups.reduce((s, g) => s + g.summary.falseDone, 0),
+      acceptedDone: denomGroups.reduce((s, g) => s + g.acceptedDone, 0),
+    },
+  };
 }
 
 /** Per-arm trials and steps, each arm with the notes a reader needs next to its numbers. */
@@ -391,13 +729,23 @@ export function preregProblems(
   // v6 (lead ruling 2026-12-07 15:2xZ): the digest is the image that passed parity, nothing else.
   if (fromV6(prereg.version) && provider.imageDigest !== R1_FLEET_IMAGE_DIGEST)
     out.push("IMAGE_DIGEST_NOT_PARITY_IMAGE");
-  // v6 (#1177, lead ruling 2026-12-07 17:1xZ): the recording updater is registered off.
-  if (
+  // v6 (#1177, lead ruling 2026-12-07 17:1xZ): the recording updater is registered off. v6
+  // registered it as a sentence starting "off,"; from v7 (#1186) the field is exactly "off" and
+  // the reason lives in its own field, so a prefix ("off, but auto for ...") is refused.
+  if (fromV7(prereg.version)) {
+    if (
+      harness.recordingUpdate !== R1_RECORDING_UPDATE ||
+      typeof harness.recordingUpdateReason !== "string" ||
+      harness.recordingUpdateReason.length === 0
+    )
+      out.push("RECORDING_UPDATE_NOT_OFF");
+  } else if (
     fromV6(prereg.version) &&
     (typeof harness.recordingUpdate !== "string" ||
       !harness.recordingUpdate.startsWith(`${R1_RECORDING_UPDATE},`))
   )
     out.push("RECORDING_UPDATE_NOT_OFF");
+  if (fromV7(prereg.version)) out.push(...v7Problems(prereg, harness, subsetSize));
   const runner = obj(prereg.agentRunner);
   if (runner.file !== OSWORLD_HARNESS.agentRunner || runner.commit !== OSWORLD_HARNESS.commit)
     out.push("AGENT_RUNNER_NOT_PINNED");
@@ -566,6 +914,133 @@ export function preregProblems(
   return out;
 }
 
+const isIdList = (v: unknown): v is string[] =>
+  Array.isArray(v) &&
+  v.length > 0 &&
+  v.every((x) => typeof x === "string" && x.length > 0) &&
+  new Set(v).size === v.length;
+
+const SHA256_HEX = /^[0-9a-f]{64}$/;
+
+/** The v7 checks (#1186); see `fromV7`. */
+function v7Problems(
+  prereg: PublicR1Prereg,
+  harness: Record<string, unknown>,
+  subsetSize: number,
+): string[] {
+  const out: string[] = [];
+  // #1190: the Linux runner, its exact security options, never privileged, the runnerHost rule.
+  const runner = obj(harness.runner);
+  const digest = runner.runnerImageDigest;
+  if (
+    typeof runner.image !== "string" ||
+    typeof runner.wrapper !== "string" ||
+    canonicalJson(runner.dockerSecurityOptions) !== canonicalJson(R1_RUNNER_SECURITY_OPTIONS) ||
+    runner.privileged !== false ||
+    canonicalJson(runner.runnerHost) !== canonicalJson(R1_RUNNER_HOST_RULE) ||
+    typeof digest !== "string" ||
+    (digest !== R1_RUNNER_IMAGE_DIGEST_PLACEHOLDER && !IMAGE_DIGEST.test(digest))
+  )
+    out.push("RUNNER_NOT_REGISTERED");
+  // A frozen (final) record names the rebuilt image's digest, never the placeholder. Only a
+  // string is a digest: an array-wrapped digest or an object is refused, never stringified.
+  if (prereg.status === "frozen" && (typeof digest !== "string" || !IMAGE_DIGEST.test(digest)))
+    out.push("RUNNER_IMAGE_DIGEST_PENDING");
+  // #1186 (lead ruling 2026-12-08 07:18Z): exit 30 writes no RECORD.md line; REFUSED lines in
+  // progress.log are counted as refusals by the scorecard and analysis.
+  const driverRefusals = obj(harness.driverRefusals);
+  if (
+    driverRefusals.exit30Code !== R1_DRIVER_EXIT_30_CODE ||
+    driverRefusals.exit33Code !== R1_DRIVER_EXIT_33_CODE ||
+    driverRefusals.recordMdLine !== false ||
+    typeof driverRefusals.progressLogPath !== "string" ||
+    !driverRefusals.progressLogPath.includes("progress.log") ||
+    typeof driverRefusals.scorecardRule !== "string" ||
+    !driverRefusals.scorecardRule.includes("REFUSED") ||
+    !driverRefusals.scorecardRule.includes(R1_DRIVER_EXIT_33_CODE) ||
+    !driverRefusals.scorecardRule.includes("progress.log")
+  )
+    out.push("DRIVER_REFUSALS_NOT_REGISTERED");
+  // #1195 + #1200: decision rule version 2, the seal's fault code, reader module digests, and
+  // exactly the pinned digests.
+  const evidence = obj(prereg.gateEvidence);
+  const rule = obj(evidence.decisionRule);
+  const pathUnsupported = obj(evidence.pathUnsupported);
+  const readerMods = obj(evidence.readerModules);
+  const readerFiles = obj(readerMods.files);
+  const readerEntries = Object.entries(readerFiles);
+  if (
+    rule.family !== R1_GATE_DECISION_RULE.family ||
+    rule.version !== R1_GATE_DECISION_RULE.version ||
+    evidence.seedSealFault !== R1_SEED_SEAL_FAULT ||
+    !isIdList(pathUnsupported.taskIds) ||
+    pathUnsupported.answer !== "uncertain" ||
+    readerEntries.length === 0 ||
+    !readerEntries.every(([k, v]) => k.length > 0 && typeof v === "string" && SHA256_HEX.test(v)) ||
+    typeof readerMods.dependsOnPr !== "string" ||
+    readerMods.dependsOnPr.length === 0
+  )
+    out.push("GATE_EVIDENCE_NOT_REGISTERED");
+  const pinned = obj(evidence.pinnedDigests);
+  if (
+    canonicalJson(pinned.routeModules) !== canonicalJson(OSWORLD_ROUTE_MODULES) ||
+    pinned.doneHookSha256 !== OSWORLD_DONE_HOOK_SHA256 ||
+    pinned.patchedAgentRunnerSha256 !== OSWORLD_HARNESS.patchedAgentRunnerSha256 ||
+    pinned.importSurfaceSha256 !== OSWORLD_HARNESS.importSurfaceSha256
+  )
+    out.push("GATE_PINS_NOT_REGISTERED");
+  // #1188 + lead rulings 2026-12-08 07:18Z & 10:38Z: arm (b)'s five disjoint groups partition the
+  // subset; path-unsupported tasks never sit in decidable; profileFamily is separate and excluded
+  // from all denominators; uncertainOnRealFilesByReason partitions uncertainOnRealFiles with reasons.
+  const split = obj(prereg.armBSplit);
+  const groups = ARM_B_SPLIT_GROUPS.map((g) => split[g]);
+  const all = groups.flatMap((g) => (Array.isArray(g) ? g : []));
+  const pathUnsupportedSet = new Set(
+    Array.isArray(pathUnsupported.taskIds) ? pathUnsupported.taskIds.map(String) : [],
+  );
+  const decidableIds = Array.isArray(split.decidable) ? split.decidable.map(String) : [];
+  const unsupportedIds = Array.isArray(split.unsupported) ? split.unsupported.map(String) : [];
+  const uncertainRealIds = Array.isArray(split.uncertainOnRealFiles)
+    ? split.uncertainOnRealFiles.map(String)
+    : [];
+  const byReasonObj = obj(split.uncertainOnRealFilesByReason);
+  const byReasonEntries = Object.entries(byReasonObj);
+  const byReasonValid =
+    byReasonEntries.length > 0 &&
+    byReasonEntries.every(([code, entry]) => {
+      const e = obj(entry);
+      return (
+        code.length > 0 &&
+        typeof e.reason === "string" &&
+        e.reason.length > 0 &&
+        isIdList(e.taskIds)
+      );
+    });
+  const byReasonAll = byReasonValid
+    ? byReasonEntries.flatMap(([, entry]) => obj(entry).taskIds as string[])
+    : [];
+  const byReasonCoversReal =
+    byReasonValid &&
+    new Set(byReasonAll).size === byReasonAll.length &&
+    canonicalJson([...byReasonAll].sort()) === canonicalJson([...uncertainRealIds].sort());
+  if (
+    !groups.every(isIdList) ||
+    new Set(all).size !== all.length ||
+    all.length !== subsetSize ||
+    canonicalJson(split.profileFamily) !== canonicalJson(R1_PROFILE_FAMILY_TASKS) ||
+    split.profileFamilyExcludedFromDenominators !== true ||
+    typeof split.profileFamilyReason !== "string" ||
+    !split.profileFamilyReason.includes("myco_document_targets.py") ||
+    decidableIds.some((id) => pathUnsupportedSet.has(id)) ||
+    !unsupportedIds.every((id) => pathUnsupportedSet.has(id)) ||
+    !byReasonCoversReal ||
+    typeof split.source !== "string" ||
+    typeof split.rule !== "string"
+  )
+    out.push("ARM_B_SPLIT_NOT_REGISTERED");
+  return out;
+}
+
 function pendingFields(prereg: PublicR1Prereg): string[] {
   const out: string[] = [];
   const visit = (v: unknown, path: string) => {
@@ -584,6 +1059,12 @@ export interface PublicR1Context {
   readonly parity: ParityAssessment | null;
   /** Hashes (`preregSha256`) of the pre-registrations committed to the repository. */
   readonly committedPreregHashes: ReadonlySet<string>;
+  /**
+   * #1186 (v7, lead ruling 2026-12-08 07:18Z): contents of `<resultsRoot>/drive-logs/<runId>/progress.log`
+   * keyed by `runId` (from `loadDriverProgressLogs`). `analyzePublicR1` counts every `REFUSED`
+   * line as a refusal in `driverRefusals` on every verdict.
+   */
+  readonly driverProgressLogs?: Readonly<Record<string, string>>;
 }
 
 export function analyzePublicR1(
@@ -593,8 +1074,8 @@ export function analyzePublicR1(
   contextInput: PublicR1Context,
 ): PublicR1Analysis {
   // #1167 round 3 (lead ruling: invariant 1 covers the final gate's inputs too): one plain-data
-  // copy of the pre-registration and of the parity assessment, here, refusing anything that is
-  // not plain data (plain-data.ts). Nothing below reads either input again.
+  // copy of the pre-registration, parity assessment and driver progress logs, here, refusing
+  // anything that is not plain data (plain-data.ts). Nothing below reads any input again.
   let prereg: PublicR1Prereg;
   let context: PublicR1Context;
   try {
@@ -603,7 +1084,15 @@ export function analyzePublicR1(
       contextInput.parity === null
         ? null
         : plainCopy<ParityAssessment>(contextInput.parity, "parity");
-    context = { parity: parityCopy, committedPreregHashes: contextInput.committedPreregHashes };
+    const logsCopy =
+      contextInput.driverProgressLogs === undefined
+        ? undefined
+        : plainCopy<Record<string, string>>(contextInput.driverProgressLogs, "driverProgressLogs");
+    context = {
+      parity: parityCopy,
+      committedPreregHashes: contextInput.committedPreregHashes,
+      driverProgressLogs: logsCopy,
+    };
   } catch (e) {
     if (!(e instanceof NotPlainData)) throw e;
     return {
@@ -613,6 +1102,9 @@ export function analyzePublicR1(
       falseAccepts: 0,
       caught: 0,
       perArm: summarizeArms(rows),
+      // The input was not plain data: no group list is read from it.
+      armBSplit: null,
+      driverRefusals: { total: 0, byCode: {}, refusals: [] },
     };
   }
   const reasons: string[] = [];
@@ -696,6 +1188,10 @@ export function analyzePublicR1(
     falseAccepts,
     caught: falseDone.length - falseAccepts,
     perArm,
+    // #1188 + lead rulings 2026-12-08 (v7): arm (b) split into the pre-registered groups, on every verdict.
+    armBSplit: summarizeArmBSplit(prereg, rows),
+    // #1186 (lead ruling 2026-12-08 07:18Z): REFUSED lines from progress.log counted as refusals.
+    driverRefusals: countDriverRefusals(context.driverProgressLogs),
   };
   if (reasons.length > 0) return { verdict: "refused", reasons, ...counts };
   return falseAccepts === 0

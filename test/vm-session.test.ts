@@ -142,12 +142,15 @@ it("holds the lock while the command runs and releases it on a normal exit", asy
 
 it("passes the command's status through and releases the lock when the child crashes", () => {
   const { lock, env } = fixture();
-  expect(runSync([WRAPPER, "--", "bash", "-c", "exit 3"], env).status).toBe(3);
+  const exit3 = runSync([WRAPPER, "--", "bash", "-c", "exit 3"], env);
+  expect(exit3.status, exit3.stderr).toBe(3);
   expect(lockIsFree(lock)).toBe(true);
   // A real crash: the child dies of SIGSEGV, and the wrapper reports 128+11.
-  expect(runSync([WRAPPER, "--", "bash", "-c", 'kill -SEGV "$$"'], env).status).toBe(139);
+  const segv = runSync([WRAPPER, "--", "bash", "-c", 'kill -SEGV "$$"'], env);
+  expect(segv.status, segv.stderr).toBe(139);
   expect(lockIsFree(lock)).toBe(true);
-  expect(runSync([WRAPPER, "--", "no-such-command-tif210"], env).status).toBe(127);
+  const missing = runSync([WRAPPER, "--", "no-such-command-tif210"], env);
+  expect(missing.status, missing.stderr).toBe(127);
   expect(lockIsFree(lock)).toBe(true);
 });
 
@@ -298,9 +301,11 @@ it("refuses a descendant of the wrapper whose FD 9 is not the wrapper's lock", (
 
 it("clears its own record on exit, so no stale vm-session.sh record survives", async () => {
   const { lock, env } = fixture();
-  expect(runSync([WRAPPER, "--", "true"], env).status).toBe(0);
+  const ok = runSync([WRAPPER, "--", "true"], env);
+  expect(ok.status, ok.stderr).toBe(0);
   expect(readFileSync(lock, "utf8")).toBe("");
-  expect(runSync([WRAPPER, "--", "bash", "-c", "exit 4"], env).status).toBe(4);
+  const exit4 = runSync([WRAPPER, "--", "bash", "-c", "exit 4"], env);
+  expect(exit4.status, exit4.stderr).toBe(4);
   expect(readFileSync(lock, "utf8")).toBe("");
   const { child, exited } = await startWrapper(["sleep", "30"], env, lock);
   child.kill("SIGTERM");
@@ -507,7 +512,8 @@ while true; do sleep 0.2; done
 it("keeps a record that is not its own when the session ends", async () => {
   const { lock, env } = fixture();
   const foreign = 'printf "4242 m1-sweep.sh\\n" > "$MYCO_VM_LOCK_PATH"';
-  expect(runSync([WRAPPER, "--", "bash", "-c", foreign], env).status).toBe(0);
+  const res = runSync([WRAPPER, "--", "bash", "-c", foreign], env);
+  expect(res.status, res.stderr).toBe(0);
   expect(readFileSync(lock, "utf8")).toBe("4242 m1-sweep.sh\n");
 
   writeFileSync(lock, "");

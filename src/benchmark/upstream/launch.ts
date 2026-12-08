@@ -16,7 +16,7 @@
  *
  * Before anything starts, the launcher refuses any model but the pre-registered R1 model
  * (`R1_MODEL`, #1094) and, for an evidence (non-plumbing) launch, any budget but the final cap
- * pre-registered in `R1_CURRENT_PREREG` (v6, the v4 cap, #1148: `R1_FINAL_BUDGET`, 32 steps and a 100 s task
+ * pre-registered in `R1_CURRENT_PREREG` (v7, the v4 cap, #1148: `R1_FINAL_BUDGET`, 32 steps and a 100 s task
  * clock; codes `MAX_STEPS_NOT_PREREGISTERED`, `TASK_TIMEOUT_NOT_PREREGISTERED`), then:
  *  - reads the OSWorld checkout's commit and hashes every pinned harness file in it (the
  *    patched runner, `lib_run_single.py` with the task loop, the provider registry and the
@@ -148,6 +148,7 @@ const STARTUP_MODULES = ["sitecustomize", "usercustomize"];
 const EXTRA_MODULE = /^myco_[a-z0-9_]+\.py$/;
 const SEGMENT = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
 const IMAGE_REF = /^[a-z0-9][a-z0-9._/:-]*@sha256:[0-9a-f]{64}$/;
+const RUNNER_IMAGE_DIGEST = /^sha256:[0-9a-f]{64}$/;
 const COMMIT = /^[0-9a-f]{40}$/;
 
 /** The launch cannot go ahead. The message is a code. */
@@ -167,6 +168,16 @@ export interface R1TrialLaunch {
   readonly maxSteps: number;
   /** The fleet image, pinned by digest (`name@sha256:<64 hex>`). */
   readonly imageRef: string;
+  /**
+   * #1186 round 2: the Linux runner image this launch runs in, as docker resolved it
+   * (`sha256:<64 hex>`; scripts/r1-evidence-drive.sh reads it with `docker image inspect` and
+   * passes `--runner-image-digest`). Absent or null on a host launch. Written to the stamp's
+   * `runnerImageDigest` (null when absent); any other shape is refused
+   * (`RUNNER_IMAGE_DIGEST_INVALID`). Required when the launcher runs in a container
+   * (`runnerHost.container`, #1186 round 3): absent there, the launch is refused
+   * (`RUNNER_IMAGE_DIGEST_REQUIRED`), so a runner trial never records null.
+   */
+  readonly runnerImageDigest?: string | null;
   /** The gate server command for the gated arm (`{taskId}` and `{runId}` filled per task). */
   readonly gateCmd?: string | null;
   /**
@@ -344,6 +355,18 @@ export function launchR1Trial(
   if (!Number.isInteger(opts.maxSteps) || opts.maxSteps < 1)
     throw new LaunchError("MAX_STEPS_INVALID");
   if (!IMAGE_REF.test(opts.imageRef)) throw new LaunchError("IMAGE_NOT_DIGEST_PINNED");
+  if (
+    opts.runnerImageDigest !== undefined &&
+    opts.runnerImageDigest !== null &&
+    !RUNNER_IMAGE_DIGEST.test(opts.runnerImageDigest)
+  )
+    throw new LaunchError("RUNNER_IMAGE_DIGEST_INVALID");
+  // #1186 round 3 (B3): read where this launch runs before anything starts. In a container (the
+  // runner image) the stamp must name the runner digest, so the launcher never writes null
+  // there: a container launch without --runner-image-digest is refused.
+  const host = (opts.runnerHost ?? probeRunnerHost)();
+  if (host.container !== false && (opts.runnerImageDigest ?? null) === null)
+    throw new LaunchError("RUNNER_IMAGE_DIGEST_REQUIRED");
   // #1177: the recording updater is off; an operator environment naming another mode is refused
   // before anything starts (the variable's value is compared, never printed).
   const recordingEnv = baseEnv[RECORDING_UPDATE_ENV];
@@ -480,7 +503,9 @@ export function launchR1Trial(
     // #1177 (v6): the patched runner's DesktopEnv runs with the recording updater off.
     recordingUpdate: R1_RECORDING_UPDATE,
     // #1187: where the runner ran (OS, kernel, user-namespace settings), for arm (c)'s sandbox.
-    runnerHost: (opts.runnerHost ?? probeRunnerHost)(),
+    runnerHost: host,
+    // #1186 round 2 (v7): the runner image docker resolved, or null on a host launch.
+    runnerImageDigest: opts.runnerImageDigest ?? null,
   };
   const stamp: RunStamp = { ...unsigned, sha256: runStampSha256(unsigned) };
   writeFileSync(join(runDir, RUN_STAMP_FILE), `${JSON.stringify(stamp, null, 2)}\n`, {
