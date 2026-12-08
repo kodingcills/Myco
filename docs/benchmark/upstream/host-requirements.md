@@ -136,8 +136,10 @@ MYCO_R1_CLAUDE_CONFIG_DIR=<claude config dir> \
   (`RUNNER_IMAGE_NOT_RESOLVED`, exit 2). After the launch the stamp check refuses, with no
   `RECORD.md` line and a `REFUSED` line in `progress.log`, a stamp with no `runnerImageDigest`,
   an arm (c) stamp with `null`, or a runner digest other than v7's
-  `harness.runner.runnerImageDigest` (`RUNNER_IMAGE_DIGEST_NOT_REGISTERED`, exit 33). While v7
-  holds the placeholder `PENDING_REBUILD_FROM_MAIN`, every runner trial is refused this way.
+  `harness.runner.runnerImageDigest` (`RUNNER_IMAGE_DIGEST_NOT_REGISTERED`, exit 33). While a
+  record holds the placeholder `PENDING_REBUILD_FROM_MAIN`, every runner trial is refused this
+  way. v7 now registers the image built from PR #1198's commit `d885cdc7`
+  (`sha256:7d3287254ad3f9c8a2bfa3f553c4092163e5a969ec26d94ab021d69a758e0249`).
 - **Launch binding (#1186 round 3).** The pin binds runner trials only; a host launch of arm (a)
   or (b) records `null` and is bound to a proven host launch instead. The stamp check (exit 33)
   accepts `null` only with `runnerHost.container` `false`, a digest only with `true`, and

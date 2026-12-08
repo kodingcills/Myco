@@ -418,7 +418,7 @@ interface FixtureOptions {
   wrapper?: string;
   procs?: string;
   stampCheck?: string;
-  /** v7's runner digest for the stamp check; null: the real committed v7 (the placeholder). */
+  /** v7's runner digest for the stamp check; null: the real committed v7 (its registered digest). */
   registeredRunnerDigest?: string | null;
   /** What the stub's `docker image inspect` prints for RepoDigests (default: the requested ref). */
   repoDigests?: string;
@@ -467,7 +467,7 @@ function fixture(opts: FixtureOptions = {}): Fixture {
   if (opts.wrapper) writeFileSync(join(myco, "scripts/r1-runner-docker.sh"), opts.wrapper);
   else symlinkSync(WRAPPER, join(myco, "scripts/r1-runner-docker.sh"));
   if (opts.registeredRunnerDigest === null)
-    // The real stamp check against the committed v7 (its runner digest the placeholder).
+    // The real stamp check against the committed v7 (its registered runner digest).
     symlinkSync(STAMP_CHECK, join(myco, "scripts/r1-stamp-check.ts"));
   else {
     // #1198 round 2: the real stamp check's bytes (or a mutant's), copied so its repository root
@@ -1742,19 +1742,32 @@ describe("#1198 round 2 (B2): the runner image digest", SLOW, () => {
     expect(lockFree(f.lock)).toBe(true);
   });
 
-  it("the committed v7's placeholder refuses every runner trial (exit 33), even with the requested digest in the stamp", () => {
-    const committed = JSON.parse(readFileSync(join(ROOT, R1_CURRENT_PREREG), "utf8")) as {
-      harness: { runner: { runnerImageDigest: unknown } };
-    };
-    if (committed.harness.runner.runnerImageDigest !== "PENDING_REBUILD_FROM_MAIN") return;
+  it("a copy of v7 carrying the placeholder refuses every runner trial (exit 33), even with the requested digest in the stamp", () => {
+    // #1198 final data commit: the committed v7 now holds the filled digest, so the placeholder
+    // is covered on a fixture copy of v7 that carries it.
     for (const arm of ["self-check", "no-gate", "gate-before-done"]) {
-      const f = fixture({ arm, hostPlaceholders: true, registeredRunnerDigest: null });
+      const f = fixture({
+        arm,
+        hostPlaceholders: true,
+        registeredRunnerDigest: "PENDING_REBUILD_FROM_MAIN",
+      });
       const r = drive(f);
       expect(r.status, `${arm}: ${r.stderr}`).toBe(33);
       expect(r.stderr).toContain("REFUSED: RUNNER_IMAGE_DIGEST_NOT_REGISTERED");
       expect(record(f)).toBeNull();
       expect(lockFree(f.lock)).toBe(true);
     }
+    // The committed v7 registers its own digest, so a runner trial of this fixture's image (any
+    // other digest) is refused against it too.
+    const committed = JSON.parse(readFileSync(join(ROOT, R1_CURRENT_PREREG), "utf8")) as {
+      harness: { runner: { runnerImageDigest: unknown } };
+    };
+    expect(committed.harness.runner.runnerImageDigest).not.toBe(RUNNER_DIGEST);
+    const f = fixture({ arm: "self-check", hostPlaceholders: true, registeredRunnerDigest: null });
+    const r = drive(f);
+    expect(r.status, r.stderr).toBe(33);
+    expect(r.stderr).toContain("REFUSED: RUNNER_IMAGE_DIGEST_NOT_REGISTERED");
+    expect(record(f)).toBeNull();
   });
 
   it("records the digest docker resolved for the requested repository, not the requested string", () => {

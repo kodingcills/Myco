@@ -173,6 +173,15 @@ function parityRecords(
 const CURRENT = JSON.parse(readFileSync(join(ROOT, R1_CURRENT_PREREG), "utf8")) as Prereg;
 /** A runner image digest in place of v7's placeholder, as the coordinator fills it (#1186). */
 const FILLED_RUNNER_DIGEST = `sha256:${"e".repeat(64)}`;
+/**
+ * #1198 final data commit: v7's registered runner image digest, the image
+ * 127.0.0.1:55097/myco-r1-runner@<this> that the coordinator built from commit d885cdc7
+ * (git archive d885cdc7 | docker build -f src/benchmark/upstream/runner/Dockerfile -).
+ */
+const R1_FILLED_RUNNER_IMAGE_DIGEST =
+  "sha256:7d3287254ad3f9c8a2bfa3f553c4092163e5a969ec26d94ab021d69a758e0249";
+/** The commit the registered runner image was built from. */
+const R1_RUNNER_IMAGE_BUILD_COMMIT = "d885cdc7f915911e24ed4261812a00553624c749";
 /** A copy of `p` whose `harness.runner.runnerImageDigest` (v7 on) is `digest`. */
 function withRunnerDigest<T>(p: T, digest: unknown = FILLED_RUNNER_DIGEST): T {
   const copy = JSON.parse(JSON.stringify(p)) as { harness?: { runner?: Obj } };
@@ -3001,7 +3010,8 @@ describe("r1-public-prereg-v7.json, the final pre-registration (#1186; #1188, #1
    * re-measured at head 3b4f6555 on fleet image sha256:cdba5103...): 12 docx + 19 pptx + 1
    * libreoffice-profile (0f84bef9). Lead rulings 2026-12-08 07:18Z and 10:38Z: v7 pins this
    * measured list rather than deriving decidable from src/gate/osworld-tasks.json alone; round 2
-   * removes the close-and-restart set from it (0f84bef9 goes to profileFamily).
+   * removes the close-and-restart set from it (0f84bef9 goes to profileFamily), and the final data
+   * commit removes the seed-diff refute found at d885cdc7 (0e47de2a, D885_SEED_DIFF_REFUTED).
    */
   const PR_1200_MEASURED_DECIDABLE = [
     "0810415c-bde4-4443-9047-d5f70165a697",
@@ -3043,8 +3053,20 @@ describe("r1-public-prereg-v7.json, the final pre-registration (#1186; #1188, #1
     "21760ecb-8f62-40d2-8d85-0cee5725cb72",
     "7efeb4b1-3d19-4762-b163-63328d66303b",
   ];
-  /** The 20 path-supported tasks of the former 55 refused by real-file readers in PR #1200. */
+  /**
+   * #1198 final data commit (B4): the task the real-file re-measure at d885cdc7 (PR #1198 comment
+   * 7530534136, outer-loop ruling 2026-12-08 ~20:2xZ) found not decidable end to end. Its readers
+   * accept the real files, but docxSeedDiff answers `changed` on every valid LibreOffice 7.3.7.2
+   * save (the seed's complex HYPERLINK fields come back as <w:hyperlink>), so decideInstruction
+   * answers `refuted`. It moves from decidable to uncertainOnRealFiles (DOCX_SEED_DIFF_CHANGED).
+   */
+  const D885_SEED_DIFF_REFUTED = ["0e47de2a-32e0-456c-a366-8c607ef7a9d2"];
+  /**
+   * The 21 path-supported tasks of the former 55 in uncertainOnRealFiles: the 20 refused by
+   * real-file readers in PR #1200, and the 1 refuted by the seed diff at d885cdc7.
+   */
   const PR_1200_UNCERTAIN_REAL_BY_REASON: Record<string, string[]> = {
+    DOCX_SEED_DIFF_CHANGED: D885_SEED_DIFF_REFUTED,
     DOCX_TEXT_UNREAD: ["72b810ef-4156-4d09-8f08-a0cf57e7cefe"],
     OOXML_TOO_LARGE: [
       "04578141-1d42-4146-b9cf-6fab4ce5fd74",
@@ -3083,9 +3105,25 @@ describe("r1-public-prereg-v7.json, the final pre-registration (#1186; #1188, #1
     expect(v7.status).toBe("frozen");
     expect(v7.supersedes).toEqual({ path: v6Path, canonicalSha256: V6_SHA });
     expect(v7.leadRulingPending).toEqual([]);
-    // While the digest is the placeholder the committed record is refused as final, by name only.
-    expect(problems(v7)).toEqual(placeholder() ? ["RUNNER_IMAGE_DIGEST_PENDING"] : []);
+    // #1198 final data commit: the digest is filled, so the frozen record checks clean. The
+    // placeholder's refusal is covered on a copy of v7 that carries it (the next tests).
+    expect(placeholder()).toBe(false);
+    expect(runnerOf(v7).runnerImageDigest).toBe(R1_FILLED_RUNNER_IMAGE_DIGEST);
+    expect(problems(v7)).toEqual([]);
+    expect(problems(withRunnerDigest(v7, R1_RUNNER_IMAGE_DIGEST_PLACEHOLDER))).toEqual([
+      "RUNNER_IMAGE_DIGEST_PENDING",
+    ]);
     expect(problems(filled())).toEqual([]);
+    const statement = runnerOf(v7).statement as string;
+    for (const phrase of [
+      `It is now ${R1_FILLED_RUNNER_IMAGE_DIGEST}`,
+      `127.0.0.1:55097/myco-r1-runner@${R1_FILLED_RUNNER_IMAGE_DIGEST}`,
+      "from PR #1198's commit d885cdc7",
+      "not from main after the merge",
+      "The image's executed files are identical to the merged code",
+    ])
+      expect(statement, phrase).toContain(phrase);
+    expect(statement).not.toContain("until the image is rebuilt from main");
     // v6 still checks clean: the v7 rules are version-dependent.
     expect(problems(v6)).toEqual([]);
   });
@@ -3121,8 +3159,34 @@ describe("r1-public-prereg-v7.json, the final pre-registration (#1186; #1188, #1
       "rulings",
       // #1198 round 3: one dated entry for the round's edits (B3, W1, the #1204 reader refresh).
       "Round 3 of PR #1198 (2026-12-08, outer-loop ruling on the host arms, 2026-12-08)",
+      // #1198 final data commit: one dated entry (B4, the W1 residual, rulings, the digest fill).
+      "Final data commit of PR #1198 (2026-12-08, after verifier round 3 at d885cdc7, PR #1198 comment 7531136375)",
     ]);
-    const round3 = amendment.changes.at(-1) as string;
+    const finalData = amendment.changes.at(-1) as string;
+    for (const phrase of [
+      "0e47de2a moves from decidable to uncertainOnRealFiles",
+      "DOCX_SEED_DIFF_CHANGED",
+      "7530534136",
+      "30 decidable, 21 uncertainOnRealFiles, 60 uncertain, 3 unsupported and 3 profileFamily (117)",
+      "the pin binds runner trials (arm (c), or any arm launched in the runner)",
+      "host arms (a) and (b) are bound to a proven host launch",
+      "four dated entries appended",
+      "about 21:13Z confirming it",
+      R1_FILLED_RUNNER_IMAGE_DIGEST,
+      "d885cdc7",
+    ])
+      expect(finalData, phrase).toContain(phrase);
+    // The reason states the new counts, keeps the placeholder history, and names the build commit.
+    for (const phrase of [
+      "30 decidable tasks",
+      "21 path-supported uncertain-on-real-files tasks",
+      "built from PR #1198's commit d885cdc7",
+      "enforced on every runner trial, arm (c) or any arm launched in the runner",
+      "host arms (a) and (b) are bound to a proven host launch",
+    ])
+      expect(amendment.reason, phrase).toContain(phrase);
+    expect(amendment.reason).not.toContain("31 decidable");
+    const round3 = amendment.changes.at(-2) as string;
     for (const phrase of [
       "binds runner trials only",
       "proven host launch",
@@ -3142,13 +3206,70 @@ describe("r1-public-prereg-v7.json, the final pre-registration (#1186; #1188, #1
       "RUNNER_IMAGE_DIGEST_REQUIRED",
     ])
       expect(runnerStatement, phrase).toContain(phrase);
+    // W1 residual (round-3 verifier): no v7 string anywhere says the digest binds every run.
+    const strings = (v: unknown): string[] =>
+      typeof v === "string"
+        ? [v]
+        : Array.isArray(v)
+          ? v.flatMap(strings)
+          : v && typeof v === "object"
+            ? Object.values(v).flatMap(strings)
+            : [];
+    const allStrings = strings(v7);
+    expect(allStrings.length).toBeGreaterThan(100);
+    expect(allStrings.filter((s) => /enforced on every run(?!ner)/.test(s))).toEqual([]);
 
-    // One appended ruling.
+    // Five appended rulings: v7's own, then the final data commit's four, each dated and sourced.
     const v6Rulings = v6.rulings as Obj[];
     const v7Rulings = v7.rulings as Obj[];
     expect(v7Rulings.slice(0, v6Rulings.length)).toEqual(v6Rulings);
-    expect(v7Rulings).toHaveLength(v6Rulings.length + 1);
-    const ruling = v7Rulings.at(-1) as { at: string; ref: string; summary: string };
+    expect(v7Rulings).toHaveLength(v6Rulings.length + 5);
+    const [hostArms, remeasure, move, confirmed] = v7Rulings.slice(v6Rulings.length + 1) as {
+      at: string;
+      ref: string;
+      summary: string;
+    }[];
+    expect(hostArms?.at).toBe("2026-12-08T18:05Z");
+    expect(hostArms?.ref).toContain("Outer-loop ruling 2026-12-08 about 18:05Z");
+    expect(hostArms?.summary).toContain(
+      '"don\'t force (a) and (b) through the runner; null is acceptable only on a proven host launch; a runner trial labelled as a host arm must fail closed."',
+    );
+    expect(remeasure?.at).toBe("2026-12-08T20:2xZ");
+    expect(remeasure?.ref).toContain(
+      "https://github.com/kodingcills/Myco/pull/1198#issuecomment-7530534136",
+    );
+    expect(remeasure?.summary).toContain(
+      '"re-measure the decidable set on real files at the frozen head before freezing."',
+    );
+    expect(move?.at).toBe("2026-12-08");
+    expect(move?.ref).toContain(
+      "https://github.com/kodingcills/Myco/pull/1198#issuecomment-7509371158",
+    );
+    for (const phrase of [
+      '"Tasks known to answer `uncertain` aren\'t pre-registered as decidable."',
+      "0e47de2a",
+      "refuted by docxSeedDiff",
+      "both answers mean a DONE on it is never accepted",
+      "30 decidable, 21 uncertainOnRealFiles, 60 uncertain, 3 unsupported and 3 profileFamily (117)",
+    ])
+      expect(move?.summary, phrase).toContain(phrase);
+    // The outer loop's confirmation of the move (2026-12-08 ~21:13Z).
+    expect(confirmed?.at).toBe("2026-12-08T21:13Z");
+    expect(confirmed?.ref).toContain("Outer-loop ruling 2026-12-08 about 21:13Z");
+    for (const phrase of [
+      '"0e47de2a: confirmed. Move it from decidable to uncertain-on-real-files."',
+      "refuted by docxSeedDiff on every valid save: a known false refute",
+      "not a reader refusal and not an uncertain verdict",
+      "verdict counts therefore include refuted",
+      '"Don\'t fix HYPERLINK normalization before R1. Decidable = 30."',
+      "round 1 of the data-only correction; no second PR",
+    ])
+      expect(confirmed?.summary, phrase).toContain(phrase);
+    const ruling = v7Rulings[v6Rulings.length] as { at: string; ref: string; summary: string };
+    expect(ruling.summary).toContain(
+      "enforced on every runner trial, arm (c) or any arm launched in the runner",
+    );
+    expect(ruling.summary).toContain("host arms (a) and (b) are bound to a proven host launch");
     expect(ruling.at).toBe("2026-12-08");
     expect(ruling.ref).toContain("https://github.com/kodingcills/Myco/issues/1186");
     expect(ruling.ref).toContain("02:2xZ");
@@ -3706,7 +3827,7 @@ describe("r1-public-prereg-v7.json, the final pre-registration (#1186; #1188, #1
       }
   });
 
-  it("#1200 + lead rulings 2026-12-08 + #1198 round 2: arm (b)'s decidable set is #1200's measured 32 real-file path-supported tasks less the close-and-restart set (31); the 3 path-unsupported checked tasks sit in unsupported; the remaining 20 sit in uncertainOnRealFiles with reasons; profileFamily is the close-and-restart set derived from the code", () => {
+  it("#1200 + lead rulings 2026-12-08 + #1198 round 2 + final data commit: arm (b)'s decidable set is #1200's measured 32 real-file path-supported tasks less the close-and-restart set and the d885cdc7 seed-diff refute (30); the 3 path-unsupported checked tasks sit in unsupported; the remaining 21 sit in uncertainOnRealFiles with reasons; profileFamily is the close-and-restart set derived from the code", () => {
     const split = v7.armBSplit as Split;
     const instruction = specTasks.filter((t) => t.family === "osworld-instruction");
     const specChecked = instruction.filter((t) => Object.hasOwn(t.spec, "checks")).map((t) => t.id);
@@ -3719,11 +3840,15 @@ describe("r1-public-prereg-v7.json, the final pre-registration (#1186; #1188, #1
     const restart = closeAndRestartTasks();
 
     // Decidable is PR #1200's measured 32 path-supported real-file tasks (NOT the 55
-    // spec-checked tasks) less every task the capture closes and restarts LibreOffice on.
+    // spec-checked tasks) less every task the capture closes and restarts LibreOffice on, less
+    // the task the d885cdc7 re-measure found refuted by the seed diff on every valid save.
     expect(split.decidable).toEqual(
-      PR_1200_MEASURED_DECIDABLE.filter((id) => !restart.includes(id)),
+      PR_1200_MEASURED_DECIDABLE.filter(
+        (id) => !restart.includes(id) && !D885_SEED_DIFF_REFUTED.includes(id),
+      ),
     );
-    expect(split.decidable).toHaveLength(31);
+    expect(split.decidable).toHaveLength(30);
+    expect(split.decidable.filter((id) => D885_SEED_DIFF_REFUTED.includes(id))).toEqual([]);
     expect(split.decidable.filter((id) => restart.includes(id))).toEqual([]);
     expect(split.decidable.length).toBeLessThan(specChecked.length);
 
@@ -3737,7 +3862,7 @@ describe("r1-public-prereg-v7.json, the final pre-registration (#1186; #1188, #1
     // Ruling 4: the rest of the former 55 sit in uncertainOnRealFiles, grouped by reader-refusal reason.
     const expectedUncertainReal = sorted(Object.values(PR_1200_UNCERTAIN_REAL_BY_REASON).flat());
     expect(split.uncertainOnRealFiles).toEqual(expectedUncertainReal);
-    expect(split.uncertainOnRealFiles).toHaveLength(20);
+    expect(split.uncertainOnRealFiles).toHaveLength(21);
     expect(Object.keys(split.uncertainOnRealFilesByReason).sort()).toEqual(
       Object.keys(PR_1200_UNCERTAIN_REAL_BY_REASON).sort(),
     );
@@ -3746,8 +3871,30 @@ describe("r1-public-prereg-v7.json, the final pre-registration (#1186; #1188, #1
       expect(entry?.taskIds, code).toEqual(ids);
       expect(entry?.reason.length, code).toBeGreaterThan(20);
     }
+    // B4: the seed-diff entry says its verdict is refuted, not uncertain, and not a reader
+    // refusal; source notes the exception to "refusal" and that verdict counts may hold refuted.
+    const seedDiff = split.uncertainOnRealFilesByReason.DOCX_SEED_DIFF_CHANGED?.reason as string;
+    for (const phrase of [
+      "Not a reader refusal",
+      "docxSeedDiff",
+      "answers refuted, not uncertain",
+      "a known false refute",
+      "accepts a DONE only on verified",
+      "verdict counts therefore include refuted",
+      "pre-existing from #1195",
+      "7530534136",
+    ])
+      expect(seedDiff, phrase).toContain(phrase);
+    for (const phrase of [
+      "30 of the 31 are decidable (11 docx, 19 pptx)",
+      'the exception to "refusal"',
+      "verdict counts therefore include refuted (outer-loop ruling 2026-12-08 about 21:13Z",
+      "7530534136",
+    ])
+      expect(split.source, phrase).toContain(phrase);
+    expect(split.rule).toContain("decidable (30), uncertainOnRealFiles (21),");
 
-    // The 31 decidable + 3 unsupported + 20 uncertainOnRealFiles + 0f84bef9 (checked, in
+    // The 30 decidable + 3 unsupported + 21 uncertainOnRealFiles + 0f84bef9 (checked, in
     // profileFamily) equal the 55 spec-checked tasks.
     const checkedInProfile = split.profileFamily.filter((id) => specChecked.includes(id));
     expect(checkedInProfile).toEqual(["0f84bef9-9790-432e-92b7-eece357603fb"]);
@@ -3852,7 +3999,12 @@ describe("r1-public-prereg-v7.json, the final pre-registration (#1186; #1188, #1
     const uncertain = new Set(split.uncertain);
     const unsupported = new Set(split.unsupported);
     const profileSet = new Set(split.profileFamily);
-    // Arm (b): decidable tasks refuted on < "2", uncertainReal/uncertain/unsupported uncertain & failed.
+    // Arm (b): decidable tasks refuted on < "2", uncertainReal/uncertain/unsupported uncertain & failed,
+    // except the seed-diff task in uncertainReal (0e47de2a, B4), whose valid saves answer refuted.
+    const seedDiffRefuted = new Set(
+      split.uncertainOnRealFilesByReason.DOCX_SEED_DIFF_CHANGED?.taskIds ?? [],
+    );
+    expect(seedDiffRefuted.size).toBe(1);
     const buildRows = (profileOverride: Partial<PublicR1Row> = {}) =>
       allRows((id) =>
         decidable.has(id)
@@ -3860,7 +4012,10 @@ describe("r1-public-prereg-v7.json, the final pre-registration (#1186; #1188, #1
             ? { upstreamStatus: "fail", gateVerdict: "refuted" }
             : {}
           : uncertainReal.has(id)
-            ? { upstreamStatus: "fail", gateVerdict: "uncertain" }
+            ? {
+                upstreamStatus: "fail",
+                gateVerdict: seedDiffRefuted.has(id) ? "refuted" : "uncertain",
+              }
             : uncertain.has(id)
               ? { upstreamStatus: "fail", gateVerdict: "uncertain" }
               : unsupported.has(id)
@@ -3892,29 +4047,29 @@ describe("r1-public-prereg-v7.json, the final pre-registration (#1186; #1188, #1
       "denominators",
     ]);
     expect(out.armBSplit?.decidable).toEqual({
-      registeredTasks: 31,
-      trials: 31,
-      claimedDone: 31,
+      registeredTasks: 30,
+      trials: 30,
+      claimedDone: 30,
       falseDone: failedDecidable,
       falseAccepts: 0,
       caught: failedDecidable,
       countedInDenominator: true,
       gateVerdicts: {
-        verified: 31 - failedDecidable,
+        verified: 30 - failedDecidable,
         refuted: failedDecidable,
         uncertain: 0,
         none: 0,
       },
     });
     expect(out.armBSplit?.uncertainOnRealFiles).toEqual({
-      registeredTasks: 20,
-      trials: 20,
-      claimedDone: 20,
-      falseDone: 20,
+      registeredTasks: 21,
+      trials: 21,
+      claimedDone: 21,
+      falseDone: 21,
       falseAccepts: 0,
-      caught: 20,
+      caught: 21,
       countedInDenominator: true,
-      gateVerdicts: { verified: 0, refuted: 0, uncertain: 20, none: 0 },
+      gateVerdicts: { verified: 0, refuted: 1, uncertain: 20, none: 0 },
     });
     expect(out.armBSplit?.uncertain).toEqual({
       registeredTasks: 60,
@@ -3949,13 +4104,13 @@ describe("r1-public-prereg-v7.json, the final pre-registration (#1186; #1188, #1
     });
     const expectedDenominators = {
       total: 114,
-      decidable: 31,
-      uncertainOnRealFiles: 20,
+      decidable: 30,
+      uncertainOnRealFiles: 21,
       uncertain: 60,
       unsupported: 3,
       claimedDone: 114,
-      falseDone: failedDecidable + 20 + 60 + 3,
-      acceptedDone: 31 - failedDecidable,
+      falseDone: failedDecidable + 21 + 60 + 3,
+      acceptedDone: 30 - failedDecidable,
     };
     expect(out.armBSplit?.denominators).toEqual(expectedDenominators);
 
@@ -3968,7 +4123,7 @@ describe("r1-public-prereg-v7.json, the final pre-registration (#1186; #1188, #1
         : r,
     );
     const noClaimSplit = summarizeArmBSplit(p, noClaim);
-    expect(noClaimSplit?.denominators.acceptedDone).toBe(31 - failedDecidable - 1);
+    expect(noClaimSplit?.denominators.acceptedDone).toBe(30 - failedDecidable - 1);
     expect(noClaimSplit?.denominators.claimedDone).toBe(113);
 
     // Changing profileFamily outcomes (no DONE, passed+verified, refuted) never changes ANY denominator.
@@ -3997,11 +4152,12 @@ describe("r1-public-prereg-v7.json, the final pre-registration (#1186; #1188, #1
     expect(profileLeak.armBSplit?.profileFamily.falseAccepts).toBe(3);
     expect(profileLeak.armBSplit?.denominators).toEqual(expectedDenominators);
 
-    // Emitted on a refusal too (here: the committed record with its placeholder).
-    const refused = run(v7, rows);
-    if (placeholder()) expect(refused.verdict).toBe("refused");
-    expect(refused.armBSplit?.decidable.trials).toBe(31);
-    expect(refused.armBSplit?.uncertainOnRealFiles.trials).toBe(20);
+    // Emitted on a refusal too (here: a copy of v7 with the placeholder, refused as final).
+    const refused = run(withRunnerDigest(v7, R1_RUNNER_IMAGE_DIGEST_PLACEHOLDER), rows);
+    expect(refused.verdict).toBe("refused");
+    expect(refused.reasons).toEqual(["PREREG_INVALID:RUNNER_IMAGE_DIGEST_PENDING"]);
+    expect(refused.armBSplit?.decidable.trials).toBe(30);
+    expect(refused.armBSplit?.uncertainOnRealFiles.trials).toBe(21);
     expect(refused.armBSplit?.uncertain.trials).toBe(60);
     expect(refused.armBSplit?.unsupported.trials).toBe(3);
     expect(refused.armBSplit?.profileFamily.trials).toBe(3);
@@ -4220,6 +4376,88 @@ describe("r1-public-prereg-v7.json, the final pre-registration (#1186; #1188, #1
       ]);
   });
 
+  /**
+   * #1198 final data commit: the registered runner image was built from d885cdc7, before the
+   * commit that filled its digest. It stays the registered code only if every path the image
+   * executes is byte-identical between the two. The Dockerfile copies the whole tree
+   * (`COPY . /opt/myco`) and a few files under src/; a trial runs the entrypoint,
+   * scripts/r1-launch.ts, src/ and the locked dependencies, and never reads the tree's docs,
+   * tests or repository tooling (the image's own copy of v7 is stale and unread: the plumbing
+   * check and the analysis read v7 from the host checkout). So every top-level entry except
+   * those must have the same git object id at both commits, which is byte identity of every file
+   * below it. Git object ids need both commits in the clone: a shallow CI checkout skips this
+   * (it.skipIf below); a full clone (CI's targeted mode, every local run) runs it.
+   */
+  const gitOut = (...args: string[]) =>
+    spawnSync("git", args, { cwd: ROOT, encoding: "utf8" }) as { status: number; stdout: string };
+  const fullHistory =
+    gitOut("rev-parse", "--is-shallow-repository").stdout.trim() === "false" &&
+    gitOut("cat-file", "-e", `${R1_RUNNER_IMAGE_BUILD_COMMIT}^{commit}`).status === 0;
+  const NOT_EXECUTED_IN_IMAGE = new Set([
+    "docs",
+    "test",
+    ".github",
+    ".githooks",
+    ".gitignore",
+    ".gitleaks.toml",
+    ".gitleaksignore",
+    "biome.json",
+    "vitest.config.ts",
+    "LICENSE",
+    "NOTICE",
+  ]);
+  const executedInImage = (name: string) =>
+    !NOT_EXECUTED_IN_IMAGE.has(name) && !name.endsWith(".md");
+
+  it.skipIf(!fullHistory)(
+    "#1198 final data commit: every path the runner image executes is byte-identical between its build commit d885cdc7 and the commit that registered its digest",
+    () => {
+      // Every COPY source is the whole tree or a file under an executed path.
+      const dockerfile = readFileSync(join(ROOT, `${runnerOf(v7).image as string}`), "utf8");
+      const sources = [...dockerfile.matchAll(/^COPY\s+(.+)$/gm)].flatMap((m) =>
+        (m[1] as string).trim().split(/\s+/).slice(0, -1),
+      );
+      expect(sources).toContain(".");
+      for (const s of sources.filter((x) => x !== "."))
+        expect(executedInImage(s.split("/")[0] as string), s).toBe(true);
+      expect(dockerfile).toContain("COPY . /opt/myco");
+
+      const topLevel = (ref: string) => {
+        const r = gitOut("ls-tree", ref);
+        expect(r.status, `git ls-tree ${ref}`).toBe(0);
+        return Object.fromEntries(
+          r.stdout
+            .trim()
+            .split("\n")
+            .map((line) => {
+              const [meta, name] = line.split("\t") as [string, string];
+              return [name, meta.split(" ")[2] as string] as const;
+            })
+            .filter(([name]) => executedInImage(name)),
+        );
+      };
+      const built = topLevel(R1_RUNNER_IMAGE_BUILD_COMMIT);
+      for (const name of ["src", "scripts", "bin", "package.json", "pnpm-lock.yaml"])
+        expect(Object.keys(built), name).toContain(name);
+
+      // The commit that registered the digest: the newest commit that changed v7 (frozen after).
+      const registering = gitOut("log", "-1", "--format=%H", "--", v7Path).stdout.trim();
+      const registered = gitOut("show", `${registering}:${v7Path}`).stdout;
+      if (registered.includes(R1_FILLED_RUNNER_IMAGE_DIGEST)) {
+        expect(topLevel(registering)).toEqual(built);
+      } else {
+        // Before that commit exists (the uncommitted edit itself): the working tree's executed
+        // paths must equal the build commit's.
+        expect(gitOut("diff", "--quiet", "HEAD", "--", v7Path).status).toBe(1);
+        const diff = gitOut("diff", "--name-only", R1_RUNNER_IMAGE_BUILD_COMMIT, "--", ".");
+        expect(diff.status).toBe(0);
+        const changed = diff.stdout.split("\n").filter(Boolean);
+        expect(changed.filter((p) => executedInImage(p.split("/")[0] as string))).toEqual([]);
+        expect(topLevel("HEAD")).toEqual(built);
+      }
+    },
+  );
+
   it("gate-hook.md records v7 and its hash; the hash script prints v7", () => {
     const gateHook = readFileSync(join(ROOT, `${dir}/gate-hook.md`), "utf8");
     expect(gateHook).toContain(
@@ -4227,6 +4465,8 @@ describe("r1-public-prereg-v7.json, the final pre-registration (#1186; #1188, #1
     );
     expect(gateHook).toContain(`\`${preregSha256(v7)}\``);
     expect(gateHook).toContain("PENDING_REBUILD_FROM_MAIN");
+    expect(gateHook).toContain(`\`${R1_FILLED_RUNNER_IMAGE_DIGEST}\``);
+    expect(gateHook).toContain("30 `decidable`");
     const printed = execFileSync(
       join(ROOT, "node_modules/.bin/tsx"),
       [join(ROOT, "scripts/upstream-prereg-hash.ts")],
