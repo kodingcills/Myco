@@ -41,10 +41,13 @@
     "scripts/ci-required-green.ts",
     "scripts/myco-record.ts",
     "scripts/upstream-import.ts",
+    "scripts/osworld-plumbing.ts",
     "scripts/benchmark-release-package.ts",
     "scripts/benchmark-release-check-archive.ts",
     "scripts/r-v1-analysis.ts",
     "scripts/s-v1-freeze.ts",
-    "scripts/s-v1-analysis.ts"
+    "scripts/s-v1-analysis.ts",
+    "scripts/archive-to-drive.ts",
+    "scripts/r1-stamp-check.ts"
   ]
 }

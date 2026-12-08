@@ -53,6 +53,20 @@ export async function openFolder(page: Page, folder: string) {
   await page.locator("input[webkitdirectory]").first().setInputFiles(folder);
 }
 
+export async function pickerByKeyboard(page: Page, kind: "files" | "folder") {
+  const mod = process.platform === "darwin" ? "Meta" : "Control";
+  await page.keyboard.press(`${mod}+o`);
+  const item = page.getByRole("menuitem", { name: `Open ${kind}…` });
+  await expect(item).toBeVisible();
+  await expect(page.locator('[role="menu"] :focus, [role="menu"]:focus')).toHaveCount(1);
+  await page.keyboard.press("Home");
+  if (kind === "folder") await page.keyboard.press("ArrowDown");
+  await expect(item).toBeFocused();
+  const picker = page.waitForEvent("filechooser");
+  await page.keyboard.press("Enter");
+  return picker;
+}
+
 export async function zipUpload(folder: string, name: string) {
   const { zipSync } = await import("fflate");
   const files = ["result.json", "trace.jsonl"];

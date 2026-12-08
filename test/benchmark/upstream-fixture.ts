@@ -4,12 +4,32 @@
  * evaluator driver are exercised in every CI job. Labelled MOCK wherever a verdict is shown.
  */
 import { createHash } from "node:crypto";
-import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import type { UpstreamPin } from "../../src/benchmark/upstream/import.ts";
-import { MYCO_FLEET, OSWORLD_HARNESS, OSWORLD_PIN } from "../../src/benchmark/upstream/pins.ts";
-import type { HarnessStamp } from "../../src/benchmark/upstream/r1-grade.ts";
+import {
+  MYCO_FLEET,
+  OSWORLD_HARNESS,
+  OSWORLD_HF_ASSETS,
+  OSWORLD_PIN,
+} from "../../src/benchmark/upstream/pins.ts";
+import {
+  DESKTOP_LEDGER_FILE,
+  DESKTOP_LEDGER_SCHEMA,
+  DONE_HOOK,
+  type HarnessStamp,
+  IMPORT_LAYOUT,
+  type ImportSurfaceStamp,
+  ROUTE_MODULES,
+  RUN_ROUTE_FILE,
+  RUN_STAMP_FILE,
+  RUN_STAMP_SCHEMA,
+  type RunStamp,
+  resultTxtPath,
+  runStampSha256,
+  STAGED_MODULES,
+} from "../../src/benchmark/upstream/r1-grade.ts";
 
 /**
  * The stamp of a run on the pinned harness: upstream files at their pinned digests, the
@@ -24,7 +44,103 @@ export function pinnedStamp(provider: "myco-fleet" | "utm-reference" = "myco-fle
     provider,
     imageDigest: provider === "myco-fleet" ? `sha256:${"a".repeat(64)}` : null,
     fleetFiles: { ...(provider === "myco-fleet" ? MYCO_FLEET.files : MYCO_FLEET.referenceFiles) },
+    hfAssets: {
+      repo: OSWORLD_HF_ASSETS.repo,
+      revision: OSWORLD_HF_ASSETS.revision,
+      moduleSha256: OSWORLD_HF_ASSETS.moduleSha256,
+    },
   };
+}
+
+/**
+ * The DONE hook's committed path. Only tests name it: src/benchmark/upstream pins the hook by
+ * digest alone (`DONE_HOOK`, #1103), so the grader names no gate-side module.
+ */
+export const DONE_HOOK_REL = "src/gate-hooks/osworld/myco_done_gate.py";
+export const DONE_HOOK_NAME = basename(DONE_HOOK_REL);
+
+/**
+ * Every extra module a launch stages, file name -> repo path and pin: the route and capture
+ * modules (`ROUTE_MODULES`) and the DONE hook at its digest-only pin (#1103).
+ */
+export const EXTRA_MODULE_PINS: Readonly<
+  Record<string, { readonly repoPath: string; readonly sha256: string }>
+> = {
+  ...ROUTE_MODULES,
+  [DONE_HOOK_NAME]: { repoPath: DONE_HOOK_REL, sha256: DONE_HOOK.sha256 },
+};
+
+/**
+ * The import record of a launch on the pinned checkout: the pinned staged modules, the route
+ * and capture modules and the DONE hook at their pins (#1103), plus any `extra` ones, and the
+ * committed listing of the pinned checkout's module files.
+ */
+export function pinnedImports(extra: Readonly<Record<string, string>> = {}): ImportSurfaceStamp {
+  const listing = join(import.meta.dirname, "..", "..", OSWORLD_HARNESS.importSurface);
+  return {
+    layout: IMPORT_LAYOUT,
+    staged: {
+      ...Object.fromEntries(
+        Object.entries({ ...STAGED_MODULES, ...EXTRA_MODULE_PINS }).map(([n, p]) => [n, p.sha256]),
+      ),
+      ...extra,
+    },
+    checkout: JSON.parse(readFileSync(listing, "utf8")) as Record<string, string>,
+  };
+}
+
+/**
+ * What the R1 launcher and the fleet provider leave at the root of a trial's run directory on
+ * the pinned harness (#1091, r1-grade.ts "One trial's run directory"): the run stamp (the
+ * pinned harness and import record, bound to the run, task and result path) and the desktop
+ * ledger (one desktop on `imageDigest`, bound to that stamp). The stamp records the SHA-256 of
+ * the run directory's route file (#1103), written here as a synthetic one when absent. `edit`
+ * changes the stamp before it is hashed, as a launch on another harness would.
+ */
+export function writePinnedRunStamp(
+  runDir: string,
+  opts: {
+    readonly runId: string;
+    readonly taskId: string;
+    readonly arm: string;
+    readonly model: string;
+    readonly domain: string;
+    readonly extra?: Readonly<Record<string, string>>;
+    readonly imageDigest?: string;
+    readonly edit?: (stamp: Record<string, unknown>) => void;
+  },
+): RunStamp {
+  const { imageDigest: _none, ...harness } = pinnedStamp();
+  const routeFile = join(runDir, RUN_ROUTE_FILE);
+  if (!existsSync(routeFile)) writeFileSync(routeFile, '{"synthetic": "route"}\n');
+  const unsigned: Record<string, unknown> = {
+    schema: RUN_STAMP_SCHEMA,
+    runId: opts.runId,
+    taskId: opts.taskId,
+    arm: opts.arm,
+    resultTxt: resultTxtPath(opts.model, opts.domain, opts.taskId),
+    harness: structuredClone(harness),
+    imports: structuredClone(pinnedImports(opts.extra)),
+    routeSha256: createHash("sha256").update(readFileSync(routeFile)).digest("hex"),
+    // #1177 (v6): the launcher writes the recording updater mode.
+    recordingUpdate: "off",
+  };
+  opts.edit?.(unsigned);
+  const stamp = {
+    ...unsigned,
+    sha256: runStampSha256(unsigned as unknown as RunStamp),
+  } as unknown as RunStamp;
+  writeFileSync(join(runDir, RUN_STAMP_FILE), `${JSON.stringify(stamp, null, 2)}\n`);
+  writeFileSync(
+    join(runDir, DESKTOP_LEDGER_FILE),
+    `${JSON.stringify({
+      schema: DESKTOP_LEDGER_SCHEMA,
+      container: "c",
+      imageDigest: opts.imageDigest ?? `sha256:${"a".repeat(64)}`,
+      runStamp: stamp.sha256,
+    })}\n`,
+  );
+  return stamp;
 }
 
 export const SYN_LICENSE = "Synthetic license text for tests.\n";

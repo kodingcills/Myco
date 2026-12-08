@@ -4,10 +4,12 @@
 # runs the test file that pins it (with a time limit, so no kill by hang), expects a FAILURE,
 # and restores the file. Exits 1 if any mutant survives or any file is left modified.
 #
-#   bash scripts/upstream-mutation-proof.sh
+#   MYCO_UPSTREAM_OSWORLD=<checkout at the pin> bash scripts/upstream-mutation-proof.sh [--r3-only]
 #
 # Runs on the synthetic upstream tree, the committed manifests and scripted fakes only (no
-# network, no upstream checkout, no VM, standard-library Python).
+# network, no VM, standard-library Python). One mutant (AW1, #1117) also needs the OSWorld
+# checkout at the pin that CI's upstream evaluators job clones; without it, AW1 is not run and
+# the script fails.
 set -uo pipefail
 cd "$(dirname "$0")/.."
 
@@ -54,6 +56,7 @@ run_mutant() {
   mv "$file.mutation-backup" "$file"
 }
 
+if [ "${1:-}" != "--r3-only" ]; then
 E=src/benchmark/upstream/evaluate.ts
 D=src/benchmark/upstream/run_upstream_metric.py
 I=src/benchmark/upstream/import.ts
@@ -185,7 +188,7 @@ run_mutant SR2-uncommitted-prereg-accepted "$P" 'reasons.push("PREREG_NOT_COMMIT
 # N1, N2: the stdio transport fails closed; the runId reaches the gate through wrap_agent.
 run_mutant V3-stdio-no-reply-accepts "$H" '        raise GateError("GATE_NO_REPLY")' '        return {"apiVersion": GATE_API_VERSION, "verdict": "verified", "accepted": True, "reasonCodes": ["ORACLE_PASS"]}' "$TH"
 run_mutant V4-stdio-non-object-accepts "$H" '                    raise GateError("GATE_REPLY_MALFORMED")' '                    return {"apiVersion": GATE_API_VERSION, "verdict": "verified", "accepted": True, "reasonCodes": ["ORACLE_PASS"]}' "$TH"
-run_mutant V5-wrap-agent-run-id-is-task-id "$H" '    return DoneGate(agent, arm, gate=gate, task_id=task_id, run_id=run_id, controller=controller)' '    return DoneGate(agent, arm, gate=gate, task_id=task_id, run_id=task_id, controller=controller)' "$TH"
+run_mutant V5-wrap-agent-run-id-is-task-id "$H" '    return DoneGate(agent, arm, gate=gate, task_id=task_id, run_id=run_id, controller=controller,' '    return DoneGate(agent, arm, gate=gate, task_id=task_id, run_id=task_id, controller=controller,' "$TH"
 # B1(a): the image without the a11y stack or pyautogui/python-xlib (behavioural tests only).
 run_mutant FA1-image-without-gtk3-plugin "$DF" ' libreoffice-gtk3 python3-uno' ' python3-uno' "$TF" "$IMG"
 run_mutant FA2-image-x11-plugin "$DF" '    SAL_USE_VCLPLUGIN=gtk3 \' '    SAL_USE_VCLPLUGIN=x11 \' "$TF" "$IMG"
@@ -198,6 +201,22 @@ run_mutant FA5-image-without-xlib "$RQ" 'python3-xlib==0.15 \
 ' '' "$TF" "$IMG"
 run_mutant FA6-no-at-spi-bus-before-server "$SS" '/usr/libexec/at-spi-bus-launcher --launch-immediately >/tmp/at-spi-bus.log 2>&1 &' '' "$TF" "$IMG"
 run_mutant FA7-server-unverified "$DF" 'RUN cd /osworld && sha256sum -c /server.sha256' 'RUN true' "$TF" "$IMG"
+# #1090: the X authority file and session type the controller needs (static guards; the built
+# image is exercised by test/benchmark/osworld-fleet-image.test.ts in CI's fleet image job).
+run_mutant XA1-xvfb-without-auth "$SS" ' -auth "$XAUTHORITY" -nolisten tcp' ' -nolisten tcp' "$TF" "$IMG"
+run_mutant XA2-no-cookie-written "$SS" 'xauth -q -f "$XAUTHORITY" add :0 MIT-MAGIC-COOKIE-1 "$(mcookie)"' 'true' "$TF" "$IMG"
+run_mutant XA3-xauthority-not-exported "$SS" 'export XAUTHORITY=/home/user/.Xauthority' 'true' "$TF" "$IMG"
+run_mutant XA4-xvfb-on-tcp "$SS" ' -auth "$XAUTHORITY" -nolisten tcp' ' -auth "$XAUTHORITY"' "$TF" "$IMG"
+run_mutant XA5-image-without-xauthority-file "$DF" ' \
+  && install -o user -g user -m 0600 /dev/null /home/user/.Xauthority' '' "$TF" "$IMG"
+run_mutant XA6-image-without-xauthority-env "$DF" '    XAUTHORITY=/home/user/.Xauthority \' '' "$TF" "$IMG"
+run_mutant XA7-image-without-xauth "$DF" 'xvfb xauth x11-utils' 'xvfb x11-utils' "$TF" "$IMG"
+run_mutant XA8-cookie-baked-into-image "$DF" 'COPY start.sh /usr/local/bin/myco-fleet-start' 'RUN xauth -f /home/user/.Xauthority add :0 MIT-MAGIC-COOKIE-1 00112233445566778899aabbccddeeff
+COPY start.sh /usr/local/bin/myco-fleet-start' "$TF" "$IMG"
+run_mutant XA9-image-without-session-type "$DF" '    XDG_SESSION_TYPE=x11 \' '' "$TF" "$IMG"
+run_mutant XA10-start-without-session-type "$SS" 'export XDG_SESSION_TYPE=x11' 'true' "$TF" "$IMG"
+run_mutant XA11-xauthority-repointed-later "$SS" 'openbox >/tmp/openbox.log 2>&1 &' 'openbox >/tmp/openbox.log 2>&1 &
+export XAUTHORITY=/tmp/other' "$TF" "$IMG"
 # B1(b): the provider uses a desktop without the a11y tree or pyautogui/xlib, or an unpinned image.
 run_mutant FB1-provider-ignores-a11y "$F" '        out.append("A11Y_TREE_UNAVAILABLE")' '        pass' "$TF" "a desktop is ready only when"
 run_mutant FB2-provider-ignores-pyautogui "$F" '        out.append("PYAUTOGUI_UNAVAILABLE")' '        pass' "$TF" "a desktop is ready only when"
@@ -216,6 +235,14 @@ run_mutant FC6-parity-counts-mock-records "$A" 'if (r.label !== "LIVE-SCRIPTED")
 run_mutant FC7-parity-simulated-only-if-true "$A" 'if (r.simulated !== undefined && r.simulated !== false)' 'if (r.simulated === true)' "$TF"
 run_mutant FC8-parity-stamp-unchecked "$A" 'else if (harnessStampProblems(r.stamp, PARITY_ENVS[env]).length > 0)' 'else if (false)' "$TF"
 run_mutant FC9-parity-other-sample "$A" 'if (r.sampleSha256 !== sampleSha256)' 'if (false)' "$TF"
+# #1175: OSWorld's recording updater is off for both parity arms.
+run_mutant FR1-desktopenv-recording-kwarg-dropped "$Q" ',
+                          recording_update=RECORDING_UPDATE)' ')' "$TF" "a real parity run"
+run_mutant FR2-parity-accepts-recording-auto "$A" 'else if (r.recordingUpdate !== PARITY_RECORDING_UPDATE)' 'else if (r.recordingUpdate !== PARITY_RECORDING_UPDATE && r.recordingUpdate !== "auto")' "$TF" "passes only when every task matches"
+run_mutant FR3-recording-env-conflict-unchecked "$Q" 'if value is not None and value != RECORDING_UPDATE:' 'if False:' "$TF" "#1175"
+run_mutant FR4-record-recording-field-dropped "$Q" '                "recordingUpdate": RECORDING_UPDATE,
+' '' "$TF" "#1175"
+run_mutant FR5-parity-recording-missing-accepted "$A" 'if (typeof r.recordingUpdate !== "string")' 'if (false)' "$TF" "passes only when every task matches"
 # B1(d): the measurement's host memory guard and host label.
 run_mutant FD1-guard-swap-floor "$MS" 'HOST_SWAP_FREE_MIN_MIB=300' 'HOST_SWAP_FREE_MIN_MIB=200' "$TF" "$MEAS"
 run_mutant FD2-guard-free-pct-ignored "$MS" 'if [ "$pct" -lt "$HOST_FREE_PCT_MIN" ]' 'if false' "$TF" "$MEAS"
@@ -309,9 +336,9 @@ printf 'SAVED\\t%d\\n' \"\$saved\"" "$TH" "$RULES_CALLS"
   run_mutant W4-two-dump-calls-per-done "$H" '            result, probe = self.controller.run_bash_script(dump_script(elapsed))' '            self.controller.run_bash_script(dump_script(elapsed))
             result, probe = self.controller.run_bash_script(dump_script(elapsed))' "$TH"
   run_mutant R3k-dump-on-every-done "$H" '        if self._reverified:
-            self.decisions.append(' '        if self._reverified:
+            self._decide(' '        if self._reverified:
             self._dump()
-            self.decisions.append(' "$TH"
+            self._decide(' "$TH"
   run_mutant R3l-rules-probe-twice "$H" '            result, probe = self.controller.run_bash_script(script)' '            self.controller.run_bash_script(script)
             result, probe = self.controller.run_bash_script(script)' "$TH" "$RULES_CALLS"
   # B2: ground truth through the environment the agent holds, or through the handle to the provider
@@ -523,8 +550,285 @@ run_mutant S16-static-check-misses-network-namespace "$TX" '    "--mount",
 run_mutant S17-static-check-misses-fallback "$TX" '    if (/sys\.executable,\s*"-I"/.test(host))
       out.push("the hook starts the probe interpreter itself");' '    void host;' "$TX"
 run_mutant S18-rulings-skip-06-29Z "$P" '  "2026-11-29T06:29Z",
+  "2026-11-30T12:38Z",' '  "2026-11-30T12:38Z",' "$TP"
+run_mutant S19-rulings-skip-954-12-38Z "$P" '  "2026-11-30T12:38Z",
 ] as const;' '] as const;' "$TP"
-if ! git diff --quiet -- src/benchmark/upstream benchmark/upstream src/gate-hooks src/gate docs/benchmark/upstream test/benchmark; then
+# #1187: the runner-host sandbox preflight's escaping probe kills the same weakenings of the
+# real gate file (Linux, behavioural only). The analysis half (acceptance 4) on any platform.
+TSP=test/benchmark/r1-sandbox-preflight.test.ts
+ESCAPE="acceptance 3"
+if [ "$(uname -s)" = "Linux" ]; then
+  run_mutant S20-preflight-no-network-namespace "$H" '"--mount", "--net", "--pid",' '"--mount", "--pid",' "$TSP" "$ESCAPE"
+  run_mutant S21-preflight-host-root-kept "$H" 'umount -l /.old || fail
+umount /proc || fail
+rmdir /.old /proc || fail' 'umount /proc || fail
+rmdir /proc || fail' "$TSP" "$ESCAPE"
+fi
+run_mutant S22-analysis-accepts-isolation-unavailable "$P" '    reasons.push("SELF_CHECK_NOT_ISOLATED");' '    void 0;' "$TP" "#1187 acceptance 4"
+
+# #745: the launcher computes the run stamp from the files it runs and writes it at launch,
+# bound to the run id and the result.txt path; gradeR1Run refuses an edited or copied stamp.
+# #759: the image digest comes from the container runtime (the fleet provider's ledger), and
+# the grader and the analysis refuse a missing digest or one other than the pre-registered one.
+L=src/benchmark/upstream/launch.ts
+TL=test/benchmark/upstream-r1-launch.test.ts
+LEDGER="#759: records, per desktop, the image digest the container runtime reports"
+run_mutant V1-edited-stamp-accepted "$R" '    out.push("RUN_STAMP_DIGEST_MISMATCH");' '    void 0;' "$TL"
+run_mutant V2-copied-stamp-run-id-unchecked "$R" 'if (s.runId !== expected.runId || expected.runDirName !== expected.runId)' 'if (expected.runDirName !== expected.runId)' "$TL"
+run_mutant V3-renamed-run-dir-unchecked "$R" 'if (s.runId !== expected.runId || expected.runDirName !== expected.runId)' 'if (s.runId !== expected.runId)' "$TL"
+run_mutant V4-other-task-stamp-accepted "$R" 'if (s.taskId !== expected.taskId) out.push("RUN_STAMP_OTHER_TASK");' '' "$TL"
+run_mutant V5-result-path-task-unchecked "$R" '    parts[4] !== s.taskId ||' '' "$TL"
+run_mutant V6-result-read-off-the-stamped-path "$R" 'files: readExampleFiles(join(runDir, RUN_RESULTS_DIR, dirname(stamp.resultTxt))),' 'files: readExampleFiles(runDir),' "$TL"
+run_mutant V7-image-digest-from-config "$R" 'stamp: { ...stamp.harness, imageDigest: ledger.digest },' 'stamp: { ...stamp.harness, imageDigest: expected.registeredImageDigest },' "$TL"
+run_mutant V8-mixed-digests-accepted "$R" 'if (digests.size > 1) codes.add("IMAGE_DIGEST_MIXED");' '' "$TL"
+run_mutant V9-ledger-not-bound-to-stamp "$R" 'if (entry.runStamp !== runStampDigest) codes.add("DESKTOP_LEDGER_OTHER_RUN");' '' "$TL"
+run_mutant V10-no-ledger-not-named "$R" 'if (lines.length === 0) return { digest: null, codes: ["IMAGE_DIGEST_MISSING"] };' '' "$TL"
+run_mutant V11-registered-digest-unchecked "$R" '    stamp.imageDigest !== registeredImageDigest' '    false' "$TR"
+run_mutant V12-grader-drops-registered-digest "$R" '    MYCO_FLEET.provider,
+    input.registeredImageDigest,
+  );' '    MYCO_FLEET.provider,
+  );' "$TR"
+run_mutant V13-analysis-row-digest-not-registered "$P" '    reasons.push("ROW_IMAGE_DIGEST_NOT_REGISTERED");' '    void 0;' "$TP"
+run_mutant V14-analysis-row-digest-missing "$P" '    reasons.push("ROW_IMAGE_DIGEST_MISSING");' '    void 0;' "$TP"
+run_mutant V15-analysis-arms-digests-differ "$P" '    reasons.push("IMAGE_DIGEST_DIFFERS_ACROSS_ARMS");' '    void 0;' "$TP"
+run_mutant V16-stamp-written-after-runner-starts "$L" '  writeFileSync(join(runDir, RUN_STAMP_FILE),' '  setImmediate(writeFileSync, join(runDir, RUN_STAMP_FILE),' "$TL"
+run_mutant V17-stamp-not-from-executed-files "$L" '(rel) => readOrNull(join(osworldDir, rel)),' '(rel) => (rel ? null : null),' "$TL"
+run_mutant V18-run-dir-reused "$L" 'if (existsSync(runDir)) throw new LaunchError("RUN_DIR_EXISTS");' '' "$TL"
+run_mutant V19-provider-not-run-from-stamped-dir "$L" 'env.PYTHONPATH = [moduleDir, osworldDir].join(":");' 'env.PYTHONPATH = [osworldDir, moduleDir].join(":");' "$TL"
+run_mutant V20-run-id-not-the-patch-run-id "$R" '`${runPrefix}-${taskId}`' '`${runPrefix}_${taskId}`' "$TL"
+run_mutant V21-provider-records-configured-digest "$F" '            self.image_digest = self._runtime_image_digest()' '            self.image_digest = path_to_vm.rpartition("@")[2]' "$TFL" "$LEDGER"
+run_mutant V22-provider-skips-ledger "$F" '            self._record_desktop(self.image_digest)' '            pass' "$TFL" "$LEDGER"
+run_mutant V23-provider-ledger-unbound "$F" '"runStamp": os.environ.get(RUN_STAMP_ENV) or None}' '"runStamp": None}' "$TFL" "$LEDGER"
+run_mutant V24-provider-uses-desktop-without-digest "$F" '            raise FleetError("IMAGE_DIGEST_UNAVAILABLE")' '            pass' "$TFL" "$LEDGER"
+# #1047 round 2, B1: the three refusal guards the round-1 verifier's mutants W2, W8, W9 removed.
+run_mutant W2-ledger-schema-unchecked "$R" 'entry.schema !== DESKTOP_LEDGER_SCHEMA || ' '' "$TL"
+run_mutant W8-task-in-two-domains-accepted "$L" 'hits.length === 1' 'hits.length >= 1' "$TL"
+run_mutant W9-provider-accepts-malformed-runtime-digest "$F" 'if not IMAGE_DIGEST.match(out):' 'if not out:' "$TFL" "$LEDGER"
+# #1047 round 2, B2 (#745 "from the files actually executed"): the stamp is bound to every module
+# the runner can import; the launcher fixes the search path and stages the stamped bytes.
+B2T="#745 B2: the stamp is bound to the modules the runner actually imports"
+run_mutant X1-runner-searches-its-own-directory "$L" '    "-P",
+' '' "$TL"
+run_mutant X2-checkout-modules-not-stamped "$L" '      checkout,
+    },' '      checkout: {},
+    },' "$TL"
+run_mutant X3-import-surface-unchecked "$R" '    out.push("IMPORT_SURFACE_MODIFIED");' '    void 0;' "$TL"
+run_mutant X4-staged-digest-unchecked "$R" 'else if (staged[name] !== want[name]) out.push(' 'else if (false) out.push(' "$TL"
+run_mutant X5-unexpected-staged-module-not-named "$R" 'else if (!Object.hasOwn(want, name)) out.push(' 'else if (false) out.push(' "$TL"
+run_mutant X6-missing-staged-module-accepted "$R" 'if (!Object.hasOwn(staged, name)) out.push(' 'if (false) out.push(' "$TL"
+run_mutant X7-import-layout-unchecked "$R" 'if (imports.layout !== IMPORT_LAYOUT) out.push("IMPORT_LAYOUT_MISMATCH");' '' "$TL"
+run_mutant X8-grader-drops-import-codes "$R" 'const before = [...ledger.codes, ...imports, ...route];' 'const before = [...ledger.codes, ...route];' "$TL"
+run_mutant X9-collision-not-refused "$L" 'if (names.has(name)) throw new LaunchError(`IMPORT_COLLISION:${name}`);' '' "$TL"
+run_mutant X10-runner-directory-not-checked "$L" 'for (const where of ["", runnerDir])' 'for (const where of [""])' "$TL"
+run_mutant X11-startup-modules-not-watched "$L" ', ...STARTUP_MODULES];' '];' "$TL"
+run_mutant X12-caller-interpreter-vars-passed "$L" 'if (v !== undefined && !k.startsWith("PYTHON")) env[k] = v;' 'if (v !== undefined) env[k] = v;' "$TL"
+run_mutant X13-checkout-bytecode-cache-used "$L" '  env.PYTHONPYCACHEPREFIX = join(runDir, PYCACHE_DIR);' '' "$TL"
+run_mutant X14-staged-bytes-not-the-hashed-ones "$L" 'writeFileSync(join(moduleDir, name), bytes, { flag: "wx" })' 'writeFileSync(join(moduleDir, name), "", { flag: "wx" })' "$TL"
+run_mutant X15-linked-module-ignored "$L" 'if (toDir || MODULE_FILE.test(name)) out[r] =' 'if (false) out[r] =' "$TL" "$B2T"
+run_mutant X16-subdirectories-not-hashed "$L" 'if (name !== "__pycache__") walk(r);' 'if (false) walk(r);' "$TL" "$B2T"
+run_mutant X17-pycache-hashed "$L" 'if (name !== "__pycache__") walk(r);' 'walk(r);' "$TL" "$B2T"
+run_mutant X18-extra-module-name-unchecked "$L" 'if (!EXTRA_MODULE.test(name) || staged.has(name))' 'if (staged.has(name))' "$TL" "$B2T"
+run_mutant X19-extra-module-shadows-a-staged-one "$L" 'if (!EXTRA_MODULE.test(name) || staged.has(name))' 'if (!EXTRA_MODULE.test(name))' "$TL" "$B2T"
+# #1103 re-anchors X20 and Z10: no caller supplies a digest any more, so the override is the
+# stamp's own digest standing in for a pinned staged module's.
+run_mutant X20-caller-overrides-pinned-staged-digest "$R" 'for (const [name, pin] of Object.entries(STAGED_MODULES)) want[name] = pin.sha256;' 'for (const [name, pin] of Object.entries(STAGED_MODULES)) want[name] = typeof staged[name] === "string" ? (staged[name] as string) : pin.sha256;' "$TL" "$B2T"
+run_mutant X21-grade-arm-not-the-stamped-one "$R" '    arm: stamp.arm,' '    arm: "no-gate",' "$TL"
+# #1047 round 3, D2: the two refusal guards the round-2 verifier's mutants Y5 and Y12 removed.
+run_mutant Y5-unbound-ledger-line-accepted "$R" 'if (entry.runStamp !== runStampDigest)' 'if (entry.runStamp != null && entry.runStamp !== runStampDigest)' "$TL"
+run_mutant Y12-result-path-segments-unchecked "$R" '    !parts.slice(2, 5).every((p) => SEGMENT.test(p) && p !== "..") ||
+' '' "$TL"
+# #1091: the launcher passes the patched runner's required route flag, and the launcher, the R1
+# grader and the plumbing check use one run directory (stamp and route file at its root,
+# upstream's outputs under results/). TE drives the real route through a fake patched runner.
+TE=test/benchmark/upstream-r1-launch-e2e.test.ts
+TPL=test/benchmark/osworld-plumbing.test.ts
+PL=src/benchmark/upstream/plumbing.ts
+run_mutant Z1-route-flag-not-passed "$L" '    "--myco_model_route",
+    join(runDir, ROUTE_FILE),
+' '' "$TE"
+run_mutant Z2-route-flag-names-another-file "$L" '    join(runDir, ROUTE_FILE),
+' '    join(runDir, "route.json"),
+' "$TE"
+run_mutant Z3-route-file-not-written "$L" '    writeFileSync(join(runDir, name), content, { flag: "wx" });' '    void [name, content];' "$TE"
+run_mutant Z4-route-bound-to-another-dir "$L" '    runDir,
+    modelId: opts.model,' '    runDir: resolve(opts.resultsRoot),
+    modelId: opts.model,' "$TE"
+run_mutant Z5-results-at-the-run-root "$L" '    join(runDir, RUN_RESULTS_DIR),' '    runDir,' "$TE"
+run_mutant Z6-grader-reads-the-run-root "$R" 'readExampleFiles(join(runDir, RUN_RESULTS_DIR, dirname(stamp.resultTxt)))' 'readExampleFiles(join(runDir, dirname(stamp.resultTxt)))' "$TL"
+run_mutant Z7-plumbing-reads-another-stamp "$PL" 'export const STAMP_FILE = RUN_STAMP_FILE;' 'export const STAMP_FILE = "harness-stamp.json";' "$TE"
+run_mutant Z8-plumbing-results-elsewhere "$PL" 'export const RESULTS_DIR = RUN_RESULTS_DIR;' 'export const RESULTS_DIR = ".";' "$TPL"
+# #1103 re-anchors Z9 and Z10: the plumbing stand-in is gone, so the mutant puts it back in the
+# grader both readers share (any staged module accepted at its stamped digest; a pinned one).
+run_mutant Z9-plumbing-stands-in-any-module "$R" 'for (const [name, pin] of Object.entries(STAGED_MODULES)) want[name] = pin.sha256;' 'for (const [name, pin] of Object.entries(STAGED_MODULES)) want[name] = pin.sha256;
+  for (const [name, d] of Object.entries(staged)) if (typeof d === "string") want[name] ??= d;' "$TPL"
+run_mutant Z10-plumbing-stands-in-a-pinned-module "$R" 'for (const [name, pin] of Object.entries(STAGED_MODULES)) want[name] = pin.sha256;' 'for (const [name, pin] of Object.entries(STAGED_MODULES)) want[name] = typeof staged[name] === "string" ? (staged[name] as string) : pin.sha256;' "$TPL"
+run_mutant Z11-launcher-route-refusal-ignored "$L" 'if ("refusals" in route) throw new LaunchError("MODEL_ROUTE_INVALID");' '' "$TL"
+run_mutant Z12-plumbing-arm-unchecked "$L" 'if (opts.arm !== PLUMBING_ARM) throw new LaunchError("PLUMBING_ARM_NOT_GATED");' '' "$TL"
+run_mutant Z13-plumbing-plan-files-dropped "$L" '    runFiles = plan.files;' '    runFiles = { [ROUTE_FILE]: plan.files[ROUTE_FILE] as string };' "$TE"
+run_mutant Z14-route-input-keys-rebind-the-run "$L" '    maxSteps: opts.maxSteps,
+  };' '    maxSteps: opts.maxSteps,
+    ...(opts.route as object),
+  };' "$TL"
+# #1097: the R1 operator command (scripts/r1-launch.ts) only parses its options and calls
+# launchR1Trial. TC runs it end to end on the e2e fakes; TE's fake runner imports every module
+# the committed patch imports at the top of the runner, read from the patch (F2).
+C=scripts/r1-launch.ts
+TC=test/benchmark/r1-launch-cli.test.ts
+GP=src/gate-hooks/osworld/run_multienv_claude.gate.patch
+run_mutant C1-cli-launches-under-another-results-root "$C" '    resultsRoot: v.resultsRoot as string,' '    resultsRoot: join(v.resultsRoot as string, "other"),' "$TC"
+run_mutant C2-cli-launches-another-run-id "$C" '    runPrefix: v.runPrefix as string,' '    runPrefix: `${v.runPrefix}-x`,' "$TC"
+run_mutant C3-cli-drops-the-plumbing-flag "$C" '    plumbing,
+' '    plumbing: false,
+' "$TC"
+run_mutant C4a-cli-stages-no-done-hook "$C" '  "src/gate-hooks/osworld/myco_done_gate.py",
+' '' "$TC" "produces one run directory" 'runner exit 1'
+run_mutant C4b-cli-stages-no-route-agent "$C" '  "src/osworld-route/myco_claude_code_agent.py",
+' '' "$TC" "produces one run directory" 'runner exit 1'
+run_mutant C4c-cli-stages-no-route-shim "$C" '  "src/osworld-route/myco_osworld_shim.py",
+' '' "$TC" "produces one run directory" 'runner exit 1'
+run_mutant C4d-cli-stages-no-run-recorder "$C" '  "src/osworld-route/myco_run_record.py",
+' '' "$TC" "produces one run directory" 'runner exit 1'
+run_mutant C4e-e2e-launch-stages-one-module-fewer "$C" '  "src/osworld-route/myco_run_record.py",
+' '' "$TE" "the launcher's, route's" 'expected 1 to be \+0'
+run_mutant C5-cli-swallows-a-refusal "$C" '      out(`REFUSED: ${e.message}\n`);
+      return 2;' '      out(`REFUSED: ${e.message}\n`);
+      return 0;' "$TC"
+run_mutant C6-cli-rewrites-the-route "$C" '{ turnTimeoutS: Number(v.turnTimeoutS) }' '{ turnTimeoutS: 60 }' "$TC"
+run_mutant C7-cli-accepts-another-provider "$C" '  if (v.provider !== MYCO_FLEET.provider) return null;' '' "$TC"
+run_mutant C8-patch-imports-a-module-no-launch-stages "$GP" '+import shlex' '+import shlex
++import myco_missing_runner_module  # mutant: a module no launch stages' "$TE" "the launcher's, route's"
+
+# #1094: the pre-registered R1 model (lead ruling 2026-12-01T21:15Z), claude-sonnet-5-5, pinned
+# in the record, the plumbing plan and check, the plumbing CLI and the launcher.
+run_mutant MP1-prereg-model-unchecked "$P" '    prereg.model !== R1_MODEL.id ||' '' "$TP"
+run_mutant MP2-prereg-says-pending "$J" '"model": "claude-sonnet-5-5",' '"model": "PENDING: the exact Claude model id",' "$TP"
+run_mutant MP3-stale-model-pending-accepted "$P" '    out.push("STALE_MODEL_PENDING");' '    void 0;' "$TP"
+run_mutant MP4-plan-accepts-other-model "$PL" '  else if (input.modelId !== R1_MODEL.id)' '  else if (false)' "$TPL"
+run_mutant MP5-check-accepts-other-model "$PL" 'if (manifest.modelId !== R1_MODEL.id) errors.push("MODEL_NOT_PREREGISTERED");' '' "$TPL"
+run_mutant MP6-cli-default-not-the-r1-model scripts/osworld-plumbing.ts 'option(rest, "--model") ?? R1_MODEL.id' 'option(rest, "--model") ?? ""' "$TPL"
+run_mutant MP7-launcher-accepts-other-model "$L" 'if (opts.model !== R1_MODEL.id) throw new LaunchError("MODEL_NOT_PREREGISTERED");' '' "$TL"
+
+# #1103 (#1097 F1, F3): the route, DONE hook and capture modules are held to their pins
+# (pins.ts OSWORLD_ROUTE_MODULES and OSWORLD_DONE_HOOK_SHA256) by the launcher, the R1 grader
+# and the plumbing check, never
+# to a caller's or the stamp's digest; the route file's SHA-256 is bound into the run stamp.
+TG=test/benchmark/upstream-r1-grade.test.ts
+run_mutant PD1-grade-uses-caller-module-digest "$R" '  const imports = importSurfaceProblems(stamp.imports);' '  const callerDigests = (expected as { extraModules?: Record<string, string> }).extraModules ?? {};
+  const imports = importSurfaceProblems(stamp.imports).filter(
+    (c) =>
+      !Object.keys(callerDigests).some(
+        (n) =>
+          c === `IMPORT_STAGED_MODIFIED:${n}` &&
+          (stamp.imports.staged as Record<string, string>)[n] === callerDigests[n],
+      ),
+  );' "$TL" "never a digest the caller supplies"
+run_mutant PD2-plumbing-accepts-stamped-route-digest "$R" 'for (const [name, pin] of Object.entries(ROUTE_MODULES)) want[name] = pin.sha256;' 'for (const [name, pin] of Object.entries(ROUTE_MODULES)) want[name] = typeof staged[name] === "string" ? (staged[name] as string) : pin.sha256;' "$TPL" "holds the route, DONE hook and capture modules to their pins"
+run_mutant PD3-route-file-edited-after-launch-accepted "$R" 'return sha256Hex(readFileSync(fd)) === stamp.routeSha256 ? [] : ["ROUTE_FILE_MODIFIED"];' 'return [];' "$TE" "route file edited, replaced or removed after launch"
+# #1123: identical bytes at a hard-linked route path must still fail both readers.
+run_mutant PD10-route-file-hard-link-accepted "$R" '      if (stat.nlink !== 1) return ["ROUTE_FILE_INVALID"];' '' "$TE" "refuses a hard link in place of the route file" "expected \\[ true, 'pass' \\] to deeply equal \\[ false, 'ungradable' \\]"
+run_mutant PD4a-launcher-stamps-no-route-digest "$L" '    routeSha256: sha256Hex(routeContent),
+' '' "$TE" "route file edited, replaced or removed after launch"
+run_mutant PD4b-grader-accepts-stamp-without-route-digest "$R" '  if (typeof s.routeSha256 !== "string" || !SHA256.test(s.routeSha256))
+    out.push("RUN_STAMP_NO_ROUTE");
+' '' "$TE" "a stamp without the route digest"
+run_mutant PD5-launcher-stages-module-off-pin "$L" 'if (sha256Hex(bytes) !== pin.sha256) throw new LaunchError(`MODULE_NOT_AT_PIN:${name}`);' '' "$TL" "#1103: refuses an extra module"
+run_mutant PD6-launcher-stages-unpinned-module "$L" '    const pin = Object.hasOwn(ROUTE_MODULES, name) ? ROUTE_MODULES[name] : undefined;' '    const pin = ROUTE_MODULES[name] ?? { sha256: sha256Hex(bytes) };' "$TL" "#1103: refuses an extra module"
+run_mutant PD7-grade-ignores-route-file "$R" 'const before = [...ledger.codes, ...imports, ...route];' 'const before = [...ledger.codes, ...imports];' "$TL" "F3: refuses a run whose route file"
+run_mutant PD8-route-module-pin-wrong "src/benchmark/upstream/pins.ts" '"4a756a93ee500165e648ffa8834956ebb8ba1b49b0ab2d200d38aa172a1fe6a5"' '"0a756a93ee500165e648ffa8834956ebb8ba1b49b0ab2d200d38aa172a1fe6a5"' "$TG" "pinned by SHA-256"
+# The DONE hook is pinned by digest only (pins.ts OSWORLD_DONE_HOOK_SHA256, r1-grade.ts
+# DONE_HOOK), so nothing under src/benchmark/upstream names a gate module: exactly one further
+# myco_*.py module, at that digest, in the launcher and in the grader.
+run_mutant PD9a-launcher-stages-hook-off-pin "$L" '      if (sha256Hex(bytes) !== DONE_HOOK.sha256)
+        throw new LaunchError(`MODULE_NOT_AT_PIN:${DONE_HOOK.label}`);
+' '' "$TL" "#1103: refuses an extra module"
+run_mutant PD9b-launcher-stages-a-second-further-module "$L" '      if (hookStaged) throw new LaunchError(`EXTRA_MODULE_NOT_PINNED:${name}`);
+' '' "$TL" "#1103: refuses an extra module"
+run_mutant PD9c-grader-accepts-hook-off-pin "$R" '  else if (staged[hook] !== DONE_HOOK.sha256) out.push(`IMPORT_STAGED_MODIFIED:${DONE_HOOK.label}`);' '' "$TL" "digest-only pin"
+run_mutant PD9d-grader-takes-any-further-module-for-hook "$R" 'const hook = further.find((name) => staged[name] === DONE_HOOK.sha256) ?? offPin;' 'const hook = further[0];' "$TL" "digest-only pin"
+run_mutant PD9e-grader-accepts-a-second-further-module "$R" '    if (name === hook) continue;' '    if (further.includes(name)) continue;' "$TL" "digest-only pin"
+run_mutant PD9f-hook-pin-wrong "src/benchmark/upstream/pins.ts" '"7bc32b8320fa04a68d484f92359866080a2bf4e2f6a08a0f8bf9bb53ea86c148"' '"0bc32b8320fa04a68d484f92359866080a2bf4e2f6a08a0f8bf9bb53ea86c148"' "$TG" "pins the DONE hook by digest only"
+run_mutant PD9g-grader-names-the-hook-module "$R" 'const EXTRA_MODULE_NAME = /^myco_[a-z0-9_]+\.py$/;' 'const EXTRA_MODULE_NAME = /^myco_[a-z0-9_]+\.py$/;
+export const HOOK_FILE = "myco_done_gate.py";' test/benchmark/independence.test.ts "names the gate"
+
+# #1117: the runner patch imports the AWS provider only on --provider_name aws. The test drives
+# the patched run_env_tasks from a checkout at the pin, so this mutant needs MYCO_UPSTREAM_OSWORLD
+# (as CI's upstream evaluators job sets it). Without one it is not run, and counts as a survivor.
+GP=src/gate-hooks/osworld/run_multienv_claude.gate.patch
+if [ -n "${MYCO_UPSTREAM_OSWORLD:-}" ]; then
+  run_mutant AW1-patch-imports-aws-on-every-provider "$GP" '+        if args.provider_name == "aws":  # Myco (#1117): no other provider imports desktop_env.providers.aws
++            from desktop_env.providers.aws.manager import IMAGE_ID_MAP' '+        from desktop_env.providers.aws.manager import IMAGE_ID_MAP  # mutant: unconditional again
++        if args.provider_name == "aws":  # Myco (#1117): no other provider imports desktop_env.providers.aws' "$TR" "#1117" "expected \[ 'desktop_env\.providers\.aws\.manager' \] to deeply equal \[\]"
+else
+  mutants=$((mutants + 1))
+  echo "AW1-patch-imports-aws-on-every-provider: NOT RUN: needs MYCO_UPSTREAM_OSWORLD (an OSWorld checkout at the pin)"
+  survived=1
+fi
+fi
+
+echo "R3 launcher controls"
+C=scripts/r1-launch.ts
+TC=test/benchmark/r1-launch-cli.test.ts
+GP=src/gate-hooks/osworld/run_multienv_claude.gate.patch
+SEAM=test/benchmark/osworld_plumbing_seam_check.py
+run_mutant R3-missing-value-consumes-option "$C" ' || value.startsWith("--")' '' "$TC" 'missing gate command followed by --plumbing' 'expected 1 to be 2'
+run_mutant R3-entry-point-disabled "$C" 'if (isEntryPoint(import.meta.url))' 'if (false)' "$TC" 'launches the fake runner process once' 'expected .* to contain'
+run_mutant R3-no-profile-module "$C" '  "src/osworld-route/myco_profile_capture.py",
+' '' "$TC" 'launches the fake runner process once' 'Runner imports failed: from myco_profile_capture'
+run_mutant R3-no-evidence-directory "$SEAM" 'os.makedirs(evidence, exist_ok=True)
+' '' "$TC" 'launches the fake runner process once' 'a capture needs an existing absolute evidence root'
+run_mutant R3-missing-imported-symbol "$GP" 'from myco_claude_code_agent import ClaudeCodeAgent as' 'from myco_claude_code_agent import NoSuchExport as' "$TC" 'launches the fake runner process once' 'Runner imports failed: from myco_claude_code_agent import NoSuchExport'
+
+echo "#1122 the trial's bound (task timeout ignored)"
+L=src/benchmark/upstream/launch.ts
+TL=test/benchmark/upstream-r1-launch.test.ts
+run_mutant T5-launcher-runner-unbounded "$L" '    timeoutS: taskTimeoutS + TRIAL_OVERHEAD_S,' '    timeoutS: 0,' "$TL" "#1122" 'to deeply equal \[ 2100 \]'
+run_mutant T6-launcher-bound-ignores-task-clock "$L" '    timeoutS: taskTimeoutS + TRIAL_OVERHEAD_S,' '    timeoutS: 1800 + TRIAL_OVERHEAD_S,' "$TL" "#1122" 'expected \[ 3300 \] to deeply equal \[ 2100 \]'
+run_mutant T7-launcher-timeout-not-reported "$L" 'timedOut: exitCode === RUNNER_TIMED_OUT_EXIT }' 'timedOut: false }' "$TL" "#1122" 'expected false to be true'
+RB=scripts/r1-runner-bound.mjs
+run_mutant T8-runner-start-unbounded "$RB" '}, timeoutS * 1000);' '}, MAX_DELAY_MS);' "$TC" '#1122: the real runner start is bounded' 'expected \+0 to be 124'
+run_mutant T9-runner-timeout-reported-as-exit "$C" '  if (String(r.output?.[3] ?? "").includes(TIMED_OUT_LINE)) return RUNNER_TIMED_OUT_EXIT;
+' '' "$TC" '#1122: the real runner start is bounded' 'expected 1 to be 124'
+# Round 2, B3: the bound is hard (SIGKILL to the runner's group a grace after SIGTERM).
+run_mutant B3a-no-sigkill-after-grace "$RB" '  killTimer = setTimeout(() => signalGroup("SIGKILL"), graceS * 1000);' '  killTimer = undefined;' "$TC" 'B3: the bound is hard' 'expected [0-9]+ to be less than 3000'
+run_mutant B3b-runner-killed-without-its-group "$RB" '    process.kill(-child.pid, signal);' '    process.kill(child.pid, signal);' "$TC" 'B3: the bound is hard' "expected '[^']+' to be ''"
+# Round 2, B4: a runner stopped at the bound is timed out whatever it exits with.
+run_mutant B4a-exit-code-read-before-timeout "$C" '  if (String(r.output?.[3] ?? "").includes(TIMED_OUT_LINE)) return RUNNER_TIMED_OUT_EXIT;' '  if (r.status !== null) return r.status;
+  if (String(r.output?.[3] ?? "").includes(TIMED_OUT_LINE)) return RUNNER_TIMED_OUT_EXIT;' "$TC" 'B4: a runner stopped at the bound' 'expected \+0 to be 124'
+run_mutant B4b-timeout-line-not-written "$RB" '      writeSync(3, RUNNER_TIMED_OUT_LINE);' '      void RUNNER_TIMED_OUT_LINE;' "$TC" 'B4: a runner stopped at the bound' 'expected \+0 to be 124'
+run_mutant T10-timeout-not-printed "$C" '    ...(launched.timedOut' '    ...(false' "$TC" 'RUNNER_TIMED_OUT, a harness fault' 'expected .* to contain'
+
+echo "#1122 round 2: the -v2 pre-registration (lead ruling 2026-12-04T12:59Z on #1128)"
+J1=docs/benchmark/upstream/r1-public-prereg.json
+J2=docs/benchmark/upstream/r1-public-prereg-v2.json
+TP2=test/benchmark/upstream-prereg.test.ts
+run_mutant P1-v1-edited-in-place "$J1" '"status": "draft",' '"status": "draft", "version": 1,' "$TP2" 'r1-public-prereg-v2' 'expected .* to be .cc4358f5'
+run_mutant P2-v2-two-argument-handle "$J2" 'GuestProfile(env.provider.read_guest_file, env.path_to_vm, env.provider.desktop_call) (src/osworld-route' 'GuestProfile(env.provider.read_guest_file, env.path_to_vm) (src/osworld-route' "$TP2" 'r1-public-prereg-v2' 'expected .* to contain'
+run_mutant P3-v2-refused-done-still-no-op "$J2" "which becomes upstream's own WAIT special action, in the gate arm" "which becomes upstream's own WAIT special action (a no-op in the guest), in the gate arm" "$TP2" 'r1-public-prereg-v2' 'not to contain'
+run_mutant P4-v2-only-self-check-handle "$J2" 'Two arms get a call to the same desktop_env/server as env.controller.' 'Only the self-check arm gets a controller handle.' "$TP2" 'r1-public-prereg-v2' 'not to contain'
+run_mutant P5-v2-other-field-changed "$J2" '"trialsPerTask": 1' '"trialsPerTask": 2' "$TP2" 'r1-public-prereg-v2' 'expected .* to be .cc4358f5'
+
+echo "Pre-registration v5 and parity sample v2 (lead ruling 2026-12-07, option 1)"
+J5=docs/benchmark/upstream/r1-public-prereg-v5.json
+S2=docs/benchmark/upstream/r1-parity-sample-v2.json
+N5='r1-public-prereg-v5.json and r1-parity-sample-v2.json'
+run_mutant P6-v5-still-v1-sample-hash "$J5" '"sampleSha256": "5cad5ed84b21e588a16ab40a27ce7f15b69b7bd4a100b3d15dc65ad5f65ff994"' '"sampleSha256": "b1329c467cf3a07f1e12ff7ece5cb6e76ad0d57a4441b56cc9e51a3ece692e35"' "$TP2" "$N5" 'PARITY_SAMPLE_MISMATCH'
+run_mutant P7-v5-still-v1-sample-path "$J5" '"sample": "docs/benchmark/upstream/r1-parity-sample-v2.json"' '"sample": "docs/benchmark/upstream/r1-parity-sample.json"' "$TP2" "$N5" 'PARITY_MISSING'
+run_mutant P8-sample-v2-other-task-changed "$S2" "pyautogui.hotkey('ctrl', 'home'); time.sleep(0.5); pyautogui.hotkey('ctrl', 'e')" "pyautogui.hotkey('ctrl', 'home'); time.sleep(0.5); pyautogui.hotkey('ctrl', 'l')" "$TP2" "$N5" 'toEqual'
+run_mutant P9-assess-other-sample-unchecked src/benchmark/upstream/parity.ts 'if (r.sampleSha256 !== sampleSha256)' 'if (false)' "$TP2" "$N5" 'RECORD_OTHER_SAMPLE'
+
+echo "Pre-registration v6: the fleet image digest pinned, the recording updater off for R1 (#1177)"
+N6='r1-public-prereg-v6.json'
+PATCH6=src/gate-hooks/osworld/run_multienv_claude.gate.patch
+run_mutant Q1-v6-accepts-any-digest "$P" 'if (fromV6(prereg.version) && provider.imageDigest !== R1_FLEET_IMAGE_DIGEST)' 'if (false)' "$TP2" "$N6" 'IMAGE_DIGEST_NOT_PARITY_IMAGE'
+run_mutant Q2-live-runner-drops-recording-update "$PATCH6" '+            recording_update="off",  # Myco R1 (#1177): the recording updater off, explicitly, as parity ran' '+            # Myco R1: the recording updater left to the environment default' "$TL" '#1177' 'recording_update'
+run_mutant Q3-stamp-check-accepts-auto "$R" 'else if (s.recordingUpdate !== R1_RECORDING_UPDATE) out.push("RUN_STAMP_RECORDING_UPDATE_WRONG");' 'else if (s.recordingUpdate !== R1_RECORDING_UPDATE && s.recordingUpdate !== "auto") out.push("RUN_STAMP_RECORDING_UPDATE_WRONG");' "$TP2" 'the run stamp check refuses' 'RUN_STAMP_RECORDING_UPDATE_WRONG'
+run_mutant Q4-launcher-stamp-drops-recording-update src/benchmark/upstream/launch.ts '    recordingUpdate: R1_RECORDING_UPDATE,' '' "$TL" '#1177'
+run_mutant Q5-launcher-env-conflict-unchecked src/benchmark/upstream/launch.ts 'if (recordingEnv !== undefined && recordingEnv !== R1_RECORDING_UPDATE)' 'if (false)' "$TL" '#1177' 'RECORDING_UPDATE_MISMATCH'
+run_mutant Q6-prereg-recording-not-off-unchecked "$P" '!harness.recordingUpdate.startsWith(`${R1_RECORDING_UPDATE},`))' '!harness.recordingUpdate.startsWith(""))' "$TP2" "$N6" 'RECORDING_UPDATE_NOT_OFF'
+run_mutant Q7-stamp-check-digest-unchecked scripts/r1-stamp-check.ts 'if (typeof registered !== "string" || digest !== registered)' 'if (false)' "$TP2" "$N6" 'IMAGE_DIGEST_NOT_REGISTERED'
+run_mutant Q8-setup-probe-drops-recording-update scripts/r1-setup-probe.py '                recording_update=RECORDING_UPDATE,' '' test/benchmark/r1-setup-probe.test.ts '' 'recording_update'
+
+if ! git diff --quiet -- src/benchmark/upstream benchmark/upstream src/gate-hooks src/gate docs/benchmark/upstream test/benchmark scripts/r1-launch.ts scripts/r1-runner-bound.mjs scripts/osworld-plumbing.ts scripts/r1-stamp-check.ts scripts/r1-setup-probe.py; then
   echo "FILES LEFT MODIFIED"
   survived=1
 fi

@@ -22,7 +22,8 @@ VCL plugin) and pyautogui/python-xlib, driven by OSWorld's own `DesktopEnv` thro
 `myco-fleet` provider (`myco_fleet_provider.py`), the same in every arm. OSWorld's task configs,
 setup steps, controller and evaluator are unchanged. OSWorld's own VM image is only the
 **parity reference** (OSWorld's `Ubuntu-arm.zip` in UTM, a stated deviation from its VMware
-reference): a pre-declared sample ([`r1-parity-sample.json`](r1-parity-sample.json)) must score
+reference): a pre-declared sample ([`r1-parity-sample-v2.json`](r1-parity-sample-v2.json) from
+pre-registration v5; [`r1-parity-sample.json`](r1-parity-sample.json) before it) must score
 the same on both before any live run (`osworld_parity.py`, `src/benchmark/upstream/parity.ts`).
 Nothing in this repository builds, pulls or starts the image or the VM.
 
@@ -32,7 +33,7 @@ Nothing in this repository builds, pulls or starts the image or the VM.
 |---|---|---|---|
 | OSWorld code, task definitions, evaluators | `xlang-ai/OSWorld` @ `0ad41bee56565efe7bb3c3a5ebc67590a1b8276f` | Apache-2.0 (`LICENSE`, SHA-256 `a8d1d88a…c9e0ec`) | Reproduces task ids and instructions verbatim in `benchmark/upstream/osworld-office-v1/`, with attribution in `NOTICE`. Runs the evaluator code from a pinned checkout. Vendors no code. |
 | WindowsAgentArena (WAA) code, task definitions, evaluators | `microsoft/WindowsAgentArena` @ `eb220c4dcf64babefc1bfc287edda91ab04132ed` | MIT (`LICENSE`, SHA-256 `9906940f…75cd5f2b`) | The same, in `benchmark/upstream/waa-office-v1/`. The MIT notice is reproduced in `NOTICE`. WAA's evaluator code is derived from OSWorld's. |
-| OSWorld per-task files (seed documents, gold files) | Hugging Face dataset `xlangai/ubuntu_osworld_file_cache` | **Unclear.** The dataset's terms could not be read from the build environment (`huggingface.co` is blocked there). Many tasks cite third-party sources (forums, videos) for their content. | **Not vendored and not fetched.** Each URL is recorded with `license: "unclear"`. |
+| OSWorld per-task files (seed documents, gold files) | Hugging Face dataset `xlangai/ubuntu_osworld_file_cache` | **Unclear.** The dataset's terms could not be read from the build environment (`huggingface.co` is blocked there). Many tasks cite third-party sources (forums, videos) for their content. | **Not vendored and not fetched.** Each URL is recorded with `license: "unclear"`. Update (#682, #954 ruling (c)): the licence was confirmed at source as `apache-2.0`; the files may be fetched at runtime only, by pin, never committed or redistributed. The pin is `OSWORLD_HF_ASSETS` in `src/benchmark/upstream/pins.ts` (#1021). |
 | WAA per-task files | GitHub `rogeriobonatti/winarenafiles` | **Unclear.** The repository has no LICENSE file (checked at `2b8a27c3b561381e6f25cada0f97a8fd5ed95a75`), so it grants no redistribution right. | **Not vendored and not fetched.** Each URL is recorded with `license: "unclear"`. |
 
 **Stop-and-report (per the brief):** the asset licenses are unclear, so the import stops at
@@ -112,7 +113,7 @@ runner at the pin. That call does three things:
 `lib_run_single.run_single_example` writes the score to `result.txt`.
 `src/benchmark/upstream/r1-grade.ts` only reads that file:
 
-- **Pass.** A score of exactly 1.0 passes (pending `pass-threshold`).
+- **Pass.** A score of exactly 1.0 passes (lead ruling `pass-threshold`, 2026-12-06, #1148).
 - **Fail.** Any other finite score fails.
 - **Ungradable.** A missing score or a malformed one is ungradable, never a pass.
 - **Harness check first.** It refuses (as ungradable) any run whose recorded harness differs
@@ -192,3 +193,7 @@ controller serves the getters, and its evaluate path runs the postconfig.
   requirement for the parity reference run. Nothing has been pulled or started.
 - [`r1-parity-sample.json`](r1-parity-sample.json) is the pre-declared parity sample: five
   tasks (calc 2, writer 2, impress 1) with scripted known-good and known-bad sequences.
+  Parity attempt 4 ran on it under pre-registration v4 and it stays unchanged as that record.
+- [`r1-parity-sample-v2.json`](r1-parity-sample-v2.json) is the parity sample pre-registration
+  v5 pins (2026-12-07): the same five tasks, with only task 1334ca3e's two sequences replaced
+  (attempt 4 found the first ones no-ops on both arms) and a dated `amendment` saying why.

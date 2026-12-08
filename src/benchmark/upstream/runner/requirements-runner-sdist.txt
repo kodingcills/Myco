@@ -1,0 +1,7 @@
+fastdtw==0.3.4 \
+    --hash=sha256:2350fa6ec36bcad186eaf81f46eff35181baf04e324f522de8aeb43d0243f64f \
+    --hash=sha256:28918c163dce9e736e09252a02073fce712bc4c7aa18f2a45d882cca84da2dbb
+oauth2client==3.0.0 \
+    --hash=sha256:5b5b056ec6f2304e7920b632885bd157fa71d1a7f3ddd00a43b1541a8d1a2460
+odfpy==1.4.1 \
+    --hash=sha256:db766a6e59c5103212f3cc92ec8dd50a0f3a02790233ed0b52148b70d3c438ec

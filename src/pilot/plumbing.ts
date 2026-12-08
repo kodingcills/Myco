@@ -246,7 +246,10 @@ const DECISION_CODES = {
   refuted: { required: "fail", allowed: ["fail", "fail-detail", "info"] },
 } as const;
 
-/** Codes for a gate check whose codes are all in `REASON_CODES`: did the gate decide? */
+/**
+ * Codes for a gate check whose codes are all in `REASON_CODES`: did the gate decide? Also the
+ * decision rule of the Linux OSWorld path's plumbing check (#954, `gateDecisionCodes`).
+ */
 function decisionCodes(verdict: unknown, reasonCodes: readonly ReasonCode[]): string[] {
   const classes = reasonCodes.map((c) => GATE_CODE_CLASS[c]);
   if (classes.includes("no-decision")) return ["GATE_HARNESS_CODE"];
@@ -258,6 +261,17 @@ function decisionCodes(verdict: unknown, reasonCodes: readonly ReasonCode[]): st
   )
     return ["GATE_NOT_DECIDED"];
   return [];
+}
+
+/**
+ * The same decision rule for a caller that holds codes already checked against `REASON_CODES`
+ * (the Linux OSWorld plumbing check, src/benchmark/upstream/plumbing.ts, which imports no gate
+ * code and is handed this rule and the vocabulary by its caller). Fails closed on an unknown code.
+ */
+export function gateDecisionCodes(verdict: unknown, reasonCodes: readonly string[]): string[] {
+  if (reasonCodes.some((c) => !(REASON_CODES as readonly string[]).includes(c)))
+    return ["GATE_CHECK_UNKNOWN_CODE"];
+  return decisionCodes(verdict, reasonCodes as readonly ReasonCode[]);
 }
 
 function gateFired(trialDir: string, rec: AttemptRecord, row: BenchmarkArmRow): readonly string[] {

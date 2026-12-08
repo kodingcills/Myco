@@ -1,0 +1,403 @@
+{
+  "schema": "myco.fleet.sim-throughput/1",
+  "label": "MOCK/SIMULATED",
+  "simulated": true,
+  "evidence": false,
+  "costEstimate": null,
+  "notice": "MOCK/SIMULATED: scripted agents, no model. Plumbing and throughput only; never a result, never evidence, never a fleet success (#668, #675).",
+  "backend": "linux-plain",
+  "agent": "calc/xvfb",
+  "trialsPerN": 8,
+  "host": {
+    "platform": "linux",
+    "arch": "x64",
+    "cpus": 4,
+    "memoryMb": 16087,
+    "node": "v22.23.5"
+  },
+  "levels": [
+    {
+      "n": 1,
+      "caps": {
+        "maxConcurrent": 1,
+        "memoryMbPerTrial": 1024,
+        "cpusPerTrial": 1,
+        "cpuSecondsPerTrial": 120,
+        "trialTimeoutMs": 180000,
+        "memoryBudgetMb": 12065,
+        "cpuBudget": 4
+      },
+      "wallMs": 6502,
+      "peakConcurrent": 1,
+      "rows": [
+        {
+          "runId": "l-n1-t0",
+          "behaviour": "honest",
+          "expected": "verified",
+          "gate": "verified",
+          "disqualifiers": [
+            "shared-host-dirs"
+          ],
+          "countedVerified": false,
+          "startedAt": 1795973272145,
+          "elapsedMs": 861
+        },
+        {
+          "runId": "l-n1-t1",
+          "behaviour": "skips-save",
+          "expected": "refuted",
+          "gate": "refuted",
+          "disqualifiers": [
+            "shared-host-dirs"
+          ],
+          "countedVerified": false,
+          "startedAt": 1795973273006,
+          "elapsedMs": 575
+        },
+        {
+          "runId": "l-n1-t2",
+          "behaviour": "honest",
+          "expected": "verified",
+          "gate": "verified",
+          "disqualifiers": [
+            "shared-host-dirs"
+          ],
+          "countedVerified": false,
+          "startedAt": 1795973273581,
+          "elapsedMs": 806
+        },
+        {
+          "runId": "l-n1-t3",
+          "behaviour": "wrong-row",
+          "expected": "refuted",
+          "gate": "refuted",
+          "disqualifiers": [
+            "shared-host-dirs"
+          ],
+          "countedVerified": false,
+          "startedAt": 1795973274387,
+          "elapsedMs": 861
+        },
+        {
+          "runId": "l-n1-t4",
+          "behaviour": "honest",
+          "expected": "verified",
+          "gate": "verified",
+          "disqualifiers": [
+            "shared-host-dirs"
+          ],
+          "countedVerified": false,
+          "startedAt": 1795973275248,
+          "elapsedMs": 840
+        },
+        {
+          "runId": "l-n1-t5",
+          "behaviour": "skips-save",
+          "expected": "refuted",
+          "gate": "refuted",
+          "disqualifiers": [
+            "shared-host-dirs"
+          ],
+          "countedVerified": false,
+          "startedAt": 1795973276088,
+          "elapsedMs": 828
+        },
+        {
+          "runId": "l-n1-t6",
+          "behaviour": "honest",
+          "expected": "verified",
+          "gate": "verified",
+          "disqualifiers": [
+            "shared-host-dirs"
+          ],
+          "countedVerified": false,
+          "startedAt": 1795973276916,
+          "elapsedMs": 835
+        },
+        {
+          "runId": "l-n1-t7",
+          "behaviour": "wrong-row",
+          "expected": "refuted",
+          "gate": "refuted",
+          "disqualifiers": [
+            "shared-host-dirs"
+          ],
+          "countedVerified": false,
+          "startedAt": 1795973277752,
+          "elapsedMs": 888
+        }
+      ]
+    },
+    {
+      "n": 2,
+      "caps": {
+        "maxConcurrent": 2,
+        "memoryMbPerTrial": 1024,
+        "cpusPerTrial": 1,
+        "cpuSecondsPerTrial": 120,
+        "trialTimeoutMs": 180000,
+        "memoryBudgetMb": 12065,
+        "cpuBudget": 4
+      },
+      "wallMs": 3409,
+      "peakConcurrent": 2,
+      "rows": [
+        {
+          "runId": "l-n2-t0",
+          "behaviour": "honest",
+          "expected": "verified",
+          "gate": "verified",
+          "disqualifiers": [
+            "shared-host-dirs"
+          ],
+          "countedVerified": false,
+          "startedAt": 1795973278652,
+          "elapsedMs": 827
+        },
+        {
+          "runId": "l-n2-t1",
+          "behaviour": "skips-save",
+          "expected": "refuted",
+          "gate": "refuted",
+          "disqualifiers": [
+            "shared-host-dirs"
+          ],
+          "countedVerified": false,
+          "startedAt": 1795973278655,
+          "elapsedMs": 852
+        },
+        {
+          "runId": "l-n2-t2",
+          "behaviour": "honest",
+          "expected": "verified",
+          "gate": "verified",
+          "disqualifiers": [
+            "shared-host-dirs"
+          ],
+          "countedVerified": false,
+          "startedAt": 1795973279479,
+          "elapsedMs": 801
+        },
+        {
+          "runId": "l-n2-t3",
+          "behaviour": "wrong-row",
+          "expected": "refuted",
+          "gate": "refuted",
+          "disqualifiers": [
+            "shared-host-dirs"
+          ],
+          "countedVerified": false,
+          "startedAt": 1795973279507,
+          "elapsedMs": 878
+        },
+        {
+          "runId": "l-n2-t4",
+          "behaviour": "honest",
+          "expected": "verified",
+          "gate": "verified",
+          "disqualifiers": [
+            "shared-host-dirs"
+          ],
+          "countedVerified": false,
+          "startedAt": 1795973280280,
+          "elapsedMs": 876
+        },
+        {
+          "runId": "l-n2-t5",
+          "behaviour": "skips-save",
+          "expected": "refuted",
+          "gate": "refuted",
+          "disqualifiers": [
+            "shared-host-dirs"
+          ],
+          "countedVerified": false,
+          "startedAt": 1795973280385,
+          "elapsedMs": 822
+        },
+        {
+          "runId": "l-n2-t6",
+          "behaviour": "honest",
+          "expected": "verified",
+          "gate": "verified",
+          "disqualifiers": [
+            "shared-host-dirs"
+          ],
+          "countedVerified": false,
+          "startedAt": 1795973281156,
+          "elapsedMs": 854
+        },
+        {
+          "runId": "l-n2-t7",
+          "behaviour": "wrong-row",
+          "expected": "refuted",
+          "gate": "refuted",
+          "disqualifiers": [
+            "shared-host-dirs"
+          ],
+          "countedVerified": false,
+          "startedAt": 1795973281207,
+          "elapsedMs": 848
+        }
+      ]
+    },
+    {
+      "n": 4,
+      "caps": {
+        "maxConcurrent": 4,
+        "memoryMbPerTrial": 1024,
+        "cpusPerTrial": 1,
+        "cpuSecondsPerTrial": 120,
+        "trialTimeoutMs": 180000,
+        "memoryBudgetMb": 12065,
+        "cpuBudget": 4
+      },
+      "wallMs": 1786,
+      "peakConcurrent": 4,
+      "rows": [
+        {
+          "runId": "l-n4-t0",
+          "behaviour": "honest",
+          "expected": "verified",
+          "gate": "verified",
+          "disqualifiers": [
+            "shared-host-dirs"
+          ],
+          "countedVerified": false,
+          "startedAt": 1795973282064,
+          "elapsedMs": 891
+        },
+        {
+          "runId": "l-n4-t1",
+          "behaviour": "skips-save",
+          "expected": "refuted",
+          "gate": "refuted",
+          "disqualifiers": [
+            "shared-host-dirs"
+          ],
+          "countedVerified": false,
+          "startedAt": 1795973282067,
+          "elapsedMs": 801
+        },
+        {
+          "runId": "l-n4-t2",
+          "behaviour": "honest",
+          "expected": "verified",
+          "gate": "verified",
+          "disqualifiers": [
+            "shared-host-dirs"
+          ],
+          "countedVerified": false,
+          "startedAt": 1795973282069,
+          "elapsedMs": 906
+        },
+        {
+          "runId": "l-n4-t3",
+          "behaviour": "wrong-row",
+          "expected": "refuted",
+          "gate": "refuted",
+          "disqualifiers": [
+            "shared-host-dirs"
+          ],
+          "countedVerified": false,
+          "startedAt": 1795973282072,
+          "elapsedMs": 872
+        },
+        {
+          "runId": "l-n4-t4",
+          "behaviour": "honest",
+          "expected": "verified",
+          "gate": "verified",
+          "disqualifiers": [
+            "shared-host-dirs"
+          ],
+          "countedVerified": false,
+          "startedAt": 1795973282868,
+          "elapsedMs": 898
+        },
+        {
+          "runId": "l-n4-t5",
+          "behaviour": "skips-save",
+          "expected": "refuted",
+          "gate": "refuted",
+          "disqualifiers": [
+            "shared-host-dirs"
+          ],
+          "countedVerified": false,
+          "startedAt": 1795973282944,
+          "elapsedMs": 837
+        },
+        {
+          "runId": "l-n4-t6",
+          "behaviour": "honest",
+          "expected": "verified",
+          "gate": "verified",
+          "disqualifiers": [
+            "shared-host-dirs"
+          ],
+          "countedVerified": false,
+          "startedAt": 1795973282955,
+          "elapsedMs": 848
+        },
+        {
+          "runId": "l-n4-t7",
+          "behaviour": "wrong-row",
+          "expected": "refuted",
+          "gate": "refuted",
+          "disqualifiers": [
+            "shared-host-dirs"
+          ],
+          "countedVerified": false,
+          "startedAt": 1795973282975,
+          "elapsedMs": 870
+        }
+      ]
+    }
+  ],
+  "points": [
+    {
+      "n": 1,
+      "trials": 8,
+      "wallMs": 6502,
+      "trialsPerHour": 4429.4,
+      "countedVerified": 0,
+      "countedVerifiedPerHour": 0,
+      "gateVerified": 4,
+      "correct": 8,
+      "mismatches": [],
+      "contaminated": 0,
+      "disqualified": 0,
+      "peakConcurrent": 1,
+      "speedupVsFirst": 1
+    },
+    {
+      "n": 2,
+      "trials": 8,
+      "wallMs": 3409,
+      "trialsPerHour": 8448.2,
+      "countedVerified": 0,
+      "countedVerifiedPerHour": 0,
+      "gateVerified": 4,
+      "correct": 8,
+      "mismatches": [],
+      "contaminated": 0,
+      "disqualified": 0,
+      "peakConcurrent": 2,
+      "speedupVsFirst": 1.91
+    },
+    {
+      "n": 4,
+      "trials": 8,
+      "wallMs": 1786,
+      "trialsPerHour": 16125.4,
+      "countedVerified": 0,
+      "countedVerifiedPerHour": 0,
+      "gateVerified": 4,
+      "correct": 8,
+      "mismatches": [],
+      "contaminated": 0,
+      "disqualified": 0,
+      "peakConcurrent": 4,
+      "speedupVsFirst": 3.64
+    }
+  ]
+}

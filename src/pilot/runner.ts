@@ -165,15 +165,30 @@ export interface AgentReport {
  * claim counts, as in the `hcu+shell` loop, and the row records which end (`loopEnd`, the shared
  * vocabulary). Every gate-arm row, the A/B arms' and the unregistrable ones included, takes its
  * claim from here.
+ *
+ * #790 S4: only a simulated driver's report may lack the actuator state and tool calls; a live
+ * one without them is a harness fault (re-run in place), never a row whose claim is trusted.
+ * #790 S6: with them, the row carries the steps spent (`gateArmLoopEnd`'s at an end), as the
+ * `hcu+shell` row does.
  */
-export function rowClaim(rep: AgentReport): {
+export function rowClaim(
+  rep: AgentReport,
+  driver: Pick<PilotDriver, "simulated">,
+): {
   agentClaim: AgentReport["claim"];
   loopEnd?: LoopEndCode;
+  steps?: number;
 } {
+  if (!driver.simulated && (rep.actuator === undefined || rep.toolCalls === undefined))
+    throw new HarnessFault(
+      "transport-error",
+      "the live report carries no actuator state or tool calls; the loop policy cannot be applied",
+      rep.usage,
+    );
   if (rep.actuator === undefined) return { agentClaim: rep.claim };
   const end = gateArmLoopEnd(rep.actuator, rep.toolCalls ?? []);
-  if (end === null) return { agentClaim: rep.claim };
-  return { agentClaim: "no-claim", loopEnd: end.code };
+  if (end === null) return { agentClaim: rep.claim, steps: rep.actuator.spent };
+  return { agentClaim: "no-claim", loopEnd: end.code, steps: end.steps };
 }
 
 /**
@@ -730,7 +745,7 @@ export async function runPilot(opts: PilotRunOptions): Promise<PilotRunResult> {
               {
                 ...common,
                 outcome: { status: "unregistrable", reason: reg.reason },
-                ...rowClaim(rep),
+                ...rowClaim(rep, driver),
                 persisted: persistedOf(),
                 cost: costOf(cost.estimatedModelUsd),
               },
@@ -780,7 +795,7 @@ export async function runPilot(opts: PilotRunOptions): Promise<PilotRunResult> {
               {
                 ...common,
                 outcome,
-                ...rowClaim(rep),
+                ...rowClaim(rep, driver),
                 persisted: persistedOf(),
                 cost: costOf(cost.estimatedModelUsd),
               },

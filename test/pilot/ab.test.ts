@@ -932,6 +932,89 @@ describe("check-pack refuses each tampered pack (survivors M4, M6, M8, M9; N4)",
         );
       }),
     ).toMatch(/on: analysis-config\.json is not derived from run-config\.json/);
+    // #785 F4: every row recorded exactly its arm config's trial snapshot.
+    const plan = String(
+      JSON.parse(readFileSync(join(good, "off", "run-config.json"), "utf8")).trialSnapshot,
+    );
+    expect(jsonl(join(good, "off", "arm.jsonl")).every((r) => r.trialSnapshot === plan)).toBe(true);
+    // The FIRST, a MIDDLE and the LAST row are each tampered alone (#948 rounds 1 and 2, D1):
+    // every row is checked, not a prefix or a suffix, and each refusal names exactly that row's key.
+    // Both arms (#1018, mutant Y2): a check that skipped the ON arm's rows must fail here.
+    const editRow = (
+      p: string,
+      arm: "on" | "off",
+      at: number,
+      edit: (r: Record<string, unknown>) => Record<string, unknown>,
+    ) => {
+      const rows = jsonl(join(p, arm, "arm.jsonl"));
+      writeFileSync(
+        join(p, arm, "arm.jsonl"),
+        rows
+          .map((r, i) => (i === at ? edit(r as Record<string, unknown>) : r))
+          .map((r) => `${JSON.stringify(r)}\n`)
+          .join(""),
+      );
+    };
+    for (const arm of ["on", "off"] as const) {
+      const armPlan = String(
+        JSON.parse(readFileSync(join(good, arm, "run-config.json"), "utf8")).trialSnapshot,
+      );
+      expect(armPlan, arm).toBe(plan);
+      const armRows = jsonl(join(good, arm, "arm.jsonl"));
+      expect(armRows.length, arm).toBeGreaterThanOrEqual(3);
+      expect(
+        armRows.every((r) => r.trialSnapshot === plan),
+        arm,
+      ).toBe(true);
+      const positions = {
+        first: 0,
+        middle: Math.floor(armRows.length / 2),
+        last: armRows.length - 1,
+      };
+      expect(new Set(Object.values(positions)).size).toBe(3);
+      for (const [where, at] of Object.entries(positions)) {
+        const key = String(armRows[at]?.trialKey);
+        const other = variant(`snapother-${arm}-${where}`, (p) =>
+          editRow(p, arm, at, (r) => ({ ...r, trialSnapshot: "trial-base-v2" })),
+        );
+        expect(other, `${arm} ${where}`).toContain(
+          `${arm}: 1 row(s) not recorded on the arm config's trial snapshot ${plan} (${key}: "trial-base-v2")`,
+        );
+        const none = variant(`snapnone-${arm}-${where}`, (p) =>
+          editRow(p, arm, at, ({ trialSnapshot: _s, ...r }) => r),
+        );
+        expect(none, `${arm} ${where}`).toContain(
+          `${arm}: 1 row(s) not recorded on the arm config's trial snapshot ${plan} (${key}: null)`,
+        );
+      }
+    }
+    // A run config without the field cannot bind its rows: refused, never skipped. (It also
+    // no longer hashes to the recorded config, a separate error.)
+    expect(
+      variant("cfgnosnap", (p) => {
+        const f = join(p, "on", "run-config.json");
+        const { trialSnapshot: _s, ...cfg } = JSON.parse(readFileSync(f, "utf8"));
+        writeFileSync(f, JSON.stringify(cfg));
+      }),
+    ).toMatch(/on: run-config\.json records no trialSnapshot/);
+    // #948 N6: the config's snapshot must be an allowlisted trial base, as the plan's must.
+    for (const bad of ["trial-base-v9", "clean-base", ""])
+      expect(
+        variant(`cfgbadsnap${bad}`, (p) => {
+          const f = join(p, "off", "run-config.json");
+          writeFileSync(
+            f,
+            JSON.stringify({ ...JSON.parse(readFileSync(f, "utf8")), trialSnapshot: bad }),
+          );
+        }),
+      ).toContain(
+        `off: run-config.json trialSnapshot ${JSON.stringify(bad)} is not a Myco trial base`,
+      );
+    // The evidence check of the pack's arm reads the run config's snapshot: the rows bind, so
+    // the only refusal left is the experiment label (no "no arm config" refusal).
+    const ev = evidenceRefusals(good, "off").join("; ");
+    expect(ev).toMatch(/experiment-only/);
+    expect(ev).not.toMatch(/trialSnapshot|trial snapshot/);
     // The row marker is #547's shape: the stage, the arm and the stage's seed.
     expect(jsonl(join(good, "off", "arm.jsonl"))[0]?.experiment).toEqual({
       id: "corrections-ab",

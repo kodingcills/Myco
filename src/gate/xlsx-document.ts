@@ -57,10 +57,13 @@
  *    provided the value is exact at that many decimals; thousands grouping is display only
  *    and is not rendered (the fixture has none);
  *  - a number in a date format: the ISO day "YYYY-MM-DD" (1900 or 1904 date system). A
- *    serial no real day has (below 1 in the 1900 system, below 0 in the 1904 system; the
- *    phantom 1900-02-29 = serial 60; past 9999-12-31) is the impossible-date marker, which equals no expected cell: refuted (R1's
- *    impossible-date rule, as an impossible date written as text is refuted on the CSV
- *    path). A serial with a time of day is not a date and is refuted the same way;
+ *    serial past 9999-12-31 is the impossible-date marker, which equals no expected cell:
+ *    refuted (R1's impossible-date rule, as an impossible date written as text is refuted
+ *    on the CSV path). A serial with a time of day is not a date and is refuted the same
+ *    way. A serial in an ambiguous range (every 1900 serial up to 60, the phantom
+ *    1900-02-29 included; every negative 1904 serial: `isAmbiguousSerial`) is never
+ *    converted to a day (lead ruling 2 on #961): it is the ambiguous-date marker with the
+ *    date system and the raw serial, equal only to that serial in that system;
  *  - booleans, error values, numbers whose format the gate does not render (percent,
  *    scientific, fractions, times, literal text, another currency) and numbers not exact
  *    at their format's decimals become markers that equal no expected cell: refuted.
@@ -73,9 +76,11 @@
  * matches only an integer column (digits, not date-styled), a date column (an ISO day,
  * date-styled) or a currency column (`$` amount, not date-styled), never a text or key
  * column. So the reader also returns, for every literal number cell, the column types its
- * rendered text can stand for (`numberDomain`, `XlsxDocument.numbers`); the family refuses a
- * number cell in any other column (XLSX_NUMBER_DOMAIN, `numberDomainRefusal` in
- * calc-document.ts). Re-derived here from the grader's documented semantics, never imported.
+ * rendered text can stand for (`numberDomain`, `XlsxDocument.numbers`), and the comparison
+ * is column-type-aware (#581: `judgeNumbers` in calc-document.ts): a number cell in a column
+ * of any other type is a mismatch of that cell, refuted; one under a header the schema does
+ * not know is refused (XLSX_NUMBER_DOMAIN). Re-derived here from the grader's documented
+ * semantics, never imported.
  * A date-styled 1904 serial 0 is the real day 1904-01-01, which the grader denies: the
  * reader lists it (`isUngradedDate`, `XlsxDocument.ungradedDates`) and the family refuses
  * it (XLSX_DATE_DOMAIN), never refutes it as no day.
@@ -87,10 +92,17 @@
 import { crc32, inflateRawSync } from "node:zlib";
 import { cellRef } from "../core/filepersist.ts";
 import {
+  CUSTOM_XML_ITEM_PART,
+  CUSTOM_XML_PROPS_PART,
+  CUSTOM_XML_RELS_PART,
   checkPartNames,
   checkRelationships,
+  DRAWING_PART,
+  DRAWING_RELS_PART,
   type PartsCode,
   type RawRelationship,
+  SHEET_PART,
+  SHEET_RELS_PART,
 } from "./xlsx-parts.ts";
 import {
   type ContentPartKind,
@@ -128,6 +140,19 @@ export const XLSX_LIMITS = {
   /** XML element nesting depth. SpreadsheetML needs fewer than 10. */
   maxXmlDepth: 64,
 } as const;
+
+/** The zip caps `readZipEntries` checks (the XML depth cap is the XML reader's). */
+export type ZipLimits = Readonly<
+  Record<
+    | "maxFileBytes"
+    | "maxEntries"
+    | "maxEntryBytes"
+    | "maxTotalBytes"
+    | "maxRatio"
+    | "ratioGraceBytes",
+    number
+  >
+>;
 
 /** Why a workbook was refused. Agent-facing: codes only. */
 export type XlsxErrorCode =
@@ -218,10 +243,15 @@ interface CentralEntry {
 
 /**
  * Read every entry of the archive. All structural checks and all size caps run over the
- * whole central directory first; only then is anything inflated.
+ * whole central directory first; only then is anything inflated. `limits` defaults to the
+ * workbook caps; the Writer and Impress readers (#1184) pass their own, with every check the
+ * same.
  */
-export function readZipEntries(bytes: Uint8Array): Map<string, Uint8Array> {
-  if (bytes.length > XLSX_LIMITS.maxFileBytes) fail("XLSX_TOO_LARGE");
+export function readZipEntries(
+  bytes: Uint8Array,
+  limits: ZipLimits = XLSX_LIMITS,
+): Map<string, Uint8Array> {
+  if (bytes.length > limits.maxFileBytes) fail("XLSX_TOO_LARGE");
   if (bytes.length < 22 || !looksLikeZip(bytes)) fail("XLSX_NOT_ZIP");
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   const u16 = (at: number) =>
@@ -245,7 +275,7 @@ export function readZipEntries(bytes: Uint8Array): Map<string, Uint8Array> {
   if (total === 0xffff || cdSize === 0xffffffff || cdOffset === 0xffffffff) fail("XLSX_ZIP64");
   if (disk !== 0 || cdDisk !== 0 || onDisk !== total) fail("XLSX_ZIP_MALFORMED");
   // Entry count, before any entry is parsed.
-  if (total > XLSX_LIMITS.maxEntries) fail("XLSX_TOO_MANY_ENTRIES");
+  if (total > limits.maxEntries) fail("XLSX_TOO_MANY_ENTRIES");
   if (cdOffset + cdSize !== eocd) fail("XLSX_ZIP_MALFORMED");
 
   const entries: CentralEntry[] = [];
@@ -287,12 +317,12 @@ export function readZipEntries(bytes: Uint8Array): Map<string, Uint8Array> {
     seen.add(folded);
 
     // Size caps on the declared sizes, before inflating anything.
-    if (size > XLSX_LIMITS.maxEntryBytes) fail("XLSX_ENTRY_TOO_LARGE");
+    if (size > limits.maxEntryBytes) fail("XLSX_ENTRY_TOO_LARGE");
     if (method === 0 && compressedSize !== size) fail("XLSX_ZIP_MALFORMED");
-    if (size > XLSX_LIMITS.ratioGraceBytes && size > compressedSize * XLSX_LIMITS.maxRatio)
+    if (size > limits.ratioGraceBytes && size > compressedSize * limits.maxRatio)
       fail("XLSX_RATIO_EXCEEDED");
     declaredTotal += size;
-    if (declaredTotal > XLSX_LIMITS.maxTotalBytes) fail("XLSX_TOTAL_TOO_LARGE");
+    if (declaredTotal > limits.maxTotalBytes) fail("XLSX_TOTAL_TOO_LARGE");
 
     // The local header must agree with the central one.
     if (u32(localOffset) !== LOCAL_SIG) fail("XLSX_ZIP_MALFORMED");
@@ -500,8 +530,14 @@ const ATTR = new RegExp(`(${NAME})\\s*=\\s*(?:"([^"<]*)"|'([^'<]*)')`, "g");
 const XML_DECL =
   /^<\?xml\s+version\s*=\s*(["'])1\.[0-9]+\1(?:\s+encoding\s*=\s*(["'])utf-8\2)?(?:\s+standalone\s*=\s*(["'])(?:yes|no)\3)?\s*\?>/i;
 
+/** The two exact spellings of SharePoint's `customXml` item marker (#1199). */
+const MSO_CONTENT_TYPE_PIS = ["<?mso-contentType ?>", "<?mso-contentType?>"] as const;
+
 /** Parse one XML part. UTF-8 only; no DTD, CDATA or processing instructions. */
-export function parseXml(bytes: Uint8Array): XmlElement {
+export function parseXml(
+  bytes: Uint8Array,
+  options?: { readonly allowMsoContentTypePi?: boolean },
+): XmlElement {
   let text: string;
   try {
     text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: false }).decode(bytes);
@@ -515,6 +551,15 @@ export function parseXml(bytes: Uint8Array): XmlElement {
   // processing instruction and refuses it (XLSX_XML_UNSUPPORTED) below.
   const decl = XML_DECL.exec(text);
   let i = decl ? decl[0].length : 0;
+  // SharePoint's content-type marker (#1199), for `customXml/itemN.xml` only: one of the two
+  // pinned strings, at most once, after the declaration (or at the start without one) with
+  // only XML whitespace before it: before any comment, element or text. Any other processing
+  // instruction, or this one anywhere else or a second time, is refused below.
+  if (options?.allowMsoContentTypePi) {
+    const at = i + (/^[ \t\r\n]*/.exec(text.slice(i))?.[0].length ?? 0);
+    const pi = MSO_CONTENT_TYPE_PIS.find((p) => text.startsWith(p, at));
+    if (pi !== undefined) i = at + pi.length;
+  }
 
   interface Building {
     name: string;
@@ -637,6 +682,14 @@ const REL_TYPE = {
 } as const;
 const WORKBOOK_CONTENT_TYPE =
   "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml";
+const CUSTOM_PROPS_CONTENT_TYPE =
+  "application/vnd.openxmlformats-officedocument.custom-properties+xml";
+const CUSTOM_PROPS_NS = "http://schemas.openxmlformats.org/officeDocument/2006/custom-properties";
+const DRAWING_CONTENT_TYPE = "application/vnd.openxmlformats-officedocument.drawing+xml";
+const DRAWING_NS = "http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing";
+const CUSTOM_XML_PROPS_CONTENT_TYPE =
+  "application/vnd.openxmlformats-officedocument.customXmlProperties+xml";
+const CUSTOM_XML_NS = "http://schemas.openxmlformats.org/officeDocument/2006/customXml";
 
 /** The part's root must be `{ns}local`, under any prefix (or the default namespace). */
 function rootIn(element: XmlElement, ns: string, local: string): XmlElement {
@@ -681,7 +734,13 @@ function relationships(
     if (id === undefined || type === undefined || target === undefined || out.has(id))
       fail("XLSX_NOT_WORKBOOK");
     if (rel.attrs.get("TargetMode") === "External") fail("XLSX_EXTERNAL_LINK");
-    out.set(id, { type, target: resolvePart(owner, target) });
+    const resolved =
+      owner === "" &&
+      type === `${NS.rel}/customXml` &&
+      /^(?:\.\.\/)?customXml\/item[1-9][0-9]*\.xml$/.test(target)
+        ? target.replace(/^\.\.\//, "")
+        : resolvePart(owner, target);
+    out.set(id, { type, target: resolved });
   }
   return out;
 }
@@ -724,12 +783,19 @@ function rawRelationships(part: XmlElement | undefined): RawRelationship[] {
   }));
 }
 
-/** The content type the package declares for `part` (Override, else Default by extension). */
-function contentTypeOf(types: XmlElement, part: string): string | undefined {
+/** The explicit Override content type the package declares for `part`, if any. */
+function overrideContentTypeOf(types: XmlElement, part: string): string | undefined {
   for (const o of elements(types, "Override")) {
     if (o.attrs.get("PartName")?.toLowerCase() === `/${part}`.toLowerCase())
       return o.attrs.get("ContentType");
   }
+  return undefined;
+}
+
+/** The content type the package declares for `part` (Override, else Default by extension). */
+function contentTypeOf(types: XmlElement, part: string): string | undefined {
+  const override = overrideContentTypeOf(types, part);
+  if (override !== undefined) return override;
   const ext = part.slice(part.lastIndexOf(".") + 1).toLowerCase();
   for (const d of elements(types, "Default")) {
     if (d.attrs.get("Extension")?.toLowerCase() === ext) return d.attrs.get("ContentType");
@@ -752,6 +818,11 @@ export const MARKERS = {
   inexact: `${MARK}INEXACT_AT_FORMAT_DECIMALS`,
   /** Prefix of a formula cell: the formula and its cached value follow (never evaluated). */
   formula: `${MARK}FORMULA\n`,
+  /**
+   * Prefix of a date-styled number in an ambiguous serial range (`isAmbiguousSerial`): the
+   * workbook's date system and the raw serial follow, never a calendar day.
+   */
+  ambiguousDate: `${MARK}AMBIGUOUS_DATE_RANGE\n`,
 } as const;
 
 /** How the gate renders a number in a given format. */
@@ -881,6 +952,39 @@ export function isUngradedDate(value: number, cls: NumberClass, system: 1900 | 1
   return cls.kind === "date" && system === 1904 && value === 0;
 }
 
+/**
+ * True for a stored number whose day the apps do not agree on (lead ruling 2 on #961, which
+ * also answers #925 item 2): in the 1900 system every serial up to 60 (LibreOffice counts
+ * serial 1 as 1899-12-31 and serial 60 as 1900-02-28, Excel as 1900-01-01 and the phantom
+ * 1900-02-29; serials below 1 are days in LibreOffice and none in Excel), and in the 1904
+ * system every negative serial (a day in LibreOffice, none in Excel). A time of day counts by
+ * its day (`Math.floor`). 1900 serial 61 and 1904 serial 0 are outside: both apps agree.
+ */
+export function isAmbiguousSerial(value: number, system: 1900 | 1904): boolean {
+  const day = Math.floor(value);
+  return system === 1900 ? day <= 60 : day < 0;
+}
+
+/**
+ * The column types a date-styled number in an ambiguous range can stand for (round-1
+ * verdict 7298671795, D1). Its text is the raw-serial marker, never an ISO day, so
+ * `numberDomain` cannot read it. The grader accepts a date-styled number only in a date
+ * column, and only where it has a day for the serial (`serialDay` follows it): in these
+ * ranges that is a whole 1900 serial from 1 to 59. Serial 60, 1900 serials below 1, times
+ * of day and every negative 1904 serial have no day there, so no column type accepts them.
+ */
+export function ambiguousDateDomain(
+  value: number,
+  system: 1900 | 1904,
+): readonly NumberColumnType[] {
+  return serialDay(value, system) === null ? [] : ["date"];
+}
+
+/** True for cell text that is an ambiguous-range date (`MARKERS.ambiguousDate`). */
+export function isAmbiguousDateText(text: string | undefined): boolean {
+  return text?.startsWith(MARKERS.ambiguousDate) === true;
+}
+
 /** Render a stored number as the CSV path's cell text (see the module comment). */
 export function renderNumber(value: number, cls: NumberClass, system: 1900 | 1904): string {
   switch (cls.kind) {
@@ -892,6 +996,11 @@ export function renderNumber(value: number, cls: NumberClass, system: 1900 | 190
       return `${cls.currency ? "$" : ""}${text}`;
     }
     case "date": {
+      // An ambiguous serial range (lead ruling 2 on #961) is never converted to a day: the
+      // cell is the workbook's date system and the raw serial, so it equals only the same
+      // serial in the same system (a sealed xlsx fixture's own cell), never an ISO day.
+      if (isAmbiguousSerial(value, system))
+        return `${MARKERS.ambiguousDate}${system}:${String(value)}`;
       // 1904 serial 0 (and its times of day) is the real day 1904-01-01, not an impossible
       // date: rendered as that day, then refused on the verify path (`isUngradedDate`,
       // round-1 verdict 7206609374, D1), never refuted as no day.
@@ -1332,7 +1441,9 @@ function literalValue(
       if (isUngradedDate(value, cls, system)) {
         sink.ungradedDate = true;
         sink.domain = [];
-      } else sink.domain = numberDomain(text, value, cls);
+      } else if (cls.kind === "date" && isAmbiguousSerial(value, system))
+        sink.domain = ambiguousDateDomain(value, system);
+      else sink.domain = numberDomain(text, value, cls);
       return text;
     }
     default:
@@ -1350,7 +1461,7 @@ export interface XlsxDocument {
   readonly cells: Readonly<Record<string, string>>;
   /**
    * Every literal number cell of the first worksheet, by A1 ref: the column types its
-   * rendered text can stand for (`numberDomain`; empty: none, so any column refuses it).
+   * rendered text can stand for (`numberDomain`; empty: none, so no column type accepts it).
    */
   readonly numbers: Readonly<Record<string, readonly NumberColumnType[]>>;
   /** Literal number cells of the first worksheet the gate does not judge (`isUngradedDate`). */
@@ -1449,14 +1560,68 @@ export function readXlsxDocument(bytes: Uint8Array): XlsxDocument {
     if (rel.type.endsWith("/macrosheet") || rel.type.endsWith("/xlMacrosheet")) fail("XLSX_MACROS");
     return rel;
   });
+  const sheetRelsMap = new Map<string, RawRelationship[]>();
+  const sheetDrawingIds = new Map<string, (string | undefined)[]>();
+  const drawingRelsMap = new Map<string, RawRelationship[]>();
+  const customXmlRelsMap = new Map<string, RawRelationship[]>();
+  for (const [name, root] of parts) {
+    if (SHEET_RELS_PART.test(name)) {
+      const owner = name.replace("/_rels/", "/").replace(/\.rels$/, "");
+      sheetRelsMap.set(owner, rawRelationships(root));
+    } else if (SHEET_PART.test(name)) {
+      const drawings = elements(root, "drawing");
+      if (drawings.length > 0)
+        sheetDrawingIds.set(
+          name,
+          drawings.map((d) => d.attrs.get("r:id")),
+        );
+    } else if (DRAWING_RELS_PART.test(name)) {
+      const owner = name.replace("/_rels/", "/").replace(/\.rels$/, "");
+      drawingRelsMap.set(owner, rawRelationships(root));
+    } else if (CUSTOM_XML_RELS_PART.test(name)) {
+      const owner = name.replace("/_rels/", "/").replace(/\.rels$/, "");
+      customXmlRelsMap.set(owner, rawRelationships(root));
+    }
+  }
   const relsRefusal = checkRelationships({
     names: entries.keys(),
     rootRels: rawRelationships(parts.get("_rels/.rels")),
     workbookRels: rawRelationships(parts.get("xl/_rels/workbook.xml.rels")),
     sheetIds: sheets.map((s) => s.attrs.get("r:id")),
     overrides: elements(types, "Override").map((o) => o.attrs.get("PartName")),
+    sheetRels: sheetRelsMap,
+    sheetDrawingIds,
+    drawingRels: drawingRelsMap,
+    customXmlRels: customXmlRelsMap,
   });
   if (relsRefusal) fail(relsRefusal);
+  // Narrow content-type and root-element checks for every optional benign part (#1199).
+  for (const [name, root] of parts) {
+    if (name === "docProps/custom.xml") {
+      if (
+        overrideContentTypeOf(types, name) !== CUSTOM_PROPS_CONTENT_TYPE ||
+        root.local !== "Properties" ||
+        root.ns !== CUSTOM_PROPS_NS
+      )
+        fail("XLSX_CONTENT_TYPE");
+    } else if (DRAWING_PART.test(name)) {
+      if (
+        overrideContentTypeOf(types, name) !== DRAWING_CONTENT_TYPE ||
+        root.local !== "wsDr" ||
+        root.ns !== DRAWING_NS
+      )
+        fail("XLSX_CONTENT_TYPE");
+    } else if (CUSTOM_XML_ITEM_PART.test(name)) {
+      if (contentTypeOf(types, name) !== "application/xml") fail("XLSX_CONTENT_TYPE");
+    } else if (CUSTOM_XML_PROPS_PART.test(name)) {
+      if (
+        overrideContentTypeOf(types, name) !== CUSTOM_XML_PROPS_CONTENT_TYPE ||
+        root.local !== "datastoreItem" ||
+        root.ns !== CUSTOM_XML_NS
+      )
+        fail("XLSX_CONTENT_TYPE");
+    }
+  }
   const first = sheetRels[0] as Relationship;
   if (first.type !== REL_TYPE.worksheet) fail("XLSX_NOT_WORKBOOK");
 

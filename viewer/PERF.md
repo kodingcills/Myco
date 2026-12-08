@@ -336,3 +336,24 @@ MYCO_SCREENSHOT_BENCH_PHASE=memory MYCO_SCREENSHOT_BENCH_FOOTPRINT=1 \
 # latency (N = 20): MYCO_SCREENSHOT_BENCH_PHASE=latency; MYCO_SCREENSHOT_BENCH_REVISIT=40 reselects after 40 steps
 MYCO_SCREENSHOT_BENCH_PHASE=latency node scripts/screenshot-bench.mjs dist/myco-viewer.html "$bench_dir/run" 20 > after-lat.json
 ```
+
+## S3 Run canvas (`#/canvas`, 100 nodes and 12 live mock streams)
+
+Target: with 100 nodes on the canvas, 12 showing live mock streams at 2-10 fps, and a scripted 10 s pan-and-zoom at 1440×900 in headless Chromium, keep p95 frame render time under 8 ms with no long task over 50 ms.
+
+**Machine and browser:** Apple M4 Pro (14 cores, 24 GiB), macOS 27.0, Playwright Chromium headless shell 159.0.8154.6 (Playwright 1.65.1), 1440×900, offline context.
+
+**Method (`viewer/e2e/canvas.pw.ts`):** open `dist/myco-viewer.html#/canvas?scenario=scale&previews=1` (100 nodes in Group level with the 4×3 Live shelf displaying 12 staggered 2 fps mock spreadsheet streams via `MockStreamPool`), then run a 10 s `requestAnimationFrame` camera sweep panning and zooming across the canvas while a `PerformanceObserver` records any `longtask` above 50 ms. Frame work time is measured around `renderCanvasWorld` on each animation frame.
+
+| Workload | N (frames) | Min (ms) | Median (ms) | p95 (ms) | Max (ms) | Long tasks > 50 ms | Budget (p95 < 8 ms) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| 100 nodes, 12 live mock streams, 10 s pan-and-zoom | 601 | 0.20 | 0.50 | 0.70 | 1.80 | 0 | Pass |
+
+**Renderer choice:** Canvas 2D (`viewer/src/canvas/canvas-renderer.ts`) for the dot grid, edges, and all 100 nodes, paired with an offscreen 12-slot `MockStreamPool` (`viewer/src/canvas/mock-streams.ts`) and DOM overlays restricted to interactive card buttons, the single quick-action toolbar, and the S4 Focus panel. Keeping camera state (`panX`, `panY`, `zoom`) in a mutable ref eliminates React reconciliation and DOM layout recalculation during pan-and-zoom, while staggered 2 fps offscreen thumbnail draws keep p95 frame work at 0.70 ms (11x below the 8 ms budget, 1.80 ms max, 0 long tasks > 50 ms). A virtualized DOM card grid was not chosen because zooming across 20+ visible cards would still require mounting, laying out, and compositing dozens of text-heavy DOM trees during rapid zoom sweeps.
+
+### Reproduce
+
+```sh
+pnpm --filter viewer build
+pnpm --filter viewer e2e canvas.pw.ts
+```

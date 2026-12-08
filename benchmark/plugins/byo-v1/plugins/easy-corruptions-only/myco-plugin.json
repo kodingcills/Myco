@@ -1,0 +1,11 @@
+{
+  "spec": "myco.plugin/1",
+  "name": "byo-easy-corruptions-only",
+  "version": "1.0.0",
+  "app": "byo-text",
+  "kinds": ["oracle"],
+  "formats": [{ "ext": ".txt", "mediaType": "text/plain" }],
+  "claims": ["edit-missing", "missing-file", "corrupt-byte", "truncated"],
+  "caps": { "timeoutMs": 3000, "memoryMb": 32, "maxInputBytes": 65536, "maxOutputBytes": 4096 },
+  "entry": "plugin.mjs"
+}

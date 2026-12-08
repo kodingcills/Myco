@@ -16,6 +16,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, relative, resolve, sep } from "node:path";
+import ts from "typescript";
 import { describe, expect, it } from "vitest";
 import { buildRegistry } from "../../src/gate/gate.ts";
 import { builtinTasks } from "../../src/gate/tasks.ts";
@@ -342,7 +343,16 @@ describe("myco verify never shares code with the benchmark grader (spec #589 VA-
 describe("the upstream-evaluator grader is independent of the gate, both ways (#682)", () => {
   const UPSTREAM = join(ROOT, "src", "benchmark", "upstream");
   const SRC = join(ROOT, "src");
-  const ALLOWED = new Set(["node:crypto", "node:child_process", "node:fs", "node:os", "node:path"]);
+  // node:util: plain-data.ts detects a Proxy with util.types.isProxy (runs no trap), for the
+  // parity inputs' plain-data copy (#1167 round 3 lead ruling). It reaches no gate-side code.
+  const ALLOWED = new Set([
+    "node:crypto",
+    "node:child_process",
+    "node:fs",
+    "node:os",
+    "node:path",
+    "node:util",
+  ]);
   const tsUnder = (dir: string): string[] =>
     readdirSync(dir, { withFileTypes: true }).flatMap((e) =>
       e.isDirectory()
@@ -818,6 +828,677 @@ describe("the gate and its OSWorld DONE hook are independent of the upstream eva
       expect("import myco_done_gate").toMatch(/src\/gate|gate-hooks|myco_done_gate/);
     } finally {
       rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+/**
+ * #1184 (pre-registration v6 `gateOracleConstraint`): the per-task instruction specs for the
+ * 115 HF-dependent tasks, and the code that builds and applies them, are independent of the
+ * upstream evaluator. No spec and no spec-building or spec-applying module names or reads
+ * the evaluator config, its getters, `expected` / `cloud_file` gold assets, evaluator output
+ * or the task configuration; every spec reads only the agent's persisted state (a guest file
+ * under `osworld/home/user/` or the captured LibreOffice profile).
+ */
+describe("#1184: the instruction specs and their builder never read the evaluator, its getters, gold assets or output", () => {
+  const SPEC_FILE = join(ROOT, "src", "gate", "osworld-tasks.json");
+  const BUILDER = join(ROOT, "scripts", "build-osworld-instruction-specs.ts");
+  const SPEC_CODE = [
+    BUILDER,
+    ...[
+      "osworld-instruction.ts",
+      "docx-document.ts",
+      "pptx-document.ts",
+      "ooxml-package.ts",
+      // #1191 part B: the sealed-seed comparison and its workbook model.
+      "osworld-seed-diff.ts",
+      "xlsx-structure.ts",
+    ].map((f) => join(ROOT, "src", "gate", f)),
+  ];
+  const GATE_DIR = join(ROOT, "src", "gate");
+  /**
+   * The repo's one entry-point helper (#801): the builder must use it rather than a hand-written
+   * argv check (test/entry-point.test.ts). It reads only `import.meta.url` and `process.argv[1]`
+   * (node:url, node:fs, node:path), so it is the single module outside src/gate a spec module may
+   * reach. It is still scanned for forbidden names like every other reached module.
+   */
+  const ENTRY_HELPER = join(ROOT, "scripts", "entry-point.ts");
+  const strip = (code: string) => code.replace(/^\s*(\/\/|\*|\/\*\*).*$/gm, "");
+  /** Names of the evaluator, its config, getters, gold assets, output, or the task file. */
+  const FORBIDDEN_CODE =
+    /desktop_env|evaluat|\bmetrics\b|\bgetters?\b|cloud_file|\bgold\b|\bexpected\b|result\.txt|evaluation_examples|tasks\.jsonl|benchmark\/upstream|osworld-office-v1|huggingface/i;
+  /** In a spec: anything that points at gold, the evaluator, a cache or a download. */
+  const FORBIDDEN_SPEC =
+    /evaluat|cloud_file|\bgold\b|expected|getter|result\.txt|https?:|huggingface|\bcache\b|evaluation_examples|\bscore/i;
+  const ENTRY_KEYS = ["family", "id", "spec", "stateFile", "title"];
+  const SPEC_KEYS = new Set([
+    "reader",
+    "instructionSha256",
+    "checks",
+    "seed",
+    "uncertain",
+    "limits",
+  ]);
+  const STATE = /^osworld\/(home\/user\/[^/][^\0]*|libreoffice\/registrymodifications\.xcu)$/;
+  /** #1191: a sealed seed is a guest path under the run's seal folder, nothing else. */
+  const SEED = /^osworld\/seed\/home\/user\/[^/][^\0]*$/;
+
+  /** Problems in a tasks file's instruction specs: each a "<id>: <why>" line. */
+  const specProblems = (text: string): string[] => {
+    const out: string[] = [];
+    const tasks = (JSON.parse(text) as { tasks: Record<string, unknown>[] }).tasks;
+    for (const t of tasks.filter((x) => x.family === "osworld-instruction")) {
+      const id = String(t.id);
+      if (JSON.stringify(Object.keys(t).sort()) !== JSON.stringify(ENTRY_KEYS))
+        out.push(`${id}: entry fields ${Object.keys(t).join(",")}`);
+      const spec = t.spec as Record<string, unknown>;
+      for (const k of Object.keys(spec ?? {}))
+        if (!SPEC_KEYS.has(k)) out.push(`${id}: spec field ${k}`);
+      const state = String(t.stateFile);
+      if (!STATE.test(state) || state.split("/").includes(".."))
+        out.push(`${id}: stateFile ${state}`);
+      if (spec?.seed !== undefined) {
+        const seed = String(spec.seed);
+        if (!SEED.test(seed) || seed.split("/").includes("..")) out.push(`${id}: seed ${seed}`);
+      }
+      const hit = JSON.stringify(t).match(FORBIDDEN_SPEC);
+      if (hit) out.push(`${id}: names ${hit[0]}`);
+    }
+    return out;
+  };
+
+  /** The runtime import graph: `import type` is erased, so it is not followed. */
+  const runtimeWalk = (
+    entry: string,
+    seen = new Map<string, string[]>(),
+  ): Map<string, string[]> => {
+    if (seen.has(entry)) return seen;
+    const source = readFileSync(entry, "utf8").replace(/^import\s+type\s[^;]*;/gm, "");
+    const specs = specifiers(source);
+    seen.set(entry, specs);
+    for (const spec of specs)
+      if (spec.startsWith(".")) runtimeWalk(resolve(dirname(entry), spec), seen);
+    return seen;
+  };
+
+  /** Problems in a spec module: a forbidden name (in it or anything it runs), or code outside src/gate. */
+  const codeProblems = (file: string): string[] => {
+    const out: string[] = [];
+    for (const [mod] of runtimeWalk(file)) {
+      const hit = strip(readFileSync(mod, "utf8")).match(FORBIDDEN_CODE);
+      if (hit) out.push(`${relative(ROOT, mod)} names ${hit[0]}`);
+    }
+    for (const [mod, specs] of runtimeWalk(file)) {
+      if (
+        mod !== file &&
+        mod !== ENTRY_HELPER &&
+        !mod.startsWith(`${GATE_DIR}/`) &&
+        !mod.startsWith(`${join(ROOT, "src", "core")}/`)
+      )
+        out.push(`${relative(ROOT, mod)} reached from ${relative(ROOT, file)}`);
+      for (const spec of specs)
+        if (
+          !spec.startsWith(".") &&
+          !["node:fs", "node:path", "node:zlib", "node:crypto"].includes(spec) &&
+          !(mod === ENTRY_HELPER && spec === "node:url")
+        )
+          out.push(`${relative(ROOT, mod)} imports ${spec}`);
+    }
+    out.push(...fileReads(file));
+    return out;
+  };
+
+  /**
+   * What a spec module reads from disk, by call site rather than by name (round-1 N1: a path
+   * assembled from split strings passes a name scan). The builder may read exactly three things:
+   * `TASKS_JSON` (the gate's own tasks file it rewrites), `SETUP_PATHS_JSON` (#1191: where each
+   * setup puts and opens its document, the allowed setup fields only, recorded by the setup-path
+   * reader below) and `TARGETS_PY` (the runner's capture table it writes, read back for
+   * `--check`); the family, the readers and the seed comparison read no file at all. Dynamic
+   * imports and `require` are refused outright.
+   */
+  const BUILDER_READS = new Set(["TASKS_JSON", "SETUP_PATHS_JSON", "TARGETS_PY"]);
+  const READ_CALL =
+    /\b(readFileSync|readFile|openSync|createReadStream|readdirSync|readSync)\s*\(\s*([^,)]*)/g;
+  const fileReads = (file: string): string[] => {
+    const code = strip(readFileSync(file, "utf8"));
+    const out: string[] = [];
+    for (const m of code.matchAll(READ_CALL)) {
+      const arg = (m[2] as string).trim();
+      if (!(file === BUILDER && BUILDER_READS.has(arg)))
+        out.push(`${relative(ROOT, file)} reads ${m[1]}(${arg})`);
+    }
+    if (/\bimport\s*\(|\brequire\s*\(/.test(code))
+      out.push(`${relative(ROOT, file)} loads code dynamically`);
+    return out;
+  };
+
+  it("has the spec file, its builder and its readers to check, and 115 specs", () => {
+    for (const f of [SPEC_FILE, ...SPEC_CODE]) expect(existsSync(f), relative(ROOT, f)).toBe(true);
+    const tasks = (JSON.parse(readFileSync(SPEC_FILE, "utf8")) as { tasks: { family: string }[] })
+      .tasks;
+    expect(tasks.filter((t) => t.family === "osworld-instruction")).toHaveLength(115);
+  });
+
+  it("no spec names the evaluator, a getter, a gold asset, a cache or a download; every spec reads only the agent's persisted state", () => {
+    expect(specProblems(readFileSync(SPEC_FILE, "utf8"))).toEqual([]);
+  });
+
+  it("no spec-building or spec-applying module names the evaluator, its config, gold assets or output, or reaches code outside src/gate", () => {
+    expect(SPEC_CODE.flatMap(codeProblems)).toEqual([]);
+  });
+
+  it("the checks bite: a spec reading a gold file, a spec with a gold input, and a builder reading the evaluator are reported", () => {
+    const text = readFileSync(SPEC_FILE, "utf8");
+    const parsed = JSON.parse(text) as { tasks: Record<string, unknown>[] };
+    const target = parsed.tasks.find((t) => t.family === "osworld-instruction");
+    const id = String(target?.id);
+    // Mutant: the spec reads a gold file instead of the agent's document.
+    const goldState = structuredClone(parsed);
+    (goldState.tasks.find((t) => t.id === id) as Record<string, unknown>).stateFile =
+      `osworld/home/user/../cache/${id}/gold.xlsx`;
+    expect(specProblems(JSON.stringify(goldState))).toEqual(
+      expect.arrayContaining([expect.stringContaining(`${id}: stateFile`)]),
+    );
+    // Mutant: the spec carries a gold asset as an extra input.
+    const goldInput = structuredClone(parsed);
+    const spec = (goldInput.tasks.find((t) => t.id === id) as { spec: Record<string, unknown> })
+      .spec;
+    spec.reference = "https://huggingface.co/datasets/x/resolve/main/expected.xlsx";
+    expect(specProblems(JSON.stringify(goldInput))).toEqual(
+      expect.arrayContaining([
+        `${id}: spec field reference`,
+        expect.stringContaining(`${id}: names`),
+      ]),
+    );
+    // Mutant: a builder that reads the evaluator out of the task file.
+    const dir = mkdtempSync(join(tmpdir(), "spec-bite-"));
+    try {
+      const planted = join(dir, "builder.ts");
+      writeFileSync(
+        planted,
+        'import { readFileSync } from "node:fs";\nconst rows = readFileSync("tasks.jsonl", "utf8");\nconst e = JSON.parse(rows).evaluator;\n',
+      );
+      expect(codeProblems(planted)).toEqual(
+        expect.arrayContaining([expect.stringMatching(/names (tasks\.jsonl|evaluat)/i)]),
+      );
+      // Round-1 N1: the same read with the path and field name assembled from pieces.
+      const split = join(dir, "split.ts");
+      writeFileSync(
+        split,
+        'import { readFileSync } from "node:fs";\nconst p = ["tasks", "jsonl"].join(".");\nconst rows = readFileSync(p, "utf8");\nconst e = JSON.parse(rows)["eval" + "uator"];\n',
+      );
+      expect(codeProblems(split)).toEqual([expect.stringMatching(/reads readFileSync\(p\)/)]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+/**
+ * #1191 part A (lead ruling 1 on #1188, 2026-12-08): to place each task's document, Myco MAY
+ * read the task's upstream setup configuration, but ONLY the fields that say which file is
+ * opened and where: a setup step's `type`, a download step's `files[].path`, an open step's
+ * `path`, a launch step's `command` (the opening app). Never the evaluator, its getters,
+ * `expected` values, gold files, download URLs or anything else.
+ *
+ * The one reader of a task configuration is `setupFields` in
+ * scripts/build-osworld-setup-paths.ts. These tests pin that it touches exactly the allowed
+ * fields, that nothing else in that script reaches into a task file, that what it records
+ * holds only those fields, and that the runner-side capture reads no task configuration.
+ */
+describe("#1191: the setup-path reader reads only the allowed setup fields; the capture reads no task configuration", () => {
+  const SETUP_READER = join(ROOT, "scripts", "build-osworld-setup-paths.ts");
+  const SETUP_PATHS = join(ROOT, "src", "gate", "osworld-setup-paths.json");
+  const CAPTURE = join(ROOT, "src", "osworld-route", "myco_document_capture.py");
+  const TARGETS = join(ROOT, "src", "osworld-route", "myco_document_targets.py");
+  /** The setup fields the ruling allows, and the JavaScript members the reader uses on them. */
+  const ALLOWED_FIELDS = new Set(["config", "type", "parameters", "files", "path", "command"]);
+  const JS_MEMBERS = new Set(["isArray", "push", "every", "length"]);
+  /** Anything that points at grading or at a field outside the allowed ones. */
+  const FORBIDDEN_FIELD =
+    /evaluat|expected|getter|cloud_file|\bgold\b|result|\burl\b|instruction|postconfig|options|\bfuncs?\b|\bscore/i;
+  const stripJs = (code: string) =>
+    code.replace(/\/\*[\s\S]*?\*\//g, "").replace(/^\s*\/\/.*$/gm, "");
+
+  /** The body of `setupFields` (from its declaration to the closing brace at column 0). */
+  const readerBody = (source: string): string => {
+    const start = source.indexOf("export function setupFields(");
+    if (start < 0) return "";
+    const end = source.indexOf("\n}\n", start);
+    return stripJs(source.slice(start, end < 0 ? undefined : end + 2));
+  };
+
+  /**
+   * Legacy regex scanner from #1191/#1195 (kept in union with the AST scanner below so #1197 B5
+   * can never lose any pattern the regex scanner caught).
+   */
+  const legacyRegexProblems = (body: string): string[] => {
+    const out: string[] = [];
+    const strings = body.replace(/"(?:[^"\\]|\\.)*"/g, '""');
+    for (const m of strings.matchAll(/\.\s*([A-Za-z_$][\w$]*)/g)) {
+      const name = m[1] as string;
+      if (!ALLOWED_FIELDS.has(name) && !JS_MEMBERS.has(name)) out.push(`reads field ${name}`);
+    }
+    for (const m of body.matchAll(/\[\s*["'`]([^"'`]+)["'`]\s*\]/g))
+      if (!ALLOWED_FIELDS.has(m[1] as string)) out.push(`reads field ${m[1]}`);
+    for (const m of body.matchAll(/\[([^[\]]*)\]/g)) {
+      const inner = (m[1] as string).trim();
+      if (inner === "" || /^\d+$/.test(inner)) continue;
+      const literal = /^["'`]([^"'`]+)["'`]$/.exec(inner);
+      if (literal && ALLOWED_FIELDS.has(literal[1] as string)) continue;
+      if (!literal) out.push("reads a computed field");
+    }
+    if (/\b(const|let|var)\s*[{[]|\(\s*\{|,\s*\{\s*[\w$]+\s*:/.test(body))
+      out.push("reads by destructuring");
+    if (
+      /Object\.(keys|values|entries|getOwnProperty\w*)|JSON\.stringify|\.\.\.|Reflect\.|\bfor\s*\(\s*(const|let|var)\s+[\w$]+\s+in\b/.test(
+        body,
+      )
+    )
+      out.push("reads every field");
+    const calls = body.replace(/export function setupFields\(/, "");
+    for (const m of calls.matchAll(/([\w$.]+)\(([^()]*)\)/g))
+      if (
+        /\b(task|step|params|file|command)\b/.test(m[2] as string) &&
+        !["isObj", "guestPath", "Array.isArray"].includes(m[1] as string) &&
+        !/^(downloads|opened|launched)\.push$/.test(m[1] as string)
+      )
+        out.push(`hands task data to ${m[1]}`);
+    if (/=\s*\(?\s*(task|step|params|file|command)\b\s*(as\b[^;]*)?\)?\s*[;,\n]/.test(calls))
+      out.push("aliases task data");
+    if (/\bnew\s+Function\b|\bFunction\s*\(|\beval\s*\(/.test(body))
+      out.push("builds code at run time");
+    return out;
+  };
+
+  /**
+   * Problems in a setup reader's source (#1191, #1197 B5): union of the legacy regex check and
+   * a TypeScript compiler AST walk so neither expression wrappers (`leak(0, (task))`,
+   * `const q = true && task`, tagged templates, spaced calls, member aliases) nor array/object
+   * literal wrappers (`[task].every(leak)`, `[task][0]`, `({ every: leak, config: task }).every()`)
+   * can bypass the check.
+   */
+  const TASK_VARS = new Set(["task", "step", "params", "file", "command"]);
+  const LOCAL_VARS = new Set(["downloads", "opened", "launched"]);
+  const ALLOWED_TASK_CALLS = new Set(["isObj", "Array.isArray"]);
+  const ALLOWED_RESULT_CALLS = new Set([
+    "isObj",
+    "guestPath",
+    "Array.isArray",
+    "downloads.push",
+    "opened.push",
+    "launched.push",
+  ]);
+  const ALL_FIELD_OBJECTS = new Set(["Object", "Reflect", "JSON"]);
+
+  const referencesTaskVar = (node: ts.Node): boolean => {
+    let found = false;
+    const scan = (n: ts.Node) => {
+      if (found) return;
+      if (ts.isIdentifier(n) && TASK_VARS.has(n.text)) {
+        const p = n.parent;
+        if (
+          !(ts.isPropertyAccessExpression(p) && p.name === n) &&
+          !(ts.isPropertyAssignment(p) && p.name === n)
+        ) {
+          found = true;
+          return;
+        }
+      }
+      ts.forEachChild(n, scan);
+    };
+    scan(node);
+    return found;
+  };
+
+  const setupReaderProblems = (source: string): string[] => {
+    const out = new Set<string>();
+    const body = readerBody(source);
+    if (body === "") return ["no setupFields reader"];
+    for (const p of legacyRegexProblems(body)) out.add(p);
+    const sf = ts.createSourceFile("setup.ts", source, ts.ScriptTarget.Latest, true);
+    let fn: ts.FunctionDeclaration | undefined;
+    for (const stmt of sf.statements) {
+      if (ts.isFunctionDeclaration(stmt) && stmt.name?.text === "setupFields") {
+        fn = stmt;
+        break;
+      }
+    }
+    if (!fn?.body) return ["no setupFields reader"];
+    for (const param of fn.parameters) {
+      if (ts.isObjectBindingPattern(param.name) || ts.isArrayBindingPattern(param.name))
+        out.add("reads by destructuring");
+    }
+    const visit = (node: ts.Node) => {
+      if (ts.isObjectBindingPattern(node) || ts.isArrayBindingPattern(node)) {
+        out.add("reads by destructuring");
+      } else if (ts.isForInStatement(node)) {
+        out.add("reads every field");
+      } else if (ts.isSpreadElement(node) || ts.isSpreadAssignment(node)) {
+        out.add("reads every field");
+      } else if (ts.isPropertyAccessExpression(node)) {
+        const obj = node.expression.getText(sf);
+        const prop = node.name.text;
+        if (ALL_FIELD_OBJECTS.has(obj)) out.add("reads every field");
+        else if (!ALLOWED_FIELDS.has(prop) && !JS_MEMBERS.has(prop)) out.add(`reads field ${prop}`);
+      } else if (ts.isElementAccessExpression(node)) {
+        const arg = node.argumentExpression;
+        if (ts.isStringLiteral(arg) || ts.isNoSubstitutionTemplateLiteral(arg)) {
+          if (!ALLOWED_FIELDS.has(arg.text)) out.add(`reads field ${arg.text}`);
+        } else if (!ts.isNumericLiteral(arg)) {
+          out.add("reads a computed field");
+        }
+      } else if (
+        ts.isNewExpression(node) &&
+        ts.isIdentifier(node.expression) &&
+        node.expression.text === "Function"
+      ) {
+        out.add("builds code at run time");
+      } else if (ts.isCallExpression(node)) {
+        const callee = node.expression.getText(sf);
+        if (
+          callee === "Function" ||
+          callee === "eval" ||
+          node.expression.kind === ts.SyntaxKind.ImportKeyword
+        ) {
+          out.add("builds code at run time");
+        } else if (
+          !ALLOWED_RESULT_CALLS.has(callee) &&
+          node.arguments.some((a) => referencesTaskVar(a))
+        ) {
+          out.add(`hands task data to ${callee}`);
+        } else if (
+          ts.isPropertyAccessExpression(node.expression) &&
+          node.expression.name.text === "every" &&
+          !(
+            ts.isIdentifier(node.expression.expression) &&
+            node.expression.expression.text === "command" &&
+            node.arguments.length === 1 &&
+            ts.isArrowFunction(node.arguments[0] as ts.Expression) &&
+            !(node.arguments[0] as ts.ArrowFunction).body.getText(sf).includes("(")
+          ) &&
+          referencesTaskVar(node.expression.expression)
+        ) {
+          out.add(`hands task data to ${callee}`);
+        }
+      } else if (ts.isTaggedTemplateExpression(node) && referencesTaskVar(node.template)) {
+        out.add(`hands task data to ${node.tag.getText(sf)}`);
+      } else if (ts.isVariableDeclaration(node) && node.initializer) {
+        if (
+          ts.isIdentifier(node.name) &&
+          !TASK_VARS.has(node.name.text) &&
+          !LOCAL_VARS.has(node.name.text) &&
+          referencesTaskVar(node.initializer)
+        ) {
+          out.add("aliases task data");
+        }
+      } else if (
+        ts.isForOfStatement(node) &&
+        ts.isVariableDeclarationList(node.initializer) &&
+        referencesTaskVar(node.expression)
+      ) {
+        for (const decl of node.initializer.declarations) {
+          if (ts.isIdentifier(decl.name) && !TASK_VARS.has(decl.name.text))
+            out.add("aliases task data");
+        }
+      } else if (
+        ts.isBinaryExpression(node) &&
+        node.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
+        referencesTaskVar(node.right)
+      ) {
+        out.add("aliases task data");
+      } else if (ts.isIdentifier(node) && node.text === "arguments") {
+        const p = node.parent;
+        if (
+          !(ts.isPropertyAccessExpression(p) && p.name === node) &&
+          !(ts.isPropertyAssignment(p) && p.name === node)
+        )
+          out.add("aliases task data");
+      } else if (ts.isIdentifier(node) && TASK_VARS.has(node.text)) {
+        const p = node.parent;
+        const isDeclOrKey =
+          (ts.isVariableDeclaration(p) && p.name === node) ||
+          (ts.isParameter(p) && p.name === node) ||
+          (ts.isPropertyAccessExpression(p) && p.name === node) ||
+          (ts.isPropertyAssignment(p) && p.name === node);
+        if (!isDeclOrKey) {
+          const isMemberBase = ts.isPropertyAccessExpression(p) && p.expression === node;
+          const isAllowedCallArg =
+            ts.isCallExpression(p) &&
+            p.arguments.includes(node) &&
+            ALLOWED_TASK_CALLS.has(p.expression.getText(sf));
+          const isLaunchedPushArg =
+            node.text === "command" &&
+            ts.isAsExpression(p) &&
+            ts.isCallExpression(p.parent) &&
+            p.parent.expression.getText(sf) === "launched.push";
+          if (!isMemberBase && !isAllowedCallArg && !isLaunchedPushArg) {
+            if (
+              ts.isArrayLiteralExpression(p) ||
+              ts.isObjectLiteralExpression(p) ||
+              ts.isPropertyAssignment(p)
+            ) {
+              out.add("aliases task data");
+            } else {
+              // Walk up to see whether a disallowed call/tagged-template/var-decl/direct cast-member already handled it.
+              let cur: ts.Node = p;
+              let handled = false;
+              while (cur && cur !== fn?.body) {
+                if (ts.isArrayLiteralExpression(cur) || ts.isObjectLiteralExpression(cur)) break;
+                if (
+                  (ts.isCallExpression(cur) &&
+                    !ALLOWED_RESULT_CALLS.has(cur.expression.getText(sf))) ||
+                  ts.isTaggedTemplateExpression(cur) ||
+                  (ts.isVariableDeclaration(cur) &&
+                    ts.isIdentifier(cur.name) &&
+                    !TASK_VARS.has(cur.name.text) &&
+                    !LOCAL_VARS.has(cur.name.text)) ||
+                  ts.isPropertyAccessExpression(cur) ||
+                  ts.isElementAccessExpression(cur) ||
+                  ts.isForInStatement(cur)
+                ) {
+                  handled = true;
+                  break;
+                }
+                cur = cur.parent;
+              }
+              if (!handled) out.add("aliases task data");
+            }
+          }
+        }
+      }
+      ts.forEachChild(node, visit);
+    };
+    visit(fn.body);
+    const hit = body.match(FORBIDDEN_FIELD);
+    if (hit) out.add(`names ${hit[0]}`);
+    // Outside the reader: a task file is parsed only straight into it.
+    const rest = stripJs(source).replace(body, "");
+    const parses = [...rest.matchAll(/JSON\.parse\(/g)].length;
+    if (!/setupFields\(JSON\.parse\(/.test(rest) || parses !== 2)
+      out.add("parses a task file outside setupFields");
+    // The upstream folder the task files sit in is the one name it may spell.
+    const restHit = rest
+      .replace(/"evaluation_examples", "examples"/g, "")
+      .replace(/import\.meta\.url/g, "")
+      .match(FORBIDDEN_FIELD);
+    if (restHit) out.add(`script names ${restHit[0]}`);
+    return [...out];
+  };
+
+  it("setupFields touches only the setup fields type, files[].path, path and command", () => {
+    expect(setupReaderProblems(readFileSync(SETUP_READER, "utf8"))).toEqual([]);
+  });
+
+  it("#1191 mutant: a setup reader that reads an evaluator field, an expected value or a download URL is caught", () => {
+    const source = readFileSync(SETUP_READER, "utf8");
+    const anchor = "  const downloads: string[] = [];";
+    expect(source).toContain(anchor);
+    const plant = (line: string) => source.replace(anchor, `${line}\n${anchor}`);
+    // The evaluator field, as a property and as a computed key assembled from pieces.
+    expect(
+      setupReaderProblems(plant("  const e = (task as { evaluator?: unknown }).evaluator;")),
+    ).toEqual(expect.arrayContaining(["reads field evaluator"]));
+    expect(setupReaderProblems(plant('  const k = "eval" + "uator"; const e = task[k];'))).toEqual(
+      expect.arrayContaining(["reads a computed field"]),
+    );
+    // Round 2 (the round-1 verifier's unreported variants), each one reported.
+    const t = "(task as Record<string, unknown>)";
+    const variants: [string, string][] = [
+      [`  const e = ${t}["eval" + "uator"];`, "reads a computed field"],
+      [`  const e = ${t}[\`eval\${"uator"}\`];`, "reads a computed field"],
+      [`  const u = ${t}["u" + "rl"];`, "reads a computed field"],
+      [
+        '  const { ["eval" + "uator"]: e } = task as Record<string, unknown>;',
+        "reads by destructuring",
+      ],
+      ["  const { related_apps: e } = task as Record<string, unknown>;", "reads by destructuring"],
+      ['  const e = Reflect.get(task as object, "evaluator");', "reads every field"],
+      ["  for (const k in task as object) void k;", "reads every field"],
+      ["  leak(task);", "hands task data to leak"],
+      // Round 3: the round-2 verifier's three unreported variants.
+      ["  leak(0, task);", "hands task data to leak"],
+      ["  const q = task; void q;", "aliases task data"],
+      [
+        '  const e = new Function("t", "return t." + "eva" + "luator")(task);',
+        "builds code at run time",
+      ],
+    ];
+    for (const [line, problem] of variants)
+      expect(setupReaderProblems(plant(line)), line).toEqual(expect.arrayContaining([problem]));
+    expect(
+      setupReaderProblems(plant('  const x = (task as Record<string, unknown>)["expected"];')),
+    ).toEqual(expect.arrayContaining(["reads field expected"]));
+    // A download step's URL is not a field that says where the file is opened.
+    expect(
+      setupReaderProblems(
+        source.replace(
+          "downloads.push(guestPath(file.path));",
+          "downloads.push(String(file.url));",
+        ),
+      ),
+    ).toEqual(expect.arrayContaining(["reads field url"]));
+    // Reading the whole configuration (every key) is refused too.
+    expect(setupReaderProblems(plant("  const all = Object.keys(task);"))).toEqual(
+      expect.arrayContaining(["reads every field"]),
+    );
+    // A second parse of the task file outside the reader.
+    expect(
+      setupReaderProblems(
+        source.replace(
+          "const raw = readFileSync(found[0] as string);",
+          "const raw = readFileSync(found[0] as string);\n    const t = JSON.parse(raw.toString());",
+        ),
+      ),
+    ).toEqual(expect.arrayContaining(["parses a task file outside setupFields"]));
+  });
+
+  it("#1197: independence scanner catches leak(0, (task)), const q = true && task, and other expression/call variants", () => {
+    const source = readFileSync(SETUP_READER, "utf8");
+    const anchor = "  const downloads: string[] = [];";
+    const stepAnchor = "    const params = step.parameters;";
+    expect(source).toContain(anchor);
+    expect(source).toContain(stepAnchor);
+    const plant = (line: string) => source.replace(anchor, `${line}\n${anchor}`);
+    const plantInLoop = (line: string) => source.replace(stepAnchor, `${stepAnchor}\n${line}`);
+    const variants: [string, string][] = [
+      ["  leak(0, (task));", "hands task data to leak"],
+      ["  const q = true && task; void q;", "aliases task data"],
+      ["  const q = task ?? null; void q;", "aliases task data"],
+      ["  leak (task);", "hands task data to leak"],
+      [["  leak`$", "{task}`;"].join(""), "hands task data to leak"],
+      ["  leak(f(0), task);", "hands task data to leak"],
+    ];
+    for (const [line, problem] of variants)
+      expect(setupReaderProblems(plant(line)), line).toEqual(expect.arrayContaining([problem]));
+    expect(
+      setupReaderProblems(plantInLoop("    const q = step.parameters; void q;")),
+      "alias of allowed member",
+    ).toEqual(expect.arrayContaining(["aliases task data"]));
+  });
+
+  it("#1197 B5: union scanner retains all five legacy regex patterns plus iterator/every/arguments leaks", () => {
+    const source = readFileSync(SETUP_READER, "utf8");
+    const anchor = "  const downloads: string[] = [];";
+    expect(source).toContain(anchor);
+    const plant = (line: string) => source.replace(anchor, `${line}\n${anchor}`);
+    const b5Cases: [string, string][] = [
+      ["  [task].every(leak);", "[task].every(leak)"],
+      ["  [task].every((t) => leak(t));", "[task].every((t) => leak(t))"],
+      ["  [task][0];", "[task][0]"],
+      [
+        "  isObj(task) && [task][0].config.every(leak);",
+        "isObj(task) && [task][0].config.every(leak)",
+      ],
+      ["  ({ every: leak, config: task }).every();", "({ every: leak, config: task }).every()"],
+      ["  for (const s of task.config) leak(s);", "for-of alias on task.config"],
+      ["  task.config.every(leak);", "task.config.every(leak)"],
+      ["  leak(arguments[0]);", "leak(arguments[0])"],
+    ];
+    for (const [line, label] of b5Cases) {
+      expect(setupReaderProblems(plant(line)).length, label).toBeGreaterThan(0);
+    }
+  });
+
+  it("the recorded setup paths hold only the allowed fields, for every gate task, at the pinned task files", () => {
+    const recorded = JSON.parse(readFileSync(SETUP_PATHS, "utf8")) as {
+      osworldCommit: string;
+      serverCwd: string;
+      tasks: Record<string, Record<string, unknown>>;
+    };
+    expect(Object.keys(recorded).sort()).toEqual(["osworldCommit", "serverCwd", "tasks"]);
+    const pinned = new Map<string, string>();
+    for (const line of readFileSync(
+      join(ROOT, "benchmark", "upstream", "osworld-office-v1", "tasks.jsonl"),
+      "utf8",
+    ).split("\n")) {
+      if (line.trim() === "") continue;
+      const row = JSON.parse(line) as { taskId: string; taskFileSha256: string };
+      pinned.set(row.taskId, row.taskFileSha256);
+    }
+    const gateIds = (
+      JSON.parse(readFileSync(join(ROOT, "src", "gate", "osworld-tasks.json"), "utf8")) as {
+        tasks: { id: string; stateFile: string }[];
+      }
+    ).tasks
+      .filter((t) => t.stateFile.startsWith("osworld/"))
+      .map((t) => t.id);
+    expect(Object.keys(recorded.tasks).sort()).toEqual([...gateIds].sort());
+    for (const [id, t] of Object.entries(recorded.tasks)) {
+      expect(Object.keys(t).sort(), id).toEqual(["downloads", "launch", "open", "taskFileSha256"]);
+      // Recorded from the very task file the imported task set pins.
+      expect(t.taskFileSha256, id).toBe(pinned.get(id));
+      for (const p of [
+        ...(t.downloads as string[]),
+        ...(t.open === null ? [] : [t.open as string]),
+      ])
+        expect(p, id).toMatch(/^\/home\/user\/[^/]/);
+      expect(JSON.stringify(t), id).not.toMatch(/https?:|evaluat|expected|cache/i);
+    }
+  });
+
+  it("the capture reads no task configuration: standard library and its generated target table only", () => {
+    const code = readFileSync(CAPTURE, "utf8");
+    const imports = [
+      ...code.matchAll(/^\s*(?:from\s+([\w.]+)\s+import|import\s+([\w., ]+))/gm),
+    ].map((m) => (m[1] ?? m[2]) as string);
+    expect(imports.flatMap((i) => i.split(",").map((s) => s.trim()))).toEqual(
+      expect.arrayContaining(["myco_document_targets"]),
+    );
+    for (const i of imports.flatMap((x) => x.split(",").map((s) => s.trim())))
+      expect(["hashlib", "json", "os", "re", "myco_document_targets"], i).toContain(i);
+    const body = code.replace(/"""[\s\S]*?"""/g, "").replace(/#.*$/gm, "");
+    expect(body).not.toMatch(
+      /desktop_env|evaluat|expected|getter|cloud_file|\bgold\b|result\.txt|task_config|example\[/i,
+    );
+    // The table it reads: guest paths under the user's home, "PROFILE", or None. Nothing else.
+    const table = readFileSync(TARGETS, "utf8").replace(/"""[\s\S]*?"""/, "");
+    for (const m of table.matchAll(/^\s+"([^"]+)": \((.*)\),$/gm)) {
+      expect(m[1], "task id").toMatch(/^[0-9a-f-]{36}$/);
+      expect(m[2], m[1]).toMatch(
+        /^("\/home\/user\/[^"]+"|"PROFILE"), ("\/home\/user\/[^"]+"|None)$/,
+      );
     }
   });
 });

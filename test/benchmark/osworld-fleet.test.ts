@@ -9,6 +9,10 @@
  *    bus started before any LibreOffice, pyatspi) and OSWorld's action interface (PyAutoGUI and
  *    python3-xlib at upstream's pinned versions, hash-pinned), and runs OSWorld's own controller
  *    server at the pin, byte-verified and unmodified;
+ *  - #1090: the image ships ~/.Xauthority empty and owned by user; start.sh writes a fresh cookie
+ *    per container and starts Xvfb with it (still -nolisten tcp), XAUTHORITY names that one file
+ *    everywhere, and XDG_SESSION_TYPE=x11 lets pyscreeze take the controller's screenshots
+ *    (test/benchmark/osworld-fleet-image.test.ts shows the built image answering);
  *  - the provider refuses a desktop whose accessibility tree, pyautogui/python-xlib or
  *    screenshot is missing (a stand-in controller per failure), and a desktop is used only when
  *    all three answer; it refuses an image not pinned by digest and never downloads;
@@ -26,12 +30,23 @@ import type { UpstreamTask } from "../../src/benchmark/upstream/import.ts";
 import { sha256Hex } from "../../src/benchmark/upstream/import.ts";
 import {
   assessParity,
+  PARITY_RECORDING_UPDATE,
   type ParityRecord,
   type ParitySample,
   paritySampleProblems,
 } from "../../src/benchmark/upstream/parity.ts";
-import { MYCO_FLEET, OSWORLD_HARNESS, OSWORLD_PIN } from "../../src/benchmark/upstream/pins.ts";
-import { preregSha256 } from "../../src/benchmark/upstream/prereg.ts";
+import {
+  MYCO_FLEET,
+  OSWORLD_HARNESS,
+  OSWORLD_HF_ASSETS,
+  OSWORLD_PIN,
+} from "../../src/benchmark/upstream/pins.ts";
+import {
+  PARITY_REFERENCE_MODES,
+  parityReferenceMode,
+  preregSha256,
+  R1_CURRENT_PREREG,
+} from "../../src/benchmark/upstream/prereg.ts";
 import { OSWORLD_EVALUATE_GRADER } from "../../src/benchmark/upstream/r1-grade.ts";
 
 const ROOT = resolve(import.meta.dirname, "..", "..");
@@ -54,6 +69,17 @@ const commandLine = (command: string) =>
   START.split("\n").findIndex((l) => l.trim().startsWith(command));
 const REQS = read("src/benchmark/upstream/fleet/requirements-fleet.txt");
 const OSW = process.env.MYCO_UPSTREAM_OSWORLD ?? "";
+/** The reference hypervisor mode the current pre-registration registers (B1, round 2). */
+const CURRENT_PREREG = JSON.parse(read(R1_CURRENT_PREREG));
+const REGISTERED_MODE = parityReferenceMode(CURRENT_PREREG);
+/** v3 registers UTM; assessments under it are what a UTM reference run would give. */
+const V3_PREREG = JSON.parse(read("docs/benchmark/upstream/r1-public-prereg-v3.json"));
+/** What the harness stamps into a QEMU-mode reference record. */
+const QEMU_HV = {
+  mode: "qemu",
+  qemuVersion: "QEMU emulator version 11.1.3",
+  imageDescriptorSha256: "d".repeat(64),
+};
 const REQUIRED = process.env.MYCO_UPSTREAM_REQUIRED === "1";
 const hasPython = spawnSync("python3", ["--version"]).status === 0;
 const work = mkdtempSync(join(tmpdir(), "myco-fleet-"));
@@ -179,12 +205,75 @@ describe("fleet image definition: the a11y stack and OSWorld's action interface 
     expect(spawnSync("sh", ["-n", join(FLEET, "start.sh")]).status).toBe(0);
   });
 
+  it("#1090: Xvfb runs with this container's own cookie in ~/.Xauthority (XAUTHORITY for every client), and the session says x11 for pyscreeze", () => {
+    // The image ships the file empty, owned by user, private; it never holds a cookie.
+    expect(APT.has("xauth")).toBe(true);
+    expect(DOCKERFILE).toMatch(
+      /^\s+&& install -o user -g user -m 0600 \/dev\/null \/home\/user\/\.Xauthority$/m,
+    );
+    expect(DOCKERFILE).not.toMatch(/mcookie|xauth\s+(-\S+\s+)*add|MIT-MAGIC-COOKIE/);
+    expect(DOCKERFILE).toMatch(/^\s+XAUTHORITY=\/home\/user\/\.Xauthority \\$/m);
+    expect(DOCKERFILE.match(/XAUTHORITY=/g)).toHaveLength(1);
+    expect(DOCKERFILE).toMatch(/^\s+XDG_SESSION_TYPE=x11 \\$/m);
+    expect(DOCKERFILE.match(/XDG_SESSION_TYPE=/g)).toHaveLength(1);
+    // start.sh: the same path, a fresh cookie per container, then Xvfb with that file, all
+    // before the controller; nothing points XAUTHORITY elsewhere later.
+    const order = [
+      "export XAUTHORITY=/home/user/.Xauthority",
+      'xauth -q -f "$XAUTHORITY" add :0 MIT-MAGIC-COOKIE-1 "$(mcookie)"',
+      "Xvfb :0 -screen 0 1920x1080x24",
+      "exec /usr/bin/python /home/user/server/main.py",
+    ].map(commandLine);
+    expect(order.every((p) => p >= 0)).toBe(true);
+    expect([...order].sort((a, b) => a - b)).toEqual(order);
+    expect(START.match(/XAUTHORITY=/g)).toHaveLength(1);
+    const xvfb = START.split("\n")[order[2] ?? -1] ?? "";
+    expect(xvfb).toContain(' -auth "$XAUTHORITY" ');
+    // The X server stays off the network, as before.
+    expect(xvfb).toContain(" -nolisten tcp ");
+    const sessionType = commandLine("export XDG_SESSION_TYPE=x11");
+    expect(sessionType).toBeGreaterThanOrEqual(0);
+    expect(sessionType).toBeLessThan(order[3] ?? -1);
+    expect(START.match(/XDG_SESSION_TYPE=/g)).toHaveLength(1);
+  });
+
   it("saves Office formats on a bare Ctrl+S (OSWorld's postconfigs do) and never fetches OSWorld's VM image", () => {
     expect(read("src/benchmark/upstream/fleet/registrymodifications.xcu")).toMatch(
       /<prop oor:name="WarnAlienFormat" oor:op="fuse"><value>false<\/value><\/prop>/,
     );
     expect(DOCKERFILE).not.toMatch(/huggingface|\.qcow2|\.vmdk|Ubuntu-arm|happysixd/i);
     expect(DOCKERFILE).toMatch(/^EXPOSE 5000$/m);
+  });
+
+  it("#1172: open_file's xdg-open is installed and opens each office format in its LibreOffice app", () => {
+    // OSWorld's server runs `xdg-open <path>`; with no desktop session xdg-mime types the file
+    // with `mimetype` (libfile-mimeinfo-perl; `file` types python-docx/python-pptx output as
+    // application/octet-stream) and reads the default app from /etc/xdg/mimeapps.list.
+    for (const pkg of ["xdg-utils", "libfile-mimeinfo-perl"]) expect(APT.has(pkg), pkg).toBe(true);
+    const stage = DOCKERFILE.slice(DOCKERFILE.lastIndexOf("\nFROM "));
+    const run = stage.match(/^RUN printf '%s\\n' '\[Default Applications\]'([\s\S]*?)\n(?!\s)/m);
+    expect(run, "the RUN that writes the MIME defaults").not.toBeNull();
+    const body = run?.[1] ?? "";
+    expect(body.trimEnd().endsWith("> /etc/xdg/mimeapps.list")).toBe(true);
+    const entries = Object.fromEntries(
+      [...body.matchAll(/'([a-z0-9.+-]+\/[a-z0-9.+-]+)=([a-z0-9-]+\.desktop)'/g)].map((m) => [
+        m[1],
+        m[2],
+      ]),
+    );
+    expect(entries).toEqual({
+      "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet":
+        "libreoffice-calc.desktop",
+      "application/vnd.oasis.opendocument.spreadsheet": "libreoffice-calc.desktop",
+      "application/vnd.openxmlformats-officedocument.wordprocessingml.document":
+        "libreoffice-writer.desktop",
+      "application/vnd.oasis.opendocument.text": "libreoffice-writer.desktop",
+      "application/vnd.openxmlformats-officedocument.presentationml.presentation":
+        "libreoffice-impress.desktop",
+      "application/vnd.oasis.opendocument.presentation": "libreoffice-impress.desktop",
+    });
+    // Written before the image drops to the guest user (root owns /etc/xdg).
+    expect(stage.indexOf("> /etc/xdg/mimeapps.list")).toBeLessThan(stage.indexOf("\nUSER user"));
   });
 });
 
@@ -268,6 +357,57 @@ describe.runIf(hasPython)(
       expect(report.constants.provider).toBe(MYCO_FLEET.provider);
     });
 
+    it("#759: records, per desktop, the image digest the container runtime reports (not the configured reference) in the run's desktop ledger, bound to the run stamp", () => {
+      const l = report.ledger as {
+        first: Start & { imageDigest: string };
+        second: Start & { imageDigest: string };
+        refusedDesktop: Start;
+        entries: { schema: string; container: string; imageDigest: string; runStamp: string }[];
+        noRuntimeDigest: Start;
+        noRuntimeDigestEntries: unknown;
+        unwritable: Start;
+        unset: Start & { imageDigest: string };
+        runtimeDigest: string;
+        stampSha: string;
+      };
+      // The runtime's image ID differs from the reference's digest (a...a): it is what is kept.
+      expect(l.runtimeDigest).not.toBe(`sha256:${"a".repeat(64)}`);
+      expect(l.first.error).toBeNull();
+      expect(l.first.imageDigest).toBe(l.runtimeDigest);
+      const name = (s: Start) =>
+        (s.docker[0] as string[])[(s.docker[0] as string[]).indexOf("--name") + 1];
+      expect(l.first.docker[1]).toEqual(["inspect", "--format", "{{.Image}}", name(l.first)]);
+      expect(l.entries).toEqual(
+        [l.first, l.second, l.refusedDesktop].map((s) => ({
+          schema: "myco.fleet.desktop/1",
+          container: name(s),
+          imageDigest: l.runtimeDigest,
+          runStamp: l.stampSha,
+        })),
+      );
+      expect(l.refusedDesktop.error).toBe("A11Y_TREE_UNAVAILABLE");
+      // No runtime digest: the desktop is refused, removed, never recorded or used.
+      expect(l.noRuntimeDigest).toMatchObject({ error: "IMAGE_DIGEST_UNAVAILABLE", ip: null });
+      expect(l.noRuntimeDigest.docker.at(-1)).toEqual(["rm", "-f", name(l.noRuntimeDigest)]);
+      expect(l.noRuntimeDigestEntries).toBeNull();
+      // A malformed runtime answer (not `sha256:` and 64 lower-case hex) is refused the same way.
+      const malformed = (report.ledger as { malformedRuntimeDigest: Record<string, Start> })
+        .malformedRuntimeDigest;
+      expect(Object.keys(malformed)).toHaveLength(5);
+      for (const [bad, s] of Object.entries(malformed)) {
+        expect(s, bad).toMatchObject({ error: "IMAGE_DIGEST_UNAVAILABLE", ip: null });
+        expect(s.docker.at(-1), bad).toEqual(["rm", "-f", name(s)]);
+      }
+      expect(
+        (report.ledger as { malformedRuntimeDigestEntries: unknown }).malformedRuntimeDigestEntries,
+      ).toBeNull();
+      // A ledger the launcher named but that cannot be written refuses the desktop.
+      expect(l.unwritable).toMatchObject({ error: "DESKTOP_LEDGER_UNWRITABLE", ip: null });
+      expect(l.unwritable.docker.at(-1)?.slice(0, 2)).toEqual(["rm", "-f"]);
+      // Outside a launched trial (no ledger named) the desktop still records its digest.
+      expect(l.unset).toMatchObject({ error: null, imageDigest: l.runtimeDigest });
+    });
+
     it("refuses and removes a desktop whose a11y tree or pyautogui/python-xlib is missing; never uses it", () => {
       for (const [mode, code] of [
         ["noA11y", "A11Y_TREE_UNAVAILABLE"],
@@ -313,6 +453,178 @@ describe.runIf(hasPython)(
       expect(report.utm.noA11y).toBe("A11Y_TREE_UNAVAILABLE");
       expect(report.utm.noA11yCalls.at(-1)).toEqual(["stop", "OSWorld Ubuntu arm"]);
       expect(report.constants.ref).toBe(MYCO_FLEET.referenceProvider);
+      // The hypervisor switch set to "utm" is the same UTM path; an unknown value is refused.
+      // Neither UTM start is refused (no QEMU-only settle wait on this path; round 3).
+      expect(report.utm.startError).toBeNull();
+      expect(report.utm.explicitStartError).toBeNull();
+      expect(report.utm.explicitCalls).toEqual(report.utm.calls);
+      expect(report.utm.badHypervisor).toBe("REFERENCE_HYPERVISOR_INVALID");
+    });
+
+    describe("the reference provider's plain QEMU mode (lead ruling 2026-12-06 17:10Z)", () => {
+      const q = report.qemu;
+      const P = q.paths as { image: string; bin: string; firmware: string; run: string };
+      const disposable = `${P.run}/disposable`;
+
+      it("launches exactly this QEMU: HVF, 4096 MiB, 2 vCPU, a disposable (snapshot=on) disk, hostfwd on 127.0.0.1 only, no display", () => {
+        expect(q.start.error).toBeNull();
+        expect(q.start.launches).toHaveLength(1);
+        const port = q.ip.split(":")[1];
+        expect(q.start.launches[0].argv).toEqual([
+          P.bin,
+          ...["-name", "myco-parity-reference"],
+          ...["-accel", "hvf"],
+          ...["-machine", "virt"],
+          ...["-cpu", "host"],
+          ...["-smp", "2"],
+          ...["-m", "4096"],
+          ...["-drive", `if=pflash,format=raw,readonly=on,file=${P.firmware}`],
+          ...["-drive", `if=pflash,format=raw,file=${disposable}/efi-vars.fd`],
+          ...["-drive", `if=none,id=disk0,format=vmdk,snapshot=on,file=${P.image}`],
+          ...["-device", "nvme,serial=myco-ref,drive=disk0"],
+          ...[
+            "-netdev",
+            `user,id=net0,hostfwd=tcp:127.0.0.1:${port}-:5000,hostfwd=tcp:127.0.0.1:19222-:9222,hostfwd=tcp:127.0.0.1:18006-:8006,hostfwd=tcp:127.0.0.1:18080-:8080`,
+          ],
+          ...["-device", "e1000e,netdev=net0,mac=00:0c:29:3f:19:95"],
+          ...["-device", "virtio-gpu-pci,xres=1920,yres=1080"],
+          ...["-device", "qemu-xhci"],
+          ...["-device", "usb-kbd"],
+          ...["-device", "usb-tablet"],
+          ...["-display", "none"],
+          ...["-monitor", "none"],
+          ...["-serial", `file:${P.run}/serial.log`],
+          "-daemonize",
+          ...["-pidfile", `${disposable}/qemu.pid`],
+        ]);
+        // The overlay QEMU makes for snapshot=on goes to TMPDIR: the disposable folder.
+        expect(q.start.launches[0].tmpdir).toBe(`${disposable}/`);
+        expect(q.start.pidfileAfterStart).toBe(true);
+        expect(q.start.overlayAfterStart).toBe(true);
+        // Named checks, so a weakened argv fails on the property, not only on the list.
+        const argv = (q.start.launches[0].argv as string[]).join(" ");
+        expect(argv).toMatch(/format=vmdk,snapshot=on,file=/);
+        expect(argv).not.toMatch(/0\.0\.0\.0|hostfwd=tcp::|hostfwd=tcp:(?!127\.0\.0\.1:)/);
+        expect(argv).not.toMatch(/-display (?!none)|-vnc|-spice|cocoa/);
+      });
+
+      it("waits for desktop_ready before returning, and returns the 127.0.0.1 endpoint", () => {
+        expect(q.start.probed).toContainEqual(["GET", "/screenshot"]);
+        expect(q.start.probed).toContainEqual(["GET", "/accessibility"]);
+        expect(q.start.probed).toContainEqual(["POST", "/execute"]);
+        expect(q.ip).toMatch(/^127\.0\.0\.1:\d+:19222:18006:18080$/);
+        expect(q.vmPath).toBe(P.image);
+        expect(q.vmPathMissing).toBe("REFERENCE_IMAGE_MISSING");
+      });
+
+      it("refuses a guest without the accessibility tree, then stops it and discards the overlay", () => {
+        expect(q.noA11y).toEqual({
+          error: "A11Y_TREE_UNAVAILABLE",
+          kills: [[4242, 15]],
+          launches: 1,
+          disposableLeft: false,
+        });
+      });
+
+      it("revert and stop signal only the pidfile's QEMU and delete the overlay folder", () => {
+        expect(q.revert).toEqual({
+          kills: [[4242, 15]],
+          disposableLeft: false,
+          overlayLeft: false,
+        });
+        expect(q.stop).toEqual({
+          error: null,
+          kills: [[4242, 15]],
+          disposableLeft: false,
+          serialLogDir: true,
+        });
+        // Only the exact command line is signalled: not the pidfile's reused pid (777), not a
+        // lookalike with the name and "qemu-system" (778), another pidfile (779), another binary
+        // (780) or another name (781). The overlay folder still goes.
+        expect(q.stopForeign).toEqual({
+          error: null,
+          kills: [[4242, 15]],
+          left: [777, 778, 779, 780, 781],
+          disposableLeft: false,
+        });
+        // Round-3 verifier N3: the exact line with one more argument after the pidfile (790),
+        // and the exact line on pid 1, are never signalled.
+        expect(q.stopEdges).toEqual({ error: null, kills: [[4242, 15]], left: [1, 790] });
+        // A QEMU that ignores SIGTERM gets SIGKILL after the stop wait.
+        expect(q.stopStubborn).toEqual({
+          error: null,
+          kills: [
+            [4242, 15],
+            [4242, 9],
+          ],
+          left: [],
+        });
+      });
+
+      it("leaves no orphan when a start fails after QEMU forked but before its pidfile exists (N4)", () => {
+        expect(q.orphan).toEqual({
+          error: "QEMU_START_FAILED",
+          kills: [[4242, 15]],
+          left: [],
+          disposableLeft: false,
+        });
+      });
+
+      it("B2: waits past desktop_ready until the session has drawn (gnome-shell in the tree, a non-flat screenshot, 3 polls in a row), else refuses DESKTOP_NOT_SETTLED and stops", () => {
+        // The recorded mid-boot guest passes desktop_ready ...
+        expect(q.booting.readyProbe).toEqual([]);
+        // ... but the provider keeps polling (5 settle sleeps of 2 s in a 10 s limit), then refuses.
+        expect(q.booting).toMatchObject({
+          error: "DESKTOP_NOT_SETTLED",
+          kills: [[4242, 15]],
+          screenshots: 7,
+          disposableLeft: false,
+        });
+        expect(q.booting.settleSleeps).toEqual([2, 2, 2, 2, 2]);
+        const refused = { error: "DESKTOP_NOT_SETTLED", screenshots: 7, kills: [[4242, 15]] };
+        expect(q.settle.blackWithShell).toEqual(refused);
+        expect(q.settle.drawnNoShell).toEqual(refused);
+        expect(q.settle.settlesLater).toEqual({ error: null, screenshots: 8, kills: [] });
+        expect(q.settle.flicker).toEqual({ error: null, screenshots: 7, kills: [] });
+        expect(q.settle.readyAtOnce).toEqual({ error: null, screenshots: 4, kills: [] });
+      });
+
+      it("B2 threshold: a screenshot under 65,536 bytes is a flat or partial frame and never settles; 65,536 bytes does", () => {
+        const refused = { error: "DESKTOP_NOT_SETTLED", screenshots: 7, kills: [[4242, 15]] };
+        expect(q.settle.justBelow).toEqual(refused);
+        expect(q.settle.partial8k).toEqual(refused);
+        expect(q.settle.partial32k).toEqual(refused);
+        expect(q.settle.atThreshold).toEqual({ error: null, screenshots: 4, kills: [] });
+        // Round-3 verifier N3: 70,000 bytes that are not a PNG never settle.
+        expect(q.settle.notPng).toEqual(refused);
+        expect(q.thresholdConstant).toBe(65536);
+      });
+
+      it("B2 is QEMU-only: the UTM path still returns on the same mid-boot guest", () => {
+        expect(q.utmOnBooting).toEqual({
+          error: null,
+          calls: [["start", "--disposable", "OSWorld Ubuntu arm"]],
+        });
+      });
+
+      it("refuses a missing image, firmware or binary, a bad endpoint or run dir, before launching anything", () => {
+        expect(q.refused).toEqual({
+          imageMissing: { error: "REFERENCE_IMAGE_MISSING", launches: 0 },
+          imageNotVmdk: { error: "REFERENCE_IMAGE_MISSING", launches: 0 },
+          imageRelative: { error: "REFERENCE_IMAGE_MISSING", launches: 0 },
+          firmwareMissing: { error: "REFERENCE_FIRMWARE_MISSING", launches: 0 },
+          varsMissing: { error: "REFERENCE_FIRMWARE_MISSING", launches: 0 },
+          binaryMissing: { error: "REFERENCE_QEMU_MISSING", launches: 0 },
+          binaryNotExecutable: { error: "REFERENCE_QEMU_MISSING", launches: 0 },
+          portTooHigh: { error: "REFERENCE_ENDPOINT_INVALID", launches: 0 },
+          portRepeated: { error: "REFERENCE_ENDPOINT_INVALID", launches: 0 },
+          allInterfaces: { error: "REFERENCE_ENDPOINT_INVALID", launches: 0 },
+          runDirRelative: { error: "REFERENCE_RUN_DIR_INVALID", launches: 0 },
+          runDirIsImageDir: { error: "REFERENCE_RUN_DIR_INVALID", launches: 0 },
+          runDirInImageDir: { error: "REFERENCE_RUN_DIR_INVALID", launches: 0 },
+          runDirHoldsImage: { error: "REFERENCE_RUN_DIR_INVALID", launches: 0 },
+        });
+      });
     });
 
     describe("the parity harness", () => {
@@ -352,6 +664,19 @@ describe.runIf(hasPython)(
           });
           expect(r.stamp.fleetFiles).toEqual(MYCO_FLEET.files);
         }
+        // #1021: the parity harness pins each task config before env.reset and refuses any
+        // other Hugging Face revision with a code.
+        expect(p.hfPin).toEqual({
+          main: `https://huggingface.co/datasets/${OSWORLD_HF_ASSETS.repo}/resolve/${OSWORLD_HF_ASSETS.revision}/libreoffice_calc/t/a.xlsx`,
+          otherRevision: "refused:HF_ASSET_REVISION_UNPINNED",
+        });
+        // #1021: every parity record carries the Hugging Face asset pin it fetched by.
+        for (const r of [...fleet, ...(p.reference as ParityRecord[])])
+          expect(r.stamp.hfAssets).toEqual({
+            repo: OSWORLD_HF_ASSETS.repo,
+            revision: OSWORLD_HF_ASSETS.revision,
+            moduleSha256: OSWORLD_HF_ASSETS.moduleSha256,
+          });
         for (const r of p.reference as ParityRecord[]) {
           expect(r.stamp.fleetFiles).toEqual(MYCO_FLEET.referenceFiles);
           expect(r.stamp.imageDigest).toBeNull();
@@ -383,7 +708,87 @@ describe.runIf(hasPython)(
           fleetNoImage: "IMAGE_NOT_DIGEST_PINNED",
           fleetTagImage: "IMAGE_NOT_DIGEST_PINNED",
           unlabelled: "HOST_UNLABELLED",
+          referenceModeUnset: "REFERENCE_HYPERVISOR_NOT_REGISTERED",
+          referenceModeUtm: "REFERENCE_HYPERVISOR_NOT_REGISTERED",
+          referenceQemuNoImage: "REFERENCE_IMAGE_MISSING",
+          referenceQemuNoVersion: "REFERENCE_QEMU_MISSING",
+          referenceQemu: "OK",
         });
+      });
+
+      it("#1175: turns OSWorld's recording updater off for both arms: refuses a conflicting OSWORLD_RECORDING_UPDATE before any env or record, and every record and stamp says off", () => {
+        const PY = report.parity.recordingEnv as Record<string, unknown>;
+        expect(PY.constants).toEqual([PARITY_RECORDING_UPDATE, "OSWORLD_RECORDING_UPDATE"]);
+        expect(PY).toMatchObject({
+          fleetAuto: "PARITY_RECORDING_UPDATE_MISMATCH",
+          fleetCheck: "PARITY_RECORDING_UPDATE_MISMATCH",
+          fleetEmpty: "PARITY_RECORDING_UPDATE_MISMATCH",
+          referenceAuto: "PARITY_RECORDING_UPDATE_MISMATCH",
+          fleetOff: ["off", "off", "off", "off"],
+        });
+        for (const r of [
+          ...(p.fleet as ParityRecord[]),
+          ...(p.reference as ParityRecord[]),
+          ...(p.fleetGap as ParityRecord[]),
+          ...(p.fleetRaises as ParityRecord[]),
+        ]) {
+          expect(r.recordingUpdate).toBe("off");
+          expect((r.stamp as unknown as { recordingUpdate: unknown }).recordingUpdate).toBe("off");
+        }
+        expect(report.parityRecording).toEqual({
+          fleetAuto: "PARITY_RECORDING_UPDATE_MISMATCH",
+          fleetCheck: "PARITY_RECORDING_UPDATE_MISMATCH",
+          fleetEmpty: "PARITY_RECORDING_UPDATE_MISMATCH",
+          referenceAuto: "PARITY_RECORDING_UPDATE_MISMATCH",
+          refusedMadeNoEnv: true,
+          refusedWroteNothing: true,
+          fleetOff: "OK",
+          fleetUnset: "OK",
+          written: ["fleet:off:off", "reference:off:off"],
+          writtenCount: 6,
+        });
+      });
+
+      it("B1: runs the reference only in the mode the current pre-registration registers, and stamps it into every reference record", () => {
+        const h = report.parityHypervisor;
+        // Read from the current pre-registration (R1_CURRENT_PREREG), not a default.
+        expect(h.registeredHere).toBe(REGISTERED_MODE);
+        expect(REGISTERED_MODE).toBe("qemu");
+        expect(h.registeredUtm).toBe("utm");
+        for (const k of ["registeredOther", "registeredNoPointer", "registeredNoFile"])
+          expect(h[k], k).toBe("ERR:REFERENCE_HYPERVISOR_NOT_REGISTERED");
+        expect(h.modes).toEqual(PARITY_REFERENCE_MODES);
+        expect(h.envNames).toEqual([true, true, true, true]);
+        // Nothing was written by the refused runs; the qemu run wrote 2 records, both stamped.
+        expect(h.noRecordWritten).toBe(false);
+        expect(h.referenceRecords).toBe(2);
+        expect(h.hypervisors).toEqual([
+          JSON.stringify({
+            imageDescriptorSha256: h.imageSha,
+            mode: "qemu",
+            qemuVersion: "QEMU emulator version 11.1.3",
+          }),
+        ]);
+        expect(h.unrecorded).toBe("REFERENCE_HYPERVISOR_UNRECORDED");
+      });
+
+      it("B1-b: the harness's own entry point follows whatever mode the pre-registration it reads registers: QEMU refused where UTM is registered, UTM refused where QEMU is", () => {
+        const refused = {
+          result: "REFERENCE_HYPERVISOR_NOT_REGISTERED",
+          envsMade: 0,
+          modes: [],
+        };
+        expect(report.parityHypervisor.callSite).toEqual({
+          utmRegisteredQemuMode: refused,
+          utmRegisteredUtmMode: { result: "OK", envsMade: 2, modes: ["utm"] },
+          utmRegisteredUnset: { result: "OK", envsMade: 2, modes: ["utm"] },
+          qemuRegisteredQemuMode: { result: "OK", envsMade: 2, modes: ["qemu"] },
+          qemuRegisteredUtmMode: refused,
+          otherRegisteredQemuMode: refused,
+        });
+        for (const r of p.reference as ParityRecord[])
+          expect((r.hypervisor as { mode: string }).mode).toBe("qemu");
+        for (const r of p.fleet as ParityRecord[]) expect(r.hypervisor).toBeUndefined();
       });
 
       it("its records feed parity.ts: matching envs pass; a gap, an ungradable fleet run or a missing env does not", () => {
@@ -391,6 +796,7 @@ describe.runIf(hasPython)(
           sample,
           subset,
           pinned([...(p.fleet as ParityRecord[]), ...(p.reference as ParityRecord[])]),
+          CURRENT_PREREG,
         );
         expect(ok.reasons).toEqual([]);
         expect(ok.passed).toBe(true);
@@ -399,6 +805,7 @@ describe.runIf(hasPython)(
           sample,
           subset,
           pinned([...(p.fleetGap as ParityRecord[]), ...(p.reference as ParityRecord[])]),
+          CURRENT_PREREG,
         );
         expect(gap.passed).toBe(false);
         expect(gap.reasons).toEqual(["TASK_GAP:writer-b"]);
@@ -406,17 +813,57 @@ describe.runIf(hasPython)(
           sample,
           subset,
           pinned([...(p.fleetRaises as ParityRecord[]), ...(p.reference as ParityRecord[])]),
+          CURRENT_PREREG,
         );
         expect(raised.reasons).toEqual(["TASK_GAP:calc-a"]);
-        const fleetOnly = assessParity(sample, subset, pinned(p.fleet as ParityRecord[]));
+        const fleetOnly = assessParity(
+          sample,
+          subset,
+          pinned(p.fleet as ParityRecord[]),
+          CURRENT_PREREG,
+        );
         expect(fleetOnly.reasons).toEqual(["TASK_INCOMPLETE:calc-a", "TASK_INCOMPLETE:writer-b"]);
+        // The same harness records under a pre-registration that registers UTM are refused.
+        const utm = assessParity(
+          sample,
+          subset,
+          pinned([...(p.fleet as ParityRecord[]), ...(p.reference as ParityRecord[])]),
+          V3_PREREG,
+        );
+        expect(utm.passed).toBe(false);
+        expect(utm.reasons).toContain("RECORD_HYPERVISOR_WRONG:reference:calc-a:known-good");
         // The harness's own stamps (no OSWorld files in the fake checkout) are refused.
-        const unpinned = assessParity(sample, subset, [
-          ...(p.fleet as ParityRecord[]),
-          ...(p.reference as ParityRecord[]),
-        ]);
+        const unpinned = assessParity(
+          sample,
+          subset,
+          [...(p.fleet as ParityRecord[]), ...(p.reference as ParityRecord[])],
+          CURRENT_PREREG,
+        );
         expect(unpinned.passed).toBe(false);
         expect(unpinned.reasons[0]).toMatch(/^RECORD_HARNESS_NOT_PINNED:fleet:calc-a:known-good$/);
+      });
+    });
+
+    it("#1021: a real parity run (real_env_factory) installs the Hugging Face fetch guard before it imports upstream's DesktopEnv; a main fetch is then refused unsent (round 2, B3)", () => {
+      const refused = { result: "refused:HF_FETCH_UNPINNED", sent: false };
+      expect(report.parity.realFactory).toEqual({
+        guardInstalled: true,
+        guardAtImport: true,
+        provider: "myco-fleet",
+        // #1175: every DesktopEnv the real factory builds, for both arms, names the recording
+        // updater "off" explicitly; a conflicting OSWORLD_RECORDING_UPDATE is refused.
+        recordingUpdate: {
+          "utm-reference": ["utm-reference", "off"],
+          "myco-fleet": ["myco-fleet", "off"],
+        },
+        recordingConflict: "PARITY_RECORDING_UPDATE_MISMATCH",
+        fetch: {
+          main: refused,
+          pinned: { result: "response", sent: true },
+          trailingDotMain: refused,
+          // Round 3: the prepared-request (Session.send) guard is installed too.
+          sendMain: refused,
+        },
       });
     });
 
@@ -548,6 +995,12 @@ describe("parity.ts on records (synthetic inputs, not results)", () => {
     provider,
     imageDigest: provider === "myco-fleet" ? `sha256:${"c".repeat(64)}` : null,
     fleetFiles: { ...(provider === "myco-fleet" ? MYCO_FLEET.files : MYCO_FLEET.referenceFiles) },
+    hfAssets: {
+      repo: OSWORLD_HF_ASSETS.repo,
+      revision: OSWORLD_HF_ASSETS.revision,
+      moduleSha256: OSWORLD_HF_ASSETS.moduleSha256,
+    },
+    recordingUpdate: "off",
   });
   const records = (
     score: (env: string, seq: string, id: string) => number | null = (_e, s) =>
@@ -566,7 +1019,9 @@ describe("parity.ts on records (synthetic inputs, not results)", () => {
             graderVersion: OSWORLD_EVALUATE_GRADER,
             sampleSha256: preregSha256(SAMPLE),
             hostLabel: "h",
+            recordingUpdate: "off",
             stamp: stamp(env === "fleet" ? "myco-fleet" : "utm-reference"),
+            ...(env === "reference" ? { hypervisor: QEMU_HV } : {}),
           }),
         ),
       ),
@@ -597,7 +1052,10 @@ describe("parity.ts on records (synthetic inputs, not results)", () => {
   });
 
   it("passes only when every task matches; each inadmissible record or mismatch is a coded reason", () => {
-    expect(assessParity(SAMPLE, SUBSET, records())).toMatchObject({ passed: true, reasons: [] });
+    expect(assessParity(SAMPLE, SUBSET, records(), CURRENT_PREREG)).toMatchObject({
+      passed: true,
+      reasons: [],
+    });
     const cases: [ParityRecord[], string][] = [
       [
         records((e, s, id) =>
@@ -667,8 +1125,95 @@ describe("parity.ts on records (synthetic inputs, not results)", () => {
         "RECORD_NOT_DECLARED:fleet:not-declared:known-good",
       ],
     ];
+    // B1 (round 2): a reference record without the hypervisor, or with another mode, or a QEMU
+    // record missing its version or descriptor digest, is refused.
+    const lastRef = records().length - 1;
+    const lastWhere = `reference:${SAMPLE.tasks.at(-1)?.taskId}:known-bad`;
+    // #1175: every record, fleet and reference, names OSWorld's recording updater mode as off.
+    const withRec = (i: number, value: unknown) =>
+      records().map((r, j) => {
+        if (j !== i) return r;
+        const { recordingUpdate: _drop, ...rest } = r;
+        return (value === undefined ? rest : { ...rest, recordingUpdate: value }) as ParityRecord;
+      });
+    const fleetWhere = `fleet:${first}:known-good`;
+    cases.push(
+      [withRec(0, undefined), `RECORD_RECORDING_UPDATE_MISSING:${fleetWhere}`],
+      [withRec(0, null), `RECORD_RECORDING_UPDATE_MISSING:${fleetWhere}`],
+      [withRec(0, ["off"]), `RECORD_RECORDING_UPDATE_MISSING:${fleetWhere}`],
+      [withRec(0, "auto"), `RECORD_RECORDING_UPDATE_WRONG:${fleetWhere}`],
+      [withRec(0, "check"), `RECORD_RECORDING_UPDATE_WRONG:${fleetWhere}`],
+      [withRec(0, "OFF"), `RECORD_RECORDING_UPDATE_WRONG:${fleetWhere}`],
+      [withRec(lastRef, undefined), `RECORD_RECORDING_UPDATE_MISSING:${lastWhere}`],
+      [withRec(lastRef, "auto"), `RECORD_RECORDING_UPDATE_WRONG:${lastWhere}`],
+    );
+    // #1176 verifier note: the record's run stamp must say off too, on both envs.
+    const withStampRec = (i: number, value: unknown) =>
+      records().map((r, j) => {
+        if (j !== i) return r;
+        const { recordingUpdate: _drop, ...stampRest } = r.stamp as typeof r.stamp & {
+          recordingUpdate?: unknown;
+        };
+        const s = value === undefined ? stampRest : { ...stampRest, recordingUpdate: value };
+        return { ...r, stamp: s } as ParityRecord;
+      });
+    cases.push(
+      [withStampRec(0, undefined), `RECORD_STAMP_RECORDING_UPDATE_WRONG:${fleetWhere}`],
+      [withStampRec(0, "auto"), `RECORD_STAMP_RECORDING_UPDATE_WRONG:${fleetWhere}`],
+      [withStampRec(0, ["off"]), `RECORD_STAMP_RECORDING_UPDATE_WRONG:${fleetWhere}`],
+      [withStampRec(lastRef, undefined), `RECORD_STAMP_RECORDING_UPDATE_WRONG:${lastWhere}`],
+      [withStampRec(lastRef, "check"), `RECORD_STAMP_RECORDING_UPDATE_WRONG:${lastWhere}`],
+    );
+    const withHv = (hv: unknown) =>
+      records().map((r, i) => (i === lastRef ? { ...r, hypervisor: hv } : r));
+    cases.push(
+      [withHv(undefined), `RECORD_HYPERVISOR_MISSING:${lastWhere}`],
+      [withHv(null), `RECORD_HYPERVISOR_MISSING:${lastWhere}`],
+      [withHv({}), `RECORD_HYPERVISOR_MISSING:${lastWhere}`],
+      [withHv({ mode: "utm" }), `RECORD_HYPERVISOR_WRONG:${lastWhere}`],
+      [withHv({ ...QEMU_HV, mode: "vmware" }), `RECORD_HYPERVISOR_WRONG:${lastWhere}`],
+      [withHv({ ...QEMU_HV, qemuVersion: "" }), `RECORD_HYPERVISOR_MISSING:${lastWhere}`],
+      [
+        withHv({ ...QEMU_HV, imageDescriptorSha256: "x" }),
+        `RECORD_HYPERVISOR_MISSING:${lastWhere}`,
+      ],
+      // #1167 B2: stamp fields that are not strings but stringify to valid ones are refused.
+      [withHv({ ...QEMU_HV, mode: ["qemu"] }), `RECORD_HYPERVISOR_MISSING:${lastWhere}`],
+      [withHv({ ...QEMU_HV, mode: [["qemu"]] }), `RECORD_HYPERVISOR_MISSING:${lastWhere}`],
+      // #1167 round 3: a stamp field holding a function is not plain data, so the whole input is
+      // refused at the copy before any check reads it.
+      [
+        withHv({ ...QEMU_HV, mode: { toString: () => "qemu" } }),
+        `PARITY_INPUT_NOT_PLAIN:records[${lastRef}].hypervisor.mode.toString:FUNCTION`,
+      ],
+      [
+        withHv({ ...QEMU_HV, mode: { valueOf: () => "qemu", toString: () => "qemu" } }),
+        `PARITY_INPUT_NOT_PLAIN:records[${lastRef}].hypervisor.mode.valueOf:FUNCTION`,
+      ],
+      [
+        withHv({ ...QEMU_HV, qemuVersion: [QEMU_HV.qemuVersion] }),
+        `RECORD_HYPERVISOR_MISSING:${lastWhere}`,
+      ],
+      [
+        withHv({ ...QEMU_HV, imageDescriptorSha256: [QEMU_HV.imageDescriptorSha256] }),
+        `RECORD_HYPERVISOR_MISSING:${lastWhere}`,
+      ],
+      [
+        withHv({
+          ...QEMU_HV,
+          imageDescriptorSha256: { toString: () => QEMU_HV.imageDescriptorSha256 },
+        }),
+        `PARITY_INPUT_NOT_PLAIN:records[${lastRef}].hypervisor.imageDescriptorSha256.toString:FUNCTION`,
+      ],
+      // Plain objects in place of the strings (no function): refused by the stamp check itself.
+      [withHv({ ...QEMU_HV, mode: { mode: "qemu" } }), `RECORD_HYPERVISOR_MISSING:${lastWhere}`],
+      [
+        withHv({ ...QEMU_HV, imageDescriptorSha256: { 0: QEMU_HV.imageDescriptorSha256 } }),
+        `RECORD_HYPERVISOR_MISSING:${lastWhere}`,
+      ],
+    );
     for (const [rs, code] of cases) {
-      const a = assessParity(SAMPLE, SUBSET, rs);
+      const a = assessParity(SAMPLE, SUBSET, rs, CURRENT_PREREG);
       expect(a.passed, code).toBe(false);
       expect(a.reasons, code).toContain(code);
     }
@@ -680,7 +1225,38 @@ describe("parity.ts on records (synthetic inputs, not results)", () => {
         SAMPLE,
         SUBSET,
         records().map((r) => ({ ...r, simulated: false })),
+        CURRENT_PREREG,
       ).passed,
+    ).toBe(true);
+  });
+
+  it("B1: the registered mode comes from the pre-registration; an unregistered one refuses the assessment; UTM records pass only where UTM is registered", () => {
+    const dir = "docs/benchmark/upstream";
+    expect(parityReferenceMode(JSON.parse(read(`${dir}/r1-public-prereg-v4.json`)))).toBe("qemu");
+    expect(parityReferenceMode(JSON.parse(read(`${dir}/r1-public-prereg-v3.json`)))).toBe("utm");
+    expect(parityReferenceMode({ parity: { reference: { hypervisor: "VMware Fusion" } } })).toBe(
+      null,
+    );
+    expect(parityReferenceMode(null)).toBe(null);
+    expect(parityReferenceMode({ parity: { reference: { hypervisor: "toString" } } })).toBe(null);
+    for (const unregistered of [null, {}, "qemu", "utm", { parity: { reference: {} } }]) {
+      const none = assessParity(SAMPLE, SUBSET, records(), unregistered);
+      expect(none.passed, JSON.stringify(unregistered)).toBe(false);
+      expect(none.reasons).toEqual(["REFERENCE_HYPERVISOR_NOT_REGISTERED"]);
+      expect(none.referenceMode).toBeNull();
+    }
+    const utmRecords = records().map((r) =>
+      r.env === "reference" ? { ...r, hypervisor: { mode: "utm" } } : r,
+    );
+    const underV3 = assessParity(SAMPLE, SUBSET, utmRecords, V3_PREREG);
+    expect(underV3).toMatchObject({ passed: true, referenceMode: "utm" });
+    expect(assessParity(SAMPLE, SUBSET, utmRecords, CURRENT_PREREG).passed).toBe(false);
+    expect(assessParity(SAMPLE, SUBSET, records(), CURRENT_PREREG).referenceMode).toBe("qemu");
+    // Fleet records are not asked for a hypervisor.
+    expect(
+      records()
+        .filter((r) => r.env === "fleet")
+        .every((r) => r.hypervisor === undefined),
     ).toBe(true);
   });
 
@@ -698,8 +1274,8 @@ describe("parity.ts on records (synthetic inputs, not results)", () => {
     expect(bad({ tasks: [{ ...t0, knownBad: [{ action_type: "tool_use" }] }] })).toEqual([
       `PARITY_SEQUENCE_MALFORMED:${t0.taskId}:knownBad`,
     ]);
-    expect(assessParity({ ...SAMPLE, rule: "x" }, SUBSET, records()).reasons).toContain(
-      "SAMPLE_INVALID:PARITY_RULE_MISSING",
-    );
+    expect(
+      assessParity({ ...SAMPLE, rule: "x" }, SUBSET, records(), CURRENT_PREREG).reasons,
+    ).toContain("SAMPLE_INVALID:PARITY_RULE_MISSING");
   });
 });

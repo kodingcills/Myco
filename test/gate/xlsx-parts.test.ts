@@ -80,11 +80,15 @@ describe("checkPartNames", () => {
     "xl/worksheets/sheet0.xml",
     "xl/worksheets/sheet01.xml",
     "xl/worksheets/Sheet1.xml",
-    "xl/worksheets/_rels/sheet1.xml.rels",
+    "xl/worksheets/_rels/sheet0.xml.rels",
     "xl/media/image1.png",
-    "xl/drawings/drawing1.xml",
+    "xl/drawings/drawing0.xml",
+    "xl/drawings/drawing01.xml",
     "xl/theme/theme2.xml",
-    "docProps/custom.xml",
+    "docProps/evil.xml",
+    "docProps/_rels/custom.xml.rels",
+    "customXml/item0.xml",
+    "customXml/evil.xml",
     "xl/sharedstrings.xml",
     "workbook.xml",
   ])("refuses %s (XLSX_PART_UNEXPECTED)", (name) => {
@@ -202,8 +206,63 @@ describe("checkRelationships", () => {
       { overrides: [...OVERRIDES, "xl/styles.xml"] },
       "XLSX_PART_UNREFERENCED",
     ],
+    [
+      "a customXml relationship targeting itemProps instead of itemN (V2)",
+      {
+        names: [...LO_NAMES, "customXml/itemProps1.xml"],
+        rootRels: [...ROOT, rel("rId9", "customXml", "customXml/itemProps1.xml")],
+      },
+      "XLSX_REL_TARGET",
+    ],
+    [
+      "a customXml relationship with double parent climb (V2)",
+      { rootRels: [...ROOT, rel("rId9", "customXml", "../../customXml/item1.xml")] },
+      "XLSX_REL_TARGET",
+    ],
+    [
+      "a customXml relationship targeting item0 (V2)",
+      { rootRels: [...ROOT, rel("rId9", "customXml", "../customXml/item0.xml")] },
+      "XLSX_REL_TARGET",
+    ],
+    [
+      "a customXml relationship with an absolute target (V2)",
+      {
+        names: [...LO_NAMES, "customXml/item1.xml"],
+        rootRels: [...ROOT, rel("rId9", "customXml", "/customXml/item1.xml")],
+      },
+      "XLSX_REL_TARGET",
+    ],
   ])("%s", (_name, change, code) => {
     expect(checkRelationships({ ...base, ...change })).toBe(code);
+  });
+
+  it("refuses an internal image relationship in drawing rels (V12) and a comments relationship in worksheet rels (V13)", () => {
+    // V12: drawing rels must stay empty (no internal image relationship).
+    expect(
+      checkRelationships({
+        ...base,
+        names: [
+          ...LO_NAMES,
+          "xl/worksheets/_rels/sheet1.xml.rels",
+          "xl/drawings/drawing1.xml",
+          "xl/drawings/_rels/drawing1.xml.rels",
+        ],
+        sheetRels: new Map([[SHEET1, [rel("rId1", "drawing", "../drawings/drawing1.xml")]]]),
+        sheetDrawingIds: new Map([[SHEET1, ["rId1"]]]),
+        drawingRels: new Map([
+          ["xl/drawings/drawing1.xml", [rel("rId1", "image", "../media/image1.png")]],
+        ]),
+      }),
+    ).toBe("XLSX_REL_TARGET");
+
+    // V13: worksheet rels allow drawing relationships only (no comments relationship).
+    expect(
+      checkRelationships({
+        ...base,
+        names: [...LO_NAMES, "xl/worksheets/_rels/sheet1.xml.rels"],
+        sheetRels: new Map([[SHEET1, [rel("rId1", "comments", "../comments1.xml")]]]),
+      }),
+    ).toBe("XLSX_REL_TARGET");
   });
 });
 
@@ -275,12 +334,12 @@ describe("end to end on a real LibreOffice workbook: never verified", () => {
       "XLSX_REL_TARGET",
     ],
     [
-      "a worksheet relationships part",
+      "a worksheet relationships part holding non-drawing relationships",
       () =>
         loWith({
           "xl/worksheets/_rels/sheet1.xml.rels": loText(ROOT_RELS),
         }),
-      "XLSX_PART_UNEXPECTED",
+      "XLSX_REL_TARGET",
     ],
     [
       "a decoy content-type override",

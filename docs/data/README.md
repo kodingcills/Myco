@@ -21,16 +21,20 @@ Before writing, every id, token and closed field is checked for identity strings
 host's account name and host name (always), and each line of the identity file the exporter was
 given (full names, other accounts). The check folds case and accents and ignores separators, so a
 configured `First Last` is caught as `FirstLast`, `first.last`, `First-Last`, and by each word of
-3 or more characters alone (`<first>_trial`, `<Last>2`, `xx<first>`). In a name with a space in
-it, hyphens and apostrophes also separate words, so a configured `Jean-Luc X` catches `jean_t`
-and `O'Brien X` catches `brien_t`. A configured string is caught whole from 2 characters, and so
+3 or more characters alone (`<first>_trial`, `<Last>2`, `xx<first>`). Hyphens and apostrophes
+also separate words, so a configured `Jean-Luc X` catches `jean_t` and `O'Brien X` catches
+`brien_t`. This holds without a space too: a lone `Jean-Luc` line, or an account `jean-luc`,
+catches `jean_t`. Only the host name is never split into parts (`My-MacBook-Pro` is caught whole,
+not as `pro`). A configured string is caught whole from 2 characters, and so
 is its first dotted label (`first` of `first.last`). An id or token holding one is written as a
 digest (`h-` and 60 hex digits); any other closed field holding one refuses the export. Each
 field is checked at its real place, so a schema key that happens to contain a configured string
 (`task` contains `as`) hides nothing under it. In track U's episodes and records, a key at a path
 the episode's or record's JSON schema names (of any type: string, number, boolean or object) is
-not itself checked, because the exporter writes it on every export; a key at any other path (only
-a hand-edited container has one) is checked like a value. In track U's `manifest.json`, the
+not itself checked, because its name is the format's own vocabulary, taken from the schema and
+never from input; a key at any other path (only a hand-edited container has one) is checked like a
+value. A key is matched as one segment, so a key that itself holds `.` or `[` (`items[31].seq`) is
+never taken for a schema path, in the manifest too. In track U's `manifest.json`, the
 schema's key names and the exporter's own constants (its schema id and version, the episode format, the label
 words) never come from input and are exempt; the exporter checks every other manifest string by
 the same rule as `validateContainer`, so it never writes a manifest its validator refuses. The rule
