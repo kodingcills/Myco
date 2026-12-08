@@ -25,6 +25,8 @@
 #    no_new_privs, an empty network namespace and a read-only root;
 #  - never --privileged, never -e with a value.
 #
+# MYCO_R1_RUNNER_CONTAINER_NAME optionally names the container (--name, plain segment) so an
+# evidence driver can stop and verify its removal before releasing the VM lock (#1193).
 # MYCO_R1_DOCKER_DRY_RUN=1 prints the docker argv (one per line) instead of running it (tests).
 # Hold the Myco VM lock around a real run (scripts/vm-lock.sh). Exit 2 on a usage error.
 set -euo pipefail
@@ -39,9 +41,17 @@ shift 3
 [[ $image =~ ^[a-z0-9][a-z0-9._/:-]*@sha256:[0-9a-f]{64}$ ]] || { echo 'REFUSED: IMAGE_NOT_DIGEST_PINNED' >&2; exit 2; }
 for p in "$results" "$config"; do
   case $p in /?*) ;; *) echo 'REFUSED: PATH_NOT_ABSOLUTE' >&2; exit 2 ;; esac
-  case /$p/ in */../* | */./*) echo 'REFUSED: PATH_NOT_PLAIN' >&2; exit 2 ;; esac
+  case /$p/ in */../* | */./* | *:*) echo 'REFUSED: PATH_NOT_PLAIN' >&2; exit 2 ;; esac
 done
 case $1 in host | preflight | launch | help) ;; *) usage ;; esac
+
+container_name=${MYCO_R1_RUNNER_CONTAINER_NAME:-}
+if [ -n "$container_name" ]; then
+  [[ $container_name =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || {
+    echo 'REFUSED: CONTAINER_NAME_INVALID' >&2
+    exit 2
+  }
+fi
 
 socket=${MYCO_R1_DOCKER_SOCKET:-/var/run/docker.sock}
 if [ "${MYCO_R1_DOCKER_DRY_RUN:-}" = 1 ]; then
@@ -51,8 +61,9 @@ else
 fi
 [[ $gid =~ ^[0-9]+$ ]] || { echo 'REFUSED: SOCKET_GROUP_UNKNOWN' >&2; exit 2; }
 
-argv=(
-  docker run --rm --init
+argv=(docker run --rm --init)
+if [ -n "$container_name" ]; then argv+=(--name "$container_name"); fi
+argv+=(
   --network host
   --security-opt seccomp=unconfined
   --security-opt apparmor=unconfined
