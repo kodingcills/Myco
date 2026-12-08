@@ -1,14 +1,14 @@
 import { Dialog } from "@base-ui/react/dialog";
 import { Tabs } from "@base-ui/react/tabs";
 import { PanelRightClose } from "lucide-react";
-import { cloneElement, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { cloneElement, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { Virtuoso, type VirtuosoHandle } from "react-virtuoso";
 import tokens from "../../../docs/design/tokens.json";
 import { loadRunFiles } from "../data/loaders.ts";
 import { type StepRow, stepLabel } from "../data/steps.ts";
 import type { SourceRef } from "../data/types.ts";
 import { findTraceEntry, type InspectorTab, type OpenedRun, useViewer } from "../store.ts";
-import { useScreenshotAsset } from "./Screenshots.tsx";
+import { BitmapCanvas, useScreenshotAsset } from "./Screenshots.tsx";
 import { formatValue, Missing, SourceChip, sourceLabel } from "./SourceRef.tsx";
 
 function sourceValue(run: OpenedRun, source: SourceRef) {
@@ -270,32 +270,6 @@ function DetailSection({ label, children }: { label: string; children: React.Rea
       <h3 className="type-micro text-text-secondary">{label}</h3>
       {children}
     </section>
-  );
-}
-
-function BitmapCanvas({
-  bitmap,
-  label,
-  ...attributes
-}: { bitmap: ImageBitmap; label: string } & React.CanvasHTMLAttributes<HTMLCanvasElement>) {
-  const draw = useCallback(
-    (canvas: HTMLCanvasElement | null) => {
-      const context = canvas?.getContext("2d", { willReadFrequently: true });
-      if (!context) return;
-      context.globalCompositeOperation = "copy";
-      context.drawImage(bitmap, 0, 0);
-    },
-    [bitmap],
-  );
-  return (
-    <canvas
-      ref={draw}
-      width={bitmap.width}
-      height={bitmap.height}
-      role="img"
-      aria-label={label}
-      {...attributes}
-    />
   );
 }
 

@@ -13,7 +13,7 @@
  * "#743".
  */
 import { EventEmitter } from "node:events";
-import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { describe, expect, it } from "vitest";
@@ -115,6 +115,7 @@ describe("#743: the shared loss rule", () => {
       "restart",
       "crash",
       "session-exit",
+      "state-record",
     ]);
     expect(HCU_LOST_CODE).toBe("hcu-lost");
     const e = new HcuLostError("stall-run");
@@ -382,6 +383,54 @@ describe("#743 round 3: the actuator checks the agent's OWN session", () => {
     expect(t.a.spent()).toBe(0);
   });
 
+  it("#833 D1: a loss on the last budget action's own-session screenshot, then any call: STEP_BUDGET_EXHAUSTED, HCU not contacted, the loss latched once", async () => {
+    // Shot 0 is the agent's; shots 1..30 are the actuator's after each action. The 30th fails.
+    const g = scriptedGui({ shots: [...Array(ACTION_BUDGET).fill(true), false] });
+    const w = watched(async () => g.gui);
+    await call(w.a, "screenshot");
+    for (let i = 0; i < ACTION_BUDGET; i += 1) await call(w.a, "click", click);
+    expect(w.losses).toEqual(["screenshot"]);
+    const before = { actions: g.actions(), screenshots: g.screenshots() };
+    expect(body(await call(w.a, "click", click))).toEqual({ code: ACTUATOR_CODES.budget });
+    expect(body(await call(w.a, "screenshot"))).toEqual({ code: ACTUATOR_CODES.budget });
+    expect({ actions: g.actions(), screenshots: g.screenshots() }).toEqual(before);
+    expect(w.losses).toEqual(["screenshot"]);
+    expect(w.a.spent()).toBe(ACTION_BUDGET);
+  });
+
+  it("#833 D1: an unknown tool after a loss: UNKNOWN_TOOL and the trial ends; the loss stays latched", async () => {
+    const g = scriptedGui({ shots: [false] });
+    const w = watched(async () => g.gui);
+    expect(body(await call(w.a, "screenshot"))).toEqual({ code: ACTUATOR_CODES.unavailable });
+    expect(body(await call(w.a, "drag", click))).toEqual({
+      code: ACTUATOR_CODES.unknownTool,
+      trialEnded: true,
+    });
+    expect(body(await call(w.a, "click", click))).toEqual({ code: ACTUATOR_CODES.ended });
+    expect(w.a.ended()).toBe(true);
+    expect(w.losses).toEqual(["screenshot"]);
+    expect(g.actions()).toBe(0);
+  });
+
+  it("#833 D1: the runbook states the composed replies after a loss, not 'every call ACTUATOR_UNAVAILABLE'", () => {
+    const runbook = readFileSync(join(ROOT, "docs/benchmark/pilot-runbook.md"), "utf8").replace(
+      /\s+/g,
+      " ",
+    );
+    expect(runbook).not.toContain("refuses every call with `ACTUATOR_UNAVAILABLE`");
+    for (const code of [
+      "`TRIAL_ENDED` once the trial ended",
+      "`STEP_BUDGET_EXHAUSTED` once the budget is spent",
+      "`SCREENSHOT_LIMIT`, `INVALID_ACTION` or `UNKNOWN_TOOL` (each also ends the trial)",
+      "`ACTUATOR_UNAVAILABLE` for every other call",
+      "a trial end never clears or hides a loss",
+      "its cause stays `restart` (the first `lost` cause written is final, #833 D2)",
+      "(the directory of its `--state-file`, never its working directory, #833;",
+      "is still logged `hcu-loss: <cause>` beside it (`logRecordedLoss`)",
+    ])
+      expect(runbook).toContain(code);
+  });
+
   it("(sync #769) the session ending after it opened, then a valid click: ACTUATOR_UNAVAILABLE, nothing sent", async () => {
     // The original #743 case with a call the policy lets through: the loss answers it.
     const t = traced();
@@ -545,6 +594,40 @@ describe("#743 round 2, B2: an actuator that dies after its record exists record
       expect(readFileSync(join(d, HCU_ACTUATOR_RECORD), "utf8")).not.toContain("secret-path");
     });
 
+  it("#833 D2: a restarted actuator that then crashes keeps its first cause, `restart`", () => {
+    const d = dir();
+    startActuatorRecord(d);
+    const p = fakeProcess();
+    const again = startActuatorRecord(d);
+    latchCrashAsLost(p.proc, again);
+    expect(readActuatorRecord(d)).toEqual({ state: "lost", cause: "restart" });
+    // The restarted CLI's first state write fails (the first actuator's state file exists):
+    // the crash latch fires and must not overwrite the cause.
+    p.emit("uncaughtException");
+    expect(p.exits).toEqual([1]);
+    expect(readActuatorRecord(d)).toEqual({ state: "lost", cause: "restart" });
+  });
+
+  it("#833 D2: the first lost cause written is final; one whose write failed is not", () => {
+    const d = dir();
+    const rec = startActuatorRecord(d);
+    rec.markLost("session-exit");
+    rec.markLost("crash");
+    rec.markLost("screenshot");
+    expect(readActuatorRecord(d)).toEqual({ state: "lost", cause: "session-exit" });
+    // A cause that never reached the file: the next one is recorded (still never `held`).
+    const d2 = dir();
+    const rec2 = startActuatorRecord(d2);
+    rmSync(join(d2, HCU_ACTUATOR_RECORD));
+    mkdirSync(join(d2, HCU_ACTUATOR_RECORD));
+    expect(() => rec2.markLost("stall-run")).toThrow();
+    rmSync(join(d2, HCU_ACTUATOR_RECORD), { recursive: true });
+    rec2.markHeld();
+    expect(readActuatorRecord(d2)).toEqual({ state: "missing" });
+    rec2.markLost("crash");
+    expect(readActuatorRecord(d2)).toEqual({ state: "lost", cause: "crash" });
+  });
+
   it("a record that cannot be written still exits 1 (the harness's post-agent check is the backstop)", () => {
     const p = fakeProcess();
     latchCrashAsLost(p.proc, {
@@ -562,7 +645,7 @@ describe("#743 round 2, B2: an actuator that dies after its record exists record
   it("the actuator CLI installs the latch right after it creates the record", () => {
     const cli = readFileSync(join(ROOT, "scripts", "myco-hcu.ts"), "utf8");
     expect(cli).toMatch(
-      /const record = startActuatorRecord\(process\.cwd\(\)\);\n(?:\/\/.*\n)*latchCrashAsLost\(process, record\);/,
+      /const record = startActuatorRecord\(trialDir\);\n(?:\/\/.*\n)*latchCrashAsLost\(process, record\);/,
     );
   });
 });

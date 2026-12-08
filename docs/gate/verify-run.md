@@ -53,7 +53,9 @@ the exit code, and parse the whole `--json` output.
 2. With `--decision-log` (the audit log of the one gate bound to this run), every line is one
    of this run's calls. Calls are attributed by that binding, never by the line's
    `request.runId`. The log must pass the binding check of spec §1.2. A log shared by several
-   gates gives `uncertain` with `VERIFY_LOG_BINDING`, and then no call is compared. A line that
+   gates gives `uncertain` with `VERIFY_LOG_BINDING`, and then no call is compared. The mock
+   demo's shared `gate-decisions.jsonl` is such a log; each demo run's own log, under
+   `<out>/replay/<runId>/gate-decisions.jsonl` (issue #1019), binds. A line that
    is not a gate decision, or an unterminated last line (a cut-off write), cannot be attributed
    either and gives the same code. An empty or blank-only log is a gate that was never called:
    no calls, the same result as no log. A blank line is skipped (B1's rule, and the watch
@@ -77,7 +79,9 @@ path or evidence path. An id that carries an identity string (the host's account
 hostname or home) is written as `h-<60hex>`. Before anything is printed, the line is scanned
 by the leak backstop (`src/proof/backstop.ts`) with the host's account name and directories;
 if it flags anything, nothing of the result is printed and the run is `uncertain` (exit 2).
-Usage messages are fixed text and never quote a path or flag value. An empty flag value is no
+Usage messages are fixed text and never quote a path or flag value. `--tasks` must name a
+regular file: a FIFO, a device, a directory or a symbolic link is refused at once with
+`--tasks is not a regular file` (exit 3), never read or waited on (#815 F2). An empty flag value is no
 value (`--mock-evidence ""` would otherwise read the working directory), and any flag given
 twice is refused.
 

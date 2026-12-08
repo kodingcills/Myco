@@ -44,7 +44,7 @@ import {
   sealCorrections,
 } from "./corrections.ts";
 import { FAMILIES, type OracleFamily, type OracleOutput, StateCorruptError } from "./families.ts";
-import { errorCode } from "./reasons.ts";
+import { type AgentReasonDetail, agentReasons, errorCode } from "./reasons.ts";
 
 // ---------------------------------------------------------------------------
 // Operator side: task registry and evidence reader
@@ -156,7 +156,7 @@ export function buildRegistry(
     const spec = structuredClone(entry.spec);
     let stateFiles: string[] = [entry.stateFile];
     if (family.stateFiles) {
-      const listed = stateFilesProblem(family.stateFiles(spec), entry.stateFile);
+      const listed = stateFilesProblem(family.stateFiles(spec, entry.stateFile), entry.stateFile);
       if (typeof listed === "string") {
         problems.push(`${where}: ${listed}`);
         continue;
@@ -194,10 +194,10 @@ export interface EvidenceReader {
   /** A description of the location for logs (never agent-controlled). */
   readonly describe: string;
   /**
-   * `detail` of a failed outcome reaches the agent (as "could not look: <detail>"), so it
-   * must name paths relative to the run and never carry a host path or a raw error
-   * message (see `errorCode`). A reader that throws or rejects is reported by error code
-   * only.
+   * `detail` of a failed outcome goes to the operator's decision log (as "could not look:
+   * <detail>"; the agent gets only the reason code's line). It
+   * must name paths relative to the run and never carry a host path or a raw error message
+   * (see `errorCode`). A reader that throws or rejects is reported by error code only.
    */
   read(runId: string, stateFile: string): Promise<ReadOutcome>;
   /**
@@ -477,8 +477,10 @@ export interface GateConfig {
   readonly readTimeoutMs?: number;
   /**
    * Called with every result before it is returned (the decision log for R1), and awaited.
-   * If it throws or its promise rejects, the gate fails closed: the result becomes
-   * `uncertain` with AUDIT_FAILED.
+   * It gets the operator's copy: the same verdict, codes, refs and corrections as the
+   * returned result, with the oracle's and the gate's own reason text. The returned (agent)
+   * copy carries code-keyed reasons instead (`agentReasons`). If it throws or its promise
+   * rejects, the gate fails closed: the result becomes `uncertain` with AUDIT_FAILED.
    */
   readonly onDecision?: (result: GateResult) => void | Promise<void>;
   /**
@@ -677,6 +679,8 @@ export function createGate(config: GateConfig): Gate {
     oracle?: GateResult["oracle"];
     checkpoints?: CheckpointSummary;
     corrections?: readonly Correction[];
+    /** Gate-computed numbers the agent line may carry (`agentReasons`). */
+    agentDetail?: AgentReasonDetail;
   }): Promise<GateResult> {
     const codes = [...parts.codes];
     if (parts.request.claim !== undefined) codes.push("CLAIM_RECORDED");
@@ -708,22 +712,31 @@ export function createGate(config: GateConfig): Gate {
       ...(corrections ? { corrections } : {}),
       checkedAt: now().toISOString(),
     };
-    if (!config.onDecision) return result;
+    // The agent's copy (H-16, H-02): every field as decided, except `reasons`, which are
+    // gate-authored text keyed by code. The oracle's English, a target cell's name, the
+    // collateral list, a read's detail and a StateCorruptError message go to `onDecision`
+    // only. Collateral addresses then reach the agent only through `corrections`, which are
+    // on only when the operator enabled them.
+    const agent: GateResult = {
+      ...result,
+      reasons: agentReasons(result.reasonCodes, parts.agentDetail),
+    };
+    if (!config.onDecision) return agent;
     try {
       await config.onDecision(result);
-      return result;
+      return agent;
     } catch (error) {
-      // An unlogged decision carries no correction either: it could not be audited.
-      const { corrections: _dropped, ...logged } = result;
+      // An unlogged decision carries no correction either: it could not be audited. The
+      // error's code goes to the operator (`onDiagnostic`); the agent gets the code's line.
+      diagnose("decision-log", error);
+      const { corrections: _dropped, ...logged } = agent;
+      const reasonCodes: ReasonCode[] = [...result.reasonCodes, "AUDIT_FAILED"];
       return {
         ...logged,
         verdict: "uncertain",
         accepted: false,
-        reasonCodes: [...result.reasonCodes, "AUDIT_FAILED"],
-        reasons: [
-          ...result.reasons,
-          `decision log write failed: ${diagnose("decision-log", error)}`,
-        ],
+        reasonCodes,
+        reasons: agentReasons(reasonCodes, parts.agentDetail),
       };
     }
   }
@@ -736,6 +749,9 @@ export function createGate(config: GateConfig): Gate {
         codes: [parsed.code],
         reasons: [parsed.reason],
         request: parsed.partial,
+        ...(parsed.unknownFields === undefined
+          ? {}
+          : { agentDetail: { unknownFields: parsed.unknownFields } }),
       });
     }
     const { taskId, runId } = parsed.request;
@@ -889,8 +905,9 @@ export function createGate(config: GateConfig): Gate {
       } catch {
         corrupt = undefined;
       }
-      // A StateCorruptError's message is written by the family to be agent-facing (no host
-      // path, no raw error text; see families.ts); its `cause`, if any, goes to the operator.
+      // A StateCorruptError's message is written by the family with no host path and no raw
+      // error text (see families.ts); it goes to the decision log, and its `cause`, if any,
+      // to `onDiagnostic`. The agent gets STATE_CORRUPT's line only.
       if (corrupt && corrupt.cause !== undefined) diagnose("oracle", corrupt.cause);
       return finish({
         verdict: "uncertain",

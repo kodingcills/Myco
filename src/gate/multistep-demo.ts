@@ -29,7 +29,14 @@ import { FakeSpreadsheetApp } from "../fake/app.ts";
 import { dataRowsForSeed, FIXTURE_COLUMNS } from "../tasks/fixture.ts";
 import type { GateResult } from "./api.ts";
 import { type CellEdit, documentCsv } from "./calc-document.ts";
-import { openBoundGate } from "./demo.ts";
+import {
+  appendedSince,
+  type DemoTrial,
+  openBoundGate,
+  replayFiles,
+  sizeOf,
+  TrialRecorder,
+} from "./demo.ts";
 import type { CalcMultiStepSpec } from "./families.ts";
 import { type MultiStepTrialRecord, runMultiStepTrial } from "./multistep.ts";
 
@@ -113,6 +120,8 @@ export interface MsReport {
   readonly evidenceRoot: string;
   readonly auditLog: string;
   readonly rows: readonly MsRow[];
+  /** One per bound trial, in run order: its own log and timeline (mock, never evidence). */
+  readonly trials: readonly DemoTrial[];
   /** Verified trials per arm, with the denominator. Mock counts: not evidence. */
   readonly summary: {
     readonly retry: { readonly verified: number; readonly trials: number };
@@ -121,10 +130,22 @@ export interface MsReport {
 }
 
 /**
- * Optional observer of the fake sheet after each agent action (the live watch view's frame
- * series, src/watch). Read-only: it sees the app state, never the gate or the evidence.
+ * Optional observer of the fake sheet after each agent action and after each gate call (the
+ * live watch view's frame series, src/watch). Read-only: it sees the app state, never the gate
+ * or the evidence. When it returns the frame it drew (the exact bytes its frame source serves),
+ * the harness records that frame in the trial's timeline; when it returns nothing, no frame
+ * was captured.
  */
-export type MsFrameObserver = (runId: string, state: AppState) => void;
+export type MsFrameObserver = (runId: string, state: AppState) => string | Uint8Array | undefined;
+
+/** The guest sheet as it stands now, read by a fresh fake app (construction only reads). */
+async function observeSheet(guestFile: string): Promise<AppState> {
+  return new FakeSpreadsheetApp({
+    filePath: guestFile,
+    rows: dataRowsForSeed(MS_SPEC.fixtureSeed) + 1,
+    cols: FIXTURE_COLUMNS.length,
+  }).observe();
+}
 
 /** The scripted agent: open the guest sheet in the fake app, make its edits, save, stop. */
 export async function scriptedAgent(
@@ -173,9 +194,21 @@ function asExpected(trial: MultiStepTrialRecord, want: ExpectedTrial): boolean {
   );
 }
 
-export async function runMultiStepMockDemo(
-  options: { readonly outDir?: string; readonly onFrame?: MsFrameObserver } = {},
-): Promise<MsReport> {
+export interface MsDemoOptions {
+  readonly outDir?: string;
+  readonly onFrame?: MsFrameObserver;
+  /**
+   * When given, each trial's own log and timeline manifest are also written to
+   * `<replayDir>/<runId>/gate-decisions.jsonl` and `<replayDir>/<runId>/timeline.jsonl`
+   * (`replayFiles`), as they grow, for the watch view's `/timeline/<run>`.
+   */
+  readonly replayDir?: string;
+}
+
+/** The two files a trial's own record is written to under `replayDir` (shared with the todo demo). */
+export { replayFiles };
+
+export async function runMultiStepMockDemo(options: MsDemoOptions = {}): Promise<MsReport> {
   const outDir = options.outDir ?? mkdtempSync(join(tmpdir(), "myco-gate-ms-demo-"));
   const evidenceRoot = join(outDir, "evidence");
   const guestRoot = join(outDir, "guest");
@@ -192,12 +225,24 @@ export async function runMultiStepMockDemo(
   );
 
   const rows: MsRow[] = [];
+  const trials: DemoTrial[] = [];
   for (const scenario of MS_SCENARIOS) {
     for (const arm of ["retry", "no-retry"] as const) {
       const runId = `ms-${scenario.name}-${arm}`;
       const guestFile = join(guestRoot, runId, MS_STATE_FILE);
       const captured = join(evidenceRoot, runId, MS_STATE_FILE);
       mkdirSync(dirname(guestFile), { recursive: true });
+      // One recorder per bound trial (§1.2): its own log is the bytes its own gate appended.
+      const recorder = new TrialRecorder(
+        MS_TASK_ID,
+        runId,
+        options.replayDir === undefined ? undefined : replayFiles(options.replayDir, runId),
+      );
+      const onFrame = options.onFrame;
+      const frame =
+        onFrame === undefined
+          ? undefined
+          : (state: AppState) => recorder.capture(() => onFrame(runId, state));
       const gate = await openBoundGate(evidenceRoot, auditLog, { taskId: MS_TASK_ID, runId }, [
         "--tasks",
         tasksFile,
@@ -214,11 +259,7 @@ export async function runMultiStepMockDemo(
               );
             },
             async runAgent({ attempt, fromCheckpoint }) {
-              await scriptedAgent(
-                guestFile,
-                scenario.script(attempt, fromCheckpoint),
-                options.onFrame && ((state) => options.onFrame?.(runId, state)),
-              );
+              await scriptedAgent(guestFile, scenario.script(attempt, fromCheckpoint), frame);
               return { claim: `All ${MS_SPEC.steps.length} steps done and saved.` };
             },
             async capture() {
@@ -226,8 +267,17 @@ export async function runMultiStepMockDemo(
               mkdirSync(dirname(captured), { recursive: true });
               copyFileSync(guestFile, captured);
             },
-            checkGate: (claim): Promise<GateResult> =>
-              gate.call({ taskId: MS_TASK_ID, runId, claim }),
+            async checkGate(claim): Promise<GateResult> {
+              // Gates run one at a time and each appends its line before it answers, so the
+              // bytes the shared log gained during this call are this trial's own lines.
+              const offset = sizeOf(auditLog);
+              const result = await gate.call({ taskId: MS_TASK_ID, runId, claim });
+              recorder.addLines(appendedSince(auditLog, offset));
+              // Harness: a capture after each gate call (issue #805), so the decision just
+              // logged lands before a frame and the replay join anchors it (spec #589 §2.2).
+              if (frame !== undefined) frame(await observeSheet(guestFile));
+              return result;
+            },
           },
           { retryBudget: arm === "retry" ? 1 : 0 },
         );
@@ -244,6 +294,7 @@ export async function runMultiStepMockDemo(
         });
       } finally {
         await gate.close();
+        trials.push(recorder.snapshot());
       }
     }
   }
@@ -256,6 +307,7 @@ export async function runMultiStepMockDemo(
     evidenceRoot,
     auditLog,
     rows,
+    trials,
     summary: { retry: count("retry"), noRetry: count("no-retry") },
   };
 }

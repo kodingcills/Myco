@@ -124,6 +124,23 @@ export interface HeaderLine {
   readonly simulated: boolean;
   readonly plannerModelId: string;
   /**
+   * #737: the runner binds `gate-tasks.json` and `gate-result.json` by digest on its arm rows
+   * (`GATE_BINDING`, `src/pilot/gate-result.ts`). Absent on runs written before #737.
+   */
+  readonly gateBinding?: string;
+  /**
+   * #737, with `gateBinding`: per task id of the plan, the digest of its `gate-tasks.json` and
+   * whether the gate registers it (`gateTasksBinding`, `src/pilot/gate-result.ts`).
+   */
+  readonly gateTasks?: Readonly<
+    Record<string, { readonly sha256: string; readonly registrable: boolean }>
+  >;
+  /**
+   * #1001, with `gateBinding`: the prefix of every trial key of the run
+   * (`trialKeyFor(prefix, taskId, attempt)`), so a trial key names its task (`headerTrialOf`).
+   */
+  readonly trialKeyPrefix?: string;
+  /**
    * Present only on a plumbing-check run (#756, `src/pilot/plumbing.ts`): the plan hash and
    * trial base the one trial checks. Such a run is never evidence.
    */
@@ -188,7 +205,14 @@ export const R1_ATTEMPT_LEDGER_FILE = "attempts.jsonl";
 
 export function loadLedger(path: string): LedgerState {
   if (!existsSync(path)) return { header: null, byTask: new Map(), ends: [], torn: false };
-  const text = readFileSync(path, "utf8");
+  return parseLedger(readFileSync(path, "utf8"), path);
+}
+
+/**
+ * `loadLedger` on text already read (`path` only labels its errors), for a reader that must
+ * parse exactly the bytes it read from one file descriptor (`src/proof/from-pilot.ts`, #851).
+ */
+export function parseLedger(text: string, path: string): LedgerState {
   const torn = text.length > 0 && !text.endsWith("\n");
   const lines = text.split("\n");
   if (lines[lines.length - 1] === "") lines.pop();

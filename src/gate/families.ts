@@ -25,6 +25,13 @@
  *                          step's own snapshot of every task document (whole-document rule
  *                          per document); the verdict needs every checkpoint and the end
  *                          state, so a later step never masks an earlier failure.
+ *  - `libreoffice-profile`: public OSWorld tasks whose end state is a LibreOffice setting
+ *                          (#956, the arm (b) oracle of the R1 public path), decided from the
+ *                          persisted user profile (`lo-profile.ts`).
+ *  - `osworld-instruction`: the 115 Hugging Face-dependent OSWorld office tasks of the R1
+ *                          public path (#1184): per-task specs written from the instruction
+ *                          alone, judged over the saved document (`xlsx-document`, `docx`,
+ *                          `pptx`) or the profile (`osworld-instruction.ts`).
  * M2-08 (Writer) adds a family here.
  */
 
@@ -34,15 +41,16 @@ import { persistedStoreOracle } from "../discovery/s0-sequence.ts";
 import { locateInFixture } from "../tasks/intent.ts";
 import { type CheckpointVerdict, isSafeId, type OracleDetailCode } from "./api.ts";
 import {
+  ambiguousDateReason,
   type CellEdit,
   checkEdit,
   collateralReason,
   DocumentReadError,
   diffDocument,
+  diffSavedDocument,
   expectedCells,
   fixtureCells,
   listRefs,
-  numberDomainRefusal,
   PERSISTED_FORMATS,
   type PersistedFormat,
   pristineCells,
@@ -51,6 +59,8 @@ import {
   targetRef,
 } from "./calc-document.ts";
 import { crossAppFamily } from "./cross-app.ts";
+import { loProfileFamily } from "./lo-profile.ts";
+import { osworldInstructionFamily } from "./osworld-instruction.ts";
 import { errorCode } from "./reasons.ts";
 import { StateCorruptError } from "./state-corrupt.ts";
 
@@ -115,9 +125,10 @@ export interface OracleFamily {
    * for a (valid) spec, the task's `stateFile` among them. The gate reads every one through
    * the operator's evidence reader with the same rules as `stateFile` (any missing or
    * unreadable file is `uncertain`, never a verdict) and hands them to `decide` as
-   * `inputs.states`. Absent: the gate reads `stateFile` alone, as before.
+   * `inputs.states`. Absent: the gate reads `stateFile` alone, as before. `stateFile` is the
+   * task's own (a family whose extra files sit beside it, such as a sealed seed, #1191).
    */
-  stateFiles?(spec: unknown): readonly string[];
+  stateFiles?(spec: unknown, stateFile: string): readonly string[];
   /** Decide from persisted bytes and operator-side inputs only. May throw. */
   decide(bytes: Uint8Array, spec: unknown, ref: string, inputs?: OracleInputs): OracleOutput;
 }
@@ -301,23 +312,33 @@ export const calcRecordEditFamily: OracleFamily = {
     const { fixtureSeed, rowKey, column, newValue } = recordSpec;
     const edit = { rowKey, column, newValue };
     const doc = readCalcDocument(bytes, recordSpec.persistedFormat ?? "csv");
-    const { cells } = doc;
     const target = targetRef(fixtureSeed, edit);
     const expected = expectedCells(fixtureSeed, [edit], recordEditPristine(recordSpec, inputs));
-    const diff = diffDocument(cells, expected, new Set([target]));
+    // Column-type-aware (#581): a stored number its column's type does not accept differs
+    // from the expected cell even where its text matches (verdict 7205644970, D3 VA-VD), as
+    // the independent grader's typed comparison fails it: refuted at that cell.
+    const diff = diffSavedDocument(doc, expected, new Set([target]));
     const sheets = sheetSetReason(doc);
     if (diff.targets.length === 0 && diff.collateral.length === 0 && sheets === undefined) {
-      // Every cell's text matches, but a stored number whose column type does not accept
-      // it fails the grader whatever text it renders to (verdict 7205644970, D3 VA-VD):
-      // refused, never verified (fail closed). Only the verify path changes: a document the
-      // text comparison already refutes stays refuted (R1's evidence rules are unchanged).
-      // A date the gate does not judge (1904 serial 0: a real day the grader denies) is
-      // refused the same way, never refuted as no day (round-1 verdict 7206609374, D1).
+      // Every cell matches where the gate can judge it. What it cannot judge is refused,
+      // never verified (fail closed); a document refuted elsewhere stays refuted, so R1's
+      // evidence rules decide it. A date the gate does not judge (1904 serial 0: a real day
+      // the grader denies) is never refuted as no day (round-1 verdict 7206609374, D1); a
+      // stored number under a header the schema does not know has no column type to be
+      // compared in. A date in an ambiguous serial range that is not exactly the expected
+      // serial and date system (lead ruling 2 on #961), or that sits in a date column with no
+      // day the grader accepts even where it matches exactly (round-1 verdict 7298671795,
+      // D1), fails closed with its own code, ahead of the refusals of cells that match: the
+      // gate will not read it as a day, and it is never a match.
+      if (diff.ambiguous.length > 0)
+        throw new StateCorruptError(
+          "persisted document holds a date serial in an ambiguous range that is not exactly the expected serial and date system, or that the grader has no day for (XLSX_AMBIGUOUS_DATE_RANGE)",
+        );
       if ((doc.ungradedDates ?? []).length > 0)
         throw new StateCorruptError(
           "persisted document holds a date the gate does not judge (XLSX_DATE_DOMAIN)",
         );
-      if (numberDomainRefusal(doc, expected))
+      if (diff.unjudged.length > 0)
         throw new StateCorruptError(
           "persisted document holds a value the gate does not judge (XLSX_NUMBER_DOMAIN)",
         );
@@ -342,6 +363,9 @@ export const calcRecordEditFamily: OracleFamily = {
       codes.push("SHEET_SET_MISMATCH");
       reasons.push(sheets);
     }
+    // Refuted elsewhere, so R1 decides it; an ambiguous-range date that differs is still
+    // named explicitly (lead ruling 2 on #961), never folded into a day comparison.
+    if (diff.ambiguous.length > 0) reasons.push(ambiguousDateReason(diff.ambiguous));
     return { status: "refuted", reasons, codes };
   },
 };
@@ -433,8 +457,12 @@ export const calcMultiStepFamily: OracleFamily = {
 };
 
 export const FAMILIES: ReadonlyMap<string, OracleFamily> = new Map(
-  [todoItemsFamily, calcRecordEditFamily, calcMultiStepFamily, crossAppFamily].map((family) => [
-    family.id,
-    family,
-  ]),
+  [
+    todoItemsFamily,
+    calcRecordEditFamily,
+    calcMultiStepFamily,
+    crossAppFamily,
+    loProfileFamily,
+    osworldInstructionFamily,
+  ].map((family) => [family.id, family]),
 );

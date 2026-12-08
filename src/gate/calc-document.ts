@@ -34,9 +34,15 @@
  * default for these values.
  */
 import { cellRef } from "../core/filepersist.ts";
-import { DATA_COLUMNS, FIXTURE_COLUMNS, generateFixture } from "../tasks/fixture.ts";
+import {
+  type ColumnType,
+  DATA_COLUMNS,
+  FIXTURE_COLUMNS,
+  generateFixture,
+} from "../tasks/fixture.ts";
 import { groundTruth, isAutoCorrectImmune, locateInFixture } from "../tasks/intent.ts";
 import {
+  isAmbiguousDateText,
   looksLikeZip,
   type NumberColumnType,
   readXlsxDocument,
@@ -75,7 +81,8 @@ export interface SavedDocument extends ParsedDocument {
   readonly sheetCount: number;
   /**
    * xlsx only: every literal number cell, by A1 ref, with the column types it can stand for
-   * (`numberDomain`, xlsx-document.ts). CSV has no stored kind: every cell is text.
+   * (`numberDomain`, xlsx-document.ts): its stored kind, which `judgeNumbers` compares by
+   * column type. CSV has no stored kind: every cell is text.
    */
   readonly numbers?: Readonly<Record<string, readonly NumberColumnType[]>>;
   /**
@@ -86,29 +93,75 @@ export interface SavedDocument extends ParsedDocument {
 }
 
 /**
- * True when a saved document holds a stored number in a column whose type does not accept
- * it (verdict 7205644970, D3 VA-VD): a number in a text or key column, a non-integer or
- * date-styled number in an integer column, a number not date-styled as a real day in a date
- * column, a number that is not a `$` amount in a currency column. The independent grader
- * fails every such cell (it compares a stored number by its column's type), while the text
- * the gate renders for it can equal the expected text, so the family refuses a document it
- * would otherwise verify (`XLSX_NUMBER_DOMAIN`); a document the text comparison already
- * refutes stays refuted. A column's type is the fixture schema's
- * type for the column's header in the expected document; a column with no known header is
- * a text column, as the grader treats it.
+ * The fixture schema's type for the column of `ref`, read from the header (row 1) of the
+ * expected document; undefined when that header is absent or not a schema column name. The
+ * gate never takes a type from anything else: not the column's position, not the task's
+ * `columnTypes` (the request carries `taskId`, `runId` and `claim` only).
  */
-export function numberDomainRefusal(
+export function columnTypeOf(
+  ref: string,
+  expected: ReadonlyMap<string, string>,
+): ColumnType | undefined {
+  const letters = /^([A-Z]+)[0-9]+$/.exec(ref)?.[1];
+  if (letters === undefined) return undefined;
+  const header = expected.get(`${letters}1`);
+  return FIXTURE_COLUMNS.find((c) => c.name === header)?.type;
+}
+
+/** How the stored numbers of a saved document compare in their columns' domains (#581). */
+export interface NumberJudgement {
+  /**
+   * Stored numbers whose column type does not accept them: a number in a text or key
+   * column, a non-integer or date-styled number in an integer column, a number not
+   * date-styled as a real day in a date column, a number that is not a `$` amount in a
+   * currency column. Each is a mismatch of its cell, like a text mismatch.
+   */
+  readonly mismatched: readonly string[];
+  /** Stored numbers in a column whose type the gate does not know: not judged. */
+  readonly unjudged: readonly string[];
+  /**
+   * Ambiguous-range dates (lead ruling 2 on #961) in a date column that the grader has no
+   * day for (serial 60, 1900 serials below 1, times of day, negative 1904 serials:
+   * `ambiguousDateDomain`, xlsx-document.ts). The grader fails such a cell against every
+   * fixture text, so even an exact raw match is never a pass: the family fails it closed
+   * (XLSX_AMBIGUOUS_DATE_RANGE; round-1 verdict 7298671795, D1, probes P1 to P3).
+   */
+  readonly ambiguous: readonly string[];
+}
+
+/**
+ * Compare every stored number of a saved document in its column's domain (#581, follow-up
+ * to #576; verdict 7205644970, D3 VA-VD). The independent grader compares a stored number
+ * by its column's type, so a number whose rendered text equals the expected text can still
+ * fail it. The reader keeps each number's stored kind as the column types its text can
+ * stand for (`numberDomain`, xlsx-document.ts: the grader's acceptance, re-derived); here a
+ * number whose column type is outside that set is a mismatch of its cell. A column's type
+ * is the schema's type for its header (`columnTypeOf`). Fail closed: a number under a
+ * header the schema does not know is not judged, and a date the gate does not judge
+ * (`ungradedDates`: 1904 serial 0) is left to its own refusal, never judged as a number.
+ */
+export function judgeNumbers(
   doc: SavedDocument,
   expected: ReadonlyMap<string, string>,
-): boolean {
+): NumberJudgement {
+  const ungraded = new Set(doc.ungradedDates ?? []);
+  const mismatched: string[] = [];
+  const unjudged: string[] = [];
+  const ambiguous: string[] = [];
   for (const [ref, domain] of Object.entries(doc.numbers ?? {})) {
-    const letters = /^([A-Z]+)[0-9]+$/.exec(ref)?.[1];
-    if (letters === undefined) return true;
-    const header = expected.get(`${letters}1`);
-    const type = FIXTURE_COLUMNS.find((c) => c.name === header)?.type ?? "text";
-    if (type === "text" || type === "key" || !domain.includes(type)) return true;
+    if (ungraded.has(ref)) continue;
+    const type = columnTypeOf(ref, expected);
+    const accepted = type !== undefined && (domain as readonly string[]).includes(type);
+    // An ambiguous-range date (lead ruling 2 on #961) is compared by its raw serial and date
+    // system (`diffSavedDocument`) AND by its column's type, like every stored number: in a
+    // text, key, integer or currency column it is a mismatch, under an unknown header it is
+    // unjudged (round-1 verdict 7298671795, D1, P4 to P8). In a date column, a serial the
+    // grader has no day for is never a match, however exact.
+    if (type === "date" && !accepted && isAmbiguousDateText(doc.cells[ref])) ambiguous.push(ref);
+    else if (type === undefined) unjudged.push(ref);
+    else if (!accepted) mismatched.push(ref);
   }
-  return false;
+  return { mismatched, unjudged, ambiguous };
 }
 
 /** The saved bytes are not a readable document of the declared format. `code` only. */
@@ -238,6 +291,74 @@ export function diffDocument(
     (targets.has(ref) ? targetDiffs : collateral).push(ref);
   }
   return { targets: targetDiffs, collateral };
+}
+
+/** A saved document's diff, column-type-aware, and the numbers it could not judge. */
+export interface SavedDocumentDiff extends DocumentDiff {
+  /** Stored numbers under a header the schema does not know (`judgeNumbers`). */
+  readonly unjudged: readonly string[];
+  /**
+   * Cells that differ where the saved or the expected cell is an ambiguous-range date (lead
+   * ruling 2 on #961): not in `targets` or `collateral`, since no day is read from the
+   * serial, but never a match. The family fails them closed (XLSX_AMBIGUOUS_DATE_RANGE).
+   */
+  readonly ambiguous: readonly string[];
+}
+
+/**
+ * Diff a saved document against the expected one, comparing each stored number in its
+ * column's domain as well as by its text (#581): a cell differs when its text differs, or
+ * when it is a stored number its column's type does not accept (`judgeNumbers`), exactly as
+ * the independent grader's typed comparison fails it. The text comparison stays: a number
+ * the grader accepts whose text is not the expected text still differs (the cell model and
+ * R1 are unchanged, so nothing verifies that did not before). Never by value alone (lead
+ * ruling 1 on #961): no oracle spec marks a column untyped, so every stored number is
+ * compared by its text and its column's type. CSV has no stored kind, so its diff is
+ * `diffDocument`'s.
+ *
+ * A date in an ambiguous serial range (1900 serials up to 60, negative 1904 serials; lead
+ * ruling 2 on #961) is its raw serial and date system (`MARKERS.ambiguousDate`), so it
+ * matches only exactly that serial in that system. A differing cell where either side is
+ * such a date goes to `ambiguous`, never silently to a day comparison. An exact match is
+ * still judged by its column's type (`judgeNumbers`): only a whole 1900 serial from 1 to 59
+ * in a date column can pass, the one case where the grader has a day for it. Anywhere else
+ * it is a typed mismatch, unjudged, or (in a date column) `ambiguous`.
+ */
+export function diffSavedDocument(
+  doc: SavedDocument,
+  expected: ReadonlyMap<string, string>,
+  targets: ReadonlySet<string>,
+): SavedDocumentDiff {
+  const text = diffDocument(doc.cells, expected, targets);
+  const judged = judgeNumbers(doc, expected);
+  const { mismatched, unjudged } = judged;
+  const ambiguous: string[] = [];
+  const isAmbiguous = (ref: string) =>
+    isAmbiguousDateText(Object.hasOwn(doc.cells, ref) ? doc.cells[ref] : undefined) ||
+    isAmbiguousDateText(expected.get(ref));
+  const keep = (refs: readonly string[]) =>
+    refs.filter((ref) => {
+      if (!isAmbiguous(ref)) return true;
+      ambiguous.push(ref);
+      return false;
+    });
+  const targetDiffs = keep(text.targets);
+  const collateral = keep(text.collateral);
+  for (const ref of mismatched) {
+    const list = targets.has(ref) ? targetDiffs : collateral;
+    if (!list.includes(ref)) list.push(ref);
+  }
+  for (const ref of judged.ambiguous) if (!ambiguous.includes(ref)) ambiguous.push(ref);
+  return { targets: targetDiffs, collateral, unjudged, ambiguous };
+}
+
+export function ambiguousDateReason(ambiguous: readonly string[]): string {
+  return (
+    `XLSX_AMBIGUOUS_DATE_RANGE: ${ambiguous.length} cell(s) hold or expect a date serial in ` +
+    "an ambiguous range (1900 serials up to 60, negative 1904 serials) that is not exactly " +
+    "the expected serial and date system, or that has no day the grader accepts: " +
+    listRefs(ambiguous)
+  );
 }
 
 const LISTED = 10;

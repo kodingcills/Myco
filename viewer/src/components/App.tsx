@@ -1,11 +1,13 @@
 import { Popover } from "@base-ui/react/popover";
 import { Tabs } from "@base-ui/react/tabs";
 import { PanelLeft, PanelRight } from "lucide-react";
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { parseHeadToHead, resolveSameOriginReportUrl } from "../data/head-to-head.ts";
 import { joinSteps } from "../data/steps.ts";
 import { droppedFiles, selectionName } from "../open-files.ts";
 import { type Mode, useActiveRun, useViewer } from "../store.ts";
+import { CanvasApp } from "./canvas/CanvasApp.tsx";
+import { SavedCanvasFocus } from "./canvas/SavedCanvasFocus.tsx";
 import { CompareApp } from "./HeadToHead.tsx";
 import { Inspector } from "./Inspector.tsx";
 import { OpenPicker, OpenScreen } from "./OpenScreen.tsx";
@@ -89,8 +91,27 @@ function focusRegion(name: string, lastFocus: Map<string, HTMLElement>) {
   return target;
 }
 
+function isCanvasHash(hash: string) {
+  return hash === "#/canvas" || hash.startsWith("#/canvas?") || hash.startsWith("#/canvas/");
+}
+
 export function App() {
+  const [canvasRoute, setCanvasRoute] = useState(() =>
+    typeof location === "undefined" ? false : isCanvasHash(location.hash),
+  );
+  useEffect(() => {
+    const sync = () => setCanvasRoute(isCanvasHash(location.hash));
+    window.addEventListener("hashchange", sync);
+    return () => window.removeEventListener("hashchange", sync);
+  }, []);
+  return canvasRoute ? <CanvasApp /> : <ViewerApp />;
+}
+
+function ViewerApp() {
   const run = useActiveRun();
+  const [focusedRun, setFocusedRun] = useState<string>();
+  const savedFocus = focusedRun !== undefined && focusedRun === run?.key;
+  const closeSavedFocus = useCallback(() => setFocusedRun(undefined), []);
   const mode = useViewer((state) => state.mode);
   const setMode = useViewer((state) => state.setMode);
   const source = useViewer((state) => state.selection.source);
@@ -208,6 +229,7 @@ export function App() {
       useViewer.setState(panel === "runs" ? { sidebarOpen: !open } : { inspectorOpen: !open });
     }
     function keys(event: KeyboardEvent) {
+      if (savedFocus) return;
       setMod(event.metaKey || event.ctrlKey);
       if (
         event.defaultPrevented ||
@@ -340,7 +362,7 @@ export function App() {
       window.removeEventListener("keyup", modifiers);
       window.removeEventListener("blur", blur);
     };
-  }, [help, narrow, picker, showSidebar, index, rows, flagged]);
+  }, [help, narrow, picker, showSidebar, index, rows, flagged, savedFocus]);
 
   // biome-ignore lint/correctness/useExhaustiveDependencies: The shared center resets on run or mode changes.
   useEffect(() => {
@@ -350,6 +372,18 @@ export function App() {
   const parseError = run?.data.parseErrors[0];
   const error = compareError ?? dropError ?? run?.error;
   if (comparison) return <CompareApp />;
+  if (run && savedFocus) {
+    return (
+      <SavedCanvasFocus
+        key={run.key}
+        run={run}
+        rows={rows}
+        index={index}
+        digits={digits}
+        onClose={closeSavedFocus}
+      />
+    );
+  }
 
   return (
     // biome-ignore lint/a11y/noStaticElementInteractions: The window-wide drop zone has an equivalent keyboard picker.
@@ -471,6 +505,19 @@ export function App() {
             }
           }}
         />
+        {run && (
+          <button
+            type="button"
+            data-button
+            disabled={run.loading || Boolean(run.error)}
+            onClick={() => {
+              if (!index.has(step ?? -1) && rows[0]) useViewer.getState().selectStep(rows[0].step);
+              setFocusedRun(run.key);
+            }}
+          >
+            Open in Focus
+          </button>
+        )}
         <OpenPicker trigger={openTrigger} open={picker} setOpen={setPicker}>
           Open
         </OpenPicker>
