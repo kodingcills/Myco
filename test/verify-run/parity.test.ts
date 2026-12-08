@@ -41,6 +41,7 @@ import { buildXaTaskSet } from "../../src/tasks/cross-app-taskset.ts";
 import { verifyMain } from "../../src/verify-run/cli.ts";
 import { type VerifyResult, verifyRun } from "../../src/verify-run/verify.ts";
 import { CALC_SPEC, calcCsv, tempRoot, writeState } from "../gate/helpers.ts";
+import { bgSolid, pptx } from "../gate/ooxml-fixtures.ts";
 import { capture, mockDemo, verifyOutputProblems } from "./helpers.ts";
 
 const ROOT = resolve(import.meta.dirname, "..", "..");
@@ -165,6 +166,25 @@ function loProfileFixtures(): Fixture[] {
   }));
 }
 
+/** #1184: an instruction-spec task (green background on slide 1) over saved decks. */
+function instructionFixtures(): Fixture[] {
+  const root = tempRoot();
+  const entries = loadTasksFile(join(ROOT, "src", "gate", "osworld-tasks.json"));
+  const taskId = "9cf05d24-6bd9-4dae-8967-f67d88f5d38a";
+  const stateFile = entries.find((e) => e.id === taskId)?.stateFile as string;
+  const deck = (hex: string) => pptx([{ tree: "", bg: bgSolid(hex) }]);
+  writeState(root, "deck-green", stateFile, deck("00A933"));
+  writeState(root, "deck-red", stateFile, deck("FF0000"));
+  return ["deck-green", "deck-red", "deck-missing"].map((runId) => ({
+    family: "osworld-instruction",
+    entries,
+    builtin: false,
+    evidenceRoot: root,
+    taskId,
+    runId,
+  }));
+}
+
 /** `gate.check` on a fresh gate bound to the same assignment over the same evidence. */
 async function gateDecides(f: Fixture): Promise<GateResult> {
   const assignment = { taskId: f.taskId, runId: f.runId };
@@ -199,6 +219,7 @@ beforeAll(async () => {
     ...(await crossAppFixtures()),
     ...calcRecordEditFixtures(),
     ...loProfileFixtures(),
+    ...instructionFixtures(),
   ];
 }, 60_000);
 
