@@ -19,7 +19,7 @@
  * Reasons name a category, never a value. Independence: it reads the two documents and the
  * spec's checks only (test/benchmark/independence.test.ts).
  */
-import type { DocxDocument, DocxParagraph } from "./docx-document.ts";
+import type { DocxDocument, DocxNoteToken, DocxParagraph } from "./docx-document.ts";
 import type { Check } from "./osworld-instruction.ts";
 import type { PptxDocument, PptxShape, PptxSlide } from "./pptx-document.ts";
 import type { SheetStructure, StructureCell } from "./xlsx-structure.ts";
@@ -259,7 +259,11 @@ export function docxSeedDiff(
         out.set(p, [...(out.get(p) ?? []), new RegExp(`^\\s*${String(c.instr)}\\b`, "i")]);
     return out;
   };
-  /** Resolve each paragraph's note references to note-part ordinals so moves, swaps and id-swaps differ (#1197). */
+  /**
+   * Resolve each paragraph's note references to note-part ordinals and within-paragraph
+   * position (`text(r.before)`), so moves across or within a paragraph, swaps and id-swaps
+   * all differ (#1197, B3).
+   */
   const noteKey = (doc: DocxDocument) => {
     const indexByKind = {
       footnote: new Map(doc.notes.footnotes.map((n, i) => [n.id, i])),
@@ -269,9 +273,12 @@ export function docxSeedDiff(
     return (p: DocxParagraph) =>
       p.noteRefs.map((r) => {
         const idx = indexByKind[r.kind].get(r.id);
-        return idx === undefined ? `${r.kind}:id:${r.id}` : `${r.kind}:${idx}`;
+        const key = idx === undefined ? `${r.kind}:id:${r.id}` : `${r.kind}:${idx}`;
+        return { key, before: text(r.before) };
       });
   };
+  const imagesOf = (p: DocxParagraph) =>
+    p.imagesAt.map((img) => ({ sha256: img.sha256, before: text(img.before) }));
   const prints = (
     doc: DocxDocument,
     others: (p: DocxParagraph) => RegExp[],
@@ -313,7 +320,7 @@ export function docxSeedDiff(
                   .filter((x) => !(kind === "footers" && pageNumber && /^\s*PAGE\b/i.test(x)))
                   .map(instr),
                 refs: refsOf(p),
-                images: p.imageHashes,
+                images: imagesOf(p),
               }))
               .filter(
                 (x) =>
@@ -346,11 +353,14 @@ export function docxSeedDiff(
       }
     }
   }
-  // Footnotes, endnotes and comments (#1191 round 3 B4, #1197): no check names them, so each
-  // note's exact per-paragraph text (no whitespace folding or target-text stripping) and
+  // Footnotes, endnotes and comments (#1191 round 3 B4, #1197 B2/B4): no check adds or removes
+  // them, so each note's exact per-paragraph token stream (whitespace and structural elements
+  // exact, no target-text stripping; case folded only when a `docx.case` check is present) and
   // reference placement must match the seed's.
+  const noteToken = (tok: DocxNoteToken) =>
+    typeof tok === "string" ? (fold ? tok.toLowerCase() : tok) : tok;
   const notes = (d: DocxDocument, kind: "footnotes" | "endnotes" | "comments") =>
-    JSON.stringify(d.notes[kind].map((n) => n.paragraphs));
+    JSON.stringify(d.notes[kind].map((n) => n.paragraphs.map((p) => p.map(noteToken))));
   for (const kind of ["footnotes", "endnotes", "comments"] as const)
     if (notes(seed, kind) !== notes(saved, kind))
       return changed(`${kind} differ from the sealed seed`);
@@ -370,7 +380,7 @@ export function docxSeedDiff(
     return changed("a table outside the checked targets differs from the sealed seed");
   const placedImages = (d: DocxDocument) =>
     d.paragraphs
-      .map((p) => ({ text: text(p.textOutsideFields), images: p.imageHashes }))
+      .map((p) => ({ text: text(p.textOutsideFields), images: imagesOf(p) }))
       .filter((x) => x.text !== "" || x.images.length > 0);
   if (JSON.stringify(placedImages(seed)) !== JSON.stringify(placedImages(saved)))
     return changed("a picture outside the checked targets was added, removed or replaced");
@@ -384,6 +394,13 @@ export function docxSeedDiff(
 const isTitle = (s: PptxShape) => s.placeholder === "title" || s.placeholder === "ctrTitle";
 const isBody = (s: PptxShape) =>
   s.kind === "text" && (s.placeholder === "body" || s.placeholder === "obj");
+/**
+ * Normalized placeholder role class (#1197 B1): LibreOffice's PPTX exporter writes `ctrTitle`
+ * as `title` and typeless content placeholders (`obj`) as `body`. Comparing role classes avoids
+ * false refusals on PowerPoint-written seeds re-saved by Impress while still catching a swap
+ * between title and body.
+ */
+const shapeRole = (s: PptxShape) => (isTitle(s) ? "title" : isBody(s) ? "body" : "other");
 
 /** Slide numbers (0-based) a selector names, against a deck of `n` slides. */
 function slidesOf(sel: unknown, n: number): number[] {
@@ -422,7 +439,7 @@ function slidePrint(slide: PptxSlide, rule: SlideRule | undefined): string {
   const left = (s: PptxShape) => rule?.text.some((f) => f(s)) ?? false;
   const texts = slide.shapes
     .filter((s) => s.kind === "text" && s.text.trim() !== "" && !left(s))
-    .map((s) => `${s.placeholder ?? ""}\u0000${norm(s.text)}`)
+    .map((s) => `${shapeRole(s)}\u0000${norm(s.text)}`)
     .sort();
   const tables = slide.shapes
     .filter((s) => s.kind === "table" && !(rule?.tables ?? false))

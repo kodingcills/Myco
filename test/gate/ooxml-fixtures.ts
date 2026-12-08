@@ -49,6 +49,13 @@ export interface DocxParts {
   readonly images?: Readonly<
     Record<string, { readonly target: string; readonly bytes: Uint8Array }>
   >;
+  /** Embedded images for header/footer parts, keyed by part rel id (e.g. `rIdH1`) (#1197). */
+  readonly partImages?: Readonly<
+    Record<
+      string,
+      Readonly<Record<string, { readonly target: string; readonly bytes: Uint8Array }>>
+    >
+  >;
 }
 
 /** An inline drawing holding one embedded picture blip (`r:embed`) (#1197). */
@@ -127,6 +134,23 @@ export function docx(parts: DocxParts): Uint8Array {
     ]),
     ...images.map(([, img]): [string, Uint8Array] => [`word/media/${img.target}`, img.bytes]),
   ];
+  for (const [partId, imgMap] of Object.entries(parts.partImages ?? {})) {
+    const entries = Object.entries(imgMap);
+    files.push([
+      `word/_rels/${partId}.xml.rels`,
+      rels(
+        entries.map(([id, img]): [string, string, string] => [
+          id,
+          `${REL}/image`,
+          `media/${img.target}`,
+        ]),
+      ),
+    ]);
+    for (const [, img] of entries) {
+      const mediaPath = `word/media/${img.target}`;
+      if (!files.some(([name]) => name === mediaPath)) files.push([mediaPath, img.bytes]);
+    }
+  }
   return writeZip(
     files.map(([name, data]) => ({ name, data: typeof data === "string" ? enc(data) : data })),
   );

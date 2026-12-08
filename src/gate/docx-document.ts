@@ -60,10 +60,19 @@ export interface DocxRun {
   readonly props: RunProps;
 }
 
-/** One reference to a footnote, endnote or comment inside a paragraph (#1197). */
+/** One reference to a footnote, endnote or comment inside a paragraph (#1197, B3). */
 export interface DocxNoteRef {
   readonly kind: "footnote" | "endnote" | "comment";
   readonly id: string;
+  /** Paragraph text outside fields preceding this reference. */
+  readonly before: string;
+}
+
+/** One embedded picture inside a paragraph, with its content digest and position (#1197). */
+export interface DocxImageRef {
+  readonly sha256: string;
+  /** Paragraph text outside fields preceding this picture. */
+  readonly before: string;
 }
 
 export interface DocxParagraph {
@@ -86,10 +95,10 @@ export interface DocxParagraph {
    * check can tell a field tabbed away from the paragraph start from one at the start).
    */
   readonly fieldsAt: readonly { readonly instr: string; readonly before: string }[];
-  /** Footnote, endnote and comment references in document order (#1197). */
+  /** Footnote, endnote and comment references in document order, with preceding text (#1197). */
   readonly noteRefs: readonly DocxNoteRef[];
-  /** SHA-256 hex digest of each embedded picture in the paragraph, in order ("" when unlinked) (#1197). */
-  readonly imageHashes: readonly string[];
+  /** Embedded pictures in document order, with SHA-256 hex digest ("" when unlinked) and preceding text (#1197). */
+  readonly imagesAt: readonly DocxImageRef[];
   readonly images: number;
   readonly inTable: boolean;
 }
@@ -111,10 +120,17 @@ export interface DocxSection {
   readonly headers: readonly DocxFooter[];
 }
 
-/** One footnote, endnote or comment: its XML id and exact paragraph texts (#1197). */
+/**
+ * One token in a note paragraph (#1197 B4): either literal `w:t` text (adjacent runs merged)
+ * or a distinct structural element marker (`tab`, `ptab`, `br`, `pageBreak`, `cr`,
+ * `noBreakHyphen`, `softHyphen`) that cannot collide with literal characters in `w:t`.
+ */
+export type DocxNoteToken = string | { readonly el: string };
+
+/** One footnote, endnote or comment: its XML id and exact per-paragraph token streams (#1197). */
 export interface DocxNote {
   readonly id: string;
-  readonly paragraphs: readonly string[];
+  readonly paragraphs: readonly (readonly DocxNoteToken[])[];
 }
 
 /**
@@ -410,7 +426,7 @@ function readParagraph(p: XmlElement, walk: Walk, inTable: boolean): DocxParagra
   const runs: DocxRun[] = [];
   const fieldsAt: { instr: string; before: string }[] = [];
   const noteRefs: DocxNoteRef[] = [];
-  const imageHashes: string[] = [];
+  const imagesAt: DocxImageRef[] = [];
   let images = 0;
   let text = "";
   // #1191: the paragraph's text without the displayed results of its fields (a simple field's
@@ -444,7 +460,8 @@ function readParagraph(p: XmlElement, walk: Walk, inTable: boolean): DocxParagra
       if (c.ns !== W_NS) {
         if (c.local === "AlternateContent" && descendants(c).some(isBlip)) {
           images++;
-          imageHashes.push(...readImageHashes(c, walk, true));
+          for (const sha256 of readImageHashes(c, walk, true))
+            imagesAt.push({ sha256, before: plain });
         }
         continue;
       }
@@ -472,13 +489,13 @@ function readParagraph(p: XmlElement, walk: Walk, inTable: boolean): DocxParagra
           add("-");
           break;
         case "footnoteReference":
-          noteRefs.push({ kind: "footnote", id: wAttr(c, "id") ?? "" });
+          noteRefs.push({ kind: "footnote", id: wAttr(c, "id") ?? "", before: plain });
           break;
         case "endnoteReference":
-          noteRefs.push({ kind: "endnote", id: wAttr(c, "id") ?? "" });
+          noteRefs.push({ kind: "endnote", id: wAttr(c, "id") ?? "", before: plain });
           break;
         case "commentReference":
-          noteRefs.push({ kind: "comment", id: wAttr(c, "id") ?? "" });
+          noteRefs.push({ kind: "comment", id: wAttr(c, "id") ?? "", before: plain });
           break;
         case "fldChar": {
           const kind = wAttr(c, "fldCharType");
@@ -499,7 +516,8 @@ function readParagraph(p: XmlElement, walk: Walk, inTable: boolean): DocxParagra
           if (descendants(c).some((d) => d.local === "txbxContent")) ooxmlFail("DOCX_TEXT_BOX");
           if (descendants(c).some(isBlip) || c.local !== "drawing") {
             images++;
-            imageHashes.push(...readImageHashes(c, walk, true));
+            for (const sha256 of readImageHashes(c, walk, true))
+              imagesAt.push({ sha256, before: plain });
           }
           break;
         default:
@@ -537,7 +555,7 @@ function readParagraph(p: XmlElement, walk: Walk, inTable: boolean): DocxParagra
     fields: fieldsAt.map((f) => f.instr),
     fieldsAt,
     noteRefs,
-    imageHashes,
+    imagesAt,
     images,
     inTable,
   };
@@ -648,28 +666,46 @@ export function readDocxDocument(bytes: Uint8Array): DocxDocument {
   return { paragraphs: body.paragraphs, tables: body.tables, sections, notes: readNotes(pkg) };
 }
 
-/** Exact text of a paragraph inside a note part (no whitespace normalization) (#1197). */
-function readNoteParagraph(p: XmlElement, counter: { t: number }): string {
-  let out = "";
+/**
+ * Exact token stream of a paragraph inside a note part (#1197 B4): merges consecutive `w:t`
+ * text runs while keeping `tab`, `ptab`, `br`, `cr`, `noBreakHyphen` and `softHyphen` as
+ * distinct element tokens so they never collide with literal characters in `w:t`. Refuses
+ * tracked changes, symbols and text boxes just like body paragraphs.
+ */
+function readNoteParagraph(p: XmlElement, counter: { t: number }): DocxNoteToken[] {
+  const out: DocxNoteToken[] = [];
+  const pushText = (s: string) => {
+    if (s === "") return;
+    const prev = out[out.length - 1];
+    if (typeof prev === "string") out[out.length - 1] = prev + s;
+    else out.push(s);
+  };
   for (const d of descendants(p)) {
     if (d.ns !== W_NS) continue;
+    const refused = REFUSED[d.local];
+    if (refused) ooxmlFail(refused);
     switch (d.local) {
       case "t":
         counter.t++;
-        out += ownText(d);
+        pushText(ownText(d));
         break;
       case "tab":
+        out.push({ el: "tab" });
+        break;
       case "ptab":
-        out += "\t";
+        out.push({ el: "ptab" });
         break;
       case "br":
-        out += wAttr(d, "type") === "page" ? "\f" : "\n";
+        out.push({ el: wAttr(d, "type") === "page" ? "pageBreak" : "br" });
         break;
       case "cr":
-        out += "\n";
+        out.push({ el: "cr" });
         break;
       case "noBreakHyphen":
-        out += "-";
+        out.push({ el: "noBreakHyphen" });
+        break;
+      case "softHyphen":
+        out.push({ el: "softHyphen" });
         break;
       default:
         break;

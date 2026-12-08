@@ -114,6 +114,7 @@ function shiftSharedFormula(raw: string, dCol: number, dRow: number): string | u
   const isIdentNext = (pos: number) => pos < n && /[A-Za-z0-9_(!.]/.test(raw[pos] as string);
   while (i < n) {
     const ch = raw[i] as string;
+    if (ch === "[" && (raw[i + 1] === "[" || isIdentPrev(i))) return undefined;
     if (ch === '"') {
       let j = i + 1;
       while (j < n) {
