@@ -20,6 +20,10 @@
  *   30 IMAGE_DIGEST_NOT_REGISTERED (v6: a desktop ledger line names an image digest other than
  *      the current pre-registration's `harness.provider.imageDigest`; no ledger is not refused
  *      here, the grader refuses it as IMAGE_DIGEST_MISSING)
+ *   31 RUNNER_HOST_NOT_LINUX (#1193: arm `self-check` stamp lacks `runnerHost` or `os !== "linux"`)
+ *   32 RUNNER_USERNS_BLOCKED (#1193: arm `self-check` stamp shows blocked user namespaces in
+ *      `runnerHost.userns`: `apparmorRestrictUnprivilegedUserns` not `"0"`/null,
+ *      `unprivilegedUsernsClone` not `"1"`/null, or `maxUserNamespaces` not a positive integer)
  *   2  usage
  */
 import { readFileSync } from "node:fs";
@@ -47,6 +51,8 @@ const REFUSALS = {
   TURN_TIMEOUT_OUT_OF_RANGE: 27,
   RECORDING_UPDATE_NOT_OFF: 29,
   IMAGE_DIGEST_NOT_REGISTERED: 30,
+  RUNNER_HOST_NOT_LINUX: 31,
+  RUNNER_USERNS_BLOCKED: 32,
 } as const;
 
 function refuse(code: keyof typeof REFUSALS): never {
@@ -131,4 +137,23 @@ if (
 )
   refuse("TURN_TIMEOUT_OUT_OF_RANGE");
 if (source !== "explicit") refuse("TURN_TIMEOUT_NOT_EXPLICIT");
+
+// #1193: arm (c)'s self-check sandbox is Linux-only and needs unprivileged user namespaces.
+// Arms (a) and (b) are unaffected.
+if (arm === "self-check") {
+  const rh: unknown = stamp.runnerHost;
+  if (!rh || typeof rh !== "object" || Array.isArray(rh)) refuse("RUNNER_HOST_NOT_LINUX");
+  const host = rh as { os?: unknown; userns?: unknown };
+  if (host.os !== "linux") refuse("RUNNER_HOST_NOT_LINUX");
+  const u: unknown = host.userns;
+  if (!u || typeof u !== "object" || Array.isArray(u)) refuse("RUNNER_USERNS_BLOCKED");
+  const userns = u as Record<string, unknown>;
+  const apparmor = userns.apparmorRestrictUnprivilegedUserns;
+  const clone = userns.unprivilegedUsernsClone;
+  const maxNs = userns.maxUserNamespaces;
+  if (apparmor !== null && apparmor !== "0") refuse("RUNNER_USERNS_BLOCKED");
+  if (clone !== null && clone !== "1") refuse("RUNNER_USERNS_BLOCKED");
+  if (typeof maxNs !== "string" || !/^[1-9][0-9]*$/.test(maxNs)) refuse("RUNNER_USERNS_BLOCKED");
+}
+
 process.stdout.write(`${seconds}\t${source}\t${stamp.sha256}\n`);

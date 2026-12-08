@@ -149,8 +149,28 @@ def scan(argv):
     return 0
 
 
+def container_absent(name):
+    """True when no named runner container is tracked, or docker confirms it is gone."""
+    if not name:
+        return True
+    try:
+        r = subprocess.run(
+            ["docker", "inspect", "-f", "{{.State.Running}}", name],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    if r.returncode == 0:
+        return False
+    out = r.stdout + r.stderr
+    return "No such object" in out or "No such container" in out
+
+
 def hold(argv):
     driver_pgid, path, retired, tokens = int(argv[0]), argv[1], parse_retired(argv[2]), argv[3:]
+    container = os.environ.get("MYCO_R1_KEEPER_CONTAINER", "")
     try:
         os.setsid()
     except OSError:
@@ -163,7 +183,7 @@ def hold(argv):
             time.sleep(1)
             continue
         members, _, retired = trial(rows, 0, 0, driver_pgid, tokens, register, retired)
-        if not members:
+        if not members and container_absent(container):
             return 0
         tokens = tokens_of(rows, members).split()
         time.sleep(1)
