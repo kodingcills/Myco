@@ -21,7 +21,7 @@ import {
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 import process from "node:process";
-import { afterEach, expect, it } from "vitest";
+import { afterEach, describe, expect, it } from "vitest";
 import {
   acquireVmLock,
   acquireVmLockUnlessOwnedByAncestor,
@@ -676,4 +676,126 @@ it("ends with 128+n when the signal comes just as the command exits", () => {
     expect(readFileSync(lock, "utf8")).toBe("");
     expect(lockIsFree(lock)).toBe(true);
   }
+});
+
+describe("macOS setpgid EPERM race (#1182, #929 item 4)", () => {
+  /** Install a PYTHONPATH sitecustomize.py seam that wraps os.setpgid in the python3 supervisor. */
+  function withSetpgidSeam(
+    dir: string,
+    env: Env,
+    mode: "eperm-already-leader" | "eperm-wrong-pgrp" | "eacces-already-leader",
+  ) {
+    const pyseam = join(dir, "pyseam");
+    const hit = join(dir, "seam-hit");
+    mkdirSync(pyseam, { recursive: true });
+    writeFileSync(
+      join(pyseam, "sitecustomize.py"),
+      `import errno, os
+_orig_setpgid = os.setpgid
+_mode = ${JSON.stringify(mode)}
+_hit = ${JSON.stringify(hit)}
+def _wrapped_setpgid(pid, pgid):
+    if pid != 0:
+        if _mode == "eperm-wrong-pgrp":
+            return
+        return _orig_setpgid(pid, pgid)
+    with open(_hit, "w") as f:
+        f.write("hit\\n")
+    if _mode == "eperm-already-leader":
+        _orig_setpgid(0, 0)
+        raise PermissionError(errno.EPERM, os.strerror(errno.EPERM))
+    if _mode == "eperm-wrong-pgrp":
+        assert os.getpgrp() != os.getpid()
+        raise PermissionError(errno.EPERM, os.strerror(errno.EPERM))
+    if _mode == "eacces-already-leader":
+        _orig_setpgid(0, 0)
+        raise OSError(errno.EACCES, os.strerror(errno.EACCES))
+    return _orig_setpgid(pid, pgid)
+os.setpgid = _wrapped_setpgid
+`,
+    );
+    const prev = process.env.PYTHONPATH ? `${delimiter}${process.env.PYTHONPATH}` : "";
+    return { hit, env: { ...env, PYTHONPATH: `${pyseam}${prev}` } };
+  }
+
+  /** Build a mutated copy of scripts/vm-session.sh alongside a symlinked vm-lock.sh. */
+  function mutatedWrapper(dir: string, from: string, to: string): string {
+    const src = readFileSync(WRAPPER, "utf8");
+    expect(src).toContain(from);
+    const mdir = join(dir, "mutant");
+    mkdirSync(mdir, { recursive: true });
+    symlinkSync(GUARD, join(mdir, "vm-lock.sh"));
+    const mwrapper = join(mdir, "vm-session.sh");
+    writeFileSync(mwrapper, src.replace(from, to), { mode: 0o755 });
+    return mwrapper;
+  }
+
+  it("tolerates EPERM from setpgid(0, 0) when already the group leader and runs the command in its own group", () => {
+    const { dir, lock, env } = fixture();
+    const seam = withSetpgidSeam(dir, env, "eperm-already-leader");
+    const result = runSync(
+      [WRAPPER, "--", "bash", "-c", 'ps -o pid=,pgid=,ppid= -p "$$"'],
+      seam.env,
+    );
+    expect(existsSync(seam.hit)).toBe(true);
+    expect(result.status, result.stderr).toBe(0);
+    const [cmdPid, cmdPgrp, wrapperPid] = result.stdout.trim().split(/\s+/).map(Number);
+    expect(cmdPid).toBeGreaterThan(1);
+    expect(cmdPgrp).toBe(cmdPid);
+    expect(cmdPgrp).not.toBe(wrapperPid);
+    expect(readFileSync(lock, "utf8")).toBe("");
+    expect(lockIsFree(lock)).toBe(true);
+  });
+
+  it("fails closed with 127 when setpgid(0, 0) raises EPERM and pgrp != pid", () => {
+    const { dir, lock, env } = fixture();
+    const seam = withSetpgidSeam(dir, env, "eperm-wrong-pgrp");
+    const result = runSync([WRAPPER, "--", "echo", "SHOULD-NOT-RUN"], seam.env);
+    expect(existsSync(seam.hit)).toBe(true);
+    expect(result.status, result.stderr).toBe(127);
+    expect(result.stdout).not.toContain("SHOULD-NOT-RUN");
+    expect(result.stderr).toContain("cannot run echo: Operation not permitted");
+    expect(readFileSync(lock, "utf8")).toBe("");
+    expect(lockIsFree(lock)).toBe(true);
+  });
+
+  it("fails closed with 127 on a non-EPERM OSError from setpgid(0, 0) even when pgrp == pid", () => {
+    const { dir, lock, env } = fixture();
+    const seam = withSetpgidSeam(dir, env, "eacces-already-leader");
+    const result = runSync([WRAPPER, "--", "echo", "SHOULD-NOT-RUN"], seam.env);
+    expect(existsSync(seam.hit)).toBe(true);
+    expect(result.status, result.stderr).toBe(127);
+    expect(result.stdout).not.toContain("SHOULD-NOT-RUN");
+    expect(result.stderr).toContain("cannot run echo: Permission denied");
+    expect(readFileSync(lock, "utf8")).toBe("");
+    expect(lockIsFree(lock)).toBe(true);
+  });
+
+  it("mutant (tolerates any EPERM) is killed by the EPERM with pgrp != pid case", () => {
+    const { dir, env } = fixture();
+    const mwrapper = mutatedWrapper(
+      dir,
+      "if not (error.errno == errno.EPERM and os.getpgrp() == os.getpid()):",
+      "if error.errno != errno.EPERM:",
+    );
+    const seam = withSetpgidSeam(dir, env, "eperm-wrong-pgrp");
+    const result = runSync([mwrapper, "--", "echo", "SHOULD-NOT-RUN"], seam.env);
+    expect(existsSync(seam.hit)).toBe(true);
+    expect(result.status).toBe(0);
+    expect(result.stdout).toContain("SHOULD-NOT-RUN");
+  });
+
+  it("mutant (tolerates any OSError) is killed by the non-EPERM OSError case", () => {
+    const { dir, env } = fixture();
+    const mwrapper = mutatedWrapper(
+      dir,
+      "            except OSError as error:\n                if not (error.errno == errno.EPERM and os.getpgrp() == os.getpid()):\n                    raise",
+      "            except OSError:\n                pass",
+    );
+    const seam = withSetpgidSeam(dir, env, "eacces-already-leader");
+    const result = runSync([mwrapper, "--", "echo", "SHOULD-NOT-RUN"], seam.env);
+    expect(existsSync(seam.hit)).toBe(true);
+    expect(result.status).toBe(0);
+    expect(result.stdout).toContain("SHOULD-NOT-RUN");
+  });
 });
