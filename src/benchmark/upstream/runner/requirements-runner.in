@@ -4,7 +4,9 @@
 # the Myco route, hook, capture and asset-pin modules (standard library only).
 # Versions follow OSWorld's requirements.txt at 0ad41bee where it pins one.
 # Compiled to requirements-runner.txt (hash-pinned, linux aarch64, CPython 3.12):
-#   uv pip compile --generate-hashes --python-version 3.12 \
+# (--only-binary :all: resolves pydrive to 1.2.1, its last wheel; OSWorld does not pin it and
+# no LibreOffice task uses its Google Drive getters.)
+#   uv pip compile --generate-hashes --only-binary :all: --python-version 3.12 \
 #     --python-platform aarch64-unknown-linux-gnu --no-annotate --no-header \
 #     -o requirements-runner.txt requirements-runner.in
 numpy~=1.26.0
