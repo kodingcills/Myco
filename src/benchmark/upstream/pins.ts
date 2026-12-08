@@ -155,6 +155,11 @@ export const OSWORLD_HARNESS = {
 export const OSWORLD_ROUTE_MODULES: Readonly<Record<string, string>> = {
   "src/osworld-route/myco_claude_code_agent.py":
     "7a40eb4542033c7300ca45e9d289013c77205a8d066f1e78091d8c7e0cde85d3",
+  // #1191: arm (b)'s document capture and seed seal, and the target table it reads.
+  "src/osworld-route/myco_document_capture.py":
+    "a61af0f7d7c8668d54106d87810b93740d62af6338bfa50879361a0e6ac9be6b",
+  "src/osworld-route/myco_document_targets.py":
+    "fb72520fca6032b65f8bfa722d33465bfab0ab6b865bb9c94ba2750d189ab9ae",
   "src/osworld-route/myco_impress_setup.py":
     "c6afe33a5b6eab02110bf770189eabf41a33737e87c7032085d96d8ee1da3134",
   "src/osworld-route/myco_osworld_shim.py":
@@ -175,7 +180,7 @@ export const OSWORLD_ROUTE_MODULES: Readonly<Record<string, string>> = {
  * test/benchmark/upstream-r1-grade.test.ts recomputes it from the committed file.
  */
 export const OSWORLD_DONE_HOOK_SHA256 =
-  "377fe4316a114ddf48c31f49e317928ea1c97e0df4d5f0e82521d8607a5b6127";
+  "73b245e31efd0899032bd33427957a2423de78c3b00573c1a2a3e7df2f0a5354";
 
 /** Abort records emitted by the pinned runner and myco_impress_setup.py. */
 export const OSWORLD_SLIDE_PANE_SETUP = {

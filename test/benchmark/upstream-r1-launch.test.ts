@@ -1147,6 +1147,8 @@ describe("#745 B2: the stamp is bound to the modules the runner actually imports
           "IMPORT_STAGED_MISSING",
           "IMPORT_STAGED_MISSING:hf_asset_pin.py",
           "IMPORT_STAGED_MISSING:myco_claude_code_agent.py",
+          "IMPORT_STAGED_MISSING:myco_document_capture.py",
+          "IMPORT_STAGED_MISSING:myco_document_targets.py",
           "IMPORT_STAGED_MISSING:myco_fleet_provider.py",
           "IMPORT_STAGED_MISSING:myco_impress_setup.py",
           "IMPORT_STAGED_MISSING:myco_osworld_shim.py",

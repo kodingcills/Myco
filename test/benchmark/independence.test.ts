@@ -844,9 +844,15 @@ describe("#1184: the instruction specs and their builder never read the evaluato
   const BUILDER = join(ROOT, "scripts", "build-osworld-instruction-specs.ts");
   const SPEC_CODE = [
     BUILDER,
-    ...["osworld-instruction.ts", "docx-document.ts", "pptx-document.ts", "ooxml-package.ts"].map(
-      (f) => join(ROOT, "src", "gate", f),
-    ),
+    ...[
+      "osworld-instruction.ts",
+      "docx-document.ts",
+      "pptx-document.ts",
+      "ooxml-package.ts",
+      // #1191 part B: the sealed-seed comparison and its workbook model.
+      "osworld-seed-diff.ts",
+      "xlsx-structure.ts",
+    ].map((f) => join(ROOT, "src", "gate", f)),
   ];
   const GATE_DIR = join(ROOT, "src", "gate");
   /**
@@ -864,8 +870,17 @@ describe("#1184: the instruction specs and their builder never read the evaluato
   const FORBIDDEN_SPEC =
     /evaluat|cloud_file|\bgold\b|expected|getter|result\.txt|https?:|huggingface|\bcache\b|evaluation_examples|\bscore/i;
   const ENTRY_KEYS = ["family", "id", "spec", "stateFile", "title"];
-  const SPEC_KEYS = new Set(["reader", "instructionSha256", "checks", "uncertain", "limits"]);
+  const SPEC_KEYS = new Set([
+    "reader",
+    "instructionSha256",
+    "checks",
+    "seed",
+    "uncertain",
+    "limits",
+  ]);
   const STATE = /^osworld\/(home\/user\/[^/][^\0]*|libreoffice\/registrymodifications\.xcu)$/;
+  /** #1191: a sealed seed is a guest path under the run's seal folder, nothing else. */
+  const SEED = /^osworld\/seed\/home\/user\/[^/][^\0]*$/;
 
   /** Problems in a tasks file's instruction specs: each a "<id>: <why>" line. */
   const specProblems = (text: string): string[] => {
@@ -881,6 +896,10 @@ describe("#1184: the instruction specs and their builder never read the evaluato
       const state = String(t.stateFile);
       if (!STATE.test(state) || state.split("/").includes(".."))
         out.push(`${id}: stateFile ${state}`);
+      if (spec?.seed !== undefined) {
+        const seed = String(spec.seed);
+        if (!SEED.test(seed) || seed.split("/").includes("..")) out.push(`${id}: seed ${seed}`);
+      }
       const hit = JSON.stringify(t).match(FORBIDDEN_SPEC);
       if (hit) out.push(`${id}: names ${hit[0]}`);
     }
@@ -930,10 +949,14 @@ describe("#1184: the instruction specs and their builder never read the evaluato
 
   /**
    * What a spec module reads from disk, by call site rather than by name (round-1 N1: a path
-   * assembled from split strings passes a name scan). The builder may read exactly one thing,
-   * `TASKS_JSON` (the gate's own tasks file it rewrites); the family and the readers read no
-   * file at all. Dynamic imports and `require` are refused outright.
+   * assembled from split strings passes a name scan). The builder may read exactly three things:
+   * `TASKS_JSON` (the gate's own tasks file it rewrites), `SETUP_PATHS_JSON` (#1191: where each
+   * setup puts and opens its document, the allowed setup fields only, recorded by the setup-path
+   * reader below) and `TARGETS_PY` (the runner's capture table it writes, read back for
+   * `--check`); the family, the readers and the seed comparison read no file at all. Dynamic
+   * imports and `require` are refused outright.
    */
+  const BUILDER_READS = new Set(["TASKS_JSON", "SETUP_PATHS_JSON", "TARGETS_PY"]);
   const READ_CALL =
     /\b(readFileSync|readFile|openSync|createReadStream|readdirSync|readSync)\s*\(\s*([^,)]*)/g;
   const fileReads = (file: string): string[] => {
@@ -941,7 +964,7 @@ describe("#1184: the instruction specs and their builder never read the evaluato
     const out: string[] = [];
     for (const m of code.matchAll(READ_CALL)) {
       const arg = (m[2] as string).trim();
-      if (!(file === BUILDER && arg === "TASKS_JSON"))
+      if (!(file === BUILDER && BUILDER_READS.has(arg)))
         out.push(`${relative(ROOT, file)} reads ${m[1]}(${arg})`);
     }
     if (/\bimport\s*\(|\brequire\s*\(/.test(code))
@@ -1007,6 +1030,177 @@ describe("#1184: the instruction specs and their builder never read the evaluato
       expect(codeProblems(split)).toEqual([expect.stringMatching(/reads readFileSync\(p\)/)]);
     } finally {
       rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+/**
+ * #1191 part A (lead ruling 1 on #1188, 2026-12-08): to place each task's document, Myco MAY
+ * read the task's upstream setup configuration, but ONLY the fields that say which file is
+ * opened and where: a setup step's `type`, a download step's `files[].path`, an open step's
+ * `path`, a launch step's `command` (the opening app). Never the evaluator, its getters,
+ * `expected` values, gold files, download URLs or anything else.
+ *
+ * The one reader of a task configuration is `setupFields` in
+ * scripts/build-osworld-setup-paths.ts. These tests pin that it touches exactly the allowed
+ * fields, that nothing else in that script reaches into a task file, that what it records
+ * holds only those fields, and that the runner-side capture reads no task configuration.
+ */
+describe("#1191: the setup-path reader reads only the allowed setup fields; the capture reads no task configuration", () => {
+  const SETUP_READER = join(ROOT, "scripts", "build-osworld-setup-paths.ts");
+  const SETUP_PATHS = join(ROOT, "src", "gate", "osworld-setup-paths.json");
+  const CAPTURE = join(ROOT, "src", "osworld-route", "myco_document_capture.py");
+  const TARGETS = join(ROOT, "src", "osworld-route", "myco_document_targets.py");
+  /** The setup fields the ruling allows, and the JavaScript members the reader uses on them. */
+  const ALLOWED_FIELDS = new Set(["config", "type", "parameters", "files", "path", "command"]);
+  const JS_MEMBERS = new Set(["isArray", "push", "every", "length"]);
+  /** Anything that points at grading or at a field outside the allowed ones. */
+  const FORBIDDEN_FIELD =
+    /evaluat|expected|getter|cloud_file|\bgold\b|result|\burl\b|instruction|postconfig|options|\bfuncs?\b|\bscore/i;
+  const stripJs = (code: string) =>
+    code.replace(/\/\*[\s\S]*?\*\//g, "").replace(/^\s*\/\/.*$/gm, "");
+
+  /** The body of `setupFields` (from its declaration to the closing brace at column 0). */
+  const readerBody = (source: string): string => {
+    const start = source.indexOf("export function setupFields(");
+    if (start < 0) return "";
+    const end = source.indexOf("\n}\n", start);
+    return stripJs(source.slice(start, end < 0 ? undefined : end + 2));
+  };
+
+  /** Problems in a setup reader's source: each names the field or call that breaks the rule. */
+  const setupReaderProblems = (source: string): string[] => {
+    const out: string[] = [];
+    const body = readerBody(source);
+    if (body === "") return ["no setupFields reader"];
+    const strings = body.replace(/"(?:[^"\\]|\\.)*"/g, '""');
+    for (const m of strings.matchAll(/\.\s*([A-Za-z_$][\w$]*)/g)) {
+      const name = m[1] as string;
+      if (!ALLOWED_FIELDS.has(name) && !JS_MEMBERS.has(name)) out.push(`reads field ${name}`);
+    }
+    for (const m of body.matchAll(/\[\s*["'`]([^"'`]+)["'`]\s*\]/g))
+      if (!ALLOWED_FIELDS.has(m[1] as string)) out.push(`reads field ${m[1]}`);
+    if (/\[\s*[A-Za-z_$][\w$]*\s*\]/.test(body.replace(/\[\s*\d+\s*\]/g, "")))
+      out.push("reads a computed field");
+    if (/Object\.(keys|values|entries)|JSON\.stringify|\.\.\./.test(body))
+      out.push("reads every field");
+    const hit = body.match(FORBIDDEN_FIELD);
+    if (hit) out.push(`names ${hit[0]}`);
+    // Outside the reader: a task file is parsed only straight into it.
+    const rest = stripJs(source).replace(body, "");
+    const parses = [...rest.matchAll(/JSON\.parse\(/g)].length;
+    if (!/setupFields\(JSON\.parse\(/.test(rest) || parses !== 2)
+      out.push("parses a task file outside setupFields");
+    // The upstream folder the task files sit in is the one name it may spell.
+    const restHit = rest
+      .replace(/"evaluation_examples", "examples"/g, "")
+      .replace(/import\.meta\.url/g, "")
+      .match(FORBIDDEN_FIELD);
+    if (restHit) out.push(`script names ${restHit[0]}`);
+    return out;
+  };
+
+  it("setupFields touches only the setup fields type, files[].path, path and command", () => {
+    expect(setupReaderProblems(readFileSync(SETUP_READER, "utf8"))).toEqual([]);
+  });
+
+  it("#1191 mutant: a setup reader that reads an evaluator field, an expected value or a download URL is caught", () => {
+    const source = readFileSync(SETUP_READER, "utf8");
+    const anchor = "  const downloads: string[] = [];";
+    expect(source).toContain(anchor);
+    const plant = (line: string) => source.replace(anchor, `${line}\n${anchor}`);
+    // The evaluator field, as a property and as a computed key assembled from pieces.
+    expect(
+      setupReaderProblems(plant("  const e = (task as { evaluator?: unknown }).evaluator;")),
+    ).toEqual(expect.arrayContaining(["reads field evaluator"]));
+    expect(setupReaderProblems(plant('  const k = "eval" + "uator"; const e = task[k];'))).toEqual(
+      expect.arrayContaining(["reads a computed field"]),
+    );
+    expect(
+      setupReaderProblems(plant('  const x = (task as Record<string, unknown>)["expected"];')),
+    ).toEqual(expect.arrayContaining(["reads field expected"]));
+    // A download step's URL is not a field that says where the file is opened.
+    expect(
+      setupReaderProblems(
+        source.replace(
+          "downloads.push(guestPath(file.path));",
+          "downloads.push(String(file.url));",
+        ),
+      ),
+    ).toEqual(expect.arrayContaining(["reads field url"]));
+    // Reading the whole configuration (every key) is refused too.
+    expect(setupReaderProblems(plant("  const all = Object.keys(task);"))).toEqual(
+      expect.arrayContaining(["reads every field"]),
+    );
+    // A second parse of the task file outside the reader.
+    expect(
+      setupReaderProblems(
+        source.replace(
+          "const raw = readFileSync(found[0] as string);",
+          "const raw = readFileSync(found[0] as string);\n    const t = JSON.parse(raw.toString());",
+        ),
+      ),
+    ).toEqual(expect.arrayContaining(["parses a task file outside setupFields"]));
+  });
+
+  it("the recorded setup paths hold only the allowed fields, for every gate task, at the pinned task files", () => {
+    const recorded = JSON.parse(readFileSync(SETUP_PATHS, "utf8")) as {
+      osworldCommit: string;
+      serverCwd: string;
+      tasks: Record<string, Record<string, unknown>>;
+    };
+    expect(Object.keys(recorded).sort()).toEqual(["osworldCommit", "serverCwd", "tasks"]);
+    const pinned = new Map<string, string>();
+    for (const line of readFileSync(
+      join(ROOT, "benchmark", "upstream", "osworld-office-v1", "tasks.jsonl"),
+      "utf8",
+    ).split("\n")) {
+      if (line.trim() === "") continue;
+      const row = JSON.parse(line) as { taskId: string; taskFileSha256: string };
+      pinned.set(row.taskId, row.taskFileSha256);
+    }
+    const gateIds = (
+      JSON.parse(readFileSync(join(ROOT, "src", "gate", "osworld-tasks.json"), "utf8")) as {
+        tasks: { id: string; stateFile: string }[];
+      }
+    ).tasks
+      .filter((t) => t.stateFile.startsWith("osworld/"))
+      .map((t) => t.id);
+    expect(Object.keys(recorded.tasks).sort()).toEqual([...gateIds].sort());
+    for (const [id, t] of Object.entries(recorded.tasks)) {
+      expect(Object.keys(t).sort(), id).toEqual(["downloads", "launch", "open", "taskFileSha256"]);
+      // Recorded from the very task file the imported task set pins.
+      expect(t.taskFileSha256, id).toBe(pinned.get(id));
+      for (const p of [
+        ...(t.downloads as string[]),
+        ...(t.open === null ? [] : [t.open as string]),
+      ])
+        expect(p, id).toMatch(/^\/home\/user\/[^/]/);
+      expect(JSON.stringify(t), id).not.toMatch(/https?:|evaluat|expected|cache/i);
+    }
+  });
+
+  it("the capture reads no task configuration: standard library and its generated target table only", () => {
+    const code = readFileSync(CAPTURE, "utf8");
+    const imports = [
+      ...code.matchAll(/^\s*(?:from\s+([\w.]+)\s+import|import\s+([\w., ]+))/gm),
+    ].map((m) => (m[1] ?? m[2]) as string);
+    expect(imports.flatMap((i) => i.split(",").map((s) => s.trim()))).toEqual(
+      expect.arrayContaining(["myco_document_targets"]),
+    );
+    for (const i of imports.flatMap((x) => x.split(",").map((s) => s.trim())))
+      expect(["hashlib", "json", "os", "re", "myco_document_targets"], i).toContain(i);
+    const body = code.replace(/"""[\s\S]*?"""/g, "").replace(/#.*$/gm, "");
+    expect(body).not.toMatch(
+      /desktop_env|evaluat|expected|getter|cloud_file|\bgold\b|result\.txt|task_config|example\[/i,
+    );
+    // The table it reads: guest paths under the user's home, "PROFILE", or None. Nothing else.
+    const table = readFileSync(TARGETS, "utf8").replace(/"""[\s\S]*?"""/, "");
+    for (const m of table.matchAll(/^\s+"([^"]+)": \((.*)\),$/gm)) {
+      expect(m[1], "task id").toMatch(/^[0-9a-f-]{36}$/);
+      expect(m[2], m[1]).toMatch(
+        /^("\/home\/user\/[^"]+"|"PROFILE"), ("\/home\/user\/[^"]+"|None)$/,
+      );
     }
   });
 });

@@ -36,6 +36,7 @@ import { type DocxDocument, type DocxParagraph, readDocxDocument } from "./docx-
 import type { OracleFamily, OracleOutput } from "./families.ts";
 import { decideProfile, type LoProfileSpec, loProfileFamily } from "./lo-profile.ts";
 import { OoxmlError } from "./ooxml-package.ts";
+import { docxSeedDiff, pptxSeedDiff, type SeedDiff, xlsxSeedDiff } from "./osworld-seed-diff.ts";
 import {
   type PptxDocument,
   type PptxRun,
@@ -45,6 +46,7 @@ import {
 } from "./pptx-document.ts";
 import { StateCorruptError } from "./state-corrupt.ts";
 import { MARKERS, readXlsxDocument, type XlsxDocument, XlsxError } from "./xlsx-document.ts";
+import { readXlsxStructure } from "./xlsx-structure.ts";
 
 /**
  * `none`: the task's output is a file no gate reader parses (a PDF, a PNG, an ODF document);
@@ -77,6 +79,12 @@ export interface InstructionSpec {
   readonly reader: ReaderId;
   readonly instructionSha256: string;
   readonly checks?: readonly Check[];
+  /**
+   * The sealed seed (#1191 part B): the evidence path of the copy of the document the task's
+   * setup opened, sealed host side at the episode's first turn (`osworld/seed/<guest path>`).
+   * The gate reads it beside the state file; missing, it is `uncertain` STATE_MISSING.
+   */
+  readonly seed?: string;
   readonly uncertain?: { readonly reason: UncertainReason; readonly detail: string };
   readonly limits?: readonly string[];
 }
@@ -1146,8 +1154,13 @@ export const CHECKS: Readonly<Record<string, CheckDef<never>>> = {
 // The spec and the family
 // ---------------------------------------------------------------------------
 
-const SPEC_KEYS = new Set(["reader", "instructionSha256", "checks", "uncertain", "limits"]);
+const SPEC_KEYS = new Set(["reader", "instructionSha256", "checks", "seed", "uncertain", "limits"]);
 const SHA256 = /^[0-9a-f]{64}$/;
+/** Where a sealed seed lives in the run's evidence (#1191): a guest path under the seal folder. */
+export const SEED_PREFIX = "osworld/seed/";
+const SEED_PATH = /^osworld\/seed\/home\/user\/[^/][^\0]*$/;
+/** Readers whose spec compares the saved document with its sealed seed. */
+const SEALED: ReadonlySet<ReaderId> = new Set(["xlsx-document", "docx", "pptx"]);
 
 function checkProblem(raw: unknown, index: number, reader: ReaderId): string | undefined {
   const where = `spec.checks[${index}]`;
@@ -1188,6 +1201,16 @@ export function instructionSpecProblem(spec: unknown): string | undefined {
   if (hasChecks === hasUncertain) return "spec must have exactly one of checks and uncertain";
   if (reader === "none" && !hasUncertain)
     return 'spec.reader "none" is allowed only with uncertain';
+  if (spec.seed !== undefined) {
+    if (!hasChecks || !SEALED.has(reader))
+      return "spec.seed is allowed only with checks on an xlsx-document, docx or pptx reader";
+    if (
+      typeof spec.seed !== "string" ||
+      !SEED_PATH.test(spec.seed) ||
+      spec.seed.split("/").some((seg) => seg === ".." || seg === ".")
+    )
+      return "spec.seed must be a guest path under osworld/seed/home/user/";
+  }
   if (hasUncertain) {
     const u = spec.uncertain;
     if (!isObj(u) || Object.keys(u).some((k) => k !== "reason" && k !== "detail"))
@@ -1241,22 +1264,90 @@ function numbered(indices: readonly number[]): string {
   return indices.map((i) => String(i + 1)).join(", ");
 }
 
-/** Decide a task from its persisted state and its instruction spec. */
-export function decideInstruction(bytes: Uint8Array, spec: InstructionSpec): OracleOutput {
+function runChecks(model: unknown, checks: readonly Check[]): Outcome[] {
+  return checks.map((c) => {
+    const def = CHECKS[c.check] as CheckDef<unknown> | undefined;
+    if (!def) return "unknown" as Outcome;
+    return def.run(model, c as Record<string, unknown>);
+  });
+}
+
+/** The sealed seed's bytes, and whether the instruction edits that same file in place. */
+export interface SealedSeed {
+  readonly bytes: Uint8Array;
+  readonly inPlace: boolean;
+}
+
+function sameBytes(a: Uint8Array, b: Uint8Array): boolean {
+  return a.length === b.length && a.every((x, i) => x === b[i]);
+}
+
+/** The saved document against its sealed seed (#1191 part B). Never throws. */
+function sealDiff(
+  bytes: Uint8Array,
+  model: unknown,
+  spec: InstructionSpec,
+  seal: Uint8Array,
+): SeedDiff {
+  const checks = spec.checks ?? [];
+  try {
+    switch (spec.reader) {
+      case "xlsx-document":
+        return xlsxSeedDiff(readXlsxStructure(seal), readXlsxStructure(bytes), checks);
+      case "docx":
+        return docxSeedDiff(readDocxDocument(seal), model as DocxDocument, checks);
+      case "pptx":
+        return pptxSeedDiff(readPptxDocument(seal), model as PptxDocument, checks);
+      default:
+        return { outcome: "unknown", why: "this reader has no seed comparison" };
+    }
+  } catch {
+    return {
+      outcome: "unknown",
+      why: "the sealed seed or the saved document is not readable for the comparison",
+    };
+  }
+}
+
+/**
+ * Decide a task from its persisted state and its instruction spec. A spec with a `seed` is
+ * also judged against the sealed seed (#1191 part B): `seal` is that seed's bytes, absent
+ * when the gate could not read it (then `uncertain`, never a verdict).
+ *
+ *  - an edit in place whose saved bytes equal the seed's is `refuted`: the change is not saved;
+ *  - content outside the checked targets that provably differs from the seed is `refuted`, and
+ *    a difference the comparison cannot attribute is `uncertain` (`osworld-seed-diff.ts`);
+ *  - an edit in place whose checks ALL hold on the seed too is `uncertain`: the checks cannot
+ *    tell the saved document from the untouched one. (A seed the check reader refuses is not
+ *    run through the checks; the byte and content comparisons still apply.)
+ */
+export function decideInstruction(
+  bytes: Uint8Array,
+  spec: InstructionSpec,
+  seal?: SealedSeed,
+): OracleOutput {
   if (spec.uncertain)
     return {
       status: "uncertain",
       reasons: [`the instruction spec marks this task uncertain (${spec.uncertain.reason})`],
     };
-  const model = readModel(bytes, spec.reader);
   const checks = spec.checks ?? [];
   if (checks.length === 0)
     return { status: "uncertain", reasons: ["the instruction spec has no checks"] };
-  const outcomes = checks.map((c) => {
-    const def = CHECKS[c.check] as CheckDef<unknown> | undefined;
-    if (!def) return "unknown" as Outcome;
-    return def.run(model, c as Record<string, unknown>);
-  });
+  if (spec.seed !== undefined && seal === undefined)
+    return {
+      status: "uncertain",
+      reasons: ["the sealed seed is missing: nothing to compare with"],
+    };
+  if (seal?.inPlace && sameBytes(seal.bytes, bytes))
+    return {
+      status: "refuted",
+      reasons: [
+        "the saved document is byte-identical to its sealed seed: the instruction's change is not in it",
+      ],
+    };
+  const model = readModel(bytes, spec.reader);
+  const outcomes = runChecks(model, checks);
   const total = outcomes.length;
   const differs = outcomes.flatMap((o, i) => (o === "differs" ? [i] : []));
   const unknown = outcomes.flatMap((o, i) => (o === "unknown" ? [i] : []));
@@ -1267,6 +1358,14 @@ export function decideInstruction(bytes: Uint8Array, spec: InstructionSpec): Ora
         `check(s) ${numbered(differs)} of ${total} do not hold in the persisted ${spec.reader} state`,
       ],
     };
+  const diff = seal ? sealDiff(bytes, model, spec, seal.bytes) : undefined;
+  if (diff?.outcome === "changed")
+    return {
+      status: "refuted",
+      reasons: [
+        `the saved document differs from its sealed seed outside the checked targets: ${diff.why}`,
+      ],
+    };
   if (unknown.length > 0)
     return {
       status: "uncertain",
@@ -1274,16 +1373,47 @@ export function decideInstruction(bytes: Uint8Array, spec: InstructionSpec): Ora
         `check(s) ${numbered(unknown)} of ${total} cannot be judged from the persisted ${spec.reader} state`,
       ],
     };
+  if (diff?.outcome === "unknown")
+    return {
+      status: "uncertain",
+      reasons: [`the comparison with the sealed seed cannot decide: ${diff.why}`],
+    };
+  if (seal?.inPlace) {
+    let seedModel: unknown;
+    try {
+      seedModel = readModel(seal.bytes, spec.reader);
+    } catch {
+      seedModel = undefined;
+    }
+    if (seedModel !== undefined && runChecks(seedModel, checks).every((o) => o === "holds"))
+      return {
+        status: "uncertain",
+        reasons: [
+          `all ${total} check(s) hold on the sealed seed too: they cannot tell the saved document from the untouched one`,
+        ],
+      };
+  }
   return {
     status: "verified",
-    reasons: [`all ${total} check(s) hold in the persisted ${spec.reader} state`],
+    reasons: [
+      `all ${total} check(s) hold in the persisted ${spec.reader} state${seal ? "; nothing outside them differs from the sealed seed" : ""}`,
+    ],
   };
+}
+
+/** The evidence path of the state file inside the gate's `ref` (`<runId>/<stateFile>`). */
+function stateFileOf(ref: string): string {
+  return ref.slice(ref.indexOf("/") + 1);
 }
 
 export const osworldInstructionFamily: OracleFamily = {
   id: "osworld-instruction",
-  version: "1",
+  version: "2",
   checkSpec: instructionSpecProblem,
+  stateFiles(spec, stateFile) {
+    const seed = (spec as InstructionSpec).seed;
+    return seed === undefined ? [stateFile] : [stateFile, seed];
+  },
   checkStateFile(stateFile, spec) {
     const { reader, checks } = spec as InstructionSpec;
     if (checks !== undefined && reader !== "none" && !STATE_NAME[reader].test(stateFile))
@@ -1296,7 +1426,20 @@ export const osworldInstructionFamily: OracleFamily = {
       return "stateFile must not climb";
     return undefined;
   },
-  decide(bytes, spec) {
-    return decideInstruction(bytes, spec as InstructionSpec);
+  decide(bytes, raw, ref, inputs) {
+    const spec = raw as InstructionSpec;
+    if (spec.seed === undefined) return decideInstruction(bytes, spec);
+    const sealed = inputs?.states?.get(spec.seed);
+    const stateFile = stateFileOf(ref);
+    return decideInstruction(
+      bytes,
+      spec,
+      sealed === undefined
+        ? undefined
+        : {
+            bytes: sealed,
+            inPlace: spec.seed === `${SEED_PREFIX}${stateFile.slice("osworld/".length)}`,
+          },
+    );
   },
 };

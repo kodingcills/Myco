@@ -361,6 +361,10 @@ function readParagraph(p: XmlElement, walk: Walk, inTable: boolean): DocxParagra
           runText += ownText(c);
           break;
         case "tab":
+        // A positional tab (`w:ptab`) moves what follows along the line like a tab does
+        // (#1191, the 0e47de2a seed item): read as a tab, so a page number pushed right by one
+        // is not taken for one at the paragraph's aligned edge.
+        case "ptab":
           runText += "\t";
           break;
         case "br":

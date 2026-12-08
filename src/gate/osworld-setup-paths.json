@@ -1,0 +1,722 @@
+{
+  "osworldCommit": "0ad41bee56565efe7bb3c3a5ebc67590a1b8276f",
+  "serverCwd": "/home/user",
+  "tasks": {
+    "ef9d12bd-bcee-4ba0-a40e-918400f43ddf": {
+      "downloads": [],
+      "open": null,
+      "launch": ["libreoffice", "--impress"],
+      "taskFileSha256": "95af4700a7ab92b518749467d727557f72d398ad28852857372978e86be2d3df"
+    },
+    "2cd43775-7085-45d8-89fa-9e35c0a915cf": {
+      "downloads": [],
+      "open": null,
+      "launch": ["libreoffice", "--impress"],
+      "taskFileSha256": "4f3699c92303b83da81e1ad44753fb333d7934f5e2f881f574db4d976254ac51"
+    },
+    "357ef137-7eeb-4c80-a3bb-0951f26a8aff": {
+      "downloads": ["/home/user/Multiply_Time_Number.xlsx"],
+      "open": "/home/user/Multiply_Time_Number.xlsx",
+      "launch": null,
+      "taskFileSha256": "c7cb07720392d1fd5da5aa323e989d8e9d772de02b8317b0f05370d6ab896511"
+    },
+    "42e0a640-4f19-4b28-973d-729602b5a4a7": {
+      "downloads": ["/home/user/NetIncome.xlsx"],
+      "open": "/home/user/NetIncome.xlsx",
+      "launch": null,
+      "taskFileSha256": "5c0c002f0f659ca895129fa0595d1f0575f59e23dd2226cc2f62067a21e869a6"
+    },
+    "51719eea-10bc-4246-a428-ac7c433dd4b3": {
+      "downloads": ["/home/user/BoomerangSales.xlsx"],
+      "open": "/home/user/BoomerangSales.xlsx",
+      "launch": null,
+      "taskFileSha256": "4ac8a67762b85c0d3172e356c2ea1e6fa9b0170cebb1e111a11460a714cbeeba"
+    },
+    "1954cced-e748-45c4-9c26-9855b97fbc5e": {
+      "downloads": ["/home/user/Invoices.xlsx"],
+      "open": "/home/user/Invoices.xlsx",
+      "launch": null,
+      "taskFileSha256": "3e57e1dfbe80339562b22d9ef25fefb98eb012f9b1ca339bfcc4b8f420b258d0"
+    },
+    "2bd59342-0664-4ccb-ba87-79379096cc08": {
+      "downloads": ["/home/user/OrderId_Month_Chart.xlsx"],
+      "open": "/home/user/OrderId_Month_Chart.xlsx",
+      "launch": null,
+      "taskFileSha256": "ade97f54d853aeb03faee13ace505d6155fd16aaebd73cb0e3ef9038336c1178"
+    },
+    "3aaa4e37-dc91-482e-99af-132a612d40f3": {
+      "downloads": ["/home/user/Export_Calc_to_CSV.xlsx"],
+      "open": "/home/user/Export_Calc_to_CSV.xlsx",
+      "launch": null,
+      "taskFileSha256": "022ade1e1c678ba5d4f545f870b5b89a6b7ee2b2883fb58600acbedba19ace34"
+    },
+    "1273e544-688f-496b-8d89-3e0f40aa0606": {
+      "downloads": ["/home/user/NetIncome.xlsx"],
+      "open": "/home/user/NetIncome.xlsx",
+      "launch": null,
+      "taskFileSha256": "b3d9e2418321555df034c3408adc72950191f6773727f4af646af628dadc1227"
+    },
+    "12382c62-0cd1-4bf2-bdc8-1d20bf9b2371": {
+      "downloads": ["/home/user/WeeklySales.xlsx"],
+      "open": "/home/user/WeeklySales.xlsx",
+      "launch": null,
+      "taskFileSha256": "875aac2be74f38494801c68a6a45d4dfec12aac180434badbe20c3cdb42733d6"
+    },
+    "f9584479-3d0d-4c79-affa-9ad7afdd8850": {
+      "downloads": ["/home/user/Quarterly_Product_Sales_by_Zone.xlsx"],
+      "open": "/home/user/Quarterly_Product_Sales_by_Zone.xlsx",
+      "launch": null,
+      "taskFileSha256": "6d0906f314d0245bec218b97c01ae39b073cbc8f3bcd2941cc1112a1fe533a8a"
+    },
+    "535364ea-05bd-46ea-9937-9f55c68507e8": {
+      "downloads": ["/home/user/SummerSales.xlsx"],
+      "open": "/home/user/SummerSales.xlsx",
+      "launch": null,
+      "taskFileSha256": "540dd112cabdd2975ae5b5c99f2f993ccac924910d116da914fe63295072b97d"
+    },
+    "7e429b8d-a3f0-4ed0-9b58-08957d00b127": {
+      "downloads": ["/home/user/VLOOKUP_Fill_the_form.xlsx"],
+      "open": "/home/user/VLOOKUP_Fill_the_form.xlsx",
+      "launch": null,
+      "taskFileSha256": "f3c3058fc15008d37ba60f5aee8b179d094d804348e8089f4c5b3f2d940410ef"
+    },
+    "4f07fbe9-70de-4927-a4d5-bb28bc12c52c": {
+      "downloads": ["/home/user/Padding_Decimals_In_Formular.xlsx"],
+      "open": "/home/user/Padding_Decimals_In_Formular.xlsx",
+      "launch": null,
+      "taskFileSha256": "e97039dc3ab33671b0cf97e589bbb083867a0fb411f5400101cd3da8dbfba04e"
+    },
+    "04d9aeaf-7bed-4024-bedb-e10e6f00eb7f": {
+      "downloads": ["/home/user/SmallBalanceSheet.xlsx"],
+      "open": "/home/user/SmallBalanceSheet.xlsx",
+      "launch": null,
+      "taskFileSha256": "6f83faf8a9492770f2c3fcd939ee55ea614e3c800aae10fdc7d901a08387aaaf"
+    },
+    "0bf05a7d-b28b-44d2-955a-50b41e24012a": {
+      "downloads": ["/home/user/Customers_New_7digit_Id.xlsx"],
+      "open": "/home/user/Customers_New_7digit_Id.xlsx",
+      "launch": null,
+      "taskFileSha256": "e40b3a8f1429e121dbf0cd6e4a6c5ee2fe2abede5b0e5719e864c9bf2972cacd"
+    },
+    "6054afcb-5bab-4702-90a0-b259b5d3217c": {
+      "downloads": ["/home/user/Date_Budget_Variance_HideNA.xlsx"],
+      "open": "/home/user/Date_Budget_Variance_HideNA.xlsx",
+      "launch": null,
+      "taskFileSha256": "0badf4cf0a5eb20219e76135536d926336a63b2a2e42f72a1185242c502206fe"
+    },
+    "abed40dc-063f-4598-8ba5-9fe749c0615d": {
+      "downloads": ["/home/user/Names_Duplicate_Unique.xlsx"],
+      "open": "/home/user/Names_Duplicate_Unique.xlsx",
+      "launch": null,
+      "taskFileSha256": "e0f67b3c0dfdfff58a311fb78e9371dff848643a04ad489ea35f050e08bc7d2c"
+    },
+    "37608790-6147-45d0-9f20-1137bb35703d": {
+      "downloads": ["/home/user/Employee_Roles_and_Ranks.xlsx"],
+      "open": "/home/user/Employee_Roles_and_Ranks.xlsx",
+      "launch": null,
+      "taskFileSha256": "a9bd04e76842a3e404c5006ced29dd3ddddcc40b71e4c4d0e62519fd8e95e201"
+    },
+    "26a8440e-c166-4c50-aef4-bfb77314b46b": {
+      "downloads": ["/home/user/SalesRep.xlsx"],
+      "open": "/home/user/SalesRep.xlsx",
+      "launch": null,
+      "taskFileSha256": "4e4cb9df003e43ca1bba4561e745912631ff8c41cf3acb00fe48d196f0a2bd20"
+    },
+    "d681960f-7bc3-4286-9913-a8812ba3261a": {
+      "downloads": ["/home/user/Student_Grades_and_Remarks.xlsx"],
+      "open": "/home/user/Student_Grades_and_Remarks.xlsx",
+      "launch": null,
+      "taskFileSha256": "ad07797371115bab65126cb58d70b885967d504a566bc5224b64955bf58dc1a8"
+    },
+    "035f41ba-6653-43ab-aa63-c86d449d62e5": {
+      "downloads": ["/home/user/IncomeStatement2.xlsx"],
+      "open": "/home/user/IncomeStatement2.xlsx",
+      "launch": null,
+      "taskFileSha256": "dfbe8aa7a548e5b7101e098599e8beb43f0ffb115ae65aebe40c270b2f360417"
+    },
+    "7efeb4b1-3d19-4762-b163-63328d66303b": {
+      "downloads": ["/home/user/Order_Sales_Serial#.xlsx"],
+      "open": "/home/user/Order_Sales_Serial#.xlsx",
+      "launch": null,
+      "taskFileSha256": "c1a8af1bfe3309391da542d024a94a468843f15b05a732b35fb54e9c362bf47c"
+    },
+    "1de60575-bb6e-4c3d-9e6a-2fa699f9f197": {
+      "downloads": ["/home/user/EntireSummerSales.xlsx"],
+      "open": "/home/user/EntireSummerSales.xlsx",
+      "launch": null,
+      "taskFileSha256": "6e4979e4d9ba6b82fa178c0157b55337db0bc0034a1226285fe826571db7d995"
+    },
+    "aa3a8974-2e85-438b-b29e-a64df44deb4b": {
+      "downloads": ["/home/user/Resize_Cells_Fit_Page.xlsx"],
+      "open": "/home/user/Resize_Cells_Fit_Page.xlsx",
+      "launch": null,
+      "taskFileSha256": "214349708eb3c9419968fd3e052667c7250fcf66f1225b0a8de9f6081966aecd"
+    },
+    "51b11269-2ca8-4b2a-9163-f21758420e78": {
+      "downloads": ["/home/user/Arrang_Value_min_to_max.xlsx"],
+      "open": "/home/user/Arrang_Value_min_to_max.xlsx",
+      "launch": null,
+      "taskFileSha256": "4339f8f3beeddc6763983b6cc5b4122692aa2b9f312ee56420e00a27ff7b4817"
+    },
+    "1e8df695-bd1b-45b3-b557-e7d599cf7597": {
+      "downloads": ["/home/user/WeeklySales.xlsx"],
+      "open": "/home/user/WeeklySales.xlsx",
+      "launch": null,
+      "taskFileSha256": "efdb04527c72feb98d4d78b72cf5f57c975dc6e5c3874f99025f728039ea5f19"
+    },
+    "ecb0df7a-4e8d-4a03-b162-053391d3afaf": {
+      "downloads": ["/home/user/Order_Id_Mark_Pass_Fail.xlsx"],
+      "open": "/home/user/Order_Id_Mark_Pass_Fail.xlsx",
+      "launch": null,
+      "taskFileSha256": "7011efda37467e2afc1073cd0d2236462ba353319426f8889180787c8af73684"
+    },
+    "8b1ce5f2-59d2-4dcc-b0b0-666a714b9a14": {
+      "downloads": ["/home/user/Calendar_Highlight_Weekend_Days.xlsx"],
+      "open": "/home/user/Calendar_Highlight_Weekend_Days.xlsx",
+      "launch": null,
+      "taskFileSha256": "9f9003c26a3132e563992f2caff5b11056f795f368a58188ad495536bbe18e72"
+    },
+    "a01fbce3-2793-461f-ab86-43680ccbae25": {
+      "downloads": ["/home/user/Set_Decimal_Separator_Dot.xlsx"],
+      "open": "/home/user/Set_Decimal_Separator_Dot.xlsx",
+      "launch": null,
+      "taskFileSha256": "2b0798000358a3888228ee9d6940bcca1780d05f9f72e8e14769c7453e482458"
+    },
+    "0326d92d-d218-48a8-9ca1-981cd6d064c7": {
+      "downloads": ["/home/user/SalesRep.xlsx"],
+      "open": "/home/user/SalesRep.xlsx",
+      "launch": null,
+      "taskFileSha256": "e5d6ba86094773b8a295916fe8b815928207b8df5f3269e0c33690ebd4223fa6"
+    },
+    "0a2e43bf-b26c-4631-a966-af9dfa12c9e5": {
+      "downloads": ["/home/user/SalesRep.xlsx"],
+      "open": "/home/user/SalesRep.xlsx",
+      "launch": null,
+      "taskFileSha256": "8448096f6742bb790d88da93c24d2dd780d60f43ab6abf1056ba29cd88eb7da8"
+    },
+    "4188d3a4-077d-46b7-9c86-23e1a036f6c1": {
+      "downloads": ["/home/user/Freeze_row_column.xlsx"],
+      "open": "/home/user/Freeze_row_column.xlsx",
+      "launch": null,
+      "taskFileSha256": "c3a9c694d83e99388ab1cacdf14d5a35928fe3eee5e1e71cfc8256ebb71bfb0d"
+    },
+    "347ef137-7eeb-4c80-a3bb-0951f26a8aff": {
+      "downloads": ["/home/user/Create_column_charts_using_statistics.xlsx"],
+      "open": "/home/user/Create_column_charts_using_statistics.xlsx",
+      "launch": null,
+      "taskFileSha256": "f653db874f5133e604c73b89b58af92a9cd2d6374b02e6899ebf6b5947eb21e8"
+    },
+    "eb03d19a-b88d-4de4-8a64-ca0ac66f426b": {
+      "downloads": ["/home/user/Students_Class_Subject_Marks.xlsx"],
+      "open": "/home/user/Students_Class_Subject_Marks.xlsx",
+      "launch": null,
+      "taskFileSha256": "15b4cf5355477ef70a9820073627fa920807d360bfcbd2a396e4dc243c199cae"
+    },
+    "0cecd4f3-74de-457b-ba94-29ad6b5dafb6": {
+      "downloads": ["/home/user/copy_sheet_insert.xlsx"],
+      "open": "/home/user/copy_sheet_insert.xlsx",
+      "launch": null,
+      "taskFileSha256": "ca66b23e400a26626a7fb9da6b26e184d2f62caf0405239317a0b8e777305bff"
+    },
+    "1d17d234-e39d-4ed7-b46f-4417922a4e7c": {
+      "downloads": ["/home/user/FutureValue.xlsx"],
+      "open": "/home/user/FutureValue.xlsx",
+      "launch": null,
+      "taskFileSha256": "20c7d2839faf39e5238da6f908b077f76e88f42b0a518cfc8f4d61b4a3d525e4"
+    },
+    "4e6fcf72-daf3-439f-a232-c434ce416af6": {
+      "downloads": ["/home/user/Employee_Age_By_Birthday.xlsx"],
+      "open": "/home/user/Employee_Age_By_Birthday.xlsx",
+      "launch": null,
+      "taskFileSha256": "cc9ff2d1aaefbf885735a2bb57ebb528c4429b20ffd04a1f8edcd4a07041f948"
+    },
+    "01b269ae-2111-4a07-81fd-3fcd711993b0": {
+      "downloads": ["/home/user/Student_Level_Fill_Blank.xlsx"],
+      "open": "/home/user/Student_Level_Fill_Blank.xlsx",
+      "launch": null,
+      "taskFileSha256": "e2e6b2ff285afa8c5bb10703a34b046eb92fd0159b3ee03e02a24bceaf87b074"
+    },
+    "21df9241-f8d7-4509-b7f1-37e501a823f7": {
+      "downloads": ["/home/user/Represent_in_millions_billions.xlsx"],
+      "open": "/home/user/Represent_in_millions_billions.xlsx",
+      "launch": null,
+      "taskFileSha256": "4b33d5e74fd8ffc9ed35268b895b583a3c876500269e54843e3ae330c53c0b8b"
+    },
+    "a9f325aa-8c05-4e4f-8341-9e4358565f4f": {
+      "downloads": ["/home/user/Movie_title_garbage_clean.xlsx"],
+      "open": "/home/user/Movie_title_garbage_clean.xlsx",
+      "launch": null,
+      "taskFileSha256": "2bbeb9baea9ab5612fc303edbf426f38b7e1500919a632c609687e4513f5a1ee"
+    },
+    "6e99a1ad-07d2-4b66-a1ce-ece6d99c20a5": {
+      "downloads": ["/home/user/Keep_Two_decimal_points.xlsx"],
+      "open": "/home/user/Keep_Two_decimal_points.xlsx",
+      "launch": null,
+      "taskFileSha256": "610adfe4461f26cd2c0dd95053d010be0b1ed1eac294a780a82c67df6b8f46f7"
+    },
+    "7a4e4bc8-922c-4c84-865c-25ba34136be1": {
+      "downloads": ["/home/user/Name_Order_Id_move_column.xlsx"],
+      "open": "/home/user/Name_Order_Id_move_column.xlsx",
+      "launch": null,
+      "taskFileSha256": "a8752c29719d5b56760ac38245571ca4f094aa3c95381693bcb0a5f5d3b57a08"
+    },
+    "4de54231-e4b5-49e3-b2ba-61a0bec721c0": {
+      "downloads": ["/home/user/RampUpAndDown.xlsx"],
+      "open": "/home/user/RampUpAndDown.xlsx",
+      "launch": null,
+      "taskFileSha256": "9c0ee133ecd121efda206f98ff023b7e92c8d8884bfec07c138dd80da91e4186"
+    },
+    "30e3e107-1cfb-46ee-a755-2cd080d7ba6a": {
+      "downloads": ["/home/user/DemographicProfile.xlsx"],
+      "open": "/home/user/DemographicProfile.xlsx",
+      "launch": null,
+      "taskFileSha256": "39be57a243f4ec4bdcdc405255910169c16e478a5eb83ee0fc98cea22ef8f1e2"
+    },
+    "4172ea6e-6b77-4edb-a9cc-c0014bd1603b": {
+      "downloads": ["/home/user/MaturityDate.xlsx"],
+      "open": "/home/user/MaturityDate.xlsx",
+      "launch": null,
+      "taskFileSha256": "86801cc3a630515a4651d20ebe7b7b76b8b71da559f1d6319d131ba729957e31"
+    },
+    "1334ca3e-f9e3-4db8-9ca7-b4c653be7d17": {
+      "downloads": ["/home/user/Zoom_Out_Oversized_Cells.xlsx"],
+      "open": "/home/user/Zoom_Out_Oversized_Cells.xlsx",
+      "launch": null,
+      "taskFileSha256": "9465bce469f898817e0f124ef9bc3f99eb7443a2fa94a3050a6491d1b60a7761"
+    },
+    "3a7c8185-25c1-4941-bd7b-96e823c9f21f": {
+      "downloads": ["/home/user/BoomerangSales.xlsx"],
+      "open": "/home/user/BoomerangSales.xlsx",
+      "launch": null,
+      "taskFileSha256": "780d75625fb67a279b07889aeca23ec107cb66aff9927d4055d33ecf7fceea2b"
+    },
+    "21ab7b40-77c2-4ae6-8321-e00d3a086c73": {
+      "downloads": ["/home/user/PeriodRate.xlsx"],
+      "open": "/home/user/PeriodRate.xlsx",
+      "launch": null,
+      "taskFileSha256": "350bb1d562ef3a5226d4cd4da34e60dcb10ceb322444ac5bc7740a0ecebecf23"
+    },
+    "0810415c-bde4-4443-9047-d5f70165a697": {
+      "downloads": ["/home/user/Desktop/Novels_Intro_Packet.docx"],
+      "open": "/home/user/Desktop/Novels_Intro_Packet.docx",
+      "launch": null,
+      "taskFileSha256": "25b48b75bbe896e3b50f5304c831ff8c768ddf6057c4cca2f1901ba1ad6a4e3d"
+    },
+    "0a0faba3-5580-44df-965d-f562a99b291c": {
+      "downloads": ["/home/user/Desktop/04 CHIN9505 EBook Purchasing info 2021 Jan.docx"],
+      "open": "/home/user/Desktop/04 CHIN9505 EBook Purchasing info 2021 Jan.docx",
+      "launch": null,
+      "taskFileSha256": "8a6dba40b4279df2bcad960c9d2918ff13996185572ee2b6c985a3d9f643bfe8"
+    },
+    "0b17a146-2934-46c7-8727-73ff6b6483e8": {
+      "downloads": ["/home/user/Desktop/H2O_Factsheet_WA.docx"],
+      "open": "/home/user/Desktop/H2O_Factsheet_WA.docx",
+      "launch": null,
+      "taskFileSha256": "4f3be5a89f23c2b1eaf258b0a963bbd28095cd7830db9c3bcce2b0ef95f2f199"
+    },
+    "0e47de2a-32e0-456c-a366-8c607ef7a9d2": {
+      "downloads": ["/home/user/Desktop/LibreOffice_Open_Source_Word_Processing.docx"],
+      "open": "/home/user/Desktop/LibreOffice_Open_Source_Word_Processing.docx",
+      "launch": null,
+      "taskFileSha256": "4395cc3300da919051c2a318f0000db1d5c5de32af616abda99df7a284bed61d"
+    },
+    "0e763496-b6bb-4508-a427-fad0b6c3e195": {
+      "downloads": ["/home/user/Desktop/Dublin_Zoo_Intro.docx"],
+      "open": "/home/user/Desktop/Dublin_Zoo_Intro.docx",
+      "launch": null,
+      "taskFileSha256": "2f6a974907368e79518a7379e8d05a0153024f40756c0e2c2e180e54ae3b3818"
+    },
+    "3ef2b351-8a84-4ff2-8724-d86eae9b842e": {
+      "downloads": ["/home/user/Desktop/Constitution_Template_With_Guidelines.docx"],
+      "open": "/home/user/Desktop/Constitution_Template_With_Guidelines.docx",
+      "launch": null,
+      "taskFileSha256": "4a78ade0632e1b3134a6224850243377da8b6b3140214d24742d1ddf4a6fb84b"
+    },
+    "4bcb1253-a636-4df4-8cb0-a35c04dfef31": {
+      "downloads": ["/home/user/Desktop/View_Person_Organizational_Summary.docx"],
+      "open": "/home/user/Desktop/View_Person_Organizational_Summary.docx",
+      "launch": null,
+      "taskFileSha256": "d4db8ac40c0080e3a24150bc5cac670f6fe1a99458fe62434c3ce3ad815de0b7"
+    },
+    "66399b0d-8fda-4618-95c4-bfc6191617e9": {
+      "downloads": ["/home/user/Desktop/Table_Of_Work_Effort_Instructions.docx"],
+      "open": "/home/user/Desktop/Table_Of_Work_Effort_Instructions.docx",
+      "launch": null,
+      "taskFileSha256": "2c7a0804af650196c71036b6d7f9137230b08d0dd7efa6e084f3f98289c7ad00"
+    },
+    "6a33f9b9-0a56-4844-9c3f-96ec3ffb3ba2": {
+      "downloads": ["/home/user/Desktop/sample-recruitment-phone-script.odt"],
+      "open": "/home/user/Desktop/sample-recruitment-phone-script.odt",
+      "launch": null,
+      "taskFileSha256": "9137ee28cd3ff57d6fb0d48e361e8726e864b253c620b60221b7a17f6c3b165b"
+    },
+    "6ada715d-3aae-4a32-a6a7-429b2e43fb93": {
+      "downloads": [
+        "/home/user/Desktop/Viewing_Your_Class_Schedule_and_Textbooks.docx",
+        "/home/user/Desktop/1.png"
+      ],
+      "open": "/home/user/Desktop/Viewing_Your_Class_Schedule_and_Textbooks.docx",
+      "launch": null,
+      "taskFileSha256": "fb97515b966c948319a31022114b5883517c80cd77cebe23e9241d8fc136d312"
+    },
+    "6f81754e-285d-4ce0-b59e-af7edb02d108": {
+      "downloads": ["/home/user/Desktop/HK_train_record.docx"],
+      "open": "/home/user/Desktop/HK_train_record.docx",
+      "launch": null,
+      "taskFileSha256": "084cc318765a7f1e80b92b5d5fc4fcd6341874a834a6150036b6e815e9c01c14"
+    },
+    "72b810ef-4156-4d09-8f08-a0cf57e7cefe": {
+      "downloads": ["/home/user/Desktop/GEOG2169_Course_Outline_2022-23.docx"],
+      "open": "/home/user/Desktop/GEOG2169_Course_Outline_2022-23.docx",
+      "launch": null,
+      "taskFileSha256": "0ccfc3cd89567c19dd5496cacc3eb3d7780d6a91a0c6ec5ac85c42298f3079b7"
+    },
+    "8472fece-c7dd-4241-8d65-9b3cd1a0b568": {
+      "downloads": ["/home/user/Desktop/Dolch_Sight_Words_Primer.docx"],
+      "open": "/home/user/Desktop/Dolch_Sight_Words_Primer.docx",
+      "launch": null,
+      "taskFileSha256": "a90b691658f28daa6a04a43721d2f5b3c8f5997fe7cb4177335e408c1c4606fc"
+    },
+    "88fe4b2d-3040-4c70-9a70-546a47764b48": {
+      "downloads": ["/home/user/Desktop/CCCH9003_Tutorial_guidelines.docx"],
+      "open": "/home/user/Desktop/CCCH9003_Tutorial_guidelines.docx",
+      "launch": null,
+      "taskFileSha256": "910b3453148dc8ff6dce02a55c11886c0ed374abcdc00d3ea8597032fe0443cb"
+    },
+    "936321ce-5236-426a-9a20-e0e3c5dc536f": {
+      "downloads": ["/home/user/Desktop/Graphemes_Sound_Letter_Patterns.docx"],
+      "open": "/home/user/Desktop/Graphemes_Sound_Letter_Patterns.docx",
+      "launch": null,
+      "taskFileSha256": "00253e667ea8519ba880a6d601acc730dbb84f9d1fb466d64836a387c6e92585"
+    },
+    "adf5e2c3-64c7-4644-b7b6-d2f0167927e7": {
+      "downloads": ["/home/user/Desktop/Essay_Writing_English_for_uni.docx"],
+      "open": "/home/user/Desktop/Essay_Writing_English_for_uni.docx",
+      "launch": null,
+      "taskFileSha256": "29ed30973a11578413f942f48351e1c6e85450ac47bb345c8047e28cd02c686d"
+    },
+    "b21acd93-60fd-4127-8a43-2f5178f4a830": {
+      "downloads": ["/home/user/Desktop/CCHU9045_Course_Outline_2019-20.docx"],
+      "open": "/home/user/Desktop/CCHU9045_Course_Outline_2019-20.docx",
+      "launch": null,
+      "taskFileSha256": "bed2fc55cee47d767ff3e93f948f2800305db3c59debc3852533430cbfc2fef7"
+    },
+    "d53ff5ee-3b1a-431e-b2be-30ed2673079b": {
+      "downloads": ["/home/user/Desktop/presentation_instruction_2023_Feb.docx"],
+      "open": "/home/user/Desktop/presentation_instruction_2023_Feb.docx",
+      "launch": null,
+      "taskFileSha256": "50cebf79a1c2abcc63cdc4da51a4ff1cf31d0e86ae204c34327230f4b481f9a0"
+    },
+    "e246f6d8-78d7-44ac-b668-fcf47946cb50": {
+      "downloads": ["/home/user/Desktop/Y22-2119-assign4.docx"],
+      "open": "/home/user/Desktop/Y22-2119-assign4.docx",
+      "launch": null,
+      "taskFileSha256": "700af6c12e3814d3ce20e5efb79cf439cff1abc853ccb64e80ed00f40add1e15"
+    },
+    "e528b65e-1107-4b8c-8988-490e4fece599": {
+      "downloads": ["/home/user/Desktop/Geography_And_Magical_Realism.docx"],
+      "open": "/home/user/Desktop/Geography_And_Magical_Realism.docx",
+      "launch": null,
+      "taskFileSha256": "7e6cb1e0f871ff5b1fe5efbf2f83634c9efd0a9222e2501d2c1d1f1e049ff5ae"
+    },
+    "ecc2413d-8a48-416e-a3a2-d30106ca36cb": {
+      "downloads": ["/home/user/Desktop/Sample_Statutory_Declaration.docx"],
+      "open": "/home/user/Desktop/Sample_Statutory_Declaration.docx",
+      "launch": null,
+      "taskFileSha256": "1e16f271cdec21560263cdb42eff7ac1712a4497482aacdd4a6313c8253ac563"
+    },
+    "f178a4a9-d090-4b56-bc4c-4b72a61a035d": {
+      "downloads": ["/home/user/Desktop/loa-one-time-submission-sealand.docx"],
+      "open": "/home/user/Desktop/loa-one-time-submission-sealand.docx",
+      "launch": null,
+      "taskFileSha256": "e1b50275ba08dcd8f9e609da6a0c68b52ea0bc51c73db9e33a1cd83f046dce9d"
+    },
+    "bb8ccc78-479f-4a2f-a71e-d565e439436b": {
+      "downloads": ["/home/user/Desktop/The Wonders of Our Solar System.docx"],
+      "open": "/home/user/Desktop/The Wonders of Our Solar System.docx",
+      "launch": null,
+      "taskFileSha256": "b3e6f457b1bd0ecd638215fef100e251618de4cbce965040f20410a501720eae"
+    },
+    "5d901039-a89c-4bfb-967b-bf66f4df075e": {
+      "downloads": ["/home/user/Desktop/CPD_Background_Investigation_Process.pptx"],
+      "open": "/home/user/Desktop/CPD_Background_Investigation_Process.pptx",
+      "launch": null,
+      "taskFileSha256": "23b1f8de916f3cf5940a147b45b02207dc9ea2f03ccad65be033e7cd84b5e408"
+    },
+    "550ce7e7-747b-495f-b122-acdc4d0b8e54": {
+      "downloads": ["/home/user/Desktop/New_Club_Spring_2018_Training.pptx"],
+      "open": "/home/user/Desktop/New_Club_Spring_2018_Training.pptx",
+      "launch": null,
+      "taskFileSha256": "a974293524335d36d0505f7fc8b3a97f90beba8e675bda3452ba0fc9923d43b9"
+    },
+    "455d3c66-7dc6-4537-a39a-36d3e9119df7": {
+      "downloads": ["/home/user/Desktop/wssf-project-plan-on-a-page.pptx"],
+      "open": "/home/user/Desktop/wssf-project-plan-on-a-page.pptx",
+      "launch": null,
+      "taskFileSha256": "7b127a0afea20b0316c0349203884de07e3983417fe23d6ba5c3aa3eadaf1073"
+    },
+    "af23762e-2bfd-4a1d-aada-20fa8de9ce07": {
+      "downloads": ["/home/user/Desktop/Forests.pptx"],
+      "open": "/home/user/Desktop/Forests.pptx",
+      "launch": null,
+      "taskFileSha256": "cb479b602a4db75f8e79b047ce12806c9d949dd5b12747a6deea0318e48b394f"
+    },
+    "c59742c0-4323-4b9d-8a02-723c251deaa0": {
+      "downloads": [
+        "/home/user/Desktop/Mady_and_Mia_Baseball.pptx",
+        "/home/user/Desktop/Baseball.mp3"
+      ],
+      "open": "/home/user/Desktop/Mady_and_Mia_Baseball.pptx",
+      "launch": null,
+      "taskFileSha256": "0c628b69838d9adecc8c50918c2025dfc5781fc4da5dd061b171b250dbaff747"
+    },
+    "9ec204e4-f0a3-42f8-8458-b772a6797cab": {
+      "downloads": ["/home/user/Desktop/MLA_Workshop_061X_Works_Cited.pptx"],
+      "open": "/home/user/Desktop/MLA_Workshop_061X_Works_Cited.pptx",
+      "launch": null,
+      "taskFileSha256": "65ba74a923f24a8e7bd4c774d6506a2be0af2331e68b7854e59c44eed3058903"
+    },
+    "0f84bef9-9790-432e-92b7-eece357603fb": {
+      "downloads": ["/home/user/Desktop/multimedia_classroom_podium-2020.pptx"],
+      "open": "/home/user/Desktop/multimedia_classroom_podium-2020.pptx",
+      "launch": null,
+      "taskFileSha256": "16fb956ff9337c87a2f2a1b91957a017c23253e573598c4c814fd8b567701f2c"
+    },
+    "ce88f674-ab7a-43da-9201-468d38539e4a": {
+      "downloads": ["/home/user/Desktop/AM_Last_Page_Template.pptx"],
+      "open": "/home/user/Desktop/AM_Last_Page_Template.pptx",
+      "launch": null,
+      "taskFileSha256": "21198431a3645242f715224c5d8d038abde98be268d1d2493e06340dc9cd4f17"
+    },
+    "3b27600c-3668-4abd-8f84-7bcdebbccbdb": {
+      "downloads": ["/home/user/Desktop/lec17-gui-events.pptx"],
+      "open": "/home/user/Desktop/lec17-gui-events.pptx",
+      "launch": null,
+      "taskFileSha256": "edd35392abce270634a2221dc86d7e067c802b582f910224691bb23c51ce7696"
+    },
+    "a097acff-6266-4291-9fbd-137af7ecd439": {
+      "downloads": ["/home/user/Downloads/Secrets-of-Monetizing-Video.pptx"],
+      "open": "/home/user/Downloads/Secrets-of-Monetizing-Video.pptx",
+      "launch": null,
+      "taskFileSha256": "edd2876abc9d86408c0d31d20c332b323d36f95d5f33a4a46efc8f12d4c4ddd5"
+    },
+    "bf4e9888-f10f-47af-8dba-76413038b73c": {
+      "downloads": [
+        "/home/user/Desktop/4.3-Template_4.29.2016.pptx",
+        "/home/user/Desktop/pic1.png",
+        "/home/user/Desktop/pic2.png",
+        "/home/user/Desktop/pic3.png",
+        "/home/user/Desktop/pic4.png",
+        "/home/user/Desktop/pic5.png",
+        "/home/user/Desktop/pic6.png"
+      ],
+      "open": "/home/user/Desktop/4.3-Template_4.29.2016.pptx",
+      "launch": null,
+      "taskFileSha256": "28103c0720c55c27f05ae72a541e74c05d97fb67997ebef3133e93e1dd84df51"
+    },
+    "21760ecb-8f62-40d2-8d85-0cee5725cb72": {
+      "downloads": ["/home/user/Desktop/Ch4 Video Effect.pptx"],
+      "open": "/home/user/Desktop/Ch4 Video Effect.pptx",
+      "launch": null,
+      "taskFileSha256": "653d609237911e9ba049e202a994e8ad511199f5471e1c2577e583c8ee0aeb42"
+    },
+    "ac9bb6cb-1888-43ab-81e4-a98a547918cd": {
+      "downloads": ["/home/user/Desktop/saa-format-guide.pptx"],
+      "open": "/home/user/Desktop/saa-format-guide.pptx",
+      "launch": null,
+      "taskFileSha256": "22e07a08bc7ffaab4155ae163a4e1651cb011fa197285110d4ee51336ab2193a"
+    },
+    "358aa0a7-6677-453f-ae35-e440f004c31e": {
+      "downloads": ["/home/user/Desktop/note-taking-strategies.pptx"],
+      "open": "/home/user/Desktop/note-taking-strategies.pptx",
+      "launch": null,
+      "taskFileSha256": "f78c79a312a63b1c054f0e44978f67f729bd10c2882a4548c69f05eca239a09e"
+    },
+    "a669ef01-ded5-4099-9ea9-25e99b569840": {
+      "downloads": ["/home/user/Desktop/Writing-Outlines.pptx"],
+      "open": "/home/user/Desktop/Writing-Outlines.pptx",
+      "launch": null,
+      "taskFileSha256": "5651b1fca70c2e78dea79049ec42738be90f85ea82bf81a6efe9936837f169d0"
+    },
+    "73c99fb9-f828-43ce-b87a-01dc07faa224": {
+      "downloads": ["/home/user/Desktop/109_4.pptx"],
+      "open": "/home/user/Desktop/109_4.pptx",
+      "launch": null,
+      "taskFileSha256": "4e39170594bf42539c8d98c7b7172bebded1f411565f99720184dc79cba1ef22"
+    },
+    "15aece23-a215-4579-91b4-69eec72e18da": {
+      "downloads": ["/home/user/Desktop/134_2.pptx"],
+      "open": "/home/user/Desktop/134_2.pptx",
+      "launch": null,
+      "taskFileSha256": "388fcc320c900cf2fe30771e15ca7b5f23bf46c51c35eefe3bccae6d38cfafdc"
+    },
+    "986fc832-6af2-417c-8845-9272b3a1528b": {
+      "downloads": ["/home/user/Desktop/154_3.pptx"],
+      "open": "/home/user/Desktop/154_3.pptx",
+      "launch": null,
+      "taskFileSha256": "513757644f7ff6766bec0b5040c5cf7f81632b7da6e16c634bdb2f1fd7fb1d2f"
+    },
+    "a434992a-89df-4577-925c-0c58b747f0f4": {
+      "downloads": ["/home/user/Desktop/16_2.pptx"],
+      "open": "/home/user/Desktop/16_2.pptx",
+      "launch": null,
+      "taskFileSha256": "e8059005080b2fe8e339159d2521532dd751cb3ff2995908d1d4c21d89022ea2"
+    },
+    "7dbc52a6-11e0-4c9a-a2cb-1e36cfda80d8": {
+      "downloads": ["/home/user/Desktop/164_3.pptx"],
+      "open": "/home/user/Desktop/164_3.pptx",
+      "launch": null,
+      "taskFileSha256": "4fdf1d384383d641fe9b3f81fb9be5752c82d842b29cd94e50eb752efea5f615"
+    },
+    "841b50aa-df53-47bd-a73a-22d3a9f73160": {
+      "downloads": ["/home/user/Desktop/181_2.pptx"],
+      "open": "/home/user/Desktop/181_2.pptx",
+      "launch": null,
+      "taskFileSha256": "bff77e4b0e28f169db7a2b9bc78f6b31c2700cdc84989e93f82c858d4db04df3"
+    },
+    "8979838c-54a5-4454-a2b8-3d135a1a5c8f": {
+      "downloads": ["/home/user/Desktop/186_3.pptx"],
+      "open": "/home/user/Desktop/186_3.pptx",
+      "launch": null,
+      "taskFileSha256": "752c4de6c3ef9b8837d5470fe38fcab30f508941cbec323834da758be6de8ebd"
+    },
+    "b8adbc24-cef2-4b15-99d5-ecbe7ff445eb": {
+      "downloads": ["/home/user/Desktop/189_4.pptx"],
+      "open": "/home/user/Desktop/189_4.pptx",
+      "launch": null,
+      "taskFileSha256": "a93c3b7cdea2f5aec211d0ed3b983e9437d8b9b28c806a2339883aed4a3702f3"
+    },
+    "2b94c692-6abb-48ae-ab0b-b3e8a19cb340": {
+      "downloads": ["/home/user/Desktop/201_6.pptx"],
+      "open": "/home/user/Desktop/201_6.pptx",
+      "launch": null,
+      "taskFileSha256": "553fdd2790235255ba2514c82e73914c959e33f95d854e58fac7291550ce8380"
+    },
+    "9cf05d24-6bd9-4dae-8967-f67d88f5d38a": {
+      "downloads": ["/home/user/Desktop/214_9.pptx"],
+      "open": "/home/user/Desktop/214_9.pptx",
+      "launch": null,
+      "taskFileSha256": "81097945d17c4bbe9a8a67c1f0e95ed3f78ba87b2037bfc8c8627db0fd2e3e59"
+    },
+    "08aced46-45a2-48d7-993b-ed3fb5b32302": {
+      "downloads": ["/home/user/Desktop/22_6.pptx"],
+      "open": "/home/user/Desktop/22_6.pptx",
+      "launch": null,
+      "taskFileSha256": "ed01cef07e1c1a000326b245f8aba48cf6f02918c648e78aaeafb223e1e307c2"
+    },
+    "edb61b14-a854-4bf5-a075-c8075c11293a": {
+      "downloads": ["/home/user/Desktop/24_8.pptx"],
+      "open": "/home/user/Desktop/24_8.pptx",
+      "launch": null,
+      "taskFileSha256": "686a848ef6597d97684f7a8564654339b5e6e33ed5eb97fea4c751111c71042b"
+    },
+    "c82632a4-56b6-4db4-9dd1-3820ee3388e4": {
+      "downloads": ["/home/user/Desktop/31_2.pptx", "/home/user/Desktop/none.png"],
+      "open": "/home/user/Desktop/31_2.pptx",
+      "launch": null,
+      "taskFileSha256": "6443dfbaec0e844ba795d418e2854607e7383b5ad63c2c9145efae35974da194"
+    },
+    "39be0d19-634d-4475-8768-09c130f5425d": {
+      "downloads": ["/home/user/Desktop/41_3.pptx"],
+      "open": "/home/user/Desktop/41_3.pptx",
+      "launch": null,
+      "taskFileSha256": "875be11cd9b384b5edb102a6e17556804c8677debcc8a610a55078ce1fd7cad4"
+    },
+    "ac1b39ff-ee4d-4483-abce-c117e98942f0": {
+      "downloads": ["/home/user/Desktop/55_10.pptx"],
+      "open": "/home/user/Desktop/55_10.pptx",
+      "launch": null,
+      "taskFileSha256": "d127aabadd790457854234980dc2772be2743fe2f4f6e7c69cb76d0083e6b4e1"
+    },
+    "f23acfd2-c485-4b7c-a1e7-d4303ddfe864": {
+      "downloads": ["/home/user/Desktop/69_4.pptx"],
+      "open": "/home/user/Desktop/69_4.pptx",
+      "launch": null,
+      "taskFileSha256": "8ab7c55ffb7fbf89d5c25ba3c74160366015253d5eda75d81f7698b3f28cbd4c"
+    },
+    "70bca0cc-c117-427e-b0be-4df7299ebeb6": {
+      "downloads": ["/home/user/Desktop/71_6.pptx"],
+      "open": "/home/user/Desktop/71_6.pptx",
+      "launch": null,
+      "taskFileSha256": "32b5f1f4ab24eea8563f60f72acbd7a26ae777d2c3b9cdb210a1520e24e65efb"
+    },
+    "af2d657a-e6b3-4c6a-9f67-9e3ed015974c": {
+      "downloads": ["/home/user/Desktop/9_1.pptx"],
+      "open": "/home/user/Desktop/9_1.pptx",
+      "launch": null,
+      "taskFileSha256": "5764462f0976e873e8d794ec96fdc7fd60cfc03545ac15f4b192138da0b6a4e3"
+    },
+    "57667013-ea97-417c-9dce-2713091e6e2a": {
+      "downloads": ["/home/user/Desktop/1_2.pptx"],
+      "open": "/home/user/Desktop/1_2.pptx",
+      "launch": null,
+      "taskFileSha256": "d395449ce347444b60751afaaba6711811cdedf6c1a8c8e4fc43451022f3f08b"
+    },
+    "0a211154-fda0-48d0-9274-eaac4ce5486d": {
+      "downloads": ["/home/user/Desktop/13_0.pptx"],
+      "open": "/home/user/Desktop/13_0.pptx",
+      "launch": null,
+      "taskFileSha256": "c5107d1a69b09c005f02250f61622e96627e4338631b1dd8cf086929854e15ab"
+    },
+    "a53f80cd-4a90-4490-8310-097b011433f6": {
+      "downloads": ["/home/user/Desktop/21_0.pptx"],
+      "open": "/home/user/Desktop/21_0.pptx",
+      "launch": null,
+      "taskFileSha256": "0044fa4603be297c90b60c48243fa07c9c3ba5eeebb5b0f8ccd2c09008edafee"
+    },
+    "7ae48c60-f143-4119-b659-15b8f485eb9a": {
+      "downloads": ["/home/user/Desktop/30_1.pptx"],
+      "open": "/home/user/Desktop/30_1.pptx",
+      "launch": null,
+      "taskFileSha256": "5887a28588ca45885d8c75c9a4ae4f398428c8839d6f7687ed01e837387c3d68"
+    },
+    "5cfb9197-e72b-454b-900e-c06b0c802b40": {
+      "downloads": ["/home/user/Desktop/33_1.pptx"],
+      "open": "/home/user/Desktop/33_1.pptx",
+      "launch": null,
+      "taskFileSha256": "ecc61ae99319cd94f496366a6336710c3df45cc719b78c735fb268ccb0098a98"
+    },
+    "05dd4c1d-c489-4c85-8389-a7836c4f0567": {
+      "downloads": ["/home/user/Desktop/38_1.pptx"],
+      "open": "/home/user/Desktop/38_1.pptx",
+      "launch": null,
+      "taskFileSha256": "ac8fe4b98fb5d3497939f5f5cd5a0897dd5ab0c401551d1fa249d13c6e3094fd"
+    },
+    "5c1a6c3d-c1b3-47cb-9b01-8d1b7544ffa1": {
+      "downloads": ["/home/user/Desktop/39_2.pptx"],
+      "open": "/home/user/Desktop/39_2.pptx",
+      "launch": null,
+      "taskFileSha256": "da41b70f139f19c01d34b5952d310811d58d812a8018bf8b2e722e654c3e7a37"
+    },
+    "4ed5abd0-8b5d-47bd-839f-cacfa15ca37a": {
+      "downloads": ["/home/user/Desktop/4_1.pptx"],
+      "open": "/home/user/Desktop/4_1.pptx",
+      "launch": null,
+      "taskFileSha256": "647fb6716425e7e0adda5808a3ddc5eb2732145b67f78190de67d3006cfb6b93"
+    },
+    "e4ef0baf-4b52-4590-a47e-d4d464cca2d7": {
+      "downloads": ["/home/user/Desktop/42_2.pptx"],
+      "open": "/home/user/Desktop/42_2.pptx",
+      "launch": null,
+      "taskFileSha256": "2a33f7fbe59c242f606f8c2da453317a494e5680b5e83347740637f56370c19c"
+    },
+    "ed43c15f-00cb-4054-9c95-62c880865d68": {
+      "downloads": ["/home/user/Desktop/43_1.pptx"],
+      "open": "/home/user/Desktop/43_1.pptx",
+      "launch": null,
+      "taskFileSha256": "2012d11aee2849a97dcd39d56aa231e8cd3e81462ffa8705e6a26d58d82e88b6"
+    },
+    "3161d64e-3120-47b4-aaad-6a764a92493b": {
+      "downloads": ["/home/user/Desktop/45_1.pptx"],
+      "open": "/home/user/Desktop/45_1.pptx",
+      "launch": null,
+      "taskFileSha256": "c31daf51496b2c61ea671a3a15344f916b34f95ea41a99f349c8496e4ceb5187"
+    },
+    "04578141-1d42-4146-b9cf-6fab4ce5fd74": {
+      "downloads": ["/home/user/Desktop/45_2.pptx"],
+      "open": "/home/user/Desktop/45_2.pptx",
+      "launch": null,
+      "taskFileSha256": "36f63b205a16e2889c287738c6c0e5dfefcf1ddf00e17e750c5bc903d86c1b71"
+    }
+  }
+}

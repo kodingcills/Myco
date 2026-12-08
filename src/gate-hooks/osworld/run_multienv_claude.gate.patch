@@ -1,6 +1,6 @@
 --- a/scripts/python/run_multienv_claude.py
 +++ b/scripts/python/run_multienv_claude.py
-@@ -17,7 +17,13 @@
+@@ -17,7 +17,14 @@
  import lib_run_single
  from lib_results_logger import log_task_error
  from desktop_env.desktop_env import DesktopEnv
@@ -8,6 +8,7 @@
 +from myco_claude_code_agent import ClaudeCodeAgent as MycoClaudeCodeAgent  # Myco $0 model route (#954 ruling (a)): never the paid API
 +from myco_done_gate import RUNNER_ARMS as MYCO_ARMS, ControllerHandle as MycoControllerHandle, wrap_agent as myco_wrap_agent  # Myco DONE gate hook
 +from myco_profile_capture import GuestProfile as MycoGuestProfile  # Myco arm (b) state capture (#1092)
++from myco_document_capture import GuestDocument as MycoGuestDocument  # Myco arm (b) document capture and seed seal (#1191)
 +from myco_impress_setup import SLIDE_PANE_TASK, prepare_slide_pane  # Shared R1 setup (#1145)
 +from hf_asset_pin import install_fetch_guard as myco_hf_fetch_guard, pin_example as myco_pin_hf_assets  # Myco HF asset pin (#1021)
 +myco_hf_fetch_guard()
@@ -15,7 +16,7 @@
 
  # Global variables for signal handling
  active_environments = []
-@@ -49,7 +55,7 @@
+@@ -49,7 +56,7 @@
          help="Observation type",
      )
      parser.add_argument(
@@ -24,7 +25,7 @@
      )
      parser.add_argument(
          "--client_password", type=str, default="", help="Client password"
-@@ -98,6 +104,10 @@
+@@ -98,6 +105,10 @@
                          help="Step-prompt mode: full (system warning + per-turn reminder, default), system-only (warning only), none")
      parser.add_argument("--system-prompt", type=str, default=None,
                         help="Custom system prompt: inline string, or file path if it exists on disk")
@@ -35,7 +36,7 @@
 
      # example config
      parser.add_argument("--domain", type=str, default="all")
-@@ -145,21 +155,6 @@
+@@ -145,21 +156,6 @@
      print("Available models can be found in mm_agents/anthropic/utils.py")
      sys.exit(1)
 
@@ -57,7 +58,7 @@
  logger = logging.getLogger()
  log_level = getattr(logging, args.log_level.upper())
  logger.setLevel(log_level)
-@@ -245,11 +240,14 @@
+@@ -245,11 +241,14 @@
          time.sleep(_stagger)
      active_environments = []
      env = None
@@ -74,7 +75,7 @@
          env = DesktopEnv(
              path_to_vm=args.path_to_vm,
              action_space=args.action_space,
-@@ -261,30 +259,10 @@
+@@ -261,30 +260,10 @@
              os_type="Ubuntu",
              require_a11y_tree=args.observation_type in ["a11y_tree", "screenshot_a11y_tree", "som"],
              enable_proxy=False,
@@ -107,7 +108,7 @@
          logger.info(f"Process {current_process().name} started.")
          while True:
              try:
-@@ -311,8 +289,20 @@
+@@ -311,8 +290,21 @@
                  )
                  os.makedirs(example_result_dir, exist_ok=True)
                  try:
@@ -124,12 +125,13 @@
 +                            shlex.split(args.myco_gate_cmd) if args.myco_gate_cmd else None,
 +                            task_id=example_id, run_id=f"{args.myco_run_prefix}-{example_id}",
 +                            profile=MycoGuestProfile(env.provider.read_guest_file, env.path_to_vm, env.provider.desktop_call),
++                            document=MycoGuestDocument(env.provider.read_guest_file, env.path_to_vm),
 +                            controller=MycoControllerHandle(
 +                                env.provider.get_ip_address, env.path_to_vm)),
                          env,
                          example,
                          args.max_steps,
-@@ -320,6 +310,7 @@
+@@ -320,6 +312,7 @@
                          args,
                          example_result_dir,
                          shared_scores,
@@ -137,7 +139,7 @@
                      )
                  except Exception as e:
                      import traceback
-@@ -356,6 +347,12 @@
+@@ -356,6 +349,12 @@
          import traceback
          logger.error(traceback.format_exc())
      finally:

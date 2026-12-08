@@ -54,6 +54,8 @@ export const REPO_ROOT = resolve(import.meta.dirname, "..");
 export const R1_ROUTE_MODULES: readonly string[] = [
   "src/gate-hooks/osworld/myco_done_gate.py",
   "src/osworld-route/myco_claude_code_agent.py",
+  "src/osworld-route/myco_document_capture.py",
+  "src/osworld-route/myco_document_targets.py",
   "src/osworld-route/myco_impress_setup.py",
   "src/osworld-route/myco_osworld_shim.py",
   "src/osworld-route/myco_profile_capture.py",
