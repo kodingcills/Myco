@@ -379,7 +379,7 @@ describe("package and XML faults fail closed", () => {
     ).toBe("XLSX_EXTERNAL_LINK");
   });
 
-  it("an external relationship is XLSX_EXTERNAL_LINK; a worksheet relationships part is never allowed", () => {
+  it("an external relationship is XLSX_EXTERNAL_LINK, including in a worksheet relationships part", () => {
     const external = `<Relationship Id="rId99" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target="https://example.invalid/" TargetMode="External"/>`;
     const wbRels = entryText("xl/_rels/workbook.xml.rels").replace(
       "</Relationships>",
@@ -391,7 +391,7 @@ describe("package and XML faults fail closed", () => {
     const rels = `<?xml version="1.0" encoding="UTF-8"?>\n<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">${external}</Relationships>`;
     expect(
       read(writeXlsx(exactCells(), { patch: { "xl/worksheets/_rels/sheet1.xml.rels": rels } })),
-    ).toBe("XLSX_PART_UNEXPECTED");
+    ).toBe("XLSX_EXTERNAL_LINK");
   });
 
   it("an embedded object is XLSX_EMBEDDED_OBJECT", () => {

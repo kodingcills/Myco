@@ -108,6 +108,7 @@ export const LO_TREES: Readonly<
       "pageMargins",
       "pageSetup",
       "headerFooter",
+      "drawing",
     ],
     "worksheet/sheetPr": ["pageSetUpPr"],
     "worksheet/sheetViews": ["sheetView*"],
@@ -124,7 +125,18 @@ export const LO_TREES: Readonly<
     ...under("sst/si", STRING_ITEM),
   },
   styles: {
-    styleSheet: ["numFmts", "fonts", "fills", "borders", "cellStyleXfs", "cellXfs", "cellStyles"],
+    styleSheet: [
+      "numFmts",
+      "fonts",
+      "fills",
+      "borders",
+      "cellStyleXfs",
+      "cellXfs",
+      "cellStyles",
+      "colors",
+    ],
+    "styleSheet/colors": ["indexedColors"],
+    "styleSheet/colors/indexedColors": ["rgbColor*"],
     "styleSheet/numFmts": ["numFmt*"],
     "styleSheet/fonts": ["font*"],
     "styleSheet/fonts/font": RUN_PROPERTIES,
@@ -308,6 +320,7 @@ export const LO_ATTRS: Readonly<
       "copies",
     ],
     "worksheet/headerFooter": ["differentFirst", "differentOddEven"],
+    "worksheet/drawing": ["r:id"],
   },
   sst: {
     sst: ["xmlns", "count", "uniqueCount"],
@@ -343,6 +356,7 @@ export const LO_ATTRS: Readonly<
     "styleSheet/cellXfs/xf/protection": XF_PROTECTION,
     "styleSheet/cellStyles": ["count"],
     "styleSheet/cellStyles/cellStyle": ["name", "xfId", "builtinId"],
+    "styleSheet/colors/indexedColors/rgbColor": ["rgb"],
   },
   types: {
     Types: ["xmlns"],
@@ -392,6 +406,10 @@ export const DECOY_NAMES: ReadonlySet<string> = new Set([
   "Default",
 ]);
 
+/** The LibreOffice 7.3 custom palette entry in `styles.xml`, and its `rgb` value grammar. */
+const PALETTE_ENTRY = "styleSheet/colors/indexedColors/rgbColor";
+const ARGB = /^[0-9A-Fa-f]{8}$/;
+
 /**
  * Is every element of a pinned part's tree at a path LibreOffice writes, with only the
  * attributes LibreOffice writes there? `root` must already be the part's root (its name and
@@ -408,6 +426,10 @@ export function checkTree(root: XmlElement, kind: ContentPartKind): TreeCode | u
     const attrsAllowed = Object.hasOwn(attrSchema, path) ? attrSchema[path] : undefined;
     for (const key of element.attrs.keys())
       if (!attrsAllowed?.includes(key)) return "XLSX_TREE_ATTRIBUTE";
+    // A palette entry (#1199) is formatting only, and its one attribute is required and
+    // exactly 8 hex digits (ARGB), as LibreOffice 7.3 writes it.
+    if (kind === "styles" && path === PALETTE_ENTRY && !ARGB.test(element.attrs.get("rgb") ?? ""))
+      return "XLSX_TREE_ATTRIBUTE";
     const once = new Set<string>();
     for (const c of element.children) {
       if (typeof c === "string") continue;

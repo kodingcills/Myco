@@ -45,6 +45,20 @@ export const REL_NS = "http://schemas.openxmlformats.org/officeDocument/2006/rel
 const PKG_REL_NS = "http://schemas.openxmlformats.org/package/2006/relationships";
 const TYPES_NS = "http://schemas.openxmlformats.org/package/2006/content-types";
 const HYPERLINK_TYPE = `${REL_NS}/hyperlink`;
+const CUSTOM_PROPS_NS = "http://schemas.openxmlformats.org/officeDocument/2006/custom-properties";
+const CUSTOM_PROPS_TYPE = "application/vnd.openxmlformats-officedocument.custom-properties+xml";
+const CUSTOM_XML_NS = "http://schemas.openxmlformats.org/officeDocument/2006/customXml";
+const CUSTOM_XML_REL = `${REL_NS}/customXml`;
+const CUSTOM_XML_PROPS_REL = `${REL_NS}/customXmlProps`;
+const CUSTOM_XML_PROPS_TYPE =
+  "application/vnd.openxmlformats-officedocument.customXmlProperties+xml";
+// The customXml directory has exactly two spellings, each exact-case: `customXml/` (Office,
+// LibreOffice) and `customXML/` (Google Docs `.docx` export, 9 of the 14 real docx seeds).
+// Any other casing is refused (OOXML_PART_UNEXPECTED / OOXML_REL_TARGET).
+const CUSTOM_XML_ITEM_RE = /^(?:customXml|customXML)\/item[1-9][0-9]*\.xml$/;
+const CUSTOM_XML_PROPS_RE = /^(?:customXml|customXML)\/itemProps[1-9][0-9]*\.xml$/;
+const CUSTOM_XML_RELS_RE = /^(?:customXml|customXML)\/_rels\/item[1-9][0-9]*\.xml\.rels$/;
+const ROOT_CUSTOM_XML_TARGET_RE = /^(?:\.\.\/)?(?:customXml|customXML)\/item[1-9][0-9]*\.xml$/;
 
 export interface Relationship {
   readonly id: string;
@@ -60,6 +74,8 @@ export interface OoxmlPackage {
   xml(name: string): XmlElement | undefined;
   /** The relationships of a part ("" for the package's own), by id. */
   rels(name: string): ReadonlyMap<string, Relationship>;
+  /** The explicit content-type Override for a part, if any. */
+  overrideType(name: string): string | undefined;
   /** The part the package's `officeDocument` relationship names. */
   readonly main: string;
 }
@@ -190,10 +206,15 @@ export function openPackage(bytes: Uint8Array, mainTypes: ReadonlySet<string>): 
           ooxmlFail("OOXML_RELS");
         const external = mode === "External";
         if (external && type !== HYPERLINK_TYPE) ooxmlFail("OOXML_EXTERNAL_LINK");
+        const resolved = external
+          ? target
+          : part === "" && type === CUSTOM_XML_REL && ROOT_CUSTOM_XML_TARGET_RE.test(target)
+            ? target.replace(/^\.\.\//, "")
+            : resolveTarget(part, target);
         out.set(id, {
           id,
           type,
-          target: external ? target : resolveTarget(part, target),
+          target: resolved,
           external,
         });
       }
@@ -207,16 +228,81 @@ export function openPackage(bytes: Uint8Array, mainTypes: ReadonlySet<string>): 
     const ct = node.attrs.get("ContentType")?.toLowerCase() ?? "";
     if (ct.includes("macroenabled") || ct.includes("vbaproject")) ooxmlFail("OOXML_MACROS");
   }
-  const office = [...rels("").values()].filter((r) => r.type === `${REL_NS}/officeDocument`);
+  const overrides = kids(types, "Override", TYPES_NS);
+  const defaults = kids(types, "Default", TYPES_NS);
+  const overrideType = (name: string): string | undefined =>
+    overrides.find((o) => o.attrs.get("PartName") === `/${name}`)?.attrs.get("ContentType");
+  const contentType = (name: string): string | undefined => {
+    const ov = overrideType(name);
+    if (ov !== undefined) return ov;
+    const ext = name.slice(name.lastIndexOf(".") + 1).toLowerCase();
+    return defaults
+      .find((d) => d.attrs.get("Extension")?.toLowerCase() === ext)
+      ?.attrs.get("ContentType");
+  };
+  const rootRels = rels("");
+  const office = [...rootRels.values()].filter((r) => r.type === `${REL_NS}/officeDocument`);
   if (office.length !== 1) ooxmlFail("OOXML_NOT_PACKAGE");
   const main = (office[0] as Relationship).target;
-  const override = kids(types, "Override", TYPES_NS).find(
-    (o) => o.attrs.get("PartName") === `/${main}`,
-  );
-  const mainType = override?.attrs.get("ContentType");
+  const mainType = overrideType(main);
   if (mainType === undefined || !mainTypes.has(mainType)) ooxmlFail("OOXML_CONTENT_TYPE");
   if (!entries.has(main)) ooxmlFail("OOXML_NOT_PACKAGE");
-  return { entries, xml, rels, main };
+
+  // Narrow validation for benign optional parts (#1199): `docProps/custom.xml` and `customXml/*`.
+  // Never read as task state; size-capped and zip-bomb checked by readZipEntries above.
+  for (const name of entries.keys()) {
+    const lower = name.toLowerCase();
+    if (lower === "docprops/custom.xml" && name !== "docProps/custom.xml")
+      ooxmlFail("OOXML_PART_UNEXPECTED");
+    if (lower === "docprops/_rels/custom.xml.rels" && name !== "docProps/_rels/custom.xml.rels")
+      ooxmlFail("OOXML_PART_UNEXPECTED");
+  }
+  if (entries.has("docProps/custom.xml")) {
+    if (overrideType("docProps/custom.xml") !== CUSTOM_PROPS_TYPE) ooxmlFail("OOXML_CONTENT_TYPE");
+    const customRoot = xml("docProps/custom.xml");
+    if (customRoot?.local !== "Properties" || customRoot.ns !== CUSTOM_PROPS_NS)
+      ooxmlFail("OOXML_CONTENT_TYPE");
+    const customRels = rels("docProps/custom.xml");
+    for (const r of customRels.values()) {
+      if (r.external) ooxmlFail("OOXML_EXTERNAL_LINK");
+      ooxmlFail("OOXML_REL_TARGET");
+    }
+  }
+  for (const r of rootRels.values()) {
+    if (r.type !== CUSTOM_XML_REL) continue;
+    if (!CUSTOM_XML_ITEM_RE.test(r.target)) ooxmlFail("OOXML_REL_TARGET");
+    if (!entries.has(r.target)) ooxmlFail("OOXML_PART_MISSING");
+  }
+  for (const [name, data] of entries) {
+    if (!name.toLowerCase().startsWith("customxml/")) continue;
+    if (CUSTOM_XML_ITEM_RE.test(name)) {
+      if (contentType(name) !== "application/xml") ooxmlFail("OOXML_CONTENT_TYPE");
+      try {
+        parseXml(data, { allowMsoContentTypePi: true });
+      } catch (error) {
+        if (error instanceof XlsxError) ooxmlFail(error.code.replace(/^XLSX_/, "OOXML_"));
+        throw error;
+      }
+      for (const r of rels(name).values()) {
+        if (r.external) ooxmlFail("OOXML_EXTERNAL_LINK");
+        if (r.type !== CUSTOM_XML_PROPS_REL || !CUSTOM_XML_PROPS_RE.test(r.target))
+          ooxmlFail("OOXML_REL_TARGET");
+        if (!entries.has(r.target)) ooxmlFail("OOXML_PART_MISSING");
+      }
+    } else if (CUSTOM_XML_PROPS_RE.test(name)) {
+      if (overrideType(name) !== CUSTOM_XML_PROPS_TYPE) ooxmlFail("OOXML_CONTENT_TYPE");
+      const propRoot = xml(name);
+      if (propRoot?.local !== "datastoreItem" || propRoot.ns !== CUSTOM_XML_NS)
+        ooxmlFail("OOXML_CONTENT_TYPE");
+    } else if (CUSTOM_XML_RELS_RE.test(name)) {
+      const owner = name.replace("/_rels/", "/").replace(/\.rels$/, "");
+      if (!entries.has(owner)) ooxmlFail("OOXML_RELS");
+    } else {
+      ooxmlFail("OOXML_PART_UNEXPECTED");
+    }
+  }
+
+  return { entries, xml, rels, overrideType, main };
 }
 
 /** The root of a part that must exist and have the given root element. */
