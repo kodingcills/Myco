@@ -1134,14 +1134,13 @@ by the hook (which itself still does no file access):
   emits `armBSplit` (with `profileFamily`-free `denominators`) and `driverRefusals` (counted from
   `progress.log` `REFUSED` lines) on every verdict. **`harness.runner.runnerImageDigest` is the
   placeholder `PENDING_REBUILD_FROM_MAIN`** until the runner image is rebuilt from main after
-  #1196, and `gateEvidence.readerModules` must be refreshed from main after #1200 merges; while
-  the runner digest is a placeholder, `preregProblems` refuses the frozen record
-  (`RUNNER_IMAGE_DIGEST_PENDING`) and the stamp check refuses every runner trial (exit 33), so
-  nothing counts under it. Filling the runner digest or
-  refreshing the reader module digests changes the canonical SHA-256 below, which must then be
-  updated here. Its canonical SHA-256, with the placeholder and pre-#1200 reader digests (round 2
-  of PR #1198), is
-  `74a02fc7cc8f56ad6100efa52e75072bb59e01c93a247e139e1de12539d1a1f1`.
+  #1196. `gateEvidence.readerModules` holds the reader digests as merged by #1200, which are
+  identical to its measured head `3b4f6555`. While the runner digest is a placeholder,
+  `preregProblems` refuses the frozen record (`RUNNER_IMAGE_DIGEST_PENDING`) and the stamp check
+  refuses every runner trial (exit 33), so nothing counts under it. Filling the runner digest
+  changes the canonical SHA-256 below, which must then be updated here. Its canonical SHA-256,
+  with the placeholder and the merged #1200 reader digests (round 2 of PR #1198), is
+  `46ccc60417ed07139262f1b5eea7dcfaab9367ff08cf9bef3202bb244edfccc7`.
 - `wrap_agent` binds it to this one trial (task id, run id) with the evidence root taken from
   this trial's own gate command: its one `--evidence-root <absolute dir>`, after `{taskId}` and
   `{runId}` are filled in. A gate command without exactly one absolute `--evidence-root`, or
