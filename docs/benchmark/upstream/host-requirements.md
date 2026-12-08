@@ -51,12 +51,79 @@ What runs:
   the interpreter must seed itself with the `getrandom()` system call, as distribution Pythons
   (3.11 to 3.14) do. A build that falls back to `/dev/urandom` (seen with a uv-managed CPython
   3.14) stops at start-up inside the sandbox: every probe reports `failed`, which fails closed
-  but leaves arm (c) without a dump. Not yet built on the trial host (follow-up: show it builds
-  there before any live run).
+  but leaves arm (c) without a dump. On the trial Mac the runner therefore runs on Linux, in the
+  runner image inside the colima VM `myco-r1` (section 1b, #1187); a macOS runner reports
+  `isolation-unavailable` for every probe.
 
 **Runner quirk.** The pinned Claude runner always imports `desktop_env.providers.aws.manager`
 to look up an AMI id, even when the provider is not AWS. So the host needs `boto3` installed,
 but not AWS credentials.
+
+## 1b. The Linux R1 runner (arm (c)'s sandbox; #1187)
+
+Arm (c)'s self-check sandbox is Linux-only, so the runner itself runs on Linux: a container from
+`src/benchmark/upstream/runner/Dockerfile`, in the same docker VM as the fleet desktops (on the
+trial Mac, colima profile `myco-r1`). The image holds the whole pinned runner path: Ubuntu 24.04
+with its distribution Python 3.12 (seeded by `getrandom()`) and util-linux; OSWorld at the pin
+with both documented patches; the runner's Python imports, hash-pinned
+(`requirements-runner.txt`, wheels only, and `requirements-runner-sdist.txt` for fastdtw and
+odfpy, which have no aarch64 wheel); this Myco commit with its locked Node dependencies; Node 24
+and the docker CLI, checksum-pinned; and Claude Code at a pinned version for the $0 route. Its
+build fails unless the runner path imports. It holds no key, token or login.
+
+**The setup step (once per VM).** Ubuntu 24.04 restricts unprivileged user namespaces through
+AppArmor. Lift it in the runner VM only, on every start, with the colima `provision` entry in
+[`src/benchmark/upstream/runner/colima-provision.yaml`](../../../src/benchmark/upstream/runner/colima-provision.yaml)
+(`sysctl -w kernel.apparmor_restrict_unprivileged_userns=0`, `mode: system`). A container is
+subject to its VM's kernel setting, so nothing else can lift it. `myco-r1` has had this entry
+since 2026-12-07 (#1148).
+
+**Outsider instructions (any Linux docker host, or a Linux VM on a Mac).**
+
+1. Apply the setup step (on a plain Ubuntu 24.04 host: the same `sysctl` as root, persisted in
+   `/etc/sysctl.d/`), and check that `sysctl -n kernel.apparmor_restrict_unprivileged_userns`
+   prints `0`.
+2. Build the fleet image (section 1) and the runner image from one clean Myco commit:
+   `git archive HEAD | docker build -f src/benchmark/upstream/runner/Dockerfile -t myco-r1-runner:<sha8> -`.
+   Refer to both by digest (`name@sha256:...`): push them to a registry (the trial Mac uses
+   `127.0.0.1:55097`) and use the digest docker reports.
+3. Log Claude Code in once, into a directory of its own on the docker host (for example by running
+   `claude` from the image with that directory mounted and `CLAUDE_CONFIG_DIR` set). The directory
+   holds the login; keep it out of every image, log and shared folder.
+4. Run the preflight. It must print `"expected": true` for every case and exit 0:
+   `bash scripts/r1-runner-docker.sh <runner image@sha256> <results dir> <claude config dir> preflight`.
+5. Run a trial: `bash scripts/r1-runner-docker.sh <runner image@sha256> <results dir> <claude config dir> launch --results-root <results dir> --run-prefix P --task ID --arm ARM --provider myco-fleet --model M --max-steps 32 --task-timeout 100 --turn-timeout 100 --image <fleet image@sha256> [--gate-cmd CMD]`.
+   The image fixes `--osworld`, `--python` and `--claude` to its own.
+
+`scripts/r1-runner-docker.sh` starts the container with `--network host` (the desktops are
+published on the docker host's 127.0.0.1), the docker socket and its group, the results and
+Claude config mounts, `CLAUDE_CONFIG_DIR` as a path only, and three security options:
+`seccomp=unconfined`, `apparmor=unconfined` and `systempaths=unconfined`. Docker's default
+profiles refuse the sandbox's user namespace (seccomp), its mounts (AppArmor) and its proc mount
+(the masked `/proc` paths). Measured in `myco-r1`, any one option alone, and any two, still give
+`isolation-unavailable`. The container is never `--privileged`. The sandbox inside it still runs
+with no capabilities, `no_new_privs`, an empty network namespace and a read-only root.
+
+**What the preflight checks** (`scripts/r1-sandbox-preflight.py`, the gate's own
+`probe_attempt`, a fake desktop on 127.0.0.1, no model):
+
+| case | expected |
+|---|---|
+| `clean` | `ok`: the sandbox reached `MYCO_SANDBOX_READY` and the probe reached the desktop over descriptor 3 |
+| `escape` | never `ok`: a probe trying TCP to the host's loopback, reading a runner file and writing next to it is refused (`failed`) |
+| `mutant-no-net`, `mutant-host-root-kept` | `ok`: the same probe escapes when `--net` is dropped or the host root is kept, so the escape case is live |
+| `blocked` | `isolation-unavailable`: a fake `unshare` failing as Ubuntu 24.04 does at `=1` |
+| `host` | the OS, kernel and the three user-namespace sysctls |
+
+**Run stamp.** Every launch records `runnerHost` in `myco-run-stamp.json`: the OS, kernel
+release, architecture, whether it ran in a container, and
+`kernel.apparmor_restrict_unprivileged_userns`, `kernel.unprivileged_userns_clone` and
+`user.max_user_namespaces`. The field is inside the stamp's digest. No pre-registration up to v6
+registers it; the v6-to-final follow-up (#1186) does.
+
+**Disk.** The runner image is about 4.9 GB, mostly torch (pulled in by easyocr, which
+OSWorld's document metrics import at load). Budget about 10 GB of free docker-VM disk for a
+build. The trial Mac's `myco-r1` docker disk is 16 GiB, shared with the fleet images.
 
 ### Measured so far (probe image, not yet the R1 image)
 
