@@ -33,6 +33,7 @@ import {
   launchR1Trial,
   MODULE_DIR,
   PYCACHE_DIR,
+  probeRunnerHost,
   type R1TrialLaunch,
   RUN_STAMP_ENV,
   RUNNER_TIMED_OUT_EXIT,
@@ -61,6 +62,8 @@ import {
   RUN_RESULTS_DIR,
   RUN_STAMP_FILE,
   RUN_STAMP_SCHEMA,
+  RUNNER_USERNS_SYSCTLS,
+  type RunnerHost,
   type RunStamp,
   resultTxtPath,
   runStampSha256,
@@ -249,6 +252,90 @@ describe("#1177 (pre-registration v6): the live runner runs with OSWorld's recor
       expect(g.status, code).toBe("ungradable");
       expect(g.codes, code).toEqual([code]);
     }
+  });
+});
+
+describe("#1187: the run stamp records where the runner ran (OS, kernel, user-namespace setting)", () => {
+  const LINUX_HOST: RunnerHost = {
+    os: "linux",
+    kernel: "6.8.0-117-generic",
+    arch: "arm64",
+    container: true,
+    userns: {
+      apparmorRestrictUnprivilegedUserns: "0",
+      unprivilegedUsernsClone: "1",
+      maxUserNamespaces: "15447",
+    },
+  };
+
+  it("writes the launcher's runner host into the stamp, bound by its digest, and the grader still accepts it", () => {
+    const osw = fakeCheckout();
+    const results = tmp("r1-launch-host-");
+    const up = fakeUpstream("1.0\n", [REGISTERED]);
+    const out = launchR1Trial(launchOpts(osw, results, { runnerHost: () => LINUX_HOST }), up.run, {
+      PATH: "/usr/bin",
+    });
+    expect(out.stamp.runnerHost).toEqual(LINUX_HOST);
+    expect(out.stamp.sha256).toBe(runStampSha256(out.stamp));
+    const onDisk = JSON.parse(readFileSync(join(out.runDir, RUN_STAMP_FILE), "utf8")) as RunStamp;
+    expect(onDisk.runnerHost).toEqual(LINUX_HOST);
+    // An edit to the recorded host (say, the setting rewritten to 0 after a run at 1) breaks the
+    // stamp's digest, so the grader refuses it.
+    editStamp(out.runDir, (s: Record<string, unknown>) => {
+      (
+        s.runnerHost as { userns: Record<string, string> }
+      ).userns.apparmorRestrictUnprivilegedUserns = "1";
+    });
+    const g = gradeR1Run(out.runDir, expectFor({ runId: out.runId, taskId: "task-1" }));
+    expect(g.status).toBe("ungradable");
+    expect(g.codes).toContain("RUN_STAMP_DIGEST_MISMATCH");
+  });
+
+  it("probeRunnerHost reads the three user-namespace sysctls from /proc/sys, null where a file is missing (macOS), and the container marker", () => {
+    const files: Record<string, string> = {
+      "kernel/apparmor_restrict_unprivileged_userns": "1\n",
+      "user/max_user_namespaces": "15447\n",
+    };
+    const seen: string[] = [];
+    const h = probeRunnerHost(
+      (rel) => {
+        seen.push(rel);
+        return files[rel] ?? null;
+      },
+      (p) => p === "/.dockerenv",
+    );
+    expect(seen.sort()).toEqual(Object.values(RUNNER_USERNS_SYSCTLS).sort());
+    expect(h.userns).toEqual({
+      apparmorRestrictUnprivilegedUserns: "1",
+      unprivilegedUsernsClone: null,
+      maxUserNamespaces: "15447",
+    });
+    expect(h.container).toBe(true);
+    expect(h.os).toBe(process.platform);
+    expect(h.kernel.length).toBeGreaterThan(0);
+    const mac = probeRunnerHost(
+      () => null,
+      () => false,
+    );
+    expect(mac.userns).toEqual({
+      apparmorRestrictUnprivilegedUserns: null,
+      unprivilegedUsernsClone: null,
+      maxUserNamespaces: null,
+    });
+    expect(mac.container).toBe(false);
+  });
+
+  it("without an injected reader the launcher stamps this process's own host", () => {
+    const out = launchR1Trial(
+      launchOpts(fakeCheckout(), tmp("r1-launch-host-real-")),
+      fakeUpstream("1.0\n", [REGISTERED]).run,
+      { PATH: "/usr/bin" },
+    );
+    expect(out.stamp.runnerHost?.os).toBe(process.platform);
+    expect(out.stamp.runnerHost?.arch).toBe(process.arch);
+    expect(Object.keys(out.stamp.runnerHost?.userns ?? {}).sort()).toEqual(
+      Object.keys(RUNNER_USERNS_SYSCTLS).sort(),
+    );
   });
 });
 

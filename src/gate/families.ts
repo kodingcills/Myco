@@ -28,6 +28,10 @@
  *  - `libreoffice-profile`: public OSWorld tasks whose end state is a LibreOffice setting
  *                          (#956, the arm (b) oracle of the R1 public path), decided from the
  *                          persisted user profile (`lo-profile.ts`).
+ *  - `osworld-instruction`: the 115 Hugging Face-dependent OSWorld office tasks of the R1
+ *                          public path (#1184): per-task specs written from the instruction
+ *                          alone, judged over the saved document (`xlsx-document`, `docx`,
+ *                          `pptx`) or the profile (`osworld-instruction.ts`).
  * M2-08 (Writer) adds a family here.
  */
 
@@ -56,6 +60,7 @@ import {
 } from "./calc-document.ts";
 import { crossAppFamily } from "./cross-app.ts";
 import { loProfileFamily } from "./lo-profile.ts";
+import { osworldInstructionFamily } from "./osworld-instruction.ts";
 import { errorCode } from "./reasons.ts";
 import { StateCorruptError } from "./state-corrupt.ts";
 
@@ -451,7 +456,12 @@ export const calcMultiStepFamily: OracleFamily = {
 };
 
 export const FAMILIES: ReadonlyMap<string, OracleFamily> = new Map(
-  [todoItemsFamily, calcRecordEditFamily, calcMultiStepFamily, crossAppFamily, loProfileFamily].map(
-    (family) => [family.id, family],
-  ),
+  [
+    todoItemsFamily,
+    calcRecordEditFamily,
+    calcMultiStepFamily,
+    crossAppFamily,
+    loProfileFamily,
+    osworldInstructionFamily,
+  ].map((family) => [family.id, family]),
 );

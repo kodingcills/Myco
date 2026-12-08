@@ -357,6 +357,28 @@ export const DESKTOP_LEDGER_FILE = "myco-fleet-desktops.jsonl";
 export const DESKTOP_LEDGER_SCHEMA = "myco.fleet.desktop/1";
 const SEGMENT = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
 
+/**
+ * #1187: the user-namespace sysctls the self-check sandbox depends on (`/proc/sys/<path>`), by
+ * stamp key. Each value is the file's trimmed text, or `null` when the file does not exist.
+ */
+export const RUNNER_USERNS_SYSCTLS = {
+  apparmorRestrictUnprivilegedUserns: "kernel/apparmor_restrict_unprivileged_userns",
+  unprivilegedUsernsClone: "kernel/unprivileged_userns_clone",
+  maxUserNamespaces: "user/max_user_namespaces",
+} as const;
+
+export interface RunnerHost {
+  /** `process.platform` of the launcher (`linux` for the Linux runner, #1187). */
+  readonly os: string;
+  /** `os.release()`: the kernel release. */
+  readonly kernel: string;
+  /** `process.arch`. */
+  readonly arch: string;
+  /** Inside a container (`/.dockerenv` exists): the runner image of #1187. */
+  readonly container: boolean;
+  readonly userns: { readonly [K in keyof typeof RUNNER_USERNS_SYSCTLS]: string | null };
+}
+
 export interface RunStamp {
   readonly schema: typeof RUN_STAMP_SCHEMA;
   /** The trial's run id, as the runner patch builds it: `<run prefix>-<task id>`. */
@@ -387,6 +409,15 @@ export interface RunStamp {
    * (`RUN_STAMP_RECORDING_UPDATE_WRONG`).
    */
   readonly recordingUpdate?: string;
+  /**
+   * #1187: where the runner ran, so the evidence shows where arm (c)'s self-check sandbox was
+   * (or could not be) built: the launcher's OS, kernel release and architecture, and the kernel's
+   * user-namespace settings as read from /proc/sys (`null` when the file does not exist, as on
+   * macOS). Recorded only; no pre-registration up to v6 registers it, so `runStampProblems` does
+   * not require it (the v6-to-final follow-up, #1186, registers it). Stamps written before
+   * #1187 have none.
+   */
+  readonly runnerHost?: RunnerHost;
   /** SHA-256 of the canonical JSON of every other field: an edited stamp no longer matches. */
   readonly sha256: string;
 }
