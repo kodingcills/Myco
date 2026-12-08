@@ -138,6 +138,14 @@ MYCO_R1_CLAUDE_CONFIG_DIR=<claude config dir> \
   an arm (c) stamp with `null`, or a runner digest other than v7's
   `harness.runner.runnerImageDigest` (`RUNNER_IMAGE_DIGEST_NOT_REGISTERED`, exit 33). While v7
   holds the placeholder `PENDING_REBUILD_FROM_MAIN`, every runner trial is refused this way.
+- **Launch binding (#1186 round 3).** The pin binds runner trials only; a host launch of arm (a)
+  or (b) records `null` and is bound to a proven host launch instead. The stamp check (exit 33)
+  accepts `null` only with `runnerHost.container` `false`, a digest only with `true`, and
+  refuses a missing or malformed `runnerHost`. The driver passes the check what it did (the
+  digest it resolved, or `host`), and a stamp that differs is refused. The runner image's
+  `launch` entrypoint and `scripts/r1-runner-docker.sh … launch` refuse to start without exactly
+  one `--runner-image-digest sha256:<64 hex>`, and the launcher refuses a launch in a container
+  without one (`RUNNER_IMAGE_DIGEST_REQUIRED`, exit 2).
 - **Arms (a) (`no-gate`) and (b) (`gate-before-done`)** are unaffected when
   `MYCO_R1_RUNNER_IMAGE` is unset, and may also run through the Linux runner image when set.
 

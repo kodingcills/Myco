@@ -110,6 +110,11 @@
 #   resolved for the requested repository to the launcher as --runner-image-digest, which seals
 #   it in the stamp's runnerImageDigest. An image docker cannot resolve that way is refused
 #   (RUNNER_IMAGE_NOT_RESOLVED, exit 2).
+# - The driver binds its own result (#1186 round 3, B3): it passes the stamp check what it did,
+#   the digest it resolved in runner mode or `host` for a host launch, and the check refuses a
+#   stamp that differs (33): a runner launch whose stamp says null or another digest, or a host
+#   launch whose stamp carries a digest. A null digest passes only for a host launch the stamp
+#   proves (runnerHost.container false) of arm (a) or (b).
 #
 # Exit: the launch's exit code (0 ran, 1 runner failed, 2 launcher refusal, 124 stopped at the
 # wall cap) when the stamp is accepted; 2 usage; 3 run directory, output or disk refusal; 10
@@ -548,8 +553,12 @@ note "TRIAL_PROCESSES_GONE"
 
 # Check the stamp the launcher wrote, as the grader does. Every value on the RECORD.md line
 # except the exit code comes from it, never from this driver's own options.
+# #1186 round 3 (B3): the check is told what this driver actually did, the digest it resolved
+# and passed in runner mode or `host` for a host launch, and refuses a stamp that differs (33).
+launched_as=host
+if [ -n "$runner_image" ]; then launched_as=$runner_digest; fi
 stamp_status=0
-stamp=$("$tsx" "$myco/scripts/r1-stamp-check.ts" "$run_dir" "$run_id" "$task" "$arm" 2>/dev/null) ||
+stamp=$("$tsx" "$myco/scripts/r1-stamp-check.ts" "$run_dir" "$run_id" "$task" "$arm" "$launched_as" 2>/dev/null) ||
   stamp_status=$?
 case "$stamp_status" in
   0) ;;

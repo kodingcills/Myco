@@ -196,6 +196,26 @@ export const R1_BUDGET_CAP = { maxSteps: 50, taskWallClockS: 1800 } as const;
 export const R1_CURRENT_PREREG = "docs/benchmark/upstream/r1-public-prereg-v7.json";
 
 /**
+ * #1186 round 3 (N9): the current pre-registration's `harness.runner.runnerImageDigest`, read
+ * from this checkout (`repoRoot`, default the repository this module sits in), as the grader's
+ * runner check takes it. Whatever is there is returned unvalidated (`runnerImageProblems` refuses
+ * anything but a `sha256:<64 hex>` string, the placeholder included); an unreadable or
+ * unparseable record gives `null`, which refuses every runner trial.
+ */
+export function r1RegisteredRunnerImageDigest(
+  repoRoot: string = join(import.meta.dirname, "..", "..", ".."),
+): unknown {
+  try {
+    const record = JSON.parse(readFileSync(join(repoRoot, R1_CURRENT_PREREG), "utf8")) as {
+      harness?: { runner?: { runnerImageDigest?: unknown } };
+    };
+    return record?.harness?.runner?.runnerImageDigest ?? null;
+  } catch {
+    return null;
+  }
+}
+
+/**
  * From v6: the fleet image digest every arm runs, the image that passed parity (attempt 5's fleet
  * stamp, #1181). A v6-or-later pre-registration registering any other `harness.provider.imageDigest`
  * is refused (`IMAGE_DIGEST_NOT_PARITY_IMAGE`); with it registered, the grader refuses a fleet run

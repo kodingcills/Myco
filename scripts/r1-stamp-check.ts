@@ -2,7 +2,11 @@
  * The run-stamp check for scripts/r1-evidence-drive.sh (#1158 round 2, B2). The driver runs it
  * after the launch and writes a RECORD.md line only when it exits 0:
  *
- *   tsx scripts/r1-stamp-check.ts RUN_DIR RUN_ID TASK_ID ARM
+ *   tsx scripts/r1-stamp-check.ts RUN_DIR RUN_ID TASK_ID ARM LAUNCHED
+ *
+ * LAUNCHED is what the driver itself did (#1186 round 3, B3): `host` for a launch on the host,
+ * or the runner digest (`sha256:<64 hex>`) it resolved with `docker image inspect` and passed to
+ * the launcher. The stamp must match it (exit 33 otherwise).
  *
  * The stamp is checked exactly as the grader checks it (`runStampProblems` in
  * src/benchmark/upstream/r1-grade.ts: schema, the `runStampSha256` digest, run, task, result
@@ -25,11 +29,14 @@
  *      `runnerHost.userns`: `apparmorRestrictUnprivilegedUserns` not `"0"`/null,
  *      `unprivilegedUsernsClone` not `"1"`/null, or `maxUserNamespaces` not a positive integer)
  *   33 RUNNER_IMAGE_DIGEST_NOT_REGISTERED (#1186 round 2, v7: `runnerImageProblems` in
- *      r1-grade.ts: the stamp has no `runnerImageDigest`, an arm `self-check` stamp has null
- *      (not run in the runner), or a runner digest differs from the current pre-registration's
+ *      r1-grade.ts: the stamp has no `runnerImageDigest`; it has null without a proven host
+ *      launch (`runnerHost.container` not `false`, or `runnerHost` missing or malformed) or on
+ *      arm `self-check`; it has a digest with `runnerHost.container` not `true`; it does not
+ *      match LAUNCHED (null for `host`, that digest otherwise; a LAUNCHED that is neither
+ *      refuses); or a runner digest differs from the current pre-registration's
  *      `harness.runner.runnerImageDigest`, or that registration is not a `sha256:<64 hex>`
- *      string, so the placeholder PENDING_REBUILD_FROM_MAIN refuses every runner trial. A host
- *      launch of arm (a) or (b) records null and is not held to it)
+ *      string, so the placeholder PENDING_REBUILD_FROM_MAIN refuses every runner trial. Only a
+ *      proven host launch of arm (a) or (b) records null and is not held to the registration)
  *   2  usage
  */
 import { readFileSync } from "node:fs";
@@ -68,9 +75,9 @@ function refuse(code: keyof typeof REFUSALS): never {
   process.exit(REFUSALS[code]);
 }
 
-const [runDir, runId, taskId, arm, ...extra] = process.argv.slice(2);
-if (!runDir || !runId || !taskId || !arm || extra.length > 0) {
-  process.stderr.write("Usage: r1-stamp-check.ts RUN_DIR RUN_ID TASK_ID ARM\n");
+const [runDir, runId, taskId, arm, launched, ...extra] = process.argv.slice(2);
+if (!runDir || !runId || !taskId || !arm || launched === undefined || extra.length > 0) {
+  process.stderr.write("Usage: r1-stamp-check.ts RUN_DIR RUN_ID TASK_ID ARM LAUNCHED\n");
   process.exit(2);
 }
 
@@ -134,13 +141,6 @@ if (ledger !== null) {
   }
 }
 
-// v7 (#1186 round 2): the runner image the trial ran in, as docker resolved it and the
-// launcher sealed it in the stamp, is the registered `harness.runner.runnerImageDigest`. Fail
-// closed: a missing field, arm (c) off the runner, a mismatch, or a registration that is not a
-// sha256 digest (the placeholder) refuses.
-if (runnerImageProblems(stamp, prereg.harness?.runner?.runnerImageDigest).length > 0)
-  refuse("RUNNER_IMAGE_DIGEST_NOT_REGISTERED");
-
 const tt: unknown = stamp.turnTimeout;
 if (!tt || typeof tt !== "object" || Array.isArray(tt)) refuse("TURN_TIMEOUT_MISSING");
 const { seconds, source } = tt as { seconds?: unknown; source?: unknown };
@@ -171,5 +171,15 @@ if (arm === "self-check") {
   if (clone !== null && clone !== "1") refuse("RUNNER_USERNS_BLOCKED");
   if (typeof maxNs !== "string" || !/^[1-9][0-9]*$/.test(maxNs)) refuse("RUNNER_USERNS_BLOCKED");
 }
+
+// v7 (#1186 rounds 2 and 3): the runner image the trial ran in, as docker resolved it and the
+// launcher sealed it in the stamp, is the registered `harness.runner.runnerImageDigest`, and the
+// stamp matches what the driver itself did (LAUNCHED: `host`, or the digest it resolved). Fail
+// closed: a missing field, null without a proven host launch (`runnerHost.container === false`)
+// or on arm (c), a malformed or contradictory `runnerHost`, a driver mismatch, a registration
+// mismatch, or a registration that is not a sha256 digest (the placeholder) refuses. It runs
+// after arm (c)'s runnerHost check, so a non-Linux or missing runnerHost still reads 31 or 32.
+if (runnerImageProblems(stamp, prereg.harness?.runner?.runnerImageDigest, { launched }).length > 0)
+  refuse("RUNNER_IMAGE_DIGEST_NOT_REGISTERED");
 
 process.stdout.write(`${seconds}\t${source}\t${stamp.sha256}\n`);

@@ -173,7 +173,9 @@ export interface R1TrialLaunch {
    * (`sha256:<64 hex>`; scripts/r1-evidence-drive.sh reads it with `docker image inspect` and
    * passes `--runner-image-digest`). Absent or null on a host launch. Written to the stamp's
    * `runnerImageDigest` (null when absent); any other shape is refused
-   * (`RUNNER_IMAGE_DIGEST_INVALID`).
+   * (`RUNNER_IMAGE_DIGEST_INVALID`). Required when the launcher runs in a container
+   * (`runnerHost.container`, #1186 round 3): absent there, the launch is refused
+   * (`RUNNER_IMAGE_DIGEST_REQUIRED`), so a runner trial never records null.
    */
   readonly runnerImageDigest?: string | null;
   /** The gate server command for the gated arm (`{taskId}` and `{runId}` filled per task). */
@@ -359,6 +361,12 @@ export function launchR1Trial(
     !RUNNER_IMAGE_DIGEST.test(opts.runnerImageDigest)
   )
     throw new LaunchError("RUNNER_IMAGE_DIGEST_INVALID");
+  // #1186 round 3 (B3): read where this launch runs before anything starts. In a container (the
+  // runner image) the stamp must name the runner digest, so the launcher never writes null
+  // there: a container launch without --runner-image-digest is refused.
+  const host = (opts.runnerHost ?? probeRunnerHost)();
+  if (host.container !== false && (opts.runnerImageDigest ?? null) === null)
+    throw new LaunchError("RUNNER_IMAGE_DIGEST_REQUIRED");
   // #1177: the recording updater is off; an operator environment naming another mode is refused
   // before anything starts (the variable's value is compared, never printed).
   const recordingEnv = baseEnv[RECORDING_UPDATE_ENV];
@@ -495,7 +503,7 @@ export function launchR1Trial(
     // #1177 (v6): the patched runner's DesktopEnv runs with the recording updater off.
     recordingUpdate: R1_RECORDING_UPDATE,
     // #1187: where the runner ran (OS, kernel, user-namespace settings), for arm (c)'s sandbox.
-    runnerHost: (opts.runnerHost ?? probeRunnerHost)(),
+    runnerHost: host,
     // #1186 round 2 (v7): the runner image docker resolved, or null on a host launch.
     runnerImageDigest: opts.runnerImageDigest ?? null,
   };

@@ -44,6 +44,19 @@ const SLOW = { timeout: 120_000 };
 
 type Fields = Record<string, unknown>;
 
+/** The runner host a launch on this macOS host records (#1187): not in a container. */
+const HOST_LAUNCH = {
+  os: "darwin",
+  kernel: "25.0.0",
+  arch: "arm64",
+  container: false,
+  userns: {
+    apparmorRestrictUnprivilegedUserns: null,
+    unprivilegedUsernsClone: null,
+    maxUserNamespaces: null,
+  },
+};
+
 /** A run stamp as the launcher writes it for this trial, with its real digest. */
 function stampFields(over: Fields = {}): Fields {
   const body: Fields = {
@@ -59,6 +72,8 @@ function stampFields(over: Fields = {}): Fields {
     recordingUpdate: "off",
     // #1198 round 2: a host launch runs no runner image; the launcher writes null.
     runnerImageDigest: null,
+    // #1198 round 3 (B3): and records that it ran on the host (no /.dockerenv).
+    runnerHost: HOST_LAUNCH,
     ...over,
   };
   for (const [k, v] of Object.entries(body)) if (v === undefined) delete body[k];

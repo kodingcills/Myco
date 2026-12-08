@@ -1126,21 +1126,29 @@ by the hook (which itself still does no file access):
   real-file reasons (`ARM_B_SPLIT_NOT_REGISTERED`); the grader refuses an arm-(c) run without a
   Linux `runnerHost` with user namespaces allowed (`RUN_STAMP_RUNNER_HOST_MISSING`,
   `RUN_STAMP_RUNNER_HOST_NOT_LINUX`, `RUN_STAMP_RUNNER_USERNS_BLOCKED`); the runner image
-  digest is enforced on every run: the driver seals the digest docker resolved in the stamp's
-  `runnerImageDigest`, and the stamp check refuses a missing field, arm (c) off the runner, or
-  any digest other than `harness.runner.runnerImageDigest` (exit 33,
-  `RUNNER_IMAGE_DIGEST_NOT_REGISTERED`, registered in `harness.driverRefusals.exit33Code`;
-  `gradeR1Run` applies the same `runnerImageProblems` when given the digest); and `analyzePublicR1`
+  digest binds runner trials (arm (c), and any arm launched in the runner): the driver seals the
+  digest docker resolved in the stamp's `runnerImageDigest`, and the stamp check refuses a
+  missing field, arm (c) off the runner, or any digest other than
+  `harness.runner.runnerImageDigest` (exit 33, `RUNNER_IMAGE_DIGEST_NOT_REGISTERED`, registered
+  in `harness.driverRefusals.exit33Code`). Host arms (a) and (b) are bound to a proven host
+  launch instead (round 3 of PR #1198): `null` passes only with `runnerHost.container` `false`
+  (`runnerLaunchProblems`), the driver passes the check its own result (the digest it resolved,
+  or `host`) and a mismatch refuses, and the runner entrypoint, `r1-runner-docker.sh … launch`
+  and an in-container launcher refuse a launch without `--runner-image-digest`
+  (`RUNNER_IMAGE_DIGEST_REQUIRED`). `gradeR1Run` applies the launch binding to every run and the
+  registration check when given the digest; the plumbing check gives it v7's; and `analyzePublicR1`
   emits `armBSplit` (with `profileFamily`-free `denominators`) and `driverRefusals` (counted from
   `progress.log` `REFUSED` lines) on every verdict. **`harness.runner.runnerImageDigest` is the
   placeholder `PENDING_REBUILD_FROM_MAIN`** until the runner image is rebuilt from main after
-  #1196. `gateEvidence.readerModules` holds the reader digests as merged by #1200, which are
-  identical to its measured head `3b4f6555`. While the runner digest is a placeholder,
+  #1196. `gateEvidence.readerModules` holds the reader digests of main `bdb35eba`: #1200's
+  merged readers (identical to its measured head `3b4f6555`), with the 5 that #1204 then changed
+  (`docx-document`, `osworld-instruction`, `osworld-seed-diff`, `pptx-document`,
+  `xlsx-structure`) refreshed in round 3 of PR #1198. While the runner digest is a placeholder,
   `preregProblems` refuses the frozen record (`RUNNER_IMAGE_DIGEST_PENDING`) and the stamp check
   refuses every runner trial (exit 33), so nothing counts under it. Filling the runner digest
   changes the canonical SHA-256 below, which must then be updated here. Its canonical SHA-256,
-  with the placeholder and the merged #1200 reader digests (round 2 of PR #1198), is
-  `46ccc60417ed07139262f1b5eea7dcfaab9367ff08cf9bef3202bb244edfccc7`.
+  with the placeholder and main `bdb35eba`'s reader digests (round 3 of PR #1198), is
+  `a393711869809004a7e5a0f90d5e3afa04b96a5e841b92d2c84faea501390238`.
 - `wrap_agent` binds it to this one trial (task id, run id) with the evidence root taken from
   this trial's own gate command: its one `--evidence-root <absolute dir>`, after `{taskId}` and
   `{runId}` are filled in. A gate command without exactly one absolute `--evidence-root`, or

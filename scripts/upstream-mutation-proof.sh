@@ -865,7 +865,7 @@ run_mutant V12-v7-driver-refusals-unchecked "$P" '    out.push("DRIVER_REFUSALS_
 
 echo "Pre-registration v7, round 2 of #1198: the runner image digest enforced (B2), the close-and-restart set (B1), round-1 survivors"
 TLR=test/benchmark/r1-evidence-drive-linux-runner.test.ts
-run_mutant V13-stamp-check-ignores-runner-digest scripts/r1-stamp-check.ts 'if (runnerImageProblems(stamp, prereg.harness?.runner?.runnerImageDigest).length > 0)' 'if (false)' "$TLR" 'a mismatch refuses with exit 33'
+run_mutant V13-stamp-check-ignores-runner-digest scripts/r1-stamp-check.ts 'if (runnerImageProblems(stamp, prereg.harness?.runner?.runnerImageDigest, { launched }).length > 0)' 'if (false)' "$TLR" 'a mismatch refuses with exit 33'
 run_mutant V14-driver-passes-requested-not-resolved-digest scripts/r1-evidence-drive.sh 'launch_args+=(--runner-image-digest "$runner_digest")' 'launch_args+=(--runner-image-digest "$requested_digest")' "$TLR" 'records the digest docker resolved'
 run_mutant V15-grader-runner-image-unchecked "$R" '    ...runnerImage,' '' "$TP2" 'runner image digest must be v7' 'RUN_STAMP_RUNNER_IMAGE_NOT_REGISTERED'
 run_mutant V16-v7-profile-family-identity-unchecked "$P" '    canonicalJson(split.profileFamily) !== canonicalJson(R1_PROFILE_FAMILY_TASKS) ||' '' "$TP2" 'decidable set is #1200' 'ARM_B_SPLIT_NOT_REGISTERED'
@@ -874,7 +874,18 @@ run_mutant V18-refusal-count-one-per-code "$P" 'byCode[r.code] = (byCode[r.code]
 run_mutant V19-loader-reads-linked-progress-log "$P" '    if (logStat.isSymbolicLink() || !logStat.isFile()) continue;' '    void logStat;' "$TP2" 'count REFUSED lines from progress.log'
 run_mutant V20-v7-runner-digest-stringified "$P" '  if (prereg.status === "frozen" && (typeof digest !== "string" || !IMAGE_DIGEST.test(digest)))' '  if (prereg.status === "frozen" && !IMAGE_DIGEST.test(String(digest)))' "$TP2" 'the runner image placeholder blocks' 'RUNNER_IMAGE_DIGEST_PENDING'
 
-if ! git diff --quiet -- src/benchmark/upstream benchmark/upstream src/gate-hooks src/gate docs/benchmark/upstream test/benchmark scripts/r1-launch.ts scripts/r1-runner-bound.mjs scripts/osworld-plumbing.ts scripts/r1-stamp-check.ts scripts/r1-setup-probe.py scripts/r1-evidence-drive.sh; then
+echo "Pre-registration v7, round 3 of #1198: the runner digest bound to how the trial launched (B3)"
+TPL=test/benchmark/osworld-plumbing.test.ts
+TUL=test/benchmark/upstream-r1-launch.test.ts
+run_mutant V21-null-accepted-on-host-arms-regardless-of-runner-host "$R" '    if (container !== false) return no;' '' "$TP2" 'a null runner digest passes only for a proven host launch' 'RUN_STAMP_RUNNER_IMAGE_NOT_REGISTERED'
+run_mutant V22-driver-result-not-compared scripts/r1-stamp-check.ts ', { launched })' ')' "$TLR" 'a runner trial stamped as a consistent host launch'
+run_mutant V23-entrypoint-flag-optional src/benchmark/upstream/runner/entrypoint.sh 'if [ "$digest_flags" != 1 ] || [ "$prev" = --runner-image-digest ]; then' 'if false; then' "$TLR" 'refuse to start without --runner-image-digest'
+run_mutant V23b-wrapper-flag-optional scripts/r1-runner-docker.sh '  if [ "$digest_flags" != 1 ] || [ "$prev" = --runner-image-digest ]; then' '  if false; then' "$TLR" 'refuse to start without --runner-image-digest'
+run_mutant V24-grader-runner-check-disabled "$R" '    : runnerLaunchProblems(stamp);' '    : [];' "$TP2" 'the grader refuses the null-digest runner stamp' 'RUN_STAMP_RUNNER_IMAGE_NOT_REGISTERED'
+run_mutant V24b-plumbing-grader-runner-check-disabled src/benchmark/upstream/plumbing.ts '        registeredRunnerImageDigest: r1RegisteredRunnerImageDigest(),' '' "$TPL" 'runner check runs in production'
+run_mutant V25-launcher-writes-null-in-container src/benchmark/upstream/launch.ts '    throw new LaunchError("RUNNER_IMAGE_DIGEST_REQUIRED");' '    void 0;' "$TUL" 'a launch in a container without --runner-image-digest'
+
+if ! git diff --quiet -- src/benchmark/upstream benchmark/upstream src/gate-hooks src/gate docs/benchmark/upstream test/benchmark scripts/r1-launch.ts scripts/r1-runner-bound.mjs scripts/osworld-plumbing.ts scripts/r1-stamp-check.ts scripts/r1-setup-probe.py scripts/r1-evidence-drive.sh scripts/r1-runner-docker.sh; then
   echo "FILES LEFT MODIFIED"
   survived=1
 fi

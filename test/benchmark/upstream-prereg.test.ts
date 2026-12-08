@@ -97,6 +97,7 @@ import {
   RUN_STAMP_RUNNER_IMAGE_NOT_REGISTERED,
   runnerHostProblems,
   runnerImageProblems,
+  runnerLaunchProblems,
   runStampProblems,
 } from "../../src/benchmark/upstream/r1-grade.ts";
 import { PILOT_MODEL } from "../../src/pilot/claude-cli.ts";
@@ -2871,7 +2872,7 @@ describe("r1-public-prereg-v6.json (lead rulings 2026-12-07 15:2xZ, 17:0xZ, 17:1
         if (opts.noLedger) rmSync(join(runDir, "myco-fleet-desktops.jsonl"));
         const r = spawnSync(
           join(ROOT, "node_modules/.bin/tsx"),
-          [join(ROOT, "scripts/r1-stamp-check.ts"), runDir, "r1-x-t", "t", "no-gate"],
+          [join(ROOT, "scripts/r1-stamp-check.ts"), runDir, "r1-x-t", "t", "no-gate", "host"],
           { cwd: ROOT, encoding: "utf8", timeout: 30_000 },
         );
         return { status: r.status, stderr: r.stderr };
@@ -3118,7 +3119,29 @@ describe("r1-public-prereg-v7.json, the final pre-registration (#1186; #1188, #1
       "gateEvidence",
       "armBSplit",
       "rulings",
+      // #1198 round 3: one dated entry for the round's edits (B3, W1, the #1204 reader refresh).
+      "Round 3 of PR #1198 (2026-12-08, outer-loop ruling on the host arms, 2026-12-08)",
     ]);
+    const round3 = amendment.changes.at(-1) as string;
+    for (const phrase of [
+      "binds runner trials only",
+      "proven host launch",
+      "runnerHost.container is false",
+      "RUNNER_IMAGE_DIGEST_REQUIRED",
+      "PR #1204",
+      "bdb35eba",
+    ])
+      expect(round3, phrase).toContain(phrase);
+    // W1: the runner pin binds runner trials only; host arms are bound to a proven host launch.
+    const runnerStatement = ((v7.harness as Obj).runner as { statement: string }).statement;
+    expect(runnerStatement).not.toContain("enforced on every run");
+    for (const phrase of [
+      "the pin binds runner trials only: arm (c), which always runs in the runner, and any arm (a) or (b) trial launched in the runner",
+      "Host arms (a) and (b) run no runner image and are not held to the pin; instead each is bound to a proven host launch",
+      "runnerLaunchProblems",
+      "RUNNER_IMAGE_DIGEST_REQUIRED",
+    ])
+      expect(runnerStatement, phrase).toContain(phrase);
 
     // One appended ruling.
     const v6Rulings = v6.rulings as Obj[];
@@ -3425,7 +3448,8 @@ describe("r1-public-prereg-v7.json, the final pre-registration (#1186; #1188, #1
           domain: "d",
           imageDigest: R1_FLEET_IMAGE_DIGEST,
           edit: (s) => {
-            if (runnerHost !== undefined) s.runnerHost = runnerHost;
+            if (runnerHost === "delete") delete s.runnerHost;
+            else if (runnerHost !== undefined) s.runnerHost = runnerHost;
           },
         });
         return gradeR1Run(runDir, {
@@ -3437,7 +3461,7 @@ describe("r1-public-prereg-v7.json, the final pre-registration (#1186; #1188, #1
         rmSync(dirname(runDir), { recursive: true, force: true });
       }
     };
-    expect(grade("self-check")).toContain("RUN_STAMP_RUNNER_HOST_MISSING");
+    expect(grade("self-check", "delete")).toContain("RUN_STAMP_RUNNER_HOST_MISSING");
     expect(grade("self-check", { ...linux, os: "darwin" })).toContain(
       "RUN_STAMP_RUNNER_HOST_NOT_LINUX",
     );
@@ -3451,7 +3475,13 @@ describe("r1-public-prereg-v7.json, the final pre-registration (#1186; #1188, #1
     const registered = FILLED_RUNNER_DIGEST;
     const other = `sha256:${"f".repeat(64)}`;
     const refused = [RUN_STAMP_RUNNER_IMAGE_NOT_REGISTERED];
-    const check = (stamp: Obj, reg: unknown = registered) => runnerImageProblems(stamp, reg);
+    // #1198 round 3 (B3): each stamp records where it ran, consistently with its digest (a
+    // digest in the runner container, null on the host); round 3's own test covers the rest.
+    const check = (stamp: Obj, reg: unknown = registered) =>
+      runnerImageProblems(
+        { runnerHost: { container: stamp.runnerImageDigest !== null }, ...stamp },
+        reg,
+      );
     // A matching digest passes, for every arm that ran in the runner.
     for (const arm of ["no-gate", "gate-before-done", "self-check"])
       expect(check({ arm, runnerImageDigest: registered }), arm).toEqual([]);
@@ -3470,7 +3500,10 @@ describe("r1-public-prereg-v7.json, the final pre-registration (#1186; #1188, #1
       `SHA256:${"e".repeat(64)}`,
     ])
       expect(
-        runnerImageProblems({ arm: "self-check", runnerImageDigest: registered }, reg),
+        runnerImageProblems(
+          { arm: "self-check", runnerImageDigest: registered, runnerHost: { container: true } },
+          reg,
+        ),
         String(reg),
       ).toEqual(refused);
     expect(
@@ -3516,6 +3549,10 @@ describe("r1-public-prereg-v7.json, the final pre-registration (#1186; #1188, #1
     };
     const set = (d: unknown) => (s: Obj) => {
       s.runnerImageDigest = d;
+      s.runnerHost = { ...(s.runnerHost as Obj), container: d !== null };
+    };
+    const drop = (s: Obj) => {
+      delete s.runnerImageDigest;
     };
     expect(grade(set(other), { registeredRunnerImageDigest: registered })).toContain(
       RUN_STAMP_RUNNER_IMAGE_NOT_REGISTERED,
@@ -3523,14 +3560,150 @@ describe("r1-public-prereg-v7.json, the final pre-registration (#1186; #1188, #1
     expect(
       grade(set(registered), { registeredRunnerImageDigest: R1_RUNNER_IMAGE_DIGEST_PLACEHOLDER }),
     ).toContain(RUN_STAMP_RUNNER_IMAGE_NOT_REGISTERED);
-    expect(grade(() => {}, { registeredRunnerImageDigest: registered })).toContain(
+    expect(grade(drop, { registeredRunnerImageDigest: registered })).toContain(
       RUN_STAMP_RUNNER_IMAGE_NOT_REGISTERED,
     );
     expect(grade(set(registered), { registeredRunnerImageDigest: registered })).not.toContain(
       RUN_STAMP_RUNNER_IMAGE_NOT_REGISTERED,
     );
-    // Callers grading pre-v7 runs omit it and are unaffected.
+    // A proven host launch passes without the registration; since round 3 the launch binding
+    // (runnerLaunchProblems) applies even when the caller omits it.
     expect(grade(() => {}, {})).not.toContain(RUN_STAMP_RUNNER_IMAGE_NOT_REGISTERED);
+    expect(grade(drop, {})).toContain(RUN_STAMP_RUNNER_IMAGE_NOT_REGISTERED);
+  });
+
+  it("#1198 round 3 (B3): a null runner digest passes only for a proven host launch of arm (a) or (b); runnerHost and the driver's result bind it (fail closed)", () => {
+    const registered = FILLED_RUNNER_DIGEST;
+    const other = `sha256:${"f".repeat(64)}`;
+    const refused = [RUN_STAMP_RUNNER_IMAGE_NOT_REGISTERED];
+    const onHost = { os: "darwin", container: false };
+    const inRunner = { os: "linux", container: true };
+    // Accepted: a proven host launch of arm (a) or (b) with null; a runner launch of any arm
+    // with the registered digest; each also with the matching driver result.
+    for (const arm of ["no-gate", "gate-before-done"]) {
+      const s = { arm, runnerImageDigest: null, runnerHost: onHost };
+      expect(runnerLaunchProblems(s), arm).toEqual([]);
+      expect(runnerImageProblems(s, registered, { launched: "host" }), arm).toEqual([]);
+    }
+    for (const arm of ["no-gate", "gate-before-done", "self-check"]) {
+      const s = { arm, runnerImageDigest: registered, runnerHost: inRunner };
+      expect(runnerLaunchProblems(s), arm).toEqual([]);
+      expect(runnerImageProblems(s, registered, { launched: registered }), arm).toEqual([]);
+    }
+    // The B3 shape: null with runnerHost.container true (a runner trial labelled a host arm).
+    for (const arm of ["no-gate", "gate-before-done", "self-check"]) {
+      const s = { arm, runnerImageDigest: null, runnerHost: inRunner };
+      expect(runnerLaunchProblems(s), arm).toEqual(refused);
+      expect(runnerImageProblems(s, registered), arm).toEqual(refused);
+      expect(runnerImageProblems(s, registered, { launched: "host" }), arm).toEqual(refused);
+    }
+    // Arm (c) is never a host launch.
+    expect(
+      runnerLaunchProblems({ arm: "self-check", runnerImageDigest: null, runnerHost: onHost }),
+    ).toEqual(refused);
+    // runnerHost missing, malformed, empty or array-wrapped, and a non-boolean container.
+    for (const runnerHost of [
+      undefined,
+      null,
+      [],
+      [onHost],
+      "host",
+      "",
+      0,
+      {},
+      { container: "false" },
+      { container: 0 },
+      { container: null },
+      { container: [false] },
+    ])
+      for (const runnerImageDigest of [null, registered])
+        expect(
+          runnerImageProblems(
+            {
+              arm: "no-gate",
+              runnerImageDigest,
+              ...(runnerHost === undefined ? {} : { runnerHost }),
+            },
+            registered,
+          ),
+          `${JSON.stringify(runnerHost)} ${runnerImageDigest}`,
+        ).toEqual(refused);
+    // A digest with runnerHost.container false (a host launch that claims a runner image).
+    expect(
+      runnerImageProblems(
+        { arm: "no-gate", runnerImageDigest: registered, runnerHost: onHost },
+        registered,
+      ),
+    ).toEqual(refused);
+    // The digest malformed: array, nested array, object, number, empty, prefixed.
+    for (const used of [[registered], [[registered]], { registered }, 7, "", `repo@${registered}`])
+      expect(
+        runnerImageProblems(
+          { arm: "no-gate", runnerImageDigest: used, runnerHost: inRunner },
+          registered,
+        ),
+        JSON.stringify(used),
+      ).toEqual(refused);
+    // The driver's result: a mismatch either way refuses, and so does any result that is not
+    // `host` or a sha256 digest (array- or object-wrapped included).
+    const host = { arm: "no-gate", runnerImageDigest: null, runnerHost: onHost };
+    const ran = { arm: "no-gate", runnerImageDigest: registered, runnerHost: inRunner };
+    expect(runnerImageProblems(host, registered, { launched: registered })).toEqual(refused);
+    expect(runnerImageProblems(ran, registered, { launched: "host" })).toEqual(refused);
+    expect(runnerImageProblems(ran, registered, { launched: other })).toEqual(refused);
+    for (const launched of [
+      undefined,
+      null,
+      "",
+      "HOST",
+      "host ",
+      ["host"],
+      { launched: "host" },
+      [registered],
+      `SHA256:${"f".repeat(64)}`,
+    ]) {
+      expect(runnerImageProblems(host, registered, { launched }), JSON.stringify(launched)).toEqual(
+        refused,
+      );
+      expect(runnerImageProblems(ran, registered, { launched }), JSON.stringify(launched)).toEqual(
+        refused,
+      );
+    }
+  });
+
+  it("#1198 round 3 (N9): the grader refuses the null-digest runner stamp with or without the registered digest", () => {
+    const grade = (arm: string, expected: Obj) => {
+      const runDir = join(mkdtempSync(join(tmpdir(), "r1-runner-launch-")), "r1-x-t");
+      mkdirSync(runDir);
+      try {
+        writePinnedRunStamp(runDir, {
+          runId: "r1-x-t",
+          taskId: "t",
+          arm,
+          model: "m",
+          domain: "d",
+          imageDigest: R1_FLEET_IMAGE_DIGEST,
+          edit: (s) => {
+            s.runnerImageDigest = null;
+            s.runnerHost = { ...(s.runnerHost as Obj), container: true };
+          },
+        });
+        return gradeR1Run(runDir, {
+          runId: "r1-x-t",
+          taskId: "t",
+          registeredImageDigest: R1_FLEET_IMAGE_DIGEST,
+          ...expected,
+        });
+      } finally {
+        rmSync(dirname(runDir), { recursive: true, force: true });
+      }
+    };
+    for (const arm of ["no-gate", "gate-before-done"])
+      for (const expected of [{}, { registeredRunnerImageDigest: FILLED_RUNNER_DIGEST }]) {
+        const g = grade(arm, expected);
+        expect(g.status, arm).toBe("ungradable");
+        expect(g.codes, arm).toContain(RUN_STAMP_RUNNER_IMAGE_NOT_REGISTERED);
+      }
   });
 
   it("#1200 + lead rulings 2026-12-08 + #1198 round 2: arm (b)'s decidable set is #1200's measured 32 real-file path-supported tasks less the close-and-restart set (31); the 3 path-unsupported checked tasks sit in unsupported; the remaining 20 sit in uncertainOnRealFiles with reasons; profileFamily is the close-and-restart set derived from the code", () => {
