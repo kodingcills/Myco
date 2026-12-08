@@ -10,16 +10,15 @@ import { openFileSandbox } from "../helpers/tmp-leak-guard.ts";
  *    it covers module-scope `mkdtempSync` calls too. Everything the file's
  *    tests (and the processes they spawn) create under `os.tmpdir()` lands
  *    there, and `afterAll` removes the whole directory, pass, fail or timeout.
- * 2. Removes the dirs it registered with test/helpers/tmp.ts first, so the
+ * 2. Removes the dirs it registered with the temp helper first, so the
  *    sandbox ledger counts only what nobody cleaned up.
  *
  * What the sandbox had to remove is appended to the run's ledger, and the
  * leak guard prints the files that rely on it most at the end of the run.
  *
- * The removal is asynchronous and has its own timeout: a file such as
- * test/pilot/live-launch.test.ts leaves thousands of entries, and removing
- * them synchronously on a loaded Mac ran past vitest's 10 s hook timeout and
- * starved the worker's event loop (see test/setup/yield-to-event-loop.ts).
+ * The removal is asynchronous and has its own timeout: files that leave
+ * thousands of entries ran past vitest's 10 s hook timeout when removed
+ * synchronously on a loaded Mac and starved the worker's event loop.
  */
 const sandbox = openFileSandbox();
 

@@ -1,8 +1,11 @@
+import { randomBytes } from "node:crypto";
 import {
   accessSync,
   appendFileSync,
+  chmodSync,
   constants,
   lstatSync,
+  mkdirSync,
   mkdtempSync,
   readdirSync,
   readFileSync,
@@ -41,14 +44,20 @@ import { join, relative } from "node:path";
  * `TMPDIR` changed under it all throw instead of passing as "no leaks".
  */
 
-export const GUARD_PREFIX = "myco-vt-";
+export const GUARD_PREFIX = "m-";
 export const GUARD_SENTINEL = ".myco-tmp-leak-guard";
 /** Lines of "<entries removed>\t<test file>" appended by per-file sandboxes. */
 export const SANDBOX_LEDGER = ".myco-tmp-sandbox-ledger";
+/** Lines describing worker-side guard violations (for example TMPDIR mutated). */
+export const SANDBOX_VIOLATIONS = ".myco-tmp-sandbox-violations";
 /** Prefix of a per-test-file sandbox directory inside the guard directory. */
-export const SANDBOX_PREFIX = "f-";
+export const SANDBOX_PREFIX = "_";
 /** Set by `startLeakGuard` so each file's sandbox finds the run's directory. */
 export const GUARD_ROOT_ENV = "MYCO_TMP_GUARD_ROOT";
+
+const SHORT_ALPHABET = "0123456789abcdefghjkmnpqrstvwxyz";
+const GUARD_RANDOM_CHARS = 3;
+const SANDBOX_RANDOM_CHARS = 3;
 
 export interface AllowedLeak {
   /** Entry-name prefix that may remain at the end of a run. */
@@ -63,18 +72,17 @@ export interface AllowedLeak {
  * this change may not edit. Remove an entry when its owner fixes the leak.
  */
 export const ALLOWED_LEAKS: readonly AllowedLeak[] = [
-  // Owned by the open gate PR (#1204): src/gate/** and test/gate/**.
-  { prefix: "myco-gate-test-", why: "test/gate/helpers.ts tempRoot(); #1204 owns test/gate/**" },
-  { prefix: "myco-checkpoint-gate-", why: "test/gate/checkpoint-gate.test.ts; #1204" },
-  { prefix: "myco-sealed-gate-", why: "test/gate/sealed-gate.test.ts; #1204" },
-  { prefix: "myco-sealed-size-", why: "test/gate/sealed-size-cap.test.ts; #1204" },
-  { prefix: "myco-LEAKROOTMARKER-", why: "test/gate/corrections.test.ts; #1204" },
-  // Owned by #1182: verify-run/surface, pilot/live-launch, vm-session,
-  // plugins/sandbox, benchmark/r1-evidence-drive.
-  { prefix: "verify-surface-", why: "test/verify-run/surface.test.ts; #1182" },
-  { prefix: "verify-graph-", why: "test/verify-run/surface.test.ts; #1182" },
-  { prefix: "myco-vm-session-test-", why: "test/vm-session.test.ts; #1182" },
-  { prefix: "r1s-", why: "test/benchmark/r1-evidence-drive.test.ts (Python relay dir); #1182" },
+  // Owned by the open gate PR (#1204).
+  { prefix: "myco-gate-test-", why: "gate test helper tempRoot(); #1204" },
+  { prefix: "myco-checkpoint-gate-", why: "checkpoint-gate test; #1204" },
+  { prefix: "myco-sealed-gate-", why: "sealed-gate test; #1204" },
+  { prefix: "myco-sealed-size-", why: "sealed-size-cap test; #1204" },
+  { prefix: "myco-LEAKROOTMARKER-", why: "gate corrections test; #1204" },
+  // Owned by #1182.
+  { prefix: "verify-surface-", why: "verify-run surface test; #1182" },
+  { prefix: "verify-graph-", why: "verify-run surface test; #1182" },
+  { prefix: "myco-vm-session-test-", why: "vm-session test; #1182" },
+  { prefix: "r1s-", why: "r1-evidence-drive test (Python relay dir); #1182" },
 ];
 
 export interface LeakReport {
@@ -112,22 +120,60 @@ export class LeakGuardError extends Error {
   }
 }
 
+function resolveBase(requested: string): string {
+  // Resolve symlinks and verify access first so broken, missing, or unreadable
+  // temp dirs fail closed. On macOS, /var and /tmp are system symlinks to
+  // /private/var and /private/tmp; keeping the shorter alias avoids adding 8
+  // bytes to DARWIN_USER_TEMP_DIR (macOS caps AF_UNIX sun_path at 104 bytes).
+  const resolved = realpathSync(requested);
+  accessSync(resolved, constants.R_OK | constants.W_OK | constants.X_OK);
+  if (
+    process.platform === "darwin" &&
+    (resolved === "/private/tmp" ||
+      resolved.startsWith("/private/tmp/") ||
+      resolved.startsWith("/private/var/"))
+  ) {
+    const shorter = resolved.slice("/private".length);
+    try {
+      if (realpathSync(shorter) === resolved) return shorter;
+    } catch {
+      // Keep the canonical path if the shorter alias does not resolve back.
+    }
+  }
+  return resolved;
+}
+
+function mkShortDir(parent: string, prefix: string, randomChars: number): string {
+  for (let attempt = 0; attempt < 64; attempt += 1) {
+    let suffix = "";
+    for (const byte of randomBytes(randomChars)) {
+      suffix += SHORT_ALPHABET[byte & 31] ?? "0";
+    }
+    const candidate = join(parent, `${prefix}${suffix}`);
+    try {
+      mkdirSync(candidate, { mode: 0o700 });
+      return candidate;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "EEXIST") continue;
+      throw error;
+    }
+  }
+  return mkdtempSync(join(parent, prefix));
+}
+
 export function startLeakGuard(options: LeakGuardOptions = {}): LeakGuard {
   const env = options.env ?? process.env;
   const allowed = options.allowed ?? ALLOWED_LEAKS;
   const requested = options.base ?? tmpdir();
   let base: string;
   try {
-    // realpath: on macOS /tmp is a symlink to /private/tmp, and a symlinked
-    // TMPDIR is resolved once so later path checks compare the real thing.
-    base = realpathSync(requested);
-    accessSync(base, constants.R_OK | constants.W_OK | constants.X_OK);
+    base = resolveBase(requested);
   } catch (error) {
     throw new LeakGuardError(
       `tmp-leak-guard: temp dir ${requested} is not a readable, writable directory: ${String(error)}`,
     );
   }
-  const root = mkdtempSync(join(base, GUARD_PREFIX));
+  const root = mkShortDir(base, GUARD_PREFIX, GUARD_RANDOM_CHARS);
   writeFileSync(join(root, GUARD_SENTINEL), `${process.pid}\n`);
   const before = readdirSync(root);
   if (before.length !== 1 || before[0] !== GUARD_SENTINEL) {
@@ -185,7 +231,7 @@ function check(root: string, env: NodeJS.ProcessEnv, allowed: readonly AllowedLe
   const leaked: string[] = [];
   const allowedHits: { name: string; prefix: string }[] = [];
   for (const name of entries.sort()) {
-    if (name === GUARD_SENTINEL || name === SANDBOX_LEDGER) continue;
+    if (name === GUARD_SENTINEL || name === SANDBOX_LEDGER || name === SANDBOX_VIOLATIONS) continue;
     // An empty sandbox whose afterAll never ran is a file whose tests all
     // skipped (vitest runs no hooks then): it left nothing, so it is no leak.
     if (name.startsWith(SANDBOX_PREFIX) && isEmptyDir(join(root, name))) continue;
@@ -193,20 +239,47 @@ function check(root: string, env: NodeJS.ProcessEnv, allowed: readonly AllowedLe
     if (hit) allowedHits.push({ name, prefix: hit.prefix });
     else leaked.push(describeLeftover(root, name));
   }
+  const violations = readViolations(join(root, SANDBOX_VIOLATIONS));
   const report: LeakReport = {
     root,
     leaked,
     allowed: allowedHits,
     sandboxed: readLedger(join(root, SANDBOX_LEDGER)),
   };
-  if (leaked.length > 0) {
-    throw new LeakGuardError(
-      `tmp-leak-guard: ${leaked.length} temp entr${leaked.length === 1 ? "y" : "ies"} leaked by tests ` +
-        `(use test/helpers/tmp.ts or remove them in afterEach/afterAll/finally):\n  ${leaked.join("\n  ")}`,
-      report,
-    );
+  if (violations.length > 0 || leaked.length > 0) {
+    const parts: string[] = [];
+    if (violations.length > 0) parts.push(violations.join("\n"));
+    if (leaked.length > 0) {
+      parts.push(
+        `tmp-leak-guard: ${leaked.length} temp entr${leaked.length === 1 ? "y" : "ies"} leaked by tests ` +
+          `(use tempDir() from the test temp helper or remove them in afterEach/afterAll/finally):\n  ${leaked.join("\n  ")}`,
+      );
+    }
+    throw new LeakGuardError(parts.join("\n"), report);
   }
   return report;
+}
+
+function makeTreeWritable(dir: string): void {
+  let stat: ReturnType<typeof lstatSync>;
+  try {
+    stat = lstatSync(dir);
+  } catch {
+    return;
+  }
+  if (!stat.isDirectory() || stat.isSymbolicLink()) return;
+  try {
+    chmodSync(dir, 0o700);
+  } catch {
+    return;
+  }
+  let entries: string[];
+  try {
+    entries = readdirSync(dir);
+  } catch {
+    return;
+  }
+  for (const name of entries) makeTreeWritable(join(dir, name));
 }
 
 function removeRoot(root: string): void {
@@ -215,8 +288,12 @@ function removeRoot(root: string): void {
   try {
     rmSync(root, { recursive: true, force: true, maxRetries: 5 });
   } catch {
-    // Reported by the caller's next run as a leftover myco-vt- dir; never
-    // mask the leak report itself.
+    try {
+      makeTreeWritable(root);
+      rmSync(root, { recursive: true, force: true, maxRetries: 5 });
+    } catch {
+      // Never mask the leak report itself.
+    }
   }
 }
 
@@ -263,6 +340,17 @@ function readLedger(path: string): { file: string; entries: number }[] {
     .sort((a, b) => b.entries - a.entries || a.file.localeCompare(b.file));
 }
 
+function readViolations(path: string): string[] {
+  try {
+    return readFileSync(path, "utf8")
+      .split("\n")
+      .map((line) => line.trim())
+      .filter((line) => line.length > 0);
+  } catch {
+    return [];
+  }
+}
+
 export interface FileSandbox {
   readonly dir: string;
   /** Remove the sandbox, restore TMPDIR, and record what had to be removed. */
@@ -270,14 +358,14 @@ export interface FileSandbox {
 }
 
 /**
- * Point `TMPDIR` at a fresh directory for one test file (see
- * test/setup/tmp-cleanup.ts). Inside a guarded run it lives in the guard
+ * Point `TMPDIR` at a fresh directory for one test file (opened by the
+ * per-file cleanup setup). Inside a guarded run it lives in the guard
  * directory; without the guard (a one-off config) it lives in `os.tmpdir()`.
  */
 export function openFileSandbox(env: NodeJS.ProcessEnv = process.env): FileSandbox {
   const guardRoot = env[GUARD_ROOT_ENV];
-  const parent = guardRoot ?? realpathSync(tmpdir());
-  const dir = mkdtempSync(join(parent, SANDBOX_PREFIX));
+  const parent = guardRoot ?? resolveBase(tmpdir());
+  const dir = mkShortDir(parent, SANDBOX_PREFIX, SANDBOX_RANDOM_CHARS);
   const previous = env.TMPDIR;
   env.TMPDIR = dir;
   let closed = false;
@@ -286,6 +374,8 @@ export function openFileSandbox(env: NodeJS.ProcessEnv = process.env): FileSandb
     async close(testFile: string): Promise<number> {
       if (closed) return 0;
       closed = true;
+      const actualTmpdir = env.TMPDIR;
+      const tampered = actualTmpdir !== dir;
       let count = 0;
       try {
         count = readdirSync(dir).length;
@@ -294,10 +384,28 @@ export function openFileSandbox(env: NodeJS.ProcessEnv = process.env): FileSandb
       }
       if (previous === undefined) delete env.TMPDIR;
       else env.TMPDIR = previous;
-      await rm(dir, { recursive: true, force: true, maxRetries: 5 });
+      try {
+        await rm(dir, { recursive: true, force: true, maxRetries: 5 });
+      } catch {
+        makeTreeWritable(dir);
+        await rm(dir, { recursive: true, force: true, maxRetries: 5 });
+      }
+      const rel = relative(process.cwd(), testFile) || testFile;
       if (count > 0 && guardRoot !== undefined) {
-        const rel = relative(process.cwd(), testFile) || testFile;
         appendFileSync(join(guardRoot, SANDBOX_LEDGER), `${count}\t${rel}\n`);
+      }
+      if (tampered) {
+        const message =
+          `tmp-leak-guard: TMPDIR was changed during ${rel} ` +
+          `(now ${actualTmpdir ?? "unset"}, expected ${dir})`;
+        if (guardRoot !== undefined) {
+          try {
+            appendFileSync(join(guardRoot, SANDBOX_VIOLATIONS), `${message}\n`);
+          } catch {
+            // The throw below still fails the worker and the run.
+          }
+        }
+        throw new LeakGuardError(message);
       }
       return count;
     },

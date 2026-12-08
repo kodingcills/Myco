@@ -10,6 +10,7 @@ import {
   rmSync,
   symlinkSync,
   unlinkSync,
+  writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
@@ -42,7 +43,8 @@ describe("startLeakGuard / finish", () => {
     const env: NodeJS.ProcessEnv = { TMPDIR: "/somewhere/else" };
     const guard = startLeakGuard({ env, base });
     expect(env.TMPDIR).toBe(guard.root);
-    expect(guard.root.startsWith(join(realpathSync(base), GUARD_PREFIX))).toBe(true);
+    expect(guard.root.startsWith(join(guard.base, GUARD_PREFIX))).toBe(true);
+    expect(realpathSync(guard.base)).toBe(realpathSync(base));
     expect(readdirSync(guard.root)).toEqual([GUARD_SENTINEL]);
     const report = guard.finish();
     expect(report.leaked).toEqual([]);
@@ -124,17 +126,44 @@ describe("startLeakGuard / finish", () => {
     expect(existsSync(guard.root)).toBe(false);
   });
 
-  test("a symlinked temp dir (like macOS /tmp) resolves to its real path", () => {
+  test("a symlinked temp dir resolves to its target without adding /private on macOS", () => {
     const real = join(base, "real");
     mkdirSync(real);
     const link = join(base, "link");
     symlinkSync(real, link);
     const guard = startLeakGuard({ env: {}, base: link });
-    expect(guard.base).toBe(realpathSync(real));
-    expect(guard.root.startsWith(realpathSync(real))).toBe(true);
+    expect(realpathSync(guard.base)).toBe(realpathSync(real));
+    expect(guard.base).not.toContain("/link");
+    if (process.platform === "darwin") {
+      expect(guard.base.startsWith("/private/")).toBe(false);
+    }
+    expect(guard.root.startsWith(join(guard.base, GUARD_PREFIX))).toBe(true);
     mkdirSync(join(guard.root, "myco-plumb-1"));
     expect(() => guard.finish()).toThrow(/myco-plumb-1/);
     expect(readdirSync(real)).toEqual([]);
+  });
+
+  test("keeps run and sandbox path overhead short for macOS AF_UNIX limits", () => {
+    const env: NodeJS.ProcessEnv = {};
+    const guard = startLeakGuard({ env, base });
+    const sandbox = openFileSandbox({ ...env });
+    try {
+      expect(guard.root.length - guard.base.length).toBeLessThanOrEqual(6);
+      expect(sandbox.dir.length - guard.root.length).toBeLessThanOrEqual(5);
+      expect(sandbox.dir.length - guard.base.length).toBeLessThanOrEqual(11);
+    } finally {
+      guard.finish();
+    }
+  });
+
+  test("removes a leaked read-only non-empty directory cleanly", () => {
+    const guard = startLeakGuard({ env: {}, base });
+    const ro = join(guard.root, "myco-readonly-leak");
+    mkdirSync(ro);
+    writeFileSync(join(ro, "file.txt"), "x");
+    chmodSync(ro, 0o555);
+    expect(() => guard.finish()).toThrow(/myco-readonly-leak/);
+    expect(existsSync(guard.root)).toBe(false);
   });
 
   test("finish twice is refused", () => {
@@ -185,6 +214,19 @@ describe("openFileSandbox", () => {
     const guard = startLeakGuard({ env, base });
     openFileSandbox({ ...env });
     expect(guard.finish().leaked).toEqual([]);
+  });
+
+  test("fails closed: TMPDIR changed inside a worker sandbox", async () => {
+    const env: NodeJS.ProcessEnv = {};
+    const guard = startLeakGuard({ env, base });
+    const workerEnv = { ...env };
+    const sandbox = openFileSandbox(workerEnv);
+    workerEnv.TMPDIR = base;
+    await expect(sandbox.close("test/mutator.test.ts")).rejects.toThrow(/TMPDIR was changed/);
+    expect(workerEnv.TMPDIR).toBe(guard.root);
+    expect(existsSync(sandbox.dir)).toBe(false);
+    expect(() => guard.finish()).toThrow(/TMPDIR was changed/);
+    expect(existsSync(guard.root)).toBe(false);
   });
 
   test("a sandbox whose file never closed it fails the run and names its contents", () => {
@@ -242,6 +284,24 @@ describe("guard end to end", () => {
     expect(status, out).toBe(0);
     expect(out).toContain("per-file sandboxes removed");
     expect(out).toContain("leak.fixture.ts");
+  }, 180_000);
+
+  test("worker test that mutates TMPDIR and leaks fails the run", () => {
+    const outerTmp = mkdtempSync(join(tmpdir(), "myco-outer-escape-"));
+    try {
+      const { status, out } = runFixture("mutate-tmpdir.fixture.ts", {
+        LEAK_GUARD_SANDBOX: "1",
+        LEAK_GUARD_OUTER_TMP: outerTmp,
+      });
+      expect(status, out).toBe(1);
+      expect(out).toContain("tmp-leak-guard");
+      expect(out).toContain("TMPDIR was changed");
+      // Confirm the fixture actually escaped into outerTmp before close caught it.
+      const escaped = readdirSync(outerTmp).filter((n) => n.startsWith("myco-escaped-leak-"));
+      expect(escaped.length).toBe(1);
+    } finally {
+      rmSync(outerTmp, { recursive: true, force: true });
+    }
   }, 180_000);
 
   test("guard passes when tests use the helper", () => {

@@ -1,11 +1,14 @@
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, rmSync } from "node:fs";
+import { rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { trackedMkdtempSync } from "../helpers/tmp.ts";
 
 const ROOT = resolve(import.meta.dirname, "../..");
-const work = mkdtempSync(join(tmpdir(), "mcs-"));
+// On macOS, /tmp keeps nested relay socket paths well under the 104-byte AF_UNIX limit;
+// trackedMkdtempSync guarantees removal even if beforeAll fails or times out.
+const work = trackedMkdtempSync(join(process.platform === "darwin" ? "/tmp" : tmpdir(), "mcs-"));
 type Shutdown = { status: number; separateSession: boolean; survivors: string[] };
 let report: Record<"terminate" | "interrupt" | "normal", Shutdown>;
 

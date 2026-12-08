@@ -6,16 +6,16 @@ import { join } from "node:path";
 /**
  * Scratch directories for tests, removed when the test file finishes (#1202).
  *
- * `test/setup/tmp-cleanup.ts` (a vitest `setupFiles` entry) calls
- * `removeTempDirs()` in `afterAll`, which vitest runs after the file's last test
- * whether that test passed, failed, or timed out. A file that wants a directory
- * gone sooner (inside one test, or per test in `afterEach`) may call
- * `removeTempDir(dir)` itself; removing twice is harmless.
+ * The per-file vitest setup calls `removeTempDirs()` in `afterAll`, which
+ * vitest runs after the file's last test whether that test passed, failed, or
+ * timed out. A file that wants a directory gone sooner (inside one test, or
+ * per test in `afterEach`) may call `removeTempDir(dir)` itself; removing
+ * twice is harmless.
  *
  * Before this helper, about half the suite's `mkdtempSync(join(tmpdir(), ...))`
  * calls had no matching `rmSync`, and repeated `pnpm test` runs left about
  * 562,000 entries (10-12 GB) in the macOS per-user temp dir and 1.2M in
- * `/private/tmp`. The run-level backstop is `test/setup/tmp-leak-guard.ts`.
+ * `/private/tmp`. The run-level backstop is the vitest globalSetup leak guard.
  */
 const live = new Set<string>();
 

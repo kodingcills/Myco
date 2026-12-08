@@ -62,6 +62,7 @@ import {
   SHIM_TOOLS,
 } from "../../src/integrity/osworld-shim.ts";
 import { GATE_CHECK_SCHEMA as PILOT_GATE_CHECK_SCHEMA } from "../../src/pilot/plumbing.ts";
+import { trackedMkdtempSync } from "../helpers/tmp.ts";
 
 const ROOT = resolve(import.meta.dirname, "..", "..");
 const ADAPTER = join(ROOT, "src/osworld-route");
@@ -70,9 +71,11 @@ const work = mkdtempSync(join(tmpdir(), "myco-claude-code-"));
 // The driver's private temp directory (#1119): it asserts that no `myco-shim-*` relay directory
 // is left in its temp directory. Other test files run the real route in parallel (the plumbing
 // seam, the R1 launch end to end), and their live relay directories in the shared system temp
-// directory failed that assertion under CI's `affected` run. A short name keeps the relay
-// socket path under the macOS limit.
-const driverTmp = mkdtempSync(join(tmpdir(), "mcc-"));
+// directory failed that assertion under CI's `affected` run. On macOS, /tmp keeps nested relay
+// socket paths well under the 104-byte AF_UNIX limit, while trackedMkdtempSync guarantees cleanup.
+const driverTmp = trackedMkdtempSync(
+  join(process.platform === "darwin" ? "/tmp" : tmpdir(), "mcc-"),
+);
 afterAll(() => {
   rmSync(work, { recursive: true, force: true });
   rmSync(driverTmp, { recursive: true, force: true });
