@@ -43,11 +43,20 @@ export interface DocxParts {
   readonly footers?: Readonly<Record<string, string>>;
   /** Header parts by relationship id: inner XML of `w:hdr` (#1191). */
   readonly headers?: Readonly<Record<string, string>>;
+  /** Inner XML of `w:footnotes`, `w:endnotes`, `w:comments` parts, when given (#1191 round 3). */
+  readonly notes?: Readonly<Partial<Record<"footnotes" | "endnotes" | "comments", string>>>;
 }
+
+const NOTE_PARTS = [
+  ["footnotes", "footnotes"],
+  ["endnotes", "endnotes"],
+  ["comments", "comments"],
+] as const;
 
 export function docx(parts: DocxParts): Uint8Array {
   const footers = Object.entries(parts.footers ?? {});
   const headers = Object.entries(parts.headers ?? {});
+  const notes = NOTE_PARTS.filter(([kind]) => parts.notes?.[kind] !== undefined);
   const styles =
     parts.styles ??
     `<w:docDefaults><w:rPrDefault><w:rPr>${font("Liberation Serif")}<w:sz w:val="24"/></w:rPr></w:rPrDefault></w:docDefaults><w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/></w:style>`;
@@ -64,6 +73,11 @@ export function docx(parts: DocxParts): Uint8Array {
           ([id]) =>
             `<Override PartName="/word/${id}.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.header+xml"/>`,
         )
+        .join("")}${notes
+        .map(
+          ([kind]) =>
+            `<Override PartName="/word/${kind}.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.${kind}+xml"/>`,
+        )
         .join("")}</Types>`,
     ],
     ["_rels/.rels", rels([["rId1", `${REL}/officeDocument`, "word/document.xml"]])],
@@ -73,6 +87,11 @@ export function docx(parts: DocxParts): Uint8Array {
         ["rIdStyles", `${REL}/styles`, "styles.xml"],
         ...footers.map(([id]): [string, string, string] => [id, `${REL}/footer`, `${id}.xml`]),
         ...headers.map(([id]): [string, string, string] => [id, `${REL}/header`, `${id}.xml`]),
+        ...notes.map(([kind]): [string, string, string] => [
+          `rId${kind}`,
+          `${REL}/${kind}`,
+          `${kind}.xml`,
+        ]),
       ]),
     ],
     ["word/styles.xml", `${HEAD}<w:styles xmlns:w="${W}">${styles}</w:styles>`],
@@ -87,6 +106,10 @@ export function docx(parts: DocxParts): Uint8Array {
     ...headers.map(([id, xml]): [string, string] => [
       `word/${id}.xml`,
       `${HEAD}<w:hdr xmlns:w="${W}" xmlns:r="${REL}">${xml}</w:hdr>`,
+    ]),
+    ...notes.map(([kind, root]): [string, string] => [
+      `word/${kind}.xml`,
+      `${HEAD}<w:${root} xmlns:w="${W}">${parts.notes?.[kind] ?? ""}</w:${root}>`,
     ]),
   ];
   return writeZip(files.map(([name, xml]) => ({ name, data: enc(xml) })));

@@ -99,7 +99,24 @@ export interface DocxSection {
   readonly headers: readonly DocxFooter[];
 }
 
+/**
+ * Footnotes, endnotes and comments (#1191 round 3, for the seed comparison only): each note's
+ * text (its `w:t` elements, in order; separator notes left out), in part order, and how many
+ * references to each kind the body holds.
+ */
+export interface DocxNotes {
+  readonly footnotes: readonly string[];
+  readonly endnotes: readonly string[];
+  readonly comments: readonly string[];
+  readonly refs: {
+    readonly footnote: number;
+    readonly endnote: number;
+    readonly comment: number;
+  };
+}
+
 export interface DocxDocument {
+  readonly notes: DocxNotes;
   /** Every paragraph of the body, in order, table cells included (`inTable`). */
   readonly paragraphs: readonly DocxParagraph[];
   readonly tables: readonly DocxTable[];
@@ -344,8 +361,10 @@ function readParagraph(p: XmlElement, walk: Walk, inTable: boolean): DocxParagra
   // content, or a complex field's runs between `separate` and `end`).
   let plain = "";
   let inSimple = 0;
-  const complex: ("instr" | "result")[] = [];
-  const inResult = () => inSimple > 0 || complex.includes("result");
+  // A complex field's result is left out only when the field has an instruction: text behind
+  // `separate` in a field with none is ordinary text (#1191 round 3).
+  const complex: { state: "instr" | "result" | "plain"; hasInstr: boolean }[] = [];
+  const inResult = () => inSimple > 0 || complex.some((f) => f.state === "result");
   if (onOff(kid(pPr, "pageBreakBefore", W_NS))) {
     text += "\f";
     plain += "\f";
@@ -395,13 +414,15 @@ function readParagraph(p: XmlElement, walk: Walk, inTable: boolean): DocxParagra
           break;
         case "fldChar": {
           const kind = wAttr(c, "fldCharType");
-          if (kind === "begin") complex.push("instr");
-          else if (kind === "separate" && complex.length > 0)
-            complex[complex.length - 1] = "result";
+          const top = complex[complex.length - 1];
+          if (kind === "begin") complex.push({ state: "instr", hasInstr: false });
+          else if (kind === "separate" && top) top.state = top.hasInstr ? "result" : "plain";
           else if (kind === "end") complex.pop();
           break;
         }
         case "instrText":
+          if (complex.length > 0 && ownText(c).trim() !== "")
+            (complex[complex.length - 1] as { hasInstr: boolean }).hasInstr = true;
           fieldsAt.push({ instr: ownText(c), before: text + runText });
           break;
         case "drawing":
@@ -551,5 +572,46 @@ export function readDocxDocument(bytes: Uint8Array): DocxDocument {
     // #1191: headers are read too, so the seed comparison can see header text.
     headers: parts(sect, "headerReference", "hdr", "DOCX_HEADER"),
   }));
-  return { paragraphs: body.paragraphs, tables: body.tables, sections };
+  return { paragraphs: body.paragraphs, tables: body.tables, sections, notes: readNotes(pkg) };
+}
+
+/** Footnote, endnote and comment texts, and the body's references to them (see `DocxNotes`). */
+function readNotes(pkg: OoxmlPackage): DocxNotes {
+  const rels = [...pkg.rels(pkg.main).values()];
+  const texts = (type: string, root: string, item: string): string[] => {
+    const out: string[] = [];
+    for (const rel of rels.filter((r) => r.type === `${REL_NS}/${type}` && !r.external)) {
+      const part = pkg.xml(rel.target);
+      if (!part || part.ns !== W_NS || part.local !== root) ooxmlFail("DOCX_NOTES");
+      for (const note of kids(part, item, W_NS)) {
+        const kind = wAttr(note, "type");
+        if (
+          kind === "separator" ||
+          kind === "continuationSeparator" ||
+          kind === "continuationNotice"
+        )
+          continue;
+        out.push(
+          descendants(note)
+            .filter((d) => d.ns === W_NS && d.local === "t")
+            .map(ownText)
+            .join(""),
+        );
+      }
+    }
+    return out;
+  };
+  const doc = pkg.xml(pkg.main);
+  const count = (local: string) =>
+    doc ? descendants(doc).filter((d) => d.ns === W_NS && d.local === local).length : 0;
+  return {
+    footnotes: texts("footnotes", "footnotes", "footnote"),
+    endnotes: texts("endnotes", "endnotes", "endnote"),
+    comments: texts("comments", "comments", "comment"),
+    refs: {
+      footnote: count("footnoteReference"),
+      endnote: count("endnoteReference"),
+      comment: count("commentReference"),
+    },
+  };
 }

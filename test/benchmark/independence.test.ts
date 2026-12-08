@@ -1099,13 +1099,19 @@ describe("#1191: the setup-path reader reads only the allowed setup fields; the 
       out.push("reads every field");
     // Task data may reach only the reader's own helpers (isObj, guestPath, Array.isArray).
     // (Its own result lists may take what it read; its declaration is not a call.)
+    // Round 3: task data in ANY argument position, an alias of it, and code built at run time.
     const calls = body.replace(/export function setupFields\(/, "");
-    for (const m of calls.matchAll(/([\w$.]+)\(\s*(task|step|params|file|command)\b/g))
+    for (const m of calls.matchAll(/([\w$.]+)\(([^()]*)\)/g))
       if (
+        /\b(task|step|params|file|command)\b/.test(m[2] as string) &&
         !["isObj", "guestPath", "Array.isArray"].includes(m[1] as string) &&
         !/^(downloads|opened|launched)\.push$/.test(m[1] as string)
       )
         out.push(`hands task data to ${m[1]}`);
+    if (/=\s*\(?\s*(task|step|params|file|command)\b\s*(as\b[^;]*)?\)?\s*[;,\n]/.test(calls))
+      out.push("aliases task data");
+    if (/\bnew\s+Function\b|\bFunction\s*\(|\beval\s*\(/.test(body))
+      out.push("builds code at run time");
     const hit = body.match(FORBIDDEN_FIELD);
     if (hit) out.push(`names ${hit[0]}`);
     // Outside the reader: a task file is parsed only straight into it.
@@ -1152,6 +1158,13 @@ describe("#1191: the setup-path reader reads only the allowed setup fields; the 
       ['  const e = Reflect.get(task as object, "evaluator");', "reads every field"],
       ["  for (const k in task as object) void k;", "reads every field"],
       ["  leak(task);", "hands task data to leak"],
+      // Round 3: the round-2 verifier's three unreported variants.
+      ["  leak(0, task);", "hands task data to leak"],
+      ["  const q = task; void q;", "aliases task data"],
+      [
+        '  const e = new Function("t", "return t." + "eva" + "luator")(task);',
+        "builds code at run time",
+      ],
     ];
     for (const [line, problem] of variants)
       expect(setupReaderProblems(plant(line)), line).toEqual(expect.arrayContaining([problem]));

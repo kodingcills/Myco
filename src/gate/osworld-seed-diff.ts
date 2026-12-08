@@ -315,6 +315,15 @@ export function docxSeedDiff(
       }
     }
   }
+  // Footnotes, endnotes and comments (#1191 round 3, B4): no check names them, so each note's
+  // text and the body's references to each kind must match the seed's.
+  const notes = (d: DocxDocument, kind: "footnotes" | "endnotes" | "comments") =>
+    JSON.stringify(d.notes[kind].map(text));
+  for (const kind of ["footnotes", "endnotes", "comments"] as const)
+    if (notes(seed, kind) !== notes(saved, kind))
+      return changed(`${kind} differ from the sealed seed`);
+  if (JSON.stringify(seed.notes.refs) !== JSON.stringify(saved.notes.refs))
+    return changed("references to footnotes, endnotes or comments differ from the sealed seed");
   const tables = (d: DocxDocument) =>
     d.tables
       .map((t) => t.rows.map((r) => r.map(text)))

@@ -663,6 +663,92 @@ describe("#1191 round 2 B2: 6e99a1ad a seed the strict workbook reader refuses",
   });
 });
 
+// ---------------------------------------------------------------------------
+// Round 3 (verifier round 2, B4): footnotes, endnotes, comments; a field with no instruction
+// ---------------------------------------------------------------------------
+
+describe("#1191 round 3 B4: 0e763496 footnotes, endnotes and comments", () => {
+  const ref = (kind: string, id: number) => `<w:r><w:${kind}Reference w:id="${id}"/></w:r>`;
+  const note = (kind: string, id: number, t: string) =>
+    `<w:${kind} w:id="${id}"><w:p><w:r><w:t>${t}</w:t></w:r></w:p></w:${kind}>`;
+  const SEP =
+    '<w:footnote w:type="separator" w:id="-1"><w:p><w:r><w:separator/></w:r></w:p></w:footnote>';
+  const doc = (
+    r: (t: string) => string,
+    o: { foot?: string[]; end?: string; comment?: string } = {},
+  ) => {
+    const foot = o.foot ?? ["First note.", "Second note."];
+    return docx({
+      body: [
+        `<w:p>${r(TEXTS[0] as string)}${foot[0] !== undefined ? ref("footnote", 1) : ""}</w:p>`,
+        `<w:p>${r(TEXTS[1] as string)}${foot[1] !== undefined ? ref("footnote", 2) : ""}</w:p>`,
+        `<w:p>${r(TEXTS[2] as string)}${ref("endnote", 1)}${ref("comment", 0)}</w:p>`,
+      ].join(""),
+      notes: {
+        footnotes: SEP + foot.map((t, i) => note("footnote", i + 1, t)).join(""),
+        endnotes: note("endnote", 1, o.end ?? "An endnote."),
+        comments: note("comment", 0, o.comment ?? "Check the date."),
+      },
+    });
+  };
+  const seed = doc(run);
+  it("every run in Times New Roman, every note kept, is verified", async () => {
+    expect(await verdict(TNR, doc(tnr), seed)).toBe("verified");
+  });
+  it("#1191 B4: the footnotes deleted (references and notes gone) is refuted", async () => {
+    const gone = doc(tnr, { foot: [] });
+    expect(await verdict(TNR, gone, seed)).toBe("refuted");
+    expect(oracle(TNR, gone, seed).why).toMatch(/footnotes differ/);
+  });
+  it("#1191 B4: a footnote's text rewritten is refuted", async () => {
+    const rewritten = doc(tnr, { foot: ["First note.", "Something else."] });
+    expect(await verdict(TNR, rewritten, seed)).toBe("refuted");
+    expect(oracle(TNR, rewritten, seed).why).toMatch(/footnotes differ/);
+  });
+  it("#1191 B4: an endnote rewritten is refuted", async () => {
+    const rewritten = doc(tnr, { end: "Another endnote." });
+    expect(await verdict(TNR, rewritten, seed)).toBe("refuted");
+    expect(oracle(TNR, rewritten, seed).why).toMatch(/endnotes differ/);
+  });
+  it("#1191 B4: a comment rewritten is refuted", async () => {
+    const rewritten = doc(tnr, { comment: "Ignore this." });
+    expect(await verdict(TNR, rewritten, seed)).toBe("refuted");
+    expect(oracle(TNR, rewritten, seed).why).toMatch(/comments differ/);
+  });
+  it("#1191 B4: a footnote reference removed with its note kept is refuted", async () => {
+    const noRef = docx({
+      body: [
+        `<w:p>${tnr(TEXTS[0] as string)}</w:p>`,
+        `<w:p>${tnr(TEXTS[1] as string)}${ref("footnote", 2)}</w:p>`,
+        `<w:p>${tnr(TEXTS[2] as string)}${ref("endnote", 1)}${ref("comment", 0)}</w:p>`,
+      ].join(""),
+      notes: {
+        footnotes: SEP + note("footnote", 1, "First note.") + note("footnote", 2, "Second note."),
+        endnotes: note("endnote", 1, "An endnote."),
+        comments: note("comment", 0, "Check the date."),
+      },
+    });
+    expect(await verdict(TNR, noRef, seed)).toBe("refuted");
+    expect(oracle(TNR, noRef, seed).why).toMatch(/references to footnotes/);
+  });
+});
+
+describe("#1191 round 3: text inside a complex field with no instruction is compared", () => {
+  it("text appended in an unrelated paragraph inside an instruction-less field is refuted", async () => {
+    const seed = docx({ body: TEXTS.map((t) => para(run(t))).join("") });
+    const field = (t: string) =>
+      `<w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r>${tnr(t)}<w:r><w:fldChar w:fldCharType="end"/></w:r>`;
+    const saved = docx({
+      body: [
+        `<w:p>${tnr(TEXTS[0] as string)}${field(" Appended.")}</w:p>`,
+        para(tnr(TEXTS[1] as string)),
+        para(tnr(TEXTS[2] as string)),
+      ].join(""),
+    });
+    expect(await verdict(TNR, saved, seed)).toBe("refuted");
+  });
+});
+
 describe("#1191 seed item: 0e47de2a, a page number pushed right with a positional tab is not bottom left", () => {
   const PAGENUM = "0e47de2a-32e0-456c-a366-8c607ef7a9d2";
   const page = '<w:fldSimple w:instr=" PAGE "><w:r><w:t>1</w:t></w:r></w:fldSimple>';
