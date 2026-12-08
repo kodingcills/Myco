@@ -148,6 +148,7 @@ const STARTUP_MODULES = ["sitecustomize", "usercustomize"];
 const EXTRA_MODULE = /^myco_[a-z0-9_]+\.py$/;
 const SEGMENT = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
 const IMAGE_REF = /^[a-z0-9][a-z0-9._/:-]*@sha256:[0-9a-f]{64}$/;
+const RUNNER_IMAGE_DIGEST = /^sha256:[0-9a-f]{64}$/;
 const COMMIT = /^[0-9a-f]{40}$/;
 
 /** The launch cannot go ahead. The message is a code. */
@@ -167,6 +168,14 @@ export interface R1TrialLaunch {
   readonly maxSteps: number;
   /** The fleet image, pinned by digest (`name@sha256:<64 hex>`). */
   readonly imageRef: string;
+  /**
+   * #1186 round 2: the Linux runner image this launch runs in, as docker resolved it
+   * (`sha256:<64 hex>`; scripts/r1-evidence-drive.sh reads it with `docker image inspect` and
+   * passes `--runner-image-digest`). Absent or null on a host launch. Written to the stamp's
+   * `runnerImageDigest` (null when absent); any other shape is refused
+   * (`RUNNER_IMAGE_DIGEST_INVALID`).
+   */
+  readonly runnerImageDigest?: string | null;
   /** The gate server command for the gated arm (`{taskId}` and `{runId}` filled per task). */
   readonly gateCmd?: string | null;
   /**
@@ -344,6 +353,12 @@ export function launchR1Trial(
   if (!Number.isInteger(opts.maxSteps) || opts.maxSteps < 1)
     throw new LaunchError("MAX_STEPS_INVALID");
   if (!IMAGE_REF.test(opts.imageRef)) throw new LaunchError("IMAGE_NOT_DIGEST_PINNED");
+  if (
+    opts.runnerImageDigest !== undefined &&
+    opts.runnerImageDigest !== null &&
+    !RUNNER_IMAGE_DIGEST.test(opts.runnerImageDigest)
+  )
+    throw new LaunchError("RUNNER_IMAGE_DIGEST_INVALID");
   // #1177: the recording updater is off; an operator environment naming another mode is refused
   // before anything starts (the variable's value is compared, never printed).
   const recordingEnv = baseEnv[RECORDING_UPDATE_ENV];
@@ -481,6 +496,8 @@ export function launchR1Trial(
     recordingUpdate: R1_RECORDING_UPDATE,
     // #1187: where the runner ran (OS, kernel, user-namespace settings), for arm (c)'s sandbox.
     runnerHost: (opts.runnerHost ?? probeRunnerHost)(),
+    // #1186 round 2 (v7): the runner image docker resolved, or null on a host launch.
+    runnerImageDigest: opts.runnerImageDigest ?? null,
   };
   const stamp: RunStamp = { ...unsigned, sha256: runStampSha256(unsigned) };
   writeFileSync(join(runDir, RUN_STAMP_FILE), `${JSON.stringify(stamp, null, 2)}\n`, {

@@ -57,6 +57,8 @@ function stampFields(over: Fields = {}): Fields {
     routeSha256: "d".repeat(64),
     turnTimeout: { seconds: 100, source: "explicit" },
     recordingUpdate: "off",
+    // #1198 round 2: a host launch runs no runner image; the launcher writes null.
+    runnerImageDigest: null,
     ...over,
   };
   for (const [k, v] of Object.entries(body)) if (v === undefined) delete body[k];
@@ -1015,6 +1017,18 @@ describe("r1-evidence-drive.sh RECORD.md", SLOW, () => {
       29,
       "RECORDING_UPDATE_NOT_OFF",
       stampJson({ recordingUpdate: "auto" }),
+    ],
+    [
+      "no runnerImageDigest (#1198 round 2)",
+      33,
+      "RUNNER_IMAGE_DIGEST_NOT_REGISTERED",
+      stampJson({ runnerImageDigest: undefined }),
+    ],
+    [
+      "a runner image digest that is not v7's registered one (#1198 round 2)",
+      33,
+      "RUNNER_IMAGE_DIGEST_NOT_REGISTERED",
+      stampJson({ runnerImageDigest: `sha256:${"e".repeat(64)}` }),
     ],
     ["a turn timeout above 100 s", 27, "TURN_TIMEOUT_OUT_OF_RANGE", tt(500)],
     ["a fractional turn timeout", 27, "TURN_TIMEOUT_OUT_OF_RANGE", tt(2.5)],

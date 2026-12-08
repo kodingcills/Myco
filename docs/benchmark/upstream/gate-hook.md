@@ -1108,13 +1108,16 @@ by the hook (which itself still does no file access):
   setup-path source by SHA-256 with the path corrections, the 4 path-unsupported tasks answered
   `uncertain`, the R1 reader module SHA-256 digests depending on #1200, and the pinned route
   module, DONE hook, patched runner and import-surface digests) and `armBSplit` (pinned from PR
-  #1200's real-file measurement rather than derived from the spec file alone: 32 path-supported
-  reader-accepted `decidable` tasks of 33 reader-accepted, 20 path-supported
-  `uncertainOnRealFiles` tasks with per-reason breakdown in `uncertainOnRealFilesByReason`, 60
-  `uncertain`-by-design tasks, 3 path-unsupported tasks with checks in their own `unsupported`
-  line until the fleet provider is re-pinned, and 2 LibreOffice `profileFamily` tasks — `2cd43775`
-  and `ef9d12bd` — reported separately and counted in no denominator); and appends one `rulings`
-  entry. From v7 `preregProblems` compares the recording mode exactly (`RECORDING_UPDATE_NOT_OFF`
+  #1200's real-file measurement rather than derived from the spec file alone: 31 `decidable`
+  tasks, the 32 path-supported reader-accepted tasks (of 33 reader-accepted) less `0f84bef9`; 20
+  path-supported `uncertainOnRealFiles` tasks with per-reason breakdown in
+  `uncertainOnRealFilesByReason`; 60 `uncertain`-by-design tasks; 3 path-unsupported tasks with
+  checks in their own `unsupported` line until the fleet provider is re-pinned; and 3
+  `profileFamily` tasks, `0f84bef9`, `2cd43775` and `ef9d12bd`, reported separately and counted
+  in no denominator. That group is the close-and-restart set: every task whose capture target in
+  `myco_document_targets.py` is `PROFILE`, so its DONE capture closes LibreOffice and reopens
+  Impress. On `0f84bef9` the reopen loses the task's open document
+  (`armBSplit.profileFamilyReason`, round 2 of PR #1198). It also appends one `rulings` entry. From v7 `preregProblems` compares the recording mode exactly (`RECORDING_UPDATE_NOT_OFF`
   on a prefix), refuses another runner registration (`RUNNER_NOT_REGISTERED`), missing driver
   refusal registration (`DRIVER_REFUSALS_NOT_REGISTERED`), other gate digests than `pins.ts`
   (`GATE_PINS_NOT_REGISTERED`), another decision rule or reader-module pin
@@ -1122,16 +1125,23 @@ by the hook (which itself still does no file access):
   path-unsupported task in `decidable`, or drop the `profileFamily` denominator exclusion or
   real-file reasons (`ARM_B_SPLIT_NOT_REGISTERED`); the grader refuses an arm-(c) run without a
   Linux `runnerHost` with user namespaces allowed (`RUN_STAMP_RUNNER_HOST_MISSING`,
-  `RUN_STAMP_RUNNER_HOST_NOT_LINUX`, `RUN_STAMP_RUNNER_USERNS_BLOCKED`); and `analyzePublicR1`
+  `RUN_STAMP_RUNNER_HOST_NOT_LINUX`, `RUN_STAMP_RUNNER_USERNS_BLOCKED`); the runner image
+  digest is enforced on every run: the driver seals the digest docker resolved in the stamp's
+  `runnerImageDigest`, and the stamp check refuses a missing field, arm (c) off the runner, or
+  any digest other than `harness.runner.runnerImageDigest` (exit 33,
+  `RUNNER_IMAGE_DIGEST_NOT_REGISTERED`, registered in `harness.driverRefusals.exit33Code`;
+  `gradeR1Run` applies the same `runnerImageProblems` when given the digest); and `analyzePublicR1`
   emits `armBSplit` (with `profileFamily`-free `denominators`) and `driverRefusals` (counted from
   `progress.log` `REFUSED` lines) on every verdict. **`harness.runner.runnerImageDigest` is the
   placeholder `PENDING_REBUILD_FROM_MAIN`** until the runner image is rebuilt from main after
   #1196, and `gateEvidence.readerModules` must be refreshed from main after #1200 merges; while
   the runner digest is a placeholder, `preregProblems` refuses the frozen record
-  (`RUNNER_IMAGE_DIGEST_PENDING`), so nothing counts under it. Filling the runner digest or
+  (`RUNNER_IMAGE_DIGEST_PENDING`) and the stamp check refuses every runner trial (exit 33), so
+  nothing counts under it. Filling the runner digest or
   refreshing the reader module digests changes the canonical SHA-256 below, which must then be
-  updated here. Its canonical SHA-256, with the placeholder and pre-#1200 reader digests, is
-  `04864c4d533d8691665edbaf0cb68564c3f4789b5a9e068dd273f528eb2c7d7e`.
+  updated here. Its canonical SHA-256, with the placeholder and pre-#1200 reader digests (round 2
+  of PR #1198), is
+  `74a02fc7cc8f56ad6100efa52e75072bb59e01c93a247e139e1de12539d1a1f1`.
 - `wrap_agent` binds it to this one trial (task id, run id) with the evidence root taken from
   this trial's own gate command: its one `--evidence-root <absolute dir>`, after `{taskId}` and
   `{runId}` are filled in. A gate command without exactly one absolute `--evidence-root`, or

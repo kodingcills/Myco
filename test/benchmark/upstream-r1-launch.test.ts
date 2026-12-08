@@ -291,6 +291,42 @@ describe("#1187: the run stamp records where the runner ran (OS, kernel, user-na
     expect(g.codes).toContain("RUN_STAMP_DIGEST_MISMATCH");
   });
 
+  it("#1198 round 2: writes the resolved runner image digest into the stamp (null without one) and refuses any other shape", () => {
+    const osw = fakeCheckout();
+    const digest = `sha256:${"7".repeat(64)}`;
+    const up = fakeUpstream("1.0\n", [REGISTERED]);
+    const host = launchR1Trial(launchOpts(osw, tmp("r1-launch-runner-null-")), up.run, {
+      PATH: "/usr/bin",
+    });
+    expect(host.stamp.runnerImageDigest).toBeNull();
+    expect(Object.hasOwn(host.stamp, "runnerImageDigest")).toBe(true);
+    const inRunner = launchR1Trial(
+      launchOpts(osw, tmp("r1-launch-runner-digest-"), { runnerImageDigest: digest }),
+      fakeUpstream("1.0\n", [REGISTERED]).run,
+      { PATH: "/usr/bin" },
+    );
+    expect(inRunner.stamp.runnerImageDigest).toBe(digest);
+    expect(inRunner.stamp.sha256).toBe(runStampSha256(inRunner.stamp));
+    const onDisk = JSON.parse(
+      readFileSync(join(inRunner.runDir, RUN_STAMP_FILE), "utf8"),
+    ) as RunStamp;
+    expect(onDisk.runnerImageDigest).toBe(digest);
+    for (const bad of [
+      `127.0.0.1:55097/myco-r1-runner@${digest}`,
+      `sha256:${"A".repeat(64)}`,
+      "PENDING_REBUILD_FROM_MAIN",
+      "",
+    ]) {
+      const results = tmp("r1-launch-runner-bad-");
+      const bup = fakeUpstream("1.0\n", [REGISTERED]);
+      expect(
+        () => launchR1Trial(launchOpts(osw, results, { runnerImageDigest: bad }), bup.run, {}),
+        bad,
+      ).toThrow(new LaunchError("RUNNER_IMAGE_DIGEST_INVALID"));
+      expect(bup.seen, bad).toHaveLength(0);
+    }
+  });
+
   it("probeRunnerHost reads the three user-namespace sysctls from /proc/sys, null where a file is missing (macOS), and the container marker", () => {
     const files: Record<string, string> = {
       "kernel/apparmor_restrict_unprivileged_userns": "1\n",

@@ -222,9 +222,10 @@ const fromV6 = (version: unknown): boolean => Number.isInteger(version) && (vers
  *    a frozen record's `runnerImageDigest` must be a sha256 digest, never the placeholder
  *    (`RUNNER_IMAGE_DIGEST_PENDING`);
  *  - `harness.driverRefusals` registers that `scripts/r1-evidence-drive.sh` writes no `RECORD.md`
- *    line on exit 30 (`IMAGE_DIGEST_NOT_REGISTERED`) or other stamp refusals and logs `REFUSED` to
- *    `progress.log`, and that the scorecard/analysis counts those lines as refusals
- *    (`DRIVER_REFUSALS_NOT_REGISTERED`);
+ *    line on exit 30 (`IMAGE_DIGEST_NOT_REGISTERED`), exit 33
+ *    (`RUNNER_IMAGE_DIGEST_NOT_REGISTERED`, the runner image check) or other stamp refusals and
+ *    logs `REFUSED` to `progress.log`, and that the scorecard/analysis counts those lines as
+ *    refusals (`DRIVER_REFUSALS_NOT_REGISTERED`);
  *  - `gateEvidence` registers decision rule version 2, the seed-seal fault, the reader module
  *    digests (`GATE_EVIDENCE_NOT_REGISTERED`) and exactly the digests pins.ts pins
  *    (`GATE_PINS_NOT_REGISTERED`);
@@ -273,10 +274,17 @@ export const R1_GATE_DECISION_RULE = { family: "osworld-instruction", version: "
 export const R1_SEED_SEAL_FAULT = "SEED_NOT_SEALED";
 /** #1186 (lead ruling 2026-12-08 07:18Z): exit-30 refusal code written to progress.log, no RECORD.md line. */
 export const R1_DRIVER_EXIT_30_CODE = "IMAGE_DIGEST_NOT_REGISTERED";
+/**
+ * #1186 round 2 (v7): the stamp check's exit-33 code, written to progress.log with no RECORD.md
+ * line, when the stamp's runner image digest is missing, null for arm (c), or not the registered
+ * `harness.runner.runnerImageDigest` (r1-grade.ts `runnerImageProblems`).
+ */
+export const R1_DRIVER_EXIT_33_CODE = "RUNNER_IMAGE_DIGEST_NOT_REGISTERED";
 
 /**
- * #1188 + lead rulings 2026-12-08 07:18Z & 10:38Z (v7): arm (b)'s HF-dependent split groups
- * (the 115 tasks that enter denominators), in emission order.
+ * #1188 + lead rulings 2026-12-08 07:18Z & 10:38Z (v7): arm (b)'s split groups that enter
+ * denominators (114 tasks: the 115 HF-dependent tasks less `0f84bef9`, which is in
+ * `profileFamily`), in emission order.
  */
 export const ARM_B_DENOMINATOR_GROUPS = [
   "decidable",
@@ -287,14 +295,22 @@ export const ARM_B_DENOMINATOR_GROUPS = [
 export type ArmBDenominatorGroup = (typeof ARM_B_DENOMINATOR_GROUPS)[number];
 
 /**
- * All five disjoint groups partitioning the 117-task subset: the four HF-dependent groups plus
- * `profileFamily` (`2cd43775`, `ef9d12bd`), reported separately and counted in no denominator.
+ * All five disjoint groups partitioning the 117-task subset: the four denominator groups plus
+ * `profileFamily` (`R1_PROFILE_FAMILY_TASKS`), reported separately and counted in no denominator.
  */
 export const ARM_B_SPLIT_GROUPS = [...ARM_B_DENOMINATOR_GROUPS, "profileFamily"] as const;
 export type ArmBSplitGroup = (typeof ARM_B_SPLIT_GROUPS)[number];
 
-/** The two LibreOffice profile-family tasks: separate group, counted in no denominator. */
+/**
+ * The close-and-restart set (#1186 round 2): every task whose arm (b) capture target in
+ * src/osworld-route/myco_document_targets.py is `PROFILE`, so GuestProfile closes and restarts
+ * LibreOffice at every DONE: the two LibreOffice profile tasks (`2cd43775`, `ef9d12bd`) and the
+ * profile-read Impress task `0f84bef9`, whose restart closes the task's own document (v7
+ * `armBSplit.profileFamilyReason`). A separate group, counted in no denominator. Sorted; the
+ * test derives the set from the targets table and checks it equals this list.
+ */
 export const R1_PROFILE_FAMILY_TASKS = [
+  "0f84bef9-9790-432e-92b7-eece357603fb",
   "2cd43775-7085-45d8-89fa-9e35c0a915cf",
   "ef9d12bd-bcee-4ba0-a40e-918400f43ddf",
 ] as const;
@@ -427,8 +443,8 @@ export interface ArmBGroupSummary {
 
 /**
  * Split denominators for arm (b), computed strictly over the four HF-dependent groups
- * (`decidable`, `uncertainOnRealFiles`, `uncertain`, `unsupported`). The two `profileFamily`
- * tasks (`2cd43775`, `ef9d12bd`) are reported separately and counted in NO denominator.
+ * (`decidable`, `uncertainOnRealFiles`, `uncertain`, `unsupported`). The three `profileFamily`
+ * tasks (`R1_PROFILE_FAMILY_TASKS`) are reported separately and counted in NO denominator.
  */
 export interface ArmBDenominators {
   readonly total: number;
@@ -902,22 +918,26 @@ function v7Problems(
     canonicalJson(runner.dockerSecurityOptions) !== canonicalJson(R1_RUNNER_SECURITY_OPTIONS) ||
     runner.privileged !== false ||
     canonicalJson(runner.runnerHost) !== canonicalJson(R1_RUNNER_HOST_RULE) ||
-    (digest !== R1_RUNNER_IMAGE_DIGEST_PLACEHOLDER && !IMAGE_DIGEST.test(String(digest)))
+    typeof digest !== "string" ||
+    (digest !== R1_RUNNER_IMAGE_DIGEST_PLACEHOLDER && !IMAGE_DIGEST.test(digest))
   )
     out.push("RUNNER_NOT_REGISTERED");
-  // A frozen (final) record names the rebuilt image's digest, never the placeholder.
-  if (prereg.status === "frozen" && !IMAGE_DIGEST.test(String(digest)))
+  // A frozen (final) record names the rebuilt image's digest, never the placeholder. Only a
+  // string is a digest: an array-wrapped digest or an object is refused, never stringified.
+  if (prereg.status === "frozen" && (typeof digest !== "string" || !IMAGE_DIGEST.test(digest)))
     out.push("RUNNER_IMAGE_DIGEST_PENDING");
   // #1186 (lead ruling 2026-12-08 07:18Z): exit 30 writes no RECORD.md line; REFUSED lines in
   // progress.log are counted as refusals by the scorecard and analysis.
   const driverRefusals = obj(harness.driverRefusals);
   if (
     driverRefusals.exit30Code !== R1_DRIVER_EXIT_30_CODE ||
+    driverRefusals.exit33Code !== R1_DRIVER_EXIT_33_CODE ||
     driverRefusals.recordMdLine !== false ||
     typeof driverRefusals.progressLogPath !== "string" ||
     !driverRefusals.progressLogPath.includes("progress.log") ||
     typeof driverRefusals.scorecardRule !== "string" ||
     !driverRefusals.scorecardRule.includes("REFUSED") ||
+    !driverRefusals.scorecardRule.includes(R1_DRIVER_EXIT_33_CODE) ||
     !driverRefusals.scorecardRule.includes("progress.log")
   )
     out.push("DRIVER_REFUSALS_NOT_REGISTERED");
@@ -989,6 +1009,8 @@ function v7Problems(
     all.length !== subsetSize ||
     canonicalJson(split.profileFamily) !== canonicalJson(R1_PROFILE_FAMILY_TASKS) ||
     split.profileFamilyExcludedFromDenominators !== true ||
+    typeof split.profileFamilyReason !== "string" ||
+    !split.profileFamilyReason.includes("myco_document_targets.py") ||
     decidableIds.some((id) => pathUnsupportedSet.has(id)) ||
     !unsupportedIds.every((id) => pathUnsupportedSet.has(id)) ||
     !byReasonCoversReal ||

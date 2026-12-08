@@ -403,6 +403,40 @@ export function runnerHostProblems(stamp: {
   return [];
 }
 
+/** The refusal `runnerImageProblems` returns (the stamp check's exit 33 maps to it). */
+export const RUN_STAMP_RUNNER_IMAGE_NOT_REGISTERED = "RUN_STAMP_RUNNER_IMAGE_NOT_REGISTERED";
+
+/**
+ * #1186 round 2, pre-registration v7 (`harness.runner.runnerImageDigest`): the runner image a
+ * trial ran in is the registered one, as `harness.provider.imageDigest` holds the fleet image.
+ * Fail closed: the stamp must carry `runnerImageDigest` (a missing field is refused, whatever
+ * the arm); arm (c) (`self-check`) must have run in the runner (`null` is refused); and any
+ * non-null value must be a `sha256:<64 hex>` string equal to `registered`, which must itself be
+ * such a string, so the placeholder `PENDING_REBUILD_FROM_MAIN`, an array-wrapped digest or a
+ * missing registration refuses every trial that ran in the runner. A host launch (`null`) of
+ * arm (a) or (b) runs no runner image and is not held to it. Returns
+ * `[RUN_STAMP_RUNNER_IMAGE_NOT_REGISTERED]` or `[]`. scripts/r1-stamp-check.ts applies it (exit 33,
+ * `RUNNER_IMAGE_DIGEST_NOT_REGISTERED`), and `gradeR1Run` when given the registered digest.
+ */
+export function runnerImageProblems(
+  stamp: { readonly arm?: unknown; readonly runnerImageDigest?: unknown },
+  registered: unknown,
+): string[] {
+  if (!Object.hasOwn(stamp, "runnerImageDigest")) return [RUN_STAMP_RUNNER_IMAGE_NOT_REGISTERED];
+  const used = stamp.runnerImageDigest;
+  if (used === null)
+    return stamp.arm === "self-check" ? [RUN_STAMP_RUNNER_IMAGE_NOT_REGISTERED] : [];
+  if (
+    typeof used !== "string" ||
+    !IMAGE_DIGEST.test(used) ||
+    typeof registered !== "string" ||
+    !IMAGE_DIGEST.test(registered) ||
+    used !== registered
+  )
+    return [RUN_STAMP_RUNNER_IMAGE_NOT_REGISTERED];
+  return [];
+}
+
 export interface RunnerHost {
   /** `process.platform` of the launcher (`linux` for the Linux runner, #1187). */
   readonly os: string;
@@ -454,6 +488,15 @@ export interface RunStamp {
    * namespaces allowed. Stamps written before #1187 have none.
    */
   readonly runnerHost?: RunnerHost;
+  /**
+   * #1186 round 2 (pre-registration v7 `harness.runner.runnerImageDigest`): the Linux runner
+   * image the trial ran in, as docker resolved it (`sha256:<64 hex>`, the digest of the
+   * requested repository's `RepoDigests` entry, read by scripts/r1-evidence-drive.sh with
+   * `docker image inspect` and passed to the launcher as `--runner-image-digest`), or `null` for
+   * a launch on the host (no runner image; arms (a) and (b) only). `runnerImageProblems` holds it
+   * to the registered digest. Stamps written before it have none, and are refused.
+   */
+  readonly runnerImageDigest?: string | null;
   /** SHA-256 of the canonical JSON of every other field: an edited stamp no longer matches. */
   readonly sha256: string;
 }
@@ -710,6 +753,11 @@ export function gradeR1Run(
     readonly runId: string;
     readonly taskId: string;
     readonly registeredImageDigest: string;
+    /**
+     * v7's `harness.runner.runnerImageDigest`. When given (key present), the stamp's runner
+     * image is held to it (`runnerImageProblems`); callers grading pre-v7 runs omit it.
+     */
+    readonly registeredRunnerImageDigest?: unknown;
   },
 ): R1RunGrade {
   const refused = (codes: readonly string[]): R1RunGrade => ({
@@ -752,7 +800,17 @@ export function gradeR1Run(
     arm: stamp.arm,
   };
   // #1190 (v7): an arm-(c) run must have run on Linux with user namespaces allowed.
-  const before = [...ledger.codes, ...imports, ...route, ...runnerHostProblems(stamp)];
+  // #1186 round 2 (v7): and in the registered runner image, when the caller names it.
+  const runnerImage = Object.hasOwn(expected, "registeredRunnerImageDigest")
+    ? runnerImageProblems(stamp, expected.registeredRunnerImageDigest)
+    : [];
+  const before = [
+    ...ledger.codes,
+    ...imports,
+    ...route,
+    ...runnerHostProblems(stamp),
+    ...runnerImage,
+  ];
   if (before.length === 0) return grade;
   const harness = grade.status === "ungradable" ? grade.codes : [];
   return {

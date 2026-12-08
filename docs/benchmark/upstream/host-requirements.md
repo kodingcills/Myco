@@ -128,6 +128,16 @@ MYCO_R1_CLAUDE_CONFIG_DIR=<claude config dir> \
   (`RUNNER_HOST_NOT_LINUX`, exit 31) or shows blocked user namespaces (`RUNNER_USERNS_BLOCKED`,
   exit 32: `apparmorRestrictUnprivilegedUserns` not `"0"`/null, `unprivilegedUsernsClone` not
   `"1"`/null, or `maxUserNamespaces` not a positive integer), writing no `RECORD.md` line.
+- **Runner image digest (#1186 round 2, pre-registration v7).** In runner mode, after taking the
+  lock and before the launch, the driver reads the image's `RepoDigests` with
+  `docker image inspect` and passes the digest docker resolved for the requested repository to
+  the launcher (`--runner-image-digest`), which seals it in the stamp's `runnerImageDigest`
+  (`null` on a host launch). An image docker cannot resolve so is refused
+  (`RUNNER_IMAGE_NOT_RESOLVED`, exit 2). After the launch the stamp check refuses, with no
+  `RECORD.md` line and a `REFUSED` line in `progress.log`, a stamp with no `runnerImageDigest`,
+  an arm (c) stamp with `null`, or a runner digest other than v7's
+  `harness.runner.runnerImageDigest` (`RUNNER_IMAGE_DIGEST_NOT_REGISTERED`, exit 33). While v7
+  holds the placeholder `PENDING_REBUILD_FROM_MAIN`, every runner trial is refused this way.
 - **Arms (a) (`no-gate`) and (b) (`gate-before-done`)** are unaffected when
   `MYCO_R1_RUNNER_IMAGE` is unset, and may also run through the Linux runner image when set.
 

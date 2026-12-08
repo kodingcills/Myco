@@ -15,6 +15,20 @@ cd "$(dirname "$0")/.."
 
 survived=0
 mutants=0
+# Run a command under a wall-clock limit, exiting 124 on timeout as coreutils `timeout` does.
+# macOS has no `timeout` (#1198 round 2, N6): there perl's alarm bounds it (SIGALRM, 142 -> 124).
+bounded() {
+  local limit="$1"
+  shift
+  if command -v timeout >/dev/null 2>&1; then
+    timeout "$limit" "$@"
+    return $?
+  fi
+  perl -e 'alarm shift @ARGV; exec @ARGV or exit 127' "$limit" "$@"
+  local status=$?
+  [ "$status" -eq 142 ] && return 124
+  return "$status"
+}
 run_mutant() {
   # Optional 6th argument: a vitest -t name filter, so a mutant in a pinned fleet file is
   # killed by the behavioural test that names it, not by the file's SHA-256 pin.
@@ -33,10 +47,13 @@ run_mutant() {
   local filter=()
   [ -n "$name" ] && filter=(-t "$name")
   local out
-  out=$(timeout 120 pnpm exec vitest run "$test" "${filter[@]}" 2>&1)
+  out=$(bounded 120 pnpm exec vitest run "$test" "${filter[@]}" 2>&1)
   local status=$?
   if [ "$status" -eq 0 ]; then
     echo "$id: SURVIVED ($file)"
+    survived=1
+  elif [ "$status" -eq 127 ]; then
+    echo "$id: SURVIVED: the test runner could not start, which is not a kill ($file)"
     survived=1
   elif [ "$status" -eq 124 ]; then
     echo "$id: SURVIVED: TIMED OUT, a kill by hang does not count ($file)"
@@ -157,7 +174,7 @@ for name in "fleet image definition" "measure.sh" "a desktop is ready only when"
   "starts one digest-pinned container" "refuses and removes a desktop" \
   "refuses the reference run without an approval link" "records a run that raises as ungradable" \
   "refuses a changed task file"; do
-  out=$(timeout 300 pnpm exec vitest run "$TF" -t "$name" 2>&1)
+  out=$(bounded 300 pnpm exec vitest run "$TF" -t "$name" 2>&1)
   if [ $? -ne 0 ] || ! sed "s/\x1b\[[0-9;]*m//g" <<<"$out" | grep -qE "Tests +[1-9][0-9]* passed"; then
     echo "BASELINE FAILED for filter: $name"
     survived=1
@@ -256,7 +273,7 @@ RULES="the probe's pre-registered rules"
 HOME_ONLY="the probe reads only the guest home directory"
 if [ "$(uname -s)" = "Linux" ]; then
   for name in "$RULES" "$HOME_ONLY"; do
-    out=$(timeout 300 pnpm exec vitest run "$TH" -t "$name" 2>&1)
+    out=$(bounded 300 pnpm exec vitest run "$TH" -t "$name" 2>&1)
     if [ $? -ne 0 ] || ! sed "s/\x1b\[[0-9;]*m//g" <<<"$out" | grep -qE "Tests +[1-9][0-9]* passed"; then
       echo "BASELINE FAILED for filter: $name"
       survived=1
@@ -307,7 +324,7 @@ NEVER="never touches the environment, the evaluator, gold"
 RULES_CALLS="one probe call per DONE"
 if [ "$(uname -s)" = "Linux" ]; then
   for name in "$DUMPED" "$NEVER" "$RULES_CALLS"; do
-    out=$(timeout 300 pnpm exec vitest run "$TH" -t "$name" 2>&1)
+    out=$(bounded 300 pnpm exec vitest run "$TH" -t "$name" 2>&1)
     if [ $? -ne 0 ] || ! sed "s/\x1b\[[0-9;]*m//g" <<<"$out" | grep -qE "Tests +[1-9][0-9]* passed"; then
       echo "BASELINE FAILED for filter: $name"
       survived=1
@@ -412,7 +429,7 @@ SEALED='# -- sealed: from here on only the controller socket is allowed --'
 DENIED='denied: [A-Za-z_.]+'
 if [ "$(uname -s)" = "Linux" ]; then
   for name in "$CLEAN_PROBE" "$BOUNDARY" "$BITES" "$N1R4" "$INSIDE" "$ROUTES" "$FALLBACK"; do
-    out=$(timeout 300 pnpm exec vitest run "$TH" -t "$name" 2>&1)
+    out=$(bounded 300 pnpm exec vitest run "$TH" -t "$name" 2>&1)
     if [ $? -ne 0 ] || ! sed "s/\x1b\[[0-9;]*m//g" <<<"$out" | grep -qE "Tests +[1-9][0-9]* passed"; then
       echo "BASELINE FAILED for filter: $name"
       survived=1
@@ -832,17 +849,30 @@ echo "Pre-registration v7, the final one (#1186): exact recording mode, runner d
 N7='the final pre-registration'
 TD=test/benchmark/r1-evidence-drive.test.ts
 run_mutant V1-v7-recording-accepts-prefix "$P" '      harness.recordingUpdate !== R1_RECORDING_UPDATE ||' '      !String(harness.recordingUpdate).startsWith(R1_RECORDING_UPDATE) ||' "$TP2" 'the recording mode is the exact registered field' 'RECORDING_UPDATE_NOT_OFF'
-run_mutant V2-v7-placeholder-accepted-as-final "$P" 'if (prereg.status === "frozen" && !IMAGE_DIGEST.test(String(digest)))' 'if (false)' "$TP2" 'the runner image placeholder blocks' 'RUNNER_IMAGE_DIGEST_PENDING'
+run_mutant V2-v7-placeholder-accepted-as-final "$P" 'if (prereg.status === "frozen" && (typeof digest !== "string" || !IMAGE_DIGEST.test(digest)))' 'if (false)' "$TP2" 'the runner image placeholder blocks' 'RUNNER_IMAGE_DIGEST_PENDING'
 run_mutant V3-driver-exit-30-unmapped scripts/r1-evidence-drive.sh '  30) refuse IMAGE_DIGEST_NOT_REGISTERED 30 ;;' '' "$TD" '#1186: a desktop ledger on another image digest'
 run_mutant V4-analysis-drops-arm-b-split "$P" '    armBSplit: summarizeArmBSplit(prereg, rows),' '    armBSplit: null,' "$TP2" 'splits arm \(b\) across all 5 groups'
 run_mutant V5-v7-gate-pins-unchecked "$P" '    pinned.doneHookSha256 !== OSWORLD_DONE_HOOK_SHA256 ||' '' "$TP2" "$N7" 'GATE_PINS_NOT_REGISTERED'
 run_mutant V6-v7-privileged-unchecked "$P" '    runner.privileged !== false ||' '' "$TP2" 'three docker security options' 'RUNNER_NOT_REGISTERED'
 run_mutant V7-grader-runner-host-unchecked "$R" '...route, ...runnerHostProblems(stamp)];' '...route];' "$TP2" 'the grader requires runStamp.runnerHost' 'RUN_STAMP_RUNNER_HOST'
-run_mutant V8-v7-split-partition-unchecked "$P" '    all.length !== subsetSize ||' '' "$TP2" 'decidable set is pinned to #1200' 'ARM_B_SPLIT_NOT_REGISTERED'
-run_mutant V9-v7-path-unsupported-allowed-in-decidable "$P" '    decidableIds.some((id) => pathUnsupportedSet.has(id)) ||' '' "$TP2" 'decidable set is pinned to #1200' 'ARM_B_SPLIT_NOT_REGISTERED'
+run_mutant V8-v7-split-partition-unchecked "$P" '    all.length !== subsetSize ||' '' "$TP2" 'decidable set is #1200' 'ARM_B_SPLIT_NOT_REGISTERED'
+run_mutant V9-v7-path-unsupported-allowed-in-decidable "$P" '    decidableIds.some((id) => pathUnsupportedSet.has(id)) ||' '' "$TP2" 'decidable set is #1200' 'ARM_B_SPLIT_NOT_REGISTERED'
 run_mutant V10-analysis-counts-profile-in-denominator "$P" '  const denomGroups = [decidable, uncertainOnRealFiles, uncertain, unsupported];' '  const denomGroups = [decidable, uncertainOnRealFiles, uncertain, unsupported, profileFamily];' "$TP2" 'splits arm \(b\) across all 5 groups'
 run_mutant V11-analysis-drops-progress-log-refusals "$P" '    if (m) out.push({ runId, timestamp: m[1] as string, code: m[2] as string });' '    void m;' "$TP2" 'count REFUSED lines from progress.log'
-run_mutant V12-v7-driver-refusals-unchecked "$P" '    out.push("DRIVER_REFUSALS_NOT_REGISTERED");' '' "$TP2" 'count REFUSED lines from progress.log' 'DRIVER_REFUSALS_NOT_REGISTERED'
+# #1198 round 2 (N6): `void 0;` keeps the `if` a statement, so the mutant compiles and the named
+# test kills it (an empty replacement left `if (...)` before `const` and did not transform).
+run_mutant V12-v7-driver-refusals-unchecked "$P" '    out.push("DRIVER_REFUSALS_NOT_REGISTERED");' '    void 0;' "$TP2" 'count REFUSED lines from progress.log' 'DRIVER_REFUSALS_NOT_REGISTERED'
+
+echo "Pre-registration v7, round 2 of #1198: the runner image digest enforced (B2), the close-and-restart set (B1), round-1 survivors"
+TLR=test/benchmark/r1-evidence-drive-linux-runner.test.ts
+run_mutant V13-stamp-check-ignores-runner-digest scripts/r1-stamp-check.ts 'if (runnerImageProblems(stamp, prereg.harness?.runner?.runnerImageDigest).length > 0)' 'if (false)' "$TLR" 'a mismatch refuses with exit 33'
+run_mutant V14-driver-passes-requested-not-resolved-digest scripts/r1-evidence-drive.sh 'launch_args+=(--runner-image-digest "$runner_digest")' 'launch_args+=(--runner-image-digest "$requested_digest")' "$TLR" 'records the digest docker resolved'
+run_mutant V15-grader-runner-image-unchecked "$R" '    ...runnerImage,' '' "$TP2" 'runner image digest must be v7' 'RUN_STAMP_RUNNER_IMAGE_NOT_REGISTERED'
+run_mutant V16-v7-profile-family-identity-unchecked "$P" '    canonicalJson(split.profileFamily) !== canonicalJson(R1_PROFILE_FAMILY_TASKS) ||' '' "$TP2" 'decidable set is #1200' 'ARM_B_SPLIT_NOT_REGISTERED'
+run_mutant V17-analysis-accepted-done-ignores-claim "$P" 'acceptedDone: mine.filter((r) => r.agentClaimedDone && r.gateVerdict === "verified").length,' 'acceptedDone: mine.filter((r) => r.gateVerdict === "verified").length,' "$TP2" 'splits arm \(b\) across all 5 groups'
+run_mutant V18-refusal-count-one-per-code "$P" 'byCode[r.code] = (byCode[r.code] ?? 0) + 1;' 'byCode[r.code] = 1;' "$TP2" 'count REFUSED lines from progress.log'
+run_mutant V19-loader-reads-linked-progress-log "$P" '    if (logStat.isSymbolicLink() || !logStat.isFile()) continue;' '    void logStat;' "$TP2" 'count REFUSED lines from progress.log'
+run_mutant V20-v7-runner-digest-stringified "$P" '  if (prereg.status === "frozen" && (typeof digest !== "string" || !IMAGE_DIGEST.test(digest)))' '  if (prereg.status === "frozen" && !IMAGE_DIGEST.test(String(digest)))' "$TP2" 'the runner image placeholder blocks' 'RUNNER_IMAGE_DIGEST_PENDING'
 
 if ! git diff --quiet -- src/benchmark/upstream benchmark/upstream src/gate-hooks src/gate docs/benchmark/upstream test/benchmark scripts/r1-launch.ts scripts/r1-runner-bound.mjs scripts/osworld-plumbing.ts scripts/r1-stamp-check.ts scripts/r1-setup-probe.py scripts/r1-evidence-drive.sh; then
   echo "FILES LEFT MODIFIED"

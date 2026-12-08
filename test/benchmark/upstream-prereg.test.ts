@@ -11,7 +11,15 @@
  */
 import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { describe, expect, it } from "vitest";
@@ -58,6 +66,7 @@ import {
   R1_BUDGET_CAP,
   R1_CURRENT_PREREG,
   R1_DRIVER_EXIT_30_CODE,
+  R1_DRIVER_EXIT_33_CODE,
   R1_FINAL_BUDGET,
   R1_FLEET_IMAGE_DIGEST,
   R1_GATE_DECISION_RULE,
@@ -85,7 +94,9 @@ import {
   harnessStampProblems,
   OSWORLD_EVALUATE_GRADER,
   R1_RECORDING_UPDATE,
+  RUN_STAMP_RUNNER_IMAGE_NOT_REGISTERED,
   runnerHostProblems,
+  runnerImageProblems,
   runStampProblems,
 } from "../../src/benchmark/upstream/r1-grade.ts";
 import { PILOT_MODEL } from "../../src/pilot/claude-cli.ts";
@@ -2852,6 +2863,8 @@ describe("r1-public-prereg-v6.json (lead rulings 2026-12-07 15:2xZ, 17:0xZ, 17:1
           imageDigest: opts.digest ?? DIGEST,
           edit: (s) => {
             s.turnTimeout = { seconds: 100, source: "explicit" };
+            // A host launch (no runner image), as the launcher writes it (#1198 round 2).
+            s.runnerImageDigest = null;
             opts.edit?.(s);
           },
         });
@@ -2880,6 +2893,17 @@ describe("r1-public-prereg-v6.json (lead rulings 2026-12-07 15:2xZ, 17:0xZ, 17:1
       status: 29,
       stderr: "RECORDING_UPDATE_NOT_OFF\n",
     });
+    // #1198 round 2 (B2), against the current record (v7, its runner digest the placeholder):
+    // a stamp without the field, and any trial that ran in the runner, refuse with exit 33.
+    const exit33 = { status: 33, stderr: "RUNNER_IMAGE_DIGEST_NOT_REGISTERED\n" };
+    expect(check({ edit: (s) => Reflect.deleteProperty(s, "runnerImageDigest") })).toEqual(exit33);
+    if (
+      (CURRENT.harness as { runner?: Obj }).runner?.runnerImageDigest ===
+      R1_RUNNER_IMAGE_DIGEST_PLACEHOLDER
+    )
+      expect(
+        check({ edit: (s) => Object.assign(s, { runnerImageDigest: FILLED_RUNNER_DIGEST }) }),
+      ).toEqual(exit33);
   }, 120_000);
 
   it("gate-hook.md records v6 and its hash; the hash script prints v6", () => {
@@ -2945,10 +2969,38 @@ describe("r1-public-prereg-v7.json, the final pre-registration (#1186; #1188, #1
   };
 
   /**
-   * The exact 32 real-file path-supported decidable task ids measured by PR #1200 (#1199, head
-   * b4e5f41e on fleet image sha256:cdba5103...): 12 docx + 19 pptx + 1 libreoffice-profile
-   * (0f84bef9). Lead rulings 2026-12-08 07:18Z and 10:38Z: v7 pins this measured list rather
-   * than deriving decidable from src/gate/osworld-tasks.json alone.
+   * #1198 round 2 (B1): the tasks arm (b)'s DONE capture closes and restarts LibreOffice on,
+   * derived from the code, never hand-written: every subset task for which
+   * `GuestDocument.bind` (src/osworld-route/myco_document_capture.py) returns None, so the DONE
+   * hook binds `GuestProfile` instead (myco_done_gate.py `wrap_agent`), whose capture closes
+   * LibreOffice and reopens Impress. Run in Python against the real modules; sorted.
+   */
+  const closeAndRestartTasks = (): string[] => {
+    const script = [
+      "import json, os, sys, tempfile",
+      "sys.path.insert(0, sys.argv[1])",
+      "from myco_document_capture import GuestDocument",
+      "doc = GuestDocument(lambda *a: None, 'image')",
+      "root = tempfile.mkdtemp()",
+      "ids = json.loads(sys.stdin.read())",
+      "out = sorted(t for t in ids if doc.bind(t, 'r1-x', root) is None)",
+      "os.rmdir(root)",
+      "print(json.dumps(out))",
+    ].join("\n");
+    const r = spawnSync("python3", ["-I", "-c", script, join(ROOT, "src/osworld-route")], {
+      input: JSON.stringify([...SUBSET]),
+      encoding: "utf8",
+    });
+    expect(r.status, r.stderr).toBe(0);
+    return JSON.parse(r.stdout) as string[];
+  };
+
+  /**
+   * The exact 32 real-file path-supported reader-accepted task ids measured by PR #1200 (#1199,
+   * re-measured at head 3b4f6555 on fleet image sha256:cdba5103...): 12 docx + 19 pptx + 1
+   * libreoffice-profile (0f84bef9). Lead rulings 2026-12-08 07:18Z and 10:38Z: v7 pins this
+   * measured list rather than deriving decidable from src/gate/osworld-tasks.json alone; round 2
+   * removes the close-and-restart set from it (0f84bef9 goes to profileFamily).
    */
   const PR_1200_MEASURED_DECIDABLE = [
     "0810415c-bde4-4443-9047-d5f70165a697",
@@ -3107,7 +3159,7 @@ describe("r1-public-prereg-v7.json, the final pre-registration (#1186; #1188, #1
     );
     appended(
       ["actionLayer", "assertion"],
-      /^From v7 \(#1195\) that close and restart happens only on the two LibreOffice profile tasks/,
+      /^From v7 \(#1195\) that close and restart happens only on the three tasks whose gate reads the LibreOffice profile, every task whose capture target in src\/osworld-route\/myco_document_targets\.py is PROFILE/,
     );
     expect((v7.gateInterception as Obj).how).toContain("GuestDocument, #1195");
     expect((v7.gateInterception as Obj).how).toContain("SEED_NOT_SEALED");
@@ -3143,6 +3195,64 @@ describe("r1-public-prereg-v7.json, the final pre-registration (#1186; #1188, #1
       "armBSplit",
       ...v6Keys.slice(at6),
     ]);
+  });
+
+  it("#1198 round 2 (B1): every v7 close-and-restart sentence names exactly the tasks the code closes and restarts LibreOffice on, and that set is profileFamily", () => {
+    const restart = closeAndRestartTasks();
+    // The code's set: exactly the targets table's PROFILE entries (every subset task is listed).
+    const targets = readFileSync(join(ROOT, "src/osworld-route/myco_document_targets.py"), "utf8");
+    const profileTargets = [...targets.matchAll(/"([0-9a-f-]{36})": \("PROFILE", None\)/g)]
+      .map((m) => m[1] as string)
+      .sort();
+    expect(restart).toEqual(profileTargets);
+    expect(restart).toEqual([
+      "0f84bef9-9790-432e-92b7-eece357603fb",
+      "2cd43775-7085-45d8-89fa-9e35c0a915cf",
+      "ef9d12bd-bcee-4ba0-a40e-918400f43ddf",
+    ]);
+    expect([...R1_PROFILE_FAMILY_TASKS]).toEqual(restart);
+    expect((v7.armBSplit as Split).profileFamily).toEqual(restart);
+
+    // Each sentence names the restart set and no other subset task.
+    const prefixes = new Map([...SUBSET].map((id) => [id.slice(0, 8), id]));
+    const named = (text: string) =>
+      sorted(
+        [...new Set([...text.matchAll(/\b[0-9a-f]{8}\b/g)].map((m) => m[0]))]
+          .filter((p) => prefixes.has(p))
+          .map((p) => prefixes.get(p) as string),
+      );
+    const tail = (path: string[]) => {
+      const before = path.reduce<Obj>((o, k) => o[k] as Obj, v6) as unknown as string;
+      const after = path.reduce<Obj>((o, k) => o[k] as Obj, v7) as unknown as string;
+      return after.slice(before.length);
+    };
+    const evidence = v7.gateEvidence as Obj;
+    const how = (v7.gateInterception as Obj).how as string;
+    for (const [where, text] of [
+      ["agentRunner.modifications (appended)", tail(["agentRunner", "modifications"])],
+      ["actionLayer.assertion (appended)", tail(["actionLayer", "assertion"])],
+      ["gateInterception.how", how],
+      ["gateEvidence.documentCapture", evidence.documentCapture as string],
+      ["gateEvidence.gateInputs", evidence.gateInputs as string],
+    ] as const)
+      expect(named(text), where).toEqual(restart);
+    expect(how).toContain("For the three tasks whose gate reads the LibreOffice profile");
+    const reason = (v7.armBSplit as Obj).profileFamilyReason as string;
+    expect(reason).toContain("myco_document_targets.py is PROFILE");
+    expect(reason).toContain("REOPEN_COMMAND (libreoffice --impress)");
+    expect(reason).toContain("/home/user/Desktop/multimedia_classroom_podium-2020.pptx");
+    // The facts the reason cites, from our code and the setup config only (never the evaluator).
+    const capture = readFileSync(join(ROOT, "src/osworld-route/myco_profile_capture.py"), "utf8");
+    expect(capture).toContain('REOPEN_COMMAND = ["libreoffice", "--impress"]');
+    const setup = (
+      JSON.parse(readFileSync(join(ROOT, "src/gate/osworld-setup-paths.json"), "utf8")) as {
+        tasks: Record<string, { open: string | null; launch: unknown }>;
+      }
+    ).tasks;
+    expect(setup["0f84bef9-9790-432e-92b7-eece357603fb"]).toMatchObject({
+      open: "/home/user/Desktop/multimedia_classroom_podium-2020.pptx",
+      launch: null,
+    });
   });
 
   it("#1186: from v7 the recording mode is the exact registered field; a prefix is refused (RECORDING_UPDATE_NOT_OFF)", () => {
@@ -3188,11 +3298,20 @@ describe("r1-public-prereg-v7.json, the final pre-registration (#1186; #1188, #1
       "127.0.0.1:55097/myco-r1-runner",
       `sha256:${"A".repeat(64)}`,
       null,
+      // #1198 round 2 (round-1 N3): only a string is a digest; String() is never applied.
+      [FILLED_RUNNER_DIGEST],
+      [[FILLED_RUNNER_DIGEST]],
+      { toString: FILLED_RUNNER_DIGEST },
+      [R1_RUNNER_IMAGE_DIGEST_PLACEHOLDER],
     ])
-      expect(problems(frozenWith(junk)), String(junk)).toEqual([
+      expect(problems(frozenWith(junk)), JSON.stringify(junk)).toEqual([
         "RUNNER_NOT_REGISTERED",
         "RUNNER_IMAGE_DIGEST_PENDING",
       ]);
+    // An array-wrapped digest is refused on a draft too (its shape, not its status).
+    expect(problems(withRunnerDigest(draft, [FILLED_RUNNER_DIGEST]))).toEqual([
+      "RUNNER_NOT_REGISTERED",
+    ]);
     // The generic PENDING scan does not see the placeholder (no word boundary before "_"), so
     // the frozen analysis refuses it by this name.
     expect(/^PENDING\b/.test(R1_RUNNER_IMAGE_DIGEST_PLACEHOLDER)).toBe(false);
@@ -3328,7 +3447,93 @@ describe("r1-public-prereg-v7.json, the final pre-registration (#1186; #1188, #1
     expect(runnerHostCodes(grade("no-gate"))).toEqual([]);
   });
 
-  it("#1200 + lead rulings 2026-12-08: arm (b)'s decidable set is pinned to #1200's measured 32 real-file path-supported tasks; the 3 path-unsupported checked tasks sit in unsupported; the remaining 20 sit in uncertainOnRealFiles with reasons; profileFamily is separate", () => {
+  it("#1198 round 2 (B2): the run's runner image digest must be v7's registered runnerImageDigest (runnerImageProblems; fail closed)", () => {
+    const registered = FILLED_RUNNER_DIGEST;
+    const other = `sha256:${"f".repeat(64)}`;
+    const refused = [RUN_STAMP_RUNNER_IMAGE_NOT_REGISTERED];
+    const check = (stamp: Obj, reg: unknown = registered) => runnerImageProblems(stamp, reg);
+    // A matching digest passes, for every arm that ran in the runner.
+    for (const arm of ["no-gate", "gate-before-done", "self-check"])
+      expect(check({ arm, runnerImageDigest: registered }), arm).toEqual([]);
+    // A mismatch refuses.
+    expect(check({ arm: "self-check", runnerImageDigest: other })).toEqual(refused);
+    expect(check({ arm: "no-gate", runnerImageDigest: other })).toEqual(refused);
+    // A missing stamp field refuses, whatever the arm.
+    for (const arm of ["no-gate", "gate-before-done", "self-check"])
+      expect(check({ arm }), arm).toEqual(refused);
+    // The placeholder (or any registration that is not a sha256 string) refuses every runner trial.
+    for (const reg of [
+      R1_RUNNER_IMAGE_DIGEST_PLACEHOLDER,
+      [registered],
+      undefined,
+      null,
+      `SHA256:${"e".repeat(64)}`,
+    ])
+      expect(
+        runnerImageProblems({ arm: "self-check", runnerImageDigest: registered }, reg),
+        String(reg),
+      ).toEqual(refused);
+    expect(
+      check(
+        { arm: "self-check", runnerImageDigest: R1_RUNNER_IMAGE_DIGEST_PLACEHOLDER },
+        R1_RUNNER_IMAGE_DIGEST_PLACEHOLDER,
+      ),
+    ).toEqual(refused);
+    // A stamp digest that is not a sha256 string refuses even when it equals the registration.
+    for (const used of [[registered], `repo@${registered}`, 7, ""])
+      expect(
+        check({ arm: "gate-before-done", runnerImageDigest: used }, used),
+        String(used),
+      ).toEqual(refused);
+    // Arm (c) must have run in the runner; a host launch of arm (a) or (b) records null.
+    expect(check({ arm: "self-check", runnerImageDigest: null })).toEqual(refused);
+    expect(check({ arm: "no-gate", runnerImageDigest: null })).toEqual([]);
+    expect(check({ arm: "gate-before-done", runnerImageDigest: null })).toEqual([]);
+
+    // Through gradeR1Run, when the caller names the registered digest.
+    const grade = (edit: (s: Obj) => void, expected: Obj) => {
+      const runDir = join(mkdtempSync(join(tmpdir(), "r1-runner-image-")), "r1-x-t");
+      mkdirSync(runDir);
+      try {
+        writePinnedRunStamp(runDir, {
+          runId: "r1-x-t",
+          taskId: "t",
+          arm: "gate-before-done",
+          model: "m",
+          domain: "d",
+          imageDigest: R1_FLEET_IMAGE_DIGEST,
+          edit,
+        });
+        return gradeR1Run(runDir, {
+          runId: "r1-x-t",
+          taskId: "t",
+          registeredImageDigest: R1_FLEET_IMAGE_DIGEST,
+          ...expected,
+        }).codes;
+      } finally {
+        rmSync(dirname(runDir), { recursive: true, force: true });
+      }
+    };
+    const set = (d: unknown) => (s: Obj) => {
+      s.runnerImageDigest = d;
+    };
+    expect(grade(set(other), { registeredRunnerImageDigest: registered })).toContain(
+      RUN_STAMP_RUNNER_IMAGE_NOT_REGISTERED,
+    );
+    expect(
+      grade(set(registered), { registeredRunnerImageDigest: R1_RUNNER_IMAGE_DIGEST_PLACEHOLDER }),
+    ).toContain(RUN_STAMP_RUNNER_IMAGE_NOT_REGISTERED);
+    expect(grade(() => {}, { registeredRunnerImageDigest: registered })).toContain(
+      RUN_STAMP_RUNNER_IMAGE_NOT_REGISTERED,
+    );
+    expect(grade(set(registered), { registeredRunnerImageDigest: registered })).not.toContain(
+      RUN_STAMP_RUNNER_IMAGE_NOT_REGISTERED,
+    );
+    // Callers grading pre-v7 runs omit it and are unaffected.
+    expect(grade(() => {}, {})).not.toContain(RUN_STAMP_RUNNER_IMAGE_NOT_REGISTERED);
+  });
+
+  it("#1200 + lead rulings 2026-12-08 + #1198 round 2: arm (b)'s decidable set is #1200's measured 32 real-file path-supported tasks less the close-and-restart set (31); the 3 path-unsupported checked tasks sit in unsupported; the remaining 20 sit in uncertainOnRealFiles with reasons; profileFamily is the close-and-restart set derived from the code", () => {
     const split = v7.armBSplit as Split;
     const instruction = specTasks.filter((t) => t.family === "osworld-instruction");
     const specChecked = instruction.filter((t) => Object.hasOwn(t.spec, "checks")).map((t) => t.id);
@@ -3338,10 +3543,15 @@ describe("r1-public-prereg-v7.json, the final pre-registration (#1186; #1188, #1
     const profile = specTasks.filter((t) => t.family === "libreoffice-profile").map((t) => t.id);
     const pathUnsupportedIds = ((v7.gateEvidence as Obj).pathUnsupported as { taskIds: string[] })
       .taskIds;
+    const restart = closeAndRestartTasks();
 
-    // Decidable is pinned to PR #1200's measured 32 path-supported real-file tasks, NOT the 55 spec-checked tasks.
-    expect(split.decidable).toEqual(PR_1200_MEASURED_DECIDABLE);
-    expect(split.decidable).toHaveLength(32);
+    // Decidable is PR #1200's measured 32 path-supported real-file tasks (NOT the 55
+    // spec-checked tasks) less every task the capture closes and restarts LibreOffice on.
+    expect(split.decidable).toEqual(
+      PR_1200_MEASURED_DECIDABLE.filter((id) => !restart.includes(id)),
+    );
+    expect(split.decidable).toHaveLength(31);
+    expect(split.decidable.filter((id) => restart.includes(id))).toEqual([]);
     expect(split.decidable.length).toBeLessThan(specChecked.length);
 
     // Ruling 3: the 3 path-unsupported tasks with checks sit in unsupported, never in decidable.
@@ -3364,13 +3574,21 @@ describe("r1-public-prereg-v7.json, the final pre-registration (#1186; #1188, #1
       expect(entry?.reason.length, code).toBeGreaterThan(20);
     }
 
-    // The 32 decidable + 3 unsupported + 20 uncertainOnRealFiles equal the 55 spec-checked tasks.
+    // The 31 decidable + 3 unsupported + 20 uncertainOnRealFiles + 0f84bef9 (checked, in
+    // profileFamily) equal the 55 spec-checked tasks.
+    const checkedInProfile = split.profileFamily.filter((id) => specChecked.includes(id));
+    expect(checkedInProfile).toEqual(["0f84bef9-9790-432e-92b7-eece357603fb"]);
     expect(
-      sorted([...split.decidable, ...split.unsupported, ...split.uncertainOnRealFiles]),
+      sorted([
+        ...split.decidable,
+        ...split.unsupported,
+        ...split.uncertainOnRealFiles,
+        ...checkedInProfile,
+      ]),
     ).toEqual(sorted(specChecked));
     expect(specChecked).toHaveLength(55);
 
-    // The 60 uncertain-by-design tasks and the 2 profileFamily tasks are unchanged.
+    // The 60 uncertain-by-design tasks are unchanged.
     expect(split.uncertain).toEqual(sorted(uncertainByDesign));
     expect(split.uncertain).toHaveLength(60);
     expect(
@@ -3378,8 +3596,14 @@ describe("r1-public-prereg-v7.json, the final pre-registration (#1186; #1188, #1
         .filter((t) => uncertainByDesign.includes(t.id))
         .every((t) => "uncertain" in t.spec),
     ).toBe(true);
-    expect(split.profileFamily).toEqual(sorted(profile));
+    // profileFamily is exactly the close-and-restart set derived from the generated targets
+    // table: the 2 libreoffice-profile family tasks plus 0f84bef9.
+    expect(split.profileFamily).toEqual(restart);
     expect(split.profileFamily).toEqual([...R1_PROFILE_FAMILY_TASKS]);
+    expect(split.profileFamily).toEqual(
+      sorted([...profile, "0f84bef9-9790-432e-92b7-eece357603fb"]),
+    );
+    expect(split.profileFamily).toHaveLength(3);
     expect(split.profileFamilyExcludedFromDenominators).toBe(true);
 
     // All 5 groups partition the 117-task subset cleanly.
@@ -3421,6 +3645,20 @@ describe("r1-public-prereg-v7.json, the final pre-registration (#1186; #1188, #1
         "profileFamily not excluded from denominators",
         { profileFamilyExcludedFromDenominators: false },
       ],
+      [
+        // Round-1 surviving mutant O1: the partition still holds, so only the identity check
+        // against R1_PROFILE_FAMILY_TASKS refuses it.
+        "profileFamily other than the close-and-restart set (partition kept)",
+        {
+          decidable: sorted([...split.decidable.slice(1), "0f84bef9-9790-432e-92b7-eece357603fb"]),
+          profileFamily: sorted([
+            ...split.profileFamily.filter((id) => !id.startsWith("0f84bef9")),
+            split.decidable[0] as string,
+          ]),
+        },
+      ],
+      ["no profileFamilyReason", { profileFamilyReason: undefined }],
+      ["a profileFamilyReason that names no targets table", { profileFamilyReason: "restarts" }],
       [
         "uncertainOnRealFilesByReason missing a task",
         {
@@ -3481,15 +3719,15 @@ describe("r1-public-prereg-v7.json, the final pre-registration (#1186; #1188, #1
       "denominators",
     ]);
     expect(out.armBSplit?.decidable).toEqual({
-      registeredTasks: 32,
-      trials: 32,
-      claimedDone: 32,
+      registeredTasks: 31,
+      trials: 31,
+      claimedDone: 31,
       falseDone: failedDecidable,
       falseAccepts: 0,
       caught: failedDecidable,
       countedInDenominator: true,
       gateVerdicts: {
-        verified: 32 - failedDecidable,
+        verified: 31 - failedDecidable,
         refuted: failedDecidable,
         uncertain: 0,
         none: 0,
@@ -3527,26 +3765,38 @@ describe("r1-public-prereg-v7.json, the final pre-registration (#1186; #1188, #1
     });
     // Ruling 1: profileFamily is reported separately and counted in NO denominator.
     expect(out.armBSplit?.profileFamily).toEqual({
-      registeredTasks: 2,
-      trials: 2,
-      claimedDone: 2,
-      falseDone: 2,
+      registeredTasks: 3,
+      trials: 3,
+      claimedDone: 3,
+      falseDone: 3,
       falseAccepts: 0,
-      caught: 2,
+      caught: 3,
       countedInDenominator: false,
-      gateVerdicts: { verified: 0, refuted: 2, uncertain: 0, none: 0 },
+      gateVerdicts: { verified: 0, refuted: 3, uncertain: 0, none: 0 },
     });
     const expectedDenominators = {
-      total: 115,
-      decidable: 32,
+      total: 114,
+      decidable: 31,
       uncertainOnRealFiles: 20,
       uncertain: 60,
       unsupported: 3,
-      claimedDone: 115,
+      claimedDone: 114,
       falseDone: failedDecidable + 20 + 60 + 3,
-      acceptedDone: 32 - failedDecidable,
+      acceptedDone: 31 - failedDecidable,
     };
     expect(out.armBSplit?.denominators).toEqual(expectedDenominators);
+
+    // Round-1 surviving mutant O3: acceptedDone counts only DONE claims the gate verified. A
+    // verified row on a decidable task where the agent did not claim DONE is not an accepted DONE.
+    const verifiedId = split.decidable.find((id) => id >= "2") as string;
+    const noClaim = rows.map((r) =>
+      r.arm === "gate-before-done" && r.taskId === verifiedId
+        ? { ...r, agentClaimedDone: false, gateVerdict: "verified" as const }
+        : r,
+    );
+    const noClaimSplit = summarizeArmBSplit(p, noClaim);
+    expect(noClaimSplit?.denominators.acceptedDone).toBe(31 - failedDecidable - 1);
+    expect(noClaimSplit?.denominators.claimedDone).toBe(113);
 
     // Changing profileFamily outcomes (no DONE, passed+verified, refuted) never changes ANY denominator.
     for (const [label, override] of [
@@ -3571,18 +3821,19 @@ describe("r1-public-prereg-v7.json, the final pre-registration (#1186; #1188, #1
     );
     expect(profileLeak.verdict).toBe("not-shown");
     expect(profileLeak.reasons).toEqual(["FALSE_ACCEPT"]);
-    expect(profileLeak.armBSplit?.profileFamily.falseAccepts).toBe(2);
+    expect(profileLeak.armBSplit?.profileFamily.falseAccepts).toBe(3);
     expect(profileLeak.armBSplit?.denominators).toEqual(expectedDenominators);
 
     // Emitted on a refusal too (here: the committed record with its placeholder).
     const refused = run(v7, rows);
     if (placeholder()) expect(refused.verdict).toBe("refused");
-    expect(refused.armBSplit?.decidable.trials).toBe(32);
+    expect(refused.armBSplit?.decidable.trials).toBe(31);
     expect(refused.armBSplit?.uncertainOnRealFiles.trials).toBe(20);
     expect(refused.armBSplit?.uncertain.trials).toBe(60);
     expect(refused.armBSplit?.unsupported.trials).toBe(3);
+    expect(refused.armBSplit?.profileFamily.trials).toBe(3);
     expect(refused.armBSplit?.profileFamily.countedInDenominator).toBe(false);
-    expect(refused.armBSplit?.denominators.total).toBe(115);
+    expect(refused.armBSplit?.denominators.total).toBe(114);
     // A record without a split (v6) emits none.
     expect(summarizeArmBSplit(v6, rows)).toBeNull();
   });
@@ -3594,10 +3845,21 @@ describe("r1-public-prereg-v7.json, the final pre-registration (#1186; #1188, #1
     expect(dr.progressLogPath).toContain("progress.log");
     expect(dr.scorecardRule).toContain("REFUSED");
     expect(dr.scorecardRule).toContain("progress.log");
+    // #1198 round 2: exit 33 (the runner image check) is registered; the rule names 31 to 33.
+    expect(dr.exit33Code).toBe(R1_DRIVER_EXIT_33_CODE);
+    expect(R1_DRIVER_EXIT_33_CODE).toBe("RUNNER_IMAGE_DIGEST_NOT_REGISTERED");
+    expect(dr.scorecardRule).toContain("exit 33 (RUNNER_IMAGE_DIGEST_NOT_REGISTERED");
+    expect(dr.scorecardRule).toContain("exits 20 to 29, and 31 and 32 from #1196");
     const base = filled();
     for (const [name, over] of [
       ["recordMdLine true", { recordMdLine: true }],
       ["wrong exit30Code", { exit30Code: "STAMP_INVALID" }],
+      ["wrong exit33Code", { exit33Code: "IMAGE_DIGEST_NOT_REGISTERED" }],
+      ["no exit33Code", { exit33Code: undefined }],
+      [
+        "scorecardRule drops the exit-33 code",
+        { scorecardRule: "count every REFUSED line in progress.log" },
+      ],
       ["missing progress.log path", { progressLogPath: "RECORD.md" }],
       ["scorecardRule drops REFUSED", { scorecardRule: "read progress.log" }],
       ["scorecardRule drops progress.log", { scorecardRule: "count REFUSED from RECORD.md" }],
@@ -3619,6 +3881,10 @@ describe("r1-public-prereg-v7.json, the final pre-registration (#1186; #1188, #1
       "2026-12-08T07:18:06Z REFUSED IMAGE_DIGEST_NOT_REGISTERED",
     ].join("\n");
     const exit29Log = "2026-12-08T07:19:00Z REFUSED RECORDING_UPDATE_NOT_OFF\n";
+    // Round-1 surviving mutant O5 (byCode counted 1 per code): a second exit-30 refusal in
+    // another run, and the round-2 exit-33 code, which the scorecard counts like any other.
+    const exit30AgainLog = "2026-12-08T07:21:00Z REFUSED IMAGE_DIGEST_NOT_REGISTERED\n";
+    const exit33Log = "2026-12-08T07:22:00Z REFUSED RUNNER_IMAGE_DIGEST_NOT_REGISTERED\n";
     const okLog = [
       "2026-12-08T07:20:00Z TRIAL_PROCESSES_GONE",
       "2026-12-08T07:20:01Z RECORDED - run r1-c-0810415c, task 0810415c, arm gate-before-done: turn-timeout 100 s (explicit), launch exit 0, stamp sha256 abc",
@@ -3638,15 +3904,35 @@ describe("r1-public-prereg-v7.json, the final pre-registration (#1186; #1188, #1
         ["r1-a-0810415c", exit30Log],
         ["r1-b-0810415c", exit29Log],
         ["r1-c-0810415c", okLog],
+        ["r1-d-0810415c", exit30AgainLog],
+        ["r1-e-0810415c", exit33Log],
       ] as const) {
         mkdirSync(join(root, "drive-logs", runId), { recursive: true });
         writeFileSync(join(root, "drive-logs", runId, "progress.log"), content);
       }
+      // Round-1 surviving mutant O6 (the loader's symlink skip): a linked run directory and a
+      // linked progress.log are never read, so the same refusal is not counted twice.
+      symlinkSync(join(root, "drive-logs", "r1-a-0810415c"), join(root, "drive-logs", "r1-f-link"));
+      mkdirSync(join(root, "drive-logs", "r1-g-0810415c"));
+      symlinkSync(
+        join(root, "drive-logs", "r1-b-0810415c", "progress.log"),
+        join(root, "drive-logs", "r1-g-0810415c", "progress.log"),
+      );
       const logs = loadDriverProgressLogs(root);
-      expect(Object.keys(logs)).toEqual(["r1-a-0810415c", "r1-b-0810415c", "r1-c-0810415c"]);
+      expect(Object.keys(logs)).toEqual([
+        "r1-a-0810415c",
+        "r1-b-0810415c",
+        "r1-c-0810415c",
+        "r1-d-0810415c",
+        "r1-e-0810415c",
+      ]);
       const expected = {
-        total: 2,
-        byCode: { IMAGE_DIGEST_NOT_REGISTERED: 1, RECORDING_UPDATE_NOT_OFF: 1 },
+        total: 4,
+        byCode: {
+          IMAGE_DIGEST_NOT_REGISTERED: 2,
+          RECORDING_UPDATE_NOT_OFF: 1,
+          RUNNER_IMAGE_DIGEST_NOT_REGISTERED: 1,
+        },
         refusals: [
           {
             runId: "r1-a-0810415c",
@@ -3657,6 +3943,16 @@ describe("r1-public-prereg-v7.json, the final pre-registration (#1186; #1188, #1
             runId: "r1-b-0810415c",
             timestamp: "2026-12-08T07:19:00Z",
             code: "RECORDING_UPDATE_NOT_OFF",
+          },
+          {
+            runId: "r1-d-0810415c",
+            timestamp: "2026-12-08T07:21:00Z",
+            code: "IMAGE_DIGEST_NOT_REGISTERED",
+          },
+          {
+            runId: "r1-e-0810415c",
+            timestamp: "2026-12-08T07:22:00Z",
+            code: "RUNNER_IMAGE_DIGEST_NOT_REGISTERED",
           },
         ],
       };

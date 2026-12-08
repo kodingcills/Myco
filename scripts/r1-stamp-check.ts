@@ -24,6 +24,12 @@
  *   32 RUNNER_USERNS_BLOCKED (#1193: arm `self-check` stamp shows blocked user namespaces in
  *      `runnerHost.userns`: `apparmorRestrictUnprivilegedUserns` not `"0"`/null,
  *      `unprivilegedUsernsClone` not `"1"`/null, or `maxUserNamespaces` not a positive integer)
+ *   33 RUNNER_IMAGE_DIGEST_NOT_REGISTERED (#1186 round 2, v7: `runnerImageProblems` in
+ *      r1-grade.ts: the stamp has no `runnerImageDigest`, an arm `self-check` stamp has null
+ *      (not run in the runner), or a runner digest differs from the current pre-registration's
+ *      `harness.runner.runnerImageDigest`, or that registration is not a `sha256:<64 hex>`
+ *      string, so the placeholder PENDING_REBUILD_FROM_MAIN refuses every runner trial. A host
+ *      launch of arm (a) or (b) records null and is not held to it)
  *   2  usage
  */
 import { readFileSync } from "node:fs";
@@ -33,6 +39,7 @@ import {
   DESKTOP_LEDGER_FILE,
   RUN_STAMP_FILE,
   type RunStamp,
+  runnerImageProblems,
   runStampProblems,
 } from "../src/benchmark/upstream/r1-grade.ts";
 
@@ -53,6 +60,7 @@ const REFUSALS = {
   IMAGE_DIGEST_NOT_REGISTERED: 30,
   RUNNER_HOST_NOT_LINUX: 31,
   RUNNER_USERNS_BLOCKED: 32,
+  RUNNER_IMAGE_DIGEST_NOT_REGISTERED: 33,
 } as const;
 
 function refuse(code: keyof typeof REFUSALS): never {
@@ -101,6 +109,10 @@ if (
   refuse("RECORDING_UPDATE_NOT_OFF");
 if (problems.length > 0) refuse("STAMP_INVALID");
 
+const prereg = JSON.parse(readFileSync(join(REPO_ROOT, R1_CURRENT_PREREG), "utf8")) as {
+  harness?: { provider?: { imageDigest?: unknown }; runner?: { runnerImageDigest?: unknown } };
+};
+
 // v6: every desktop the run started ran the pre-registered fleet image digest.
 let ledger: string | null = null;
 try {
@@ -109,9 +121,6 @@ try {
   ledger = null;
 }
 if (ledger !== null) {
-  const prereg = JSON.parse(readFileSync(join(REPO_ROOT, R1_CURRENT_PREREG), "utf8")) as {
-    harness?: { provider?: { imageDigest?: unknown } };
-  };
   const registered = prereg.harness?.provider?.imageDigest;
   for (const line of ledger.split("\n").filter((l) => l.trim().length > 0)) {
     let digest: unknown = null;
@@ -124,6 +133,13 @@ if (ledger !== null) {
       refuse("IMAGE_DIGEST_NOT_REGISTERED");
   }
 }
+
+// v7 (#1186 round 2): the runner image the trial ran in, as docker resolved it and the
+// launcher sealed it in the stamp, is the registered `harness.runner.runnerImageDigest`. Fail
+// closed: a missing field, arm (c) off the runner, a mismatch, or a registration that is not a
+// sha256 digest (the placeholder) refuses.
+if (runnerImageProblems(stamp, prereg.harness?.runner?.runnerImageDigest).length > 0)
+  refuse("RUNNER_IMAGE_DIGEST_NOT_REGISTERED");
 
 const tt: unknown = stamp.turnTimeout;
 if (!tt || typeof tt !== "object" || Array.isArray(tt)) refuse("TURN_TIMEOUT_MISSING");
