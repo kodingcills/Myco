@@ -765,6 +765,19 @@ async function runInWindow(...args: Parameters<typeof runWithRunner>) {
   }
 }
 
+/**
+ * runInWindow for a MUTANT case (#1189 N1): retried until the action lands in the window, at most
+ * 3 times in all. Unlike runInWindow, a missed attempt is not held to "no survivor": under a
+ * mutant the trial may escape either way. The last attempt is returned whatever its window, and
+ * every caller still asserts the window and the mutant's effect on it, so a mutant that stops
+ * showing, or a case that never lands, still fails.
+ */
+async function mutantInWindow(...args: Parameters<typeof runWithRunner>) {
+  let r = await runWithRunner(...args);
+  for (let attempt = 2; !r.inWindow && attempt <= 3; attempt++) r = await runWithRunner(...args);
+  return r;
+}
+
 const registerOf = (f: Fixture) => join(f.results, "drive-logs", RUN_ID, "trial-groups");
 
 /** A child that records the first signal it receives (by name) and exits 0. */
@@ -1537,7 +1550,7 @@ describe("r1-evidence-drive.sh mutants", SLOW, () => {
       ],
     ]);
     expect(escaped(await runWithRunner("orphan", null, grace1, DRIVER, procs))).toBe(true);
-    const r = await runWithRunner("ignore", killLauncher, grace1, DRIVER, procs);
+    const r = await mutantInWindow("ignore", killLauncher, grace1, DRIVER, procs);
     expect(r.inWindow).toBe(true);
     expect(escaped(r)).toBe(true);
   });
@@ -1546,10 +1559,10 @@ describe("r1-evidence-drive.sh mutants", SLOW, () => {
     const procs = procsMutant("no-registry", [
       ["    registry = register - retired - {driver_pgid, 0, 1}\n", "    registry = set()\n"],
     ]);
-    const killed = await runWithRunner("ignore", killLauncher, grace1, DRIVER, procs);
+    const killed = await mutantInWindow("ignore", killLauncher, grace1, DRIVER, procs);
     expect(killed.inWindow).toBe(true);
     expect(escaped(killed)).toBe(true);
-    const hup = await runWithRunner(
+    const hup = await mutantInWindow(
       "slow",
       { group: "SIGHUP", afterMs: 100 },
       { MYCO_R1_DRIVE_KILL_GRACE_S: "10" },
@@ -1566,7 +1579,7 @@ describe("r1-evidence-drive.sh mutants", SLOW, () => {
       'MYCO_R1_TRIAL_GROUPS=$groups node "$myco/scripts/r1-runner-bound.mjs"',
       'node "$myco/scripts/r1-runner-bound.mjs"',
     );
-    const r = await runWithRunner("ignore", killLauncher, grace1, m);
+    const r = await mutantInWindow("ignore", killLauncher, grace1, m);
     expect(r.inWindow).toBe(true);
     expect(escaped(r)).toBe(true);
   });
@@ -1592,7 +1605,7 @@ describe("r1-evidence-drive.sh mutants", SLOW, () => {
 
   it("signals. bounds that forward SIGHUP unchanged fail the session SIGHUP case", async () => {
     const bound = boundMutant("sighup-unchanged", 'SIGHUP: "SIGTERM"', 'SIGHUP: "SIGHUP"');
-    const r = await runWithRunner(
+    const r = await mutantInWindow(
       "session",
       { group: "SIGHUP", afterMs: 100 },
       sessionGrace,
@@ -1614,7 +1627,8 @@ describe("r1-evidence-drive.sh mutants", SLOW, () => {
 
   it("signals. a driver without the SIGQUIT trap fails the session SIGQUIT case", async () => {
     const m = mutant("no-quit-trap", "trap 'terminate 131' QUIT\n", "");
-    const r = await runWithRunner("session", { group: "SIGQUIT", afterMs: 100 }, sessionGrace, m);
+    const r = await mutantInWindow("session", { group: "SIGQUIT", afterMs: 100 }, sessionGrace, m);
+    expect(r.inWindow).toBe(true);
     expect(r.code !== 131 || escaped(r)).toBe(true);
   });
 
@@ -1637,7 +1651,7 @@ describe("r1-evidence-drive.sh mutants", SLOW, () => {
 
   it("docker. a docker cp started without registering its group fails the docker SIGHUP case", async () => {
     const dir = providerMutant("    if os.environ.get(TRIAL_GROUPS_ENV):\n", "    if False:\n");
-    const r = await runWithRunner(
+    const r = await mutantInWindow(
       "docker",
       { group: "SIGHUP", afterMs: 100 },
       { MYCO_R1_DRIVE_KILL_GRACE_S: "10", STUB_FLEET_DIR: dir },
