@@ -9,6 +9,7 @@
  */
 import { type ChildProcess, spawn, spawnSync } from "node:child_process";
 import {
+  cpSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -21,6 +22,7 @@ import {
 import { tmpdir } from "node:os";
 import { delimiter, dirname, join, resolve } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
+import { R1_CURRENT_PREREG, readDriverRefusals } from "../../src/benchmark/upstream/prereg.ts";
 import {
   RUN_STAMP_SCHEMA,
   resultTxtPath,
@@ -38,6 +40,9 @@ const REAL_TSX = join(ROOT, "node_modules/.bin/tsx");
 const FLEET_IMAGE = `127.0.0.1:5000/myco-r1-fleet@sha256:${"b".repeat(64)}`;
 const RUNNER_IMAGE =
   "127.0.0.1:55097/myco-r1-runner@sha256:8ee5798395b5f1c79f320c4ef630878058216f6d3683f3c39943ad2afeeb0716";
+/** The runner digest docker resolves for RUNNER_IMAGE by default (the stub's RepoDigests). */
+const RUNNER_DIGEST = RUNNER_IMAGE.slice(RUNNER_IMAGE.indexOf("@") + 1);
+const OTHER_RUNNER_DIGEST = `sha256:${"9".repeat(64)}`;
 const CLAUDE_CONFIG_DIR = "/var/lib/myco/claude-config";
 const TASK = "ef9d12bd";
 const PREFIX = "r1l-test";
@@ -85,6 +90,8 @@ function stampFields(over: Fields = {}): Fields {
     turnTimeout: { seconds: 100, source: "explicit" },
     recordingUpdate: "off",
     runnerHost: LINUX_HOST,
+    // #1198 round 2: the runner image docker resolved, sealed by the launcher.
+    runnerImageDigest: RUNNER_DIGEST,
     ...over,
   };
   for (const [k, v] of Object.entries(body)) if (v === undefined) delete body[k];
@@ -200,6 +207,19 @@ const STUB_DOCKER = `#!/bin/bash
 set -u
 echo "$*" >> "$STUB_DIR/docker-ops"
 sub=\${1:-}
+if [ "$sub" = image ]; then
+  # #1198 round 2: the driver's runner digest resolution, \`docker image inspect --format
+  # '{{json .RepoDigests}}' REF\`. Answers $STUB_DIR/repo-digests if present, else the requested
+  # reference itself; $STUB_DIR/image-inspect-fail makes it fail like an image docker lacks.
+  echo "$*" >> "$STUB_DIR/image-inspect-calls"
+  if [ "\${2:-}" != inspect ]; then echo "stub docker: unexpected: $*" >&2; exit 1; fi
+  if [ -f "$STUB_DIR/image-inspect-fail" ]; then
+    echo "Error: No such image: \${@: -1}" >&2
+    exit 1
+  fi
+  if [ -f "$STUB_DIR/repo-digests" ]; then cat "$STUB_DIR/repo-digests"; else printf '["%s"]\\n' "\${@: -1}"; fi
+  exit 0
+fi
 if [ "$sub" = container ]; then
   shift
   sub=\${1:-}
@@ -398,6 +418,10 @@ interface FixtureOptions {
   wrapper?: string;
   procs?: string;
   stampCheck?: string;
+  /** v7's runner digest for the stamp check; null: the real committed v7 (its registered digest). */
+  registeredRunnerDigest?: string | null;
+  /** What the stub's `docker image inspect` prints for RepoDigests (default: the requested ref). */
+  repoDigests?: string;
   resultsOverride?: string;
   startDaemon?: boolean;
 }
@@ -442,8 +466,27 @@ function fixture(opts: FixtureOptions = {}): Fixture {
   else symlinkSync(DRIVER, join(myco, "scripts/r1-evidence-drive.sh"));
   if (opts.wrapper) writeFileSync(join(myco, "scripts/r1-runner-docker.sh"), opts.wrapper);
   else symlinkSync(WRAPPER, join(myco, "scripts/r1-runner-docker.sh"));
-  if (opts.stampCheck) writeFileSync(join(myco, "scripts/r1-stamp-check.ts"), opts.stampCheck);
-  else symlinkSync(STAMP_CHECK, join(myco, "scripts/r1-stamp-check.ts"));
+  if (opts.registeredRunnerDigest === null)
+    // The real stamp check against the committed v7 (its registered runner digest).
+    symlinkSync(STAMP_CHECK, join(myco, "scripts/r1-stamp-check.ts"));
+  else {
+    // #1198 round 2: the real stamp check's bytes (or a mutant's), copied so its repository root
+    // is this fixture checkout (src linked to the real one), against a copy of v7 whose runner
+    // digest is filled with `registeredRunnerDigest` (default RUNNER_DIGEST), as the
+    // coordinator will fill it.
+    writeFileSync(
+      join(myco, "scripts/r1-stamp-check.ts"),
+      opts.stampCheck ?? readFileSync(STAMP_CHECK),
+    );
+    symlinkSync(join(ROOT, "src"), join(myco, "src"));
+    const prereg = JSON.parse(readFileSync(join(ROOT, R1_CURRENT_PREREG), "utf8")) as {
+      harness: { runner: { runnerImageDigest: unknown } };
+    };
+    prereg.harness.runner.runnerImageDigest = opts.registeredRunnerDigest ?? RUNNER_DIGEST;
+    mkdirSync(dirname(join(myco, R1_CURRENT_PREREG)), { recursive: true });
+    writeFileSync(join(myco, R1_CURRENT_PREREG), JSON.stringify(prereg));
+  }
+  if (opts.repoDigests !== undefined) writeFileSync(join(stub, "repo-digests"), opts.repoDigests);
   writeFileSync(join(myco, "scripts/r1-launch.ts"), "// stub: never run\n");
   exe(join(myco, "node_modules/.bin/tsx"), STUB_TSX);
   writeFileSync(join(stub, "container_worker.py"), CONTAINER_WORKER_PY);
@@ -698,6 +741,8 @@ function expectedDockerRunArgv(f: Fixture, arm: string, gate = ""): string[] {
     "100",
     "--image",
     FLEET_IMAGE,
+    "--runner-image-digest",
+    RUNNER_DIGEST,
     ...(gate ? ["--gate-cmd", gate] : []),
   ];
 }
@@ -1564,14 +1609,14 @@ describe("#1193: arm (c) runnerHost refusals and arms (a)/(b) unaffected", SLOW,
         gate,
         runnerImage: null,
         claudeConfigDir: null,
-        stamp: stampJson({ arm, runnerHost: DARWIN_HOST }),
+        stamp: stampJson({ arm, runnerHost: DARWIN_HOST, runnerImageDigest: null }),
       });
       const r = drive(f);
       expect(r.status, r.stderr).toBe(0);
       expect(dockerRunCalls(f)).toHaveLength(0);
       expect(hostCalls(f)).toHaveLength(1);
       expect(record(f)).toBe(
-        `- run ${RUN_ID}, task ${TASK}, arm ${arm}: turn-timeout 100 s (explicit), launch exit 0, stamp sha256 ${shaOf({ arm, runnerHost: DARWIN_HOST })}\n`,
+        `- run ${RUN_ID}, task ${TASK}, arm ${arm}: turn-timeout 100 s (explicit), launch exit 0, stamp sha256 ${shaOf({ arm, runnerHost: DARWIN_HOST, runnerImageDigest: null })}\n`,
       );
       expect(lockFree(f.lock)).toBe(true);
     },
@@ -1588,6 +1633,486 @@ describe("#1193: arm (c) runnerHost refusals and arms (a)/(b) unaffected", SLOW,
     expect(dockerRunCalls(f)).toEqual([expectedDockerRunArgv(f, arm, gate)]);
     expect(record(f)).not.toBeNull();
     expect(lockFree(f.lock)).toBe(true);
+  });
+});
+
+const RUNNER_REPO = RUNNER_IMAGE.slice(0, RUNNER_IMAGE.indexOf("@"));
+
+/** The stamp check's runner-image condition, as the named mutants find it. */
+const STAMP_CHECK_RUNNER_CALL =
+  "runnerImageProblems(stamp, prereg.harness?.runner?.runnerImageDigest, { launched }).length > 0";
+
+/**
+ * #1198 round 2 (B2), shared with the named mutant: a runner trial whose stamp names a runner
+ * digest other than v7's registered one is refused with exit 33 at the stamp check, after the
+ * sweep, with a REFUSED line in progress.log and no RECORD.md line.
+ */
+function refusesRunnerDigestMismatch(stampCheck?: string): boolean {
+  const f = fixture({
+    arm: "self-check",
+    hostPlaceholders: true,
+    stamp: stampJson({ arm: "self-check", runnerImageDigest: OTHER_RUNNER_DIGEST }),
+    stampCheck,
+  });
+  const r = drive(f);
+  const progressPath = join(f.results, "drive-logs", RUN_ID, "progress.log");
+  const progress = existsSync(progressPath) ? readFileSync(progressPath, "utf8") : "";
+  const gone = progress.indexOf("TRIAL_PROCESSES_GONE");
+  const refusedAt = progress.indexOf("REFUSED RUNNER_IMAGE_DIGEST_NOT_REGISTERED");
+  return (
+    r.status === 33 &&
+    r.stderr.includes("REFUSED: RUNNER_IMAGE_DIGEST_NOT_REGISTERED") &&
+    record(f) === null &&
+    gone > -1 &&
+    refusedAt > gone &&
+    !progress.slice(refusedAt).includes("RECORDED") &&
+    lockFree(f.lock)
+  );
+}
+
+/**
+ * #1198 round 2 (B2), shared with the named mutant: the digest the driver hands the launcher is
+ * the one docker resolved (RepoDigests for the requested repository), not the requested string.
+ */
+function passesResolvedDigest(driver = DRIVER): boolean {
+  const f = fixture({
+    arm: "self-check",
+    hostPlaceholders: true,
+    repoDigests: `["other/repo@${RUNNER_DIGEST}","${RUNNER_REPO}@${OTHER_RUNNER_DIGEST}"]\n`,
+    registeredRunnerDigest: OTHER_RUNNER_DIGEST,
+    stamp: stampJson({ arm: "self-check", runnerImageDigest: OTHER_RUNNER_DIGEST }),
+  });
+  const r = drive(f, driver);
+  const argv = dockerRunCalls(f)[0] ?? [];
+  const at = argv.indexOf("--runner-image-digest");
+  return r.status === 0 && at > -1 && argv[at + 1] === OTHER_RUNNER_DIGEST;
+}
+
+// #1198 round 2 (B2): the runner image digest is resolved, sealed in the stamp, and held to v7.
+describe("#1198 round 2 (B2): the runner image digest", SLOW, () => {
+  it("a matching digest passes: docker's resolved digest goes to the launcher and the trial is recorded", () => {
+    const f = fixture({ arm: "self-check", hostPlaceholders: true });
+    const r = drive(f);
+    expect(r.status, r.stderr).toBe(0);
+    expect(dockerRunCalls(f)).toEqual([expectedDockerRunArgv(f, "self-check")]);
+    expect(readFileSync(join(f.stub, "image-inspect-calls"), "utf8")).toBe(
+      `image inspect --format {{json .RepoDigests}} ${RUNNER_IMAGE}\n`,
+    );
+    const progress = readFileSync(join(f.results, "drive-logs", RUN_ID, "progress.log"), "utf8");
+    expect(progress).toContain(
+      `RUNNER_IMAGE_RESOLVED requested ${RUNNER_DIGEST} resolved ${RUNNER_DIGEST}`,
+    );
+    expect(record(f)).not.toBeNull();
+    expect(readDriverRefusals(f.results)).toEqual({ total: 0, byCode: {}, refusals: [] });
+  });
+
+  it("a mismatch refuses with exit 33 after the sweep: REFUSED in progress.log, no RECORD.md line, counted by the scorecard", () => {
+    expect(refusesRunnerDigestMismatch()).toBe(true);
+    const f = fixture({
+      arm: "gate-before-done",
+      hostPlaceholders: true,
+      stamp: stampJson({ arm: "gate-before-done", runnerImageDigest: OTHER_RUNNER_DIGEST }),
+    });
+    expect(drive(f).status).toBe(33);
+    expect(record(f)).toBeNull();
+    expect(readDriverRefusals(f.results)).toEqual({
+      total: 1,
+      byCode: { RUNNER_IMAGE_DIGEST_NOT_REGISTERED: 1 },
+      refusals: [
+        expect.objectContaining({ runId: RUN_ID, code: "RUNNER_IMAGE_DIGEST_NOT_REGISTERED" }),
+      ],
+    });
+  });
+
+  it.each([
+    ["no runnerImageDigest field", { runnerImageDigest: undefined }],
+    ["arm (c) with a null runnerImageDigest (not run in the runner)", { runnerImageDigest: null }],
+    ["an array-wrapped digest", { runnerImageDigest: [RUNNER_DIGEST] }],
+    ["the repository-qualified reference", { runnerImageDigest: RUNNER_IMAGE }],
+  ])("refuses %s with exit 33 and no RECORD.md line", (_label, over) => {
+    const f = fixture({
+      arm: "self-check",
+      hostPlaceholders: true,
+      stamp: stampJson({ arm: "self-check", ...over }),
+    });
+    const r = drive(f);
+    expect(r.status, r.stderr).toBe(33);
+    expect(r.stderr).toContain("REFUSED: RUNNER_IMAGE_DIGEST_NOT_REGISTERED");
+    expect(record(f)).toBeNull();
+    expect(lockFree(f.lock)).toBe(true);
+  });
+
+  it("a copy of v7 carrying the placeholder refuses every runner trial (exit 33), even with the requested digest in the stamp", () => {
+    // #1198 final data commit: the committed v7 now holds the filled digest, so the placeholder
+    // is covered on a fixture copy of v7 that carries it.
+    for (const arm of ["self-check", "no-gate", "gate-before-done"]) {
+      const f = fixture({
+        arm,
+        hostPlaceholders: true,
+        registeredRunnerDigest: "PENDING_REBUILD_FROM_MAIN",
+      });
+      const r = drive(f);
+      expect(r.status, `${arm}: ${r.stderr}`).toBe(33);
+      expect(r.stderr).toContain("REFUSED: RUNNER_IMAGE_DIGEST_NOT_REGISTERED");
+      expect(record(f)).toBeNull();
+      expect(lockFree(f.lock)).toBe(true);
+    }
+    // The committed v7 registers its own digest, so a runner trial of this fixture's image (any
+    // other digest) is refused against it too.
+    const committed = JSON.parse(readFileSync(join(ROOT, R1_CURRENT_PREREG), "utf8")) as {
+      harness: { runner: { runnerImageDigest: unknown } };
+    };
+    expect(committed.harness.runner.runnerImageDigest).not.toBe(RUNNER_DIGEST);
+    const f = fixture({ arm: "self-check", hostPlaceholders: true, registeredRunnerDigest: null });
+    const r = drive(f);
+    expect(r.status, r.stderr).toBe(33);
+    expect(r.stderr).toContain("REFUSED: RUNNER_IMAGE_DIGEST_NOT_REGISTERED");
+    expect(record(f)).toBeNull();
+  });
+
+  it("records the digest docker resolved for the requested repository, not the requested string", () => {
+    expect(passesResolvedDigest()).toBe(true);
+  });
+
+  it.each([
+    ["docker cannot inspect the image", undefined, true],
+    [
+      "RepoDigests lists no entry for the requested repository",
+      `["other/repo@${RUNNER_DIGEST}"]\n`,
+      false,
+    ],
+    [
+      "RepoDigests lists two other digests for the requested repository",
+      `["${RUNNER_REPO}@${OTHER_RUNNER_DIGEST}","${RUNNER_REPO}@sha256:${"8".repeat(64)}"]\n`,
+      false,
+    ],
+    ["RepoDigests is empty", "[]\n", false],
+  ])(
+    "refuses before the launch when %s (RUNNER_IMAGE_NOT_RESOLVED, exit 2)",
+    (_label, repoDigests, fail) => {
+      const f = fixture({ arm: "self-check", hostPlaceholders: true, repoDigests });
+      if (fail) writeFileSync(join(f.stub, "image-inspect-fail"), "");
+      const r = drive(f);
+      expect(r.status, r.stderr).toBe(2);
+      expect(r.stderr).toContain("REFUSED: RUNNER_IMAGE_NOT_RESOLVED");
+      expect(dockerRunCalls(f)).toHaveLength(0);
+      expect(record(f)).toBeNull();
+      expect(lockFree(f.lock)).toBe(true);
+    },
+  );
+
+  it("a host launch of arms (a) and (b) runs no image inspect and records null", () => {
+    const f = fixture({
+      arm: "no-gate",
+      runnerImage: null,
+      claudeConfigDir: null,
+      stamp: stampJson({ arm: "no-gate", runnerHost: DARWIN_HOST, runnerImageDigest: null }),
+    });
+    expect(drive(f).status).toBe(0);
+    expect(existsSync(join(f.stub, "image-inspect-calls"))).toBe(false);
+    expect(hostCalls(f)[0]).not.toContain("--runner-image-digest");
+  });
+
+  it("mutant: the stamp check ignoring the runner digest fails the mismatch refusal test", () => {
+    const check = readFileSync(STAMP_CHECK, "utf8");
+    expect(check).toContain(STAMP_CHECK_RUNNER_CALL);
+    expect(refusesRunnerDigestMismatch(check.replace(STAMP_CHECK_RUNNER_CALL, "false"))).toBe(
+      false,
+    );
+  });
+
+  it("mutant: the requested digest used instead of the resolved one fails the resolved-digest test", () => {
+    const source = readFileSync(DRIVER, "utf8");
+    const from = 'launch_args+=(--runner-image-digest "$runner_digest")';
+    expect(source).toContain(from);
+    const mutated = source.replace(
+      from,
+      'launch_args+=(--runner-image-digest "$requested_digest")',
+    );
+    const path = join(scratchDir("myco-r1-mutant-"), "r1-evidence-drive.sh");
+    writeFileSync(path, mutated);
+    expect(passesResolvedDigest(path)).toBe(false);
+  });
+});
+
+/**
+ * #1198 round 3 (B3): the driver ran the trial and the stamp check refused it with exit 33:
+ * a REFUSED line after TRIAL_PROCESSES_GONE in progress.log, no RECORD.md line, the lock free.
+ */
+function refusedWith33(f: Fixture, r: ReturnType<typeof drive>): boolean {
+  const progressPath = join(f.results, "drive-logs", RUN_ID, "progress.log");
+  const progress = existsSync(progressPath) ? readFileSync(progressPath, "utf8") : "";
+  const gone = progress.indexOf("TRIAL_PROCESSES_GONE");
+  const refusedAt = progress.indexOf("REFUSED RUNNER_IMAGE_DIGEST_NOT_REGISTERED");
+  return (
+    r.status === 33 &&
+    r.stderr.includes("REFUSED: RUNNER_IMAGE_DIGEST_NOT_REGISTERED") &&
+    record(f) === null &&
+    gone > -1 &&
+    refusedAt > gone &&
+    !progress.slice(refusedAt).includes("RECORDED") &&
+    lockFree(f.lock)
+  );
+}
+
+/**
+ * #1198 round 3 (B3), shared with the named mutant: a runner-mode trial whose stamp is
+ * internally consistent as a host launch (null, runnerHost.container false, arm (a)), but the
+ * driver launched it in the runner. Only the driver's own result catches it.
+ */
+function refusesRunnerTrialStampedAsHost(stampCheck?: string): boolean {
+  const f = fixture({
+    arm: "no-gate",
+    hostPlaceholders: true,
+    stamp: stampJson({ arm: "no-gate", runnerHost: DARWIN_HOST, runnerImageDigest: null }),
+    stampCheck,
+  });
+  const r = drive(f);
+  return dockerRunCalls(f).length === 1 && refusedWith33(f, r);
+}
+
+/**
+ * #1198 round 3 (B3), shared with the named mutant: a host-mode trial (no runner image) whose
+ * stamp records null with runnerHost.container true. The driver's result (`host`) agrees with
+ * null, so only the stamp's own launch binding catches it.
+ */
+function refusesHostTrialStampedInContainer(stampCheck?: string): boolean {
+  const f = fixture({
+    arm: "gate-before-done",
+    runnerImage: null,
+    claudeConfigDir: null,
+    stamp: stampJson({ arm: "gate-before-done", runnerImageDigest: null }),
+    stampCheck,
+  });
+  const r = drive(f);
+  return dockerRunCalls(f).length === 0 && hostCalls(f).length === 1 && refusedWith33(f, r);
+}
+
+const ENTRYPOINT = join(ROOT, "src/benchmark/upstream/runner/entrypoint.sh");
+
+/** The launch arguments the driver passes, without the digest flag. */
+const LAUNCH_ARGS = [
+  "--results-root",
+  "/var/lib/myco/results",
+  "--run-prefix",
+  PREFIX,
+  "--task",
+  TASK,
+  "--arm",
+  "no-gate",
+  "--provider",
+  "myco-fleet",
+  "--model",
+  "claude-sonnet-5-5",
+];
+
+/**
+ * #1198 round 3 (B3), shared with the named mutant: the runner image's `launch` entrypoint and
+ * `r1-runner-docker.sh … launch` refuse to start without exactly one well-formed
+ * `--runner-image-digest`, and get past the check with one.
+ */
+function entrypointsRequireDigestFlag(entrypoint = ENTRYPOINT, wrapper = WRAPPER): boolean {
+  const bad: string[][] = [
+    [],
+    ["--runner-image-digest"],
+    ["--runner-image-digest", ""],
+    ["--runner-image-digest", RUNNER_IMAGE],
+    ["--runner-image-digest", `sha256:${"A".repeat(64)}`],
+    ["--runner-image-digest", "PENDING_REBUILD_FROM_MAIN"],
+    ["--runner-image-digest", RUNNER_DIGEST, "--runner-image-digest", RUNNER_DIGEST],
+  ];
+  const results = scratchDir("myco-r1-entry-results-");
+  const config = scratchDir("myco-r1-entry-config-");
+  const env = { PATH: "/usr/bin:/bin", MYCO_R1_DOCKER_DRY_RUN: "1" };
+  const viaEntry = (extra: string[]) =>
+    spawnSync("bash", [entrypoint, "launch", ...LAUNCH_ARGS, ...extra], {
+      encoding: "utf8",
+      env,
+    });
+  const viaWrapper = (extra: string[]) =>
+    spawnSync(
+      "bash",
+      [wrapper, RUNNER_IMAGE, results, config, "launch", ...LAUNCH_ARGS, ...extra],
+      {
+        encoding: "utf8",
+        env,
+      },
+    );
+  const refused = (r: ReturnType<typeof spawnSync>) =>
+    r.status === 2 && String(r.stderr).includes("REFUSED: RUNNER_IMAGE_DIGEST_REQUIRED");
+  for (const extra of bad)
+    if (!refused(viaEntry(extra)) || !refused(viaWrapper(extra))) return false;
+  // With the flag the check passes: the wrapper prints its docker argv (dry run, exit 0); the
+  // entrypoint goes on to its checkout (absent here), never refusing for the digest.
+  const good = ["--runner-image-digest", RUNNER_DIGEST];
+  const w = viaWrapper(good);
+  const e = viaEntry(good);
+  return (
+    w.status === 0 &&
+    w.stdout.includes(`--runner-image-digest\n${RUNNER_DIGEST}\n`) &&
+    !e.stderr.includes("RUNNER_IMAGE_DIGEST_REQUIRED")
+  );
+}
+
+describe("#1198 round 3 (B3): the runner digest is bound to how the trial launched", SLOW, () => {
+  it.each([
+    ["no-gate", ""],
+    ["gate-before-done", GATE],
+  ] as const)(
+    "the verifier's reproduction: a runner-mode %s trial with a null-digest stamp (runnerHost.container true) is refused with exit 33",
+    (arm, gate) => {
+      const f = fixture({
+        arm,
+        gate,
+        hostPlaceholders: true,
+        stamp: stampJson({ arm, runnerImageDigest: null }),
+      });
+      const r = drive(f);
+      expect(dockerRunCalls(f)).toEqual([expectedDockerRunArgv(f, arm, gate)]);
+      expect(refusedWith33(f, r), r.stderr).toBe(true);
+      expect(readDriverRefusals(f.results).byCode).toEqual({
+        RUNNER_IMAGE_DIGEST_NOT_REGISTERED: 1,
+      });
+    },
+  );
+
+  it.each([
+    ["no-gate", ""],
+    ["gate-before-done", GATE],
+  ] as const)(
+    "a real host launch of %s (driver host, stamp null, runnerHost.container false) still passes and is recorded",
+    (arm, gate) => {
+      const f = fixture({
+        arm,
+        gate,
+        runnerImage: null,
+        claudeConfigDir: null,
+        stamp: stampJson({ arm, runnerHost: DARWIN_HOST, runnerImageDigest: null }),
+      });
+      const r = drive(f);
+      expect(r.status, r.stderr).toBe(0);
+      expect(dockerRunCalls(f)).toHaveLength(0);
+      expect(hostCalls(f)).toHaveLength(1);
+      expect(record(f)).not.toBeNull();
+      expect(lockFree(f.lock)).toBe(true);
+    },
+  );
+
+  it("driver-vs-stamp mismatch: a runner trial stamped as a consistent host launch is refused (the driver passed its resolved digest)", () => {
+    expect(refusesRunnerTrialStampedAsHost()).toBe(true);
+  });
+
+  it("driver-vs-stamp mismatch: a runner trial whose stamp carries another registered digest is refused", () => {
+    const f = fixture({
+      arm: "self-check",
+      hostPlaceholders: true,
+      registeredRunnerDigest: OTHER_RUNNER_DIGEST,
+      stamp: stampJson({ arm: "self-check", runnerImageDigest: OTHER_RUNNER_DIGEST }),
+    });
+    const r = drive(f);
+    const argv = dockerRunCalls(f)[0] ?? [];
+    expect(argv[argv.indexOf("--runner-image-digest") + 1]).toBe(RUNNER_DIGEST);
+    expect(refusedWith33(f, r), r.stderr).toBe(true);
+  });
+
+  it("driver-vs-stamp mismatch: a host trial whose stamp carries the registered digest from a container is refused", () => {
+    const f = fixture({
+      arm: "no-gate",
+      runnerImage: null,
+      claudeConfigDir: null,
+      stamp: stampJson({ arm: "no-gate", runnerImageDigest: RUNNER_DIGEST }),
+    });
+    const r = drive(f);
+    expect(hostCalls(f)).toHaveLength(1);
+    expect(refusedWith33(f, r), r.stderr).toBe(true);
+  });
+
+  it("contradiction: a host trial stamped null with runnerHost.container true is refused by the stamp's own launch binding", () => {
+    expect(refusesHostTrialStampedInContainer()).toBe(true);
+  });
+
+  it.each([
+    ["runnerHost missing", { runnerHost: undefined }],
+    ["runnerHost an array", { runnerHost: [DARWIN_HOST] }],
+    ["runnerHost a string", { runnerHost: "host" }],
+    ["runnerHost null", { runnerHost: null }],
+    [
+      "runnerHost.container missing",
+      {
+        runnerHost: Object.fromEntries(
+          Object.entries(DARWIN_HOST).filter(([k]) => k !== "container"),
+        ),
+      },
+    ],
+    [
+      "runnerHost.container the string false",
+      { runnerHost: { ...DARWIN_HOST, container: "false" } },
+    ],
+    ["runnerHost.container 0", { runnerHost: { ...DARWIN_HOST, container: 0 } }],
+    [
+      "container false with a digest",
+      { runnerHost: DARWIN_HOST, runnerImageDigest: RUNNER_DIGEST },
+    ],
+    ["the digest an array", { runnerHost: DARWIN_HOST, runnerImageDigest: [] }],
+    ["the digest an object", { runnerHost: DARWIN_HOST, runnerImageDigest: {} }],
+  ])("contradiction on a host launch of arm (a): %s refuses with exit 33", (_label, over) => {
+    const f = fixture({
+      arm: "no-gate",
+      runnerImage: null,
+      claudeConfigDir: null,
+      stamp: stampJson({ arm: "no-gate", runnerImageDigest: null, ...over }),
+    });
+    const r = drive(f);
+    expect(refusedWith33(f, r), r.stderr).toBe(true);
+  });
+
+  it("the runner entrypoint and r1-runner-docker.sh launch refuse to start without --runner-image-digest", () => {
+    expect(entrypointsRequireDigestFlag()).toBe(true);
+  });
+
+  it("mutant: null accepted on host arms regardless of runnerHost fails the host-in-container contradiction test", () => {
+    // The stamp check with r1-grade.ts's launch binding dropped for null (a copy of src with
+    // the mutated r1-grade.ts, so the real module is untouched).
+    const src = scratchDir("myco-r1-mutant-src-");
+    cpSync(join(ROOT, "src"), join(src, "src"), { recursive: true });
+    const grade = join(src, "src/benchmark/upstream/r1-grade.ts");
+    const from = "    if (container !== false) return no;\n";
+    const text = readFileSync(grade, "utf8");
+    expect(text).toContain(from);
+    writeFileSync(grade, text.replace(from, ""));
+    const check = readFileSync(STAMP_CHECK, "utf8")
+      .replace(
+        '"../src/benchmark/upstream/r1-grade.ts"',
+        JSON.stringify(join(src, "src/benchmark/upstream/r1-grade.ts")),
+      )
+      .replace(
+        '"../src/benchmark/upstream/prereg.ts"',
+        JSON.stringify(join(ROOT, "src/benchmark/upstream/prereg.ts")),
+      );
+    expect(refusesHostTrialStampedInContainer(check)).toBe(false);
+  });
+
+  it("mutant: the driver's result not compared fails the runner-trial-stamped-as-host test", () => {
+    const check = readFileSync(STAMP_CHECK, "utf8");
+    const from = ", { launched })";
+    expect(check).toContain(from);
+    expect(refusesRunnerTrialStampedAsHost(check.replace(from, ")"))).toBe(false);
+  });
+
+  it("mutant: the entrypoint flag optional fails the entrypoint refusal test", () => {
+    const from = 'if [ "$digest_flags" != 1 ] || [ "$prev" = --runner-image-digest ]; then';
+    const dir = scratchDir("myco-r1-entry-mutant-");
+    const mutate = (path: string, name: string) => {
+      const text = readFileSync(path, "utf8");
+      expect(text, name).toContain(from);
+      const out = join(dir, name);
+      writeFileSync(out, text.replace(from, "if false; then"));
+      return out;
+    };
+    expect(entrypointsRequireDigestFlag(mutate(ENTRYPOINT, "entrypoint.sh"), WRAPPER)).toBe(false);
+    expect(entrypointsRequireDigestFlag(ENTRYPOINT, mutate(WRAPPER, "r1-runner-docker.sh"))).toBe(
+      false,
+    );
   });
 });
 

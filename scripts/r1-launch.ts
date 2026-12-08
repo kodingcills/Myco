@@ -5,7 +5,11 @@
  *   npx tsx scripts/r1-launch.ts --osworld DIR --results-root DIR --run-prefix P --task ID
  *       --arm ARM --provider myco-fleet --model M --max-steps N --image NAME@sha256:<64 hex>
  *       --claude /ABS/PATH/claude [--turn-timeout S] [--task-timeout S] [--gate-cmd CMD]
- *       [--plumbing] [--python PATH]
+ *       [--plumbing] [--python PATH] [--runner-image-digest sha256:<64 hex>]
+ *
+ * `--runner-image-digest` (#1186 round 2): the Linux runner image docker resolved for this
+ * launch, which scripts/r1-evidence-drive.sh passes in runner mode; the launcher writes it to
+ * the stamp's `runnerImageDigest` (null without it).
  *
  * The launcher computes and writes the run stamp, writes the run's route file (bound to the run
  * directory, model and step budget) and passes it as `--myco_model_route`, writes the plumbing
@@ -77,6 +81,7 @@ const VALUE_OPTIONS = {
   "--task-timeout": "taskTimeoutS",
   "--gate-cmd": "gateCmd",
   "--python": "python",
+  "--runner-image-digest": "runnerImageDigest",
 } as const;
 type Key = (typeof VALUE_OPTIONS)[keyof typeof VALUE_OPTIONS];
 const REQUIRED: readonly Key[] = [
@@ -96,7 +101,7 @@ const USAGE =
   "usage: r1-launch.ts --osworld DIR --results-root DIR --run-prefix P --task ID --arm ARM " +
   `--provider ${MYCO_FLEET.provider} --model M --max-steps N --image NAME@sha256:<64 hex> ` +
   "--claude /ABS/PATH/claude [--turn-timeout S] [--task-timeout S] [--gate-cmd CMD] " +
-  "[--plumbing] [--python PATH]\n";
+  "[--plumbing] [--python PATH] [--runner-image-digest sha256:<64 hex>]\n";
 
 /** The launch the options name, or null on a usage error (unknown, repeated or missing option). */
 export function parseR1LaunchArgs(argv: readonly string[]): R1TrialLaunch | null {
@@ -137,6 +142,7 @@ export function parseR1LaunchArgs(argv: readonly string[]): R1TrialLaunch | null
     },
     plumbing,
     ...(v.python !== undefined ? { python: v.python } : {}),
+    ...(v.runnerImageDigest !== undefined ? { runnerImageDigest: v.runnerImageDigest } : {}),
   };
 }
 
