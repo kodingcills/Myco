@@ -9,6 +9,7 @@ trial is left.
 
   python3 -I r1-trial-procs.py scan SIGNAL ROOT DRIVER DRIVER_PGID REGISTER RETIRED [TOKEN...]
   python3 -I r1-trial-procs.py hold DRIVER_PGID REGISTER RETIRED [TOKEN...]
+  python3 -I r1-trial-procs.py docker TIMEOUT_S ARG [ARG...]
 
 The trial's identity is its register, REGISTER: a file the driver creates empty before the
 launch and names in MYCO_R1_TRIAL_GROUPS. A bound that finds that variable starts its child
@@ -45,11 +46,14 @@ member of a registered group. A SIGKILL of the runner's processes is not covered
 is re-read on every scan, so truncating or rewriting it mid-trial loses the trial's identity.
 """
 
+import math
 import os
 import signal
 import subprocess
 import sys
 import time
+
+KEEPER_DOCKER_TIMEOUT_S = 5.0
 
 
 def table():
@@ -149,23 +153,68 @@ def scan(argv):
     return 0
 
 
+def run_docker(timeout_s, args):
+    """Run `docker *args` in its own session with a hard wall timeout; kill its group on timeout."""
+    try:
+        proc = subprocess.Popen(
+            ["docker", *args],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            start_new_session=True,
+        )
+    except OSError as exc:
+        return 127, "", f"{exc}\n"
+    try:
+        out, err = proc.communicate(timeout=timeout_s)
+        return proc.returncode, out, err
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except OSError:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+        try:
+            proc.communicate(timeout=5)
+        except Exception:
+            pass
+        return 124, "", "DOCKER_TIMEOUT\n"
+
+
+def docker_cmd(argv):
+    try:
+        timeout_s = float(argv[0])
+    except ValueError:
+        return 2
+    if not math.isfinite(timeout_s) or timeout_s <= 0 or len(argv) < 2:
+        return 2
+    rc, out, err = run_docker(timeout_s, argv[1:])
+    if out:
+        sys.stdout.write(out)
+    if err:
+        sys.stderr.write(err)
+    return rc
+
+
 def container_absent(name):
-    """True when no named runner container is tracked, or docker confirms it is gone."""
+    """True when no named runner container is tracked, or docker confirms it is gone.
+
+    A timeout (124), start failure (127), running/stopped state (0) or any docker error other
+    than an explicit 'No such object' / 'No such container' returns False so the keeper keeps
+    holding the lock and retries.
+    """
     if not name:
         return True
-    try:
-        r = subprocess.run(
-            ["docker", "inspect", "-f", "{{.State.Running}}", name],
-            capture_output=True,
-            text=True,
-            timeout=30,
-        )
-    except (OSError, subprocess.SubprocessError):
+    rc, out, err = run_docker(
+        KEEPER_DOCKER_TIMEOUT_S,
+        ["container", "inspect", "-f", "{{.State.Running}}", name],
+    )
+    if rc in (0, 124, 127):
         return False
-    if r.returncode == 0:
-        return False
-    out = r.stdout + r.stderr
-    return "No such object" in out or "No such container" in out
+    combined = out + err
+    return "No such object" in combined or "No such container" in combined
 
 
 def hold(argv):
@@ -195,9 +244,12 @@ if __name__ == "__main__":
         sys.exit(scan(rest))
     if command == "hold" and len(rest) >= 3:
         sys.exit(hold(rest))
+    if command == "docker" and len(rest) >= 2:
+        sys.exit(docker_cmd(rest))
     print(
         "Usage: r1-trial-procs.py scan SIGNAL ROOT DRIVER DRIVER_PGID REGISTER RETIRED [TOKEN...]"
-        " | hold DRIVER_PGID REGISTER RETIRED [TOKEN...]",
+        " | hold DRIVER_PGID REGISTER RETIRED [TOKEN...]"
+        " | docker TIMEOUT_S ARG [ARG...]",
         file=sys.stderr,
     )
     sys.exit(2)

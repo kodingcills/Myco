@@ -45,9 +45,18 @@
 #   other reason after the launch, every process so enumerated is sent SIGTERM (and the named
 #   runner container, if running, is sent docker kill --signal=TERM), then SIGKILL with its group
 #   (and docker kill / docker rm -f on the container) after a 60 s grace, and the lock is
-#   released only after a fresh enumeration finds no trial process and docker inspect confirms
-#   the runner container is absent. If one survives SIGKILL (or docker cannot confirm removal), a
-#   keeper process holds the lock until it is gone and the driver exits 125.
+#   released only after a fresh enumeration finds no trial process and `docker container inspect`
+#   confirms the runner container is absent. Every docker call in the sweep is bounded to
+#   DOCKER_TIMEOUT_S (5 s) through `scripts/r1-trial-procs.py docker` (portable across macOS and
+#   Linux; kills the timed-out docker process group and returns 124). A timeout or any docker
+#   error other than "No such object"/"No such container" is never treated as absent. The TERM
+#   grace is anchored to the sweep's start (`kill_grace + 1 s`), and the post-SIGKILL check
+#   window is bounded by wall clock (`POST_KILL_WINDOW_S`, 10 s, hard-capped at `kill_grace +
+#   15 s`, or <= 80 s worst case including an in-flight 5 s call), handing off early on a docker
+#   timeout so `start_keeper` (exit 125) always runs well before the watchdog's 120 s SIGKILL.
+#   The keeper itself bounds every `docker container inspect` call to 5 s, treats timeouts and
+#   errors as not absent, and keeps holding the lock until both trial processes and the container
+#   are confirmed gone.
 # - A hangup or a quit never reaches the runner as such: both bounds pass SIGHUP and SIGQUIT on
 #   as SIGTERM, which the pinned OSWorld runner and the agent's Session handle. So a closed
 #   terminal or Ctrl-\ stops `claude` (which runs in a session of its own) through Session's
@@ -114,6 +123,9 @@ readonly SELF_CHECK_ARM=self-check
 # group at most 30 s later; this cap sits above both.
 readonly WALL_CAP_DEFAULT_S=1800
 readonly KILL_GRACE_DEFAULT_S=60
+readonly DOCKER_TIMEOUT_S=5
+readonly POST_KILL_WINDOW_S=10
+readonly REAP_HARD_EXTRA_S=15
 readonly DISK_FLOOR_KIB=10485760
 readonly LOCK_KEPT_EXIT=125
 
@@ -167,7 +179,6 @@ claude_config_dir=${MYCO_R1_CLAUDE_CONFIG_DIR:-}
 if [ "$arm" = "$SELF_CHECK_ARM" ] && [ -z "$runner_image" ]; then
   refuse RUNNER_IMAGE_REQUIRED 2
 fi
-myco=$(cd -- "$2" 2>/dev/null && pwd -P) || refuse MYCO_MISSING 2
 osworld=
 python=$3
 if [ -n "$runner_image" ]; then
@@ -180,9 +191,11 @@ if [ -n "$runner_image" ]; then
   case "/$claude_config_dir/" in
     */../* | */./* | *:*) refuse CLAUDE_CONFIG_DIR_INVALID 2 ;;
   esac
+  myco=$(cd -- "$2" 2>/dev/null && pwd -P) || refuse MYCO_MISSING 2
   [ -f "$myco/scripts/r1-runner-docker.sh" ] || refuse MYCO_CHECKOUT_INCOMPLETE 2
 else
   osworld=$(cd -- "$1" 2>/dev/null && pwd -P) || refuse OSWORLD_MISSING 2
+  myco=$(cd -- "$2" 2>/dev/null && pwd -P) || refuse MYCO_MISSING 2
   for path in "$python" "$claude"; do
     [[ $path == /* ]] && [ -f "$path" ] && [ -x "$path" ] || refuse EXECUTABLE_MISSING 2
   done
@@ -202,6 +215,11 @@ kill_grace=${MYCO_R1_DRIVE_KILL_GRACE_S:-$KILL_GRACE_DEFAULT_S}
 [[ $kill_grace =~ ^[1-9][0-9]{0,1}$ ]] || refuse KILL_GRACE_INVALID 2
 [ "$kill_grace" -le "$KILL_GRACE_DEFAULT_S" ] || refuse KILL_GRACE_INVALID 2
 
+if [ -n "$runner_image" ]; then
+  case "$8" in
+    / | *:*) refuse RESULTS_ROOT_INVALID 2 ;;
+  esac
+fi
 mkdir -p -- "$8"
 results_root=$(cd -- "$8" && pwd -P)
 if [ -n "$runner_image" ]; then
@@ -236,20 +254,27 @@ trial=
 groups=
 retired=-
 runner_container=
-# Container state for a Linux-runner trial: absent, stopped, running, or unknown (docker error).
+# Run a docker subcommand with a hard per-call timeout (portable across macOS and Linux).
+# Exits with docker's exit code, 124 on timeout, or 127 if docker could not be started.
+docker_bounded() {
+  python3 -I "$procs" docker "$DOCKER_TIMEOUT_S" "$@"
+}
+# Container state for a Linux-runner trial: absent, stopped, running, timeout, or unknown.
 container_state() {
   if [ -z "$runner_container" ]; then
     echo absent
     return 0
   fi
   local out status=0
-  out=$(docker inspect -f '{{.State.Running}}' "$runner_container" 2>&1) || status=$?
+  out=$(docker_bounded container inspect -f '{{.State.Running}}' "$runner_container" 2>&1) || status=$?
   if [ "$status" -eq 0 ]; then
     case "$out" in
       true) echo running ;;
       false) echo stopped ;;
       *) echo unknown ;;
     esac
+  elif [ "$status" -eq 124 ]; then
+    echo timeout
   else
     case "$out" in
       *"No such object"* | *"No such container"*) echo absent ;;
@@ -257,16 +282,21 @@ container_state() {
     esac
   fi
 }
-# Remove a stopped container (if --rm did not finish) and return 0 iff the container is absent.
+# Remove a stopped container (if --rm did not finish), record its latest state in cstate, and
+# return 0 iff confirmed absent, 2 on timeout, or 1 otherwise (running, stopped, unknown error).
 container_gone() {
+  cstate=absent
   if [ -z "$runner_container" ]; then return 0; fi
-  local state
-  state=$(container_state)
-  if [ "$state" = stopped ]; then
-    docker rm -f "$runner_container" >/dev/null 2>&1 || true
-    state=$(container_state)
+  cstate=$(container_state)
+  if [ "$cstate" = stopped ]; then
+    docker_bounded rm -f "$runner_container" >/dev/null 2>&1 || true
+    cstate=$(container_state)
   fi
-  [ "$state" = absent ]
+  case "$cstate" in
+    absent) return 0 ;;
+    timeout) return 2 ;;
+    *) return 1 ;;
+  esac
 }
 # scan SIGNAL: refresh the tracked set (and send SIGNAL to it unless it is -). Fails, leaving
 # the set as it was, when the process table or the register could not be read.
@@ -279,38 +309,70 @@ scan() {
   retired=${out#*$'\n'}
 }
 # Stop every process of the trial (and its Linux runner container, if any): SIGTERM, the grace,
-# then SIGKILL with its group (and docker kill / docker rm -f). Succeeds, and settles the trial,
-# only when a fresh enumeration finds no trial process and no runner container left.
+# then SIGKILL with its group (and bounded docker kill / docker rm -f). Succeeds, and settles the
+# trial, only when a fresh enumeration finds no trial process and `docker container inspect`
+# confirms the runner container is absent. Every docker call is bounded by DOCKER_TIMEOUT_S and
+# the whole sweep is bounded by wall clock (hard cap kill_grace + REAP_HARD_EXTRA_S + one call,
+# <= 80 s at defaults) so start_keeper always runs before the watchdog's 120 s kill grace.
 reap() {
-  local i end cstate
-  if scan - && [ -z "$trial" ] && container_gone; then settled=1; return 0; fi
-  cstate=$(container_state)
+  local reap_start term_end post_end hard_end last_kill cstate cg_rc kill_rc docker_hung
+  reap_start=$SECONDS
+  cstate=absent
+  if scan - && [ -z "$trial" ]; then
+    if container_gone; then settled=1; return 0; fi
+  else
+    container_gone || true
+  fi
   note "TRIAL_STOP SIGTERM to ${trial:-none}${runner_container:+ container=$runner_container($cstate)}" || true
   scan TERM || true
-  if [ -n "$runner_container" ] && [ "$cstate" = running ]; then
-    docker kill --signal=TERM "$runner_container" >/dev/null 2>&1 || true
+  if [ -n "$runner_container" ] && [ "$cstate" != absent ]; then
+    docker_bounded kill --signal=TERM "$runner_container" >/dev/null 2>&1 || true
   fi
   # SECONDS counts whole seconds, so the grace runs between kill_grace and kill_grace + 1 s
-  # (round 2 measured 1.4 times the nominal grace when it was counted in polls).
-  end=$((SECONDS + kill_grace + 1))
-  while [ "$SECONDS" -lt "$end" ]; do
+  # (round 2 measured 1.4 times the nominal grace when it was counted in polls). Anchored to
+  # reap_start so slow or timed-out docker calls never push the sweep past the watchdog's grace.
+  term_end=$((reap_start + kill_grace + 1))
+  while [ "$SECONDS" -lt "$term_end" ]; do
     if scan - && [ -z "$trial" ] && container_gone; then settled=1; return 0; fi
     sleep 0.2
   done
-  cstate=$(container_state)
-  note "TRIAL_STOP SIGKILL to ${trial:-none}${runner_container:+ container=$runner_container($cstate)}" || true
+  note "TRIAL_STOP SIGKILL to ${trial:-none}${runner_container:+ container=$runner_container}" || true
   scan KILL || true
-  if [ -n "$runner_container" ] && [ "$cstate" != absent ]; then
-    docker kill "$runner_container" >/dev/null 2>&1 || true
-    docker rm -f "$runner_container" >/dev/null 2>&1 || true
+  docker_hung=
+  if [ -n "$runner_container" ]; then
+    kill_rc=0
+    docker_bounded kill "$runner_container" >/dev/null 2>&1 || kill_rc=$?
+    if [ "$kill_rc" -eq 124 ]; then
+      docker_hung=1
+    else
+      docker_bounded rm -f "$runner_container" >/dev/null 2>&1 || kill_rc=$?
+      if [ "$kill_rc" -eq 124 ]; then docker_hung=1; fi
+    fi
   fi
-  for ((i = 0; i < 50; i++)); do
-    if scan - && [ -z "$trial" ] && container_gone; then settled=1; return 0; fi
-    if [ "$i" -gt 0 ] && [ $((i % 10)) -eq 0 ]; then
+  hard_end=$((reap_start + kill_grace + REAP_HARD_EXTRA_S))
+  post_end=$((SECONDS + POST_KILL_WINDOW_S))
+  if [ "$post_end" -gt "$hard_end" ]; then post_end=$hard_end; fi
+  last_kill=$SECONDS
+  while [ "$SECONDS" -lt "$post_end" ]; do
+    if scan - && [ -z "$trial" ]; then
+      if [ -n "$docker_hung" ]; then return 1; fi
+      cg_rc=0
+      container_gone || cg_rc=$?
+      if [ "$cg_rc" -eq 0 ]; then settled=1; return 0; fi
+      if [ "$cg_rc" -eq 2 ]; then return 1; fi
+    fi
+    if [ $((SECONDS - last_kill)) -ge 2 ]; then
+      last_kill=$SECONDS
       scan KILL || true
-      if [ -n "$runner_container" ]; then
-        docker kill "$runner_container" >/dev/null 2>&1 || true
-        docker rm -f "$runner_container" >/dev/null 2>&1 || true
+      if [ -n "$runner_container" ] && [ -z "$docker_hung" ]; then
+        kill_rc=0
+        docker_bounded kill "$runner_container" >/dev/null 2>&1 || kill_rc=$?
+        if [ "$kill_rc" -eq 124 ]; then
+          docker_hung=1
+        else
+          docker_bounded rm -f "$runner_container" >/dev/null 2>&1 || kill_rc=$?
+          if [ "$kill_rc" -eq 124 ]; then docker_hung=1; fi
+        fi
       fi
     fi
     sleep 0.2

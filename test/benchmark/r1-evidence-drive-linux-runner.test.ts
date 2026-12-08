@@ -1,8 +1,9 @@
 /**
  * #1193: scripts/r1-evidence-drive.sh launching the R1 runner through scripts/r1-runner-docker.sh
- * inside the pinned Linux runner image, with fakes only: a stub `docker` on PATH that simulates
- * docker's client/daemon split (spawning a detached container worker outside `docker run`'s
- * process group), a stub `df`, a scratch VM lock path, and the real `scripts/r1-runner-docker.sh`,
+ * inside the pinned Linux runner image, with fakes only: a fake docker daemon process spawned by
+ * the test harness (outside the driver's process tree, so the host process sweep can never reach
+ * or kill the fake container), a stub `docker` CLI on PATH talking to that daemon, a stub `df`,
+ * a scratch VM lock path, and the real `scripts/r1-runner-docker.sh`,
  * `scripts/r1-runner-bound.mjs`, `scripts/r1-trial-procs.py`, `scripts/r1-stamp-check.ts` and
  * `scripts/r1-evidence-watchdog.sh`. No VM, real Docker, model call or real lock is touched.
  */
@@ -30,6 +31,7 @@ const ROOT = resolve(import.meta.dirname, "../..");
 const DRIVER = join(ROOT, "scripts/r1-evidence-drive.sh");
 const WATCHDOG = join(ROOT, "scripts/r1-evidence-watchdog.sh");
 const WRAPPER = join(ROOT, "scripts/r1-runner-docker.sh");
+const PROCS = join(ROOT, "scripts/r1-trial-procs.py");
 const STAMP_CHECK = join(ROOT, "scripts/r1-stamp-check.ts");
 const REAL_TSX = join(ROOT, "node_modules/.bin/tsx");
 
@@ -123,16 +125,50 @@ exit "\${STUB_EXIT:-0}"
 `;
 
 /**
- * Detached container worker simulating a running container inside dockerd (in its own session,
- * outside `docker run`'s process group so SIGKILLing `docker run` leaves this process alive, just
- * like real Docker). Modes:
- * - "fast": writes stamp and exits immediately.
- * - "ignore": ignores SIGTERM, SIGINT and SIGHUP; sleeps until SIGKILLed via `docker kill`.
+ * Fake docker daemon spawned directly by the test harness (outside the driver's process tree and
+ * registered groups). When the stub `docker run` drops a start request into `$STUB_DIR/daemon/`,
+ * this daemon spawns `container_worker.py` as ITS OWN child in its own session, so the host
+ * process sweep (`r1-trial-procs.py`) can NEVER find or kill the container: only `docker kill` /
+ * `docker rm -f` (or container exit) can stop it.
+ */
+const FAKE_DOCKERD_PY = `import os, signal, subprocess, sys, time
+stub_dir = sys.argv[1]
+req_dir = os.path.join(stub_dir, "daemon")
+os.makedirs(req_dir, exist_ok=True)
+open(os.path.join(stub_dir, "daemon-ready"), "w").close()
+children = []
+while True:
+    for name in sorted(os.listdir(req_dir)):
+        if not name.startswith("start.") or name.endswith(".tmp"):
+            continue
+        path = os.path.join(req_dir, name)
+        cname = name[len("start."):]
+        try:
+            with open(path) as f:
+                mode = f.read().strip()
+            os.remove(path)
+        except OSError:
+            continue
+        p = subprocess.Popen(
+            [sys.executable, "-I", os.path.join(stub_dir, "container_worker.py"), mode, stub_dir, cname],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        children.append(p)
+    # Reap finished container workers so they never linger as zombies.
+    children = [p for p in children if p.poll() is None]
+    time.sleep(0.01)
+`;
+
+/**
+ * Container worker owned by `FAKE_DOCKERD_PY` (outside the trial's process tree). Modes:
+ * - "ignore": ignores SIGTERM, SIGINT and SIGHUP; lives until SIGKILLed via `docker kill` / `rm`.
  * - "slow": exits 2 s after SIGTERM.
  */
 const CONTAINER_WORKER_PY = `import os, signal, sys, time
 mode, stub_dir, cname = sys.argv[1], sys.argv[2], sys.argv[3]
-os.setsid()
 pid_file = os.path.join(stub_dir, f"container-{cname}.pid")
 with open(pid_file + ".tmp", "w") as f:
     f.write(str(os.getpid()))
@@ -151,14 +187,23 @@ while True:
 `;
 
 /**
- * Stub `docker` CLI on PATH simulating `stat` probe, `run`, `inspect`, `kill`, and `rm -f`.
- * Records every `docker run` (other than `--entrypoint stat`) into `$STUB_DIR/docker-run-calls`
- * (one arg per line per call) and every `docker` command into `$STUB_DIR/docker-ops`.
+ * Stub `docker` CLI on PATH simulating `stat` probe, `run`, `container inspect`, `kill`, and `rm`.
+ * Fault injection files in `$STUB_DIR`:
+ * - `hang-inspect`: `inspect` sleeps 300 s (simulating a hung docker daemon).
+ * - `hang-kill`: `kill` sleeps 300 s (simulating a hung `docker kill`).
+ * - `slow-inspect`: sleeps the seconds written in the file before answering `inspect`.
+ * - `error-inspect`: `inspect` prints the file contents to stderr and exits 1.
+ * - `fail-kill`: `kill` and `rm` print daemon error and exit 1 without killing the container.
+ * - `ghost-container`: `inspect` reports `true`; `kill` and `rm` exit 0 without killing.
  */
 const STUB_DOCKER = `#!/bin/bash
 set -u
-sub=\${1:-}
 echo "$*" >> "$STUB_DIR/docker-ops"
+sub=\${1:-}
+if [ "$sub" = container ]; then
+  shift
+  sub=\${1:-}
+fi
 
 case "$sub" in
   run)
@@ -211,8 +256,9 @@ except BlockingIOError:
       exit "\${STUB_EXIT:-0}"
     fi
 
-    # Spawn detached container worker outside docker-run's process group (real client/daemon split).
-    python3 -I "$STUB_DIR/container_worker.py" "$mode" "$STUB_DIR" "$cname" </dev/null >/dev/null 2>&1 &
+    # Ask fake dockerd (outside the trial's process tree) to spawn the container worker.
+    printf '%s\\n' "$mode" > "$STUB_DIR/daemon/start.$cname.tmp"
+    mv "$STUB_DIR/daemon/start.$cname.tmp" "$STUB_DIR/daemon/start.$cname"
     while [ ! -f "$STUB_DIR/container-$cname.pid" ]; do sleep 0.01; done
     cpid=$(cat "$STUB_DIR/container-$cname.pid")
 
@@ -228,6 +274,18 @@ except BlockingIOError:
 
   inspect)
     cname="\${@: -1}"
+    echo inspect >> "$STUB_DIR/inspect-calls"
+    if [ -f "$STUB_DIR/hang-inspect" ]; then
+      exec sleep 300
+    fi
+    if [ -f "$STUB_DIR/slow-inspect" ]; then
+      sleep "$(cat "$STUB_DIR/slow-inspect")"
+    fi
+    if [ -f "$STUB_DIR/error-inspect" ]; then
+      msg=$(cat "$STUB_DIR/error-inspect")
+      if [ -n "$msg" ]; then printf '%s\\n' "$msg" >&2; fi
+      exit 1
+    fi
     if [ -f "$STUB_DIR/ghost-container" ]; then
       echo true
       exit 0
@@ -258,6 +316,13 @@ except BlockingIOError:
       esac
       shift
     done
+    if [ -f "$STUB_DIR/hang-kill" ]; then
+      exec sleep 300
+    fi
+    if [ -f "$STUB_DIR/fail-kill" ]; then
+      echo "Cannot connect to the Docker daemon" >&2
+      exit 1
+    fi
     if [ -f "$STUB_DIR/ghost-container" ]; then
       exit 0
     fi
@@ -273,6 +338,10 @@ except BlockingIOError:
 
   rm)
     cname="\${@: -1}"
+    if [ -f "$STUB_DIR/fail-kill" ]; then
+      echo "Cannot connect to the Docker daemon" >&2
+      exit 1
+    fi
     if [ -f "$STUB_DIR/ghost-container" ]; then
       exit 0
     fi
@@ -316,8 +385,12 @@ interface FixtureOptions {
   hostPlaceholders?: boolean;
   stamp?: string | null;
   env?: Record<string, string>;
+  driver?: string;
   wrapper?: string;
+  procs?: string;
   stampCheck?: string;
+  resultsOverride?: string;
+  startDaemon?: boolean;
 }
 
 const made: Fixture[] = [];
@@ -336,8 +409,15 @@ function fixture(opts: FixtureOptions = {}): Fixture {
   const stub = join(dir, "stub");
   const myco = join(dir, "myco");
   const osworld = join(dir, "osworld");
-  const results = join(dir, "results");
-  for (const d of [bin, stub, join(myco, "scripts"), join(myco, "node_modules/.bin"), osworld])
+  const results = opts.resultsOverride ?? join(dir, "results");
+  for (const d of [
+    bin,
+    stub,
+    join(stub, "daemon"),
+    join(myco, "scripts"),
+    join(myco, "node_modules/.bin"),
+    osworld,
+  ])
     mkdirSync(d, { recursive: true });
   const exe = (path: string, body: string) => writeFileSync(path, body, { mode: 0o755 });
   exe(join(bin, "docker"), STUB_DOCKER);
@@ -347,8 +427,10 @@ function fixture(opts: FixtureOptions = {}): Fixture {
   );
   symlinkSync(join(ROOT, "scripts/vm-lock.sh"), join(myco, "scripts/vm-lock.sh"));
   symlinkSync(join(ROOT, "scripts/r1-runner-bound.mjs"), join(myco, "scripts/r1-runner-bound.mjs"));
-  symlinkSync(join(ROOT, "scripts/r1-trial-procs.py"), join(myco, "scripts/r1-trial-procs.py"));
-  symlinkSync(DRIVER, join(myco, "scripts/r1-evidence-drive.sh"));
+  if (opts.procs) writeFileSync(join(myco, "scripts/r1-trial-procs.py"), opts.procs);
+  else symlinkSync(PROCS, join(myco, "scripts/r1-trial-procs.py"));
+  if (opts.driver) writeFileSync(join(myco, "scripts/r1-evidence-drive.sh"), opts.driver);
+  else symlinkSync(DRIVER, join(myco, "scripts/r1-evidence-drive.sh"));
   if (opts.wrapper) writeFileSync(join(myco, "scripts/r1-runner-docker.sh"), opts.wrapper);
   else symlinkSync(WRAPPER, join(myco, "scripts/r1-runner-docker.sh"));
   if (opts.stampCheck) writeFileSync(join(myco, "scripts/r1-stamp-check.ts"), opts.stampCheck);
@@ -356,6 +438,15 @@ function fixture(opts: FixtureOptions = {}): Fixture {
   writeFileSync(join(myco, "scripts/r1-launch.ts"), "// stub: never run\n");
   exe(join(myco, "node_modules/.bin/tsx"), STUB_TSX);
   writeFileSync(join(stub, "container_worker.py"), CONTAINER_WORKER_PY);
+  writeFileSync(join(stub, "fake_dockerd.py"), FAKE_DOCKERD_PY);
+
+  if (opts.startDaemon) {
+    const daemon = spawn("python3", ["-I", join(stub, "fake_dockerd.py"), stub], {
+      stdio: "ignore",
+      detached: true,
+    });
+    spawned.push(daemon);
+  }
 
   const arm = opts.arm ?? "self-check";
   const gate = opts.gate ?? (arm === "gate-before-done" ? GATE : "");
@@ -421,7 +512,15 @@ function stopLeftovers(): void {
   };
   for (const child of spawned.splice(0)) if (child.pid && child.exitCode === null) kill(-child.pid);
   for (const f of made.splice(0)) {
-    rmSync(join(f.stub, "ghost-container"), { force: true });
+    for (const flag of [
+      "ghost-container",
+      "hang-inspect",
+      "hang-kill",
+      "slow-inspect",
+      "error-inspect",
+      "fail-kill",
+    ])
+      rmSync(join(f.stub, flag), { force: true });
     for (const name of ["docker-run.pid", `container-${CONTAINER_NAME}.pid`]) {
       const p = join(f.stub, name);
       if (existsSync(p)) {
@@ -449,6 +548,11 @@ function dockerRunCalls(f: Fixture): string[][] {
     .split("--- docker-run\n")
     .slice(1)
     .map((c) => c.split("\n").slice(0, -1));
+}
+
+function dockerOps(f: Fixture): string[] {
+  const path = join(f.stub, "docker-ops");
+  return existsSync(path) ? readFileSync(path, "utf8").trim().split("\n").filter(Boolean) : [];
 }
 
 function hostCalls(f: Fixture): string[][] {
@@ -486,6 +590,14 @@ async function waitFor(path: string, ms = 30_000, every = 25): Promise<void> {
   while (!existsSync(path)) {
     if (Date.now() > until) throw new Error(`timed out waiting for ${path}`);
     await sleep(every);
+  }
+}
+
+async function waitForLockFree(lock: string, ms = 15_000): Promise<void> {
+  const until = Date.now() + ms;
+  while (!lockFree(lock)) {
+    if (Date.now() > until) throw new Error("keeper never released the lock");
+    await sleep(150);
   }
 }
 
@@ -557,21 +669,30 @@ function armCLaunchesExactDockerRun(driver = DRIVER, wrapper?: string): boolean 
 }
 
 /**
- * Runs the driver with a detached container worker that ignores SIGTERM (or exits slowly), acts
- * once the container is running, and polls lock + container liveness until the driver exits.
+ * Runs the driver with a container owned by the fake docker daemon (completely outside the
+ * trial's process tree, N1), acts once the container is running, and polls lock + container
+ * liveness until the driver exits.
  */
 async function runWithContainer(
   mode: "ignore" | "slow",
   action: NodeJS.Signals | "kill-docker-run" | null,
   env: Record<string, string>,
-  driver = DRIVER,
+  opts: {
+    driver?: string;
+    procs?: string;
+    beforeAction?: (f: Fixture) => void;
+    keepAliveAfterExit?: boolean;
+  } = {},
 ) {
   const f = fixture({
     arm: "self-check",
     hostPlaceholders: true,
+    startDaemon: true,
+    procs: opts.procs,
     env: { STUB_CONTAINER_MODE: mode, ...env },
   });
-  const child = spawn("bash", [driver, ...f.args], {
+  await waitFor(join(f.stub, "daemon-ready"), 15_000, 15);
+  const child = spawn("bash", [opts.driver ?? DRIVER, ...f.args], {
     env: f.env,
     stdio: "ignore",
     detached: true,
@@ -589,6 +710,7 @@ async function runWithContainer(
   expect(lockFree(f.lock)).toBe(false);
   expect(alive(cpid)).toBe(true);
 
+  opts.beforeAction?.(f);
   if (action === "kill-docker-run") process.kill(drpid, "SIGKILL");
   else if (action !== null) child.kill(action);
 
@@ -602,15 +724,104 @@ async function runWithContainer(
   }
   const { code } = await exit;
   const survivors = pids.filter(alive);
-  for (const pid of survivors) {
-    try {
-      process.kill(pid, "SIGKILL");
-    } catch {
-      // Already gone.
+  if (!opts.keepAliveAfterExit) {
+    for (const pid of survivors) {
+      try {
+        process.kill(pid, "SIGKILL");
+      } catch {
+        // Already gone.
+      }
     }
   }
   const progress = readFileSync(join(f.results, "drive-logs", RUN_ID, "progress.log"), "utf8");
-  return { f, code, violations, polls, survivors, progress, freeAfter: lockFree(f.lock) };
+  return {
+    f,
+    code,
+    cpid,
+    drpid,
+    violations,
+    polls,
+    survivors,
+    progress,
+    freeAfter: lockFree(f.lock),
+  };
+}
+
+/**
+ * Runs the real watchdog wrapping the driver with a docker fault injected right before killing
+ * the `docker run` client (reproducing the verifier's B1 matrix: hung inspect, hung kill, or slow
+ * inspect + failing kill). Polls lock + container liveness until the watchdog exits.
+ */
+async function runWatchdogWithDockerFault(opts: {
+  fault: (stubDir: string) => void;
+  clearFault: (stubDir: string) => void;
+  driverText?: string;
+  procsText?: string;
+  watchdogKillGraceS?: number;
+}) {
+  const f = fixture({
+    arm: "self-check",
+    hostPlaceholders: true,
+    startDaemon: true,
+    driver: opts.driverText,
+    procs: opts.procsText,
+    env: {
+      STUB_CONTAINER_MODE: "ignore",
+      MYCO_R1_WATCHDOG_WALL_CAP_S: "2",
+      MYCO_R1_WATCHDOG_KILL_GRACE_S: String(opts.watchdogKillGraceS ?? 20),
+      MYCO_R1_WATCHDOG_INTERVAL_S: "1",
+      MYCO_R1_DRIVE_KILL_GRACE_S: "1",
+    },
+  });
+  await waitFor(join(f.stub, "daemon-ready"), 15_000, 15);
+  const child = spawn("bash", [WATCHDOG, ...f.args], {
+    env: f.env,
+    stdio: "ignore",
+    detached: true,
+  });
+  spawned.push(child);
+  let done = false;
+  const exit = exited(child).then((e) => {
+    done = true;
+    return e;
+  });
+  await waitFor(join(f.stub, "container-started"), 30_000, 25);
+  const cpid = Number(readFileSync(join(f.stub, `container-${CONTAINER_NAME}.pid`), "utf8").trim());
+  const drpid = Number(readFileSync(join(f.stub, "docker-run.pid"), "utf8").trim());
+  expect(lockFree(f.lock)).toBe(false);
+  expect(alive(cpid)).toBe(true);
+
+  // Inject the docker fault while the container lives, then wait for watchdog WALL_CAP.
+  opts.fault(f.stub);
+
+  let violations = 0;
+  while (!done) {
+    if (lockFree(f.lock) && alive(cpid)) violations++;
+    await sleep(50);
+  }
+  const { code } = await exit;
+  const log = readFileSync(join(f.results, "drive-logs", `${RUN_ID}.watchdog.log`), "utf8");
+  const lockAfter = lockFree(f.lock);
+  const containerAliveAfter = alive(cpid);
+
+  // Clean up fault and container so the keeper (if running) can exit cleanly.
+  const finishCleanup = async () => {
+    opts.clearFault(f.stub);
+    try {
+      process.kill(cpid, "SIGKILL");
+    } catch {
+      // Already gone.
+    }
+    try {
+      process.kill(drpid, "SIGKILL");
+    } catch {
+      // Already gone.
+    }
+    rmSync(join(f.stub, `container-${CONTAINER_NAME}.pid`), { force: true });
+    await waitForLockFree(f.lock, 15_000);
+  };
+
+  return { f, code, log, cpid, violations, lockAfter, containerAliveAfter, finishCleanup };
 }
 
 describe("#1193: r1-evidence-drive.sh Linux runner launch and argv", SLOW, () => {
@@ -632,6 +843,8 @@ describe("#1193: r1-evidence-drive.sh Linux runner launch and argv", SLOW, () =>
     expect(argv).not.toContain("--python");
     expect(argv).not.toContain("--claude");
     expect(argv).not.toContain("--plumbing");
+    // Container checks use `docker container inspect` (never untyped `docker inspect`, N5).
+    expect(dockerOps(f).some((op) => op.startsWith("container inspect "))).toBe(true);
     // Mounts and env carry no secrets: only socket, results, and Claude config dir path.
     const mounts: string[] = [];
     const envFlags: string[] = [];
@@ -659,7 +872,8 @@ describe("#1193: r1-evidence-drive.sh Linux runner launch and argv", SLOW, () =>
     );
   });
 
-  it("refuses arm (c) without MYCO_R1_RUNNER_IMAGE, unpinned runner image, or missing/invalid CLAUDE_CONFIG_DIR before acquiring the lock", () => {
+  it("refuses arm (c) without MYCO_R1_RUNNER_IMAGE, unpinned runner image, or missing/invalid CLAUDE_CONFIG_DIR or RESULTS_ROOT before acquiring the lock or creating directories", () => {
+    const colonRoot = join(scratchDir("myco-r1-colon-"), "bad:root");
     const cases: [string, FixtureOptions, string][] = [
       [
         "arm (c) without runner image",
@@ -701,6 +915,11 @@ describe("#1193: r1-evidence-drive.sh Linux runner launch and argv", SLOW, () =>
         { arm: "self-check", claudeConfigDir: "/" },
         "CLAUDE_CONFIG_DIR_INVALID",
       ],
+      [
+        "colon in RESULTS_ROOT (not created on disk, N6)",
+        { arm: "self-check", resultsOverride: colonRoot },
+        "RESULTS_ROOT_INVALID",
+      ],
     ];
     for (const [label, opts, code] of cases) {
       const f = fixture(opts);
@@ -712,6 +931,7 @@ describe("#1193: r1-evidence-drive.sh Linux runner launch and argv", SLOW, () =>
       expect(hostCalls(f), label).toHaveLength(0);
       expect(record(f), label).toBeNull();
     }
+    expect(existsSync(colonRoot)).toBe(false);
   });
 });
 
@@ -744,7 +964,6 @@ describe("#1193: lock, container sweep, and watchdog guarantees", SLOW, () => {
     expect(r.stderr).toContain("REFUSED_VM_LOCKED");
     expect(dockerRunCalls(f)).toHaveLength(0);
     expect(existsSync(join(f.results, RUN_ID))).toBe(false);
-    // Retry succeeds once the lock is free.
     const retry = drive(f);
     expect(retry.status, retry.stderr).toBe(0);
     expect(dockerRunCalls(f)).toHaveLength(1);
@@ -756,7 +975,7 @@ describe("#1193: lock, container sweep, and watchdog guarantees", SLOW, () => {
     ["SIGINT", 130],
     ["SIGQUIT", 131],
   ] as const)(
-    "sweep stops an ignore-SIGTERM container on %s (exit %i) and frees the lock only after it is gone",
+    "sweep stops an ignore-SIGTERM container (outside trial process tree) on %s (exit %i) and frees the lock only after it is gone",
     async (signal, status) => {
       const r = await runWithContainer("ignore", signal, { MYCO_R1_DRIVE_KILL_GRACE_S: "1" });
       expect(r.code).toBe(status);
@@ -811,16 +1030,10 @@ describe("#1193: lock, container sweep, and watchdog guarantees", SLOW, () => {
     await sleep(1500);
     expect(lockFree(f.lock)).toBe(false);
     rmSync(join(f.stub, "ghost-container"));
-    const until = Date.now() + 15_000;
-    while (!lockFree(f.lock)) {
-      if (Date.now() > until)
-        throw new Error("keeper never released the lock after container left");
-      await sleep(200);
-    }
+    await waitForLockFree(f.lock, 15_000);
   });
 
   it("watchdog wrapping the Linux-runner driver keeps its new session, wall cap, disk floor, always-END, and container sweep", async () => {
-    // 1. Happy path under watchdog
     const ok = fixture({
       arm: "self-check",
       hostPlaceholders: true,
@@ -840,10 +1053,10 @@ describe("#1193: lock, container sweep, and watchdog guarantees", SLOW, () => {
     expect(record(ok)).toContain(`run ${RUN_ID}, task ${TASK}, arm self-check:`);
     expect(lockFree(ok.lock)).toBe(true);
 
-    // 2. Watchdog wall cap stops an ignore-SIGTERM container and logs END
     const cap = fixture({
       arm: "self-check",
       hostPlaceholders: true,
+      startDaemon: true,
       env: {
         STUB_CONTAINER_MODE: "ignore",
         MYCO_R1_WATCHDOG_WALL_CAP_S: "2",
@@ -852,6 +1065,7 @@ describe("#1193: lock, container sweep, and watchdog guarantees", SLOW, () => {
         MYCO_R1_DRIVE_KILL_GRACE_S: "1",
       },
     });
+    await waitFor(join(cap.stub, "daemon-ready"), 15_000, 15);
     const child = spawn("bash", [WATCHDOG, ...cap.args], {
       env: cap.env,
       stdio: "ignore",
@@ -881,6 +1095,158 @@ describe("#1193: lock, container sweep, and watchdog guarantees", SLOW, () => {
     expect(capLog).toContain("WATCHDOG BREACH WALL_CAP");
     expect(capLog).toContain("WATCHDOG END driver_exit=143 reason=WALL_CAP");
   });
+});
+
+describe("#1193 B1/N2: bounded docker sweep, hangs, and inspect errors", SLOW, () => {
+  it("B1 (driver alone): hanging docker container inspect finishes in bounded time with exit 125, keeper keeps holding across inspect hangs, and frees only once absent", async () => {
+    const t0 = Date.now();
+    const r = await runWithContainer(
+      "ignore",
+      "kill-docker-run",
+      { MYCO_R1_DRIVE_KILL_GRACE_S: "1" },
+      {
+        beforeAction: (f) => {
+          writeFileSync(join(f.stub, "hang-inspect"), "");
+          writeFileSync(join(f.stub, "fail-kill"), "");
+        },
+        keepAliveAfterExit: true,
+      },
+    );
+    const elapsedMs = Date.now() - t0;
+    expect(r.code).toBe(125);
+    expect(elapsedMs).toBeLessThan(20_000);
+    expect(r.violations).toBe(0);
+    expect(r.freeAfter).toBe(false);
+    expect(alive(r.cpid)).toBe(true);
+    expect(r.progress).toContain("LOCK_KEPT");
+    // Keeper itself stays robust to a hanging inspect across a full 5 s timeout cycle.
+    await sleep(6_500);
+    expect(lockFree(r.f.lock)).toBe(false);
+    // Once the hang clears and the container is gone, the keeper frees the lock.
+    rmSync(join(r.f.stub, "hang-inspect"), { force: true });
+    rmSync(join(r.f.stub, "fail-kill"), { force: true });
+    process.kill(r.cpid, "SIGKILL");
+    rmSync(join(r.f.stub, `container-${CONTAINER_NAME}.pid`), { force: true });
+    await waitForLockFree(r.f.lock, 15_000);
+  });
+
+  it("B1 (driver alone): hanging docker kill finishes in bounded time with exit 125 and keeper holds until container is gone", async () => {
+    const t0 = Date.now();
+    const r = await runWithContainer(
+      "ignore",
+      "kill-docker-run",
+      { MYCO_R1_DRIVE_KILL_GRACE_S: "1" },
+      {
+        beforeAction: (f) => writeFileSync(join(f.stub, "hang-kill"), ""),
+        keepAliveAfterExit: true,
+      },
+    );
+    expect(r.code).toBe(125);
+    expect(Date.now() - t0).toBeLessThan(20_000);
+    expect(r.violations).toBe(0);
+    expect(r.freeAfter).toBe(false);
+    expect(alive(r.cpid)).toBe(true);
+    expect(r.progress).toContain("LOCK_KEPT");
+    await sleep(1_500);
+    expect(lockFree(r.f.lock)).toBe(false);
+    rmSync(join(r.f.stub, "hang-kill"), { force: true });
+    process.kill(r.cpid, "SIGKILL");
+    rmSync(join(r.f.stub, `container-${CONTAINER_NAME}.pid`), { force: true });
+    await waitForLockFree(r.f.lock, 15_000);
+  });
+
+  it("B1 (under watchdog): hanging docker container inspect hands off to exit-125 keeper before watchdog SIGKILL, lock stays held while container lives", async () => {
+    const r = await runWatchdogWithDockerFault({
+      fault: (stub) => {
+        writeFileSync(join(stub, "hang-inspect"), "");
+        writeFileSync(join(stub, "fail-kill"), "");
+      },
+      clearFault: (stub) => {
+        rmSync(join(stub, "hang-inspect"), { force: true });
+        rmSync(join(stub, "fail-kill"), { force: true });
+      },
+    });
+    expect(r.code).toBe(70);
+    expect(r.log).toContain("WATCHDOG BREACH WALL_CAP");
+    expect(r.log).toContain("WATCHDOG END driver_exit=125 reason=WALL_CAP");
+    expect(r.log).not.toContain("WATCHDOG STOP SIGKILL");
+    expect(r.violations).toBe(0);
+    expect(r.containerAliveAfter).toBe(true);
+    expect(r.lockAfter).toBe(false);
+    await r.finishCleanup();
+  });
+
+  it("B1 (under watchdog): hanging docker kill hands off to exit-125 keeper before watchdog SIGKILL, lock stays held while container lives", async () => {
+    const r = await runWatchdogWithDockerFault({
+      fault: (stub) => writeFileSync(join(stub, "hang-kill"), ""),
+      clearFault: (stub) => rmSync(join(stub, "hang-kill"), { force: true }),
+    });
+    expect(r.code).toBe(70);
+    expect(r.log).toContain("WATCHDOG BREACH WALL_CAP");
+    expect(r.log).toContain("WATCHDOG END driver_exit=125 reason=WALL_CAP");
+    expect(r.log).not.toContain("WATCHDOG STOP SIGKILL");
+    expect(r.violations).toBe(0);
+    expect(r.containerAliveAfter).toBe(true);
+    expect(r.lockAfter).toBe(false);
+    await r.finishCleanup();
+  });
+
+  it("B1 (under watchdog): slow docker (1.5 s per inspect, failing kill) hands off to exit-125 keeper before watchdog SIGKILL, lock stays held while container lives", async () => {
+    const r = await runWatchdogWithDockerFault({
+      fault: (stub) => {
+        writeFileSync(join(stub, "slow-inspect"), "1.5");
+        writeFileSync(join(stub, "fail-kill"), "");
+      },
+      clearFault: (stub) => {
+        rmSync(join(stub, "slow-inspect"), { force: true });
+        rmSync(join(stub, "fail-kill"), { force: true });
+      },
+      watchdogKillGraceS: 20,
+    });
+    expect(r.code).toBe(70);
+    expect(r.log).toContain("WATCHDOG BREACH WALL_CAP");
+    expect(r.log).toContain("WATCHDOG END driver_exit=125 reason=WALL_CAP");
+    expect(r.log).not.toContain("WATCHDOG STOP SIGKILL");
+    expect(r.violations).toBe(0);
+    expect(r.containerAliveAfter).toBe(true);
+    expect(r.lockAfter).toBe(false);
+    await r.finishCleanup();
+  });
+
+  it.each([
+    ["daemon error message", "Cannot connect to the Docker daemon"],
+    ["empty stderr error", ""],
+  ] as const)(
+    "N2: docker container inspect error (%s) is never treated as absent by the driver or the keeper",
+    async (_label, message) => {
+      const r = await runWithContainer(
+        "ignore",
+        "kill-docker-run",
+        { MYCO_R1_DRIVE_KILL_GRACE_S: "1" },
+        {
+          beforeAction: (f) => {
+            writeFileSync(join(f.stub, "error-inspect"), message);
+            writeFileSync(join(f.stub, "fail-kill"), "");
+          },
+          keepAliveAfterExit: true,
+        },
+      );
+      expect(r.code).toBe(125);
+      expect(r.violations).toBe(0);
+      expect(r.freeAfter).toBe(false);
+      expect(alive(r.cpid)).toBe(true);
+      expect(r.progress).toContain("LOCK_KEPT");
+      // Keeper also refuses to treat the inspect error as absent across multiple polls.
+      await sleep(2_500);
+      expect(lockFree(r.f.lock)).toBe(false);
+      // Clearing the error and removing the container frees the lock.
+      rmSync(join(r.f.stub, "error-inspect"), { force: true });
+      rmSync(join(r.f.stub, "fail-kill"), { force: true });
+      process.kill(r.cpid, "SIGKILL");
+      rmSync(join(r.f.stub, `container-${CONTAINER_NAME}.pid`), { force: true });
+      await waitForLockFree(r.f.lock, 15_000);
+    },
+  );
 });
 
 describe("#1193: arm (c) runnerHost refusals and arms (a)/(b) unaffected", SLOW, () => {
@@ -1001,12 +1367,17 @@ describe("#1193: arm (c) runnerHost refusals and arms (a)/(b) unaffected", SLOW,
 describe("#1193: named mutants", SLOW, () => {
   const driverSource = readFileSync(DRIVER, "utf8");
   const wrapperSource = readFileSync(WRAPPER, "utf8");
+  const procsSource = readFileSync(PROCS, "utf8");
+
+  function mutateText(source: string, name: string, from: string, to: string): string {
+    expect(source.includes(from), `${name}: mutation target not found`).toBe(true);
+    return source.replace(from, to);
+  }
 
   function driverMutant(name: string, from: string, to: string): string {
-    expect(driverSource.includes(from), `${name}: mutation target not found`).toBe(true);
     const dir = scratchDir("myco-r1-linux-mutant-");
     const path = join(dir, `${name}.sh`);
-    writeFileSync(path, driverSource.replace(from, to));
+    writeFileSync(path, mutateText(driverSource, name, from, to));
     return path;
   }
 
@@ -1022,7 +1393,6 @@ describe("#1193: named mutants", SLOW, () => {
     expect(dockerRunCalls(f)).toHaveLength(0);
     expect(hostCalls(f)).toHaveLength(1);
     expect(r.status).toBe(0);
-    // And our exact-argv check catches it:
     expect(armCLaunchesExactDockerRun(m)).toBe(false);
   });
 
@@ -1039,28 +1409,41 @@ describe("#1193: named mutants", SLOW, () => {
     expect(hostCalls(f)).toHaveLength(1);
   });
 
-  it("mutant: lock freed before the container stops fails the ignore-SIGTERM container sweep test", async () => {
+  it("mutant (N1): host-only sweep (skipping container stop/check) fails the ignore-SIGTERM signal test", async () => {
     const m = driverMutant(
-      "lock-freed-before-container-stops",
-      'container_gone() {\n  if [ -z "$runner_container" ]; then return 0; fi',
-      "container_gone() {\n  return 0",
+      "host-only-sweep-no-container",
+      "  local reap_start term_end post_end hard_end last_kill cstate cg_rc kill_rc docker_hung\n",
+      "  local reap_start term_end post_end hard_end last_kill cstate cg_rc kill_rc docker_hung\n  runner_container=\n",
     );
     const r = await runWithContainer(
       "ignore",
-      "kill-docker-run",
-      {
-        MYCO_R1_DRIVE_KILL_GRACE_S: "1",
-      },
-      m,
+      "SIGTERM",
+      { MYCO_R1_DRIVE_KILL_GRACE_S: "1" },
+      { driver: m },
+    );
+    expect(r.survivors.length > 0 || r.violations > 0).toBe(true);
+  });
+
+  it("mutant: lock freed before the container stops (container_gone returns 0) fails the wall-cap test", async () => {
+    const m = driverMutant(
+      "lock-freed-before-container-stops",
+      'container_gone() {\n  cstate=absent\n  if [ -z "$runner_container" ]; then return 0; fi',
+      "container_gone() {\n  cstate=absent\n  return 0",
+    );
+    const r = await runWithContainer(
+      "ignore",
+      null,
+      { MYCO_R1_DRIVE_WALL_CAP_S: "2", MYCO_R1_DRIVE_KILL_GRACE_S: "1" },
+      { driver: m },
     );
     expect(r.survivors.length > 0 || r.violations > 0).toBe(true);
   });
 
   it("mutant: adding --privileged to r1-runner-docker.sh fails the exact docker run argv test", () => {
-    const from = "argv=(docker run --rm --init)\n";
-    expect(wrapperSource.includes(from), "privileged-added: mutation target not found").toBe(true);
-    const mutatedWrapper = wrapperSource.replace(
-      from,
+    const mutatedWrapper = mutateText(
+      wrapperSource,
+      "privileged-added",
+      "argv=(docker run --rm --init)\n",
       "argv=(docker run --rm --init --privileged)\n",
     );
     expect(armCLaunchesExactDockerRun(DRIVER, mutatedWrapper)).toBe(false);
@@ -1076,9 +1459,12 @@ describe("#1193: named mutants", SLOW, () => {
         '"../src/benchmark/upstream/prereg.ts"',
         JSON.stringify(join(ROOT, "src/benchmark/upstream/prereg.ts")),
       );
-    const from = 'if (arm === "self-check") {';
-    expect(check.includes(from)).toBe(true);
-    const mutatedCheck = check.replace(from, "if (false) {");
+    const mutatedCheck = mutateText(
+      check,
+      "arm-c-runner-host-unchecked",
+      'if (arm === "self-check") {',
+      "if (false) {",
+    );
     const f = fixture({
       arm: "self-check",
       hostPlaceholders: true,
@@ -1088,5 +1474,103 @@ describe("#1193: named mutants", SLOW, () => {
     const r = drive(f);
     expect(r.status).not.toBe(31);
     expect(r.stderr).not.toContain("REFUSED: RUNNER_HOST_NOT_LINUX");
+  });
+
+  it("mutant (B1): no time limit on docker inspect fails the hanging-inspect watchdog test (SIGKILL frees lock while container lives)", async () => {
+    const mutatedDriver = mutateText(
+      driverSource,
+      "no-timeout-on-inspect",
+      '  python3 -I "$procs" docker "$DOCKER_TIMEOUT_S" "$@"\n',
+      '  docker "$@"\n',
+    );
+    const r = await runWatchdogWithDockerFault({
+      driverText: mutatedDriver,
+      watchdogKillGraceS: 4,
+      fault: (stub) => {
+        writeFileSync(join(stub, "hang-inspect"), "");
+        writeFileSync(join(stub, "fail-kill"), "");
+      },
+      clearFault: (stub) => {
+        rmSync(join(stub, "hang-inspect"), { force: true });
+        rmSync(join(stub, "fail-kill"), { force: true });
+      },
+    });
+    expect(r.log).not.toContain("WATCHDOG END driver_exit=125");
+    expect(r.containerAliveAfter).toBe(true);
+    expect(r.lockAfter).toBe(true);
+    await r.finishCleanup();
+  });
+
+  it("mutant (B1): treating docker inspect timeout as absent fails the hanging-inspect test (driver frees lock while container lives)", async () => {
+    const m = driverMutant(
+      "timeout-treated-as-absent",
+      '  elif [ "$status" -eq 124 ]; then\n    echo timeout\n',
+      '  elif [ "$status" -eq 124 ]; then\n    echo absent\n',
+    );
+    const r = await runWithContainer(
+      "ignore",
+      "kill-docker-run",
+      { MYCO_R1_DRIVE_KILL_GRACE_S: "1" },
+      {
+        driver: m,
+        beforeAction: (f) => {
+          writeFileSync(join(f.stub, "hang-inspect"), "");
+          writeFileSync(join(f.stub, "fail-kill"), "");
+        },
+      },
+    );
+    expect(r.code).not.toBe(125);
+    expect(r.freeAfter).toBe(true);
+    expect(r.survivors.length > 0 || r.violations > 0).toBe(true);
+  });
+
+  it("mutant (N2): treating any docker inspect error as absent fails the inspect-error test (both driver and keeper)", async () => {
+    // 1. Driver mutant: any non-zero inspect exit returns absent.
+    const mDriver = driverMutant(
+      "driver-inspect-error-absent",
+      '      *"No such object"* | *"No such container"*) echo absent ;;\n      *) echo unknown ;;',
+      "      *) echo absent ;;",
+    );
+    const rd = await runWithContainer(
+      "ignore",
+      "kill-docker-run",
+      { MYCO_R1_DRIVE_KILL_GRACE_S: "1" },
+      {
+        driver: mDriver,
+        beforeAction: (f) => {
+          writeFileSync(join(f.stub, "error-inspect"), "Cannot connect to the Docker daemon");
+          writeFileSync(join(f.stub, "fail-kill"), "");
+        },
+      },
+    );
+    expect(rd.code).not.toBe(125);
+    expect(rd.freeAfter).toBe(true);
+    expect(rd.survivors.length > 0 || rd.violations > 0).toBe(true);
+
+    // 2. Keeper mutant: any non-zero inspect exit returns True in container_absent.
+    const mProcs = mutateText(
+      procsSource,
+      "keeper-inspect-error-absent",
+      '    combined = out + err\n    return "No such object" in combined or "No such container" in combined',
+      "    return True",
+    );
+    const rk = await runWithContainer(
+      "ignore",
+      "kill-docker-run",
+      { MYCO_R1_DRIVE_KILL_GRACE_S: "1" },
+      {
+        procs: mProcs,
+        keepAliveAfterExit: true,
+        beforeAction: (f) => {
+          writeFileSync(join(f.stub, "error-inspect"), "Cannot connect to the Docker daemon");
+          writeFileSync(join(f.stub, "fail-kill"), "");
+        },
+      },
+    );
+    expect(rk.code).toBe(125);
+    // Keeper exits immediately on the daemon error, freeing the lock while the container lives.
+    await waitForLockFree(rk.f.lock, 5_000);
+    expect(alive(rk.cpid)).toBe(true);
+    process.kill(rk.cpid, "SIGKILL");
   });
 });

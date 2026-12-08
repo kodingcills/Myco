@@ -112,8 +112,11 @@ MYCO_R1_CLAUDE_CONFIG_DIR=<claude config dir> \
   guarantee: the VM lock is held for the whole trial; the watchdog's new session, wall cap, disk
   floor and always-`END` apply unchanged; `RECORD.md` is written from the run stamp; and the
   sweep stops both host trial processes and the named container (`docker kill --signal=TERM`,
-  grace, then `docker kill` and `docker rm -f`) and confirms the container is absent before the
-  VM lock is released (or hands the lock to the keeper, exit 125).
+  grace, then `docker kill` and `docker rm -f`) and confirms the container is absent via
+  `docker container inspect` before the VM lock is released (or hands the lock to the keeper,
+  exit 125). Every docker call in the sweep and keeper is bounded to 5 s (`r1-trial-procs.py
+  docker`) and the sweep is wall-clock capped (<= 80 s worst case at defaults), so the exit-125
+  keeper always starts before the watchdog's 120 s SIGKILL even when docker hangs or is slow.
 - Because the runner image fixes `--osworld`, `--python` and `--claude`, those three arguments
   need not exist on the host in Linux runner mode (pass `-` or host paths).
 - **Arm (c) (`self-check`)** requires `MYCO_R1_RUNNER_IMAGE` (refused before taking the lock

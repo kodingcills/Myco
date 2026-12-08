@@ -34,19 +34,21 @@
 # - Outer bounds, checked every second:
 #   - Wall cap, 2400 s from the driver's start. The driver's own bound ends the launch at
 #     1800 s, the runner bound kills its group at most 60 s later, the driver's sweep takes at
-#     most its 60 s grace plus about 11 s, and the stamp check and the RECORD line follow. So the
-#     cap leaves about 8 minutes (2400 - 1931 s) above the driver's worst case and never
-#     pre-empts it; it acts
-#     only on a driver that hangs.
+#     most its 60 s grace plus at most 15 s of bounded post-SIGKILL verification and docker calls
+#     (each docker call is capped at 5 s; <= 80 s worst case including an in-flight call), and
+#     the stamp check and the RECORD line follow. So the cap leaves about 7.5 minutes
+#     (2400 - 1940 s) above the driver's worst case and never pre-empts it; it acts only on a
+#     driver that hangs.
 #   - Disk floor, 2 GiB free on the results root. The driver refuses to start below 10 GiB
 #     (DISK_FLOOR_KIB); the watchdog's floor is lower so a trial that starts above 10 GiB is
 #     never stopped for the space it is expected to use, and stops one that is filling the disk
 #     before the Mac's 1.5 GB pause line. A df that cannot be read is logged and never acts.
 #   On a breach it logs BREACH with the reason, sends SIGTERM to the driver's process group
-#   (the driver then stops the trial and frees the lock itself), and SIGKILL to the group if
-#   the driver is still alive 120 s later (above the driver's sweep of about 71 s). SIGKILL is
-#   sent only while the driver lives: once it has exited, its group may hold the lock keeper
-#   (driver exit 125), which must outlive it.
+#   (the driver then stops the trial and frees the lock itself, or starts the exit-125 keeper),
+#   and SIGKILL to the group if the driver is still alive 120 s later (at least 40 s above the
+#   driver's worst-case 80 s bounded sweep, even when docker hangs or is slow). SIGKILL is sent
+#   only while the driver lives: once it has exited, its group may hold the lock keeper (driver
+#   exit 125), which must outlive it.
 # - SIGHUP, SIGINT, SIGQUIT and SIGTERM to the watchdog are logged (SIGNAL) and stop the driver
 #   the same way. Under nohup a hangup is ignored and the trial goes on.
 # - Whatever ends it, it logs one END line: the driver's exit code (or "unknown" when the
@@ -54,8 +56,15 @@
 #   SIGNAL_INT, SIGNAL_QUIT, SIGNAL_TERM, WATCHDOG_ERROR) and the elapsed time.
 # - It never relaunches the driver, and never touches the VM lock: the driver holds it.
 # - Known limits: SIGKILL to the watchdog cannot be trapped and leaves the driver running
-#   unwatched, with no END line. A SIGKILL to the driver's group kills its trial sweep; the
-#   trial's own processes, in sessions of their own, then hold the lock until they die.
+#   unwatched, with no END line. A SIGKILL to the driver's group kills its trial sweep; in a host
+#   trial the trial's own processes (in sessions of their own) may still hold the lock until they
+#   die, but in a Linux-runner container trial on macOS a SIGKILL to the driver mid-trial (before
+#   any exit-125 keeper exists) frees the VM lock immediately while the `docker run` client and
+#   the runner container live on in the VM. This is mitigated by bounding every docker call (5 s)
+#   and the whole sweep (<= 80 s worst case) in `r1-evidence-drive.sh`, so on every watchdog
+#   breach or signal the driver finishes its sweep or hands the lock to the exit-125 keeper (in
+#   its own session) before the watchdog's 120 s SIGKILL ever fires; only an external SIGKILL to
+#   the driver can bypass that.
 # - Signal handling (#1166). Until the driver's pid is recorded, a signal is only remembered
 #   and is acted on at the next dispatch point: right after the EXIT trap is armed (END, no
 #   driver started) and right after the pid is recorded (the driver is stopped). So a signal
