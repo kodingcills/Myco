@@ -357,16 +357,25 @@ fi
 `;
 
 /**
- * ps that records each full-table read (one per driver scan) before running the real one, and,
- * while the hide file exists, leaves out the rows of the process group it names.
+ * ps that records each full-table read (one per driver scan) both before (`scans`) and after
+ * (`scans-done`) running `/bin/ps`, and, while the hide file exists, leaves out the rows of the
+ * process group it names. Recording both ends closes the window-gate race (#1189 N1 / #1182):
+ * the gate opens only after `/bin/ps` has finished (`scans-done`), so that scan can never have
+ * seen a process started after the gate; `inWindow` checks `scans`, so any next scan that has
+ * even started `/bin/ps` counts as leaving the window.
  */
 const SCAN_PS = `#!/bin/bash
 if [ "$*" = "-A -o pid=,ppid=,pgid=,stat=,lstart=" ]; then
   echo scan >> "$STUB_DIR/scans"
   if [ -f "$STUB_DIR/hide" ]; then
     /bin/ps "$@" | awk -v g="$(cat "$STUB_DIR/hide")" '$3 != g'
-    exit "\${PIPESTATUS[0]}"
+    rc="\${PIPESTATUS[0]}"
+  else
+    /bin/ps "$@"
+    rc=$?
   fi
+  echo scan >> "$STUB_DIR/scans-done"
+  exit "$rc"
 fi
 exec /bin/ps "$@"
 `;
@@ -680,11 +689,11 @@ const readPid = (f: Fixture, name: string) =>
 type Action =
   | NodeJS.Signals
   | null
-  | { group: NodeJS.Signals; afterMs: number }
+  | { group: NodeJS.Signals; afterMs: number; orphanWorker?: boolean }
   | { killLauncher: true; afterMs: number; readOnlyLog?: boolean };
 
-const scanCount = (f: Fixture) => {
-  const path = join(f.stub, "scans");
+const scanCount = (f: Fixture, file: "scans" | "scans-done" = "scans-done") => {
+  const path = join(f.stub, file);
   return existsSync(path) ? readFileSync(path, "utf8").split("\n").length - 1 : 0;
 };
 
@@ -725,14 +734,14 @@ async function runWithRunner(
   let afterScan = 0;
   if (aligned) {
     await waitFor(join(f.stub, "at-gate"), 30_000, 5);
-    const before = scanCount(f);
+    const before = scanCount(f, "scans-done");
     // Scans are a second apart; under load one python start can take far longer (#1166).
     const until = Date.now() + 30_000;
-    while (scanCount(f) === before) {
+    while (scanCount(f, "scans-done") === before) {
       if (Date.now() > until) throw new Error("the driver never scanned");
       await sleep(5);
     }
-    afterScan = scanCount(f);
+    afterScan = scanCount(f, "scans");
     writeFileSync(join(f.stub, "go"), "");
   }
   await waitFor(join(f.stub, "runner-started"), 30_000, aligned ? 5 : 50);
@@ -748,13 +757,34 @@ async function runWithRunner(
   if (typeof action === "string") child.kill(action);
   else if (action !== null) {
     await sleep(action.afterMs);
-    if ("group" in action) process.kill(-(child.pid as number), action.group);
-    else {
+    if ("group" in action) {
+      // #1189 N1 / #1182: on a loaded runner, the driver's reap() scan on SIGHUP/SIGINT can run
+      // before outer-bound -> inner-bound -> runner -> worker.terminate() finishes killing the
+      // worker. While the worker is still live, reap() finds an unregistered docker cp via
+      // worker's ppid instead of the register (making the unregistered-docker mutant fail
+      // `escaped(r)` in runs 48077629011 and 48078564324). Stopping the worker first (still
+      // inside the scan window, verified by `inWindow` below) guarantees docker cp is already
+      // orphaned before the group signal arrives, so only the register can stop it.
+      if (action.orphanWorker) {
+        const workerPid = readPid(f, "worker");
+        const dockerPid = readPid(f, "docker");
+        process.kill(workerPid, "SIGKILL");
+        const reparentedUntil = Date.now() + 500;
+        while (Date.now() < reparentedUntil) {
+          const ppid = spawnSync("ps", ["-o", "ppid=", "-p", String(dockerPid)], {
+            encoding: "utf8",
+          }).stdout.trim();
+          if (ppid !== "" && ppid !== String(workerPid)) break;
+          await sleep(5);
+        }
+      }
+      process.kill(-(child.pid as number), action.group);
+    } else {
       if (action.readOnlyLog)
         chmodSync(join(f.results, "drive-logs", RUN_ID, "progress.log"), 0o444);
       process.kill(readPid(f, "stub"), "SIGKILL");
     }
-    inWindow = scanCount(f) === afterScan;
+    inWindow = scanCount(f, "scans") === afterScan;
   }
   let violations = 0;
   let polls = 0;
@@ -1355,7 +1385,7 @@ describe("r1-evidence-drive.sh lock and exit paths", SLOW, () => {
     async (signal, status) => {
       const r = await runInWindow(
         "docker",
-        { group: signal, afterMs: 100 },
+        { group: signal, afterMs: 100, orphanWorker: true },
         { MYCO_R1_DRIVE_KILL_GRACE_S: "10" },
       );
       expect(r.inWindow).toBe(true);
@@ -1731,7 +1761,7 @@ describe("r1-evidence-drive.sh mutants", SLOW, () => {
     const dir = providerMutant("    if os.environ.get(TRIAL_GROUPS_ENV):\n", "    if False:\n");
     const r = await mutantInWindow(
       "docker",
-      { group: "SIGHUP", afterMs: 100 },
+      { group: "SIGHUP", afterMs: 100, orphanWorker: true },
       { MYCO_R1_DRIVE_KILL_GRACE_S: "10", STUB_FLEET_DIR: dir },
     );
     expect(r.inWindow).toBe(true);
