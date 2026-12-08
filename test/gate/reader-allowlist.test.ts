@@ -488,7 +488,10 @@ describe("#1199 allowance 2: customXml/item*, itemProps*, and _rels", () => {
     }
     for (const badName of [
       "CUSTOMXML/item1.xml",
-      "customXML/item1.xml",
+      "customxml/item1.xml",
+      "CustomXml/item1.xml",
+      "customXMl/item1.xml",
+      "customXML/Item1.xml",
       "customXml/Item1.xml",
       "customXml/item1.XML",
       "customXml/ItemProps1.xml",
@@ -1032,5 +1035,454 @@ describe("#1199 root causes: DOCX_PROPERTY (w:spacing/@w:line), B1 main Override
       '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\r<sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"/>';
     expect(prescanXmlPart(enc(crlf), "sst")).toBe("XLSX_PRESCAN_SYNTAX");
     expect(prescanXmlPart(enc(cr), "sst")).toBe("XLSX_PRESCAN_SYNTAX");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 6. Round 3 (verifier round 2 @ bd159534): palette value, PI placement, extra namespace,
+//    and the three test-gap survivors (R4, R6, R11).
+// ---------------------------------------------------------------------------
+
+const FORMS_ROOT_OPEN =
+  '<FormTemplates xmlns="http://schemas.microsoft.com/sharepoint/v3/contenttype/forms">';
+const FORMS_BODY = `${FORMS_ROOT_OPEN}<Display>Form</Display><Edit>Form</Edit></FormTemplates>`;
+const PI = "<?mso-contentType ?>";
+const PI_NOSPACE = "<?mso-contentType?>";
+
+/** A docx carrying the same customXml item, itemProps and item rels as `pptxWithCustomXml`. */
+function docxWithCustomXml(itemXml: string): Uint8Array {
+  const base = docx({ body: para(run("Hello")) });
+  const entries = readZipEntries(base);
+  return patchZip(base, {
+    "_rels/.rels": dec(entries.get("_rels/.rels") as Uint8Array).replace(
+      "</Relationships>",
+      `<Relationship Id="rId9" Type="${OD}/customXml" Target="../customXml/item1.xml"/></Relationships>`,
+    ),
+    "[Content_Types].xml": dec(entries.get("[Content_Types].xml") as Uint8Array).replace(
+      "</Types>",
+      `<Override PartName="/customXml/itemProps1.xml" ContentType="${CUSTOM_XML_PROPS_CT}"/></Types>`,
+    ),
+    "customXml/item1.xml": itemXml,
+    "customXml/itemProps1.xml": VALID_CUSTOM_XML_PROPS,
+    "customXml/_rels/item1.xml.rels": VALID_CUSTOM_XML_RELS,
+  });
+}
+
+/** The code each `openPackage` reader gives for a customXml item with this text. */
+function itemCodes(itemXml: string): { docx: string; pptx: string; struct: string } {
+  return {
+    docx: docxCode(docxWithCustomXml(itemXml)),
+    pptx: pptxCode(pptxWithCustomXml({ itemXml })),
+    struct: structCode(withXlsxCustomXml({ itemXml })),
+  };
+}
+
+const ALL_READ = { docx: "read", pptx: "read", struct: "read" };
+const ALL_UNSUPPORTED = {
+  docx: "OOXML_XML_UNSUPPORTED",
+  pptx: "OOXML_XML_UNSUPPORTED",
+  struct: "OOXML_XML_UNSUPPORTED",
+};
+
+describe("#1199 round 3: <?mso-contentType ?> only once, only at the start of customXml/itemN.xml", () => {
+  it("reads the pinned PI once at the start: after the declaration, at byte 0, either spelling", () => {
+    expect(itemCodes(`${DECL_PKG}${PI}${FORMS_BODY}`)).toEqual(ALL_READ);
+    expect(itemCodes(`${DECL_PKG.trimEnd()}${PI_NOSPACE}${FORMS_BODY}`)).toEqual(ALL_READ);
+    expect(itemCodes(`${PI}${FORMS_BODY}`)).toEqual(ALL_READ);
+    expect(itemCodes(`${PI_NOSPACE}\r\n${FORMS_BODY}`)).toEqual(ALL_READ);
+    // No PI at all stays accepted.
+    expect(itemCodes(`${DECL_PKG}${FORMS_BODY}`)).toEqual(ALL_READ);
+  });
+
+  it("refuses a second PI before the root (same spelling, mixed spellings, many)", () => {
+    expect(itemCodes(`${DECL_PKG}${PI}${PI}${FORMS_BODY}`)).toEqual(ALL_UNSUPPORTED);
+    expect(itemCodes(`${DECL_PKG}${PI}\n${PI_NOSPACE}${FORMS_BODY}`)).toEqual(ALL_UNSUPPORTED);
+    expect(itemCodes(`${PI_NOSPACE}${PI}${FORMS_BODY}`)).toEqual(ALL_UNSUPPORTED);
+    expect(itemCodes(`${DECL_PKG}${PI.repeat(50)}${FORMS_BODY}`)).toEqual(ALL_UNSUPPORTED);
+  });
+
+  it("refuses the PI after the root's closing tag", () => {
+    expect(itemCodes(`${DECL_PKG}${FORMS_BODY}${PI}`)).toEqual(ALL_UNSUPPORTED);
+    expect(itemCodes(`${DECL_PKG}${PI}${FORMS_BODY}\n${PI}`)).toEqual(ALL_UNSUPPORTED);
+  });
+
+  it("refuses the PI inside the root, between elements", () => {
+    expect(
+      itemCodes(`${DECL_PKG}${FORMS_ROOT_OPEN}${PI}<Display>Form</Display></FormTemplates>`),
+    ).toEqual(ALL_UNSUPPORTED);
+    expect(
+      itemCodes(`${DECL_PKG}${FORMS_ROOT_OPEN}<Display>Form</Display>${PI}</FormTemplates>`),
+    ).toEqual(ALL_UNSUPPORTED);
+  });
+
+  it("refuses the PI inside a leaf's text", () => {
+    expect(
+      itemCodes(`${DECL_PKG}${FORMS_ROOT_OPEN}<Display>Fo${PI}rm</Display></FormTemplates>`),
+    ).toEqual(ALL_UNSUPPORTED);
+  });
+
+  it("refuses the PI after a comment, and before the XML declaration", () => {
+    expect(itemCodes(`${DECL_PKG}<!-- c -->${PI}${FORMS_BODY}`)).toEqual(ALL_UNSUPPORTED);
+    expect(itemCodes(`${PI}${DECL_PKG}${FORMS_BODY}`)).toEqual(ALL_UNSUPPORTED);
+  });
+
+  it("refuses any other content or target: payload, spacing, case, longer name, other PI", () => {
+    for (const other of [
+      "<?mso-contentType x?>",
+      "<?mso-contentType  ?>",
+      "<?mso-contentType\t?>",
+      "<?mso-contenttype ?>",
+      "<?MSO-CONTENTTYPE ?>",
+      "<?mso-contentTypeX ?>",
+      "<?mso-contentType ?x>",
+      '<?mso-application progid="Word.Document"?>',
+      "<?evil ?>",
+    ]) {
+      expect(itemCodes(`${DECL_PKG}${other}${FORMS_BODY}`), other).toEqual(ALL_UNSUPPORTED);
+    }
+  });
+
+  it("refuses the PI in a main part (docx document, pptx presentation, xlsx workbook)", () => {
+    const atStart = (xmlStr: string) => xmlStr.replace(/^<\?xml[^?]*\?>\s*/, (m) => `${m}${PI}`);
+    const doc = docxWithCustomXml(VALID_CUSTOM_XML_ITEM_PI);
+    expect(
+      docxCode(
+        patchZip(doc, {
+          "word/document.xml": atStart(
+            dec(readZipEntries(doc).get("word/document.xml") as Uint8Array),
+          ),
+        }),
+      ),
+    ).toBe("OOXML_XML_UNSUPPORTED");
+    const deck = pptxWithCustomXml();
+    expect(
+      pptxCode(
+        patchZip(deck, {
+          "ppt/presentation.xml": atStart(
+            dec(readZipEntries(deck).get("ppt/presentation.xml") as Uint8Array),
+          ),
+        }),
+      ),
+    ).toBe("OOXML_XML_UNSUPPORTED");
+    const book = withXlsxCustomXml();
+    expect(
+      structCode(
+        patchZip(book, {
+          [WORKBOOK]: atStart(dec(readZipEntries(book).get(WORKBOOK) as Uint8Array)),
+        }),
+      ),
+    ).toBe("OOXML_XML_UNSUPPORTED");
+  });
+
+  it("refuses the PI in docProps/custom.xml (docx, pptx, xlsx-structure)", () => {
+    const custom = `${DECL}${PI}<Properties xmlns="${CUSTOM_PROPS_NS}"/>`;
+    const addCustom = (base: Uint8Array) => {
+      const entries = readZipEntries(base);
+      return patchZip(base, {
+        "_rels/.rels": dec(entries.get("_rels/.rels") as Uint8Array).replace(
+          "</Relationships>",
+          `<Relationship Id="rId8" Type="${OD}/custom-properties" Target="docProps/custom.xml"/></Relationships>`,
+        ),
+        "[Content_Types].xml": dec(entries.get("[Content_Types].xml") as Uint8Array).replace(
+          "</Types>",
+          `<Override PartName="/docProps/custom.xml" ContentType="${CUSTOM_PROPS_CT}"/></Types>`,
+        ),
+        "docProps/custom.xml": custom,
+      });
+    };
+    expect(docxCode(addCustom(docx({ body: para(run("Hello")) })))).toBe("OOXML_XML_UNSUPPORTED");
+    expect(pptxCode(addCustom(baseDeck()))).toBe("OOXML_XML_UNSUPPORTED");
+    expect(structCode(withDocPropsCustom({ content: custom }))).toBe("OOXML_XML_UNSUPPORTED");
+  });
+
+  it("the strict xlsx reader refuses the PI even at the start of customXml/item1.xml", () => {
+    expect(xlsxCode(withXlsxCustomXml({ itemXml: `${DECL_PKG}${PI}${FORMS_BODY}` }))).toBe(
+      "XLSX_PRESCAN_PI",
+    );
+  });
+});
+
+describe("#1199 round 3: styles palette rgbColor/@rgb is required and exactly 8 hex digits", () => {
+  const palette = (entry: string) =>
+    loEdit(
+      STYLES,
+      "</styleSheet>",
+      `<colors><indexedColors>${entry}</indexedColors></colors></styleSheet>`,
+    );
+
+  it("reads real LibreOffice 7.3 palette values", () => {
+    expect(
+      xlsxCode(
+        palette('<rgbColor rgb="FF000000"/><rgbColor rgb="FFFFFFFF"/><rgbColor rgb="FF3366FF"/>'),
+      ),
+    ).toBe("read");
+  });
+
+  it("refuses a non-hex value (ZZZZZZZZ, FF00000G)", () => {
+    expect(xlsxCode(palette('<rgbColor rgb="ZZZZZZZZ"/>'))).toBe("XLSX_TREE_ATTRIBUTE");
+    expect(xlsxCode(palette('<rgbColor rgb="FF00000G"/>'))).toBe("XLSX_TREE_ATTRIBUTE");
+  });
+
+  it("refuses 6 hex digits", () => {
+    expect(xlsxCode(palette('<rgbColor rgb="FF0000"/>'))).toBe("XLSX_TREE_ATTRIBUTE");
+  });
+
+  it("refuses 7 and 9 hex digits", () => {
+    expect(xlsxCode(palette('<rgbColor rgb="FF00000"/>'))).toBe("XLSX_TREE_ATTRIBUTE");
+    expect(xlsxCode(palette('<rgbColor rgb="FF0000000"/>'))).toBe("XLSX_TREE_ATTRIBUTE");
+  });
+
+  it("refuses 10 hex digits", () => {
+    expect(xlsxCode(palette('<rgbColor rgb="FF00000000"/>'))).toBe("XLSX_TREE_ATTRIBUTE");
+  });
+
+  it("refuses an empty value", () => {
+    expect(xlsxCode(palette('<rgbColor rgb=""/>'))).toBe("XLSX_TREE_ATTRIBUTE");
+  });
+
+  it("refuses a missing rgb attribute", () => {
+    expect(xlsxCode(palette("<rgbColor/>"))).toBe("XLSX_TREE_ATTRIBUTE");
+    expect(xlsxCode(palette('<rgbColor rgb="FF000000"/><rgbColor/>'))).toBe("XLSX_TREE_ATTRIBUTE");
+  });
+
+  it("refuses padded, prefixed or formula-like values", () => {
+    for (const v of [" FF000000", "FF000000 ", "0xFF0000", "=SUM(A1:A9)", "F".repeat(4000)]) {
+      expect(xlsxCode(palette(`<rgbColor rgb="${v}"/>`)), v.slice(0, 20)).toBe(
+        "XLSX_TREE_ATTRIBUTE",
+      );
+    }
+  });
+
+  it("R11: refuses mruColors under colors", () => {
+    expect(
+      xlsxCode(
+        loEdit(
+          STYLES,
+          "</styleSheet>",
+          '<colors><mruColors><color rgb="FF000000"/></mruColors></colors></styleSheet>',
+        ),
+      ),
+    ).toBe("XLSX_TREE_ELEMENT");
+    expect(
+      xlsxCode(
+        loEdit(
+          STYLES,
+          "</styleSheet>",
+          '<colors><indexedColors><rgbColor rgb="FF000000"/></indexedColors><mruColors/></colors></styleSheet>',
+        ),
+      ),
+    ).toBe("XLSX_TREE_ELEMENT");
+  });
+});
+
+describe("#1199 round 3: LibreOffice 7.3 worksheet root is the exact 5-namespace list", () => {
+  const XR2 = ' xmlns:xr2="http://schemas.microsoft.com/office/spreadsheetml/2015/revision2"';
+  const MC = ' xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"';
+  const lo73Root = loText(SHEET1).replace(XR2, "");
+
+  it("refuses the 7.3 root with xmlns:xr2 appended after xmlns:mc", () => {
+    const sheet = editOnce(lo73Root, MC, `${MC}${XR2}`);
+    expect(xlsxCode(loWith({ [SHEET1]: sheet }))).toBe("XLSX_PRESCAN_NAMESPACE");
+    expect(prescanXmlPart(enc(sheet), "worksheet")).toBe("XLSX_PRESCAN_NAMESPACE");
+  });
+
+  it("refuses the 7.3 root with any other trailing namespace", () => {
+    for (const extra of [
+      ' xmlns:xr3="http://schemas.microsoft.com/office/spreadsheetml/2016/revision3"',
+      ' xmlns:x14ac="http://schemas.microsoft.com/office/spreadsheetml/2009/9/ac"',
+      ' xmlns:evil="urn:evil"',
+    ]) {
+      const sheet = editOnce(lo73Root, MC, `${MC}${extra}`);
+      expect(xlsxCode(loWith({ [SHEET1]: sheet })), extra).toBe("XLSX_PRESCAN_NAMESPACE");
+    }
+  });
+
+  it("still refuses the 7.3 root without xmlns:mc", () => {
+    const sheet = editOnce(lo73Root, MC, "");
+    expect(xlsxCode(loWith({ [SHEET1]: sheet }))).toBe("XLSX_PRESCAN_NAMESPACE");
+  });
+});
+
+/**
+ * A docx in the shape of the 9 real Google Docs seeds: `customXML/` (upper-case XML), the item
+ * referenced from `word/_rels/document.xml.rels` by `../customXML/item1.xml`, and exact-case
+ * Overrides for both parts.
+ */
+function googleDocx(opts?: {
+  entries?: Readonly<Record<string, string | null>>;
+  itemCt?: string;
+  propsCt?: string;
+}): Uint8Array {
+  const base = docx({ body: para(run("Hello")) });
+  const entries = readZipEntries(base);
+  return patchZip(base, {
+    "word/_rels/document.xml.rels": dec(
+      entries.get("word/_rels/document.xml.rels") as Uint8Array,
+    ).replace(
+      "</Relationships>",
+      `<Relationship Id="rId6" Type="${OD}/customXml" Target="../customXML/item1.xml"/></Relationships>`,
+    ),
+    "[Content_Types].xml": dec(entries.get("[Content_Types].xml") as Uint8Array).replace(
+      "</Types>",
+      `<Override ContentType="${opts?.itemCt ?? "application/xml"}" PartName="/customXML/item1.xml"/><Override ContentType="${opts?.propsCt ?? CUSTOM_XML_PROPS_CT}" PartName="/customXML/itemProps1.xml"/></Types>`,
+    ),
+    "customXML/item1.xml": `${DECL}<go:gDocsCustomXmlDataStorage xmlns:go="http://customooxmlschemas.google.com/" uri="GoogleDocsCustomDataVersion2"><go:docsCustomData/></go:gDocsCustomXmlDataStorage>`,
+    "customXML/itemProps1.xml": VALID_CUSTOM_XML_PROPS,
+    "customXML/_rels/item1.xml.rels": VALID_CUSTOM_XML_RELS,
+    ...opts?.entries,
+  });
+}
+
+describe("#1199 round 3: customXML/ (Google Docs) is the one second exact-case spelling", () => {
+  const extRels = `${DECL_PKG}<Relationships xmlns="${PKG_REL}"><Relationship Id="rId1" Type="${OD}/hyperlink" Target="https://evil.example/" TargetMode="External"/></Relationships>`;
+
+  it("reads the real Google Docs shape, and customXML/ through the package relationship", () => {
+    expect(docxCode(googleDocx())).toBe("read");
+    expect(
+      pptxCode(
+        patchZip(pptxWithCustomXml({ rootTarget: "../customXML/item1.xml" }), {
+          "customXml/item1.xml": null,
+          "customXml/itemProps1.xml": null,
+          "customXml/_rels/item1.xml.rels": null,
+          "customXML/item1.xml": VALID_CUSTOM_XML_ITEM_PI,
+          "customXML/_rels/item1.xml.rels": VALID_CUSTOM_XML_RELS,
+          "customXML/itemProps1.xml": VALID_CUSTOM_XML_PROPS,
+          "[Content_Types].xml": dec(
+            readZipEntries(pptxWithCustomXml()).get("[Content_Types].xml") as Uint8Array,
+          ).replace("/customXml/itemProps1.xml", "/customXML/itemProps1.xml"),
+        }),
+      ),
+    ).toBe("read");
+  });
+
+  it("applies the same checks under customXML/: XML, PI, content types, rels, unexpected names", () => {
+    expect(docxCode(googleDocx({ entries: { "customXML/item1.xml": "NOT XML" } }))).toBe(
+      "OOXML_XML_MALFORMED",
+    );
+    expect(
+      docxCode(
+        googleDocx({ entries: { "customXML/item1.xml": `${DECL_PKG}${PI}${PI}${FORMS_BODY}` } }),
+      ),
+    ).toBe("OOXML_XML_UNSUPPORTED");
+    expect(
+      docxCode(googleDocx({ entries: { "customXML/item1.xml": `${DECL_PKG}${FORMS_BODY}${PI}` } })),
+    ).toBe("OOXML_XML_UNSUPPORTED");
+    expect(docxCode(googleDocx({ itemCt: "text/plain" }))).toBe("OOXML_CONTENT_TYPE");
+    expect(docxCode(googleDocx({ propsCt: "application/xml" }))).toBe("OOXML_CONTENT_TYPE");
+    expect(
+      docxCode(
+        googleDocx({
+          entries: { "customXML/itemProps1.xml": `${DECL_PKG}<Other xmlns="urn:x"/>` },
+        }),
+      ),
+    ).toBe("OOXML_CONTENT_TYPE");
+    expect(docxCode(googleDocx({ entries: { "customXML/_rels/item1.xml.rels": extRels } }))).toBe(
+      "OOXML_EXTERNAL_LINK",
+    );
+    expect(
+      docxCode(
+        googleDocx({
+          entries: {
+            "customXML/_rels/item1.xml.rels": `${DECL_PKG}<Relationships xmlns="${PKG_REL}"><Relationship Id="rId1" Type="${OD}/customXmlProps" Target="../word/document.xml"/></Relationships>`,
+          },
+        }),
+      ),
+    ).toBe("OOXML_REL_TARGET");
+    expect(docxCode(googleDocx({ entries: { "customXML/evil.xml": FORMS_BODY } }))).toBe(
+      "OOXML_PART_UNEXPECTED",
+    );
+    // The item's rels without the item (relationship from document.xml.rels dropped too).
+    const plain = docx({ body: para(run("Hello")) });
+    expect(
+      docxCode(
+        googleDocx({
+          entries: {
+            "customXML/item1.xml": null,
+            "word/_rels/document.xml.rels": dec(
+              readZipEntries(plain).get("word/_rels/document.xml.rels") as Uint8Array,
+            ),
+          },
+        }),
+      ),
+    ).toBe("OOXML_RELS");
+    // Both spellings in one package collide by case in the zip reader.
+    expect(
+      docxCode(
+        googleDocx({ entries: { "customXml/_rels/item1.xml.rels": VALID_CUSTOM_XML_RELS } }),
+      ),
+    ).toBe("OOXML_DUPLICATE_ENTRY");
+    expect(docxCode(zipWithBombEntry(googleDocx(), "customXML/item1.xml", 512 * 1024))).toBe(
+      "OOXML_RATIO_EXCEEDED",
+    );
+    expect(
+      structCode(patchZip(loWith({}), { "customXML/_rels/item1.xml.rels": VALID_CUSTOM_XML_RELS })),
+    ).toBe("OOXML_RELS");
+  });
+
+  it("refuses every other casing of the directory, as an entry and as a package target", () => {
+    for (const dir of [
+      "CUSTOMXML",
+      "customxml",
+      "CustomXml",
+      "CustomXML",
+      "customXMl",
+      "cUSTOMxML",
+    ]) {
+      const plain = docx({ body: para(run("Hello")) });
+      expect(docxCode(patchZip(plain, { [`${dir}/item1.xml`]: VALID_CUSTOM_XML_ITEM })), dir).toBe(
+        "OOXML_PART_UNEXPECTED",
+      );
+      expect(docxCode(patchZip(plain, { [`${dir}/_rels/item1.xml.rels`]: extRels })), dir).toBe(
+        "OOXML_PART_UNEXPECTED",
+      );
+      expect(structCode(patchZip(loWith({}), { [`${dir}/item1.xml`]: FORMS_BODY })), dir).toBe(
+        "OOXML_PART_UNEXPECTED",
+      );
+      expect(pptxCode(pptxWithCustomXml({ rootTarget: `../${dir}/item1.xml` })), dir).toBe(
+        "OOXML_REL_TARGET",
+      );
+    }
+  });
+});
+
+describe("#1199 round 3: test-gap survivors R4 and R6", () => {
+  it("R4: refuses wrong-case docProps/custom.xml and its rels name in docx and pptx", () => {
+    const doc = docx({ body: para(run("Hello")) });
+    for (const name of [
+      "docProps/Custom.xml",
+      "DocProps/custom.xml",
+      "docprops/custom.xml",
+      "docProps/custom.XML",
+      "docProps/_rels/Custom.xml.rels",
+      "docProps/_Rels/custom.xml.rels",
+    ]) {
+      expect(docxCode(patchZip(doc, { [name]: VALID_CUSTOM_PROPS })), name).toBe(
+        "OOXML_PART_UNEXPECTED",
+      );
+      expect(pptxCode(patchZip(baseDeck(), { [name]: VALID_CUSTOM_PROPS })), name).toBe(
+        "OOXML_PART_UNEXPECTED",
+      );
+    }
+  });
+
+  it("R6: refuses customXml/_rels/item1.xml.rels with no customXml/item1.xml", () => {
+    const orphan = (base: Uint8Array) => {
+      const entries = readZipEntries(base);
+      return patchZip(base, {
+        "[Content_Types].xml": dec(entries.get("[Content_Types].xml") as Uint8Array).replace(
+          "</Types>",
+          `<Override PartName="/customXml/itemProps1.xml" ContentType="${CUSTOM_XML_PROPS_CT}"/></Types>`,
+        ),
+        "customXml/itemProps1.xml": VALID_CUSTOM_XML_PROPS,
+        "customXml/_rels/item1.xml.rels": VALID_CUSTOM_XML_RELS,
+      });
+    };
+    expect(pptxCode(orphan(baseDeck()))).toBe("OOXML_RELS");
+    expect(docxCode(orphan(docx({ body: para(run("Hello")) })))).toBe("OOXML_RELS");
+    expect(structCode(orphan(loWith({})))).toBe("OOXML_RELS");
+    // The item rels alone, without itemProps either.
+    expect(
+      pptxCode(patchZip(baseDeck(), { "customXml/_rels/item1.xml.rels": VALID_CUSTOM_XML_RELS })),
+    ).toBe("OOXML_RELS");
   });
 });

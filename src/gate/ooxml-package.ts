@@ -52,10 +52,13 @@ const CUSTOM_XML_REL = `${REL_NS}/customXml`;
 const CUSTOM_XML_PROPS_REL = `${REL_NS}/customXmlProps`;
 const CUSTOM_XML_PROPS_TYPE =
   "application/vnd.openxmlformats-officedocument.customXmlProperties+xml";
-const CUSTOM_XML_ITEM_RE = /^customXml\/item[1-9][0-9]*\.xml$/;
-const CUSTOM_XML_PROPS_RE = /^customXml\/itemProps[1-9][0-9]*\.xml$/;
-const CUSTOM_XML_RELS_RE = /^customXml\/_rels\/item[1-9][0-9]*\.xml\.rels$/;
-const ROOT_CUSTOM_XML_TARGET_RE = /^(?:\.\.\/)?customXml\/item[1-9][0-9]*\.xml$/;
+// The customXml directory has exactly two spellings, each exact-case: `customXml/` (Office,
+// LibreOffice) and `customXML/` (Google Docs `.docx` export, 9 of the 14 real docx seeds).
+// Any other casing is refused (OOXML_PART_UNEXPECTED / OOXML_REL_TARGET).
+const CUSTOM_XML_ITEM_RE = /^(?:customXml|customXML)\/item[1-9][0-9]*\.xml$/;
+const CUSTOM_XML_PROPS_RE = /^(?:customXml|customXML)\/itemProps[1-9][0-9]*\.xml$/;
+const CUSTOM_XML_RELS_RE = /^(?:customXml|customXML)\/_rels\/item[1-9][0-9]*\.xml\.rels$/;
+const ROOT_CUSTOM_XML_TARGET_RE = /^(?:\.\.\/)?(?:customXml|customXML)\/item[1-9][0-9]*\.xml$/;
 
 export interface Relationship {
   readonly id: string;

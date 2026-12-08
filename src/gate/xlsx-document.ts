@@ -530,6 +530,9 @@ const ATTR = new RegExp(`(${NAME})\\s*=\\s*(?:"([^"<]*)"|'([^'<]*)')`, "g");
 const XML_DECL =
   /^<\?xml\s+version\s*=\s*(["'])1\.[0-9]+\1(?:\s+encoding\s*=\s*(["'])utf-8\2)?(?:\s+standalone\s*=\s*(["'])(?:yes|no)\3)?\s*\?>/i;
 
+/** The two exact spellings of SharePoint's `customXml` item marker (#1199). */
+const MSO_CONTENT_TYPE_PIS = ["<?mso-contentType ?>", "<?mso-contentType?>"] as const;
+
 /** Parse one XML part. UTF-8 only; no DTD, CDATA or processing instructions. */
 export function parseXml(
   bytes: Uint8Array,
@@ -548,6 +551,15 @@ export function parseXml(
   // processing instruction and refuses it (XLSX_XML_UNSUPPORTED) below.
   const decl = XML_DECL.exec(text);
   let i = decl ? decl[0].length : 0;
+  // SharePoint's content-type marker (#1199), for `customXml/itemN.xml` only: one of the two
+  // pinned strings, at most once, after the declaration (or at the start without one) with
+  // only XML whitespace before it: before any comment, element or text. Any other processing
+  // instruction, or this one anywhere else or a second time, is refused below.
+  if (options?.allowMsoContentTypePi) {
+    const at = i + (/^[ \t\r\n]*/.exec(text.slice(i))?.[0].length ?? 0);
+    const pi = MSO_CONTENT_TYPE_PIS.find((p) => text.startsWith(p, at));
+    if (pi !== undefined) i = at + pi.length;
+  }
 
   interface Building {
     name: string;
@@ -577,16 +589,6 @@ export function parseXml(
       continue;
     }
     if (text.startsWith("<!DOCTYPE", i) || text.startsWith("<!ENTITY", i)) fail("XLSX_DTD");
-    if (options?.allowMsoContentTypePi) {
-      if (text.startsWith("<?mso-contentType ?>", i)) {
-        i += "<?mso-contentType ?>".length;
-        continue;
-      }
-      if (text.startsWith("<?mso-contentType?>", i)) {
-        i += "<?mso-contentType?>".length;
-        continue;
-      }
-    }
     if (text.startsWith("<!", i) || text.startsWith("<?", i)) fail("XLSX_XML_UNSUPPORTED");
     if (text.startsWith("</", i)) {
       CLOSE_TAG.lastIndex = i;
