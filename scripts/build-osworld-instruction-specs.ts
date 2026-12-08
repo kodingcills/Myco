@@ -8,8 +8,15 @@
  * configuration, not its evaluator, getters, gold files or output
  * (test/benchmark/independence.test.ts pins that). Each `stateFile` is the guest path of the
  * document the instruction asks to be changed or written, under the run's evidence location
- * (`osworld/home/user/...`); the seed document's name is the only task data used besides the
- * instruction.
+ * (`osworld/home/user/...`). Where the seed document sits comes from
+ * `src/gate/osworld-setup-paths.json` (#1191: the setup's download, open and launch paths only,
+ * recorded by `scripts/build-osworld-setup-paths.ts`); with the instruction, it is the only task
+ * data used. A spec with checks names its `seed`: the sealed copy of the document the setup
+ * opened (`osworld/seed/<guest path>`), which the gate compares the saved document with.
+ *
+ * It also writes `src/osworld-route/myco_document_targets.py`, the runner-side table of what the
+ * arm (b) capture copies out of the guest for each task (the `stateFile`'s guest path at DONE,
+ * the seed's at the episode's first turn).
  *
  * Run: `pnpm exec tsx scripts/build-osworld-instruction-specs.ts` (writes the JSON);
  *      `... --check` exits 1 when the JSON differs from what this script builds.
@@ -26,11 +33,28 @@ import { isEntryPoint } from "./entry-point.ts";
 
 const ROOT = resolve(import.meta.dirname, "..");
 export const TASKS_JSON = join(ROOT, "src", "gate", "osworld-tasks.json");
+/**
+ * Where each task's setup puts and opens its document (#1191), recorded from the allowed setup
+ * fields only by `scripts/build-osworld-setup-paths.ts`. The only other file this script reads.
+ */
+export const SETUP_PATHS_JSON = join(ROOT, "src", "gate", "osworld-setup-paths.json");
+/** The DONE capture's target table for the runner (#1191), written beside the tasks file. */
+export const TARGETS_PY = join(ROOT, "src", "osworld-route", "myco_document_targets.py");
 export const FAMILY = "osworld-instruction";
+
+interface SetupPaths {
+  readonly downloads: readonly string[];
+  readonly open: string | null;
+}
+const SETUP = (
+  JSON.parse(readFileSync(SETUP_PATHS_JSON, "utf8")) as {
+    tasks: Record<string, SetupPaths>;
+  }
+).tasks;
 
 /** What no spec establishes; carried by every spec with checks. */
 const UNNAMED =
-  "content the instruction does not name is not compared with the seed document (the gate has no seed fixture)";
+  "formatting outside the checked targets is not compared with the sealed seed; text, sheets, slides, tables and pictures are (#1191)";
 
 export interface SpecEntry {
   readonly id: string;
@@ -44,6 +68,23 @@ type Body = readonly Check[] | { readonly reason: UncertainReason; readonly deta
 
 const unc = (reason: UncertainReason, detail: string) => ({ reason, detail });
 
+/** Readers whose spec compares the saved document with the sealed seed (#1191 part B). */
+const SEALED_READERS: ReadonlySet<ReaderId> = new Set(["xlsx-document", "docx", "pptx"]);
+
+/**
+ * The guest path the instruction's document is saved at (#1191 part A). `name` is what the
+ * instruction table says: the seed's own file name (an edit in place: the path setup opens),
+ * another bare file name (an output the instruction names, saved beside the seed, LibreOffice's
+ * default folder), or a path with a folder (under the guest user's home, as the instruction
+ * says).
+ */
+export function documentPath(name: string, open: string | null): string {
+  if (name.includes("/")) return `/home/user/${name}`;
+  if (open === null) throw new Error(`no setup open step for ${name}`);
+  const slash = open.lastIndexOf("/");
+  return open.slice(slash + 1) === name ? open : `${open.slice(0, slash)}/${name}`;
+}
+
 function entry(
   id: string,
   sha: string,
@@ -53,12 +94,22 @@ function entry(
   body: Body,
   limits: readonly string[] = [],
 ): SpecEntry {
+  const setup = SETUP[id];
+  if (!setup) throw new Error(`no setup paths for ${id}: run build-osworld-setup-paths.ts`);
   const stateFile =
     guestPath === "PROFILE"
       ? "osworld/libreoffice/registrymodifications.xcu"
-      : `osworld/home/user/${guestPath}`;
+      : `osworld${documentPath(guestPath, setup.open)}`;
+  const sealed = Array.isArray(body) && SEALED_READERS.has(reader);
+  if (sealed && setup.open === null) throw new Error(`no seed to seal for ${id}`);
   const spec: InstructionSpec = Array.isArray(body)
-    ? { reader, instructionSha256: sha, checks: body as Check[], limits: [UNNAMED, ...limits] }
+    ? {
+        reader,
+        instructionSha256: sha,
+        checks: body as Check[],
+        ...(sealed ? { seed: `osworld/seed${setup.open}` } : {}),
+        limits: [UNNAMED, ...limits],
+      }
     : { reader, instructionSha256: sha, uncertain: body as InstructionSpec["uncertain"] & object };
   return { id, title, family: FAMILY, stateFile, spec };
 }
@@ -151,13 +202,13 @@ const CALC: SpecEntry[] = [
     CHART("a bar chart and a line chart")),
   entry("0a2e43bf-b26c-4631-a966-af9dfa12c9e5", "16caeb31d4d6e427356e32abd2c0471edfbf9a6f80a66d875d82453ecf53630c", "SalesRep.xlsx", "OSWorld Calc: Total row and line chart", "xlsx-document",
     CHART("a line chart")),
-  entry("4188d3a4-077d-46b7-9c86-23e1a036f6c1", "bfce940a96a6403c0547215f89b2fb390b43bfb7e37f435d47b52955dfe4a8c0", "Freeze_row_column2.xlsx", "OSWorld Calc: freeze A1:B1", "xlsx-document",
+  entry("4188d3a4-077d-46b7-9c86-23e1a036f6c1", "bfce940a96a6403c0547215f89b2fb390b43bfb7e37f435d47b52955dfe4a8c0", "Freeze_row_column.xlsx", "OSWorld Calc: freeze A1:B1", "xlsx-document",
     FORMAT("frozen panes")),
   entry("347ef137-7eeb-4c80-a3bb-0951f26a8aff", "b764ac3c39c9cabb15ff2f52d51580c85eee340035bb67b17d995fa6992cf3b2", "Create_column_charts_using_statistics.xlsx", "OSWorld Calc: two column charts of yearly costs", "xlsx-document",
     CHART("two column charts")),
   entry("eb03d19a-b88d-4de4-8a64-ca0ac66f426b", "6e17a23d60ea942a286924e9373d807e9a7266620e7f298102df5fa8cecd4bfa", "Students_Class_Subject_Marks.xlsx", "OSWorld Calc: transpose B2:F5 to B8", "xlsx-document",
     [c("xlsx.transpose", { from: "B2:F5", to: "B8" })]),
-  entry("0cecd4f3-74de-457b-ba94-29ad6b5dafb6", "61ae44b69bb5b0ee6e8b312a7b9c18b0655ced42b061e3e74405d8ffeb07ac11", "LARS_Science_Assessment_Resource_List_7-30-21.xlsx", "OSWorld Calc: rename and copy sheets", "xlsx-document",
+  entry("0cecd4f3-74de-457b-ba94-29ad6b5dafb6", "61ae44b69bb5b0ee6e8b312a7b9c18b0655ced42b061e3e74405d8ffeb07ac11", "copy_sheet_insert.xlsx", "OSWorld Calc: rename and copy sheets", "xlsx-document",
     FORMAT("sheet names and order")),
   entry("1d17d234-e39d-4ed7-b46f-4417922a4e7c", "0de28f39d06df1430129a738ad92f9ef08aaaf575e37fd329b66618cad8d7250", "FutureValue.xlsx", "OSWorld Calc: merged headers in Sheet2", "xlsx-document",
     SHEET2("the merged headers")),
@@ -167,7 +218,7 @@ const CALC: SpecEntry[] = [
     unc("SEED_RELATIVE", "which cells were blank (and so must copy the cell above) is known only from the seed")),
   entry("21df9241-f8d7-4509-b7f1-37e501a823f7", "c1f779d4e5c642c8f2e24964ea7d974ba9fccece82874b63f30680fdba703993", "Represent_in_millions_billions.xlsx", "OSWorld Calc: show Parameter in M and B", "xlsx-document",
     unc("TARGET_UNDETERMINED", "the instruction allows text or a number format, and does not fix how a whole number shows (\"2 M\" or \"2.0 M\")")),
-  entry("a9f325aa-8c05-4e4f-8341-9e4358565f4f", "525ced9e9cf3f4c51e80054d0e3391ab2a0a2fd18cdaf534068a2ce35f9bba42", "Movie_titles_garbage_clean.xlsx", "OSWorld Calc: clean movie titles", "xlsx-document",
+  entry("a9f325aa-8c05-4e4f-8341-9e4358565f4f", "525ced9e9cf3f4c51e80054d0e3391ab2a0a2fd18cdaf534068a2ce35f9bba42", "Movie_title_garbage_clean.xlsx", "OSWorld Calc: clean movie titles", "xlsx-document",
     [c("xlsx.columnTransform", { target: "Clean Movie Titles", source: "Garbage Movie Titles", transform: "titleCaseCollapse" })],
     ["a word is a run of non-space characters; its first character is upper-cased, the rest lower-cased"]),
   entry("6e99a1ad-07d2-4b66-a1ce-ece6d99c20a5", "c6d3d85a0748e22e6f8312bdc988222f99738fe4769b259182e5d85e83c8caa1", "Keep_Two_decimal_points.xlsx", "OSWorld Calc: two decimals in column spent", "xlsx-document",
@@ -269,8 +320,8 @@ const WRITER: SpecEntry[] = [
 const IMPRESS: SpecEntry[] = [
   entry("5d901039-a89c-4bfb-967b-bf66f4df075e", "6b8480d7306faf3123e50b5a122a7177caac46ae99f6e234227dc9736e4cdcd8", "CPD_Background_Investigation_Process.pptx", "OSWorld Impress: stretch the image to a cover page", "pptx",
     unc("TARGET_UNDETERMINED", "filling the whole page and keeping the image's proportion conflict unless the image is cropped or overflows; the instruction does not say which")),
-  entry("550ce7e7-747b-495f-b122-acdc4d0b8e54", "01c49f62291e9c04911990fc082d57c12f47389efcaba5f882164f8d87288346", "New_Club_Spring_2018_Training.data", "OSWorld Impress: strike through the first two lines", "none",
-    unc("NO_READER_FOR_OUTPUT", "the document has a .data name; the gate does not know its format")),
+  entry("550ce7e7-747b-495f-b122-acdc4d0b8e54", "01c49f62291e9c04911990fc082d57c12f47389efcaba5f882164f8d87288346", "New_Club_Spring_2018_Training.pptx", "OSWorld Impress: strike through the first two lines", "none",
+    unc("NO_READER_FOR_OUTPUT", "the spec was written when the document's name read as .data; the setup opens a .pptx (#1191), and checks for it are left to the readers follow-up")),
   entry("455d3c66-7dc6-4537-a39a-36d3e9119df7", "196799c04972879e376fd0a7b49a8d5c5dbcf7abd959382bdf88aed7091d8b30", "Desktop/res.png", "OSWorld Impress: export to res.png", "none",
     unc("NO_READER_FOR_OUTPUT", "the output is a PNG image of a slide; the gate has no image reader")),
   entry("af23762e-2bfd-4a1d-aada-20fa8de9ce07", "d52754cf2ffb0a54aa14558b3cc22120d23e9a16ed429b5c287872d83262df4b", "Forests.pptx", "OSWorld Impress: Summary Slide", "pptx",
@@ -297,8 +348,8 @@ const IMPRESS: SpecEntry[] = [
     [c("pptx.transition", { slides: 1, effect: "dissolve" })]),
   entry("ac9bb6cb-1888-43ab-81e4-a98a547918cd", "1b71f20ae87a769bf258a8db8f15f20f657dc3bd755b6b034aa350d7833149e6", "saa-format-guide.pptx", "OSWorld Impress: red slide number", "pptx",
     unc("TARGET_UNDETERMINED", "the slide number can be coloured on the master, a layout or each slide; the pptx reader judges only what each slide sets")),
-  entry("358aa0a7-6677-453f-ae35-e440f004c31e", "742257e9e2832c688ca97a4b892cbcdc31b42787f4ad83934d549a9c6fd50c50", "note-taking-strategies.file", "OSWorld Impress: Liberation Sans Narrow in all text boxes", "none",
-    unc("NO_READER_FOR_OUTPUT", "the document has a .file name; the gate does not know its format")),
+  entry("358aa0a7-6677-453f-ae35-e440f004c31e", "742257e9e2832c688ca97a4b892cbcdc31b42787f4ad83934d549a9c6fd50c50", "note-taking-strategies.pptx", "OSWorld Impress: Liberation Sans Narrow in all text boxes", "none",
+    unc("NO_READER_FOR_OUTPUT", "the spec was written when the document's name read as .file; the setup opens a .pptx (#1191), and checks for it are left to the readers follow-up")),
   entry("a669ef01-ded5-4099-9ea9-25e99b569840", "fb75bb8e51cede219168ef0c8437e916f34c6a140abf78e7f60c6d802b900bb1", "Writing-Outlines.pptx", "OSWorld Impress: unbulleted, aligned continuation on page 3", "pptx",
     unc("SEED_RELATIVE", "the indentation to match is that of the seed's \"main idea\" and \"sub topics\" lines, which the slide inherits from its layout (the pptx reader judges only what the slide sets)")),
   entry("73c99fb9-f828-43ce-b87a-01dc07faa224", "083c84842c33af08b471ebcbaf672c18ef7018734421c1d37ee462a291b4db67", "109_4.pptx", "OSWorld Impress: \"Page 1\" in slide 2's content box", "pptx",
@@ -371,7 +422,7 @@ const IMPRESS: SpecEntry[] = [
   entry("57667013-ea97-417c-9dce-2713091e6e2a", "f0ca440caf3a7a526e22596cbea1a7ce5ccac40f15ffd50e886c501a15696f3e", "1_2.pptx", "OSWorld Impress: exactly yellow text on slide 5", "pptx",
     [c("pptx.runs", { slides: 5, shape: "text", color: "FFFF00" })],
     ["\"exactly yellow\" is FFFF00"]),
-  entry("0a211154-fda0-48d0-9274-eaac4ce5486d", "77cc4edbebcd682897ad19af895f6557f08009f65c27b608d167492f05b4a159", "13_0_.pptx", "OSWorld Impress: yellow background where real people appear", "pptx",
+  entry("0a211154-fda0-48d0-9274-eaac4ce5486d", "77cc4edbebcd682897ad19af895f6557f08009f65c27b608d167492f05b4a159", "13_0.pptx", "OSWorld Impress: yellow background where real people appear", "pptx",
     unc("VISUAL_JUDGEMENT", "which slides show real people is a judgement about image content")),
   entry("a53f80cd-4a90-4490-8310-097b011433f6", "99532f85026b7c9af41c298e22839f2d73bcb095ab22d1e33c65f1dfc5c5cd44", "21_0.pptx", "OSWorld Impress: black bold titles, delete personal information", "pptx",
     unc("SEED_RELATIVE", "what personal information and icons slide 4 held is known only from the seed")),
@@ -457,13 +508,60 @@ export function buildTasksJson(current: string): string {
   return `${formatJson({ tasks: [...others, ...INSTRUCTION_SPECS] })}\n`;
 }
 
+const PROFILE_STATE = "osworld/libreoffice/registrymodifications.xcu";
+
+/**
+ * The runner's capture table (#1191): for each OSWorld task in the tasks file, the guest path
+ * the arm (b) capture copies at DONE (`"PROFILE"` for a profile task, captured by
+ * myco_profile_capture.py instead) and the guest path of the seed it seals at the episode's
+ * first turn (`None` when the spec compares no seed).
+ */
+export function buildTargetsPy(tasksJson: string): string {
+  const tasks = (
+    JSON.parse(tasksJson) as {
+      tasks: { id: string; stateFile: string; spec: { seed?: string } }[];
+    }
+  ).tasks.filter((t) => t.stateFile.startsWith("osworld/"));
+  const rows = tasks.map((t) => {
+    const state = t.stateFile === PROFILE_STATE ? "PROFILE" : t.stateFile.slice("osworld".length);
+    const seed =
+      t.spec.seed === undefined ? "None" : JSON.stringify(t.spec.seed.slice("osworld/seed".length));
+    return `    ${JSON.stringify(t.id)}: (${JSON.stringify(state)}, ${seed}),`;
+  });
+  return [
+    '"""What the arm (b) capture copies out of the guest, per OSWorld task (#1191). GENERATED.',
+    "",
+    "Written by scripts/build-osworld-instruction-specs.ts from src/gate/osworld-tasks.json; do not",
+    "edit (its --check fails on a difference). ``TARGETS[task id]`` is ``(document, seed)``: the guest",
+    "path of the document the gate reads at DONE (its ``stateFile`` under ``osworld/``), or",
+    '``"PROFILE"`` for a LibreOffice profile task (myco_profile_capture.py captures those); and the',
+    "guest path of the seed sealed at the episode's first turn (the spec's ``seed``), or ``None``.",
+    '"""',
+    "",
+    "TARGETS = {",
+    ...rows,
+    "}",
+    "",
+  ].join("\n");
+}
+
 if (isEntryPoint(import.meta.url)) {
   const current = readFileSync(TASKS_JSON, "utf8");
   const built = buildTasksJson(current);
+  const targets = buildTargetsPy(built);
   if (process.argv.includes("--check")) {
     if (built !== current) {
       process.stderr.write("src/gate/osworld-tasks.json is stale: run the builder\n");
       process.exit(1);
     }
-  } else writeFileSync(TASKS_JSON, built);
+    if (readFileSync(TARGETS_PY, "utf8") !== targets) {
+      process.stderr.write(
+        "src/osworld-route/myco_document_targets.py is stale: run the builder\n",
+      );
+      process.exit(1);
+    }
+  } else {
+    writeFileSync(TASKS_JSON, built);
+    writeFileSync(TARGETS_PY, targets);
+  }
 }

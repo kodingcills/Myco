@@ -64,7 +64,16 @@ function hfTasks(): Map<string, string> {
 }
 
 const entries = loadTasksFile(TASKS_JSON);
-const registry = buildRegistry(entries);
+/**
+ * #1191: the tests in this file judge each spec's CHECKS, so they run the specs without their
+ * sealed seed; the seal (part B) is covered in test/gate/osworld-seal.test.ts.
+ */
+const unsealed = entries.map((e) => {
+  if (e.family !== "osworld-instruction") return e;
+  const { seed: _seed, ...spec } = e.spec as InstructionSpec;
+  return { ...e, spec };
+});
+const registry = buildRegistry(unsealed);
 const instructionEntries = entries.filter((e) => e.family === "osworld-instruction");
 const specOf = (id: string) => {
   const e = instructionEntries.find((x) => x.id === id);

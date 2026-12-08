@@ -125,9 +125,10 @@ export interface OracleFamily {
    * for a (valid) spec, the task's `stateFile` among them. The gate reads every one through
    * the operator's evidence reader with the same rules as `stateFile` (any missing or
    * unreadable file is `uncertain`, never a verdict) and hands them to `decide` as
-   * `inputs.states`. Absent: the gate reads `stateFile` alone, as before.
+   * `inputs.states`. Absent: the gate reads `stateFile` alone, as before. `stateFile` is the
+   * task's own (a family whose extra files sit beside it, such as a sealed seed, #1191).
    */
-  stateFiles?(spec: unknown): readonly string[];
+  stateFiles?(spec: unknown, stateFile: string): readonly string[];
   /** Decide from persisted bytes and operator-side inputs only. May throw. */
   decide(bytes: Uint8Array, spec: unknown, ref: string, inputs?: OracleInputs): OracleOutput;
 }

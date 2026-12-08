@@ -613,6 +613,8 @@ describe("#1103 F1: the route, DONE hook and capture modules are pinned by SHA-2
   it("pins the route, setup and capture modules the patched runner imports by name", () => {
     expect(Object.keys(OSWORLD_ROUTE_MODULES).sort()).toEqual([
       "src/osworld-route/myco_claude_code_agent.py",
+      "src/osworld-route/myco_document_capture.py",
+      "src/osworld-route/myco_document_targets.py",
       "src/osworld-route/myco_impress_setup.py",
       "src/osworld-route/myco_osworld_shim.py",
       "src/osworld-route/myco_profile_capture.py",
@@ -625,6 +627,8 @@ describe("#1103 F1: the route, DONE hook and capture modules are pinned by SHA-2
     // The grader's view of the pins, by the file name the launcher stages each one under.
     expect(Object.keys(ROUTE_MODULES).sort()).toEqual([
       "myco_claude_code_agent.py",
+      "myco_document_capture.py",
+      "myco_document_targets.py",
       "myco_impress_setup.py",
       "myco_osworld_shim.py",
       "myco_profile_capture.py",
