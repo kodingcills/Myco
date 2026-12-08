@@ -1637,11 +1637,23 @@ describe("r1-evidence-drive.sh mutants", SLOW, () => {
 
   it("docker. a docker cp started without registering its group fails the docker SIGHUP case", async () => {
     const dir = providerMutant("    if os.environ.get(TRIAL_GROUPS_ENV):\n", "    if False:\n");
-    const r = await runWithRunner(
+    // #1189 N1: the signal must land before the next scan for the mutant to show; on a loaded
+    // runner it can miss (seen on macOS CI three times). Retry the attempt, at most 3 times in
+    // all, until it lands; unlike runInWindow, a missed mutant attempt is not held to "no
+    // survivor" (the unregistered docker cp may outlive it either way). The last attempt is
+    // asserted whatever its window, so a case that never lands still fails.
+    let r = await runWithRunner(
       "docker",
       { group: "SIGHUP", afterMs: 100 },
       { MYCO_R1_DRIVE_KILL_GRACE_S: "10", STUB_FLEET_DIR: dir },
     );
+    for (let attempt = 2; !r.inWindow && attempt <= 3; attempt++) {
+      r = await runWithRunner(
+        "docker",
+        { group: "SIGHUP", afterMs: 100 },
+        { MYCO_R1_DRIVE_KILL_GRACE_S: "10", STUB_FLEET_DIR: dir },
+      );
+    }
     expect(r.inWindow).toBe(true);
     expect(escaped(r)).toBe(true);
   });
