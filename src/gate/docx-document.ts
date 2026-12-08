@@ -168,13 +168,14 @@ function intAttr(el: XmlElement | undefined, local: string): number | undefined 
 
 /**
  * Finite decimal number for `w:spacing/@w:line` (#1199): Google Docs `.docx` export writes
- * fractional line spacing (e.g. `406.9565217391305`) instead of rounding to an integer.
- * Refuses scientific notation, units, non-finite values, leading/trailing dots, or >16 fraction digits.
+ * non-negative fractional line spacing (e.g. `406.9565217391305`) instead of rounding to an
+ * integer. Refuses negative fractional values (integer negatives stay accepted as on main),
+ * scientific notation, units, non-finite values, leading/trailing dots, or >16 fraction digits.
  */
 function decimalAttr(el: XmlElement | undefined, local: string): number | undefined {
   const v = wAttr(el, local);
   if (v === undefined) return undefined;
-  if (!/^-?\d{1,9}(?:\.\d{1,16})?$/.test(v)) ooxmlFail("DOCX_PROPERTY");
+  if (!/^(?:-\d{1,9}|\d{1,9}(?:\.\d{1,16})?)$/.test(v)) ooxmlFail("DOCX_PROPERTY");
   return Number(v);
 }
 

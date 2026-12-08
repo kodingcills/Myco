@@ -206,8 +206,63 @@ describe("checkRelationships", () => {
       { overrides: [...OVERRIDES, "xl/styles.xml"] },
       "XLSX_PART_UNREFERENCED",
     ],
+    [
+      "a customXml relationship targeting itemProps instead of itemN (V2)",
+      {
+        names: [...LO_NAMES, "customXml/itemProps1.xml"],
+        rootRels: [...ROOT, rel("rId9", "customXml", "customXml/itemProps1.xml")],
+      },
+      "XLSX_REL_TARGET",
+    ],
+    [
+      "a customXml relationship with double parent climb (V2)",
+      { rootRels: [...ROOT, rel("rId9", "customXml", "../../customXml/item1.xml")] },
+      "XLSX_REL_TARGET",
+    ],
+    [
+      "a customXml relationship targeting item0 (V2)",
+      { rootRels: [...ROOT, rel("rId9", "customXml", "../customXml/item0.xml")] },
+      "XLSX_REL_TARGET",
+    ],
+    [
+      "a customXml relationship with an absolute target (V2)",
+      {
+        names: [...LO_NAMES, "customXml/item1.xml"],
+        rootRels: [...ROOT, rel("rId9", "customXml", "/customXml/item1.xml")],
+      },
+      "XLSX_REL_TARGET",
+    ],
   ])("%s", (_name, change, code) => {
     expect(checkRelationships({ ...base, ...change })).toBe(code);
+  });
+
+  it("refuses an internal image relationship in drawing rels (V12) and a comments relationship in worksheet rels (V13)", () => {
+    // V12: drawing rels must stay empty (no internal image relationship).
+    expect(
+      checkRelationships({
+        ...base,
+        names: [
+          ...LO_NAMES,
+          "xl/worksheets/_rels/sheet1.xml.rels",
+          "xl/drawings/drawing1.xml",
+          "xl/drawings/_rels/drawing1.xml.rels",
+        ],
+        sheetRels: new Map([[SHEET1, [rel("rId1", "drawing", "../drawings/drawing1.xml")]]]),
+        sheetDrawingIds: new Map([[SHEET1, ["rId1"]]]),
+        drawingRels: new Map([
+          ["xl/drawings/drawing1.xml", [rel("rId1", "image", "../media/image1.png")]],
+        ]),
+      }),
+    ).toBe("XLSX_REL_TARGET");
+
+    // V13: worksheet rels allow drawing relationships only (no comments relationship).
+    expect(
+      checkRelationships({
+        ...base,
+        names: [...LO_NAMES, "xl/worksheets/_rels/sheet1.xml.rels"],
+        sheetRels: new Map([[SHEET1, [rel("rId1", "comments", "../comments1.xml")]]]),
+      }),
+    ).toBe("XLSX_REL_TARGET");
   });
 });
 

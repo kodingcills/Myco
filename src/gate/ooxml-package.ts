@@ -52,10 +52,10 @@ const CUSTOM_XML_REL = `${REL_NS}/customXml`;
 const CUSTOM_XML_PROPS_REL = `${REL_NS}/customXmlProps`;
 const CUSTOM_XML_PROPS_TYPE =
   "application/vnd.openxmlformats-officedocument.customXmlProperties+xml";
-const CUSTOM_XML_ITEM_RE = /^customXml\/item[1-9][0-9]*\.xml$/i;
-const CUSTOM_XML_PROPS_RE = /^customXml\/itemProps[1-9][0-9]*\.xml$/i;
-const CUSTOM_XML_RELS_RE = /^customXml\/_rels\/item[1-9][0-9]*\.xml\.rels$/i;
-const ROOT_CUSTOM_XML_TARGET_RE = /^(?:\.\.\/)?customXml\/item[1-9][0-9]*\.xml$/i;
+const CUSTOM_XML_ITEM_RE = /^customXml\/item[1-9][0-9]*\.xml$/;
+const CUSTOM_XML_PROPS_RE = /^customXml\/itemProps[1-9][0-9]*\.xml$/;
+const CUSTOM_XML_RELS_RE = /^customXml\/_rels\/item[1-9][0-9]*\.xml\.rels$/;
+const ROOT_CUSTOM_XML_TARGET_RE = /^(?:\.\.\/)?customXml\/item[1-9][0-9]*\.xml$/;
 
 export interface Relationship {
   readonly id: string;
@@ -228,9 +228,7 @@ export function openPackage(bytes: Uint8Array, mainTypes: ReadonlySet<string>): 
   const overrides = kids(types, "Override", TYPES_NS);
   const defaults = kids(types, "Default", TYPES_NS);
   const overrideType = (name: string): string | undefined =>
-    overrides
-      .find((o) => o.attrs.get("PartName")?.toLowerCase() === `/${name}`.toLowerCase())
-      ?.attrs.get("ContentType");
+    overrides.find((o) => o.attrs.get("PartName") === `/${name}`)?.attrs.get("ContentType");
   const contentType = (name: string): string | undefined => {
     const ov = overrideType(name);
     if (ov !== undefined) return ov;
@@ -249,16 +247,19 @@ export function openPackage(bytes: Uint8Array, mainTypes: ReadonlySet<string>): 
 
   // Narrow validation for benign optional parts (#1199): `docProps/custom.xml` and `customXml/*`.
   // Never read as task state; size-capped and zip-bomb checked by readZipEntries above.
-  const entryByLower = new Map<string, string>();
-  for (const name of entries.keys()) entryByLower.set(name.toLowerCase(), name);
-
-  const customPropsName = entryByLower.get("docprops/custom.xml");
-  if (customPropsName !== undefined) {
-    if (overrideType(customPropsName) !== CUSTOM_PROPS_TYPE) ooxmlFail("OOXML_CONTENT_TYPE");
-    const customRoot = xml(customPropsName);
+  for (const name of entries.keys()) {
+    const lower = name.toLowerCase();
+    if (lower === "docprops/custom.xml" && name !== "docProps/custom.xml")
+      ooxmlFail("OOXML_PART_UNEXPECTED");
+    if (lower === "docprops/_rels/custom.xml.rels" && name !== "docProps/_rels/custom.xml.rels")
+      ooxmlFail("OOXML_PART_UNEXPECTED");
+  }
+  if (entries.has("docProps/custom.xml")) {
+    if (overrideType("docProps/custom.xml") !== CUSTOM_PROPS_TYPE) ooxmlFail("OOXML_CONTENT_TYPE");
+    const customRoot = xml("docProps/custom.xml");
     if (customRoot?.local !== "Properties" || customRoot.ns !== CUSTOM_PROPS_NS)
       ooxmlFail("OOXML_CONTENT_TYPE");
-    const customRels = rels(customPropsName);
+    const customRels = rels("docProps/custom.xml");
     for (const r of customRels.values()) {
       if (r.external) ooxmlFail("OOXML_EXTERNAL_LINK");
       ooxmlFail("OOXML_REL_TARGET");
@@ -267,7 +268,7 @@ export function openPackage(bytes: Uint8Array, mainTypes: ReadonlySet<string>): 
   for (const r of rootRels.values()) {
     if (r.type !== CUSTOM_XML_REL) continue;
     if (!CUSTOM_XML_ITEM_RE.test(r.target)) ooxmlFail("OOXML_REL_TARGET");
-    if (!entryByLower.has(r.target.toLowerCase())) ooxmlFail("OOXML_PART_MISSING");
+    if (!entries.has(r.target)) ooxmlFail("OOXML_PART_MISSING");
   }
   for (const [name, data] of entries) {
     if (!name.toLowerCase().startsWith("customxml/")) continue;
@@ -283,7 +284,7 @@ export function openPackage(bytes: Uint8Array, mainTypes: ReadonlySet<string>): 
         if (r.external) ooxmlFail("OOXML_EXTERNAL_LINK");
         if (r.type !== CUSTOM_XML_PROPS_REL || !CUSTOM_XML_PROPS_RE.test(r.target))
           ooxmlFail("OOXML_REL_TARGET");
-        if (!entryByLower.has(r.target.toLowerCase())) ooxmlFail("OOXML_PART_MISSING");
+        if (!entries.has(r.target)) ooxmlFail("OOXML_PART_MISSING");
       }
     } else if (CUSTOM_XML_PROPS_RE.test(name)) {
       if (overrideType(name) !== CUSTOM_XML_PROPS_TYPE) ooxmlFail("OOXML_CONTENT_TYPE");
@@ -292,7 +293,7 @@ export function openPackage(bytes: Uint8Array, mainTypes: ReadonlySet<string>): 
         ooxmlFail("OOXML_CONTENT_TYPE");
     } else if (CUSTOM_XML_RELS_RE.test(name)) {
       const owner = name.replace("/_rels/", "/").replace(/\.rels$/, "");
-      if (!entryByLower.has(owner.toLowerCase())) ooxmlFail("OOXML_RELS");
+      if (!entries.has(owner)) ooxmlFail("OOXML_RELS");
     } else {
       ooxmlFail("OOXML_PART_UNEXPECTED");
     }
