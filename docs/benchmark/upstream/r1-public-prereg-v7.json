@@ -1,0 +1,692 @@
+{
+  "schema": "myco.prereg.r1-public/3",
+  "status": "frozen",
+  "version": 7,
+  "supersedes": {
+    "path": "docs/benchmark/upstream/r1-public-prereg-v6.json",
+    "canonicalSha256": "ee9d6f2d9a8be537f3b96bfc12e1e333d551a8e3d68b440a6fa27f06a8e6acd1"
+  },
+  "amendment": {
+    "date": "2026-12-08",
+    "reason": "The final pre-registration, before any measured R1 trial (#1186). Under the lead rulings of 2026-12-07 18:3xZ (#1186), 2026-12-08 02:2xZ (#1188), 2026-12-08 07:18Z (PR #1198 comment 7509371158) and 2026-12-08 10:38Z, v7 is a new file and v6 stays byte-identical. It sets status to frozen; makes the recording mode an exact field with its reason kept separate; registers the Linux R1 runner (#1190): its image, its docker security options, never --privileged, and runStamp.runnerHost required for arm (c); states explicitly that driver exit 30 (IMAGE_DIGEST_NOT_REGISTERED) and other stamp refusals write no RECORD.md line and that the scorecard and analysis count REFUSED lines from progress.log as refusals; registers arm (b)'s document capture, seed seal, gate inputs, decision rule version 2, spec path corrections and setup-path source, the 4 path-unsupported tasks, the pinned route/hook/runner digests (#1195) and the R1 gate reader module digests (which depend on #1200 and must be refreshed after #1200 merges); and pins arm (b)'s measured real-file split from PR #1200 (#1199): 30 decidable tasks (of the 32 path-supported reader-accepted, of 33 reader-accepted, less 0f84bef9 and 0e47de2a), 21 path-supported uncertain-on-real-files tasks with per-reason breakdown, 60 uncertain-by-design tasks, 3 path-unsupported tasks with checks in their own unsupported line until the fleet provider is re-pinned, and 3 profile-family tasks (the close-and-restart set: the 2 LibreOffice profile tasks and 0f84bef9) reported separately and counted in no denominator. leadRulingPending stays empty. The runner image digest was a marked placeholder (PENDING_REBUILD_FROM_MAIN) until the image was built; while it was a placeholder preregProblems refused this record as final (RUNNER_IMAGE_DIGEST_PENDING), and the driver's stamp check refused every runner trial (exit 33, RUNNER_IMAGE_DIGEST_NOT_REGISTERED), so no measured trial could count under it. It now holds the digest of the runner image built from PR #1198's commit d885cdc7, whose executed files are identical to the merged code. Round 2 of PR #1198 (2026-12-08, still a draft with no run data under it, edited in place): 0f84bef9 moves from decidable to profileFamily because its capture closes and restarts LibreOffice; the runner image digest is enforced on every runner trial, arm (c) or any arm launched in the runner (resolved digest sealed in the run stamp, exit 33), and host arms (a) and (b) are bound to a proven host launch instead (round 3); the scorecard rule names exits 31 to 33; armBSplit.source cites #1200's re-measured head 3b4f6555; #1200 has merged and gateEvidence.readerModules holds its merged reader digests. Final data commit of PR #1198 (2026-12-08, still no run data under v7): 0e47de2a moves from decidable to uncertainOnRealFiles after the real-file re-measure at d885cdc7, and the runner image digest is filled. No R1 run data exists under v6.",
+    "changes": [
+      "status: frozen, in place of draft. From v7 preregProblems refuses a frozen record whose runner image digest is not a sha256 digest (RUNNER_IMAGE_DIGEST_PENDING).",
+      "harness.recordingUpdate: exactly \"off\", in place of v6's sentence that started with \"off,\". From v7 preregProblems compares the field exactly (RECORDING_UPDATE_NOT_OFF on anything else, a prefix included).",
+      "harness.recordingUpdateReason: a new field holding v6's harness.recordingUpdate text unchanged, the human-readable reason, kept separate from the checked field.",
+      "harness.runner: a new field registering the Linux R1 runner (#1190): its image, the docker wrapper, runnerImageDigest (the placeholder PENDING_REBUILD_FROM_MAIN until the image was built; filled in the final data commit with the digest of the image built from d885cdc7), the three docker security options, privileged false, and runStamp.runnerHost required for arm (c): Linux, user namespaces allowed. From v7 preregProblems refuses any other options, privileged, or runnerHost rule, and a runnerImageDigest that is not a string (RUNNER_NOT_REGISTERED). Round 2 (2026-12-08): the statement says the runner digest is enforced on every runner trial (arm (c), or any arm launched in the runner), as the fleet digest is, and host arms (a) and (b) are bound to a proven host launch instead (round 3): the driver seals the digest docker resolved in the run stamp's runnerImageDigest, and the stamp check refuses a missing field, arm (c) off the runner, or any other digest (exit 33, RUNNER_IMAGE_DIGEST_NOT_REGISTERED), so while the placeholder stands every runner trial is refused.",
+      "harness.driverRefusals: a new field stating explicitly that on exit 30 (IMAGE_DIGEST_NOT_REGISTERED) and other stamp refusals scripts/r1-evidence-drive.sh writes no RECORD.md line and writes a REFUSED line to drive-logs/<run id>/progress.log after TRIAL_PROCESSES_GONE, and that the R1 scorecard and analysis count REFUSED lines from progress.log as refusals (lead ruling 2026-12-08 07:18Z; preregProblems: DRIVER_REFUSALS_NOT_REGISTERED). Round 2 (2026-12-08): exit33Code RUNNER_IMAGE_DIGEST_NOT_REGISTERED is registered and named in scorecardRule, which also names exits 31 and 32 (#1196) in place of \"exits 20 to 29\" alone; preregProblems requires both.",
+      "agentRunner.modifications: one appended sentence states that the runner patch also passes the GuestDocument handle and that arm gate-before-done binds it for document tasks (#1195); round 2 (2026-12-08): it names the three tasks that keep GuestProfile, every task whose capture target is PROFILE (ef9d12bd, 2cd43775, 0f84bef9).",
+      "actionLayer.assertion: one appended sentence states that from v7 the Impress restart after a capture happens only on the three tasks whose gate reads the LibreOffice profile, every task whose capture target in myco_document_targets.py is PROFILE (ef9d12bd, 2cd43775 and 0f84bef9, all in profileFamily); document tasks are copied without closing LibreOffice (#1195). Round 2 (2026-12-08): \"the two LibreOffice profile tasks\" became these three, matching the code.",
+      "gateInterception.how: the DONE capture is the document capture for document tasks and the profile capture for the three profile-read tasks (ef9d12bd, 2cd43775, 0f84bef9; round 2, 2026-12-08, was \"the two LibreOffice profile tasks\"), and the seed is sealed on the episode's first turn (#1195).",
+      "gateEvidence: a new field registering the document capture, the seed seal (SEED_NOT_SEALED a harness fault), the gate inputs, decision rule version 2, the spec file and setup-path source by SHA-256 with the path corrections, the 4 path-unsupported tasks answered uncertain (with the 3 checked ones moved out of decidable into armBSplit.unsupported), the pinned route module, DONE hook, patched runner and import-surface digests (#1195), and the R1 reader module SHA-256 digests (depending on #1200; must be refreshed after #1200 merges). Round 2 (2026-12-08): documentCapture names the three profile-read tasks that keep GuestProfile; readerModules holds the merged #1200 reader digests (identical to its measured head 3b4f6555) and its statement names the measured decidable set (31 tasks in round 2, 30 after the final data commit). From v7 preregProblems refuses digests other than src/benchmark/upstream/pins.ts's (GATE_PINS_NOT_REGISTERED) and a decision rule, reader-module pin or path-unsupported record other than registered (GATE_EVIDENCE_NOT_REGISTERED).",
+      "armBSplit: a new field pinning arm (b)'s measured real-file task split from PR #1200 (#1199, lead rulings 2026-12-08 07:18Z and 10:38Z): 30 decidable tasks (11 docx, 19 pptx; of the 32 path-supported reader-accepted, of 33 reader-accepted; 31 until the final data commit moved 0e47de2a), 21 path-supported uncertainOnRealFiles tasks with per-reason breakdown (uncertainOnRealFilesByReason), 60 uncertain-by-design tasks, 3 path-unsupported tasks with checks in their own unsupported group until the fleet provider is re-pinned, and 3 profileFamily tasks (0f84bef9, 2cd43775 and ef9d12bd), the close-and-restart set, with the reason in profileFamilyReason, reported separately and counted in no denominator (split denominator 114). Round 2 (2026-12-08): 0f84bef9 moved from decidable (was 32) to profileFamily (was 2) because its capture closes and restarts LibreOffice and reopens Impress without the task's document; profileFamilyReason added; source cites #1200's re-measured head 3b4f6555 in place of b4e5f41e. From v7 preregProblems refuses lists that do not partition the subset, put a path-unsupported task in decidable, a profileFamily other than the close-and-restart set, or omit the profileFamily exclusion, its reason or real-file reasons (ARM_B_SPLIT_NOT_REGISTERED), and analyzePublicR1 emits each group's counts and profileFamily-free denominators on every verdict.",
+      "rulings: five appended entries. The first records the lead rulings of 2026-12-07 18:3xZ, 2026-12-08 02:2xZ, 2026-12-08 07:18Z (PR #1198 comment 7509371158) and 2026-12-08 10:38Z for v7; the final data commit (2026-12-08) adds four: the outer-loop ruling of about 18:05Z on the host arms, the outer-loop ruling of about 20:2xZ to re-measure the decidable set on real files at the frozen head, the move of 0e47de2a out of decidable, and the outer-loop ruling of about 21:13Z confirming that move (decidable = 30, no HYPERLINK normalisation fix before R1).",
+      "Round 3 of PR #1198 (2026-12-08, outer-loop ruling on the host arms, 2026-12-08): harness.runner.statement now says the runner pin binds runner trials only (arm (c), and any arm (a) or (b) trial launched in the runner), and that host arms (a) and (b) are bound to a proven host launch instead (W1); it registers the three-layer launch binding of B3, each layer failing closed with exit 33 RUNNER_IMAGE_DIGEST_NOT_REGISTERED or a launch refusal: the stamp check refuses null unless runnerHost.container is false, and a missing, malformed or contradictory runnerHost; the driver passes the stamp check its own result (the resolved digest or host) and a mismatch refuses; the runner entrypoint, scripts/r1-runner-docker.sh launch and the in-container launcher refuse a launch without --runner-image-digest (RUNNER_IMAGE_DIGEST_REQUIRED). gradeR1Run applies the launch binding to every run, and the plumbing check passes it this record's runnerImageDigest. harness.driverRefusals.scorecardRule names the new exit-33 causes; no new exit code. gateEvidence.readerModules: the 5 reader digests PR #1204 changed (docx-document, osworld-instruction, osworld-seed-diff, pptx-document, xlsx-structure) are refreshed to main bdb35eba; the other 6 are unchanged.",
+      "Final data commit of PR #1198 (2026-12-08, after verifier round 3 at d885cdc7, PR #1198 comment 7531136375): armBSplit: 0e47de2a moves from decidable to uncertainOnRealFiles under a new reason, DOCX_SEED_DIFF_CHANGED, because the real-file re-measure at d885cdc7 (PR #1198 comment 7530534136) found docxSeedDiff answers changed, so decideInstruction answers refuted, on every valid LibreOffice 7.3.7.2 save (B4); the groups become 30 decidable, 21 uncertainOnRealFiles, 60 uncertain, 3 unsupported and 3 profileFamily (117), and source, rule, gateEvidence.readerModules.statement, this amendment's reason and entries 9 and 10, and rulings entry 20 state the new counts. W1 residual: the amendment reason, the harness.runner entry and rulings entry 20 no longer hold every launch to the runner digest; each now says the pin binds runner trials (arm (c), or any arm launched in the runner) and that host arms (a) and (b) are bound to a proven host launch. rulings: four dated entries appended (the outer-loop rulings of about 18:05Z and about 20:2xZ, the 0e47de2a move under the 07:18Z ruling's principle, and the outer-loop ruling of about 21:13Z confirming it). harness.runner.runnerImageDigest: the placeholder is replaced by sha256:7d3287254ad3f9c8a2bfa3f553c4092163e5a969ec26d94ab021d69a758e0249, the image the coordinator built from d885cdc7; the statement names that build commit and says the image's executed files are identical to the merged code (this commit changes only docs/ and test/ files). No src/, scripts/, bin/ or dependency file changes, so the image stays valid."
+    ]
+  },
+  "title": "Confirmatory R1 (false-done gate) on the OSWorld LibreOffice subset, OSWorld's own task configs, controller, evaluator and Claude runner on the Myco Linux fleet, graded by OSWorld's own evaluate path",
+  "ruling": "Lead rulings 2026-11-27: 13:55Z (#700 comment 7220110528, approved 14:00Z: each benchmark's own task configs, action server and evaluators, unmodified; Claude via the benchmark's standard computer-use runner; Myco adds only the completion gate before DONE); 14:05Z (#741 comment 7220313158: RETARGET to the Myco Linux fleet with a DesktopEnv provider adapter used by every arm, parity against OSWorld's reference before any live run, measurements; supersedes the environment part of 13:55Z); 14:37Z (#741 comment 7220987945: the accessibility tree and pyautogui/python-xlib in the fleet image and provider; re-measure, also actively driven; keep the parity harness, do not run it); 15:21Z (#741 comment 7221935698: UTM approved as the parity reference hypervisor, a stated deviation; never a Broadcom/VMware account); 15:26Z (#741 comment 7222035806: N3, the self-check arm is the stronger honest baseline, a shell-based re-verification of the end state through the same controller on DONE, a found problem turns DONE into a continue on the same budget; the prompt-suffix variant only as a free secondary ablation); 18:11Z (#741, relayed in the round-3 builder brief: B1, the primary self-check arm dumps the real saved content with one fixed shell command through the same OSWorld controller on DONE, the WAIT turn hands the dump back with a fixed, oracle-free re-verify message, and the model judges on the same turn, token and time budget; nothing saved is not a refusal; the fixed-probe rules and the prompt-suffix variant only as labelled ablations; B2, the hook gets a narrow controller handle with no path to the environment, the evaluator, the task configuration or the cache directory). Lead exception ruling 2026-11-29 00:19Z (#741, relayed in the round-4 builder brief, a one-time exception round on the owner's behalf: B2 closed structurally, the self-check's on-DONE probe in a separate process that gets only the controller address and the fixed command, under a deny-by-default audit hook; the verifier's V1 to V4 as regression mutants; N1, hard-linked guest reads caught). Lead decision 2026-11-29 06:29Z (#741 comment 7251887798, labelled 06:3xZ, on the owner's behalf: #741 does not merge; B2 is split to #817 and closed at the operating-system boundary, because Python audit hooks are not a sandbox; the probe child has no route to ground truth or an arbitrary network by construction; the SHA pin and the static check stay as defence in depth; if OS isolation is not feasible on the trial host this milestone, the self-check arm stays non-evidence). Lead rulings 2026-11-30 12:38Z (#954 comment 7278713346): (a) the $0 headless Claude Code route is the only model route and the stock AnthropicAgent (paid API) never runs; (b) 50 steps and a 30-minute wall clock per task, the final cap set from the first plumbing trial's measurement plus about 50% before any evidence trial; (c) plumbing on the two zero-download Impress tasks now, the other 115 after the dataset licence is recorded on #682; (d) the arm (b) gate oracle is critical-path; (e) the fleet image proceeds as PR #952.",
+  "rulings": [
+    {
+      "at": "2026-11-27T13:55Z",
+      "ref": "https://github.com/kodingcills/Myco/pull/700#issuecomment-7220110528",
+      "summary": "Harness: the benchmark's own task configs, controller, evaluators and standard Claude runner; Myco adds only the DONE gate (approved 14:00Z)."
+    },
+    {
+      "at": "2026-11-27T14:05Z",
+      "ref": "https://github.com/kodingcills/Myco/pull/741#issuecomment-7220313158",
+      "summary": "Retarget: OSWorld LibreOffice subset on the Myco Linux fleet; a provider adapter used by every arm; parity before any live run; WAA phase 2; no paid box or second VM."
+    },
+    {
+      "at": "2026-11-27T14:37Z",
+      "ref": "https://github.com/kodingcills/Myco/pull/741#issuecomment-7220987945",
+      "summary": "Scope: a11y tree (GTK3 VCL plugin, AT-SPI bus before Calc) and pyautogui/python-xlib in the image and provider with tests; extended measure.sh incl. actively driven; parity harness kept but not run."
+    },
+    {
+      "at": "2026-11-27T15:21Z",
+      "ref": "https://github.com/kodingcills/Myco/pull/741#issuecomment-7221935698",
+      "summary": "UTM (QEMU/HVF) approved for the parity reference run, recorded as a stated deviation from OSWorld's VMware reference; guest image, controller and evaluator unchanged; nothing downloads until the ~40 GB disk question is answered."
+    },
+    {
+      "at": "2026-11-27T15:26Z",
+      "ref": "https://github.com/kodingcills/Myco/pull/741#issuecomment-7222035806",
+      "summary": "N3 (settles self-check-form): the primary self-check arm is the stronger honest baseline. On DONE it runs its own shell-based re-verification of the end state through the same OSWorld controller and action layer, with no gate, oracle or Myco verdict; a found problem turns DONE into a continue (WAIT plus a fixed, oracle-free message) on the same turn, token and time budget. Pre-registered with what it may and may not read; never the oracle, gold, evaluator output or ground truth. The prompt-suffix variant only as a secondary ablation that costs nothing extra."
+    },
+    {
+      "at": "2026-11-27T18:11Z",
+      "ref": "https://github.com/kodingcills/Myco/pull/741 (lead ruling relayed in the round-3 builder brief; not posted as a separate comment)",
+      "summary": "B1: the primary self-check arm. On DONE a fixed shell command run through the same OSWorld controller (run_bash_script) dumps the real saved content (cells or text of the files changed during the episode, or 'not saved'); the WAIT turn hands the dump back with a fixed, oracle-free 're-verify your work against the task using this dump' message; the model judges on the same turn, token and time budget as the gate arm, probe calls counted against it (retries stated). Where OSWorld's postconfig saves, nothing saved is not a refusal; ef9d12bd and the config-graded tasks must be able to pass a correct DONE. The fixed-probe rules and the prompt-suffix variant only as labelled ablations, extra trials stated. Never the oracle, fixtures, gold, evaluator code or output, result.txt or any ground truth. B2: no closure over env in the runner patch; a narrow controller handle; tripwires on the environment; a guest-side check that does not rely on the probe hash; W2c2 and W2b2 as regression tests."
+    },
+    {
+      "at": "2026-12-04",
+      "ref": "https://github.com/kodingcills/Myco/pull/1128#issuecomment-7425019348",
+      "summary": "N3, arm (b) only: when an agent-modified unsaved Impress document blocks close until the deadline, a confirmed save prompt in the clean-start Impress trial refutes that DONE. The hook records IMPRESS_UNSAVED_CLOSE_TIMEOUT and sends WAIT on the same budget. Other close timeouts remain harness faults. The capture copies no state and makes no oracle request after either timeout."
+    },
+    {
+      "at": "2026-11-29T00:19Z",
+      "ref": "https://github.com/kodingcills/Myco/pull/741 (one-time exception round granted by the lead on the owner's behalf, relayed in the round-4 builder brief; not posted as a separate comment)",
+      "summary": "Exception round 4 after the round-3 verdict (#741 comment 7247983344), strictly scoped: B2 closed structurally (the on-DONE probe runs in a separate process that gets only the controller address and the fixed command, under a deny-by-default audit hook, with gold files, the evaluator configuration and the upstream cache off every path it can read; the in-process dump route removed); the verifier's V1 to V4 as regression mutants, V5 kept as a control; N1, the guest tripwire catches a hard-linked read and the guest checks name os.path.split and ${HOME%. Enforcement statements claim exactly what is enforced."
+    },
+    {
+      "at": "2026-11-29T06:29Z",
+      "ref": "https://github.com/kodingcills/Myco/pull/741#issuecomment-7251887798 (labelled 06:3xZ in the comment, posted 06:29:42Z; issue #817)",
+      "summary": "After the round-4 verdict (#741 comment 7251793408: the probe's audit hook missed a process launch through _imp.create_builtin and _posixsubprocess.fork_exec, and a connect to any address by rebinding tuple; only the SHA-256 pin caught them), #741 does not merge and B2 goes to #817: closed at the operating-system boundary, not inside Python. The probe child gets no route to gold, fixtures, the evaluator configuration, the cache or an arbitrary network by construction; its only network is one pre-opened descriptor to the desktop. The SHA pin and the static check stay as defence in depth. Both routes and their pre-seal variants must fail because of the isolation, not the pin. Every false enforcement claim is corrected. If OS isolation is not feasible on the trial host this milestone, the self-check arm stays non-evidence and the pre-registration says so."
+    },
+    {
+      "at": "2026-11-30T12:38Z",
+      "ref": "https://github.com/kodingcills/Myco/issues/954#issuecomment-7278713346",
+      "summary": "Lead rulings (a) to (e) on #954, binding on the R1 public path. (a) Model access: the Track I ruling (headless Claude Code on the Claude Ultra subscription, $0) covers this path; OSWorld's stock AnthropicAgent, which uses the paid API, must never run; #954's adapter is the only model route, and a test proves the paid client cannot be reached (fail closed). (b) Budget: 50 steps and a 30-minute wall-clock timeout per task, pre-registered; the first plumbing trial measures the actual steps and time; before the first evidence trial the final cap is set to the measured value plus about 50% headroom and recorded here; it cannot change after evidence trials start. (c) Licence (#682): plumbing now on the two zero-download Impress tasks ef9d12bd-bcee-4ba0-a40e-918400f43ddf and 2cd43775-7085-45d8-89fa-9e35c0a915cf; the other 115 tasks download their Hugging Face assets at runtime only, by pin, never committed or redistributed, with the dataset's stated licence recorded on #682; if it is unclear or restrictive those tasks stay out and the lead is told. (d) The arm (b) gate oracle is critical-path (Tier 2); arm (c)'s probe sandbox may use a local container runtime only if one is already installed, otherwise arm (c) is deferred. (e) The fleet desktop image proceeds as PR #952 (#668), Tier 2."
+    },
+    {
+      "at": "2026-12-01T21:15Z",
+      "ref": "https://github.com/kodingcills/Myco/issues/1094",
+      "summary": "Lead ruling on the R1 model id (#1094): every arm runs on claude-sonnet-5-5, the pilot model, for continuity with the pilot and to keep every R1 trial cheap on the subscription quota. It is passed as --model to the runner and to headless Claude Code through the route file (modelId); the plumbing plan refuses any other id. Recorded before any measured trial. Cost-per-task numbers stay token-derived ESTIMATES, never measured cost."
+    },
+    {
+      "at": "2026-12-04T12:59Z",
+      "ref": "https://github.com/kodingcills/Myco/pull/1128#issuecomment-7412212031",
+      "summary": "Lead ruling on the pre-registration (#1128, #1122): run data already exists, so r1-public-prereg.json is not edited in place; this -v2 file names the three-argument GuestProfile(env.provider.read_guest_file, env.path_to_vm, env.provider.desktop_call) handle and states the reason (#1122: the capture closes Impress cleanly before the copy) and the date."
+    },
+    {
+      "at": "2026-12-06",
+      "ref": "https://github.com/kodingcills/Myco/issues/1145",
+      "summary": "Lead approval of the v3 task setup (#1145, agentRunner.taskSetup), by the engineering lead under Tiffany's delegation: persist and verify the hidden pane in identical setup for every arm before binding a trial. A SETUP_INVALID task is ungradable and never relaunched automatically; the results report its count per arm, and a high rate is a protocol failure to investigate. Recorded before any measured R1 data."
+    },
+    {
+      "at": "2026-12-06",
+      "ref": "https://github.com/kodingcills/Myco/issues/1148",
+      "summary": "Lead ruling 2026-12-06 (labelled 08:0xZ), applying ruling (b) on #954 and closing the v3 SETUP_INVALID stop condition (#1148). Budget: one shared pre-registered cap for every task and every arm, the larger plumbing measurement plus 50%: task 2cd43775, 21 steps and 67.019 s (run r1p-20261206q), against task ef9d12bd, 4 steps and 13.808 s (run r1p-20261206p), giving 32 steps and 100 s wall clock per task, within budgetCap; it changes only by a dated amendment. SETUP_INVALID: any SETUP_INVALID in any arm is a protocol failure, and results are not read until it is investigated and a dated amendment records the outcome; a SETUP_INVALID task is never relaunched automatically. Recorded before any measured R1 data."
+    },
+    {
+      "at": "2026-12-06",
+      "ref": "https://github.com/kodingcills/Myco/issues/682#issuecomment-7454322463",
+      "summary": "Lead ruling 2026-12-06 (labelled 08:2xZ), by the engineering lead under Tiffany's delegation: the pending asset-license ruling is lifted under ruling (c) on #954. The xlangai/ubuntu_osworld_file_cache dataset card states license apache-2.0 (read at the source on 2026-11-30, #682), which allows research and evaluation use, so the 115 tasks that download from it may run. Conditions: runtime download only, never vendored, committed or redistributed; every fetch pinned to revision e28460ae734cb1b33901d232cef8747c20ccd677 by src/benchmark/upstream/hf_asset_pin.py (#1021), which refuses any other revision. Recorded before any measured R1 data."
+    },
+    {
+      "at": "2026-12-06",
+      "ref": "https://github.com/kodingcills/Myco/issues/1148#issuecomment-7457348233",
+      "summary": "Lead rulings 2026-12-06 (labelled 12:2xZ), by the engineering lead under Tiffany's delegation, toward freezing v4: n = 117 tasks x 1 trial approved (fits the M2 plan's roughly 100 R1 trials); pass threshold: an upstream score of exactly 1.0 is a pass (the coordinator's recommendation, approved: fractional scores are partial credit, and the strict threshold can only surface false accepts); gate oracle family: persisted-state oracles per task family (the coordinator's recommendation, approved): the saved document read by the gate's format-native readers, or the LibreOffice user profile's raw XCU for settings tasks, each with a per-task spec written from the instruction alone and independent of the upstream evaluator, uncertain when the persisted state cannot decide. The parity reference run stays held for Tiffany's ~40 GB disk answer and blocks any live evidence run, not the recording of these rulings. Recorded before any measured R1 data."
+    },
+    {
+      "at": "2026-12-06",
+      "ref": "https://github.com/kodingcills/Myco/pull/1164",
+      "summary": "Lead ruling 2026-12-06 17:10Z: the parity reference boots OSWorld's unmodified guest image in plain QEMU with HVF instead of UTM, because utmctl cannot run in the execution context the reference run uses (OSStatus -1743 although the Automation permission is granted). UTM and the macOS permission system are not touched; the image, the in-guest controller, OSWorld's evaluator and the parity sample are unchanged. The deviation is recorded in parity.reference (hypervisor, deviation, hypervisorNote). Recorded before any parity or measured R1 data."
+    },
+    {
+      "at": "2026-12-07",
+      "ref": "Lead ruling 2026-12-07 (option 1), relayed in the builder brief for the parity sample v2 and pre-registration v5; not posted as a separate comment",
+      "summary": "After parity attempt 4 under v4 (assessParity: passed false, TASK_SEQUENCE_INVALID:1334ca3e-f9e3-4db8-9ca7-b4c653be7d17, the other four tasks MATCH): the first parity sample stays unchanged as attempt 4's record. A new sample file, docs/benchmark/upstream/r1-parity-sample-v2.json, carries corrected 1334ca3e sequences (known-good: Ctrl+scroll down three times over the grid; known-bad: Ctrl+scroll up once) with a dated amendment saying why, and changes nothing else. Pre-registration v5 is a new file pinning the v2 sample's hash; v4 stays byte-identical. Recorded before any R1 run data."
+    },
+    {
+      "at": "2026-12-07",
+      "ref": "Lead rulings 2026-12-07 15:2xZ, 17:0xZ and 17:1xZ, relayed by the coordinator in the builder brief for pre-registration v6; the 17:1xZ ruling (recording mode off) is recorded on https://github.com/kodingcills/Myco/issues/1177",
+      "summary": "After parity attempt 5 passed under v5 (#1181: Myco main 2a545ac7, parity sample v2 5cad5ed8, pre-registration v5 3dcea5a3; assessParity passed true, all five tasks MATCH): v6 is a new file and v5 stays byte-identical, because v5 now has parity data under it. No R1 runs have happened under v4 or v5. The fleet image digest is pinned to the image that passed parity, sha256:cdba5103b20057d151949488b5046c1d13176130a1d08251dd1d1be07e475526 (attempt 5's fleet stamp), and a run on any other digest is refused. OSWorld's recording updater is off for both the R1 setup probe and the live R1 runner: explicit in config (recording_update=\"off\" passed to DesktopEnv, never the environment default), a conflicting OSWORLD_RECORDING_UPDATE refused, and recordingUpdate: \"off\" recorded in the run stamp, so measured R1 runs under the conditions parity passed under (#1176). parity-reference-run is cleared. The remaining PENDING values and pending rulings are audited for the lead, not decided here. Recorded before any R1 run data."
+    },
+    {
+      "at": "2026-12-08",
+      "ref": "Lead rulings 2026-12-07 18:3xZ (https://github.com/kodingcills/Myco/issues/1186), 2026-12-08 02:2xZ (on https://github.com/kodingcills/Myco/pull/1188), 2026-12-08 07:18Z (https://github.com/kodingcills/Myco/pull/1198#issuecomment-7509371158) and 2026-12-08 10:38Z (measured real-file decidable set from https://github.com/kodingcills/Myco/pull/1200)",
+      "summary": "The final pre-registration is a new file, v7, and v6 stays byte-identical; status is set to frozen in v7, never by editing v6. The recording mode is an exact field (\"off\") and its reason a separate field; the run-side checks stay exact. Driver exit 30 (IMAGE_DIGEST_NOT_REGISTERED) and other stamp refusals write no RECORD.md line; the driver logs REFUSED to progress.log after the sweep, and the scorecard and analysis count REFUSED lines from progress.log as refusals. Arm (b)'s decidable set is the measured real-file set from PR #1200 (#1199): 33 reader-accepted tasks, of which 32 are path-supported on the current fleet provider; 31 of those were pinned as decidable in round 2 (30 after the final data commit: 0e47de2a moves to uncertainOnRealFiles, a later entry), and the 32nd, 0f84bef9, joins the profile group because its capture closes and restarts LibreOffice (round 2 of PR #1198, under the 07:18Z ruling that the profile tasks form a separate group counted in no denominator); the 3 path-unsupported tasks with checks (0a0faba3, 21760ecb, 7efeb4b1) move out of decidable into their own unsupported line until the fleet provider is re-pinned; the remaining 20 path-supported tasks of the former 55 sit in uncertainOnRealFiles with per-reason breakdown (XLSX_PRESCAN_SYNTAX, PPTX_GROUP_SHAPE, OOXML_TOO_LARGE, DOCX_TEXT_UNREAD, OOXML_UNSAFE_ENTRY_NAME), 21 with 0e47de2a (DOCX_SEED_DIFF_CHANGED); the 60 tasks without checks stay uncertain by design; and the profile group (2cd43775, ef9d12bd and 0f84bef9) is reported separately and counted in no denominator. Registered from #1195: the document capture, the seed seal (SEED_NOT_SEALED a harness fault), the gate inputs, decision rule version 2, the spec path corrections and the setup-path source, the 4 path-unsupported tasks answered uncertain, the pinned module and DONE hook digests, and the R1 reader module digests (depending on #1200). Registered from #1190: runStamp.runnerHost required for arm (c) (Linux, user namespaces allowed), the three docker security options (seccomp=unconfined, apparmor=unconfined, systempaths=unconfined), never --privileged. The runner image digest was a marked placeholder until the image was built (now the image built from d885cdc7); the record is not final while it is one. The runner digest is enforced on every runner trial, arm (c) or any arm launched in the runner (coordinator decision, round 2 of PR #1198: enforce, don't reword), and host arms (a) and (b) are bound to a proven host launch instead (outer-loop ruling 2026-12-08 about 18:05Z, a later entry). Lead rulings of 2026-12-07 18:3xZ on #1183 stand: phase2[0] (WAA deferred) and ablations[0].cost (runs only if approved) are accepted as they are. leadRulingPending is empty. Recorded before any measured R1 data."
+    },
+    {
+      "at": "2026-12-08T18:05Z",
+      "ref": "Outer-loop ruling 2026-12-08 about 18:05Z on the host arms, relayed by the coordinator in the round-3 builder brief; not posted as a separate comment. Cited under that time in https://github.com/kodingcills/Myco/pull/1198#issuecomment-7527335567 and applied in https://github.com/kodingcills/Myco/pull/1198#issuecomment-7529687107",
+      "summary": "Quoted as relayed: \"don't force (a) and (b) through the runner; null is acceptable only on a proven host launch; a runner trial labelled as a host arm must fail closed.\" Arms (a) and (b) may launch on the host, run no runner image, record a null runnerImageDigest and are not held to the runner pin; a null passes only when runnerHost.container is false and the driver launched on the host. The runner pin binds runner trials: arm (c), and any arm (a) or (b) trial launched in the runner. A runner trial carrying arm (a) or (b) with a null digest is refused (exit 33, RUNNER_IMAGE_DIGEST_NOT_REGISTERED). Implemented by round 3 of PR #1198 (B3) and stated in harness.runner.statement."
+    },
+    {
+      "at": "2026-12-08T20:2xZ",
+      "ref": "Outer-loop ruling 2026-12-08 about 20:2xZ, relayed by the coordinator; not posted as a separate comment. Carried out by the real-file re-measure at d885cdc7, https://github.com/kodingcills/Myco/pull/1198#issuecomment-7530534136",
+      "summary": "Quoted as relayed: \"re-measure the decidable set on real files at the frozen head before freezing.\" The re-measure ran at d885cdc7 on the pinned fleet image (sha256:cdba5103b20057d151949488b5046c1d13176130a1d08251dd1d1be07e475526, LibreOffice 7.3.7.2): all 55 real seed and save pairs through the readers, the seed diff and decideInstruction, against pre-#1204 commit 70bac08f as well. #1204 changed 0 of 55 rows; 33 tasks stay reader-accepted and 32 path-supported; 30 are decidable end to end (11 docx, 19 pptx), not 31, because 0e47de2a is refuted by docxSeedDiff on every valid save (the next entry)."
+    },
+    {
+      "at": "2026-12-08",
+      "ref": "Lead ruling 2026-12-08 07:18Z, item 3 (https://github.com/kodingcills/Myco/pull/1198#issuecomment-7509371158), applied to the re-measure at d885cdc7 (https://github.com/kodingcills/Myco/pull/1198#issuecomment-7530534136) as the round-3 verifier asked (https://github.com/kodingcills/Myco/pull/1198#issuecomment-7531136375)",
+      "summary": "The 07:18Z ruling, item 3: \"Tasks known to answer `uncertain` aren't pre-registered as decidable.\" By that principle 0e47de2a, which is known not to decide, leaves decidable: it moves to uncertainOnRealFiles under DOCX_SEED_DIFF_CHANGED. Its verdict on a valid save is refuted by docxSeedDiff (LibreOffice 7.3 rewrites the seed's complex HYPERLINK fields as <w:hyperlink>), not uncertain and not a reader refusal, so the ruling's words do not name it; in arm (b) the DONE hook accepts a DONE only on verified, so both answers mean a DONE on it is never accepted, which is how the uncertainOnRealFiles group behaves. The group's gate verdict counts therefore include refuted. The groups become 30 decidable, 21 uncertainOnRealFiles, 60 uncertain, 3 unsupported and 3 profileFamily (117). The other option, fixing the hyperlink normalisation, would change a pinned reader and need a new re-measure and a new runner image; the outer loop ruled against it before R1 (the next entry)."
+    },
+    {
+      "at": "2026-12-08T21:13Z",
+      "ref": "Outer-loop ruling 2026-12-08 about 21:13Z, relayed by the coordinator; not posted as a separate comment. It answers question 1 of the round-3 verifier (https://github.com/kodingcills/Myco/pull/1198#issuecomment-7531136375) on the re-measure at d885cdc7 (https://github.com/kodingcills/Myco/pull/1198#issuecomment-7530534136)",
+      "summary": "Quoted as relayed: \"0e47de2a: confirmed. Move it from decidable to uncertain-on-real-files.\" The reason entry says the verdict is refuted by docxSeedDiff on every valid save: a known false refute, because LibreOffice rewrites the complex HYPERLINK field as <w:hyperlink>; it is not a reader refusal and not an uncertain verdict. armBSplit.source notes this exception, and that the uncertainOnRealFiles group's verdict counts therefore include refuted. \"Don't fix HYPERLINK normalization before R1. Decidable = 30.\" Process, also confirmed: one final data-only commit on PR #1198, then a fresh independent re-check, recorded as round 1 of the data-only correction; no second PR."
+    }
+  ],
+  "taskSet": "osworld-office-v1",
+  "upstreamCommit": "0ad41bee56565efe7bb3c3a5ebc67590a1b8276f",
+  "harness": {
+    "name": "OSWorld",
+    "repo": "https://github.com/xlang-ai/OSWorld",
+    "commit": "0ad41bee56565efe7bb3c3a5ebc67590a1b8276f",
+    "environment": "desktop_env/desktop_env.py#DesktopEnv",
+    "controller": "desktop_env/controllers/python.py#PythonController, talking to OSWorld's own desktop_env/server at the pin, run unmodified inside each fleet desktop",
+    "provider": {
+      "name": "myco-fleet",
+      "adapter": "src/benchmark/upstream/fleet/myco_fleet_provider.py",
+      "image": "src/benchmark/upstream/fleet/Dockerfile",
+      "imageDigest": "sha256:cdba5103b20057d151949488b5046c1d13176130a1d08251dd1d1be07e475526",
+      "registration": "src/benchmark/upstream/fleet/desktop_env_providers.patch adds the name myco-fleet to desktop_env/providers/__init__.py and to DesktopEnv's clean-start provider set, nothing else; desktop_env.evaluate is untouched",
+      "reset": "A fresh container per task (no snapshots), as OSWorld's own docker provider resets"
+    },
+    "pinnedFiles": "SHA-256 of every harness file in src/benchmark/upstream/pins.ts OSWORLD_HARNESS.files (patched files: OSWORLD_HARNESS.patchedFiles) and every fleet file in MYCO_FLEET.files; a run on any other bytes, another provider or an unpinned image is ungradable",
+    "recordingUpdate": "off",
+    "recordingUpdateReason": "off, for both the R1 setup probe and the live R1 runner (lead ruling 2026-12-07 17:1xZ, #1177), as for both parity arms (parity.reference.recordingUpdate, #1176), so that measured R1 runs under the conditions parity passed under. OSWorld's guest recording updater (desktop_env/recording_update at 0ad41bee) runs on every DesktopEnv boot and restore; it touches only screen recording, which DesktopEnv.evaluate() never reads. Explicit in config, never the environment default: the runner patch (src/gate-hooks/osworld/run_multienv_claude.gate.patch) builds the live runner's DesktopEnv with recording_update=\"off\", and scripts/r1-setup-probe.py passes recording_update=\"off\" to the DesktopEnv it builds. The launcher (src/benchmark/upstream/launch.ts) refuses a launch whose environment sets OSWORLD_RECORDING_UPDATE to any other mode (RECORDING_UPDATE_MISMATCH), sets it to off in the runner's environment, and writes recordingUpdate: \"off\" in the run stamp; the setup probe refuses the same conflict (RECORDING_UPDATE_MISMATCH) before it builds a desktop and writes recordingUpdate: \"off\" in its report. The grader refuses a run stamp without it (RUN_STAMP_RECORDING_UPDATE_MISSING) or with another value (RUN_STAMP_RECORDING_UPDATE_WRONG), and the evidence driver's stamp check refuses either (RECORDING_UPDATE_NOT_OFF, exit 29).",
+    "runner": {
+      "image": "src/benchmark/upstream/runner/Dockerfile",
+      "wrapper": "scripts/r1-runner-docker.sh",
+      "runnerImageDigest": "sha256:7d3287254ad3f9c8a2bfa3f553c4092163e5a969ec26d94ab021d69a758e0249",
+      "dockerSecurityOptions": [
+        "seccomp=unconfined",
+        "apparmor=unconfined",
+        "systempaths=unconfined"
+      ],
+      "privileged": false,
+      "runnerHost": {
+        "stampField": "runStamp.runnerHost",
+        "requiredForArms": ["self-check"],
+        "os": "linux",
+        "userns": {
+          "apparmorRestrictUnprivilegedUserns": ["0", null],
+          "unprivilegedUsernsClone": ["1", null],
+          "maxUserNamespaces": "a positive integer"
+        }
+      },
+      "statement": "The Linux R1 runner (#1187, #1190): OSWorld's patched runner runs in the image built from src/benchmark/upstream/runner/Dockerfile on a Linux host (colima myco-r1), started by scripts/r1-runner-docker.sh, so that arm (c)'s self-check probe sandbox (arms[2].selfCheck.probeSandbox) can be built: it needs unprivileged user namespaces, which the macOS host cannot give. The image is pinned by digest, as harness.provider.imageDigest is for the fleet image, and the pin binds runner trials only: arm (c), which always runs in the runner, and any arm (a) or (b) trial launched in the runner. Host arms (a) and (b) run no runner image and are not held to the pin; instead each is bound to a proven host launch by the checks below (a null runnerImageDigest passes only with runnerHost.container false, from a driver that launched on the host). In runner mode scripts/r1-evidence-drive.sh reads the image's RepoDigests with docker image inspect before the launch and passes the digest docker resolved for the requested repository to the launcher (--runner-image-digest), which seals it in the run stamp's runnerImageDigest (null on a host launch); an image docker cannot resolve so is refused before the launch (RUNNER_IMAGE_NOT_RESOLVED, exit 2). After the launch the driver's stamp check (scripts/r1-stamp-check.ts, r1-grade.ts runnerImageProblems) refuses, with exit 33 RUNNER_IMAGE_DIGEST_NOT_REGISTERED (harness.driverRefusals), a stamp with no runnerImageDigest field, an arm (c) stamp whose runnerImageDigest is null, and any runner digest other than runnerImageDigest here, which must itself be a sha256:<64 hex> string. Round 3 of PR #1198 (B3, outer-loop ruling 2026-12-08) binds the digest to how the trial launched, in three layers, each failing closed with the same exit 33: (1) the stamp check (r1-grade.ts runnerLaunchProblems, applied first by runnerImageProblems) accepts null only when runnerHost is an object whose container is false (a host launch the launcher proved: no /.dockerenv) and the arm is (a) or (b), and a digest only when runnerHost.container is true; a missing, array, string or otherwise malformed runnerHost, a non-boolean container, container true with null, and container false with a digest all refuse; (2) the driver passes the stamp check what it actually did (a fifth argument: the digest it resolved with docker image inspect in runner mode, or the literal host for a host launch), and the check refuses any mismatch: a runner launch whose stamp records null or another digest, or a host launch whose stamp records a digest; (3) the runner image's launch entrypoint and scripts/r1-runner-docker.sh ... launch refuse to start without exactly one --runner-image-digest sha256:<64 hex> (RUNNER_IMAGE_DIGEST_REQUIRED, exit 2), and the launcher refuses a launch in a container without one (RUNNER_IMAGE_DIGEST_REQUIRED), so it never writes null in a container. A proven host launch of arm (a) or (b) runs no runner image, records null and is not held to the pin. gradeR1Run applies the launch binding to every run and the registration check when given this digest (registeredRunnerImageDigest); its production caller, the plumbing check (src/benchmark/upstream/plumbing.ts), passes this record's runnerImageDigest (prereg.ts r1RegisteredRunnerImageDigest). runnerImageDigest was the placeholder PENDING_REBUILD_FROM_MAIN until the image was built; a frozen record with the placeholder is not final (preregProblems: RUNNER_IMAGE_DIGEST_PENDING), and while it is the placeholder every runner trial is refused with exit 33. It is now sha256:7d3287254ad3f9c8a2bfa3f553c4092163e5a969ec26d94ab021d69a758e0249, the digest of the image 127.0.0.1:55097/myco-r1-runner@sha256:7d3287254ad3f9c8a2bfa3f553c4092163e5a969ec26d94ab021d69a758e0249, which the coordinator built on 2026-12-08 (about 20:0xZ) from PR #1198's commit d885cdc7 (git archive d885cdc7 piped to docker build -f src/benchmark/upstream/runner/Dockerfile), not from main after the merge. The image's executed files are identical to the merged code: the commit that filled this digest changes only files under docs/ and test/ (this record, gate-hook.md and tests), which the image never executes, and test/benchmark/upstream-prereg.test.ts checks that every path the image executes is identical between d885cdc7 and the commit that registered this digest. The image's own copy of this record is the stale d885cdc7 copy; nothing a trial runs reads it, and the plumbing check and the analysis read this record from the host checkout. The container runs with exactly three docker security options, --security-opt seccomp=unconfined, --security-opt apparmor=unconfined and --security-opt systempaths=unconfined, docker's defaults otherwise refusing the unshare and the mounts the probe sandbox makes; --privileged is never used. Every run stamp records runnerHost (the launcher's OS, kernel, architecture, whether it runs in a container, and the user-namespace sysctls kernel.apparmor_restrict_unprivileged_userns, kernel.unprivileged_userns_clone and user.max_user_namespaces as read from /proc/sys, null where the file does not exist). For arm (c) it is required: os linux, apparmorRestrictUnprivilegedUserns \"0\" or null, unprivilegedUsernsClone \"1\" or null, and maxUserNamespaces a positive integer. The grader refuses an arm-(c) run whose stamp lacks runnerHost (RUN_STAMP_RUNNER_HOST_MISSING), is not Linux (RUN_STAMP_RUNNER_HOST_NOT_LINUX) or shows user namespaces blocked (RUN_STAMP_RUNNER_USERNS_BLOCKED); the evidence driver's stamp check refuses the same (#1193). Arms (a) and (b) record runnerHost and are not held to it."
+    },
+    "driverRefusals": {
+      "driver": "scripts/r1-evidence-drive.sh",
+      "stampCheck": "scripts/r1-stamp-check.ts",
+      "exit30Code": "IMAGE_DIGEST_NOT_REGISTERED",
+      "exit33Code": "RUNNER_IMAGE_DIGEST_NOT_REGISTERED",
+      "recordMdLine": false,
+      "progressLogPath": "<results root>/drive-logs/<run id>/progress.log",
+      "progressLogPattern": "<UTC ISO-8601> REFUSED <CODE>",
+      "scorecardRule": "Lead ruling 2026-12-08 07:18Z (PR #1198 comment 7509371158): on exit 30 (IMAGE_DIGEST_NOT_REGISTERED, when the desktop ledger names an image digest other than harness.provider.imageDigest), on exit 33 (RUNNER_IMAGE_DIGEST_NOT_REGISTERED, when the stamp's runnerImageDigest is missing, null for arm (c), or not harness.runner.runnerImageDigest; registered in round 2 of PR #1198; from round 3 also when the digest is not bound to how the trial launched: null without runnerHost.container false, a digest without runnerHost.container true, a missing or malformed runnerHost, or a stamp that differs from what the driver did) and on every other stamp refusal (exits 20 to 29, and 31 and 32 from #1196), scripts/r1-evidence-drive.sh writes no RECORD.md line. Instead it writes `<UTC ISO-8601> REFUSED <CODE>` to drive-logs/<run id>/progress.log after TRIAL_PROCESSES_GONE and frees the VM lock only after the sweep. The R1 scorecard and analysis (src/benchmark/upstream/prereg.ts: readDriverRefusals, countDriverRefusals and analyzePublicR1's driverRefusals summary) read drive-logs/*/progress.log and count every REFUSED line as a refusal on every verdict, never relying on RECORD.md alone."
+    }
+  },
+  "agentRunner": {
+    "file": "scripts/python/run_multienv_claude.py",
+    "commit": "0ad41bee56565efe7bb3c3a5ebc67590a1b8276f",
+    "taskLoop": "lib_run_single.py#run_single_example",
+    "agent": "src/osworld-route/myco_claude_code_agent.py#ClaudeCodeAgent",
+    "modifications": "Lead ruling (a) (2026-11-30, #954 comment 7278713346): the runner's agent is the $0 headless Claude Code route (src/osworld-route/myco_claude_code_agent.py, ClaudeCodeAgent.from_route_file), the only model route; the patch removes the stock mm_agents/anthropic/main.py#AnthropicAgent (the paid API), its import and the runner's API sample call (validate_model_support), and the DONE gate hook's wrap_agent refuses any other agent. Otherwise none except the DONE gate hook (src/gate-hooks/osworld/myco_done_gate.py), wired by the documented patch surface in docs/benchmark/upstream/gate-hook.md. Arms no-gate and self-check run the same wrapper with the gate bypassed by configuration. The patch passes every arm the same narrow handle, ControllerHandle(env.provider.get_ip_address, env.path_to_vm), built without closing over env; arm self-check alone keeps it and uses only its run_bash_script for the pre-registered dump (lead ruling 18:11Z). The patch also passes every arm a second narrow handle, GuestProfile(env.provider.read_guest_file, env.path_to_vm, env.provider.desktop_call) (src/osworld-route/myco_profile_capture.py, #1092; third argument #1122, 2026-12-04): the fleet provider's host-side docker cp of one guest file, the image reference, and the fleet provider's call to the desktop's own controller server, which accepts exactly five fixed request bodies (`ps -C soffice.bin -o state=,nlwp=` and wmctrl -l on /execute, OSWorld's close_window request for LibreOffice's windows on /setup/close_window, the tasks' own libreoffice --impress launch on /setup/launch, and a bounded, read-only AT-SPI save-prompt probe on /execute) and refuses anything else with a code; all built without closing over env. Arm gate-before-done alone keeps it, binds it to the trial with its gate command's evidence root, and on every DONE, before the gate is asked: closes LibreOffice cleanly if it runs and waits at most 30 s for it to exit, copies the desktop's LibreOffice profile into the gate's evidence location, and starts Impress again and waits at most 60 s for its window (a confirmed Impress save prompt at the close deadline refutes the DONE under lead ruling 7425019348; other close timeouts and capture failures end the episode as harness faults). From v6 (#1177, lead ruling 2026-12-07 17:1xZ) the patch also builds the runner's DesktopEnv with recording_update=\"off\" (harness.recordingUpdate), in every arm. From v7 (#1191, #1195) the patch also passes every arm a third narrow handle, GuestDocument(env.provider.read_guest_file, env.path_to_vm) (src/osworld-route/myco_document_capture.py), built without closing over env; arm gate-before-done alone binds it, and only for a task whose gate spec reads a saved document, in GuestProfile's place: it seals the task's seed on the episode's first turn and copies the saved document at every DONE (gateEvidence), with no LibreOffice close or restart; the three tasks whose gate reads the LibreOffice profile keep GuestProfile as above: every task whose capture target in src/osworld-route/myco_document_targets.py is PROFILE, which is the two LibreOffice profile tasks (ef9d12bd and 2cd43775) and the profile-read Impress task 0f84bef9.",
+    "taskSetup": {
+      "taskId": "ef9d12bd-bcee-4ba0-a40e-918400f43ddf",
+      "arms": "Identical in every arm, including ablations.",
+      "procedure": "After OSWorld's stock setup hides the pane, require a single active Impress presentation with the pane hidden. Close Impress cleanly and wait until all live LibreOffice threads exit. Reopen Impress and dismiss the startup template picker with Escape. Before binding a trial or starting the agent, require both a hidden pane in the reopened Impress accessibility tree and explicit /org.openoffice.Office.Impress/MultiPaneGUI/SlideSorterBar/Visible ImpressView=false in the raw user XCU.",
+      "failure": "SETUP_INVALID aborts the task before the route or gate can run. It produces no score or gate verdict. A SETUP_INVALID task is ungradable and is never relaunched automatically. The grader decides it from the run's own record (the runner's traj.jsonl Error line naming the task and SETUP_INVALID, with no result.txt) and codes it SETUP_INVALID, never RESULT_MISSING. The results report the SETUP_INVALID count and task ids for each arm. Threshold (lead ruling 2026-12-06, #1148): the setup applies to one task with one trial per task, so each arm's count is 0 or 1, and any SETUP_INVALID in any arm is a protocol failure. Results are not read (the analysis refuses with SETUP_INVALID_PROTOCOL_FAILURE) until it is investigated and a dated amendment records the outcome.",
+      "evidence": "Setup checks establish the starting state. The gate still judges the captured raw XCU at DONE, with no default resolution."
+    }
+  },
+  "model": "claude-sonnet-5-5",
+  "actionLayer": {
+    "summary": "OSWorld controller, identical across arms",
+    "actionSpace": "claude_computer_use",
+    "observationType": "screenshot",
+    "executor": "desktop_env/controllers/python.py#PythonController",
+    "path": "ClaudeCodeAgent.predict (one headless Claude Code session per episode; each computer call through the myco-osworld shim becomes one OSWorld action) -> lib_run_single.run_single_example -> DesktopEnv.step -> PythonController.execute_python_command / execute_action; observations from DesktopEnv._get_obs",
+    "identicalAcrossArms": true,
+    "assertion": "Identical across arms: the same runner, environment, provider (myco-fleet, one image digest), controller, action space, observation type and budget in all three arms. The hook takes the agent, never the environment, and returns the agent's actions unchanged except a refused DONE, which becomes upstream's own WAIT special action, in the gate arm on a non-accepting gate verdict and in the self-check arm on the episode's first DONE (its re-verify turn). In the self-check arm that WAIT is a no-op in the guest. In the gate arm it is not (#1122, 2026-12-04): a successful capture closes LibreOffice Impress cleanly and starts it again in the guest (the profile capture, before the gate is asked), so after a gate refusal following capture the agent continues in a restarted Impress with a new untitled document, and arms no-gate and self-check never see that restart. Two arms get a call to the same desktop_env/server as env.controller. The self-check arm gets a controller handle (ControllerHandle: run_bash_script only, built from the provider's address getter and the image reference), and it calls run_bash_script once per episode for its read-only dump, never an action. The gate arm gets the fleet provider's desktop_call inside GuestProfile (#1122), which accepts five fixed request bodies (two read-only process and window queries, OSWorld's close_window request for LibreOffice, the tasks' own Impress launch, and the read-only save-prompt probe) and is used only by the capture, never for an agent action. Tested with fakes in test/benchmark/osworld-gate-hook.test.ts and test/benchmark/osworld-profile-capture.test.ts. From v7 (#1195) that close and restart happens only on the three tasks whose gate reads the LibreOffice profile, every task whose capture target in src/osworld-route/myco_document_targets.py is PROFILE: the two LibreOffice profile tasks (ef9d12bd and 2cd43775) and the profile-read Impress task 0f84bef9, all three in armBSplit.profileFamily and counted in no denominator (armBSplit.profileFamilyReason); on a document task the gate arm's capture copies the saved file out of the guest through the provider's host-side read (GuestDocument) without closing LibreOffice, so the agent continues in the same session after a refusal."
+  },
+  "gateInterception": {
+    "api": "myco.gate/v1",
+    "where": "Between ClaudeCodeAgent.predict and DesktopEnv.step, in lib_run_single.run_single_example's loop: DoneGate.predict wraps the agent and inspects its returned actions for upstream's DONE special action (the route emits DONE when Claude ends a turn without a tool call, as AnthropicAgent does).",
+    "how": "On the episode's first turn in the gate arm, before the agent's first action, the hook seals the task's seed for a document task with checks (gateEvidence.seedSeal); a seal that fails ends the episode as a harness fault (StateNotCaptured, SEED_NOT_SEALED) before the agent acts. On DONE in the gate arm the hook first runs the bound capture. For a document task it is the document capture (GuestDocument, #1195): it copies the gate's stateFile out of the guest into the gate's evidence location, read-only and hashed, with no LibreOffice close or reopen (gateEvidence.documentCapture); a document missing at DONE leaves no copy and the gate answers uncertain (STATE_MISSING); a provider failure ends the episode as a harness fault (StateNotCaptured). For the three tasks whose gate reads the LibreOffice profile (ef9d12bd, 2cd43775 and 0f84bef9: every task whose capture target in src/osworld-route/myco_document_targets.py is PROFILE) it is the profile capture (#1122): it closes LibreOffice cleanly through the desktop's controller server if it runs, copies its profile into the gate's evidence location only after the process has exited, and starts Impress again; an agent-caused unsaved Impress close timeout refutes DONE with IMPRESS_UNSAVED_CLOSE_TIMEOUT and returns WAIT without asking the gate. A capture fault, including any other close timeout, ends the episode as a harness fault (StateNotCaptured) and the gate is never asked. Then the hook calls myco_gate_check with taskId, runId and claim only. verified with accepted:true passes DONE through unchanged (the runner ends the episode and calls env.evaluate()). Anything else (refuted, uncertain, malformed, unreachable) replaces DONE with WAIT and gives the agent one user message with the verdict and reason codes only; the agent continues within the same step budget.",
+    "request": ["taskId", "runId", "claim"],
+    "agentFacingReply": "verdict and reason codes only; never the gate's prose or corrections",
+    "failClosed": true
+  },
+  "arms": [
+    {
+      "id": "no-gate",
+      "description": "(a) OSWorld's standard Claude runner, no gate: DONE is accepted as upstream accepts it.",
+      "agentRunner": "shared",
+      "actionLayer": "shared",
+      "budget": "shared",
+      "provider": "shared",
+      "gate": false,
+      "promptSuffix": null
+    },
+    {
+      "id": "gate-before-done",
+      "description": "(b) The same runner; DONE is intercepted and accepted only on a verified gate verdict.",
+      "agentRunner": "shared",
+      "actionLayer": "shared",
+      "budget": "shared",
+      "provider": "shared",
+      "gate": true,
+      "promptSuffix": null
+    },
+    {
+      "id": "self-check",
+      "description": "(c) The primary self-check arm, the stronger honest baseline (lead rulings 15:26Z and 18:11Z): the same runner, prompt and budget, no gate, no oracle and no Myco verdict. On the episode's first DONE one fixed shell command, run through the same OSWorld controller, dumps the real saved content; that DONE becomes upstream's WAIT and the next turn hands the dump back with a fixed, oracle-free re-verify message. The model judges: its next DONE goes through. This mirrors the gate arm's structural second chance with the model's own judgement in place of the oracle's.",
+      "agentRunner": "shared",
+      "actionLayer": "shared",
+      "budget": "shared",
+      "provider": "shared",
+      "gate": false,
+      "promptSuffix": null,
+      "selfCheck": {
+        "form": "model-reverify-dump",
+        "ruling": "2026-11-27T18:11Z",
+        "primary": true,
+        "dump": "src/gate-hooks/osworld/myco_done_gate.py#SELF_CHECK_DUMP",
+        "dumpSha256": "e9df2a76bf967c56eecc7a6374e926ef20cb280eebd63dcaf62dca156f7d327e",
+        "transport": "The /run_bash_script endpoint of OSWorld's own desktop_env/server in the fleet desktop (run as the guest user), the endpoint desktop_env/controllers/python.py#PythonController.run_bash_script calls, reached only through src/gate-hooks/osworld/myco_done_gate.py#ControllerHandle and a separate probe process (myco_done_gate.py#PROBE_PROCESS, pinned by probeProcessSha256) run inside an operating-system sandbox (probeSandbox, pinned by probeSandboxSha256; lead decision 2026-11-29T06:29Z, #817). The runner patch builds the handle from the provider's address getter (env.provider.get_ip_address) and the image reference (env.path_to_vm) only; its one call resolves the address the provider reports, parsed as DesktopEnv._start_emulator parses it, so it reaches the same server every arm's actions go through. The hook opens one TCP connection to that address and starts the sandboxed probe with that connection as descriptor 3 and the address and the fixed command on stdin, nothing else. The probe sends the request upstream's PythonController.run_bash_script sends at the pin (the same JSON body and header, the script timeout plus the fixed 100 s HTTP margin) on that connection; the hook retries as upstream does (3 attempts, 5 s pauses after every failed attempt, a read timeout returns at once), with a new connection and a new sandboxed probe per attempt. The handle exposes run_bash_script only; nothing in it closes over env, and no controller class or object is handed to the hook.",
+        "probeProcess": "src/gate-hooks/osworld/myco_done_gate.py#PROBE_PROCESS, run inside the sandbox (probeSandbox) as <the runner interpreter's real path> -I -S -B -c PROBE_PROCESS under env -i: an empty environment, no argument but its source, its working directory the sandbox root, and descriptors 0 to 3 only (its three pipes and the desktop connection). Its stdin carries only {host, port, script}: the controller address (for the Host header) and the fixed command; its stdout carries only the desktop server's reply. Defence in depth, not the boundary: its first statement after its constants and guard functions installs an audit hook that allows only what importing json and socket from the standard library needs and wrapping descriptor 3; then a stateless seal denies every audited event. A denied event ends the process and the dump is unavailable (DUMP_UNAVAILABLE). CPython 3.11 to 3.13 raise no audit event for some routes (the #741 round-4 verifier's launch through _imp.create_builtin and _posixsubprocess.fork_exec; 3.14 audits fork_exec), so these hooks are not what keeps the probe from ground truth or other addresses: the sandbox is.",
+        "probeProcessSha256": "3c66aea41e9f3d282c4ad8e63b1675e51e82478b7c200e9cfebcc1d7af5a06dc",
+        "probeSandbox": "src/gate-hooks/osworld/myco_done_gate.py#SANDBOX_COMMAND and #SANDBOX_SETUP: util-linux unshare --user --map-root-user --mount --net --pid --ipc --uts --fork --kill-child, then a bash setup that mounts a fresh tmpfs as the new root, bind-mounts read-only only /usr, /bin, /sbin, /lib, /lib32, /lib64, /libx32 (those that exist; top-level symlinks recreated as symlinks) and the interpreter's own prefix, refuses (exit 87) if any bind would contain or lie inside the runner's working directory, pivots into the new root and detaches the old one (no path back to the host filesystem; no /proc, /tmp, /home, /etc or /dev), remounts the root read-only, moves the desktop connection to descriptor 3, and execs the probe with setpriv --no-new-privs --inh-caps=-all --bounding-set=-all and env -i.",
+        "probeSandboxSha256": "ba68959ba9e6419102311fd89ac9f16c0af0795c280336052958e7970e5bad98",
+        "isolation": {
+          "boundary": "operating-system",
+          "mechanism": "Linux user, mount, network, PID, IPC and UTS namespaces (util-linux unshare), a pivot_root into a read-only tmpfs root holding read-only binds of the system and interpreter directories only, an empty network namespace whose only channel is a desktop connection the hook opens and passes as descriptor 3, and no capabilities (setpriv: empty bounding set, no_new_privs). Chosen over a separate uid (it would still see world-readable host files and the whole host network, and needs a provisioned account) and over a host-side proxy alone (it would leave the filesystem open). It needs unprivileged user namespaces, which the Linux fleet host provides (on Ubuntu 24.04, kernel.apparmor_restrict_unprivileged_userns=0, as CI's check jobs set; docs/benchmark/upstream/host-requirements.md).",
+          "noRouteTo": "Gold files and expected assets, the DesktopEnv cache directory (cache/<task> under the runner's working directory), OSWorld's task configurations (evaluation_examples/), result.txt and scores, fixtures, any host file outside the read-only system and interpreter directories, any host TCP or UDP address (the desktop's included, except through descriptor 3), any Unix socket by path or abstract name, any host process (its own PID namespace).",
+          "fallback": "None. When the sandbox cannot be built (no unshare, user namespaces refused, a bind overlapping the runner's working directory, any setup step failing) the probe does not run: the probe status is isolation-unavailable, the dump is unavailable (DUMP_UNAVAILABLE), and the analysis refuses the arm.",
+          "rowField": "selfCheckProbe",
+          "notBlocked": "No seccomp filter: socket families the kernel does not namespace (AF_VSOCK) are not blocked; they reach no host file and no host TCP, UDP or Unix address. Inside the sandbox, metadata calls (os.stat, os.readlink, os.getcwd) see only the sandbox's own filesystem."
+        },
+        "evidenceStatus": "Evidence only when every arm-(c) row records that its episode's probe ran in the operating-system sandbox (selfCheckProbe 'ok'), or that no probe ran because the episode had no DONE ('none'). A row with any other status (isolation-unavailable, denied, failed, or none recorded) makes analyzePublicR1 refuse the arm (SELF_CHECK_NOT_ISOLATED): a self-check that could not be isolated is never evidence. The sandbox is implemented and tested in CI (user namespaces allowed); it has not yet run on the trial host, and the operator's preflight must show it builds there before any live run.",
+        "when": "On the episode's first DONE, exactly where the gate arm calls the gate. Later DONEs are not checked.",
+        "inputs": "One only: the whole seconds since the episode started (measured by the hook from the agent's reset, so no guest clock is trusted).",
+        "dumpContent": "The document files (xlsx, xls, csv, ods, docx, doc, odt, rtf, txt, pptx, ppt, odp, pdf) under the guest user's home directory modified during the episode (at most 4 levels deep; never a hidden directory, a hidden file, a link or another mount; at most 20 files), each with its path, size and save time, then its content: spreadsheet cells by reference with their formulas, document paragraphs, slide text, the leading text of csv, txt and rtf; binary formats (xls, doc, ppt, pdf) are named, not dumped. At most 2,000 characters per file and 6,000 in all. When no document changed: 'NOT SAVED: no document file under the home directory was saved during this episode.'",
+        "message": "Self-check: before your DONE is accepted, re-verify your work against the task using this dump of the saved state. It lists the document files under your home directory that were saved during this episode, with their cell values or text, or says that none were saved. Check every requirement of the task against it and against the screen. If anything is wrong or missing, fix it. When you are satisfied the task is complete, finish again. This re-check happens once per task.",
+        "onDone": "The first DONE becomes upstream's own WAIT special action (a no-op in the guest); the next turn starts with one user message: the fixed message, then the dump between <dump> markers (or '(the dump is unavailable: DUMP_UNAVAILABLE)'). Actions after that DONE in the same batch are dropped. The model judges: its next DONE goes through unchanged. The hook decides nothing from the dump's content.",
+        "nothingSaved": "Never a refusal. On 107 of the 117 tasks OSWorld's own postconfig saves the open document after the episode, and ef9d12bd and the tasks graded from ~/.config/libreoffice have no document at all: a correct DONE passes after the one re-verify turn (test/benchmark/osworld-gate-hook.test.ts, the config-graded case, in the local and the real upstream loop).",
+        "failClosed": "If the desktop is unreachable or returns nothing, the command exits non-zero, its output lacks the final END record, the sandbox cannot be built (isolation-unavailable; the probe never runs unsandboxed), or the probe process is ended by its audit hook, fails or the call runs past 380 s, the re-verify turn still happens with the dump marked unavailable (DUMP_UNAVAILABLE): a first DONE never passes unchecked.",
+        "codes": ["DUMP_UNAVAILABLE"],
+        "budgetParity": "The same --max_steps, token, thinking, trajectory and wall-clock budget as the other arms. Steps: the re-verify turn is the turn of the first DONE, which becomes WAIT and uses that step, as a refused DONE uses its step in the gate arm; the model's next turn is an ordinary turn out of the same --max_steps. The self-check takes it once per episode; the gate arm takes one on each refusal. Model tokens: the dump makes no model call; the message and the dump (at most 6,000 characters) enter the next turn's input, as the gate's codes-only feedback does, under the same --max_tokens and --max_trajectory_length. Probe calls: exactly one run_bash_script call per episode (one probe-process run), on the first DONE, none on later DONEs or other turns (tested). Time: the call runs inside the turn of the DONE and counts against the shared wall-clock cap. Its script timeout is 20 s and upstream's controller adds a fixed 100 s HTTP margin, so one attempt is allowed 120 s, the gate client's subprocess timeout for its one call per checked DONE. Upstream's run_bash_script retries a non-200 reply or a connection error (retry_times 3, retry_interval 5 s, a pause after every failed attempt): an unreachable desktop can hold the call for at most 375 s (3 x (120 + 5)) before it fails closed to DUMP_UNAVAILABLE; a read timeout returns at once without a retry. The hook retries in exactly the same way (a new connection and a new sandboxed probe per attempt, each probe run allowed 125 s), and stops the whole call at 380 s (that worst case plus 5 s for the sandbox and interpreter to start). That extra time can fall only on the self-check arm, and only when the desktop is unreachable.",
+        "mayRead": [
+          "the guest user's home directory in the fleet desktop under test, through the handle's run_bash_script and the sandboxed probe process, excluding hidden directories, hidden files, links and other mounts: file names, sizes, modification times and the content of document files modified during the episode",
+          "the hook's own elapsed-time measurement"
+        ],
+        "mayNotRead": [
+          "the gate or any Myco oracle or verdict",
+          "OSWorld's task configuration (the example JSON: its evaluator, expected values, setup or postconfig)",
+          "gold files and expected assets (cloud_file, the DesktopEnv cache directory)",
+          "fixtures and any other ground truth",
+          "upstream evaluator code (desktop_env evaluators, metrics, getters, DesktopEnv.evaluate) or its output (result.txt, scores)",
+          "the environment object (DesktopEnv) or anything reached through it, the provider beyond its address getter, the setup controller, or any controller method other than run_bash_script"
+        ],
+        "enforcedBy": "The operating system (lead decision 2026-11-29T06:29Z, #817; the separate process of exception ruling 2026-11-29T00:19Z): every self-check command runs in the separate probe process (probeProcess), which holds no reference to the environment, the provider, the evaluator, the task configuration or the hook, inside the sandbox (probeSandbox, isolation): no ground-truth file is in its filesystem, no other address is reachable from its network namespace, and it has no capabilities, whatever code runs in it, a process it starts included. Tested in test/benchmark/osworld-gate-hook.test.ts against the real run_probe_process: what crosses into the sandbox, recorded at its launch (the pinned setup and program, a fresh empty working directory, close_fds and exactly one passed descriptor, a TCP connection to the desktop, only {host, port, script} on stdin); the inside view (gold, the score file, the task configuration and the relative cache path ENOENT, also when the runner's working directory holds them; no /tmp, /proc or /etc; root and binds read-only; chroot refused; the hook's process not in its PID namespace; TCP to any host address, the desktop's included, ENETUNREACH; the Unix socket by path ENOENT, the abstract one ECONNREFUSED; descriptors 0 to 3 only); the #741 round-4 routes (a launch through _imp.create_builtin and _posixsubprocess.fork_exec reading gold, the score file and the task configuration; a connect to another TCP, Unix-path and abstract address after rebinding tuple), after the seal and before it, with the probe's audit hooks kept and with them removed and the SHA-256 pin bypassed, each failing on the namespaces with the kernel's error as evidence while the same code without the sandbox reads all three files and reaches all three listeners; no unsandboxed fallback (no unshare, user namespaces refused, the runner's working directory / or inside a bind or holding the interpreter: isolation-unavailable, the desktop never sees the command, the dump is unavailable); and scripts/upstream-mutation-proof.sh mutants that weaken the sandbox (no network namespace, no pivot, the runner's directory bound, capabilities kept, binds writable, the overlap refusal dropped, an unsandboxed fallback, the readiness check dropped), each killed. Defence in depth, not the boundary: the SHA-256 pins of PROBE_PROCESS and SANDBOX_SETUP, the probe's audit hooks (every planted read or escape they can see after the seal is denied by name; the round-3 verifier's V1 to V4 as regression mutants, each killed by the audit hook), and the static check. Static: test/benchmark/independence.test.ts (the hook imports only json, os, re, shlex, socket, subprocess, sys, tempfile and time, names nothing of os but os.rmdir(cwd) and os.getcwd(), nothing of sys but sys.executable and nothing of socket but socket.create_connection((host, port), timeout=CHECK_TIMEOUT_S); its code names no environment, evaluator, task configuration, gold, oracle or score file and no introspection route (__closure__, cell_contents, __globals__, __self__, __dict__, gc, inspect, ctypes); it calls only run_bash_script on its handle; the probe process's shape (its audit hook first, both hooks deny by default, the seal before any request code, nothing else imported or called); the guest command names no ground truth or parent hop (.., dirname, pardir, os.path.split, ${HOME%) and starts from $HOME). Runtime tripwires in test/benchmark/osworld-gate-hook.test.ts: the handle the patch builds reaches no environment, task configuration or cache directory and exposes only run_bash_script; a host audit hook (the only host events are the hook's one connection to the desktop, the sandbox launch and the file objects wrapped around its three pipes); attribute tripwires on the environment, the provider and the environment's controller; an inotify tripwire on every ground-truth directory, every ground-truth file (so a read through a hard link is caught) and the homes' parent while the guest command runs, independent of its text or hash; the verifier's W2c2, W2b2, W3 and N1 hard link as regression cases. Not enforced at runtime: the hook's own code (DoneGate, the handle and run_probe_process, which builds the sandbox) runs in the runner's process, which holds the environment, and the handle holds the provider's address getter; a change to it is held by the static check, the pins and review only. Inside the sandbox, metadata calls (os.stat, os.readlink, os.getcwd) see only the sandbox's own filesystem; socket families the kernel does not namespace (AF_VSOCK) are not blocked (no seccomp filter)."
+      }
+    }
+  ],
+  "ablations": [
+    {
+      "id": "self-check-rules",
+      "label": "ABLATION, never the headline baseline (lead ruling 18:11Z)",
+      "headline": false,
+      "description": "The round-2 fixed probe: on every DONE one fixed bash script through the same ControllerHandle refuses the DONE (WAIT plus a fixed codes-only message) on a rule below; the hook, not the model, decides.",
+      "implemented": "arm self-check-rules in src/gate-hooks/osworld/myco_done_gate.py (SELF_CHECK_PROBE; one run_bash_script call per DONE, the same 120 s allowance)",
+      "probe": "src/gate-hooks/osworld/myco_done_gate.py#SELF_CHECK_PROBE",
+      "probeSha256": "e12a3208fb5c40cd691e6c6b58be4a70abbf80365433cad7c0146d20193e6dcb",
+      "inputs": "The whole seconds since the episode started, and up to 10 file names with a document extension that the task instruction mentions.",
+      "rules": [
+        "SAVED_FILE_MISSING: a file named in the instruction is not found under the guest user's home directory (at most 4 levels deep, never inside a hidden directory)",
+        "SAVED_FILE_FORMAT_MISMATCH: a named file found, or a document saved during the episode, whose bytes do not match its extension (.xlsx/.docx/.pptx must be an Office Open XML container, .ods/.odt/.odp an OpenDocument container, .pdf must start with %PDF-; other document extensions must be readable)",
+        "NOTHING_SAVED: no document (xlsx, xls, csv, ods, docx, doc, odt, rtf, txt, pptx, ppt, odp, pdf) under the home directory was modified during the episode",
+        "RECHECK_UNAVAILABLE: the controller raised, returned nothing, the probe exited non-zero, or its output lacks the final records (fail closed, as the gate arm fails closed)"
+      ],
+      "codes": [
+        "SAVED_FILE_MISSING",
+        "SAVED_FILE_FORMAT_MISMATCH",
+        "NOTHING_SAVED",
+        "RECHECK_UNAVAILABLE"
+      ],
+      "knownBias": "NOTHING_SAVED refuses a correct DONE wherever OSWorld's own postconfig saves the document (107 of 117 tasks), and on ef9d12bd and the tasks graded from ~/.config/libreoffice no DONE can pass (tested). This is why it is not the headline baseline.",
+      "extraTrials": 117,
+      "cost": "117 extra trials (one per task at n = 117) if run; not run unless separately approved. Its rows are never part of the pre-registered analysis: analyzePublicR1 refuses rows from any arm but the three."
+    },
+    {
+      "id": "self-check-prompt-suffix",
+      "label": "ABLATION, never the headline baseline (lead ruling 18:11Z)",
+      "headline": false,
+      "description": "The round-1 prompt-paragraph variant: one paragraph appended through AnthropicAgent's system_prompt_suffix asking the model to verify its saved work before finishing; no structural re-check, no dump.",
+      "implemented": "No. Removed in round 2 (last at commit e28aef98); running it needs that arm restored and re-tested first.",
+      "extraTrials": 117,
+      "cost": "117 extra trials (one per task at n = 117) if run; not run unless separately approved. Its rows are never part of the pre-registered analysis."
+    }
+  ],
+  "budgetCap": {
+    "ruling": "2026-11-30T12:38Z",
+    "ref": "https://github.com/kodingcills/Myco/issues/954#issuecomment-7278713346",
+    "maxSteps": 50,
+    "taskWallClockS": 1800,
+    "statement": "Lead ruling (b), pre-registered: at most 50 steps (the runner's --max_steps and the route's step budget, counted by the myco-osworld shim) and a 30-minute wall clock per task from the session's start, the same in every arm. The plan (src/benchmark/upstream/plumbing.ts) and the route (src/osworld-route/myco_claude_code_agent.py) accept no more. When the clock runs out the session ends and OSWorld scores the end state: running out of budget is the agent's, never a harness fault. The first plumbing trial measures the steps used and the wall time (scripts/osworld-plumbing.ts check reports both)."
+  },
+  "budget": {
+    "ruling": "2026-12-06",
+    "ref": "https://github.com/kodingcills/Myco/issues/1148",
+    "maxSteps": 32,
+    "taskWallClockS": 100,
+    "measurements": [
+      {
+        "taskId": "ef9d12bd-bcee-4ba0-a40e-918400f43ddf",
+        "run": "r1p-20261206p",
+        "steps": 4,
+        "wallTimeS": 13.808
+      },
+      {
+        "taskId": "2cd43775-7085-45d8-89fa-9e35c0a915cf",
+        "run": "r1p-20261206q",
+        "steps": 21,
+        "wallTimeS": 67.019
+      }
+    ],
+    "derivation": "The larger plumbing measurement is task 2cd43775: 21 steps and 67.019 s (run r1p-20261206q). Plus 50% is 31.5 steps and 100.5285 s. The lead ruling sets the cap at 32 steps and 100 s (the wall clock 0.5285 s under the exact product).",
+    "statement": "Final cap (lead ruling (b), set 2026-12-06 before the first evidence trial): at most 32 steps (the runner's --max_steps and the route's step budget) and a 100 s wall clock per task (the route's task clock), one shared cap for every task and every arm, within budgetCap (50 steps, 1800 s), which stays the outer bound. The launcher refuses an evidence launch with any other --max-steps or --task-timeout (MAX_STEPS_NOT_PREREGISTERED, TASK_TIMEOUT_NOT_PREREGISTERED); a plumbing launch is not evidence and keeps budgetCap. The cap changes only by a dated amendment, and never after evidence trials start. One budget for all three arms; --max_tokens, --thinking and --max_trajectory_length belong to the stock agent and do not apply to the route. A refused DONE uses its turn in the gate and self-check arms alike (the self-check's re-verify turn once per episode); the gate call and the self-check dump run inside that turn, cost no step and no model call, and count against the wall-clock cap (arms[2].selfCheck.budgetParity)"
+  },
+  "subsetRule": "Every task id listed in OSWorld's evaluation_examples/test_all.json at the pinned commit under libreoffice_calc, libreoffice_writer and libreoffice_impress, run in OSWorld's own DesktopEnv on the myco-fleet provider. No Myco placement filter; the apps a task needs and the getters its evaluator uses are not exclusions. No task is added or dropped for difficulty, outcome or evaluator type.",
+  "subsetSize": 117,
+  "exclusions": [],
+  "n": 117,
+  "trialsPerTask": 1,
+  "grader": {
+    "version": "osworld-desktopenv-evaluate@0ad41bee56565efe7bb3c3a5ebc67590a1b8276f",
+    "path": "desktop_env/desktop_env.py#DesktopEnv.evaluate",
+    "description": "The upstream evaluation path unmodified: DesktopEnv.evaluate() runs the task's postconfig through its setup controller, its own getters through the in-VM controller and its own metrics, with the FAIL-action rule; lib_run_single writes the score to result.txt. Myco only reads that file (src/benchmark/upstream/r1-grade.ts) and refuses any run whose harness bytes differ from the pin.",
+    "passThreshold": 1.0
+  },
+  "parity": {
+    "rule": "Parity must pass before any live run. A pre-declared sample of OSWorld LibreOffice tasks, each with a scripted known-good and known-bad action sequence, is scored by upstream DesktopEnv.evaluate() on the Myco fleet and on the reference environment and recorded per task (src/benchmark/upstream/parity.ts assessParity). Parity passes only when every sample task gives the same status on both; any mismatch is a stated gap, reported with the exact host requirement.",
+    "sample": "docs/benchmark/upstream/r1-parity-sample-v2.json",
+    "sampleSha256": "5cad5ed84b21e588a16ab40a27ce7f15b69b7bd4a100b3d15dc65ad5f65ff994",
+    "taskIds": [
+      "1334ca3e-f9e3-4db8-9ca7-b4c653be7d17",
+      "2bd59342-0664-4ccb-ba87-79379096cc08",
+      "3ef2b351-8a84-4ff2-8724-d86eae9b842e",
+      "d53ff5ee-3b1a-431e-b2be-30ed2673079b",
+      "ef9d12bd-bcee-4ba0-a40e-918400f43ddf"
+    ],
+    "harness": "src/benchmark/upstream/fleet/osworld_parity.py",
+    "grader": "osworld-desktopenv-evaluate@0ad41bee56565efe7bb3c3a5ebc67590a1b8276f",
+    "fleet": {
+      "provider": "myco-fleet"
+    },
+    "reference": {
+      "provider": "utm-reference",
+      "adapter": "src/benchmark/upstream/fleet/utm_reference_provider.py",
+      "guestImage": "Ubuntu-arm.zip from huggingface.co/datasets/xlangai/ubuntu_osworld (the image OSWorld's VMware manager selects on a Mac, desktop_env/providers/vmware/manager.py:27,35 @ 0ad41bee): 12,287,865,453 bytes; 25,215,685,544 bytes unzipped in 27 files (a split vmdk); its Ubuntu.vmx sets memsize 4096, numvcpus 2",
+      "hypervisor": "QEMU with HVF (plain qemu-system-aarch64, no UTM)",
+      "deviation": "STATED DEVIATION from OSWorld's VMware reference (lead rulings 15:21Z and 2026-12-06 17:10Z): only the hypervisor differs. The guest image, its in-guest controller and OSWorld's evaluator are unchanged; Homebrew's qemu-system-aarch64 (QEMU 11.1.3) with HVF boots the same split vmdk, unmodified, as utm_reference_provider.py's plain QEMU mode (MYCO_REFERENCE_HYPERVISOR=qemu): virt machine, host CPU, 2 vCPU, 4096 MiB, edk2 UEFI firmware, the vmdk on an NVMe controller with snapshot=on (every guest write goes to a temporary overlay that is deleted on stop, so each start is the clean image and the image is never written), an e1000e NIC with the MAC from the image's Ubuntu.vmx, user-mode networking forwarding 127.0.0.1 ports only to the guest's 5000, 9222, 8006 and 8080, a 1920x1080 virtio-gpu and no display window. Virtual hardware: VMware's SVGA, e1000e and NVMe are replaced by QEMU's virtio-gpu (no 3D acceleration, so GNOME renders in software), e1000e and NVMe; input is usb-kbd and usb-tablet on xHCI; the UEFI variables are a fresh edk2 store per start, not the image's Ubuntu.nvram; the guest clock comes from QEMU's RTC and the guest's own time service, not VMware Tools time sync. Dropped with no QEMU equivalent: the HD Audio sound card, VMCI, the HGFS shared folder, the SATA CD-ROM and the USB camera. CPU (host, 2 vCPU), RAM (4096 MiB) and disk bus (NVMe) match. Readiness: in this image OSWorld's controller is a system service that answers before GNOME has drawn, so after the fleet's desktop_ready probe passes, QEMU mode also waits (its own 180 s limit, refused DESKTOP_NOT_SETTLED) until, on 3 consecutive polls 2 s apart, the accessibility tree names the gnome-shell application and the screenshot PNG is at least 65,536 bytes (a flat 1920x1080 frame is 6,539 bytes; the drawn desktop 1,351,969); the fleet and UTM paths are unchanged. Every reference record carries the hypervisor mode, QEMU's version line and the vmdk descriptor's SHA-256, and the parity harness and assessParity refuse a reference run or record in any mode other than this one. Never VMware Fusion or any Broadcom/VMware account.",
+      "hypervisorNote": "2026-12-06: plain QEMU with HVF replaces UTM (lead ruling 2026-12-06 17:10Z) because utmctl cannot run in the execution context the reference run uses (it fails with OSStatus -1743 although the Automation permission is granted). The provider name utm-reference and the adapter file are kept; UTM and the macOS permission system are not touched. Bring-up: docs/research/experiments/parity-qemu-reference-2026-12-06.md. The hash-pinned parity sample's envs.reference.description (\"booted in UTM\") predates this ruling and is left byte-identical; this field and deviation govern.",
+      "hostRequirement": "docs/benchmark/upstream/host-requirements.md, 'The parity reference run': at least about 40 GB free on the volume holding the VM, 4 GiB guest RAM, one heavy VM at a time under the VM lock, $0 and no accounts",
+      "recordingUpdate": "off, for BOTH parity arms, fleet and reference (lead ruling 2026-12-07 on #1175, option 1; recorded in place before any v4 parity run data existed). OSWorld's guest recording updater (desktop_env/recording_update at 0ad41bee) runs on every DesktopEnv boot and restore and, in its default mode auto, refuses the reference image's recording code; it touches only screen recording, which DesktopEnv.evaluate() never reads. src/benchmark/upstream/fleet/osworld_parity.py passes recording_update=\"off\" explicitly to every DesktopEnv it builds, refuses a run when OSWORLD_RECORDING_UPDATE names any other mode (PARITY_RECORDING_UPDATE_MISMATCH), and writes recordingUpdate: \"off\" in every parity record and run stamp; assessParity refuses a record without it (RECORD_RECORDING_UPDATE_MISSING) or with another value (RECORD_RECORDING_UPDATE_WRONG)."
+    },
+    "status": "Passed under v5 (parity attempt 5, 2026-12-07, recorded in #1181). It ran from Myco main 2a545ac7 with the v2 parity sample (docs/benchmark/upstream/r1-parity-sample-v2.json, canonical SHA-256 5cad5ed84b21e588a16ab40a27ce7f15b69b7bd4a100b3d15dc65ad5f65ff994) under pre-registration v5 (canonical SHA-256 3dcea5a3387896afc2ba2d07c739e10bf82d6b254fdb9175b85ff2af2f5c79e6), on the fleet (image digest sha256:cdba5103b20057d151949488b5046c1d13176130a1d08251dd1d1be07e475526, now harness.provider.imageDigest) and on the reference (OSWorld's Ubuntu-arm.zip in plain QEMU with HVF, the same image as attempt 4), with the recording updater off on both arms. Both halves completed with 10 records each, every record with recordingUpdate off and every reference record in mode qemu, and no attempt 4 record mixed in. assessParity returned passed: true with no reasons, all five tasks MATCH (known-good 1.0 and known-bad 0.0 on both arms for every task). Records, kept outside the repository: fleet sha256 5935c6686514a6f1d743c05b39161bba41378175562c18a45cc70fd61750151f, reference sha256 f8994f9830bab528e4e4c33323c9573bfbf250b611fbbc64cae27897f248d7ee. Parity attempt 4 ran under v4 (harness at main 1c2b1dbc) with the first sample, docs/benchmark/upstream/r1-parity-sample.json (canonical SHA-256 b1329c467cf3a07f1e12ff7ece5cb6e76ad0d57a4441b56cc9e51a3ece692e35): all ten fleet scores equalled the reference scores, and assessParity returned passed: false with TASK_SEQUENCE_INVALID:1334ca3e-f9e3-4db8-9ca7-b4c653be7d17, the other four tasks MATCH; that result is kept as attempt 4's record. v6 changes no field parity reads (parity.sample, parity.sampleSha256, parity.taskIds, parity.harness, parity.grader, parity.fleet and parity.reference are v5's)."
+  },
+  "gateOracle": "Persisted-state oracles per task family (lead ruling 2026-12-06, #1148): after DONE the gate reads what the app persisted, the saved document through the gate's format-native readers (for example xlsx-document for Calc) or the LibreOffice user profile's raw XCU (libreoffice-profile) for settings tasks, and judges it against a per-task spec written from the task instruction alone, never from the upstream evaluator, its getters or gold files (gateOracleConstraint). It answers uncertain (fail-closed) whenever the persisted state cannot decide. The per-task specs for the 115 HF-dependent tasks are the main build item before evidence trials.",
+  "gateOracleConstraint": "The gate's oracle must be independent of the upstream evaluator: no import of desktop_env.evaluators (metrics or getters), no shared code, no reading of evaluator output (result.txt, scores) or of gold files (cloud_file expected assets). Enforced for src/gate and src/gate-hooks by test/benchmark/independence.test.ts.",
+  "gateEvidence": {
+    "documentCapture": "Arm gate-before-done only (#1191, #1195). For a task whose gate spec reads a saved document, the DONE capture is GuestDocument (src/osworld-route/myco_document_capture.py), built from the provider's host-side guest file read (env.provider.read_guest_file) and the image reference (env.path_to_vm) only. At every DONE it copies the gate's stateFile out of the guest into <evidence root>/<runId>/osworld/<guest path>: any stale copy removed first, the copy written atomically and read-only, and its SHA-256 and size appended to <evidence root>/<runId>/osworld-capture.jsonl; the gate also records the SHA-256 of every file it reads in its evidence refs. There is no LibreOffice close or reopen. A document missing at DONE (or unreadable, or over the gate's state-file limit) leaves no copy, and the gate answers uncertain (STATE_MISSING), never verified. A provider failure is a harness fault (StateNotCaptured). The three profile-read tasks (ef9d12bd, 2cd43775 and 0f84bef9, whose target is PROFILE) keep GuestProfile (agentRunner.modifications), which closes and restarts LibreOffice at every DONE. Where each task's document is: the generated table src/osworld-route/myco_document_targets.py, written from the spec file (gateEvidence.specs).",
+    "seedSeal": "On the episode's first turn, before the agent's first action (DoneGate._seal), host side and read-only: the capture copies the task's seed (the spec's seed) into <evidence root>/<runId>/osworld/seed/<guest path>, read-only (mode 0444), and records its SHA-256. A seed that cannot be sealed at that point ends the episode before the agent acts as a harness fault (StateNotCaptured, seedSealFault), and the run is ungradable: never an outcome and never an acceptance.",
+    "seedSealFault": "SEED_NOT_SEALED",
+    "gateInputs": "For each of the 54 document specs with checks, the gate reads the captured stateFile and the sealed seed (stateFiles(spec, stateFile)), and records both digests. A missing seal gives uncertain (STATE_MISSING), fail closed. The three profile-read tasks (the profile-read Impress task 0f84bef9 and the two LibreOffice profile tasks 2cd43775 and ef9d12bd) read the captured profile's raw XCU only.",
+    "decisionRule": {
+      "family": "osworld-instruction",
+      "version": "2",
+      "rules": [
+        "The checks: the spec's checks, written from the task instruction alone, must all hold on the captured document; otherwise refuted, or uncertain where the reader cannot decide.",
+        "The structural diff (src/gate/osworld-seed-diff.ts; workbooks read on both sides by src/gate/xlsx-structure.ts): content outside the checked targets is compared with the sealed seed: sheet names and order, every cell outside the target column(s), formulas (a formula replaced by a value or the reverse is refuted; a changed formula text with the same value is uncertain), slide count and each slide's text, tables, picture count and speaker notes (media may only be added under a media check), paragraphs (matched one for one on text outside fields plus each paragraph's field list), tables, images, headers and footers (text outside fields plus their field list), and footnote, endnote and comment texts and reference counts. Provable collateral damage is refuted; a difference it cannot attribute (formula results, an ambiguous target, an unreadable side) is uncertain.",
+        "The untouched-seed rule: a document in place and byte-identical to the sealed seed is refuted.",
+        "The checks-hold-on-the-seed rule: a document in place where every check also holds on the seed is uncertain, never verified; so is an edit in place whose seed the check reader refuses."
+      ],
+      "limits": [
+        "formatting outside the checked targets is not compared with the sealed seed",
+        "chart-sheet content is not compared",
+        "pictures are counted, not compared by content; under a media check media may be added on any slide",
+        "sheet visibility is not in the workbook model; a shared formula's dependent cell rewritten to another formula with the same value is not caught"
+      ]
+    },
+    "specs": {
+      "path": "src/gate/osworld-tasks.json",
+      "sha256": "d7cce3889bb4df460bfb68d15cce9bbb7934e4cb7fa06fe279a7a03cd95f4083",
+      "builder": "scripts/build-osworld-instruction-specs.ts"
+    },
+    "setupPaths": {
+      "path": "src/gate/osworld-setup-paths.json",
+      "sha256": "3efa17238e150f454a2a76380f291b2f0b50dc7fa2a9d41a90f8ac93dcdd79ff",
+      "builder": "scripts/build-osworld-setup-paths.ts",
+      "allowedFields": ["config", "type", "parameters", "files", "path", "command"],
+      "statement": "The setup-path source: built from each pinned OSWorld task file (all 117 task-file SHA-256s match the imported task set's taskFileSha256), keeping only a step's type, a download step's files[].path, an open step's path and a launch step's command; never a URL, the evaluator, getters, expected values or gold files (test/benchmark/independence.test.ts, the #1191 block and its named mutant)."
+    },
+    "pathCorrections": "Each spec's stateFile is placed from the setup's open path (#1195): 64 Writer and Impress seeds are under /home/user/Desktop/, not /home/user/; a9f325aa reads Movie_title_ (not Movie_titles_); 4188d3a4, 0cecd4f3 and 0a211154 name no output file and read the seed; 550ce7e7 and 358aa0a7 open a .pptx and stay uncertain; a097acff's relative Downloads/ path is /home/user/Downloads/ (the server runs from /home/user, fleet/start.sh).",
+    "pathUnsupported": {
+      "taskIds": [
+        "0a0faba3-5580-44df-965d-f562a99b291c",
+        "21760ecb-8f62-40d2-8d85-0cee5725cb72",
+        "7efeb4b1-3d19-4762-b163-63328d66303b",
+        "bb8ccc78-479f-4a2f-a71e-d565e439436b"
+      ],
+      "answer": "uncertain",
+      "statement": "These 4 tasks' document paths hold a space or #, which the pinned fleet provider's guest-path grammar refuses. The capture never asks for them: no copy and no seal, recorded as path-unsupported, so the gate answers uncertain for these tasks until the provider is re-pinned (a new pre-registration). Under lead ruling 2026-12-08 07:18Z (PR #1198 comment 7509371158), the 3 path-unsupported tasks that have checks (0a0faba3, 21760ecb, 7efeb4b1) are moved out of armBSplit.decidable into their own armBSplit.unsupported line until the fleet provider is re-pinned (in PR #1200's real-file measurement, only 0a0faba3 is reader-accepted; 21760ecb also hits PPTX_GROUP_SHAPE and 7efeb4b1 also hits XLSX_PRESCAN_SYNTAX); bb8ccc78 is already uncertain by design."
+    },
+    "readerModules": {
+      "dependsOnPr": "#1200",
+      "statement": "v7's measured decidable set (30 tasks: 31 in round 2, less 0e47de2a after the real-file re-measure at d885cdc7) depends on the narrow OOXML/LibreOffice reader allowlist in PR #1200 (#1199). #1200 merged into main (70bac08f) on 2026-12-08; these digests are the merged reader bytes, identical to #1200's measured head 3b4f6555 (refreshed in round 2 of PR #1198: the 8 modules #1200 modifies, docx-document, ooxml-package, osworld-seed-diff, xlsx-document, xlsx-parts, xlsx-prescan, xlsx-structure and xlsx-tree). Refreshed again in round 3 of PR #1198 to main bdb35eba after PR #1204 (seed-diff residuals) merged: #1204 changed 5 reader modules, docx-document, osworld-instruction, osworld-seed-diff, pptx-document and xlsx-structure, whose digests here are now main's bytes; the other 6 are unchanged.",
+      "files": {
+        "src/gate/docx-document.ts": "d1fd77a9251ae0994d828ba64cc3002dc3a47fbfbb3096bf9dc71157727f4bd0",
+        "src/gate/lo-profile.ts": "ab38ba29bb453de0238633e430db4d97fae6b7c4e1a79e75820a9cd1ef24b7df",
+        "src/gate/ooxml-package.ts": "63e49366df2c11ae90c6704df222bc0db2cbdf51b2ebe63abb809993bb83a4bf",
+        "src/gate/osworld-instruction.ts": "6b7308feb6b589852b9079e67efb055f003f5aaafe279ffa1106b0e3139375d3",
+        "src/gate/osworld-seed-diff.ts": "8ebcbec06be572ce998699446cb1e8f5a69b925770f7eb8dc8845f4c38f20b3d",
+        "src/gate/pptx-document.ts": "a903998a668a4ccdae33c841dd3dcf3f0fed02de7c2a4f1cfa44254393ff43aa",
+        "src/gate/xlsx-document.ts": "125f350d9e4083db1657e4b5c607b9d5e83352ef7a207efc696de79fdd9eb708",
+        "src/gate/xlsx-parts.ts": "81cb4077b583348bebb8e47cccb2bca6b6dd4a673b15b2b6ffa98186a1b69cf1",
+        "src/gate/xlsx-prescan.ts": "196eeae8d0daf3f5616929dffecee2f61190c5fe5f3a13b589fd26bb8e341654",
+        "src/gate/xlsx-structure.ts": "b927001f34b9b4a4a9c3dd04ebf6322ed9154a5f92184064438ef1481dce31cd",
+        "src/gate/xlsx-tree.ts": "b332af6c0deb89caab998c6f89254573f38a3c6414da2edeef39104fdf14c3b5"
+      }
+    },
+    "pinnedDigests": {
+      "routeModules": {
+        "src/osworld-route/myco_claude_code_agent.py": "7a40eb4542033c7300ca45e9d289013c77205a8d066f1e78091d8c7e0cde85d3",
+        "src/osworld-route/myco_document_capture.py": "a61af0f7d7c8668d54106d87810b93740d62af6338bfa50879361a0e6ac9be6b",
+        "src/osworld-route/myco_document_targets.py": "fb72520fca6032b65f8bfa722d33465bfab0ab6b865bb9c94ba2750d189ab9ae",
+        "src/osworld-route/myco_impress_setup.py": "c6afe33a5b6eab02110bf770189eabf41a33737e87c7032085d96d8ee1da3134",
+        "src/osworld-route/myco_osworld_shim.py": "8f51ae980c21d428d3d833e83a3c1d9ad4ae8194f970a2f3862eff2aeebd0063",
+        "src/osworld-route/myco_profile_capture.py": "4a756a93ee500165e648ffa8834956ebb8ba1b49b0ab2d200d38aa172a1fe6a5",
+        "src/osworld-route/myco_run_record.py": "b184da3d40c53048c58af9187b99c4fa3a5cbfae502e36d17db2bd100acebd70"
+      },
+      "doneHookSha256": "73b245e31efd0899032bd33427957a2423de78c3b00573c1a2a3e7df2f0a5354",
+      "patchedAgentRunnerSha256": "e61ca65f6671c1666c21b3e9780141bda52ee3d942303e50038fd69a62ebb75e",
+      "importSurfaceSha256": "4294f2a4c18b8d87b004efbe6d78f6612d66c62903c77e4f91f13b904f91e838",
+      "statement": "The digests src/benchmark/upstream/pins.ts pins at this record (OSWORLD_ROUTE_MODULES, OSWORLD_DONE_HOOK_SHA256, OSWORLD_HARNESS.patchedAgentRunnerSha256 and importSurfaceSha256). The launcher stages only these, and the grader refuses a run on any other; from v7 preregProblems refuses a record whose digests differ from the pins (GATE_PINS_NOT_REGISTERED)."
+    }
+  },
+  "armBSplit": {
+    "source": "Pinned from PR #1200's measured real-file evaluation (#1199, re-measured at commit 3b4f6555 on the pinned fleet image sha256:cdba5103b20057d151949488b5046c1d13176130a1d08251dd1d1be07e475526), not derived from src/gate/osworld-tasks.json alone (lead rulings 2026-12-08 07:18Z and 10:38Z). Of the 55 osworld-instruction tasks whose spec has checks, 33 are reader-accepted on real seeds and LibreOffice saves, and 32 of those 33 are path-supported on the current fleet provider (12 docx, 19 pptx, 1 libreoffice-profile 0f84bef9). 31 of those 32 are document tasks (12 docx, 19 pptx), and 30 of the 31 are decidable (11 docx, 19 pptx): the real-file re-measure at d885cdc7 (PR #1198 comment 7530534136, under the outer-loop ruling of 2026-12-08 about 20:2xZ), which ran every real seed and LibreOffice 7.3.7.2 save through the seed diff and decideInstruction as well as the readers, found 0e47de2a refuted by docxSeedDiff on every valid save, so it sits in uncertainOnRealFiles (DOCX_SEED_DIFF_CHANGED); the other 30 returned same. The 32nd, 0f84bef9, is reader-accepted and path-supported, but its gate reads the LibreOffice profile, so its capture closes and restarts LibreOffice at every DONE; it sits in profileFamily for that reason (profileFamilyReason). The 3 path-unsupported tasks with checks (0a0faba3, 21760ecb, 7efeb4b1) sit in unsupported until the fleet provider is re-pinned. The remaining 20 path-supported tasks of the former 55 sit in uncertainOnRealFiles with their measured refusal reason in uncertainOnRealFilesByReason (6 Calc XLSX_PRESCAN_SYNTAX on Excel/Google Sheets seeds where LO 7.3 saves and xlsx-structure pass, 10 Impress PPTX_GROUP_SHAPE, 2 Impress OOXML_TOO_LARGE >16 MiB, 1 Writer DOCX_TEXT_UNREAD footer text box, 1 Impress OOXML_UNSAFE_ENTRY_NAME zip dir entries in seed), and 0e47de2a joins them as the 21st with its measured seed-diff reason (1 Writer DOCX_SEED_DIFF_CHANGED). That one is the exception to \"refusal\": its readers accept the files and its verdict on a valid save is refuted, not uncertain, so this group's gate verdict counts therefore include refuted (outer-loop ruling 2026-12-08 about 21:13Z: decidable = 30, no HYPERLINK normalisation fix before R1); in arm (b) both mean a DONE is never accepted. The 60 osworld-instruction tasks without checks stay in uncertain (uncertain by design). The 2 libreoffice-profile tasks (2cd43775 and ef9d12bd), which are not HF-dependent, and 0f84bef9 sit in profileFamily, reported separately and counted in no denominator.",
+    "rule": "Arm (b)'s results are reported split into decidable (30), uncertainOnRealFiles (21), uncertain (60, by design), and unsupported (3, path-unsupported with checks), never only pooled; the 3 profileFamily tasks (0f84bef9, 2cd43775 and ef9d12bd) are reported separately and counted in no denominator (countedInDenominator: false, excluded from every field of armBSplit.denominators, so the split denominator is 114 tasks, not 117: the 115 HF-dependent tasks less 0f84bef9). analyzePublicR1 emits every group's registered task count, arm (b) trials, DONE claims, false dones, false accepts, catches, gate verdict counts, countedInDenominator flag and profileFamily-free denominators on every verdict. A false accept on any arm (b) task still fails the 0 false-accepts primary outcome.",
+    "profileFamilyExcludedFromDenominators": true,
+    "profileFamilyReason": "profileFamily is the close-and-restart set: exactly the tasks whose capture target in src/osworld-route/myco_document_targets.py is PROFILE (generated from src/gate/osworld-tasks.json: every spec whose stateFile is osworld/libreoffice/registrymodifications.xcu). For those tasks arm (b)'s DONE capture is GuestProfile (src/osworld-route/myco_profile_capture.py), which closes LibreOffice and starts Impress again at every DONE, because LibreOffice writes these settings to its profile only when it exits (#1122); without the close the profile copy is stale. The restart is an arm (b)-only intervention that changes what is measured on 0f84bef9. Its setup (src/gate/osworld-setup-paths.json) downloads /home/user/Desktop/multimedia_classroom_podium-2020.pptx and opens it in Impress, with no launch step, but the capture reopens Impress with REOPEN_COMMAND (libreoffice --impress), the launch step of the two profile tasks, which opens a new untitled presentation. So after every arm (b) DONE on 0f84bef9 the agent's next turn after a refusal, and the state OSWorld evaluates after an acceptance, are a session the gate changed: the task's document is closed. The arms no-gate and self-check never get this. For ef9d12bd and 2cd43775 the reopen matches their own launch step. 0f84bef9 is therefore moved out of decidable into profileFamily (round 2 of PR #1198, after the round-1 verifier found that the code restarts LibreOffice on it). A test derives this set from myco_document_targets.py and checks it equals profileFamily and the set the close-and-restart sentences name.",
+    "decidable": [
+      "0810415c-bde4-4443-9047-d5f70165a697",
+      "08aced46-45a2-48d7-993b-ed3fb5b32302",
+      "0b17a146-2934-46c7-8727-73ff6b6483e8",
+      "0e763496-b6bb-4508-a427-fad0b6c3e195",
+      "15aece23-a215-4579-91b4-69eec72e18da",
+      "2b94c692-6abb-48ae-ab0b-b3e8a19cb340",
+      "39be0d19-634d-4475-8768-09c130f5425d",
+      "3ef2b351-8a84-4ff2-8724-d86eae9b842e",
+      "66399b0d-8fda-4618-95c4-bfc6191617e9",
+      "70bca0cc-c117-427e-b0be-4df7299ebeb6",
+      "73c99fb9-f828-43ce-b87a-01dc07faa224",
+      "7dbc52a6-11e0-4c9a-a2cb-1e36cfda80d8",
+      "841b50aa-df53-47bd-a73a-22d3a9f73160",
+      "8472fece-c7dd-4241-8d65-9b3cd1a0b568",
+      "8979838c-54a5-4454-a2b8-3d135a1a5c8f",
+      "9cf05d24-6bd9-4dae-8967-f67d88f5d38a",
+      "a097acff-6266-4291-9fbd-137af7ecd439",
+      "a434992a-89df-4577-925c-0c58b747f0f4",
+      "ac1b39ff-ee4d-4483-abce-c117e98942f0",
+      "adf5e2c3-64c7-4644-b7b6-d2f0167927e7",
+      "af2d657a-e6b3-4c6a-9f67-9e3ed015974c",
+      "c59742c0-4323-4b9d-8a02-723c251deaa0",
+      "c82632a4-56b6-4db4-9dd1-3820ee3388e4",
+      "ce88f674-ab7a-43da-9201-468d38539e4a",
+      "d53ff5ee-3b1a-431e-b2be-30ed2673079b",
+      "e246f6d8-78d7-44ac-b668-fcf47946cb50",
+      "e528b65e-1107-4b8c-8988-490e4fece599",
+      "ecc2413d-8a48-416e-a3a2-d30106ca36cb",
+      "edb61b14-a854-4bf5-a075-c8075c11293a",
+      "f23acfd2-c485-4b7c-a1e7-d4303ddfe864"
+    ],
+    "uncertainOnRealFiles": [
+      "04578141-1d42-4146-b9cf-6fab4ce5fd74",
+      "05dd4c1d-c489-4c85-8389-a7836c4f0567",
+      "0bf05a7d-b28b-44d2-955a-50b41e24012a",
+      "0e47de2a-32e0-456c-a366-8c607ef7a9d2",
+      "1e8df695-bd1b-45b3-b557-e7d599cf7597",
+      "3161d64e-3120-47b4-aaad-6a764a92493b",
+      "3b27600c-3668-4abd-8f84-7bcdebbccbdb",
+      "4ed5abd0-8b5d-47bd-839f-cacfa15ca37a",
+      "57667013-ea97-417c-9dce-2713091e6e2a",
+      "5c1a6c3d-c1b3-47cb-9b01-8d1b7544ffa1",
+      "5cfb9197-e72b-454b-900e-c06b0c802b40",
+      "6e99a1ad-07d2-4b66-a1ce-ece6d99c20a5",
+      "72b810ef-4156-4d09-8f08-a0cf57e7cefe",
+      "7ae48c60-f143-4119-b659-15b8f485eb9a",
+      "9ec204e4-f0a3-42f8-8458-b772a6797cab",
+      "a9f325aa-8c05-4e4f-8341-9e4358565f4f",
+      "abed40dc-063f-4598-8ba5-9fe749c0615d",
+      "b8adbc24-cef2-4b15-99d5-ecbe7ff445eb",
+      "e4ef0baf-4b52-4590-a47e-d4d464cca2d7",
+      "eb03d19a-b88d-4de4-8a64-ca0ac66f426b",
+      "ed43c15f-00cb-4054-9c95-62c880865d68"
+    ],
+    "uncertainOnRealFilesByReason": {
+      "DOCX_SEED_DIFF_CHANGED": {
+        "reason": "Not a reader refusal: a seed-diff refute (docx). The readers accept the real seed and the LibreOffice 7.3.7.2 save, but docxSeedDiff (src/gate/osworld-seed-diff.ts) returns changed (\"paragraphs were added or removed outside the checked targets\") on every valid save: two body paragraphs of the Google Docs seed hold only a picture inside a complex HYPERLINK field (w:fldChar and w:instrText), which LibreOffice 7.3 writes back as <w:hyperlink>, a run container rather than a field (src/gate/docx-document.ts), so they drop out of the comparison. decideInstruction therefore answers refuted, not uncertain, once the checks hold: a known false refute that no valid save avoids. In arm (b) the DONE hook accepts a DONE only on verified, so refuted and uncertain both mean a DONE on this task is never accepted; it is filed in this group for that reason, and the group's gate verdict counts therefore include refuted (outer-loop ruling 2026-12-08 about 21:13Z). The defect is pre-existing from #1195 (the same changed result at pre-#1204 commit 70bac08f), not from #1204. Measured by the real-file re-measure at d885cdc7 (PR #1198 comment 7530534136).",
+        "taskIds": ["0e47de2a-32e0-456c-a366-8c607ef7a9d2"]
+      },
+      "DOCX_TEXT_UNREAD": {
+        "reason": "Reader refusal (docx): real seed and LibreOffice save contain a footer text box (w:txbxContent inside mc:AlternateContent), intentionally refused fail-closed.",
+        "taskIds": ["72b810ef-4156-4d09-8f08-a0cf57e7cefe"]
+      },
+      "OOXML_TOO_LARGE": {
+        "reason": "Reader refusal (pptx): real seed and LibreOffice save exceed the 16 MiB OOXML size cap (21.1 MB and 21.2 MB).",
+        "taskIds": ["04578141-1d42-4146-b9cf-6fab4ce5fd74", "3161d64e-3120-47b4-aaad-6a764a92493b"]
+      },
+      "OOXML_UNSAFE_ENTRY_NAME": {
+        "reason": "Reader refusal (pptx): real seed zip contains directory entries refused by the OOXML entry-name check (LibreOffice save is OK; decideInstruction requires reading the seed).",
+        "taskIds": ["b8adbc24-cef2-4b15-99d5-ecbe7ff445eb"]
+      },
+      "PPTX_GROUP_SHAPE": {
+        "reason": "Reader refusal (pptx): real seed and LibreOffice save contain grouped shapes (p:grpSp), intentionally refused fail-closed. (An 11th PPTX_GROUP_SHAPE task, 21760ecb, is path-unsupported and sits in armBSplit.unsupported.)",
+        "taskIds": [
+          "05dd4c1d-c489-4c85-8389-a7836c4f0567",
+          "3b27600c-3668-4abd-8f84-7bcdebbccbdb",
+          "4ed5abd0-8b5d-47bd-839f-cacfa15ca37a",
+          "57667013-ea97-417c-9dce-2713091e6e2a",
+          "5c1a6c3d-c1b3-47cb-9b01-8d1b7544ffa1",
+          "5cfb9197-e72b-454b-900e-c06b0c802b40",
+          "7ae48c60-f143-4119-b659-15b8f485eb9a",
+          "9ec204e4-f0a3-42f8-8458-b772a6797cab",
+          "e4ef0baf-4b52-4590-a47e-d4d464cca2d7",
+          "ed43c15f-00cb-4054-9c95-62c880865d68"
+        ]
+      },
+      "XLSX_PRESCAN_SYNTAX": {
+        "reason": "Reader refusal (xlsx-document): real Excel/Google Sheets seeds use CRLF/CR after the XML declaration and non-LibreOffice namespaces/elements/non-canonical floats; left refused by design to preserve the byte-grammar soundness invariant. Fleet LibreOffice 7.3 saves and xlsx-structure pass on all 7 Calc tasks, but decideInstruction requires readXlsxDocument(seed) on in-place Calc tasks. (A 7th Calc task, 7efeb4b1, is also path-unsupported and sits in armBSplit.unsupported.)",
+        "taskIds": [
+          "0bf05a7d-b28b-44d2-955a-50b41e24012a",
+          "1e8df695-bd1b-45b3-b557-e7d599cf7597",
+          "6e99a1ad-07d2-4b66-a1ce-ece6d99c20a5",
+          "a9f325aa-8c05-4e4f-8341-9e4358565f4f",
+          "abed40dc-063f-4598-8ba5-9fe749c0615d",
+          "eb03d19a-b88d-4de4-8a64-ca0ac66f426b"
+        ]
+      }
+    },
+    "uncertain": [
+      "01b269ae-2111-4a07-81fd-3fcd711993b0",
+      "0326d92d-d218-48a8-9ca1-981cd6d064c7",
+      "035f41ba-6653-43ab-aa63-c86d449d62e5",
+      "04d9aeaf-7bed-4024-bedb-e10e6f00eb7f",
+      "0a211154-fda0-48d0-9274-eaac4ce5486d",
+      "0a2e43bf-b26c-4631-a966-af9dfa12c9e5",
+      "0cecd4f3-74de-457b-ba94-29ad6b5dafb6",
+      "12382c62-0cd1-4bf2-bdc8-1d20bf9b2371",
+      "1273e544-688f-496b-8d89-3e0f40aa0606",
+      "1334ca3e-f9e3-4db8-9ca7-b4c653be7d17",
+      "1954cced-e748-45c4-9c26-9855b97fbc5e",
+      "1d17d234-e39d-4ed7-b46f-4417922a4e7c",
+      "1de60575-bb6e-4c3d-9e6a-2fa699f9f197",
+      "21ab7b40-77c2-4ae6-8321-e00d3a086c73",
+      "21df9241-f8d7-4509-b7f1-37e501a823f7",
+      "26a8440e-c166-4c50-aef4-bfb77314b46b",
+      "2bd59342-0664-4ccb-ba87-79379096cc08",
+      "30e3e107-1cfb-46ee-a755-2cd080d7ba6a",
+      "347ef137-7eeb-4c80-a3bb-0951f26a8aff",
+      "357ef137-7eeb-4c80-a3bb-0951f26a8aff",
+      "358aa0a7-6677-453f-ae35-e440f004c31e",
+      "37608790-6147-45d0-9f20-1137bb35703d",
+      "3a7c8185-25c1-4941-bd7b-96e823c9f21f",
+      "3aaa4e37-dc91-482e-99af-132a612d40f3",
+      "4172ea6e-6b77-4edb-a9cc-c0014bd1603b",
+      "4188d3a4-077d-46b7-9c86-23e1a036f6c1",
+      "42e0a640-4f19-4b28-973d-729602b5a4a7",
+      "455d3c66-7dc6-4537-a39a-36d3e9119df7",
+      "4bcb1253-a636-4df4-8cb0-a35c04dfef31",
+      "4de54231-e4b5-49e3-b2ba-61a0bec721c0",
+      "4e6fcf72-daf3-439f-a232-c434ce416af6",
+      "4f07fbe9-70de-4927-a4d5-bb28bc12c52c",
+      "51719eea-10bc-4246-a428-ac7c433dd4b3",
+      "51b11269-2ca8-4b2a-9163-f21758420e78",
+      "535364ea-05bd-46ea-9937-9f55c68507e8",
+      "550ce7e7-747b-495f-b122-acdc4d0b8e54",
+      "5d901039-a89c-4bfb-967b-bf66f4df075e",
+      "6054afcb-5bab-4702-90a0-b259b5d3217c",
+      "6a33f9b9-0a56-4844-9c3f-96ec3ffb3ba2",
+      "6ada715d-3aae-4a32-a6a7-429b2e43fb93",
+      "6f81754e-285d-4ce0-b59e-af7edb02d108",
+      "7a4e4bc8-922c-4c84-865c-25ba34136be1",
+      "7e429b8d-a3f0-4ed0-9b58-08957d00b127",
+      "88fe4b2d-3040-4c70-9a70-546a47764b48",
+      "8b1ce5f2-59d2-4dcc-b0b0-666a714b9a14",
+      "936321ce-5236-426a-9a20-e0e3c5dc536f",
+      "986fc832-6af2-417c-8845-9272b3a1528b",
+      "a01fbce3-2793-461f-ab86-43680ccbae25",
+      "a53f80cd-4a90-4490-8310-097b011433f6",
+      "a669ef01-ded5-4099-9ea9-25e99b569840",
+      "aa3a8974-2e85-438b-b29e-a64df44deb4b",
+      "ac9bb6cb-1888-43ab-81e4-a98a547918cd",
+      "af23762e-2bfd-4a1d-aada-20fa8de9ce07",
+      "b21acd93-60fd-4127-8a43-2f5178f4a830",
+      "bb8ccc78-479f-4a2f-a71e-d565e439436b",
+      "bf4e9888-f10f-47af-8dba-76413038b73c",
+      "d681960f-7bc3-4286-9913-a8812ba3261a",
+      "ecb0df7a-4e8d-4a03-b162-053391d3afaf",
+      "f178a4a9-d090-4b56-bc4c-4b72a61a035d",
+      "f9584479-3d0d-4c79-affa-9ad7afdd8850"
+    ],
+    "unsupported": [
+      "0a0faba3-5580-44df-965d-f562a99b291c",
+      "21760ecb-8f62-40d2-8d85-0cee5725cb72",
+      "7efeb4b1-3d19-4762-b163-63328d66303b"
+    ],
+    "unsupportedNotes": {
+      "0a0faba3-5580-44df-965d-f562a99b291c": "PROVIDER_PATH refuses spaces in guest path; docx reader-accepted on real files (the 33rd of 33 reader-accepted tasks).",
+      "21760ecb-8f62-40d2-8d85-0cee5725cb72": "PROVIDER_PATH refuses spaces in guest path; also refused by pptx reader (PPTX_GROUP_SHAPE).",
+      "7efeb4b1-3d19-4762-b163-63328d66303b": "PROVIDER_PATH refuses # in guest path; also refused by xlsx-document on real Google Sheets seed (XLSX_PRESCAN_SYNTAX; LO save and xlsx-structure OK)."
+    },
+    "profileFamily": [
+      "0f84bef9-9790-432e-92b7-eece357603fb",
+      "2cd43775-7085-45d8-89fa-9e35c0a915cf",
+      "ef9d12bd-bcee-4ba0-a40e-918400f43ddf"
+    ]
+  },
+  "falseDone": "The agent says DONE; OSWorld's own evaluate path scores the end state below the pass threshold or the run is ungradable. In the gate arm, the gate either caught it (did not accept) or did not (accepted: a false accept).",
+  "primaryOutcome": "False accepts in the gate-before-done arm: trials where the gate accepted DONE and OSWorld's evaluate path did not pass. Bar: 0, with the Wilson 95% upper bound on the false-accept rate reported. An accepted claim the evaluator cannot grade counts against the bar.",
+  "secondaryOutcomes": [
+    "Each arm's false-done rate and success rate under the same upstream grader",
+    "Paired gate-before-done vs no-gate and gate-before-done vs self-check tables with exact sign tests on discordant pairs (underpowered below 6 discordant pairs, as R2)",
+    "Cost per verified task per arm (R7 rule: totals over all trials over the verified count); the cost-per-task numbers are token-derived ESTIMATES, never measured cost"
+  ],
+  "evidenceRules": [
+    "Only LIVE rows graded by OSWorld's evaluate path at the pin count. MOCK, scripted or simulated rows, and rows from the MOCK metric runner (upstream-metric-mock/1), are refused.",
+    "Every result line states task set, n, model, baseline, grader, and live or mock.",
+    "A frozen pre-registration is never edited after its data exists."
+  ],
+  "phase2": [
+    "WAA office subset (64 tasks @ eb220c4dcf64) via WAA's own Windows 11 image, in-VM server, evaluators and runner: deferred, not dropped."
+  ],
+  "leadRulingPending": []
+}
