@@ -190,6 +190,11 @@ def docker_cmd(argv):
         return 2
     if not math.isfinite(timeout_s) or timeout_s <= 0 or len(argv) < 2:
         return 2
+    # Ignore group signals while the bounded docker call runs (<= 5 s) so a SIGTERM, SIGINT,
+    # SIGHUP or SIGQUIT to the driver's process group during the post-LAUNCH_END sweep cannot
+    # kill this helper and orphan the hung docker client in its own session (#1193 B2).
+    for sig in (signal.SIGHUP, signal.SIGINT, signal.SIGQUIT, signal.SIGTERM):
+        signal.signal(sig, signal.SIG_IGN)
     rc, out, err = run_docker(timeout_s, argv[1:])
     if out:
         sys.stdout.write(out)

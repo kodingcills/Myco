@@ -48,15 +48,17 @@
 #   released only after a fresh enumeration finds no trial process and `docker container inspect`
 #   confirms the runner container is absent. Every docker call in the sweep is bounded to
 #   DOCKER_TIMEOUT_S (5 s) through `scripts/r1-trial-procs.py docker` (portable across macOS and
-#   Linux; kills the timed-out docker process group and returns 124). A timeout or any docker
-#   error other than "No such object"/"No such container" is never treated as absent. The TERM
-#   grace is anchored to the sweep's start (`kill_grace + 1 s`), and the post-SIGKILL check
+#   Linux; ignores HUP/INT/QUIT/TERM so a group signal mid-sweep cannot kill the helper and
+#   orphan docker, kills the timed-out docker process group and returns 124). A timeout or any
+#   docker error other than "No such object"/"No such container" is never treated as absent. The
+#   TERM grace is anchored to the sweep's start (`kill_grace + 1 s`), and the post-SIGKILL check
 #   window is bounded by wall clock (`POST_KILL_WINDOW_S`, 10 s, hard-capped at `kill_grace +
-#   15 s`, or <= 80 s worst case including an in-flight 5 s call), handing off early on a docker
-#   timeout so `start_keeper` (exit 125) always runs well before the watchdog's 120 s SIGKILL.
-#   The keeper itself bounds every `docker container inspect` call to 5 s, treats timeouts and
-#   errors as not absent, and keeps holding the lock until both trial processes and the container
-#   are confirmed gone.
+#   15 s`). Worst-case sweep duration at defaults (even when every docker call takes ~4.8 s) is
+#   <= 90 s (measured 85.1 s; <= 95 s if a group signal interrupts an in-flight 5 s call during
+#   the post-LAUNCH_END sweep), so `start_keeper` (exit 125) always runs with >= 25 s of margin
+#   before the watchdog's 120 s SIGKILL. The keeper itself bounds every `docker container inspect`
+#   call to 5 s, treats timeouts and errors as not absent, and keeps holding the lock until both
+#   trial processes and the container are confirmed gone.
 # - A hangup or a quit never reaches the runner as such: both bounds pass SIGHUP and SIGQUIT on
 #   as SIGTERM, which the pinned OSWorld runner and the agent's Session handle. So a closed
 #   terminal or Ctrl-\ stops `claude` (which runs in a session of its own) through Session's
@@ -289,8 +291,9 @@ container_gone() {
   if [ -z "$runner_container" ]; then return 0; fi
   cstate=$(container_state)
   if [ "$cstate" = stopped ]; then
-    docker_bounded rm -f "$runner_container" >/dev/null 2>&1 || true
-    cstate=$(container_state)
+    if docker_bounded rm -f "$runner_container" >/dev/null 2>&1; then
+      cstate=$(container_state)
+    fi
   fi
   case "$cstate" in
     absent) return 0 ;;
@@ -312,8 +315,8 @@ scan() {
 # then SIGKILL with its group (and bounded docker kill / docker rm -f). Succeeds, and settles the
 # trial, only when a fresh enumeration finds no trial process and `docker container inspect`
 # confirms the runner container is absent. Every docker call is bounded by DOCKER_TIMEOUT_S and
-# the whole sweep is bounded by wall clock (hard cap kill_grace + REAP_HARD_EXTRA_S + one call,
-# <= 80 s at defaults) so start_keeper always runs before the watchdog's 120 s kill grace.
+# the whole sweep is bounded by wall clock (<= 90 s at defaults, <= 95 s if interrupted mid-sweep)
+# so start_keeper always runs with >= 25 s of margin before the watchdog's 120 s kill grace.
 reap() {
   local reap_start term_end post_end hard_end last_kill cstate cg_rc kill_rc docker_hung
   reap_start=$SECONDS

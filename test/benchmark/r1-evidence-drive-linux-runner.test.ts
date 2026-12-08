@@ -276,7 +276,12 @@ except BlockingIOError:
     cname="\${@: -1}"
     echo inspect >> "$STUB_DIR/inspect-calls"
     if [ -f "$STUB_DIR/hang-inspect" ]; then
-      exec sleep 300
+      echo $$ >> "$STUB_DIR/hung-docker-pids"
+      sleep 300 &
+      echo $! >> "$STUB_DIR/hung-docker-pids"
+      touch "$STUB_DIR/inspect-hung"
+      wait
+      exit 0
     fi
     if [ -f "$STUB_DIR/slow-inspect" ]; then
       sleep "$(cat "$STUB_DIR/slow-inspect")"
@@ -317,7 +322,11 @@ except BlockingIOError:
       shift
     done
     if [ -f "$STUB_DIR/hang-kill" ]; then
-      exec sleep 300
+      echo $$ >> "$STUB_DIR/hung-docker-pids"
+      sleep 300 &
+      echo $! >> "$STUB_DIR/hung-docker-pids"
+      wait
+      exit 0
     fi
     if [ -f "$STUB_DIR/fail-kill" ]; then
       echo "Cannot connect to the Docker daemon" >&2
@@ -521,6 +530,29 @@ function stopLeftovers(): void {
       "fail-kill",
     ])
       rmSync(join(f.stub, flag), { force: true });
+    for (const logFile of [
+      join(f.results, "drive-logs", RUN_ID, "progress.log"),
+      join(f.results, "drive-logs", `${RUN_ID}.watchdog.log`),
+    ]) {
+      if (!existsSync(logFile)) continue;
+      for (const m of readFileSync(logFile, "utf8").matchAll(/KEEPER pid (\d+)/g)) {
+        const kpid = Number(m[1]);
+        if (kpid > 1) {
+          kill(-kpid);
+          kill(kpid);
+        }
+      }
+    }
+    const hungPath = join(f.stub, "hung-docker-pids");
+    if (existsSync(hungPath)) {
+      for (const line of readFileSync(hungPath, "utf8").split(/\s+/)) {
+        const hpid = Number(line);
+        if (hpid > 1) {
+          kill(-hpid);
+          kill(hpid);
+        }
+      }
+    }
     for (const name of ["docker-run.pid", `container-${CONTAINER_NAME}.pid`]) {
       const p = join(f.stub, name);
       if (existsSync(p)) {
@@ -562,6 +594,19 @@ function hostCalls(f: Fixture): string[][] {
     .split("--- host-call\n")
     .slice(1)
     .map((c) => c.split("\n").slice(0, -1));
+}
+
+function hungDockerPids(f: Fixture): number[] {
+  const path = join(f.stub, "hung-docker-pids");
+  if (!existsSync(path)) return [];
+  return [
+    ...new Set(
+      readFileSync(path, "utf8")
+        .split(/\s+/)
+        .map(Number)
+        .filter((n) => n > 1),
+    ),
+  ];
 }
 
 function lockFree(lock: string): boolean {
@@ -768,7 +813,7 @@ async function runWatchdogWithDockerFault(opts: {
     env: {
       STUB_CONTAINER_MODE: "ignore",
       MYCO_R1_WATCHDOG_WALL_CAP_S: "2",
-      MYCO_R1_WATCHDOG_KILL_GRACE_S: String(opts.watchdogKillGraceS ?? 20),
+      MYCO_R1_WATCHDOG_KILL_GRACE_S: String(opts.watchdogKillGraceS ?? 40),
       MYCO_R1_WATCHDOG_INTERVAL_S: "1",
       MYCO_R1_DRIVE_KILL_GRACE_S: "1",
     },
@@ -1060,7 +1105,7 @@ describe("#1193: lock, container sweep, and watchdog guarantees", SLOW, () => {
       env: {
         STUB_CONTAINER_MODE: "ignore",
         MYCO_R1_WATCHDOG_WALL_CAP_S: "2",
-        MYCO_R1_WATCHDOG_KILL_GRACE_S: "10",
+        MYCO_R1_WATCHDOG_KILL_GRACE_S: "40",
         MYCO_R1_WATCHDOG_INTERVAL_S: "1",
         MYCO_R1_DRIVE_KILL_GRACE_S: "1",
       },
@@ -1201,7 +1246,7 @@ describe("#1193 B1/N2: bounded docker sweep, hangs, and inspect errors", SLOW, (
         rmSync(join(stub, "slow-inspect"), { force: true });
         rmSync(join(stub, "fail-kill"), { force: true });
       },
-      watchdogKillGraceS: 20,
+      watchdogKillGraceS: 40,
     });
     expect(r.code).toBe(70);
     expect(r.log).toContain("WATCHDOG BREACH WALL_CAP");
@@ -1212,6 +1257,188 @@ describe("#1193 B1/N2: bounded docker sweep, hangs, and inspect errors", SLOW, (
     expect(r.lockAfter).toBe(false);
     await r.finishCleanup();
   });
+
+  it("N8: watchdog refuses MYCO_R1_WATCHDOG_KILL_GRACE_S below drive_kill_grace + 35 s for Linux-runner trials before creating a log or calling docker", () => {
+    const refusedCases: [string, Record<string, string>][] = [
+      ["20 s at default 60 s driver grace", { MYCO_R1_WATCHDOG_KILL_GRACE_S: "20" }],
+      ["60 s at default 60 s driver grace", { MYCO_R1_WATCHDOG_KILL_GRACE_S: "60" }],
+      ["89 s at default 60 s driver grace", { MYCO_R1_WATCHDOG_KILL_GRACE_S: "89" }],
+      ["94 s at default 60 s driver grace", { MYCO_R1_WATCHDOG_KILL_GRACE_S: "94" }],
+      [
+        "35 s at 1 s driver grace",
+        { MYCO_R1_DRIVE_KILL_GRACE_S: "1", MYCO_R1_WATCHDOG_KILL_GRACE_S: "35" },
+      ],
+    ];
+    for (const [label, env] of refusedCases) {
+      const f = fixture({ arm: "self-check", hostPlaceholders: true, env });
+      const r = spawnSync("bash", [WATCHDOG, ...f.args], {
+        encoding: "utf8",
+        timeout: 30_000,
+        env: f.env,
+      });
+      expect(r.status, label).toBe(2);
+      expect(r.stderr, label).toContain("REFUSED: KILL_GRACE_BELOW_SWEEP");
+      expect(existsSync(join(f.results, "drive-logs", `${RUN_ID}.watchdog.log`)), label).toBe(
+        false,
+      );
+      expect(dockerRunCalls(f), label).toHaveLength(0);
+    }
+    // Boundary accepted: 95 s at default 60 s driver grace, and 36 s at 1 s driver grace.
+    const acceptedCases: Record<string, string>[] = [
+      { MYCO_R1_WATCHDOG_KILL_GRACE_S: "95" },
+      { MYCO_R1_DRIVE_KILL_GRACE_S: "1", MYCO_R1_WATCHDOG_KILL_GRACE_S: "36" },
+    ];
+    for (const env of acceptedCases) {
+      const f = fixture({ arm: "self-check", hostPlaceholders: true, env });
+      const r = spawnSync("bash", [WATCHDOG, ...f.args], {
+        encoding: "utf8",
+        timeout: 90_000,
+        env: f.env,
+      });
+      expect(r.status, r.stderr).toBe(0);
+      expect(dockerRunCalls(f)).toHaveLength(1);
+    }
+  });
+
+  it("N10: run_docker kills the entire hung docker process group (including its child), not only the docker pid", () => {
+    const f = fixture({ arm: "self-check", hostPlaceholders: true });
+    writeFileSync(join(f.stub, "hang-inspect"), "");
+    const r = spawnSync(
+      "python3",
+      [
+        "-I",
+        PROCS,
+        "docker",
+        "1",
+        "container",
+        "inspect",
+        "-f",
+        "{{.State.Running}}",
+        CONTAINER_NAME,
+      ],
+      { encoding: "utf8", timeout: 15_000, env: f.env },
+    );
+    expect(r.status).toBe(124);
+    const pids = hungDockerPids(f);
+    expect(pids.length).toBeGreaterThanOrEqual(2);
+    expect(pids.filter(alive)).toEqual([]);
+  });
+
+  async function runB2MidSweepSignal(
+    signal: "SIGTERM" | "SIGINT" | "SIGHUP",
+    underWatchdog: boolean,
+    procsText?: string,
+  ) {
+    const f = fixture({
+      arm: "self-check",
+      hostPlaceholders: true,
+      startDaemon: true,
+      procs: procsText,
+      env: {
+        STUB_CONTAINER_MODE: "ignore",
+        MYCO_R1_DRIVE_KILL_GRACE_S: "1",
+        ...(underWatchdog
+          ? {
+              MYCO_R1_WATCHDOG_WALL_CAP_S: "120",
+              MYCO_R1_WATCHDOG_KILL_GRACE_S: "40",
+              MYCO_R1_WATCHDOG_INTERVAL_S: "1",
+            }
+          : {}),
+      },
+    });
+    await waitFor(join(f.stub, "daemon-ready"), 15_000, 15);
+    const child = spawn("bash", [underWatchdog ? WATCHDOG : DRIVER, ...f.args], {
+      env: f.env,
+      stdio: "ignore",
+      detached: true,
+    });
+    spawned.push(child);
+    let done = false;
+    const exit = exited(child).then((e) => {
+      done = true;
+      return e;
+    });
+    await waitFor(join(f.stub, "container-started"), 30_000, 25);
+    const cpid = Number(
+      readFileSync(join(f.stub, `container-${CONTAINER_NAME}.pid`), "utf8").trim(),
+    );
+    const drpid = Number(readFileSync(join(f.stub, "docker-run.pid"), "utf8").trim());
+    expect(lockFree(f.lock)).toBe(false);
+    expect(alive(cpid)).toBe(true);
+
+    // Arm hung inspect, then SIGKILL docker run so the launch ends by itself (LAUNCH_END) and
+    // enters the post-LAUNCH_END sweep before signals are masked.
+    writeFileSync(join(f.stub, "hang-inspect"), "");
+    writeFileSync(join(f.stub, "fail-kill"), "");
+    process.kill(drpid, "SIGKILL");
+    await waitFor(join(f.stub, "inspect-hung"), 15_000, 20);
+    const midSweepPids = hungDockerPids(f);
+    expect(midSweepPids.length).toBeGreaterThanOrEqual(2);
+
+    // Send the signal mid-sweep: to the driver's process group alone, or to the watchdog (which
+    // sends SIGTERM to the driver's process group).
+    if (underWatchdog) child.kill(signal);
+    else process.kill(-(child.pid as number), signal);
+
+    let violations = 0;
+    while (!done) {
+      if (lockFree(f.lock) && alive(cpid)) violations++;
+      await sleep(40);
+    }
+    const { code } = await exit;
+    const lockAfter = lockFree(f.lock);
+    const midSweepSurvivors = midSweepPids.filter(alive);
+    const log = underWatchdog
+      ? readFileSync(join(f.results, "drive-logs", `${RUN_ID}.watchdog.log`), "utf8")
+      : readFileSync(join(f.results, "drive-logs", RUN_ID, "progress.log"), "utf8");
+
+    const finishCleanup = async () => {
+      rmSync(join(f.stub, "hang-inspect"), { force: true });
+      rmSync(join(f.stub, "fail-kill"), { force: true });
+      try {
+        process.kill(cpid, "SIGKILL");
+      } catch {
+        // Already gone.
+      }
+      rmSync(join(f.stub, `container-${CONTAINER_NAME}.pid`), { force: true });
+      await waitForLockFree(f.lock, 15_000);
+    };
+
+    return { f, code, log, violations, lockAfter, midSweepSurvivors, finishCleanup };
+  }
+
+  it.each(["SIGTERM", "SIGINT", "SIGHUP"] as const)(
+    "B2 (driver alone): %s to the driver's group mid-sweep with a hung docker orphans no docker child and keeps the lock via exit-125 keeper",
+    async (signal) => {
+      const r = await runB2MidSweepSignal(signal, false);
+      expect(r.code).toBe(125);
+      expect(r.violations).toBe(0);
+      expect(r.lockAfter).toBe(false);
+      expect(r.midSweepSurvivors).toEqual([]);
+      expect(r.log).toContain("LOCK_KEPT");
+      await r.finishCleanup();
+      expect(hungDockerPids(r.f).filter(alive)).toEqual([]);
+    },
+  );
+
+  it.each([
+    ["SIGTERM", 143, "SIGNAL_TERM"],
+    ["SIGINT", 130, "SIGNAL_INT"],
+    ["SIGHUP", 129, "SIGNAL_HUP"],
+  ] as const)(
+    "B2 (under watchdog): %s mid-sweep with a hung docker orphans no docker child, exits %i with END driver_exit=125 reason=%s, and keeps the lock",
+    async (signal, expectedCode, reason) => {
+      const r = await runB2MidSweepSignal(signal, true);
+      expect(r.code).toBe(expectedCode);
+      expect(r.violations).toBe(0);
+      expect(r.lockAfter).toBe(false);
+      expect(r.midSweepSurvivors).toEqual([]);
+      expect(r.log).toContain(`WATCHDOG END driver_exit=125 reason=${reason}`);
+      expect(r.log).not.toContain("WATCHDOG STOP SIGKILL");
+      await r.finishCleanup();
+      expect(hungDockerPids(r.f).filter(alive)).toEqual([]);
+    },
+  );
 
   it.each([
     ["daemon error message", "Cannot connect to the Docker daemon"],
@@ -1485,7 +1712,7 @@ describe("#1193: named mutants", SLOW, () => {
     );
     const r = await runWatchdogWithDockerFault({
       driverText: mutatedDriver,
-      watchdogKillGraceS: 4,
+      watchdogKillGraceS: 36,
       fault: (stub) => {
         writeFileSync(join(stub, "hang-inspect"), "");
         writeFileSync(join(stub, "fail-kill"), "");
@@ -1572,5 +1799,79 @@ describe("#1193: named mutants", SLOW, () => {
     await waitForLockFree(rk.f.lock, 5_000);
     expect(alive(rk.cpid)).toBe(true);
     process.kill(rk.cpid, "SIGKILL");
+  });
+
+  it("mutant (B2): timeout helper not ignoring group signals orphans the hung docker client on mid-sweep SIGTERM", async () => {
+    const mProcs = mutateText(
+      procsSource,
+      "docker-helper-no-signal-ignore",
+      "    for sig in (signal.SIGHUP, signal.SIGINT, signal.SIGQUIT, signal.SIGTERM):\n        signal.signal(sig, signal.SIG_IGN)\n",
+      "",
+    );
+    const f = fixture({
+      arm: "self-check",
+      hostPlaceholders: true,
+      startDaemon: true,
+      procs: mProcs,
+      env: { STUB_CONTAINER_MODE: "ignore", MYCO_R1_DRIVE_KILL_GRACE_S: "1" },
+    });
+    await waitFor(join(f.stub, "daemon-ready"), 15_000, 15);
+    const child = spawn("bash", [DRIVER, ...f.args], {
+      env: f.env,
+      stdio: "ignore",
+      detached: true,
+    });
+    spawned.push(child);
+    const exit = exited(child);
+    await waitFor(join(f.stub, "container-started"), 30_000, 25);
+    const cpid = Number(
+      readFileSync(join(f.stub, `container-${CONTAINER_NAME}.pid`), "utf8").trim(),
+    );
+    const drpid = Number(readFileSync(join(f.stub, "docker-run.pid"), "utf8").trim());
+    writeFileSync(join(f.stub, "hang-inspect"), "");
+    writeFileSync(join(f.stub, "fail-kill"), "");
+    process.kill(drpid, "SIGKILL");
+    await waitFor(join(f.stub, "inspect-hung"), 15_000, 20);
+    const midSweepPids = hungDockerPids(f);
+    expect(midSweepPids.length).toBeGreaterThanOrEqual(2);
+    process.kill(-(child.pid as number), "SIGTERM");
+    await exit;
+    // Without signal ignoring, the helper died on SIGTERM and orphaned the hung docker client.
+    expect(midSweepPids.filter(alive).length).toBeGreaterThan(0);
+    rmSync(join(f.stub, "hang-inspect"), { force: true });
+    rmSync(join(f.stub, "fail-kill"), { force: true });
+    process.kill(cpid, "SIGKILL");
+    rmSync(join(f.stub, `container-${CONTAINER_NAME}.pid`), { force: true });
+    await waitForLockFree(f.lock, 15_000);
+  });
+
+  it("mutant (N10): run_docker killing only the docker pid (not its group) leaves the docker child alive", () => {
+    const mProcs = mutateText(
+      procsSource,
+      "run-docker-kills-pid-only",
+      "            os.killpg(proc.pid, signal.SIGKILL)\n",
+      "            proc.kill()\n",
+    );
+    const f = fixture({ arm: "self-check", hostPlaceholders: true, procs: mProcs });
+    writeFileSync(join(f.stub, "hang-inspect"), "");
+    const r = spawnSync(
+      "python3",
+      [
+        "-I",
+        join(f.myco, "scripts/r1-trial-procs.py"),
+        "docker",
+        "1",
+        "container",
+        "inspect",
+        "-f",
+        "{{.State.Running}}",
+        CONTAINER_NAME,
+      ],
+      { encoding: "utf8", timeout: 15_000, env: f.env },
+    );
+    expect(r.status).toBe(124);
+    const pids = hungDockerPids(f);
+    expect(pids.length).toBeGreaterThanOrEqual(2);
+    expect(pids.filter(alive).length).toBeGreaterThan(0);
   });
 });

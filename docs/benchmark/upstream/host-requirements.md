@@ -115,8 +115,11 @@ MYCO_R1_CLAUDE_CONFIG_DIR=<claude config dir> \
   grace, then `docker kill` and `docker rm -f`) and confirms the container is absent via
   `docker container inspect` before the VM lock is released (or hands the lock to the keeper,
   exit 125). Every docker call in the sweep and keeper is bounded to 5 s (`r1-trial-procs.py
-  docker`) and the sweep is wall-clock capped (<= 80 s worst case at defaults), so the exit-125
-  keeper always starts before the watchdog's 120 s SIGKILL even when docker hangs or is slow.
+  docker`) and the sweep is wall-clock capped (<= 90 s direct, <= 95 s if a group signal
+  interrupts an in-flight 5 s call mid-sweep, leaving >= 25 s under the watchdog's 120 s
+  SIGKILL; the watchdog refuses `MYCO_R1_WATCHDOG_KILL_GRACE_S` below `drive_kill_grace + 35 s`),
+  so the exit-125 keeper always starts before the watchdog's SIGKILL even when docker hangs or is
+  slow.
 - Because the runner image fixes `--osworld`, `--python` and `--claude`, those three arguments
   need not exist on the host in Linux runner mode (pass `-` or host paths).
 - **Arm (c) (`self-check`)** requires `MYCO_R1_RUNNER_IMAGE` (refused before taking the lock
