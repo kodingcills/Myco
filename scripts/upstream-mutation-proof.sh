@@ -553,6 +553,18 @@ run_mutant S18-rulings-skip-06-29Z "$P" '  "2026-11-29T06:29Z",
   "2026-11-30T12:38Z",' '  "2026-11-30T12:38Z",' "$TP"
 run_mutant S19-rulings-skip-954-12-38Z "$P" '  "2026-11-30T12:38Z",
 ] as const;' '] as const;' "$TP"
+# #1187: the runner-host sandbox preflight's escaping probe kills the same weakenings of the
+# real gate file (Linux, behavioural only). The analysis half (acceptance 4) on any platform.
+TSP=test/benchmark/r1-sandbox-preflight.test.ts
+ESCAPE="acceptance 3"
+if [ "$(uname -s)" = "Linux" ]; then
+  run_mutant S20-preflight-no-network-namespace "$H" '"--mount", "--net", "--pid",' '"--mount", "--pid",' "$TSP" "$ESCAPE"
+  run_mutant S21-preflight-host-root-kept "$H" 'umount -l /.old || fail
+umount /proc || fail
+rmdir /.old /proc || fail' 'umount /proc || fail
+rmdir /proc || fail' "$TSP" "$ESCAPE"
+fi
+run_mutant S22-analysis-accepts-isolation-unavailable "$P" '    reasons.push("SELF_CHECK_NOT_ISOLATED");' '    void 0;' "$TP" "#1187 acceptance 4"
 
 # #745: the launcher computes the run stamp from the files it runs and writes it at launch,
 # bound to the run id and the result.txt path; gradeR1Run refuses an edited or copied stamp.

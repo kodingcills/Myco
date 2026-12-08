@@ -1,0 +1,65 @@
+# The R1 runner's Python imports (#1187): the patched run_multienv_claude.py, lib_run_single,
+# DesktopEnv (its evaluators package imports every metric and getter module at load), the
+# controllers, the AWS manager the pinned runner always imports (boto3, no credentials), and
+# the Myco route, hook, capture and asset-pin modules (standard library only).
+# Versions follow OSWorld's requirements.txt at 0ad41bee where it pins one.
+# Compiled to requirements-runner.txt (hash-pinned, linux aarch64, CPython 3.12):
+# (--only-binary :all: resolves pydrive to 1.2.1, its last wheel; OSWorld does not pin it and
+# no LibreOffice task uses its Google Drive getters.)
+#   uv pip compile --generate-hashes --only-binary :all: --python-version 3.12 \
+#     --python-platform aarch64-unknown-linux-gnu --no-annotate --no-header \
+#     -o requirements-runner.txt requirements-runner.in
+numpy~=1.26.0
+Pillow~=11.0.0
+gymnasium~=0.28.1
+requests
+urllib3
+websocket-client>=1.8.0
+pytz~=2024.1
+torch~=2.5.0
+opencv-python-headless~=4.8.1.78
+pandas~=2.2.3
+requests-toolbelt~=1.0.0
+filelock
+lxml
+cssselect
+xmltodict
+openpyxl
+python-docx
+python-pptx
+pypdf
+pypdf2
+pdfplumber
+rapidfuzz
+pyacoustid
+ImageHash
+scikit-image
+librosa
+pymupdf
+chardet
+playwright
+backoff
+formulas
+pydrive
+# pydrive 1.2.1 imports oauth2client (desktop_env/controllers/setup.py imports pydrive.auth at
+# load) but does not declare it, and it needs oauth2client.file.CredentialsFileSymbolicLinkError,
+# which oauth2client 4.0.0 removed. oauth2client 3.0.0, the last release with it, has no wheel:
+# it is in requirements-runner-sdist.in. Its dependencies (its setup.py install_requires) are here.
+httplib2
+pyasn1
+pyasn1-modules
+rsa
+six
+# fastdtw and odfpy have no wheel for this platform: requirements-runner-sdist.in. Their
+# dependencies (numpy, defusedxml) and the build backend they need (setuptools) are here.
+defusedxml
+setuptools
+beautifulsoup4
+PyYaml
+mutagen
+easyocr
+borb<3
+wrapt_timeout_decorator
+boto3
+python-dotenv
+tldextract

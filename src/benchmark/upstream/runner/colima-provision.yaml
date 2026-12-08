@@ -1,0 +1,13 @@
+# The Linux R1 runner VM's one setup step (#1187), as a colima `provision` entry. Ubuntu 24.04
+# restricts unprivileged user namespaces through AppArmor by default
+# (kernel.apparmor_restrict_unprivileged_userns=1), so arm (c)'s self-check sandbox cannot be
+# built and every probe reports `isolation-unavailable`. This entry lifts it on every VM start;
+# it is idempotent. It changes that one sysctl in that one VM: no macOS setting, no other VM.
+#
+# Add it to the runner VM's profile (for the trial Mac: `colima start -p myco-r1 --edit`, or the
+# profile's colima.yaml), then restart the VM. Check it with
+#   colima ssh -p myco-r1 -- sysctl -n kernel.apparmor_restrict_unprivileged_userns   # 0
+# The coordinator applied exactly this to myco-r1 on 2026-12-07 (#1148, lead ruling 19:1xZ).
+provision:
+  - mode: system
+    script: sysctl -w kernel.apparmor_restrict_unprivileged_userns=0

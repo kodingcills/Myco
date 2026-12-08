@@ -1416,6 +1416,32 @@ describe("the public-R1 analysis refuses 'shown' while anything is pending", () 
     expect(SELF_CHECK_ISOLATED_PROBE).toEqual(["ok", "none"]);
   });
 
+  it("#1187 acceptance 4: analyzePublicR1 accepts arm (c) only with isolated `ok` evidence; a Linux-runner arm (c) whose probes all ran isolated is shown, and the same rows with any probe at `isolation-unavailable` (a runner where user namespaces are blocked) are refused SELF_CHECK_NOT_ISOLATED", () => {
+    const n = SUBSET.size;
+    const rows = allRows();
+    const selfCheck = rows.slice(2 * n);
+    expect(selfCheck).toHaveLength(n);
+    expect(selfCheck.every((r) => r.arm === "self-check" && r.selfCheckProbe === "ok")).toBe(true);
+    const shown = analyze(ruled(), rows);
+    expect(shown.verdict).toBe("shown");
+    expect(shown.reasons).toEqual([]);
+    // Every self-check row from a blocked host (the macOS runner, or Linux at
+    // apparmor_restrict_unprivileged_userns=1): refused, with that one reason.
+    const blocked = rows.map((r) =>
+      r.arm === "self-check" ? { ...r, selfCheckProbe: "isolation-unavailable" } : r,
+    );
+    const refused = analyze(ruled(), blocked);
+    expect(refused.verdict).toBe("refused");
+    expect(refused.reasons).toEqual(["SELF_CHECK_NOT_ISOLATED"]);
+    // A single blocked row is enough to refuse the arm.
+    for (const k of [0, n - 1]) {
+      const one = rows.map((r, i) =>
+        i === 2 * n + k ? { ...r, selfCheckProbe: "isolation-unavailable" } : r,
+      );
+      expect(analyze(ruled(), one).reasons, String(k)).toEqual(["SELF_CHECK_NOT_ISOLATED"]);
+    }
+  });
+
   it("N6: refuses unless every arm's LIVE rows cover exactly the n pre-registered subset tasks", () => {
     const rows = allRows();
     const n = SUBSET.size;

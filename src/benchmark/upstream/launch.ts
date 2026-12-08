@@ -74,6 +74,7 @@ import {
   statSync,
   writeFileSync,
 } from "node:fs";
+import { release } from "node:os";
 import { basename, join, resolve } from "node:path";
 import { sha256Hex } from "./import.ts";
 import { MYCO_FLEET, OSWORLD_HARNESS } from "./pins.ts";
@@ -95,6 +96,8 @@ import {
   RUN_RESULTS_DIR,
   RUN_STAMP_FILE,
   RUN_STAMP_SCHEMA,
+  RUNNER_USERNS_SYSCTLS,
+  type RunnerHost,
   type RunStamp,
   r1RunId,
   resultTxtPath,
@@ -188,6 +191,37 @@ export interface R1TrialLaunch {
    */
   readonly plumbing?: boolean;
   readonly python?: string;
+  /**
+   * #1187: reads the runner host for the stamp's `runnerHost`. Defaults to `probeRunnerHost()`
+   * (this process's platform, kernel and /proc/sys); tests pass a fake.
+   */
+  readonly runnerHost?: () => RunnerHost;
+}
+
+/**
+ * #1187: the runner host as the stamp records it. `readSysctl` takes a `/proc/sys`-relative path
+ * and returns the file's text or null; `exists` checks a path. Both default to the real files.
+ */
+export function probeRunnerHost(
+  readSysctl: (rel: string) => string | null = (rel) => {
+    const b = readOrNull(join("/proc/sys", rel));
+    return b === null ? null : Buffer.from(b).toString("utf8");
+  },
+  exists: (p: string) => boolean = existsSync,
+): RunnerHost {
+  const userns = Object.fromEntries(
+    Object.entries(RUNNER_USERNS_SYSCTLS).map(([key, rel]) => {
+      const raw = readSysctl(rel);
+      return [key, raw === null ? null : raw.trim()];
+    }),
+  ) as RunnerHost["userns"];
+  return {
+    os: process.platform,
+    kernel: release(),
+    arch: process.arch,
+    container: exists("/.dockerenv"),
+    userns,
+  };
 }
 
 export interface RunnerInvocation {
@@ -445,6 +479,8 @@ export function launchR1Trial(
     },
     // #1177 (v6): the patched runner's DesktopEnv runs with the recording updater off.
     recordingUpdate: R1_RECORDING_UPDATE,
+    // #1187: where the runner ran (OS, kernel, user-namespace settings), for arm (c)'s sandbox.
+    runnerHost: (opts.runnerHost ?? probeRunnerHost)(),
   };
   const stamp: RunStamp = { ...unsigned, sha256: runStampSha256(unsigned) };
   writeFileSync(join(runDir, RUN_STAMP_FILE), `${JSON.stringify(stamp, null, 2)}\n`, {
