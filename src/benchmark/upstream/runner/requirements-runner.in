@@ -42,8 +42,14 @@ backoff
 formulas
 pydrive
 # pydrive 1.2.1 imports oauth2client (desktop_env/controllers/setup.py imports pydrive.auth at
-# load) but does not declare it.
-oauth2client
+# load) but does not declare it, and it needs oauth2client.file.CredentialsFileSymbolicLinkError,
+# which oauth2client 4.0.0 removed. oauth2client 3.0.0, the last release with it, has no wheel:
+# it is in requirements-runner-sdist.in. Its dependencies (its setup.py install_requires) are here.
+httplib2
+pyasn1
+pyasn1-modules
+rsa
+six
 # fastdtw and odfpy have no wheel for this platform: requirements-runner-sdist.in. Their
 # dependencies (numpy, defusedxml) and the build backend they need (setuptools) are here.
 defusedxml

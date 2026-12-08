@@ -66,8 +66,8 @@ Arm (c)'s self-check sandbox is Linux-only, so the runner itself runs on Linux: 
 trial Mac, colima profile `myco-r1`). The image holds the whole pinned runner path: Ubuntu 24.04
 with its distribution Python 3.12 (seeded by `getrandom()`) and util-linux; OSWorld at the pin
 with both documented patches; the runner's Python imports, hash-pinned
-(`requirements-runner.txt`, wheels only, and `requirements-runner-sdist.txt` for fastdtw and
-odfpy, which have no aarch64 wheel); this Myco commit with its locked Node dependencies; Node 24
+(`requirements-runner.txt`, wheels only, and `requirements-runner-sdist.txt` for fastdtw, odfpy
+and oauth2client 3.0.0, which have no aarch64 wheel; pydrive 1.2.1 needs that oauth2client); this Myco commit with its locked Node dependencies; Node 24
 and the docker CLI, checksum-pinned; and Claude Code at a pinned version for the $0 route. Its
 build fails unless the runner path imports. It holds no key, token or login.
 
