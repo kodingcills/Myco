@@ -41,6 +41,9 @@ playwright
 backoff
 formulas
 pydrive
+# pydrive 1.2.1 imports oauth2client (desktop_env/controllers/setup.py imports pydrive.auth at
+# load) but does not declare it.
+oauth2client
 # fastdtw and odfpy have no wheel for this platform: requirements-runner-sdist.in. Their
 # dependencies (numpy, defusedxml) and the build backend they need (setuptools) are here.
 defusedxml
