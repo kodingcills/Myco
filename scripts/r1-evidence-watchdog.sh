@@ -14,6 +14,13 @@
 #   made (OUTPUT_EXISTS) and creates only once it holds the VM lock. A watchdog log that already
 #   exists is refused (exit 3), so a run id is watched once. The driver's stdout and stderr are
 #   appended to the same log; every line the watchdog writes carries the word WATCHDOG.
+# - A driver refusal uses up the run id here too, although the driver itself leaves it free:
+#   after a held lock (END driver_exit=10) or a disk refusal (driver_exit=3), with no
+#   drive-logs/<run id>/ directory, a retry with the same run id is refused with exit 3 because
+#   this log exists. To retry, rename the log aside first (keep it: it records the refusal), for
+#   example to <run id>.watchdog.refused-1.log, or use a new run prefix. The watchdog does not do
+#   this itself, so the noclobber check below stays the one guard that two watchdogs never
+#   share a log.
 # - The driver starts in a new session (python3's os.setsid, then exec, so its pid is its
 #   session and process group id), with stdin from /dev/null. A hangup on the operator's
 #   terminal, or a signal to the watchdog's group, never reaches it. SIGINT and SIGQUIT, which
@@ -28,7 +35,8 @@
 #   - Wall cap, 2400 s from the driver's start. The driver's own bound ends the launch at
 #     1800 s, the runner bound kills its group at most 60 s later, the driver's sweep takes at
 #     most its 60 s grace plus about 11 s, and the stamp check and the RECORD line follow. So the
-#     cap leaves about 9 minutes above the driver's worst case and never pre-empts it; it acts
+#     cap leaves about 8 minutes (2400 - 1931 s) above the driver's worst case and never
+#     pre-empts it; it acts
 #     only on a driver that hangs.
 #   - Disk floor, 2 GiB free on the results root. The driver refuses to start below 10 GiB
 #     (DISK_FLOOR_KIB); the watchdog's floor is lower so a trial that starts above 10 GiB is
@@ -48,6 +56,28 @@
 # - Known limits: SIGKILL to the watchdog cannot be trapped and leaves the driver running
 #   unwatched, with no END line. A SIGKILL to the driver's group kills its trial sweep; the
 #   trial's own processes, in sessions of their own, then hold the lock until they die.
+# - Signal handling (#1166). Until the driver's pid is recorded, a signal is only remembered
+#   and is acted on at the next dispatch point: right after the EXIT trap is armed (END, no
+#   driver started) and right after the pid is recorded (the driver is stopped). So a signal
+#   between creating the log and arming the EXIT trap, or between starting the driver and
+#   recording its pid, still gives one END line. Both windows are tested with a DEBUG trap
+#   injected through BASH_ENV, which bash 4 and later run; bash 3.2 runs no such hook, so those
+#   cases are skipped there. After the launch the main shell runs no foreground command or
+#   $(...) while its traps are live: the polling runs in a background job (monitor), and each
+#   log line is written by a background job it waits for. Bash can lose a trapped SIGINT sent
+#   to its group while it runs a foreground command or a $(...): that was the macOS CI hang of
+#   the group-SIGINT case. The round-1 verifier measured 0.1 to 0.4% of signals lost in such
+#   loops, and none in a background-and-wait loop; here 3 of 2000 group SIGINTs were lost by
+#   the round-1 watchdog under /bin/bash and 0 of 2000 by this one. The test file sends 40
+#   such SIGINTs under /bin/bash on every run. The masks in on_signal and on_exit are each
+#   pinned by a test.
+# - Known limits, besides SIGKILL:
+#   - Before the remembering traps are set (the first commands) a signal has its default
+#     effect, and the checks before the log is created still run commands in the foreground,
+#     so a SIGINT can be lost there; the watchdog then refuses or starts as if not signalled.
+#   - A signal between the EXIT trap starting and its first command, the mask, would exit
+#     inside the trap with no END line. Bash runs no DEBUG trap inside a trap, so this window
+#     of one function call cannot be hit by a test.
 #
 # Exit: the driver's exit code when it exited by itself; 2 usage or missing driver; 3 watchdog
 # log exists; 70 wall cap; 71 disk floor; 129, 130, 131, 143 on SIGHUP, SIGINT, SIGQUIT, SIGTERM;
@@ -64,6 +94,19 @@ readonly INTERVAL_DEFAULT_S=30
 readonly DISK_FLOOR_KIB=2097152
 readonly WALL_CAP_EXIT=70
 readonly DISK_FLOOR_EXIT=71
+
+# Until the driver's pid is recorded, a signal is only remembered (the first one wins) and
+# acted on at the next dispatch point, so no signal can land between two steps that must go
+# together: creating the log and arming the EXIT trap, or starting the driver and recording
+# its pid (#1166, races (a) and (c)).
+pending=
+defer() {
+  if [ -z "$pending" ]; then pending="$1 $2"; fi
+}
+trap 'defer HUP 129' HUP
+trap 'defer INT 130' INT
+trap 'defer QUIT 131' QUIT
+trap 'defer TERM 143' TERM
 
 refuse() {
   echo "REFUSED: $1" >&2
@@ -96,8 +139,14 @@ if [ -e "$log" ] || [ -L "$log" ]; then refuse WATCHDOG_LOG_EXISTS 3; fi
 # noclobber makes the creation itself the check, so two watchdogs never share a log.
 (set -C && : > "$log") 2>/dev/null || refuse WATCHDOG_LOG_EXISTS 3
 
+# The line is written by a background job that the shell waits for (#1166): bash can lose a
+# trapped SIGINT that reaches its group while it runs a foreground command or a $(...), and
+# never while it waits for a background job. A wait cut short by a remembered signal resumes.
 note() {
-  echo "$(date -u +%FT%TZ) WATCHDOG $*" >> "$log"
+  local p
+  { printf '%s WATCHDOG %s\n' "$(date -u +%FT%TZ)" "$*" >> "$log"; } </dev/null &
+  p=$!
+  while ! wait "$p" 2>/dev/null; do kill -0 "$p" 2>/dev/null || break; done
 }
 disk_free() {
   local free
@@ -108,6 +157,7 @@ disk_free() {
 start_s=$SECONDS
 driver_pid=
 driver_exit=
+monitor_pid=
 reason=
 code=
 ended=
@@ -128,9 +178,10 @@ stop_driver() {
   fi
 }
 # Every path out ends here: stop a driver still running, collect its exit code, log END once.
+# The EXIT trap passes the exit status in, so masking the signals is the first command.
 on_exit() {
-  local status=$?
   trap '' HUP INT QUIT TERM
+  local status=$1
   if [ -n "$ended" ]; then return; fi
   ended=1
   if [ -z "$reason" ]; then
@@ -138,6 +189,7 @@ on_exit() {
     code=$status
     [ "$code" -ne 0 ] || code=1
   fi
+  if [ -n "$monitor_pid" ]; then kill "$monitor_pid" 2>/dev/null || true; fi
   if [ -n "$driver_pid" ]; then
     if alive; then stop_driver; fi
     if [ -z "$driver_exit" ]; then
@@ -155,17 +207,48 @@ on_signal() {
   note "SIGNAL $1"
   exit "$2"
 }
-breach() {
-  reason=$1
-  code=$2
-  note "BREACH $1 $3"
-  exit "$2"
+# Act on a signal remembered by defer.
+dispatch() {
+  # shellcheck disable=SC2086 # "NAME CODE", two words
+  if [ -n "$pending" ]; then on_signal $pending; fi
 }
-trap on_exit EXIT
-trap 'on_signal HUP 129' HUP
-trap 'on_signal INT 130' INT
-trap 'on_signal QUIT 131' QUIT
-trap 'on_signal TERM 143' TERM
+# The polling runs here, as a background job (bash starts it with SIGINT and SIGQUIT ignored,
+# and its commands inherit that), so the main shell only ever waits for it. It exits 0 when the
+# driver has exited, or the breach's exit code after logging BREACH.
+monitor() {
+  local pgid i elapsed free last next_live
+  # The driver leads its own group once os.setsid has run; wait briefly to record that.
+  pgid=
+  for ((i = 0; i < 50; i++)); do
+    pgid=$(ps -o pgid= -p "$driver_pid" 2>/dev/null | tr -d ' ')
+    if [ "$pgid" = "$driver_pid" ] || ! alive; then break; fi
+    sleep 0.05
+  done
+  note "DRIVER_START pid $driver_pid pgid ${pgid:-gone}"
+  next_live=$((start_s + interval))
+  while alive; do
+    elapsed=$((SECONDS - start_s))
+    free=$(disk_free)
+    if [ "$elapsed" -ge "$wall_cap" ]; then
+      note "BREACH WALL_CAP elapsed ${elapsed}s cap ${wall_cap}s"
+      exit "$WALL_CAP_EXIT"
+    fi
+    if [ "$free" != unknown ] && [ "$free" -lt "$DISK_FLOOR_KIB" ]; then
+      note "BREACH DISK_FLOOR free ${free}KiB floor ${DISK_FLOOR_KIB}KiB"
+      exit "$DISK_FLOOR_EXIT"
+    fi
+    if [ "$SECONDS" -ge "$next_live" ]; then
+      last=-
+      if [ -f "$progress" ]; then last=$(tail -n 1 -- "$progress" 2>/dev/null) || last=-; fi
+      note "LIVE elapsed=${elapsed}s disk_free=${free}KiB progress: ${last:--}"
+      next_live=$((next_live + interval))
+    fi
+    sleep 1
+  done
+  exit 0
+}
+trap 'on_exit $?' EXIT
+dispatch
 
 note "START run $run_id driver $driver wall cap ${wall_cap}s kill grace ${kill_grace}s interval ${interval}s disk floor ${DISK_FLOOR_KIB}KiB"
 if [ "$wall_cap" != "$WALL_CAP_DEFAULT_S" ]; then note "WALL_CAP_OVERRIDE ${wall_cap}s"; fi
@@ -180,36 +263,28 @@ os.setsid()
 os.execvp(sys.argv[1], sys.argv[1:])' \
   bash "$driver" "$@" </dev/null >>"$log" 2>&1 &
 driver_pid=$!
-# The driver leads its own group once os.setsid has run; wait briefly to record that.
-pgid=
-for ((i = 0; i < 50; i++)); do
-  pgid=$(ps -o pgid= -p "$driver_pid" 2>/dev/null | tr -d ' ')
-  if [ "$pgid" = "$driver_pid" ] || ! alive; then break; fi
-  sleep 0.05
-done
-note "DRIVER_START pid $driver_pid pgid ${pgid:-gone}"
+trap 'on_signal HUP 129' HUP
+trap 'on_signal INT 130' INT
+trap 'on_signal QUIT 131' QUIT
+trap 'on_signal TERM 143' TERM
+dispatch
 
-next_live=$((start_s + interval))
-while alive; do
-  elapsed=$((SECONDS - start_s))
-  free=$(disk_free)
-  if [ "$elapsed" -ge "$wall_cap" ]; then
-    breach WALL_CAP "$WALL_CAP_EXIT" "elapsed ${elapsed}s cap ${wall_cap}s"
-  fi
-  if [ "$free" != unknown ] && [ "$free" -lt "$DISK_FLOOR_KIB" ]; then
-    breach DISK_FLOOR "$DISK_FLOOR_EXIT" "free ${free}KiB floor ${DISK_FLOOR_KIB}KiB"
-  fi
-  if [ "$SECONDS" -ge "$next_live" ]; then
-    last=-
-    if [ -f "$progress" ]; then last=$(tail -n 1 -- "$progress" 2>/dev/null) || last=-; fi
-    note "LIVE elapsed=${elapsed}s disk_free=${free}KiB progress: ${last:--}"
-    next_live=$((next_live + interval))
-  fi
-  sleep 1 &
-  wait "$!" 2>/dev/null || true
-done
-driver_exit=0
-wait "$driver_pid" 2>/dev/null || driver_exit=$?
-reason=DRIVER_EXIT
-code=$driver_exit
+monitor </dev/null >/dev/null 2>&1 &
+monitor_pid=$!
+monitor_exit=0
+wait "$monitor_pid" || monitor_exit=$?
+monitor_pid=
+case "$monitor_exit" in
+  0)
+    driver_exit=0
+    wait "$driver_pid" 2>/dev/null || driver_exit=$?
+    reason=DRIVER_EXIT code=$driver_exit
+    ;;
+  "$WALL_CAP_EXIT") reason=WALL_CAP code=$WALL_CAP_EXIT ;;
+  "$DISK_FLOOR_EXIT") reason=DISK_FLOOR code=$DISK_FLOOR_EXIT ;;
+  *)
+    note "MONITOR_FAILED exit=$monitor_exit"
+    reason=WATCHDOG_ERROR code=1
+    ;;
+esac
 exit "$code"
