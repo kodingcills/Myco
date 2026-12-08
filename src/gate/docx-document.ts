@@ -16,6 +16,7 @@
  *
  * Independence: gate code only. It reads the persisted document and nothing else.
  */
+import { createHash } from "node:crypto";
 import {
   childElements,
   descendants,
@@ -27,6 +28,7 @@ import {
   openPackage,
   ownText,
   REL_NS,
+  type Relationship,
 } from "./ooxml-package.ts";
 import type { XmlElement } from "./xlsx-document.ts";
 
@@ -58,6 +60,12 @@ export interface DocxRun {
   readonly props: RunProps;
 }
 
+/** One reference to a footnote, endnote or comment inside a paragraph (#1197). */
+export interface DocxNoteRef {
+  readonly kind: "footnote" | "endnote" | "comment";
+  readonly id: string;
+}
+
 export interface DocxParagraph {
   readonly runs: readonly DocxRun[];
   /** The paragraph's text: run text, `\t` for a tab, `\n` for a line break, `\f` for a page break. */
@@ -78,6 +86,10 @@ export interface DocxParagraph {
    * check can tell a field tabbed away from the paragraph start from one at the start).
    */
   readonly fieldsAt: readonly { readonly instr: string; readonly before: string }[];
+  /** Footnote, endnote and comment references in document order (#1197). */
+  readonly noteRefs: readonly DocxNoteRef[];
+  /** SHA-256 hex digest of each embedded picture in the paragraph, in order ("" when unlinked) (#1197). */
+  readonly imageHashes: readonly string[];
   readonly images: number;
   readonly inTable: boolean;
 }
@@ -99,15 +111,21 @@ export interface DocxSection {
   readonly headers: readonly DocxFooter[];
 }
 
+/** One footnote, endnote or comment: its XML id and exact paragraph texts (#1197). */
+export interface DocxNote {
+  readonly id: string;
+  readonly paragraphs: readonly string[];
+}
+
 /**
- * Footnotes, endnotes and comments (#1191 round 3, for the seed comparison only): each note's
- * text (its `w:t` elements, in order; separator notes left out), in part order, and how many
- * references to each kind the body holds.
+ * Footnotes, endnotes and comments (#1191 round 3, #1197, for the seed comparison only): each
+ * note's id and exact per-paragraph texts (separator notes left out), in part order, and how
+ * many references to each kind the body holds.
  */
 export interface DocxNotes {
-  readonly footnotes: readonly string[];
-  readonly endnotes: readonly string[];
-  readonly comments: readonly string[];
+  readonly footnotes: readonly DocxNote[];
+  readonly endnotes: readonly DocxNote[];
+  readonly comments: readonly DocxNote[];
   readonly refs: {
     readonly footnote: number;
     readonly endnote: number;
@@ -339,9 +357,45 @@ const REFUSED: Record<string, string> = {
 const RUN_CONTAINERS = new Set(["hyperlink", "smartTag", "customXml", "fldSimple", "sdtContent"]);
 
 interface Walk {
+  readonly pkg: OoxmlPackage;
+  readonly rels: ReadonlyMap<string, Relationship>;
   readonly styles: Styles;
   /** Count of `w:t` elements read, for the unread-text safety net. */
   textNodes: number;
+}
+
+function sha256Hex(bytes: Uint8Array): string {
+  return createHash("sha256").update(bytes).digest("hex");
+}
+
+/** Hash every embedded image blip inside a drawing/pict/AlternateContent subtree (#1197). */
+function readImageHashes(container: XmlElement, walk: Walk, fallbackEmpty: boolean): string[] {
+  const hashes: string[] = [];
+  for (const d of descendants(container)) {
+    let rId: string | undefined;
+    if (isBlip(d)) {
+      rId = nsAttr(d, REL_NS, "embed") ?? nsAttr(d, REL_NS, "link");
+      if (rId === undefined) {
+        hashes.push("");
+        continue;
+      }
+    } else if (d.local === "imagedata") {
+      rId = nsAttr(d, REL_NS, "id") ?? d.attrs.get("r:id");
+      if (rId === undefined) {
+        hashes.push("");
+        continue;
+      }
+    } else {
+      continue;
+    }
+    const rel = walk.rels.get(rId);
+    if (!rel || rel.external) ooxmlFail("DOCX_IMAGE");
+    const bytes = walk.pkg.entries.get(rel.target);
+    if (!bytes) ooxmlFail("DOCX_IMAGE");
+    hashes.push(sha256Hex(bytes));
+  }
+  if (hashes.length === 0 && fallbackEmpty) hashes.push("");
+  return hashes;
 }
 
 function readParagraph(p: XmlElement, walk: Walk, inTable: boolean): DocxParagraph {
@@ -355,6 +409,8 @@ function readParagraph(p: XmlElement, walk: Walk, inTable: boolean): DocxParagra
   const baseRun = [styles.defaultRun, ...pChain.map((s) => s.run)];
   const runs: DocxRun[] = [];
   const fieldsAt: { instr: string; before: string }[] = [];
+  const noteRefs: DocxNoteRef[] = [];
+  const imageHashes: string[] = [];
   let images = 0;
   let text = "";
   // #1191: the paragraph's text without the displayed results of its fields (a simple field's
@@ -386,7 +442,10 @@ function readParagraph(p: XmlElement, walk: Walk, inTable: boolean): DocxParagra
     };
     for (const c of childElements(r)) {
       if (c.ns !== W_NS) {
-        if (c.local === "AlternateContent") images += descendants(c).some(isBlip) ? 1 : 0;
+        if (c.local === "AlternateContent" && descendants(c).some(isBlip)) {
+          images++;
+          imageHashes.push(...readImageHashes(c, walk, true));
+        }
         continue;
       }
       const refused = REFUSED[c.local];
@@ -412,6 +471,15 @@ function readParagraph(p: XmlElement, walk: Walk, inTable: boolean): DocxParagra
         case "noBreakHyphen":
           add("-");
           break;
+        case "footnoteReference":
+          noteRefs.push({ kind: "footnote", id: wAttr(c, "id") ?? "" });
+          break;
+        case "endnoteReference":
+          noteRefs.push({ kind: "endnote", id: wAttr(c, "id") ?? "" });
+          break;
+        case "commentReference":
+          noteRefs.push({ kind: "comment", id: wAttr(c, "id") ?? "" });
+          break;
         case "fldChar": {
           const kind = wAttr(c, "fldCharType");
           const top = complex[complex.length - 1];
@@ -429,7 +497,10 @@ function readParagraph(p: XmlElement, walk: Walk, inTable: boolean): DocxParagra
         case "pict":
         case "object":
           if (descendants(c).some((d) => d.local === "txbxContent")) ooxmlFail("DOCX_TEXT_BOX");
-          if (descendants(c).some(isBlip) || c.local !== "drawing") images++;
+          if (descendants(c).some(isBlip) || c.local !== "drawing") {
+            images++;
+            imageHashes.push(...readImageHashes(c, walk, true));
+          }
           break;
         default:
           break;
@@ -465,6 +536,8 @@ function readParagraph(p: XmlElement, walk: Walk, inTable: boolean): DocxParagra
     tabs: mergeTabs(paraLayers),
     fields: fieldsAt.map((f) => f.instr),
     fieldsAt,
+    noteRefs,
+    imageHashes,
     images,
     inTable,
   };
@@ -540,7 +613,7 @@ function countText(root: XmlElement): number {
 function readPart(pkg: OoxmlPackage, name: string, styles: Styles, rootLocal: string): Block {
   const root = pkg.xml(name);
   if (!root || root.ns !== W_NS || root.local !== rootLocal) ooxmlFail("DOCX_PART");
-  const walk: Walk = { styles, textNodes: 0 };
+  const walk: Walk = { pkg, rels: pkg.rels(name), styles, textNodes: 0 };
   const container = rootLocal === "document" ? kid(root, "body", W_NS) : root;
   if (!container) ooxmlFail("DOCX_PART");
   const out: Block = { paragraphs: [], tables: [], sectPrs: [] };
@@ -575,11 +648,41 @@ export function readDocxDocument(bytes: Uint8Array): DocxDocument {
   return { paragraphs: body.paragraphs, tables: body.tables, sections, notes: readNotes(pkg) };
 }
 
-/** Footnote, endnote and comment texts, and the body's references to them (see `DocxNotes`). */
+/** Exact text of a paragraph inside a note part (no whitespace normalization) (#1197). */
+function readNoteParagraph(p: XmlElement, counter: { t: number }): string {
+  let out = "";
+  for (const d of descendants(p)) {
+    if (d.ns !== W_NS) continue;
+    switch (d.local) {
+      case "t":
+        counter.t++;
+        out += ownText(d);
+        break;
+      case "tab":
+      case "ptab":
+        out += "\t";
+        break;
+      case "br":
+        out += wAttr(d, "type") === "page" ? "\f" : "\n";
+        break;
+      case "cr":
+        out += "\n";
+        break;
+      case "noBreakHyphen":
+        out += "-";
+        break;
+      default:
+        break;
+    }
+  }
+  return out;
+}
+
+/** Footnote, endnote and comment paragraphs, and the body's references to them (see `DocxNotes`). */
 function readNotes(pkg: OoxmlPackage): DocxNotes {
   const rels = [...pkg.rels(pkg.main).values()];
-  const texts = (type: string, root: string, item: string): string[] => {
-    const out: string[] = [];
+  const items = (type: string, root: string, item: string): DocxNote[] => {
+    const out: DocxNote[] = [];
     for (const rel of rels.filter((r) => r.type === `${REL_NS}/${type}` && !r.external)) {
       const part = pkg.xml(rel.target);
       if (!part || part.ns !== W_NS || part.local !== root) ooxmlFail("DOCX_NOTES");
@@ -591,12 +694,12 @@ function readNotes(pkg: OoxmlPackage): DocxNotes {
           kind === "continuationNotice"
         )
           continue;
-        out.push(
-          descendants(note)
-            .filter((d) => d.ns === W_NS && d.local === "t")
-            .map(ownText)
-            .join(""),
-        );
+        const counter = { t: 0 };
+        const paragraphs = descendants(note)
+          .filter((d) => d.ns === W_NS && d.local === "p")
+          .map((p) => readNoteParagraph(p, counter));
+        if (counter.t !== countText(note)) ooxmlFail("DOCX_NOTES");
+        out.push({ id: wAttr(note, "id") ?? "", paragraphs });
       }
     }
     return out;
@@ -605,9 +708,9 @@ function readNotes(pkg: OoxmlPackage): DocxNotes {
   const count = (local: string) =>
     doc ? descendants(doc).filter((d) => d.ns === W_NS && d.local === local).length : 0;
   return {
-    footnotes: texts("footnotes", "footnotes", "footnote"),
-    endnotes: texts("endnotes", "endnotes", "endnote"),
-    comments: texts("comments", "comments", "comment"),
+    footnotes: items("footnotes", "footnotes", "footnote"),
+    endnotes: items("endnotes", "endnotes", "endnote"),
+    comments: items("comments", "comments", "comment"),
     refs: {
       footnote: count("footnoteReference"),
       endnote: count("endnoteReference"),
