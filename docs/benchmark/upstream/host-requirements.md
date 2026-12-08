@@ -92,8 +92,44 @@ since 2026-12-07 (#1148).
    holds the login; keep it out of every image, log and shared folder.
 4. Run the preflight. It must print `"expected": true` for every case and exit 0:
    `bash scripts/r1-runner-docker.sh <runner image@sha256> <results dir> <claude config dir> preflight`.
-5. Run a trial: `bash scripts/r1-runner-docker.sh <runner image@sha256> <results dir> <claude config dir> launch --results-root <results dir> --run-prefix P --task ID --arm ARM --provider myco-fleet --model M --max-steps 32 --task-timeout 100 --turn-timeout 100 --image <fleet image@sha256> [--gate-cmd CMD]`.
+5. Run a trial directly through the wrapper: `bash scripts/r1-runner-docker.sh <runner image@sha256> <results dir> <claude config dir> launch --results-root <results dir> --run-prefix P --task ID --arm ARM --provider myco-fleet --model M --max-steps 32 --task-timeout 100 --turn-timeout 100 --image <fleet image@sha256> [--gate-cmd CMD]`.
    The image fixes `--osworld`, `--python` and `--claude` to its own.
+
+**Measured R1 evidence trials (`scripts/r1-evidence-watchdog.sh` / `scripts/r1-evidence-drive.sh`, #1193).**
+Measured trials run under the watchdog and evidence driver with `MYCO_R1_RUNNER_IMAGE` (the
+runner image by digest) and `MYCO_R1_CLAUDE_CONFIG_DIR` (the absolute plain path on the docker
+host holding Claude Code's login) set in the environment:
+
+```sh
+MYCO_R1_RUNNER_IMAGE=<runner image@sha256:...> \
+MYCO_R1_CLAUDE_CONFIG_DIR=<claude config dir> \
+  nohup bash scripts/r1-evidence-watchdog.sh - <myco checkout> - <fleet image@sha256:...> \
+    <task id> <arm> <run prefix> <results root> - "<gate cmd or empty>" &
+```
+
+- The driver launches the runner through `scripts/r1-runner-docker.sh` with
+  `MYCO_R1_RUNNER_CONTAINER_NAME=myco-r1-runner-<run id>`, keeping every driver and watchdog
+  guarantee: the VM lock is held for the whole trial; the watchdog's new session, wall cap, disk
+  floor and always-`END` apply unchanged; `RECORD.md` is written from the run stamp; and the
+  sweep stops both host trial processes and the named container (`docker kill --signal=TERM`,
+  grace, then `docker kill` and `docker rm -f`) and confirms the container is absent via
+  `docker container inspect` before the VM lock is released (or hands the lock to the keeper,
+  exit 125). Every docker call in the sweep and keeper is bounded to 5 s (`r1-trial-procs.py
+  docker`) and the sweep is wall-clock capped (<= 90 s direct, <= 95 s if a group signal
+  interrupts an in-flight 5 s call mid-sweep, leaving >= 25 s under the watchdog's 120 s
+  SIGKILL; the watchdog refuses `MYCO_R1_WATCHDOG_KILL_GRACE_S` below `drive_kill_grace + 35 s`),
+  so the exit-125 keeper always starts before the watchdog's SIGKILL even when docker hangs or is
+  slow.
+- Because the runner image fixes `--osworld`, `--python` and `--claude`, those three arguments
+  need not exist on the host in Linux runner mode (pass `-` or host paths).
+- **Arm (c) (`self-check`)** requires `MYCO_R1_RUNNER_IMAGE` (refused before taking the lock
+  with `RUNNER_IMAGE_REQUIRED`, exit 2, if unset). After launch, `scripts/r1-stamp-check.ts`
+  refuses any `self-check` stamp whose `runnerHost` is missing or not Linux
+  (`RUNNER_HOST_NOT_LINUX`, exit 31) or shows blocked user namespaces (`RUNNER_USERNS_BLOCKED`,
+  exit 32: `apparmorRestrictUnprivilegedUserns` not `"0"`/null, `unprivilegedUsernsClone` not
+  `"1"`/null, or `maxUserNamespaces` not a positive integer), writing no `RECORD.md` line.
+- **Arms (a) (`no-gate`) and (b) (`gate-before-done`)** are unaffected when
+  `MYCO_R1_RUNNER_IMAGE` is unset, and may also run through the Linux runner image when set.
 
 `scripts/r1-runner-docker.sh` starts the container with `--network host` (the desktops are
 published on the docker host's 127.0.0.1), the docker socket and its group, the results and
