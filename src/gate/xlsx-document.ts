@@ -134,6 +134,19 @@ export const XLSX_LIMITS = {
   maxXmlDepth: 64,
 } as const;
 
+/** The zip caps `readZipEntries` checks (the XML depth cap is the XML reader's). */
+export type ZipLimits = Readonly<
+  Record<
+    | "maxFileBytes"
+    | "maxEntries"
+    | "maxEntryBytes"
+    | "maxTotalBytes"
+    | "maxRatio"
+    | "ratioGraceBytes",
+    number
+  >
+>;
+
 /** Why a workbook was refused. Agent-facing: codes only. */
 export type XlsxErrorCode =
   | "XLSX_TOO_LARGE"
@@ -223,10 +236,15 @@ interface CentralEntry {
 
 /**
  * Read every entry of the archive. All structural checks and all size caps run over the
- * whole central directory first; only then is anything inflated.
+ * whole central directory first; only then is anything inflated. `limits` defaults to the
+ * workbook caps; the Writer and Impress readers (#1184) pass their own, with every check the
+ * same.
  */
-export function readZipEntries(bytes: Uint8Array): Map<string, Uint8Array> {
-  if (bytes.length > XLSX_LIMITS.maxFileBytes) fail("XLSX_TOO_LARGE");
+export function readZipEntries(
+  bytes: Uint8Array,
+  limits: ZipLimits = XLSX_LIMITS,
+): Map<string, Uint8Array> {
+  if (bytes.length > limits.maxFileBytes) fail("XLSX_TOO_LARGE");
   if (bytes.length < 22 || !looksLikeZip(bytes)) fail("XLSX_NOT_ZIP");
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   const u16 = (at: number) =>
@@ -250,7 +268,7 @@ export function readZipEntries(bytes: Uint8Array): Map<string, Uint8Array> {
   if (total === 0xffff || cdSize === 0xffffffff || cdOffset === 0xffffffff) fail("XLSX_ZIP64");
   if (disk !== 0 || cdDisk !== 0 || onDisk !== total) fail("XLSX_ZIP_MALFORMED");
   // Entry count, before any entry is parsed.
-  if (total > XLSX_LIMITS.maxEntries) fail("XLSX_TOO_MANY_ENTRIES");
+  if (total > limits.maxEntries) fail("XLSX_TOO_MANY_ENTRIES");
   if (cdOffset + cdSize !== eocd) fail("XLSX_ZIP_MALFORMED");
 
   const entries: CentralEntry[] = [];
@@ -292,12 +310,12 @@ export function readZipEntries(bytes: Uint8Array): Map<string, Uint8Array> {
     seen.add(folded);
 
     // Size caps on the declared sizes, before inflating anything.
-    if (size > XLSX_LIMITS.maxEntryBytes) fail("XLSX_ENTRY_TOO_LARGE");
+    if (size > limits.maxEntryBytes) fail("XLSX_ENTRY_TOO_LARGE");
     if (method === 0 && compressedSize !== size) fail("XLSX_ZIP_MALFORMED");
-    if (size > XLSX_LIMITS.ratioGraceBytes && size > compressedSize * XLSX_LIMITS.maxRatio)
+    if (size > limits.ratioGraceBytes && size > compressedSize * limits.maxRatio)
       fail("XLSX_RATIO_EXCEEDED");
     declaredTotal += size;
-    if (declaredTotal > XLSX_LIMITS.maxTotalBytes) fail("XLSX_TOTAL_TOO_LARGE");
+    if (declaredTotal > limits.maxTotalBytes) fail("XLSX_TOTAL_TOO_LARGE");
 
     // The local header must agree with the central one.
     if (u32(localOffset) !== LOCAL_SIG) fail("XLSX_ZIP_MALFORMED");

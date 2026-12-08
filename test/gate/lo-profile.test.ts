@@ -85,8 +85,11 @@ async function check(
 describe("the committed operator tasks (#956)", () => {
   it("register both Impress tasks under libreoffice-profile, reading the persisted profile", () => {
     const tasks = registry();
-    expect([...tasks.keys()]).toEqual([SLIDE_PANE, AUTOSAVE]);
-    for (const task of tasks.values()) {
+    // The file's other entries are the #1184 instruction specs (osworld-instruction family).
+    const profileTasks = [...tasks.values()].filter((t) => t.family.id === "libreoffice-profile");
+    expect(profileTasks.map((t) => t.id)).toEqual([SLIDE_PANE, AUTOSAVE]);
+    expect([...tasks.keys()].slice(0, 2)).toEqual([SLIDE_PANE, AUTOSAVE]);
+    for (const task of profileTasks) {
       expect(task.family).toBe(loProfileFamily);
       expect(task.stateFile).toBe(STATE);
     }
