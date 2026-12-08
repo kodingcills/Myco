@@ -1827,34 +1827,44 @@ describe("#606 S1+S2: stderr-only quota wording on a claimless clean result, and
   );
 
   // #607 round 3, L1, end to end.
-  it("round 3 L1: each narrow billing or auth phrase as a claimless clean result (text or stderr-only) stops with exit 5; with a claim line it is decided; task data stays no-claim", async () => {
-    for (const [t0, cls] of CLEAN_RESULT_FAULT_PHRASES)
-      for (const t of [t0, spaced(t0, NBSP), spaced(t0, ZWSP)]) {
-        for (const [shape, output] of [
-          ["clean claimless result", { stdout: resultJson(t), code: 0 }],
-          ["stderr, claimless clean result", { stdout: resultJson("Edited."), stderr: t, code: 0 }],
-        ] as const)
-          expect([t, shape, await launchWith(output)]).toEqual([
+  // #1182: 82 full fake launches (128 fake trials) in one case passed vitest's default 5 s on a
+  // loaded macOS runner (run 47810479672). Same LOAD_TIMEOUT_MS as the #606/#611 cases above/below.
+  it(
+    "round 3 L1: each narrow billing or auth phrase as a claimless clean result (text or stderr-only) stops with exit 5; with a claim line it is decided; task data stays no-claim",
+    async () => {
+      expect(getCurrentTest()?.timeout).toBe(60_000);
+      for (const [t0, cls] of CLEAN_RESULT_FAULT_PHRASES)
+        for (const t of [t0, spaced(t0, NBSP), spaced(t0, ZWSP)]) {
+          for (const [shape, output] of [
+            ["clean claimless result", { stdout: resultJson(t), code: 0 }],
+            [
+              "stderr, claimless clean result",
+              { stdout: resultJson("Edited."), stderr: t, code: 0 },
+            ],
+          ] as const)
+            expect([t, shape, await launchWith(output)]).toEqual([
+              t,
+              shape,
+              subscriptionStopped(cls),
+            ]);
+          expect([
             t,
-            shape,
-            subscriptionStopped(cls),
+            await launchWith({ stdout: resultJson(`${t}\nDONE`), stderr: t, code: 0 }),
+          ]).toEqual([t, decidedAs("done")]);
+          expect([t, await launchWith({ stdout: resultJson(`${t}\nNOT DONE`), code: 0 })]).toEqual([
+            t,
+            decidedAs("not-done"),
           ]);
-        expect([
-          t,
-          await launchWith({ stdout: resultJson(`${t}\nDONE`), stderr: t, code: 0 }),
-        ]).toEqual([t, decidedAs("done")]);
-        expect([t, await launchWith({ stdout: resultJson(`${t}\nNOT DONE`), code: 0 })]).toEqual([
-          t,
-          decidedAs("not-done"),
-        ]);
-      }
-    for (const t of CLEAN_RESULT_TASK_DATA)
-      for (const output of [
-        { stdout: resultJson(t), code: 0 },
-        { stdout: resultJson("Edited."), stderr: spaced(t, NBSP), code: 0 },
-      ])
-        expect([t, await launchWith(output)]).toEqual([t, decidedAs("no-claim")]);
-  });
+        }
+      for (const t of CLEAN_RESULT_TASK_DATA)
+        for (const output of [
+          { stdout: resultJson(t), code: 0 },
+          { stdout: resultJson("Edited."), stderr: spaced(t, NBSP), code: 0 },
+        ])
+          expect([t, await launchWith(output)]).toEqual([t, decidedAs("no-claim")]);
+    },
+    LOAD_TIMEOUT_MS,
+  );
 
   // #648, end to end: look-alike letters and fullwidth forms are folded before the vocabulary.
   it.each(CONFUSABLE_FAULT_PHRASES)(
