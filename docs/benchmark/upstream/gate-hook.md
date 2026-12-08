@@ -1073,7 +1073,7 @@ by the hook (which itself still does no file access):
   `osworld_parity.py --sample` and `scripts/fleet-setup-probe.py` default to the second sample.
   Its canonical SHA-256 is
   `3dcea5a3387896afc2ba2d07c739e10bf82d6b254fdb9175b85ff2af2f5c79e6`.
-- The current draft is [docs/benchmark/upstream/r1-public-prereg-v6.json](r1-public-prereg-v6.json)
+- The sixth pre-registration is [docs/benchmark/upstream/r1-public-prereg-v6.json](r1-public-prereg-v6.json)
   (2026-12-07, lead rulings 15:2xZ, 17:0xZ and 17:1xZ, the pre-measured-R1 change). Parity
   attempt 5 ran under v5 with the second sample and `assessParity` passed with all five tasks
   MATCH (#1181), so parity data exists under v5: v6 is a new file and v1 to v5 stay
@@ -1090,6 +1090,34 @@ by the hook (which itself still does no file access):
   (`scripts/r1-stamp-check.ts`) refuses a stamp without `recordingUpdate: "off"` (exit 29) and a
   desktop ledger on any other digest (exit 30). Its canonical SHA-256 is
   `ee9d6f2d9a8be537f3b96bfc12e1e333d551a8e3d68b440a6fa27f06a8e6acd1`.
+- The current pre-registration, the final one, is
+  [docs/benchmark/upstream/r1-public-prereg-v7.json](r1-public-prereg-v7.json) (2026-12-08,
+  #1186; lead rulings 2026-12-07 18:3xZ, 2026-12-08 02:2xZ and the 2026-12-07/08 rulings in its
+  builder brief). It is a new file and v6 stays byte-identical. No R1 run data exists under v6.
+  v7 sets `status` to `frozen`; makes `harness.recordingUpdate` exactly `"off"`, with v6's sentence
+  moved unchanged to `harness.recordingUpdateReason`; adds `harness.runner` (the Linux R1 runner,
+  #1190: its image and wrapper, the three docker security options, never `--privileged`, and the
+  run stamp's `runnerHost` required for arm (c), Linux with user namespaces allowed), appends one
+  sentence each to `agentRunner.modifications` and `actionLayer.assertion` and rewrites
+  `gateInterception.how` for arm (b)'s document capture and seed seal (#1195); adds `gateEvidence`
+  (the document capture, the seed seal with `SEED_NOT_SEALED` a harness fault, the gate inputs,
+  decision rule version 2, the spec file and setup-path source by SHA-256 with the path
+  corrections, the 4 path-unsupported tasks answered `uncertain`, and the pinned route module,
+  DONE hook, patched runner and import-surface digests) and `armBSplit` (arm (b)'s 55 decidable,
+  60 uncertain and 2 profile-family task ids, and the rule that arm (b) is reported split by
+  them, #1188); and appends one `rulings` entry. From v7 `preregProblems` compares the recording
+  mode exactly (`RECORDING_UPDATE_NOT_OFF` on a prefix), refuses another runner registration
+  (`RUNNER_NOT_REGISTERED`), other gate digests than `pins.ts` (`GATE_PINS_NOT_REGISTERED`),
+  another decision rule (`GATE_EVIDENCE_NOT_REGISTERED`) and groups that do not partition the
+  subset (`ARM_B_SPLIT_NOT_REGISTERED`); the grader refuses an arm-(c) run without a Linux
+  `runnerHost` with user namespaces allowed (`RUN_STAMP_RUNNER_HOST_MISSING`,
+  `RUN_STAMP_RUNNER_HOST_NOT_LINUX`, `RUN_STAMP_RUNNER_USERNS_BLOCKED`); and `analyzePublicR1`
+  emits `armBSplit` on every verdict. **`harness.runner.runnerImageDigest` is the placeholder
+  `PENDING_REBUILD_FROM_MAIN`** until the runner image is rebuilt from main after #1196; while it
+  is one, `preregProblems` refuses the frozen record (`RUNNER_IMAGE_DIGEST_PENDING`), so nothing
+  counts under it. Filling it changes the canonical SHA-256 below, which must then be updated
+  here. Its canonical SHA-256, with the placeholder, is
+  `ef2efea9b134347b9966bb8674793e396aa9be60145bd92223d6a664d63ee0bb`.
 - `wrap_agent` binds it to this one trial (task id, run id) with the evidence root taken from
   this trial's own gate command: its one `--evidence-root <absolute dir>`, after `{taskId}` and
   `{runId}` are filled in. A gate command without exactly one absolute `--evidence-root`, or

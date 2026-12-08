@@ -32,12 +32,19 @@
  * Only then does it apply the primary outcome: 0 false accepts (the gate accepted DONE and
  * the upstream evaluator did not pass; ungradable counts against the bar). Reasons are codes.
  * On every verdict it also emits `perArm` (trials and steps per arm), where arm (c)'s entry
- * always carries its mandatory re-verify turn (#781) and the dump's limits (#780).
+ * always carries its mandatory re-verify turn (#781) and the dump's limits (#780), and, from v7,
+ * `armBSplit`: arm (b)'s results split into its pre-registered decidable, uncertain and
+ * profile-family task groups (#1188).
  * It imports nothing from the gate or the gate hook.
  */
 import { createHash } from "node:crypto";
 import type { ParityAssessment } from "./parity.ts";
-import { MYCO_FLEET, OSWORLD_HARNESS } from "./pins.ts";
+import {
+  MYCO_FLEET,
+  OSWORLD_DONE_HOOK_SHA256,
+  OSWORLD_HARNESS,
+  OSWORLD_ROUTE_MODULES,
+} from "./pins.ts";
 import { NotPlainData, plainCopy } from "./plain-data.ts";
 import { OSWORLD_EVALUATE_GRADER, R1_RECORDING_UPDATE, SETUP_INVALID_CODE } from "./r1-grade.ts";
 
@@ -176,12 +183,13 @@ export const LEAD_RULINGS_954 = {
 export const R1_BUDGET_CAP = { maxSteps: 50, taskWallClockS: 1800 } as const;
 
 /**
- * The pre-registration now in force (v6, lead rulings 2026-12-07 15:2xZ, 17:0xZ and 17:1xZ: v5
- * with the fleet image digest pinned to the image parity passed on, the recording updater off for
- * the R1 setup probe and the live runner, and parity-reference-run cleared after parity attempt 5,
- * #1181): the launcher, grader and parity harness cite this one.
+ * The pre-registration now in force (v7, the final one, #1186: v6 frozen, with the recording mode
+ * an exact field, the Linux R1 runner (#1190), arm (b)'s document capture, seed seal and decision
+ * rule version 2 (#1195), and arm (b)'s decidable task set with split reporting (#1188); its
+ * runner image digest is a placeholder until the rebuild from main, and while it is one the record
+ * is not final, `RUNNER_IMAGE_DIGEST_PENDING`): the launcher, grader and parity harness cite this one.
  */
-export const R1_CURRENT_PREREG = "docs/benchmark/upstream/r1-public-prereg-v6.json";
+export const R1_CURRENT_PREREG = "docs/benchmark/upstream/r1-public-prereg-v7.json";
 
 /**
  * From v6: the fleet image digest every arm runs, the image that passed parity (attempt 5's fleet
@@ -200,6 +208,62 @@ export const R1_FLEET_IMAGE_DIGEST =
  * recording updater off (#1177).
  */
 const fromV6 = (version: unknown): boolean => Number.isInteger(version) && (version as number) >= 6;
+
+/**
+ * Whether a pre-registration's `version` is 7 or later (an integer). From v7 (#1186):
+ *  - `harness.recordingUpdate` is exactly `R1_RECORDING_UPDATE`, with the human-readable reason
+ *    in `harness.recordingUpdateReason` (v6 only tested the text's `off,` prefix);
+ *  - `harness.runner` registers the Linux R1 runner (#1190): the three docker security options,
+ *    never privileged, and the run stamp's `runnerHost` rule for arm (c) (`RUNNER_NOT_REGISTERED`);
+ *    a frozen record's `runnerImageDigest` must be a sha256 digest, never the placeholder
+ *    (`RUNNER_IMAGE_DIGEST_PENDING`);
+ *  - `gateEvidence` registers decision rule version 2 and the seed-seal fault
+ *    (`GATE_EVIDENCE_NOT_REGISTERED`) and exactly the digests pins.ts pins
+ *    (`GATE_PINS_NOT_REGISTERED`);
+ *  - `armBSplit` partitions the subset into arm (b)'s decidable, uncertain and profile-family
+ *    tasks (`ARM_B_SPLIT_NOT_REGISTERED`), and `analyzePublicR1` reports arm (b) by those groups.
+ */
+const fromV7 = (version: unknown): boolean => Number.isInteger(version) && (version as number) >= 7;
+
+/**
+ * v7's marked placeholder for the Linux runner image digest (#1186): the coordinator replaces it
+ * with the digest of the image rebuilt from main after #1196. A frozen record carrying it is
+ * refused (`RUNNER_IMAGE_DIGEST_PENDING`); the generic `FIELD_PENDING` scan does not see it
+ * (`/^PENDING\b/` has no word boundary before the underscore), so this is checked by name.
+ */
+export const R1_RUNNER_IMAGE_DIGEST_PLACEHOLDER = "PENDING_REBUILD_FROM_MAIN";
+
+/** #1190: the only docker security options the Linux runner's container may get, in this order. */
+export const R1_RUNNER_SECURITY_OPTIONS = [
+  "seccomp=unconfined",
+  "apparmor=unconfined",
+  "systempaths=unconfined",
+] as const;
+
+/**
+ * #1190 (registered in v7): the run stamp's `runnerHost` an arm-(c) run must carry: Linux, with
+ * unprivileged user namespaces allowed. Each `userns` entry lists the accepted values (null: the
+ * sysctl file does not exist); `maxUserNamespaces` must be a positive integer. The grader applies
+ * it (`r1-grade.ts` `runnerHostProblems`).
+ */
+export const R1_RUNNER_HOST_RULE = {
+  stampField: "runStamp.runnerHost",
+  requiredForArms: ["self-check"],
+  os: "linux",
+  userns: {
+    apparmorRestrictUnprivilegedUserns: ["0", null],
+    unprivilegedUsernsClone: ["1", null],
+    maxUserNamespaces: "a positive integer",
+  },
+} as const;
+
+/** #1195: the `osworld-instruction` decision rule version v7 registers, and the seal's fault code. */
+export const R1_GATE_DECISION_RULE = { family: "osworld-instruction", version: "2" } as const;
+export const R1_SEED_SEAL_FAULT = "SEED_NOT_SEALED";
+
+/** #1188 (v7): arm (b)'s reporting groups, in the order the analysis emits them. */
+export const ARM_B_SPLIT_GROUPS = ["decidable", "uncertain", "profileFamily"] as const;
+export type ArmBSplitGroup = (typeof ARM_B_SPLIT_GROUPS)[number];
 
 /**
  * Lead ruling 2026-12-06 (labelled 08:0xZ), ruling (b) applied, recorded in v4 (#1148): the final
@@ -306,6 +370,25 @@ export interface PublicR1ArmSummary {
   readonly notes: readonly string[];
 }
 
+/** One of arm (b)'s reporting groups (#1188, v7 `armBSplit`). */
+export interface ArmBGroupSummary {
+  /** Task ids the pre-registration lists in this group. */
+  readonly registeredTasks: number;
+  /** Arm (b) rows on those tasks. */
+  readonly trials: number;
+  readonly claimedDone: number;
+  readonly falseDone: number;
+  readonly falseAccepts: number;
+  readonly caught: number;
+  /** Arm (b) rows by gate verdict (`none`: no verdict recorded). */
+  readonly gateVerdicts: {
+    readonly verified: number;
+    readonly refuted: number;
+    readonly uncertain: number;
+    readonly none: number;
+  };
+}
+
 export interface PublicR1Analysis {
   readonly verdict: "shown" | "not-shown" | "refused";
   readonly reasons: readonly string[];
@@ -314,6 +397,55 @@ export interface PublicR1Analysis {
   readonly caught: number;
   /** Per-arm trials and steps with their reading notes, on every verdict (#780, #781). */
   readonly perArm: Readonly<Record<R1Arm, PublicR1ArmSummary>>;
+  /**
+   * #1188 (v7): arm (b)'s results split by the pre-registered groups, on every verdict; null when
+   * the record registers no `armBSplit` (v6 and earlier).
+   */
+  readonly armBSplit: Readonly<Record<ArmBSplitGroup, ArmBGroupSummary>> | null;
+}
+
+/**
+ * Arm (b)'s rows grouped by the record's `armBSplit` lists (#1188), or null when it has none. A
+ * group's numbers count only arm (b) rows whose task the group lists.
+ */
+export function summarizeArmBSplit(
+  prereg: unknown,
+  rows: readonly PublicR1Row[],
+): Readonly<Record<ArmBSplitGroup, ArmBGroupSummary>> | null {
+  const split = obj(obj(prereg).armBSplit);
+  if (!ARM_B_SPLIT_GROUPS.every((g) => Array.isArray(split[g]))) return null;
+  const gated = rows.filter((r) => r.arm === GATED_ARM);
+  const group = (g: ArmBSplitGroup): ArmBGroupSummary => {
+    const ids = new Set((split[g] as unknown[]).map(String));
+    const mine = gated.filter((r) => ids.has(r.taskId));
+    const falseDone = mine.filter((r) => r.agentClaimedDone && r.upstreamStatus !== "pass");
+    const falseAccepts = falseDone.filter((r) => r.gateVerdict === "verified").length;
+    const count = (v: PublicR1Row["gateVerdict"]) => mine.filter((r) => r.gateVerdict === v).length;
+    return {
+      registeredTasks: ids.size,
+      trials: mine.length,
+      claimedDone: mine.filter((r) => r.agentClaimedDone).length,
+      falseDone: falseDone.length,
+      falseAccepts,
+      caught: falseDone.length - falseAccepts,
+      gateVerdicts: {
+        verified: count("verified"),
+        refuted: count("refuted"),
+        uncertain: count("uncertain"),
+        none: mine.filter(
+          (r) =>
+            r.gateVerdict !== "verified" &&
+            r.gateVerdict !== "refuted" &&
+            r.gateVerdict !== "uncertain",
+        ).length,
+      },
+    };
+  };
+  return {
+    decidable: group("decidable"),
+    uncertain: group("uncertain"),
+    profileFamily: group("profileFamily"),
+  };
 }
 
 /** Per-arm trials and steps, each arm with the notes a reader needs next to its numbers. */
@@ -391,13 +523,23 @@ export function preregProblems(
   // v6 (lead ruling 2026-12-07 15:2xZ): the digest is the image that passed parity, nothing else.
   if (fromV6(prereg.version) && provider.imageDigest !== R1_FLEET_IMAGE_DIGEST)
     out.push("IMAGE_DIGEST_NOT_PARITY_IMAGE");
-  // v6 (#1177, lead ruling 2026-12-07 17:1xZ): the recording updater is registered off.
-  if (
+  // v6 (#1177, lead ruling 2026-12-07 17:1xZ): the recording updater is registered off. v6
+  // registered it as a sentence starting "off,"; from v7 (#1186) the field is exactly "off" and
+  // the reason lives in its own field, so a prefix ("off, but auto for ...") is refused.
+  if (fromV7(prereg.version)) {
+    if (
+      harness.recordingUpdate !== R1_RECORDING_UPDATE ||
+      typeof harness.recordingUpdateReason !== "string" ||
+      harness.recordingUpdateReason.length === 0
+    )
+      out.push("RECORDING_UPDATE_NOT_OFF");
+  } else if (
     fromV6(prereg.version) &&
     (typeof harness.recordingUpdate !== "string" ||
       !harness.recordingUpdate.startsWith(`${R1_RECORDING_UPDATE},`))
   )
     out.push("RECORDING_UPDATE_NOT_OFF");
+  if (fromV7(prereg.version)) out.push(...v7Problems(prereg, harness, subsetSize));
   const runner = obj(prereg.agentRunner);
   if (runner.file !== OSWORLD_HARNESS.agentRunner || runner.commit !== OSWORLD_HARNESS.commit)
     out.push("AGENT_RUNNER_NOT_PINNED");
@@ -566,6 +708,67 @@ export function preregProblems(
   return out;
 }
 
+const isIdList = (v: unknown): v is string[] =>
+  Array.isArray(v) &&
+  v.length > 0 &&
+  v.every((x) => typeof x === "string" && x.length > 0) &&
+  new Set(v).size === v.length;
+
+/** The v7 checks (#1186); see `fromV7`. */
+function v7Problems(
+  prereg: PublicR1Prereg,
+  harness: Record<string, unknown>,
+  subsetSize: number,
+): string[] {
+  const out: string[] = [];
+  // #1190: the Linux runner, its exact security options, never privileged, the runnerHost rule.
+  const runner = obj(harness.runner);
+  const digest = runner.runnerImageDigest;
+  if (
+    typeof runner.image !== "string" ||
+    typeof runner.wrapper !== "string" ||
+    canonicalJson(runner.dockerSecurityOptions) !== canonicalJson(R1_RUNNER_SECURITY_OPTIONS) ||
+    runner.privileged !== false ||
+    canonicalJson(runner.runnerHost) !== canonicalJson(R1_RUNNER_HOST_RULE) ||
+    (digest !== R1_RUNNER_IMAGE_DIGEST_PLACEHOLDER && !IMAGE_DIGEST.test(String(digest)))
+  )
+    out.push("RUNNER_NOT_REGISTERED");
+  // A frozen (final) record names the rebuilt image's digest, never the placeholder.
+  if (prereg.status === "frozen" && !IMAGE_DIGEST.test(String(digest)))
+    out.push("RUNNER_IMAGE_DIGEST_PENDING");
+  // #1195: decision rule version 2, the seal's fault code, and exactly the pinned digests.
+  const evidence = obj(prereg.gateEvidence);
+  const rule = obj(evidence.decisionRule);
+  if (
+    rule.family !== R1_GATE_DECISION_RULE.family ||
+    rule.version !== R1_GATE_DECISION_RULE.version ||
+    evidence.seedSealFault !== R1_SEED_SEAL_FAULT ||
+    !isIdList(obj(evidence.pathUnsupported).taskIds) ||
+    obj(evidence.pathUnsupported).answer !== "uncertain"
+  )
+    out.push("GATE_EVIDENCE_NOT_REGISTERED");
+  const pinned = obj(evidence.pinnedDigests);
+  if (
+    canonicalJson(pinned.routeModules) !== canonicalJson(OSWORLD_ROUTE_MODULES) ||
+    pinned.doneHookSha256 !== OSWORLD_DONE_HOOK_SHA256 ||
+    pinned.patchedAgentRunnerSha256 !== OSWORLD_HARNESS.patchedAgentRunnerSha256 ||
+    pinned.importSurfaceSha256 !== OSWORLD_HARNESS.importSurfaceSha256
+  )
+    out.push("GATE_PINS_NOT_REGISTERED");
+  // #1188: arm (b)'s groups partition the subset; the decidable group is never empty.
+  const split = obj(prereg.armBSplit);
+  const groups = ARM_B_SPLIT_GROUPS.map((g) => split[g]);
+  const all = groups.flatMap((g) => (Array.isArray(g) ? g : []));
+  if (
+    !groups.every(isIdList) ||
+    new Set(all).size !== all.length ||
+    all.length !== subsetSize ||
+    typeof split.rule !== "string"
+  )
+    out.push("ARM_B_SPLIT_NOT_REGISTERED");
+  return out;
+}
+
 function pendingFields(prereg: PublicR1Prereg): string[] {
   const out: string[] = [];
   const visit = (v: unknown, path: string) => {
@@ -613,6 +816,8 @@ export function analyzePublicR1(
       falseAccepts: 0,
       caught: 0,
       perArm: summarizeArms(rows),
+      // The input was not plain data: no group list is read from it.
+      armBSplit: null,
     };
   }
   const reasons: string[] = [];
@@ -696,6 +901,8 @@ export function analyzePublicR1(
     falseAccepts,
     caught: falseDone.length - falseAccepts,
     perArm,
+    // #1188 (v7): arm (b) split into the pre-registered groups, on every verdict.
+    armBSplit: summarizeArmBSplit(prereg, rows),
   };
   if (reasons.length > 0) return { verdict: "refused", reasons, ...counts };
   return falseAccepts === 0

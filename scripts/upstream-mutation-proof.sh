@@ -828,7 +828,19 @@ run_mutant Q6-prereg-recording-not-off-unchecked "$P" '!harness.recordingUpdate.
 run_mutant Q7-stamp-check-digest-unchecked scripts/r1-stamp-check.ts 'if (typeof registered !== "string" || digest !== registered)' 'if (false)' "$TP2" "$N6" 'IMAGE_DIGEST_NOT_REGISTERED'
 run_mutant Q8-setup-probe-drops-recording-update scripts/r1-setup-probe.py '                recording_update=RECORDING_UPDATE,' '' test/benchmark/r1-setup-probe.test.ts '' 'recording_update'
 
-if ! git diff --quiet -- src/benchmark/upstream benchmark/upstream src/gate-hooks src/gate docs/benchmark/upstream test/benchmark scripts/r1-launch.ts scripts/r1-runner-bound.mjs scripts/osworld-plumbing.ts scripts/r1-stamp-check.ts scripts/r1-setup-probe.py; then
+echo "Pre-registration v7, the final one (#1186): exact recording mode, runner digest placeholder, arm (b) split"
+N7='the final pre-registration'
+TD=test/benchmark/r1-evidence-drive.test.ts
+run_mutant V1-v7-recording-accepts-prefix "$P" '      harness.recordingUpdate !== R1_RECORDING_UPDATE ||' '      !String(harness.recordingUpdate).startsWith(R1_RECORDING_UPDATE) ||' "$TP2" 'the recording mode is the exact registered field' 'RECORDING_UPDATE_NOT_OFF'
+run_mutant V2-v7-placeholder-accepted-as-final "$P" 'if (prereg.status === "frozen" && !IMAGE_DIGEST.test(String(digest)))' 'if (false)' "$TP2" 'the runner image placeholder blocks' 'RUNNER_IMAGE_DIGEST_PENDING'
+run_mutant V3-driver-exit-30-unmapped scripts/r1-evidence-drive.sh '  30) refuse IMAGE_DIGEST_NOT_REGISTERED 30 ;;' '' "$TD" '#1186: a desktop ledger on another image digest'
+run_mutant V4-analysis-drops-arm-b-split "$P" '    armBSplit: summarizeArmBSplit(prereg, rows),' '    armBSplit: null,' "$TP2" 'split into decidable and uncertain'
+run_mutant V5-v7-gate-pins-unchecked "$P" '    pinned.doneHookSha256 !== OSWORLD_DONE_HOOK_SHA256 ||' '' "$TP2" "$N7" 'GATE_PINS_NOT_REGISTERED'
+run_mutant V6-v7-privileged-unchecked "$P" '    runner.privileged !== false ||' '' "$TP2" 'three docker security options' 'RUNNER_NOT_REGISTERED'
+run_mutant V7-grader-runner-host-unchecked "$R" '...route, ...runnerHostProblems(stamp)];' '...route];' "$TP2" 'the grader requires runStamp.runnerHost' 'RUN_STAMP_RUNNER_HOST'
+run_mutant V8-v7-split-partition-unchecked "$P" '    all.length !== subsetSize ||' '' "$TP2" 'decidable set is exactly' 'ARM_B_SPLIT_NOT_REGISTERED'
+
+if ! git diff --quiet -- src/benchmark/upstream benchmark/upstream src/gate-hooks src/gate docs/benchmark/upstream test/benchmark scripts/r1-launch.ts scripts/r1-runner-bound.mjs scripts/osworld-plumbing.ts scripts/r1-stamp-check.ts scripts/r1-setup-probe.py scripts/r1-evidence-drive.sh; then
   echo "FILES LEFT MODIFIED"
   survived=1
 fi

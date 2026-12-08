@@ -367,6 +367,42 @@ export const RUNNER_USERNS_SYSCTLS = {
   maxUserNamespaces: "user/max_user_namespaces",
 } as const;
 
+/**
+ * #1190, registered in pre-registration v7 (`harness.runner.runnerHost`): an arm-(c) run stamp
+ * must show where its self-check sandbox could be built: a `runnerHost` (else
+ * `RUN_STAMP_RUNNER_HOST_MISSING`) on Linux (else `RUN_STAMP_RUNNER_HOST_NOT_LINUX`) with
+ * unprivileged user namespaces allowed: `apparmorRestrictUnprivilegedUserns` "0" or null,
+ * `unprivilegedUsernsClone` "1" or null, and `maxUserNamespaces` a positive integer (else
+ * `RUN_STAMP_RUNNER_USERNS_BLOCKED`). Other arms record it and are not held to it. `gradeR1Run`
+ * applies it; it is kept out of `runStampProblems`, which the evidence driver's stamp check maps
+ * to its own exit codes.
+ */
+export function runnerHostProblems(stamp: {
+  readonly arm?: unknown;
+  readonly runnerHost?: unknown;
+}): string[] {
+  if (stamp.arm !== "self-check") return [];
+  const host = stamp.runnerHost;
+  if (!host || typeof host !== "object" || Array.isArray(host))
+    return ["RUN_STAMP_RUNNER_HOST_MISSING"];
+  const h = host as { os?: unknown; userns?: unknown };
+  if (h.os !== "linux") return ["RUN_STAMP_RUNNER_HOST_NOT_LINUX"];
+  const u = h.userns;
+  if (!u || typeof u !== "object" || Array.isArray(u)) return ["RUN_STAMP_RUNNER_USERNS_BLOCKED"];
+  const userns = u as Record<string, unknown>;
+  const apparmor = userns.apparmorRestrictUnprivilegedUserns;
+  const clone = userns.unprivilegedUsernsClone;
+  const maxNs = userns.maxUserNamespaces;
+  if (
+    (apparmor !== null && apparmor !== "0") ||
+    (clone !== null && clone !== "1") ||
+    typeof maxNs !== "string" ||
+    !/^[1-9][0-9]*$/.test(maxNs)
+  )
+    return ["RUN_STAMP_RUNNER_USERNS_BLOCKED"];
+  return [];
+}
+
 export interface RunnerHost {
   /** `process.platform` of the launcher (`linux` for the Linux runner, #1187). */
   readonly os: string;
@@ -413,9 +449,9 @@ export interface RunStamp {
    * #1187: where the runner ran, so the evidence shows where arm (c)'s self-check sandbox was
    * (or could not be) built: the launcher's OS, kernel release and architecture, and the kernel's
    * user-namespace settings as read from /proc/sys (`null` when the file does not exist, as on
-   * macOS). Recorded only; no pre-registration up to v6 registers it, so `runStampProblems` does
-   * not require it (the v6-to-final follow-up, #1186, registers it). Stamps written before
-   * #1187 have none.
+   * macOS). Pre-registration v7 (#1186) registers it: `runnerHostProblems` (applied by
+   * `gradeR1Run`, not by `runStampProblems`) requires it for arm (c), on Linux with user
+   * namespaces allowed. Stamps written before #1187 have none.
    */
   readonly runnerHost?: RunnerHost;
   /** SHA-256 of the canonical JSON of every other field: an edited stamp no longer matches. */
@@ -715,7 +751,8 @@ export function gradeR1Run(
     runId: stamp.runId,
     arm: stamp.arm,
   };
-  const before = [...ledger.codes, ...imports, ...route];
+  // #1190 (v7): an arm-(c) run must have run on Linux with user namespaces allowed.
+  const before = [...ledger.codes, ...imports, ...route, ...runnerHostProblems(stamp)];
   if (before.length === 0) return grade;
   const harness = grade.status === "ungradable" ? grade.codes : [];
   return {

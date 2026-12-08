@@ -22,6 +22,7 @@ import {
 import { tmpdir } from "node:os";
 import { delimiter, dirname, join, resolve } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
+import { R1_CURRENT_PREREG } from "../../src/benchmark/upstream/prereg.ts";
 import {
   RUN_STAMP_SCHEMA,
   resultTxtPath,
@@ -95,6 +96,7 @@ done
 run="$root/$prefix-$task"
 mkdir "$run"
 if [ -f "$STUB_DIR/stamp.json" ]; then cat "$STUB_DIR/stamp.json" > "$run/myco-run-stamp.json"; fi
+if [ -f "$STUB_DIR/ledger.jsonl" ]; then cat "$STUB_DIR/ledger.jsonl" > "$run/myco-fleet-desktops.jsonl"; fi
 touch "$STUB_DIR/started"
 if [ -n "\${STUB_RUNNER:-}" ]; then
   script=runner.py
@@ -370,6 +372,8 @@ interface FixtureOptions {
   env?: Record<string, string>;
   /** The stamp the stub launcher writes; null writes none. */
   stamp?: string | null;
+  /** The desktop ledger (myco-fleet-desktops.jsonl) the stub launcher writes; none by default. */
+  ledger?: string;
   /** Replaces the real stamp check in the fake checkout (a mutant). */
   stampCheck?: string;
   /** Replaces the real scripts/r1-trial-procs.py in the fake checkout (a mutant). */
@@ -440,6 +444,7 @@ function fixture(opts: FixtureOptions = {}): Fixture {
   writeFileSync(join(stub, "docker_runner.py"), DOCKER_RUNNER_PY);
   const stamp = opts.stamp === undefined ? stampJson() : opts.stamp;
   if (stamp !== null) writeFileSync(join(stub, "stamp.json"), stamp);
+  if (opts.ledger !== undefined) writeFileSync(join(stub, "ledger.jsonl"), opts.ledger);
   const python = join(dir, "python");
   const claude = join(dir, "claude");
   exe(python, "#!/bin/bash\nexit 99\n");
@@ -1028,6 +1033,43 @@ describe("r1-evidence-drive.sh RECORD.md", SLOW, () => {
     expect(r.stderr).toContain(`REFUSED: ${code}`);
     expect(record(f)).toBeNull();
     expect(calls(f)).toHaveLength(1);
+    expect(lockFree(f.lock)).toBe(true);
+  });
+
+  /** A desktop ledger line for this trial's stamp on `imageDigest` (#1186, exit 30). */
+  const ledgerLine = (imageDigest: string) =>
+    `${JSON.stringify({ schema: "myco.fleet.desktop/1", imageDigest, stampSha256: shaOf() })}\n`;
+  const registeredDigest = (
+    JSON.parse(readFileSync(join(ROOT, R1_CURRENT_PREREG), "utf8")) as {
+      harness: { provider: { imageDigest: string } };
+    }
+  ).harness.provider.imageDigest;
+
+  it("#1186: a desktop ledger on another image digest exits 30 through the driver: its REFUSED record lands after the sweep, no RECORD.md line, the lock freed after", () => {
+    const other = `sha256:${"c".repeat(64)}`;
+    expect(other).not.toBe(registeredDigest);
+    const f = fixture({ ledger: ledgerLine(registeredDigest) + ledgerLine(other) });
+    const r = drive(f);
+    expect(r.status, r.stderr).toBe(30);
+    expect(r.stderr).toContain("REFUSED: IMAGE_DIGEST_NOT_REGISTERED");
+    // The refusal is the trial's record: no RECORD.md line, one launch, the lock free after.
+    expect(record(f)).toBeNull();
+    expect(calls(f)).toHaveLength(1);
+    expect(readFileSync(join(f.stub, "lock-during"), "utf8").trim()).toBe("held");
+    expect(lockFree(f.lock)).toBe(true);
+    // Its progress line comes after the sweep found no trial process left.
+    const progress = readFileSync(join(f.results, "drive-logs", RUN_ID, "progress.log"), "utf8");
+    const gone = progress.indexOf("TRIAL_PROCESSES_GONE");
+    const refusedAt = progress.indexOf("REFUSED IMAGE_DIGEST_NOT_REGISTERED");
+    expect(gone, progress).toBeGreaterThan(-1);
+    expect(refusedAt, progress).toBeGreaterThan(gone);
+    expect(progress.slice(refusedAt)).not.toContain("RECORDED");
+  });
+
+  it("#1186: a desktop ledger on the registered digest is accepted through the driver and recorded", () => {
+    const f = fixture({ ledger: ledgerLine(registeredDigest) });
+    expect(drive(f).status).toBe(0);
+    expect(record(f)).toBe(recordLine(100, 0, shaOf()));
     expect(lockFree(f.lock)).toBe(true);
   });
 });
