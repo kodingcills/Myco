@@ -1027,11 +1027,15 @@ const pptxChecks: Record<string, CheckDef<PptxDocument>> = {
   },
   "pptx.media": {
     reader: "pptx",
-    params: { extension: str },
-    run: (doc, p) =>
-      doc.slides.some((s) => s.media.some((m) => m.toLowerCase().endsWith(p.extension as string)))
+    params: { extension: str, "slides?": slideSel },
+    run(doc, p) {
+      const slides = p.slides === undefined ? doc.slides : selectSlides(doc, p.slides);
+      if (typeof slides === "string") return slides;
+      const ext = (p.extension as string).toLowerCase();
+      return slides.some((s) => s.media.some((m) => m.toLowerCase().endsWith(ext)))
         ? "holds"
-        : "differs",
+        : "differs";
+    },
   },
   "pptx.duplicatedTail": {
     reader: "pptx",
