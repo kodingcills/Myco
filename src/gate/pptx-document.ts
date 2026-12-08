@@ -18,6 +18,7 @@
  *
  * Independence: gate code only. It reads the persisted document and nothing else.
  */
+import { createHash } from "node:crypto";
 import {
   childElements,
   descendants,
@@ -29,6 +30,7 @@ import {
   openPackage,
   ownText,
   REL_NS,
+  type Relationship,
 } from "./ooxml-package.ts";
 import type { XmlElement } from "./xlsx-document.ts";
 
@@ -80,6 +82,14 @@ export interface PptxShape {
   /** Table cell texts by row, for a table. */
   readonly table: readonly (readonly string[])[] | undefined;
   readonly text: string;
+  /** SHA-256 hex digest of an embedded picture's image part ("" when blip-less) (#1197). */
+  readonly imageSha256?: string;
+}
+
+/** One internal media relationship on a slide, with its package target and content digest (#1197). */
+export interface PptxMediaPart {
+  readonly target: string;
+  readonly sha256: string;
 }
 
 export interface PptxSlide {
@@ -91,6 +101,8 @@ export interface PptxSlide {
   readonly transition: readonly string[] | undefined;
   /** Targets of internal audio or media relationships of the slide. */
   readonly media: readonly string[];
+  /** Content digests of internal media relationships of the slide (#1197). */
+  readonly mediaParts: readonly PptxMediaPart[];
 }
 
 export interface PptxDocument {
@@ -181,7 +193,33 @@ function placeholderOf(nvPr: XmlElement | undefined): string | undefined {
   return ph.attrs.get("type") ?? "obj";
 }
 
-function readShape(el: XmlElement, counter: { t: number }): PptxShape | undefined {
+function sha256Hex(bytes: Uint8Array): string {
+  return createHash("sha256").update(bytes).digest("hex");
+}
+
+/** Digest of a `<p:pic>` shape's embedded image (`p:blipFill/a:blip/@r:embed`), or "" if absent (#1197). */
+function readPictureSha256(
+  el: XmlElement,
+  pkg: OoxmlPackage,
+  rels: ReadonlyMap<string, Relationship>,
+): string {
+  const blip = kid(kid(el, "blipFill", P_NS), "blip", A_NS);
+  if (!blip) return "";
+  const rId = nsAttr(blip, REL_NS, "embed") ?? nsAttr(blip, REL_NS, "link");
+  if (rId === undefined) return "";
+  const rel = rels.get(rId);
+  if (!rel || rel.external) ooxmlFail("PPTX_IMAGE");
+  const bytes = pkg.entries.get(rel.target);
+  if (!bytes) ooxmlFail("PPTX_IMAGE");
+  return sha256Hex(bytes);
+}
+
+function readShape(
+  el: XmlElement,
+  counter: { t: number },
+  pkg: OoxmlPackage,
+  rels: ReadonlyMap<string, Relationship>,
+): PptxShape | undefined {
   if (el.ns !== P_NS) return undefined;
   switch (el.local) {
     case "sp": {
@@ -208,6 +246,7 @@ function readShape(el: XmlElement, counter: { t: number }): PptxShape | undefine
         paragraphs: [],
         table: undefined,
         text: "",
+        ...(isMedia ? {} : { imageSha256: readPictureSha256(el, pkg, rels) }),
       };
     }
     case "graphicFrame": {
@@ -258,6 +297,7 @@ function readSlidePart(pkg: OoxmlPackage, name: string): { root: XmlElement; sha
   if (!root || root.ns !== P_NS) ooxmlFail("PPTX_SLIDE");
   const tree = kid(kid(root, "cSld", P_NS), "spTree", P_NS);
   if (!tree) ooxmlFail("PPTX_SLIDE");
+  const rels = pkg.rels(name);
   const counter = { t: 0 };
   const shapes: PptxShape[] = [];
   for (const c of childElements(tree)) {
@@ -265,7 +305,7 @@ function readSlidePart(pkg: OoxmlPackage, name: string): { root: XmlElement; sha
       if (c.local === "AlternateContent") ooxmlFail("PPTX_ALTERNATE_CONTENT");
       continue;
     }
-    const shape = readShape(c, counter);
+    const shape = readShape(c, counter, pkg, rels);
     if (shape) shapes.push(shape);
   }
   if (counter.t !== countText(tree)) ooxmlFail("PPTX_TEXT_UNREAD");
@@ -330,15 +370,20 @@ export function readPptxDocument(bytes: Uint8Array): PptxDocument {
         .map((s) => s.text)
         .join("\n");
     }
-    const media = slideRels
+    const mediaParts: PptxMediaPart[] = slideRels
       .filter((r) => MEDIA_TYPES.has(r.type) && !r.external && pkg.entries.has(r.target))
-      .map((r) => r.target);
+      .map((r) => ({
+        target: r.target,
+        sha256: sha256Hex(pkg.entries.get(r.target) as Uint8Array),
+      }));
+    const media = mediaParts.map((m) => m.target);
     return {
       shapes,
       background: readBackground(root),
       notes,
       transition: readTransition(root),
       media,
+      mediaParts,
     };
   });
   return { width, height, slides };

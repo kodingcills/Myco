@@ -32,9 +32,27 @@ import { ap, bgSolid, pptx, rPr, SLIDE_H, SLIDE_W, sp } from "../gate/ooxml-fixt
 
 const ROOT = resolve(import.meta.dirname, "..", "..");
 const CHECK = join(ROOT, "test", "benchmark", "osworld_document_capture_check.py");
-const hasPython = spawnSync("python3", ["--version"]).status === 0;
+/** Per-spawn ceiling so a hung Python child fails by name inside vitest's 60 s test timeout (#1197). */
+const SPAWN_TIMEOUT_MS = 30_000;
+const hasPython = spawnSync("python3", ["--version"], { timeout: 10_000 }).status === 0;
 const work = mkdtempSync(join(tmpdir(), "myco-document-capture-"));
 afterAll(() => rmSync(work, { recursive: true, force: true }));
+
+function runPython(args: readonly string[], timeoutMs = SPAWN_TIMEOUT_MS): string {
+  const out = spawnSync("python3", args, { encoding: "utf8", timeout: timeoutMs });
+  if (out.error) {
+    const err = out.error as NodeJS.ErrnoException;
+    if (err.code === "ETIMEDOUT")
+      throw new Error(`python3 capture check timed out after ${timeoutMs} ms`);
+    throw new Error(`python3 capture check failed: ${err.message}`);
+  }
+  if (out.status !== 0) {
+    throw new Error(
+      out.stderr || `python3 capture check exited with status ${out.status} (signal ${out.signal})`,
+    );
+  }
+  return out.stdout;
+}
 
 const entries = loadTasksFile(TASKS_JSON);
 const registry = buildRegistry(entries);
@@ -124,9 +142,8 @@ function episode(opts: {
       ...(opts.readRaisesAfter !== undefined ? { readRaisesAfter: opts.readRaisesAfter } : {}),
     }),
   );
-  const out = spawnSync("python3", ["-I", CHECK, caseFile], { encoding: "utf8" });
-  if (out.status !== 0) throw new Error(out.stderr);
-  return { report: JSON.parse(out.stdout) as Report, evidence };
+  const stdout = runPython(["-I", CHECK, caseFile]);
+  return { report: JSON.parse(stdout) as Report, evidence };
 }
 
 async function gate(taskId: string, evidence: string) {
@@ -253,5 +270,11 @@ describe.skipIf(!hasPython)("#1191: capture and seal through the real hook and g
       expect(report.reads, arm).toEqual([]);
       expect(report.evidence, arm).toEqual([]);
     }
+  });
+
+  it("#1197: the Python spawn has its own timeout and fails by name when a child hangs", () => {
+    expect(() => runPython(["-I", "-c", "import time; time.sleep(5)"], 100)).toThrow(
+      /timed out after 100 ms/,
+    );
   });
 });

@@ -19,7 +19,7 @@
  * Reasons name a category, never a value. Independence: it reads the two documents and the
  * spec's checks only (test/benchmark/independence.test.ts).
  */
-import type { DocxDocument, DocxParagraph } from "./docx-document.ts";
+import type { DocxDocument, DocxNoteToken, DocxParagraph } from "./docx-document.ts";
 import type { Check } from "./osworld-instruction.ts";
 import type { PptxDocument, PptxShape, PptxSlide } from "./pptx-document.ts";
 import type { SheetStructure, StructureCell } from "./xlsx-structure.ts";
@@ -65,9 +65,10 @@ function sameValue(a: StructureCell | undefined, b: StructureCell | undefined): 
   if (a?.f && b?.f) {
     // A formula's cached value follows its inputs (a target cell, an inserted column), and its
     // text may be rewritten by a column insertion or by another producer's spelling: a change
-    // in either is not provably collateral, but never accepted.
+    // in either is not provably collateral, but never accepted. If either side's formula text
+    // is missing (an unresolvable shared formula), fail closed (#1197).
     if (av !== bv) return "unknown";
-    if (a.ft !== undefined && b.ft !== undefined && a.ft !== b.ft) return "unknown";
+    if (a.ft === undefined || b.ft === undefined || a.ft !== b.ft) return "unknown";
     return "same";
   }
   return av === bv ? "same" : "changed";
@@ -192,6 +193,7 @@ export function xlsxSeedDiff(
   const out: SeedDiff[] = [];
   for (const [i, sheet] of seed.entries()) {
     const other = saved[i] as SheetStructure;
+    if (sheet.state !== other.state) return changed("a sheet was hidden or unhidden");
     if (sheet.cells === undefined || other.cells === undefined) {
       if (sheet.cells !== other.cells) out.push(changed("a sheet changed kind"));
       continue; // a chart sheet: its content is not compared (a limit)
@@ -262,26 +264,56 @@ export function docxSeedDiff(
         out.set(p, [...(out.get(p) ?? []), new RegExp(`^\\s*${String(c.instr)}\\b`, "i")]);
     return out;
   };
-  const prints = (doc: DocxDocument, others: (p: DocxParagraph) => RegExp[]) =>
-    doc.paragraphs
+  /**
+   * Resolve each paragraph's note references to note-part ordinals and within-paragraph
+   * position (`text(r.before)`), so moves across or within a paragraph, swaps and id-swaps
+   * all differ (#1197, B3).
+   */
+  const noteKey = (doc: DocxDocument) => {
+    const indexByKind = {
+      footnote: new Map(doc.notes.footnotes.map((n, i) => [n.id, i])),
+      endnote: new Map(doc.notes.endnotes.map((n, i) => [n.id, i])),
+      comment: new Map(doc.notes.comments.map((n, i) => [n.id, i])),
+    } as const;
+    return (p: DocxParagraph) =>
+      p.noteRefs.map((r) => {
+        const idx = indexByKind[r.kind].get(r.id);
+        const key = idx === undefined ? `${r.kind}:id:${r.id}` : `${r.kind}:${idx}`;
+        return { key, before: text(r.before) };
+      });
+  };
+  const imagesOf = (p: DocxParagraph) =>
+    p.imagesAt.map((img) => ({ sha256: img.sha256, before: text(img.before) }));
+  const prints = (
+    doc: DocxDocument,
+    others: (p: DocxParagraph) => RegExp[],
+    includeRefs: boolean,
+  ) => {
+    const refsOf = noteKey(doc);
+    return doc.paragraphs
       .map((p) => ({
         text: text(p.textOutsideFields),
         fields: p.fields.filter((f) => !others(p).some((re) => re.test(f))).map(instr),
+        ...(includeRefs ? { refs: refsOf(p) } : {}),
       }))
-      .filter((x) => x.text !== "" || x.fields.length > 0)
+      .filter(
+        (x) => x.text !== "" || x.fields.length > 0 || (includeRefs && (x.refs?.length ?? 0) > 0),
+      )
       .map((x) => JSON.stringify(x));
+  };
   const seedAllowed = allowed(seed);
   const savedAllowed = allowed(saved);
-  const a = prints(seed, (p) => seedAllowed.get(p) ?? []);
-  const b = prints(saved, (p) => savedAllowed.get(p) ?? []);
-  if (JSON.stringify(a) !== JSON.stringify(b)) {
-    return a.length !== b.length
+  const aText = prints(seed, (p) => seedAllowed.get(p) ?? [], false);
+  const bText = prints(saved, (p) => savedAllowed.get(p) ?? [], false);
+  if (JSON.stringify(aText) !== JSON.stringify(bText)) {
+    return aText.length !== bText.length
       ? changed("paragraphs were added or removed outside the checked targets")
       : changed("paragraph text outside the checked targets differs from the sealed seed");
   }
   const pageNumber = of(checks, "docx.footerPageNumber").length > 0;
-  const parts = (doc: DocxDocument, kind: "headers" | "footers") =>
-    doc.sections.map((s) =>
+  const parts = (doc: DocxDocument, kind: "headers" | "footers") => {
+    const refsOf = noteKey(doc);
+    return doc.sections.map((s) =>
       Object.fromEntries(
         s[kind].map((f) => [
           f.type,
@@ -292,12 +324,18 @@ export function docxSeedDiff(
                 fields: p.fields
                   .filter((x) => !(kind === "footers" && pageNumber && /^\s*PAGE\b/i.test(x)))
                   .map(instr),
+                refs: refsOf(p),
+                images: imagesOf(p),
               }))
-              .filter((x) => x.text !== "" || x.fields.length > 0),
+              .filter(
+                (x) =>
+                  x.text !== "" || x.fields.length > 0 || x.refs.length > 0 || x.images.length > 0,
+              ),
           ),
         ]),
       ),
     );
+  };
   if (seed.sections.length !== saved.sections.length)
     return changed("a section was added or removed");
   const EMPTY = "[]";
@@ -320,14 +358,23 @@ export function docxSeedDiff(
       }
     }
   }
-  // Footnotes, endnotes and comments (#1191 round 3, B4): no check names them, so each note's
-  // text and the body's references to each kind must match the seed's.
+  // Footnotes, endnotes and comments (#1191 round 3 B4, #1197 B2/B4): no check adds or removes
+  // them, so each note's exact per-paragraph token stream (whitespace and structural elements
+  // exact, no target-text stripping; case folded only when a `docx.case` check is present) and
+  // reference placement must match the seed's.
+  const noteToken = (tok: DocxNoteToken) =>
+    typeof tok === "string" ? (fold ? tok.toLowerCase() : tok) : tok;
   const notes = (d: DocxDocument, kind: "footnotes" | "endnotes" | "comments") =>
-    JSON.stringify(d.notes[kind].map(text));
+    JSON.stringify(d.notes[kind].map((n) => n.paragraphs.map((p) => p.map(noteToken))));
   for (const kind of ["footnotes", "endnotes", "comments"] as const)
     if (notes(seed, kind) !== notes(saved, kind))
       return changed(`${kind} differ from the sealed seed`);
-  if (JSON.stringify(seed.notes.refs) !== JSON.stringify(saved.notes.refs))
+  const aPlaced = prints(seed, (p) => seedAllowed.get(p) ?? [], true);
+  const bPlaced = prints(saved, (p) => savedAllowed.get(p) ?? [], true);
+  if (
+    JSON.stringify(aPlaced) !== JSON.stringify(bPlaced) ||
+    JSON.stringify(seed.notes.refs) !== JSON.stringify(saved.notes.refs)
+  )
     return changed("references to footnotes, endnotes or comments differ from the sealed seed");
   const tables = (d: DocxDocument) =>
     d.tables
@@ -336,8 +383,12 @@ export function docxSeedDiff(
       .map((rows) => JSON.stringify(rows));
   if (JSON.stringify(tables(seed)) !== JSON.stringify(tables(saved)))
     return changed("a table outside the checked targets differs from the sealed seed");
-  const images = (d: DocxDocument) => d.paragraphs.reduce((n, p) => n + p.images, 0);
-  if (images(seed) !== images(saved)) return changed("a picture was added or removed");
+  const placedImages = (d: DocxDocument) =>
+    d.paragraphs
+      .map((p) => ({ text: text(p.textOutsideFields), images: imagesOf(p) }))
+      .filter((x) => x.text !== "" || x.images.length > 0);
+  if (JSON.stringify(placedImages(seed)) !== JSON.stringify(placedImages(saved)))
+    return changed("a picture outside the checked targets was added, removed or replaced");
   return SAME;
 }
 
@@ -348,6 +399,13 @@ export function docxSeedDiff(
 const isTitle = (s: PptxShape) => s.placeholder === "title" || s.placeholder === "ctrTitle";
 const isBody = (s: PptxShape) =>
   s.kind === "text" && (s.placeholder === "body" || s.placeholder === "obj");
+/**
+ * Normalized placeholder role class (#1197 B1): LibreOffice's PPTX exporter writes `ctrTitle`
+ * as `title` and typeless content placeholders (`obj`) as `body`. Comparing role classes avoids
+ * false refusals on PowerPoint-written seeds re-saved by Impress while still catching a swap
+ * between title and body.
+ */
+const shapeRole = (s: PptxShape) => (isTitle(s) ? "title" : isBody(s) ? "body" : "other");
 
 /** Slide numbers (0-based) a selector names, against a deck of `n` slides. */
 function slidesOf(sel: unknown, n: number): number[] {
@@ -373,36 +431,62 @@ interface SlideRule {
   tables: boolean;
   /** A `pptx.notes` check names this slide's speaker notes. */
   notes: boolean;
+  /** Extensions a `pptx.media` check with an explicit `slides` target permits adding on this slide (#1197). */
+  readonly mediaExts: string[];
 }
 
 /**
- * What a slide holds outside the shapes the checks name: its text, tables, pictures (counted
- * on every slide: #1191 round 2, B1.1), other shapes and, unless a check names them, its
- * speaker notes (B1.2). Media is compared apart (`mediaOf`).
+ * What a slide holds outside the shapes the checks name: its text (with placeholder role),
+ * tables, pictures (by content SHA-256 hash on every slide: #1191 B1.1, #1197), other shapes
+ * and, unless a check names them, its speaker notes (B1.2). Media is compared apart.
  */
 function slidePrint(slide: PptxSlide, rule: SlideRule | undefined): string {
   const left = (s: PptxShape) => rule?.text.some((f) => f(s)) ?? false;
   const texts = slide.shapes
     .filter((s) => s.kind === "text" && s.text.trim() !== "" && !left(s))
-    .map((s) => norm(s.text))
+    .map((s) => `${shapeRole(s)}\u0000${norm(s.text)}`)
     .sort();
   const tables = slide.shapes
     .filter((s) => s.kind === "table" && !(rule?.tables ?? false))
     .map((s) => JSON.stringify((s.table ?? []).map((r) => r.map(norm))))
     .sort();
+  const pictures = slide.shapes
+    .filter((s) => s.kind === "picture")
+    .map((s) => s.imageSha256 ?? "")
+    .sort();
   const count = (k: PptxShape["kind"]) => slide.shapes.filter((s) => s.kind === k).length;
   return JSON.stringify({
     texts,
     tables,
-    pictures: count("picture"),
+    pictures,
     other: count("other"),
-    notes: rule?.notes ? null : norm(slide.notes ?? ""),
+    notes: rule?.notes ? null : (slide.notes ?? ""),
   });
 }
 
-/** A slide's media: media shapes and media relationships. */
-const mediaOf = (slide: PptxSlide) =>
-  slide.shapes.filter((s) => s.kind === "media").length + slide.media.length;
+const mediaShapeCount = (slide: PptxSlide) => slide.shapes.filter((s) => s.kind === "media").length;
+
+/**
+ * Compare one slide's media parts against the seed's (#1197): every seed media digest must
+ * remain present (never removed or replaced); returns the newly added media parts, or `null`
+ * if any seed media was removed or replaced.
+ */
+function addedSlideMedia(
+  before: PptxSlide,
+  after: PptxSlide,
+): readonly { readonly target: string; readonly sha256: string }[] | null {
+  if (mediaShapeCount(after) < mediaShapeCount(before)) return null;
+  const remaining = new Map<string, number>();
+  for (const m of before.mediaParts) remaining.set(m.sha256, (remaining.get(m.sha256) ?? 0) + 1);
+  const added: { target: string; sha256: string }[] = [];
+  for (const m of after.mediaParts) {
+    const left = remaining.get(m.sha256) ?? 0;
+    if (left > 0) remaining.set(m.sha256, left - 1);
+    else added.push(m);
+  }
+  for (const left of remaining.values()) if (left > 0) return null;
+  return added;
+}
 
 export function pptxSeedDiff(
   seed: PptxDocument,
@@ -415,7 +499,7 @@ export function pptxSeedDiff(
     return changed("slides were added or removed beyond what the instruction names");
   const rules = new Map<number, SlideRule>();
   const rule = (i: number) => {
-    const r = rules.get(i) ?? { text: [], tables: false, notes: false };
+    const r = rules.get(i) ?? { text: [], tables: false, notes: false, mediaExts: [] };
     rules.set(i, r);
     return r;
   };
@@ -431,9 +515,19 @@ export function pptxSeedDiff(
   }
   for (const c of of(checks, "pptx.notes"))
     for (const i of slidesOf(c.slides, n)) rule(i).notes = true;
-  // The instruction adds audio or video to a slide it does not name: media may be added (on any
-  // slide), never removed. Without a media check, media is compared as it is.
-  const mediaNamed = of(checks, "pptx.media").length > 0;
+  // Media (#1197): a `pptx.media` check with `slides` restricts additions to those slides; one
+  // without `slides` permits adding matching-extension media on at most one slide per check.
+  // Existing seed media is never removed or replaced.
+  const unnamedMediaExts: string[] = [];
+  for (const c of of(checks, "pptx.media")) {
+    const ext = String(c.extension).toLowerCase();
+    if (c.slides !== undefined) {
+      for (const i of slidesOf(c.slides, n)) rule(i).mediaExts.push(ext);
+    } else {
+      unnamedMediaExts.push(ext);
+    }
+  }
+  let unnamedAddedSlides = 0;
   for (let i = 0; i < n; i++) {
     const r = rules.get(i);
     const before = seed.slides[i] as PptxSlide;
@@ -442,12 +536,32 @@ export function pptxSeedDiff(
       return changed(
         "a slide's text, tables, pictures or notes outside the checked targets differ from the sealed seed",
       );
-    const m0 = mediaOf(before);
-    const m1 = mediaOf(after);
-    if (mediaNamed ? m1 < m0 : m1 !== m0)
+    const addedMedia = addedSlideMedia(before, after);
+    if (addedMedia === null)
       return changed(
         "a slide's media differs from the sealed seed beyond what the instruction adds",
       );
+    const shapeGained = mediaShapeCount(after) > mediaShapeCount(before);
+    if (addedMedia.length === 0 && !shapeGained) continue;
+    const targetExts = r?.mediaExts ?? [];
+    if (targetExts.length > 0) {
+      if (!addedMedia.every((m) => targetExts.some((e) => m.target.toLowerCase().endsWith(e))))
+        return changed(
+          "a slide's media differs from the sealed seed beyond what the instruction adds",
+        );
+      continue;
+    }
+    if (unnamedMediaExts.length === 0)
+      return changed(
+        "a slide's media differs from the sealed seed beyond what the instruction adds",
+      );
+    if (!addedMedia.every((m) => unnamedMediaExts.some((e) => m.target.toLowerCase().endsWith(e))))
+      return changed(
+        "a slide's media differs from the sealed seed beyond what the instruction adds",
+      );
+    unnamedAddedSlides++;
   }
+  if (unnamedAddedSlides > unnamedMediaExts.length)
+    return unknown("media was added on more slides than the instruction names");
   return SAME;
 }
