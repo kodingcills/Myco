@@ -16,7 +16,6 @@ websocket-client>=1.8.0
 pytz~=2024.1
 torch~=2.5.0
 opencv-python-headless~=4.8.1.78
-psutil~=5.9.6
 pandas~=2.2.3
 requests-toolbelt~=1.0.0
 filelock
@@ -40,8 +39,10 @@ playwright
 backoff
 formulas
 pydrive
-fastdtw
-odfpy
+# fastdtw and odfpy have no wheel for this platform: requirements-runner-sdist.in. Their
+# dependencies (numpy, defusedxml) and the build backend they need (setuptools) are here.
+defusedxml
+setuptools
 beautifulsoup4
 PyYaml
 mutagen

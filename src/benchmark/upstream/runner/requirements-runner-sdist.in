@@ -1,0 +1,10 @@
+# The runner's two imports with no wheel for linux aarch64 (#1187), installed from their
+# hash-pinned source archives after requirements-runner.txt, without build isolation (the venv's
+# pinned setuptools and numpy) and without a compiler: fastdtw then installs its pure-Python
+# fallback (its setup.py), odfpy is pure Python.
+# Compiled to requirements-runner-sdist.txt:
+#   uv pip compile --generate-hashes --no-deps --python-version 3.12 \
+#     --python-platform aarch64-unknown-linux-gnu --no-annotate --no-header \
+#     -o requirements-runner-sdist.txt requirements-runner-sdist.in
+fastdtw
+odfpy

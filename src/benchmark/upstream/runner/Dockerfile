@@ -57,11 +57,15 @@ RUN arch="$(dpkg --print-architecture)" && test "$arch" = arm64 \
   && npm cache clean --force
 
 # The runner's Python imports, every byte pinned.
-COPY src/benchmark/upstream/runner/requirements-runner.txt /tmp/requirements-runner.txt
+# Wheels first; then the two source-only imports (requirements-runner-sdist.in), built with the
+# venv's own pinned setuptools and no compiler in the image.
+COPY src/benchmark/upstream/runner/requirements-runner.txt src/benchmark/upstream/runner/requirements-runner-sdist.txt /tmp/
 RUN python3 -m venv /opt/r1-venv \
   && /opt/r1-venv/bin/pip install --no-cache-dir --require-hashes --only-binary :all: --no-deps \
      -r /tmp/requirements-runner.txt \
-  && rm /tmp/requirements-runner.txt
+  && /opt/r1-venv/bin/pip install --no-cache-dir --require-hashes --no-binary :all: --no-deps \
+     --no-build-isolation -r /tmp/requirements-runner-sdist.txt \
+  && rm /tmp/requirements-runner*.txt
 
 # OSWorld at the pin, with both documented patches (the launcher refuses any other commit and the
 # grader any other patched digest).
