@@ -13,11 +13,13 @@
  * `OoxmlError` (a code only).
  */
 import {
+  childElements,
   descendants,
   kid,
   kids,
   nsAttr,
   OoxmlError,
+  type OoxmlPackage,
   ooxmlFail,
   openPackage,
   ownText,
@@ -33,6 +35,10 @@ const MAIN_TYPES: ReadonlySet<string> = new Set([
 ]);
 const WORKSHEET_REL = `${REL_NS}/worksheet`;
 const SHARED_REL = `${REL_NS}/sharedStrings`;
+const DRAWING_REL = `${REL_NS}/drawing`;
+const XDR_NS = "http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing";
+const A_NS = "http://schemas.openxmlformats.org/drawingml/2006/main";
+const DRAWING_CONTENT_TYPE = "application/vnd.openxmlformats-officedocument.drawing+xml";
 /** More cells than this in one workbook is refused (a decompression-bomb guard for the model). */
 const MAX_CELLS = 1_000_000;
 
@@ -63,6 +69,10 @@ export interface SheetStructure {
   readonly name: string;
   /** Cells with a value, by A1 ref; undefined for a sheet that is not a worksheet (a chart sheet). */
   readonly cells: ReadonlyMap<string, StructureCell> | undefined;
+  /** Drawing anchor/object count across the sheet's drawing parts (#1199 collateral diff). */
+  readonly drawings: number;
+  /** Picture (`xdr:pic` / `a:blip`) count across the sheet's drawing parts (#1199 picture diff). */
+  readonly pictures: number;
 }
 
 /** All text of a string item: its runs' `t` elements, phonetic runs (`rPh`) excluded. */
@@ -120,6 +130,46 @@ function sheetCells(root: XmlElement, shared: readonly string[]): Map<string, St
   return out;
 }
 
+/** Count drawing objects and pictures attached to a worksheet via its drawing relationships (#1199). */
+function sheetDrawings(
+  pkg: OoxmlPackage,
+  sheetTarget: string,
+  sheetRoot: XmlElement,
+): { drawings: number; pictures: number } {
+  const sheetRels = pkg.rels(sheetTarget);
+  const targets = new Set<string>();
+  for (const dr of kids(sheetRoot, "drawing", S_NS)) {
+    const id = nsAttr(dr, REL_NS, "id");
+    const rel = id === undefined ? undefined : sheetRels.get(id);
+    if (!rel || rel.external || rel.type !== DRAWING_REL) ooxmlFail("XLSX_DRAWING");
+    targets.add(rel.target);
+  }
+  for (const rel of sheetRels.values()) {
+    if (rel.type !== DRAWING_REL) continue;
+    if (rel.external) ooxmlFail("OOXML_EXTERNAL_LINK");
+    targets.add(rel.target);
+  }
+  let drawings = 0;
+  let pictures = 0;
+  for (const target of targets) {
+    if (pkg.overrideType(target) !== DRAWING_CONTENT_TYPE) ooxmlFail("OOXML_CONTENT_TYPE");
+    const root = requirePart(pkg, target, XDR_NS, "wsDr");
+    // Validate the drawing's own relationships so an external link inside drawingN.xml.rels is refused.
+    for (const r of pkg.rels(target).values()) {
+      if (r.external) ooxmlFail("OOXML_EXTERNAL_LINK");
+    }
+    const anchors = childElements(root);
+    drawings += anchors.length;
+    for (const anchor of anchors) {
+      const desc = descendants(anchor);
+      const pics = desc.filter((d) => d.ns === XDR_NS && d.local === "pic").length;
+      if (pics > 0) pictures += pics;
+      else if (desc.some((d) => d.ns === A_NS && d.local === "blip")) pictures += 1;
+    }
+  }
+  return { drawings, pictures };
+}
+
 /** Read a workbook's sheets and their stored cells. Throws `OoxmlError` on anything else. */
 export function readXlsxStructure(bytes: Uint8Array): SheetStructure[] {
   const pkg = openPackage(bytes, MAIN_TYPES);
@@ -140,11 +190,13 @@ export function readXlsxStructure(bytes: Uint8Array): SheetStructure[] {
     const id = nsAttr(s, REL_NS, "id");
     const rel = id === undefined ? undefined : rels.get(id);
     if (name === undefined || !rel || rel.external) ooxmlFail("XLSX_NOT_WORKBOOK");
-    if (rel.type !== WORKSHEET_REL) return { name, cells: undefined };
-    const cells = sheetCells(requirePart(pkg, rel.target, S_NS, "worksheet"), shared);
+    if (rel.type !== WORKSHEET_REL) return { name, cells: undefined, drawings: 0, pictures: 0 };
+    const ws = requirePart(pkg, rel.target, S_NS, "worksheet");
+    const cells = sheetCells(ws, shared);
     total += cells.size;
     if (total > MAX_CELLS) ooxmlFail("XLSX_TOO_MANY_CELLS");
-    return { name, cells };
+    const { drawings, pictures } = sheetDrawings(pkg, rel.target, ws);
+    return { name, cells, drawings, pictures };
   });
 }
 

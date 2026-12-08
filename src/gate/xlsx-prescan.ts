@@ -96,6 +96,18 @@ export const LO_ROOTS: Readonly<
   },
 };
 
+/**
+ * LibreOffice 7.3 (Ubuntu 22.04 R1 fleet image) writes the same worksheet root declarations as
+ * LibreOffice 24.2 without `xmlns:xr2` (which LibreOffice added later). Same exact order.
+ */
+const LO_WORKSHEET_XMLNS_73: readonly [string, string][] = [
+  ["xmlns", MAIN],
+  ["xmlns:r", REL],
+  ["xmlns:xdr", "http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing"],
+  ["xmlns:x14", "http://schemas.microsoft.com/office/spreadsheetml/2009/9/main"],
+  ["xmlns:mc", "http://schemas.openxmlformats.org/markup-compatibility/2006"],
+];
+
 /** The one namespace declaration LibreOffice writes below a root: on <ext> in an <extLst>. */
 const EXT_XMLNS: readonly [string, string] = ["xmlns:loext", "http://schemas.libreoffice.org/"];
 
@@ -120,8 +132,13 @@ const STRUCTURAL: ReadonlySet<string> = new Set([
 /** Elements LibreOffice never writes self-closing (an empty value or text). */
 const NEVER_EMPTY: ReadonlySet<string> = new Set(["v", "t"]);
 
-/** Prefixed attributes allowed outside an <extLst>, by element. */
-const PREFIXED_ATTRS: Readonly<Record<string, string>> = { "r:id": "sheet", "xml:space": "t" };
+/** Prefixed attributes allowed outside an <extLst>, by [part kind, element]. */
+function isAllowedPrefixedAttr(kind: ContentPartKind, name: string, attr: string): boolean {
+  if (attr === "xml:space" && name === "t") return true;
+  if (attr === "r:id" && kind === "workbook" && name === "sheet") return true;
+  if (attr === "r:id" && kind === "worksheet" && name === "drawing") return true;
+  return false;
+}
 
 const DECLS = [
   '<?xml version="1.0" encoding="UTF-8"?>',
@@ -210,11 +227,15 @@ function checkElementNamespaces(
     const spec = LO_ROOTS[kind];
     if (name !== spec.root) refuse("XLSX_PRESCAN_NAMESPACE");
     const decls = attrs.filter(([n]) => n === "xmlns" || n.startsWith("xmlns:"));
-    if (decls.length !== spec.xmlns.length) refuse("XLSX_PRESCAN_NAMESPACE");
-    decls.forEach(([n, v], k) => {
-      const [en, ev] = spec.xmlns[k] as [string, string];
-      if (n !== en || v !== ev) refuse("XLSX_PRESCAN_NAMESPACE");
-    });
+    const matchesXmlns = (want: readonly [string, string][]) =>
+      decls.length === want.length &&
+      decls.every(([n, v], k) => {
+        const [en, ev] = want[k] as [string, string];
+        return n === en && v === ev;
+      });
+    const rootOk =
+      matchesXmlns(spec.xmlns) || (kind === "worksheet" && matchesXmlns(LO_WORKSHEET_XMLNS_73));
+    if (!rootOk) refuse("XLSX_PRESCAN_NAMESPACE");
     for (const [n] of attrs)
       if (n.includes(":") && !n.startsWith("xmlns:")) refuse("XLSX_PRESCAN_NAMESPACE");
     return false;
@@ -230,7 +251,7 @@ function checkElementNamespaces(
         n === EXT_XMLNS[0] &&
         v === EXT_XMLNS[1];
       if (!allowed) refuse("XLSX_PRESCAN_NAMESPACE");
-    } else if (n.includes(":") && !inExt && PREFIXED_ATTRS[n] !== name) {
+    } else if (n.includes(":") && !inExt && !isAllowedPrefixedAttr(kind, name, n)) {
       refuse("XLSX_PRESCAN_NAMESPACE");
     }
   }
