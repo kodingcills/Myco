@@ -683,40 +683,86 @@ describe("macOS setpgid EPERM race (#1182, #929 item 4)", () => {
   function withSetpgidSeam(
     dir: string,
     env: Env,
-    mode: "eperm-already-leader" | "eperm-wrong-pgrp" | "eacces-already-leader",
+    mode:
+      | "eperm-already-leader"
+      | "eperm-wrong-pgrp"
+      | "eacces-already-leader"
+      | "eperm-delayed-parent",
   ) {
     const pyseam = join(dir, "pyseam");
     const hit = join(dir, "seam-hit");
+    const exitAt = join(dir, "seam-exit-at");
     mkdirSync(pyseam, { recursive: true });
+    // "eperm-wrong-pgrp": the parent setpgid(pid, pid) never happens, so the child never
+    // leads its group. "eperm-delayed-parent": the parent call is held until the child has
+    // raised EPERM while not yet leader, then lands. The hit file records the child's
+    // "<pid> <leader at raise: 0|1> <monotonic at raise>"; os._exit (called only by the
+    // child, with 127) records its monotonic time in the exit-at file.
     writeFileSync(
       join(pyseam, "sitecustomize.py"),
-      `import errno, os
+      `import errno, os, time
 _orig_setpgid = os.setpgid
+_orig_exit = os._exit
 _mode = ${JSON.stringify(mode)}
 _hit = ${JSON.stringify(hit)}
+_exit_at = ${JSON.stringify(exitAt)}
+def _record():
+    leader = 1 if os.getpgrp() == os.getpid() else 0
+    with open(_hit, "w") as f:
+        f.write(f"{os.getpid()} {leader} {time.monotonic()}\\n")
 def _wrapped_setpgid(pid, pgid):
     if pid != 0:
         if _mode == "eperm-wrong-pgrp":
             return
+        if _mode == "eperm-delayed-parent":
+            end = time.monotonic() + 5
+            while not os.path.exists(_hit) and time.monotonic() < end:
+                time.sleep(0.001)
         return _orig_setpgid(pid, pgid)
-    with open(_hit, "w") as f:
-        f.write("hit\\n")
     if _mode == "eperm-already-leader":
         _orig_setpgid(0, 0)
+        _record()
         raise PermissionError(errno.EPERM, os.strerror(errno.EPERM))
-    if _mode == "eperm-wrong-pgrp":
+    if _mode in ("eperm-wrong-pgrp", "eperm-delayed-parent"):
         assert os.getpgrp() != os.getpid()
+        _record()
         raise PermissionError(errno.EPERM, os.strerror(errno.EPERM))
     if _mode == "eacces-already-leader":
         _orig_setpgid(0, 0)
+        _record()
         raise OSError(errno.EACCES, os.strerror(errno.EACCES))
     return _orig_setpgid(pid, pgid)
+def _wrapped_exit(code):
+    with open(_exit_at, "w") as f:
+        f.write(f"{time.monotonic()}\\n")
+    _orig_exit(code)
 os.setpgid = _wrapped_setpgid
+os._exit = _wrapped_exit
 `,
     );
     const prev = process.env.PYTHONPATH ? `${delimiter}${process.env.PYTHONPATH}` : "";
-    return { hit, env: { ...env, PYTHONPATH: `${pyseam}${prev}` } };
+    /** The child's record from the hit file. */
+    const record = () => {
+      const [pid, leader, at] = readFileSync(hit, "utf8").trim().split(/\s+/);
+      return { pid: Number(pid), leader: leader === "1", at: Number(at) };
+    };
+    return { hit, exitAt, record, env: { ...env, PYTHONPATH: `${pyseam}${prev}` } };
   }
+
+  /** The child's EPERM handling in scripts/vm-session.sh, as the mutants below edit it. */
+  const WAIT_LOOP = [
+    "                deadline = time.monotonic() + 0.2",
+    "                while os.getpgrp() != os.getpid():",
+    "                    if time.monotonic() >= deadline:",
+    "                        raise",
+    "                    time.sleep(0.001)",
+  ].join("\n");
+  const EXCEPT_BLOCK = [
+    "            except OSError as error:",
+    "                if error.errno != errno.EPERM:",
+    "                    raise",
+    WAIT_LOOP,
+  ].join("\n");
 
   /** Build a mutated copy of scripts/vm-session.sh alongside a symlinked vm-lock.sh. */
   function mutatedWrapper(dir: string, from: string, to: string): string {
@@ -775,8 +821,8 @@ os.setpgid = _wrapped_setpgid
     const { dir, env } = fixture();
     const mwrapper = mutatedWrapper(
       dir,
-      "if not (error.errno == errno.EPERM and os.getpgrp() == os.getpid()):",
-      "if error.errno != errno.EPERM:",
+      "                while os.getpgrp() != os.getpid():",
+      "                while False:",
     );
     const seam = withSetpgidSeam(dir, env, "eperm-wrong-pgrp");
     const result = runSync([mwrapper, "--", "echo", "SHOULD-NOT-RUN"], seam.env);
@@ -789,12 +835,114 @@ os.setpgid = _wrapped_setpgid
     const { dir, env } = fixture();
     const mwrapper = mutatedWrapper(
       dir,
-      "            except OSError as error:\n                if not (error.errno == errno.EPERM and os.getpgrp() == os.getpid()):\n                    raise",
+      EXCEPT_BLOCK,
       "            except OSError:\n                pass",
     );
     const seam = withSetpgidSeam(dir, env, "eacces-already-leader");
     const result = runSync([mwrapper, "--", "echo", "SHOULD-NOT-RUN"], seam.env);
     expect(existsSync(seam.hit)).toBe(true);
+    expect(result.status).toBe(0);
+    expect(result.stdout).toContain("SHOULD-NOT-RUN");
+  });
+
+  it("delayed parent: EPERM while not yet leader, then the parent setpgid lands within the wait, runs the command in its own group", () => {
+    const { dir, lock, env } = fixture();
+    const seam = withSetpgidSeam(dir, env, "eperm-delayed-parent");
+    const result = runSync(
+      [WRAPPER, "--", "bash", "-c", 'ps -o pid=,pgid=,ppid= -p "$$"'],
+      seam.env,
+    );
+    expect(existsSync(seam.hit)).toBe(true);
+    expect(seam.record().leader).toBe(false);
+    expect(result.status, result.stderr).toBe(0);
+    const [cmdPid, cmdPgrp, wrapperPid] = result.stdout.trim().split(/\s+/).map(Number);
+    expect(cmdPid).toBe(seam.record().pid);
+    expect(cmdPgrp).toBe(cmdPid);
+    expect(cmdPgrp).not.toBe(wrapperPid);
+    expect(existsSync(seam.exitAt)).toBe(false);
+    expect(readFileSync(lock, "utf8")).toBe("");
+    expect(lockIsFree(lock)).toBe(true);
+  });
+
+  it("never leader: EPERM and the child does not lead its group within the 200 ms wait, fails closed with 127", () => {
+    const { dir, lock, env } = fixture();
+    const seam = withSetpgidSeam(dir, env, "eperm-wrong-pgrp");
+    const result = runSync([WRAPPER, "--", "echo", "SHOULD-NOT-RUN"], seam.env);
+    expect(existsSync(seam.hit)).toBe(true);
+    expect(seam.record().leader).toBe(false);
+    expect(result.status, result.stderr).toBe(127);
+    expect(result.stdout).not.toContain("SHOULD-NOT-RUN");
+    expect(result.stderr).toContain("cannot run echo: Operation not permitted");
+    // The child waited out the window, and the window is bounded.
+    const waited = Number(readFileSync(seam.exitAt, "utf8").trim()) - seam.record().at;
+    expect(waited).toBeGreaterThanOrEqual(0.19);
+    expect(waited).toBeLessThan(3);
+    expect(readFileSync(lock, "utf8")).toBe("");
+    expect(lockIsFree(lock)).toBe(true);
+  });
+
+  it("mutant (no wait: re-raise immediately when not leader) is killed by the delayed-parent case", () => {
+    const { dir, env } = fixture();
+    const mwrapper = mutatedWrapper(
+      dir,
+      WAIT_LOOP,
+      "                if os.getpgrp() != os.getpid():\n                    raise",
+    );
+    const seam = withSetpgidSeam(dir, env, "eperm-delayed-parent");
+    const result = runSync([mwrapper, "--", "echo", "SHOULD-NOT-RUN"], seam.env);
+    expect(seam.record().leader).toBe(false);
+    expect(result.status).toBe(127);
+    expect(result.stdout).not.toContain("SHOULD-NOT-RUN");
+    expect(result.stderr).toContain("cannot run echo: Operation not permitted");
+  });
+
+  it("mutant (unbounded wait) is killed by the never-leader case", { timeout: 20_000 }, () => {
+    const { dir, env } = fixture();
+    const mwrapper = mutatedWrapper(
+      dir,
+      WAIT_LOOP,
+      [
+        "                while os.getpgrp() != os.getpid():",
+        "                    time.sleep(0.001)",
+      ].join("\n"),
+    );
+    const seam = withSetpgidSeam(dir, env, "eperm-wrong-pgrp");
+    // stdio ignored: the hung child would otherwise hold the pipes open past the timeout.
+    const result = spawnSync("bash", [mwrapper, "--", "echo", "SHOULD-NOT-RUN"], {
+      stdio: "ignore",
+      timeout: 3_000,
+      killSignal: "SIGKILL",
+      env: seam.env,
+      cwd: REPO,
+    });
+    let child = 0;
+    try {
+      expect(existsSync(seam.hit)).toBe(true);
+      child = seam.record().pid;
+      expect((result.error as NodeJS.ErrnoException | undefined)?.code).toBe("ETIMEDOUT");
+      expect(result.signal).toBe("SIGKILL");
+      expect(existsSync(seam.exitAt)).toBe(false);
+    } finally {
+      if (child > 1) {
+        try {
+          process.kill(child, "SIGKILL");
+        } catch {
+          // already gone
+        }
+      }
+    }
+  });
+
+  it("mutant (proceed after timeout without being leader) is killed by the never-leader case", () => {
+    const { dir, env } = fixture();
+    const mwrapper = mutatedWrapper(
+      dir,
+      "                    if time.monotonic() >= deadline:\n                        raise",
+      "                    if time.monotonic() >= deadline:\n                        break",
+    );
+    const seam = withSetpgidSeam(dir, env, "eperm-wrong-pgrp");
+    const result = runSync([mwrapper, "--", "echo", "SHOULD-NOT-RUN"], seam.env);
+    expect(seam.record().leader).toBe(false);
     expect(result.status).toBe(0);
     expect(result.stdout).toContain("SHOULD-NOT-RUN");
   });

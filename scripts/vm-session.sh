@@ -254,16 +254,22 @@ if pid == 0:
     try:
         if not shared:
             # Its own process group, so the whole command can be signalled.
-            # On macOS (XNU), if the parent setpgid(pid, pid) wins the race,
-            # the child setpgid(0, 0) can raise EPERM even though the child
-            # already leads its own group. Tolerate EPERM only when
-            # getpgrp() == getpid(); any other error or wrong group still fails
-            # closed with 127.
+            # The parent calls setpgid(pid, pid) as well, and on macOS (XNU)
+            # the two calls race: this one can raise EPERM after the parent
+            # call has landed (the child already leads its group) or before
+            # it has (the child leads it a moment later). On EPERM, wait up to
+            # 200 ms for getpgrp() == getpid(). A timeout, any other errno or
+            # an error from getpgrp() still fails closed with 127.
             try:
                 os.setpgid(0, 0)
             except OSError as error:
-                if not (error.errno == errno.EPERM and os.getpgrp() == os.getpid()):
+                if error.errno != errno.EPERM:
                     raise
+                deadline = time.monotonic() + 0.2
+                while os.getpgrp() != os.getpid():
+                    if time.monotonic() >= deadline:
+                        raise
+                    time.sleep(0.001)
         # Python ignores SIGPIPE and SIGXFSZ; an ignored disposition survives
         # exec, so restore those and everything this process touched, except
         # what was ignored at entry.
