@@ -14,13 +14,14 @@ const DIR = join(ROOT, "src/benchmark/upstream/runner");
 const WRAPPER = join(ROOT, "scripts/r1-runner-docker.sh");
 const IMAGE = `127.0.0.1:55097/myco-r1-runner@sha256:${"a".repeat(64)}`;
 
-function wrapper(args: string[]) {
+function wrapper(args: string[], extraEnv: Record<string, string> = {}) {
   return spawnSync("bash", [WRAPPER, ...args], {
     encoding: "utf8",
     env: {
       PATH: process.env.PATH ?? "/usr/bin:/bin",
       MYCO_R1_DOCKER_DRY_RUN: "1",
       MYCO_R1_DOCKER_SOCKET_GID: "991",
+      ...extraEnv,
     },
   });
 }
@@ -117,7 +118,30 @@ describe("#1187: scripts/r1-runner-docker.sh", () => {
     );
     expect(wrapper([IMAGE, "runs", "/c", "host"]).stderr).toContain("PATH_NOT_ABSOLUTE");
     expect(wrapper([IMAGE, "/runs/../etc", "/c", "host"]).stderr).toContain("PATH_NOT_PLAIN");
+    expect(wrapper([IMAGE, "/runs:bad", "/c", "host"]).stderr).toContain("PATH_NOT_PLAIN");
     expect(wrapper([IMAGE, "/r", "/c", "bash"]).status).toBe(2);
     expect(wrapper([IMAGE, "/r", "/c"]).status).toBe(2);
+  });
+
+  it("#1193: passes --name when MYCO_R1_RUNNER_CONTAINER_NAME is set and refuses invalid names", () => {
+    const r = wrapper([IMAGE, "/runs/r1", "/var/lib/myco/claude-config", "host"], {
+      MYCO_R1_RUNNER_CONTAINER_NAME: "myco-r1-runner-p-task1",
+    });
+    expect(r.status).toBe(0);
+    const lines = r.stdout.trim().split("\n");
+    expect(lines.slice(0, 6)).toEqual([
+      "docker",
+      "run",
+      "--rm",
+      "--init",
+      "--name",
+      "myco-r1-runner-p-task1",
+    ]);
+    expect(lines).not.toContain("--privileged");
+    const bad = wrapper([IMAGE, "/runs/r1", "/var/lib/myco/claude-config", "host"], {
+      MYCO_R1_RUNNER_CONTAINER_NAME: "-bad/name",
+    });
+    expect(bad.status).toBe(2);
+    expect(bad.stderr).toContain("CONTAINER_NAME_INVALID");
   });
 });
