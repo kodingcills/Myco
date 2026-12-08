@@ -16,6 +16,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, relative, resolve, sep } from "node:path";
+import ts from "typescript";
 import { describe, expect, it } from "vitest";
 import { buildRegistry } from "../../src/gate/gate.ts";
 import { builtinTasks } from "../../src/gate/tasks.ts";
@@ -1068,11 +1069,12 @@ describe("#1191: the setup-path reader reads only the allowed setup fields; the 
     return stripJs(source.slice(start, end < 0 ? undefined : end + 2));
   };
 
-  /** Problems in a setup reader's source: each names the field or call that breaks the rule. */
-  const setupReaderProblems = (source: string): string[] => {
+  /**
+   * Legacy regex scanner from #1191/#1195 (kept in union with the AST scanner below so #1197 B5
+   * can never lose any pattern the regex scanner caught).
+   */
+  const legacyRegexProblems = (body: string): string[] => {
     const out: string[] = [];
-    const body = readerBody(source);
-    if (body === "") return ["no setupFields reader"];
     const strings = body.replace(/"(?:[^"\\]|\\.)*"/g, '""');
     for (const m of strings.matchAll(/\.\s*([A-Za-z_$][\w$]*)/g)) {
       const name = m[1] as string;
@@ -1080,8 +1082,6 @@ describe("#1191: the setup-path reader reads only the allowed setup fields; the 
     }
     for (const m of body.matchAll(/\[\s*["'`]([^"'`]+)["'`]\s*\]/g))
       if (!ALLOWED_FIELDS.has(m[1] as string)) out.push(`reads field ${m[1]}`);
-    // Round 2: any bracket access that is not a number or one allowed literal is a computed
-    // field: a variable, an inline concatenation (`task["eval" + "uator"]`), a template key.
     for (const m of body.matchAll(/\[([^[\]]*)\]/g)) {
       const inner = (m[1] as string).trim();
       if (inner === "" || /^\d+$/.test(inner)) continue;
@@ -1097,9 +1097,6 @@ describe("#1191: the setup-path reader reads only the allowed setup fields; the 
       )
     )
       out.push("reads every field");
-    // Task data may reach only the reader's own helpers (isObj, guestPath, Array.isArray).
-    // (Its own result lists may take what it read; its declaration is not a call.)
-    // Round 3: task data in ANY argument position, an alias of it, and code built at run time.
     const calls = body.replace(/export function setupFields\(/, "");
     for (const m of calls.matchAll(/([\w$.]+)\(([^()]*)\)/g))
       if (
@@ -1112,20 +1109,222 @@ describe("#1191: the setup-path reader reads only the allowed setup fields; the 
       out.push("aliases task data");
     if (/\bnew\s+Function\b|\bFunction\s*\(|\beval\s*\(/.test(body))
       out.push("builds code at run time");
+    return out;
+  };
+
+  /**
+   * Problems in a setup reader's source (#1191, #1197 B5): union of the legacy regex check and
+   * a TypeScript compiler AST walk so neither expression wrappers (`leak(0, (task))`,
+   * `const q = true && task`, tagged templates, spaced calls, member aliases) nor array/object
+   * literal wrappers (`[task].every(leak)`, `[task][0]`, `({ every: leak, config: task }).every()`)
+   * can bypass the check.
+   */
+  const TASK_VARS = new Set(["task", "step", "params", "file", "command"]);
+  const LOCAL_VARS = new Set(["downloads", "opened", "launched"]);
+  const ALLOWED_TASK_CALLS = new Set(["isObj", "Array.isArray"]);
+  const ALLOWED_RESULT_CALLS = new Set([
+    "isObj",
+    "guestPath",
+    "Array.isArray",
+    "downloads.push",
+    "opened.push",
+    "launched.push",
+  ]);
+  const ALL_FIELD_OBJECTS = new Set(["Object", "Reflect", "JSON"]);
+
+  const referencesTaskVar = (node: ts.Node): boolean => {
+    let found = false;
+    const scan = (n: ts.Node) => {
+      if (found) return;
+      if (ts.isIdentifier(n) && TASK_VARS.has(n.text)) {
+        const p = n.parent;
+        if (
+          !(ts.isPropertyAccessExpression(p) && p.name === n) &&
+          !(ts.isPropertyAssignment(p) && p.name === n)
+        ) {
+          found = true;
+          return;
+        }
+      }
+      ts.forEachChild(n, scan);
+    };
+    scan(node);
+    return found;
+  };
+
+  const setupReaderProblems = (source: string): string[] => {
+    const out = new Set<string>();
+    const body = readerBody(source);
+    if (body === "") return ["no setupFields reader"];
+    for (const p of legacyRegexProblems(body)) out.add(p);
+    const sf = ts.createSourceFile("setup.ts", source, ts.ScriptTarget.Latest, true);
+    let fn: ts.FunctionDeclaration | undefined;
+    for (const stmt of sf.statements) {
+      if (ts.isFunctionDeclaration(stmt) && stmt.name?.text === "setupFields") {
+        fn = stmt;
+        break;
+      }
+    }
+    if (!fn?.body) return ["no setupFields reader"];
+    for (const param of fn.parameters) {
+      if (ts.isObjectBindingPattern(param.name) || ts.isArrayBindingPattern(param.name))
+        out.add("reads by destructuring");
+    }
+    const visit = (node: ts.Node) => {
+      if (ts.isObjectBindingPattern(node) || ts.isArrayBindingPattern(node)) {
+        out.add("reads by destructuring");
+      } else if (ts.isForInStatement(node)) {
+        out.add("reads every field");
+      } else if (ts.isSpreadElement(node) || ts.isSpreadAssignment(node)) {
+        out.add("reads every field");
+      } else if (ts.isPropertyAccessExpression(node)) {
+        const obj = node.expression.getText(sf);
+        const prop = node.name.text;
+        if (ALL_FIELD_OBJECTS.has(obj)) out.add("reads every field");
+        else if (!ALLOWED_FIELDS.has(prop) && !JS_MEMBERS.has(prop)) out.add(`reads field ${prop}`);
+      } else if (ts.isElementAccessExpression(node)) {
+        const arg = node.argumentExpression;
+        if (ts.isStringLiteral(arg) || ts.isNoSubstitutionTemplateLiteral(arg)) {
+          if (!ALLOWED_FIELDS.has(arg.text)) out.add(`reads field ${arg.text}`);
+        } else if (!ts.isNumericLiteral(arg)) {
+          out.add("reads a computed field");
+        }
+      } else if (
+        ts.isNewExpression(node) &&
+        ts.isIdentifier(node.expression) &&
+        node.expression.text === "Function"
+      ) {
+        out.add("builds code at run time");
+      } else if (ts.isCallExpression(node)) {
+        const callee = node.expression.getText(sf);
+        if (
+          callee === "Function" ||
+          callee === "eval" ||
+          node.expression.kind === ts.SyntaxKind.ImportKeyword
+        ) {
+          out.add("builds code at run time");
+        } else if (
+          !ALLOWED_RESULT_CALLS.has(callee) &&
+          node.arguments.some((a) => referencesTaskVar(a))
+        ) {
+          out.add(`hands task data to ${callee}`);
+        } else if (
+          ts.isPropertyAccessExpression(node.expression) &&
+          node.expression.name.text === "every" &&
+          !(
+            ts.isIdentifier(node.expression.expression) &&
+            node.expression.expression.text === "command" &&
+            node.arguments.length === 1 &&
+            ts.isArrowFunction(node.arguments[0] as ts.Expression) &&
+            !(node.arguments[0] as ts.ArrowFunction).body.getText(sf).includes("(")
+          ) &&
+          referencesTaskVar(node.expression.expression)
+        ) {
+          out.add(`hands task data to ${callee}`);
+        }
+      } else if (ts.isTaggedTemplateExpression(node) && referencesTaskVar(node.template)) {
+        out.add(`hands task data to ${node.tag.getText(sf)}`);
+      } else if (ts.isVariableDeclaration(node) && node.initializer) {
+        if (
+          ts.isIdentifier(node.name) &&
+          !TASK_VARS.has(node.name.text) &&
+          !LOCAL_VARS.has(node.name.text) &&
+          referencesTaskVar(node.initializer)
+        ) {
+          out.add("aliases task data");
+        }
+      } else if (
+        ts.isForOfStatement(node) &&
+        ts.isVariableDeclarationList(node.initializer) &&
+        referencesTaskVar(node.expression)
+      ) {
+        for (const decl of node.initializer.declarations) {
+          if (ts.isIdentifier(decl.name) && !TASK_VARS.has(decl.name.text))
+            out.add("aliases task data");
+        }
+      } else if (
+        ts.isBinaryExpression(node) &&
+        node.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
+        referencesTaskVar(node.right)
+      ) {
+        out.add("aliases task data");
+      } else if (ts.isIdentifier(node) && node.text === "arguments") {
+        const p = node.parent;
+        if (
+          !(ts.isPropertyAccessExpression(p) && p.name === node) &&
+          !(ts.isPropertyAssignment(p) && p.name === node)
+        )
+          out.add("aliases task data");
+      } else if (ts.isIdentifier(node) && TASK_VARS.has(node.text)) {
+        const p = node.parent;
+        const isDeclOrKey =
+          (ts.isVariableDeclaration(p) && p.name === node) ||
+          (ts.isParameter(p) && p.name === node) ||
+          (ts.isPropertyAccessExpression(p) && p.name === node) ||
+          (ts.isPropertyAssignment(p) && p.name === node);
+        if (!isDeclOrKey) {
+          const isMemberBase = ts.isPropertyAccessExpression(p) && p.expression === node;
+          const isAllowedCallArg =
+            ts.isCallExpression(p) &&
+            p.arguments.includes(node) &&
+            ALLOWED_TASK_CALLS.has(p.expression.getText(sf));
+          const isLaunchedPushArg =
+            node.text === "command" &&
+            ts.isAsExpression(p) &&
+            ts.isCallExpression(p.parent) &&
+            p.parent.expression.getText(sf) === "launched.push";
+          if (!isMemberBase && !isAllowedCallArg && !isLaunchedPushArg) {
+            if (
+              ts.isArrayLiteralExpression(p) ||
+              ts.isObjectLiteralExpression(p) ||
+              ts.isPropertyAssignment(p)
+            ) {
+              out.add("aliases task data");
+            } else {
+              // Walk up to see whether a disallowed call/tagged-template/var-decl/direct cast-member already handled it.
+              let cur: ts.Node = p;
+              let handled = false;
+              while (cur && cur !== fn?.body) {
+                if (ts.isArrayLiteralExpression(cur) || ts.isObjectLiteralExpression(cur)) break;
+                if (
+                  (ts.isCallExpression(cur) &&
+                    !ALLOWED_RESULT_CALLS.has(cur.expression.getText(sf))) ||
+                  ts.isTaggedTemplateExpression(cur) ||
+                  (ts.isVariableDeclaration(cur) &&
+                    ts.isIdentifier(cur.name) &&
+                    !TASK_VARS.has(cur.name.text) &&
+                    !LOCAL_VARS.has(cur.name.text)) ||
+                  ts.isPropertyAccessExpression(cur) ||
+                  ts.isElementAccessExpression(cur) ||
+                  ts.isForInStatement(cur)
+                ) {
+                  handled = true;
+                  break;
+                }
+                cur = cur.parent;
+              }
+              if (!handled) out.add("aliases task data");
+            }
+          }
+        }
+      }
+      ts.forEachChild(node, visit);
+    };
+    visit(fn.body);
     const hit = body.match(FORBIDDEN_FIELD);
-    if (hit) out.push(`names ${hit[0]}`);
+    if (hit) out.add(`names ${hit[0]}`);
     // Outside the reader: a task file is parsed only straight into it.
     const rest = stripJs(source).replace(body, "");
     const parses = [...rest.matchAll(/JSON\.parse\(/g)].length;
     if (!/setupFields\(JSON\.parse\(/.test(rest) || parses !== 2)
-      out.push("parses a task file outside setupFields");
+      out.add("parses a task file outside setupFields");
     // The upstream folder the task files sit in is the one name it may spell.
     const restHit = rest
       .replace(/"evaluation_examples", "examples"/g, "")
       .replace(/import\.meta\.url/g, "")
       .match(FORBIDDEN_FIELD);
-    if (restHit) out.push(`script names ${restHit[0]}`);
-    return out;
+    if (restHit) out.add(`script names ${restHit[0]}`);
+    return [...out];
   };
 
   it("setupFields touches only the setup fields type, files[].path, path and command", () => {
@@ -1193,6 +1392,53 @@ describe("#1191: the setup-path reader reads only the allowed setup fields; the 
         ),
       ),
     ).toEqual(expect.arrayContaining(["parses a task file outside setupFields"]));
+  });
+
+  it("#1197: independence scanner catches leak(0, (task)), const q = true && task, and other expression/call variants", () => {
+    const source = readFileSync(SETUP_READER, "utf8");
+    const anchor = "  const downloads: string[] = [];";
+    const stepAnchor = "    const params = step.parameters;";
+    expect(source).toContain(anchor);
+    expect(source).toContain(stepAnchor);
+    const plant = (line: string) => source.replace(anchor, `${line}\n${anchor}`);
+    const plantInLoop = (line: string) => source.replace(stepAnchor, `${stepAnchor}\n${line}`);
+    const variants: [string, string][] = [
+      ["  leak(0, (task));", "hands task data to leak"],
+      ["  const q = true && task; void q;", "aliases task data"],
+      ["  const q = task ?? null; void q;", "aliases task data"],
+      ["  leak (task);", "hands task data to leak"],
+      [["  leak`$", "{task}`;"].join(""), "hands task data to leak"],
+      ["  leak(f(0), task);", "hands task data to leak"],
+    ];
+    for (const [line, problem] of variants)
+      expect(setupReaderProblems(plant(line)), line).toEqual(expect.arrayContaining([problem]));
+    expect(
+      setupReaderProblems(plantInLoop("    const q = step.parameters; void q;")),
+      "alias of allowed member",
+    ).toEqual(expect.arrayContaining(["aliases task data"]));
+  });
+
+  it("#1197 B5: union scanner retains all five legacy regex patterns plus iterator/every/arguments leaks", () => {
+    const source = readFileSync(SETUP_READER, "utf8");
+    const anchor = "  const downloads: string[] = [];";
+    expect(source).toContain(anchor);
+    const plant = (line: string) => source.replace(anchor, `${line}\n${anchor}`);
+    const b5Cases: [string, string][] = [
+      ["  [task].every(leak);", "[task].every(leak)"],
+      ["  [task].every((t) => leak(t));", "[task].every((t) => leak(t))"],
+      ["  [task][0];", "[task][0]"],
+      [
+        "  isObj(task) && [task][0].config.every(leak);",
+        "isObj(task) && [task][0].config.every(leak)",
+      ],
+      ["  ({ every: leak, config: task }).every();", "({ every: leak, config: task }).every()"],
+      ["  for (const s of task.config) leak(s);", "for-of alias on task.config"],
+      ["  task.config.every(leak);", "task.config.every(leak)"],
+      ["  leak(arguments[0]);", "leak(arguments[0])"],
+    ];
+    for (const [line, label] of b5Cases) {
+      expect(setupReaderProblems(plant(line)).length, label).toBeGreaterThan(0);
+    }
   });
 
   it("the recorded setup paths hold only the allowed fields, for every gate task, at the pinned task files", () => {

@@ -45,7 +45,22 @@ export interface DocxParts {
   readonly headers?: Readonly<Record<string, string>>;
   /** Inner XML of `w:footnotes`, `w:endnotes`, `w:comments` parts, when given (#1191 round 3). */
   readonly notes?: Readonly<Partial<Record<"footnotes" | "endnotes" | "comments", string>>>;
+  /** Embedded images by relationship id: media filename and raw bytes (#1197). */
+  readonly images?: Readonly<
+    Record<string, { readonly target: string; readonly bytes: Uint8Array }>
+  >;
+  /** Embedded images for header/footer parts, keyed by part rel id (e.g. `rIdH1`) (#1197). */
+  readonly partImages?: Readonly<
+    Record<
+      string,
+      Readonly<Record<string, { readonly target: string; readonly bytes: Uint8Array }>>
+    >
+  >;
 }
+
+/** An inline drawing holding one embedded picture blip (`r:embed`) (#1197). */
+export const docxPic = (rId: string) =>
+  `<w:r><w:drawing><a:blip xmlns:a="${A}" r:embed="${rId}"/></w:drawing></w:r>`;
 
 const NOTE_PARTS = [
   ["footnotes", "footnotes"],
@@ -56,14 +71,15 @@ const NOTE_PARTS = [
 export function docx(parts: DocxParts): Uint8Array {
   const footers = Object.entries(parts.footers ?? {});
   const headers = Object.entries(parts.headers ?? {});
+  const images = Object.entries(parts.images ?? {});
   const notes = NOTE_PARTS.filter(([kind]) => parts.notes?.[kind] !== undefined);
   const styles =
     parts.styles ??
     `<w:docDefaults><w:rPrDefault><w:rPr>${font("Liberation Serif")}<w:sz w:val="24"/></w:rPr></w:rPrDefault></w:docDefaults><w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/></w:style>`;
-  const files: [string, string][] = [
+  const files: [string, string | Uint8Array][] = [
     [
       "[Content_Types].xml",
-      `${HEAD}<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="xml" ContentType="application/xml"/><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/><Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/>${footers
+      `${HEAD}<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="xml" ContentType="application/xml"/><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="png" ContentType="image/png"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/><Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/>${footers
         .map(
           ([id]) =>
             `<Override PartName="/word/${id}.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.footer+xml"/>`,
@@ -87,6 +103,11 @@ export function docx(parts: DocxParts): Uint8Array {
         ["rIdStyles", `${REL}/styles`, "styles.xml"],
         ...footers.map(([id]): [string, string, string] => [id, `${REL}/footer`, `${id}.xml`]),
         ...headers.map(([id]): [string, string, string] => [id, `${REL}/header`, `${id}.xml`]),
+        ...images.map(([id, img]): [string, string, string] => [
+          id,
+          `${REL}/image`,
+          `media/${img.target}`,
+        ]),
         ...notes.map(([kind]): [string, string, string] => [
           `rId${kind}`,
           `${REL}/${kind}`,
@@ -111,8 +132,28 @@ export function docx(parts: DocxParts): Uint8Array {
       `word/${kind}.xml`,
       `${HEAD}<w:${root} xmlns:w="${W}">${parts.notes?.[kind] ?? ""}</w:${root}>`,
     ]),
+    ...images.map(([, img]): [string, Uint8Array] => [`word/media/${img.target}`, img.bytes]),
   ];
-  return writeZip(files.map(([name, xml]) => ({ name, data: enc(xml) })));
+  for (const [partId, imgMap] of Object.entries(parts.partImages ?? {})) {
+    const entries = Object.entries(imgMap);
+    files.push([
+      `word/_rels/${partId}.xml.rels`,
+      rels(
+        entries.map(([id, img]): [string, string, string] => [
+          id,
+          `${REL}/image`,
+          `media/${img.target}`,
+        ]),
+      ),
+    ]);
+    for (const [, img] of entries) {
+      const mediaPath = `word/media/${img.target}`;
+      if (!files.some(([name]) => name === mediaPath)) files.push([mediaPath, img.bytes]);
+    }
+  }
+  return writeZip(
+    files.map(([name, data]) => ({ name, data: typeof data === "string" ? enc(data) : data })),
+  );
 }
 
 // ---------------------------------------------------------------------------
@@ -130,6 +171,10 @@ export interface SlideParts {
   readonly tail?: string;
   /** Extra relationships and package entries (audio). */
   readonly media?: { readonly target: string; readonly type: string; readonly bytes: Uint8Array };
+  /** Embedded images by relationship id: media filename and raw bytes (#1197). */
+  readonly images?: Readonly<
+    Record<string, { readonly target: string; readonly bytes: Uint8Array }>
+  >;
 }
 
 export const rPr = (attrs: string, inner = "") =>
@@ -150,8 +195,9 @@ export function sp(
 /** A paragraph of runs: each [text, rPr XML]. */
 export const ap = (runs: readonly [string, string][], pPr = "") =>
   `<a:p>${pPr}${runs.map(([t, r]) => `<a:r>${r}<a:t>${t}</a:t></a:r>`).join("")}</a:p>`;
-export function pic(box: readonly [number, number, number, number]): string {
-  return `<p:pic><p:nvPicPr><p:cNvPr id="3" name="p"/><p:cNvPicPr/><p:nvPr/></p:nvPicPr><p:blipFill/><p:spPr><a:xfrm><a:off x="${box[0]}" y="${box[1]}"/><a:ext cx="${box[2]}" cy="${box[3]}"/></a:xfrm></p:spPr></p:pic>`;
+export function pic(box: readonly [number, number, number, number], rId?: string): string {
+  const fill = rId ? `<p:blipFill><a:blip r:embed="${rId}"/></p:blipFill>` : "<p:blipFill/>";
+  return `<p:pic><p:nvPicPr><p:cNvPr id="3" name="p"/><p:cNvPicPr/><p:nvPr/></p:nvPicPr>${fill}<p:spPr><a:xfrm><a:off x="${box[0]}" y="${box[1]}"/><a:ext cx="${box[2]}" cy="${box[3]}"/></a:xfrm></p:spPr></p:pic>`;
 }
 export const bgSolid = (hex: string) => `<p:bg><p:bgPr>${solid(hex)}<a:effectLst/></p:bgPr></p:bg>`;
 
@@ -184,7 +230,13 @@ export function pptx(
     }
     if (s.media) {
       slideRels.push(["rIdM", s.media.type, `../media/${s.media.target}`]);
-      files.push([`ppt/media/${s.media.target}`, s.media.bytes]);
+      if (!files.some(([name]) => name === `ppt/media/${s.media?.target}`))
+        files.push([`ppt/media/${s.media.target}`, s.media.bytes]);
+    }
+    for (const [id, img] of Object.entries(s.images ?? {})) {
+      slideRels.push([id, `${REL}/image`, `../media/${img.target}`]);
+      if (!files.some(([name]) => name === `ppt/media/${img.target}`))
+        files.push([`ppt/media/${img.target}`, img.bytes]);
     }
     files.push([`ppt/slides/_rels/slide${n}.xml.rels`, rels(slideRels)]);
     files.push([
@@ -195,7 +247,7 @@ export function pptx(
   files.unshift(
     [
       "[Content_Types].xml",
-      `${HEAD}<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="xml" ContentType="application/xml"/><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="mp3" ContentType="audio/mpeg"/>${overrides.join("")}</Types>`,
+      `${HEAD}<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="xml" ContentType="application/xml"/><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="mp3" ContentType="audio/mpeg"/><Default Extension="wav" ContentType="audio/wav"/><Default Extension="png" ContentType="image/png"/>${overrides.join("")}</Types>`,
     ],
     ["_rels/.rels", rels([["rId1", `${REL}/officeDocument`, "ppt/presentation.xml"]])],
     [
