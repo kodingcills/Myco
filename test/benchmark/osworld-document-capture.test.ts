@@ -136,7 +136,10 @@ async function gate(taskId: string, evidence: string) {
   );
 }
 
-describe.skipIf(!hasPython)("#1191: capture and seal through the real hook and gate", () => {
+// Each case spawns Python (one or two episodes); on a loaded CI runner that outlasts vitest's
+// 5 s default (the round-1 `check (ubuntu-latest)` failure), so the suite allows 60 s per case.
+const SLOW = { timeout: 60_000 };
+describe.skipIf(!hasPython)("#1191: capture and seal through the real hook and gate", SLOW, () => {
   it("part A: seal before the agent acts, copy at DONE, and the real gate decides verified from the copy", async () => {
     const saved = deck(["Events", "Listeners", "Handlers"], "0000FF");
     const { report, evidence } = episode({

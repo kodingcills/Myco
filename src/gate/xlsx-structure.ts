@@ -41,6 +41,22 @@ export interface StructureCell {
   readonly v: string;
   /** The cell holds a formula (its value is a cached result). */
   readonly f: boolean;
+  /**
+   * The formula's text, normalized (no leading `=`, no whitespace, no `_xlfn.`/`_xlws.`
+   * prefixes, upper case); undefined when the cell carries no text of its own (a shared
+   * formula's dependent cell) or holds no formula.
+   */
+  readonly ft?: string;
+}
+
+function formulaText(f: XmlElement | undefined): string | undefined {
+  if (!f) return undefined;
+  const t = ownText(f)
+    .replace(/^\s*=/, "")
+    .replace(/_xl(fn|ws)\./gi, "")
+    .replace(/\s+/g, "")
+    .toUpperCase();
+  return t === "" ? undefined : t;
 }
 
 export interface SheetStructure {
@@ -79,7 +95,8 @@ function sheetCells(root: XmlElement, shared: readonly string[]): Map<string, St
       const at = c.attrs.get("r");
       if (at === undefined || !/^[A-Z]{1,3}[1-9][0-9]{0,6}$/.test(at)) ooxmlFail("XLSX_CELL_REF");
       const type = c.attrs.get("t") ?? "n";
-      const f = kid(c, "f", S_NS) !== undefined;
+      const fEl = kid(c, "f", S_NS);
+      const f = fEl !== undefined;
       const vEl = kid(c, "v", S_NS);
       const raw = vEl ? ownText(vEl) : undefined;
       let v: string | undefined;
@@ -95,7 +112,8 @@ function sheetCells(root: XmlElement, shared: readonly string[]): Map<string, St
       else if (type === "n") v = normNumber(raw);
       else v = raw;
       if ((v === undefined || v === "") && !f) continue;
-      out.set(at, { v: v ?? "", f });
+      const ft = formulaText(fEl);
+      out.set(at, { v: v ?? "", f, ...(ft === undefined ? {} : { ft }) });
       if (out.size > MAX_CELLS) ooxmlFail("XLSX_TOO_MANY_CELLS");
     }
   }

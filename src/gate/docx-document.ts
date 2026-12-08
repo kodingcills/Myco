@@ -62,6 +62,8 @@ export interface DocxParagraph {
   readonly runs: readonly DocxRun[];
   /** The paragraph's text: run text, `\t` for a tab, `\n` for a line break, `\f` for a page break. */
   readonly text: string;
+  /** `text` without the displayed results of the paragraph's fields (#1191 seed comparison). */
+  readonly textOutsideFields: string;
   /** Effective alignment, normalized: left, center, right, both (`left` when unset everywhere). */
   readonly align: string;
   /** Effective line spacing (`w:spacing` `line`/`lineRule`), undefined when unset everywhere. */
@@ -93,6 +95,8 @@ export interface DocxFooter {
 export interface DocxSection {
   readonly titlePage: boolean;
   readonly footers: readonly DocxFooter[];
+  /** The section's headers, in the same shape as its footers (#1191). */
+  readonly headers: readonly DocxFooter[];
 }
 
 export interface DocxDocument {
@@ -336,7 +340,16 @@ function readParagraph(p: XmlElement, walk: Walk, inTable: boolean): DocxParagra
   const fieldsAt: { instr: string; before: string }[] = [];
   let images = 0;
   let text = "";
-  if (onOff(kid(pPr, "pageBreakBefore", W_NS))) text += "\f";
+  // #1191: the paragraph's text without the displayed results of its fields (a simple field's
+  // content, or a complex field's runs between `separate` and `end`).
+  let plain = "";
+  let inSimple = 0;
+  const complex: ("instr" | "result")[] = [];
+  const inResult = () => inSimple > 0 || complex.includes("result");
+  if (onOff(kid(pPr, "pageBreakBefore", W_NS))) {
+    text += "\f";
+    plain += "\f";
+  }
 
   const readRun = (r: XmlElement) => {
     const rPr = kid(r, "rPr", W_NS);
@@ -348,6 +361,10 @@ function readParagraph(p: XmlElement, walk: Walk, inTable: boolean): DocxParagra
     ]);
     if (raw.vanish) ooxmlFail("DOCX_HIDDEN_TEXT");
     let runText = "";
+    const add = (s: string) => {
+      runText += s;
+      if (!inResult()) plain += s;
+    };
     for (const c of childElements(r)) {
       if (c.ns !== W_NS) {
         if (c.local === "AlternateContent") images += descendants(c).some(isBlip) ? 1 : 0;
@@ -358,24 +375,32 @@ function readParagraph(p: XmlElement, walk: Walk, inTable: boolean): DocxParagra
       switch (c.local) {
         case "t":
           walk.textNodes++;
-          runText += ownText(c);
+          add(ownText(c));
           break;
         case "tab":
         // A positional tab (`w:ptab`) moves what follows along the line like a tab does
         // (#1191, the 0e47de2a seed item): read as a tab, so a page number pushed right by one
         // is not taken for one at the paragraph's aligned edge.
         case "ptab":
-          runText += "\t";
+          add("\t");
           break;
         case "br":
-          runText += wAttr(c, "type") === "page" ? "\f" : "\n";
+          add(wAttr(c, "type") === "page" ? "\f" : "\n");
           break;
         case "cr":
-          runText += "\n";
+          add("\n");
           break;
         case "noBreakHyphen":
-          runText += "-";
+          add("-");
           break;
+        case "fldChar": {
+          const kind = wAttr(c, "fldCharType");
+          if (kind === "begin") complex.push("instr");
+          else if (kind === "separate" && complex.length > 0)
+            complex[complex.length - 1] = "result";
+          else if (kind === "end") complex.pop();
+          break;
+        }
         case "instrText":
           fieldsAt.push({ instr: ownText(c), before: text + runText });
           break;
@@ -401,7 +426,9 @@ function readParagraph(p: XmlElement, walk: Walk, inTable: boolean): DocxParagra
       if (c.local === "r") readRun(c);
       else if (c.local === "fldSimple") {
         fieldsAt.push({ instr: wAttr(c, "instr") ?? "", before: text });
+        inSimple++;
         visit(c);
+        inSimple--;
       } else if (c.local === "sdt") visit(kid(c, "sdtContent", W_NS) ?? c);
       else if (RUN_CONTAINERS.has(c.local)) visit(c);
     }
@@ -410,6 +437,7 @@ function readParagraph(p: XmlElement, walk: Walk, inTable: boolean): DocxParagra
   return {
     runs,
     text,
+    textOutsideFields: plain,
     align: para.align ?? "left",
     line: para.line,
     lineRule: para.lineRule,
@@ -507,17 +535,21 @@ export function readDocxDocument(bytes: Uint8Array): DocxDocument {
   const stylesRel = [...rels.values()].find((r) => r.type === `${REL_NS}/styles`);
   const styles = readStyles(stylesRel ? pkg.xml(stylesRel.target) : undefined);
   const body = readPart(pkg, pkg.main, styles, "document");
+  const parts = (sect: XmlElement, ref: string, root: string, code: string) =>
+    kids(sect, ref, W_NS).map((r) => {
+      const id = nsAttr(r, REL_NS, "id");
+      const rel = id === undefined ? undefined : rels.get(id);
+      if (!rel || rel.external) ooxmlFail(code);
+      return {
+        type: wAttr(r, "type") ?? "default",
+        paragraphs: readPart(pkg, rel.target, styles, root).paragraphs,
+      };
+    });
   const sections: DocxSection[] = body.sectPrs.map((sect) => ({
     titlePage: onOff(kid(sect, "titlePg", W_NS)) ?? false,
-    footers: kids(sect, "footerReference", W_NS).map((ref) => {
-      const id = nsAttr(ref, REL_NS, "id");
-      const rel = id === undefined ? undefined : rels.get(id);
-      if (!rel || rel.external) ooxmlFail("DOCX_FOOTER");
-      return {
-        type: wAttr(ref, "type") ?? "default",
-        paragraphs: readPart(pkg, rel.target, styles, "ftr").paragraphs,
-      };
-    }),
+    footers: parts(sect, "footerReference", "ftr", "DOCX_FOOTER"),
+    // #1191: headers are read too, so the seed comparison can see header text.
+    headers: parts(sect, "headerReference", "hdr", "DOCX_HEADER"),
   }));
   return { paragraphs: body.paragraphs, tables: body.tables, sections };
 }

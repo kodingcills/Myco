@@ -19,7 +19,7 @@
  * Reasons name a category, never a value. Independence: it reads the two documents and the
  * spec's checks only (test/benchmark/independence.test.ts).
  */
-import type { DocxDocument } from "./docx-document.ts";
+import type { DocxDocument, DocxParagraph } from "./docx-document.ts";
 import type { Check } from "./osworld-instruction.ts";
 import type { PptxDocument, PptxShape, PptxSlide } from "./pptx-document.ts";
 import type { SheetStructure, StructureCell } from "./xlsx-structure.ts";
@@ -59,11 +59,18 @@ function cellRefParts(at: string): { col: number; row: number } {
 function sameValue(a: StructureCell | undefined, b: StructureCell | undefined): DiffOutcome {
   const av = a?.v ?? "";
   const bv = b?.v ?? "";
-  if (av === bv) return "same";
-  // A formula's cached value follows its inputs (a target cell, an inserted column): a change
-  // there is not provably collateral.
-  if (a?.f || b?.f) return "unknown";
-  return "changed";
+  // A formula replaced by a value (its result pasted over it), or a value by a formula: the cell
+  // no longer computes what the seed's did, whatever it shows (#1191 round 2, B1.5).
+  if ((a?.f ?? false) !== (b?.f ?? false)) return "changed";
+  if (a?.f && b?.f) {
+    // A formula's cached value follows its inputs (a target cell, an inserted column), and its
+    // text may be rewritten by a column insertion or by another producer's spelling: a change
+    // in either is not provably collateral, but never accepted.
+    if (av !== bv) return "unknown";
+    if (a.ft !== undefined && b.ft !== undefined && a.ft !== b.ft) return "unknown";
+    return "same";
+  }
+  return av === bv ? "same" : "changed";
 }
 
 function compareCells(
@@ -195,7 +202,7 @@ export function xlsxSeedDiff(
     }
     const o = compareCells(sheet.cells, other.cells);
     if (o === "changed") out.push(changed("a sheet the instruction does not name differs"));
-    if (o === "unknown") out.push(unknown("formula results on another sheet differ"));
+    if (o === "unknown") out.push(unknown("a formula's result or text on another sheet differs"));
   }
   return worst(out);
 }
@@ -204,6 +211,26 @@ export function xlsxSeedDiff(
 // Writer documents
 // ---------------------------------------------------------------------------
 
+/** Paragraphs a docx selector names (as the checks select them: body paragraphs with text). */
+function selectedParagraphs(doc: DocxDocument, sel: unknown): Set<DocxParagraph> {
+  const body = doc.paragraphs.filter((p) => !p.inTable && p.text.replace(/[\f\s]/g, "") !== "");
+  if (sel === "all" || sel === "body") return new Set(body);
+  const s = sel as { first?: number; last?: number; nth?: number };
+  if (s.nth !== undefined) return new Set(body.slice(s.nth - 1, s.nth));
+  if (s.first !== undefined) return new Set(body.slice(0, s.first));
+  if (s.last !== undefined) return new Set(body.slice(Math.max(0, body.length - s.last)));
+  return new Set();
+}
+
+/**
+ * Writer documents. Every paragraph's text is compared OUTSIDE its fields (a field's displayed
+ * result is recomputed on every save: a page count, a date), together with the list of its
+ * field instructions; paragraphs must match one for one, so text added inside an unrelated
+ * paragraph, or a paragraph added anywhere, differs (#1191 round 2, B1.4). A `docx.field`
+ * check lets its selected paragraphs gain exactly that field, nothing else. Headers and footers
+ * are compared the same way (B1.3); a `docx.footerPageNumber` check lets footers gain a PAGE
+ * field.
+ */
 export function docxSeedDiff(
   seed: DocxDocument,
   saved: DocxDocument,
@@ -220,22 +247,73 @@ export function docxSeedDiff(
     t = norm(t);
     return fold ? t.toLowerCase() : t;
   };
-  const paras = (d: DocxDocument) => d.paragraphs.map((p) => text(p.text)).filter((t) => t !== "");
-  const a = paras(seed);
-  const b = paras(saved);
-  if (of(checks, "docx.field").length > 0) {
-    // A field the instruction inserts adds its result to a paragraph, or a paragraph of its own:
-    // every seed paragraph must still be there, in order, inside a saved paragraph.
-    let j = 0;
-    for (const p of a) {
-      while (j < b.length && !(b[j] as string).includes(p)) j++;
-      if (j === b.length) return changed("a paragraph of the sealed seed is missing or altered");
-      j++;
-    }
-  } else if (JSON.stringify(a) !== JSON.stringify(b)) {
+  const instr = (s: string) => norm(s).toUpperCase();
+  const fieldChecks = of(checks, "docx.field");
+  /** Field instructions a paragraph may gain: those of the field checks that select it. */
+  const allowed = (doc: DocxDocument) => {
+    const out = new Map<DocxParagraph, RegExp[]>();
+    for (const c of fieldChecks)
+      for (const p of selectedParagraphs(doc, c.paragraphs))
+        out.set(p, [...(out.get(p) ?? []), new RegExp(`^\\s*${String(c.instr)}\\b`, "i")]);
+    return out;
+  };
+  const prints = (doc: DocxDocument, others: (p: DocxParagraph) => RegExp[]) =>
+    doc.paragraphs
+      .map((p) => ({
+        text: text(p.textOutsideFields),
+        fields: p.fields.filter((f) => !others(p).some((re) => re.test(f))).map(instr),
+      }))
+      .filter((x) => x.text !== "" || x.fields.length > 0)
+      .map((x) => JSON.stringify(x));
+  const seedAllowed = allowed(seed);
+  const savedAllowed = allowed(saved);
+  const a = prints(seed, (p) => seedAllowed.get(p) ?? []);
+  const b = prints(saved, (p) => savedAllowed.get(p) ?? []);
+  if (JSON.stringify(a) !== JSON.stringify(b)) {
     return a.length !== b.length
       ? changed("paragraphs were added or removed outside the checked targets")
       : changed("paragraph text outside the checked targets differs from the sealed seed");
+  }
+  const pageNumber = of(checks, "docx.footerPageNumber").length > 0;
+  const parts = (doc: DocxDocument, kind: "headers" | "footers") =>
+    doc.sections.map((s) =>
+      Object.fromEntries(
+        s[kind].map((f) => [
+          f.type,
+          JSON.stringify(
+            f.paragraphs
+              .map((p) => ({
+                text: text(p.textOutsideFields),
+                fields: p.fields
+                  .filter((x) => !(kind === "footers" && pageNumber && /^\s*PAGE\b/i.test(x)))
+                  .map(instr),
+              }))
+              .filter((x) => x.text !== "" || x.fields.length > 0),
+          ),
+        ]),
+      ),
+    );
+  if (seed.sections.length !== saved.sections.length)
+    return changed("a section was added or removed");
+  const EMPTY = "[]";
+  for (const kind of ["headers", "footers"] as const) {
+    const sa = parts(seed, kind);
+    const sb = parts(saved, kind);
+    for (const [i, before] of sa.entries()) {
+      const after = sb[i] as Record<string, string>;
+      for (const type of new Set([...Object.keys(before), ...Object.keys(after)])) {
+        // A header or footer the instruction creates (a page number's footer) holds nothing
+        // else; one present on either side must otherwise match.
+        if ((before[type] ?? EMPTY) === (after[type] ?? EMPTY)) continue;
+        // Placing a page number can bring words with it ("Page 1"): a footer that differs
+        // under a page-number check is not provably collateral, but never accepted.
+        if (kind === "footers" && pageNumber)
+          return unknown("a footer differs from the sealed seed beyond the page number");
+        return changed(
+          `${kind === "headers" ? "a header" : "a footer"} differs from the sealed seed`,
+        );
+      }
+    }
   }
   const tables = (d: DocxDocument) =>
     d.tables
@@ -279,9 +357,16 @@ function namedShape(sel: unknown, s: PptxShape): boolean {
 interface SlideRule {
   readonly text: ((s: PptxShape) => boolean)[];
   tables: boolean;
+  /** A `pptx.notes` check names this slide's speaker notes. */
+  notes: boolean;
 }
 
-function slidePrint(slide: PptxSlide, rule: SlideRule | undefined, mediaNamed: boolean): string {
+/**
+ * What a slide holds outside the shapes the checks name: its text, tables, pictures (counted
+ * on every slide: #1191 round 2, B1.1), other shapes and, unless a check names them, its
+ * speaker notes (B1.2). Media is compared apart (`mediaOf`).
+ */
+function slidePrint(slide: PptxSlide, rule: SlideRule | undefined): string {
   const left = (s: PptxShape) => rule?.text.some((f) => f(s)) ?? false;
   const texts = slide.shapes
     .filter((s) => s.kind === "text" && s.text.trim() !== "" && !left(s))
@@ -295,11 +380,15 @@ function slidePrint(slide: PptxSlide, rule: SlideRule | undefined, mediaNamed: b
   return JSON.stringify({
     texts,
     tables,
-    pictures: mediaNamed ? null : count("picture"),
-    media: mediaNamed ? null : count("media") + slide.media.length,
+    pictures: count("picture"),
     other: count("other"),
+    notes: rule?.notes ? null : norm(slide.notes ?? ""),
   });
 }
+
+/** A slide's media: media shapes and media relationships. */
+const mediaOf = (slide: PptxSlide) =>
+  slide.shapes.filter((s) => s.kind === "media").length + slide.media.length;
 
 export function pptxSeedDiff(
   seed: PptxDocument,
@@ -312,7 +401,7 @@ export function pptxSeedDiff(
     return changed("slides were added or removed beyond what the instruction names");
   const rules = new Map<number, SlideRule>();
   const rule = (i: number) => {
-    const r = rules.get(i) ?? { text: [], tables: false };
+    const r = rules.get(i) ?? { text: [], tables: false, notes: false };
     rules.set(i, r);
     return r;
   };
@@ -326,15 +415,24 @@ export function pptxSeedDiff(
       });
     } else for (const i of slidesOf(c.slides, n)) rule(i).tables = true;
   }
+  for (const c of of(checks, "pptx.notes"))
+    for (const i of slidesOf(c.slides, n)) rule(i).notes = true;
+  // The instruction adds audio or video to a slide it does not name: media may be added (on any
+  // slide), never removed. Without a media check, media is compared as it is.
   const mediaNamed = of(checks, "pptx.media").length > 0;
   for (let i = 0; i < n; i++) {
     const r = rules.get(i);
-    if (
-      slidePrint(seed.slides[i] as PptxSlide, r, mediaNamed) !==
-      slidePrint(saved.slides[i] as PptxSlide, r, mediaNamed)
-    )
+    const before = seed.slides[i] as PptxSlide;
+    const after = saved.slides[i] as PptxSlide;
+    if (slidePrint(before, r) !== slidePrint(after, r))
       return changed(
-        "a slide's text, tables or pictures outside the checked targets differ from the sealed seed",
+        "a slide's text, tables, pictures or notes outside the checked targets differ from the sealed seed",
+      );
+    const m0 = mediaOf(before);
+    const m1 = mediaOf(after);
+    if (mediaNamed ? m1 < m0 : m1 !== m0)
+      return changed(
+        "a slide's media differs from the sealed seed beyond what the instruction adds",
       );
   }
   return SAME;

@@ -1080,10 +1080,32 @@ describe("#1191: the setup-path reader reads only the allowed setup fields; the 
     }
     for (const m of body.matchAll(/\[\s*["'`]([^"'`]+)["'`]\s*\]/g))
       if (!ALLOWED_FIELDS.has(m[1] as string)) out.push(`reads field ${m[1]}`);
-    if (/\[\s*[A-Za-z_$][\w$]*\s*\]/.test(body.replace(/\[\s*\d+\s*\]/g, "")))
-      out.push("reads a computed field");
-    if (/Object\.(keys|values|entries)|JSON\.stringify|\.\.\./.test(body))
+    // Round 2: any bracket access that is not a number or one allowed literal is a computed
+    // field: a variable, an inline concatenation (`task["eval" + "uator"]`), a template key.
+    for (const m of body.matchAll(/\[([^[\]]*)\]/g)) {
+      const inner = (m[1] as string).trim();
+      if (inner === "" || /^\d+$/.test(inner)) continue;
+      const literal = /^["'`]([^"'`]+)["'`]$/.exec(inner);
+      if (literal && ALLOWED_FIELDS.has(literal[1] as string)) continue;
+      if (!literal) out.push("reads a computed field");
+    }
+    if (/\b(const|let|var)\s*[{[]|\(\s*\{|,\s*\{\s*[\w$]+\s*:/.test(body))
+      out.push("reads by destructuring");
+    if (
+      /Object\.(keys|values|entries|getOwnProperty\w*)|JSON\.stringify|\.\.\.|Reflect\.|\bfor\s*\(\s*(const|let|var)\s+[\w$]+\s+in\b/.test(
+        body,
+      )
+    )
       out.push("reads every field");
+    // Task data may reach only the reader's own helpers (isObj, guestPath, Array.isArray).
+    // (Its own result lists may take what it read; its declaration is not a call.)
+    const calls = body.replace(/export function setupFields\(/, "");
+    for (const m of calls.matchAll(/([\w$.]+)\(\s*(task|step|params|file|command)\b/g))
+      if (
+        !["isObj", "guestPath", "Array.isArray"].includes(m[1] as string) &&
+        !/^(downloads|opened|launched)\.push$/.test(m[1] as string)
+      )
+        out.push(`hands task data to ${m[1]}`);
     const hit = body.match(FORBIDDEN_FIELD);
     if (hit) out.push(`names ${hit[0]}`);
     // Outside the reader: a task file is parsed only straight into it.
@@ -1116,6 +1138,23 @@ describe("#1191: the setup-path reader reads only the allowed setup fields; the 
     expect(setupReaderProblems(plant('  const k = "eval" + "uator"; const e = task[k];'))).toEqual(
       expect.arrayContaining(["reads a computed field"]),
     );
+    // Round 2 (the round-1 verifier's unreported variants), each one reported.
+    const t = "(task as Record<string, unknown>)";
+    const variants: [string, string][] = [
+      [`  const e = ${t}["eval" + "uator"];`, "reads a computed field"],
+      [`  const e = ${t}[\`eval\${"uator"}\`];`, "reads a computed field"],
+      [`  const u = ${t}["u" + "rl"];`, "reads a computed field"],
+      [
+        '  const { ["eval" + "uator"]: e } = task as Record<string, unknown>;',
+        "reads by destructuring",
+      ],
+      ["  const { related_apps: e } = task as Record<string, unknown>;", "reads by destructuring"],
+      ['  const e = Reflect.get(task as object, "evaluator");', "reads every field"],
+      ["  for (const k in task as object) void k;", "reads every field"],
+      ["  leak(task);", "hands task data to leak"],
+    ];
+    for (const [line, problem] of variants)
+      expect(setupReaderProblems(plant(line)), line).toEqual(expect.arrayContaining([problem]));
     expect(
       setupReaderProblems(plant('  const x = (task as Record<string, unknown>)["expected"];')),
     ).toEqual(expect.arrayContaining(["reads field expected"]));

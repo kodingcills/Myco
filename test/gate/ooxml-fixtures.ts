@@ -41,10 +41,13 @@ export interface DocxParts {
   readonly styles?: string;
   /** Footer parts by relationship id: inner XML of `w:ftr`. */
   readonly footers?: Readonly<Record<string, string>>;
+  /** Header parts by relationship id: inner XML of `w:hdr` (#1191). */
+  readonly headers?: Readonly<Record<string, string>>;
 }
 
 export function docx(parts: DocxParts): Uint8Array {
   const footers = Object.entries(parts.footers ?? {});
+  const headers = Object.entries(parts.headers ?? {});
   const styles =
     parts.styles ??
     `<w:docDefaults><w:rPrDefault><w:rPr>${font("Liberation Serif")}<w:sz w:val="24"/></w:rPr></w:rPrDefault></w:docDefaults><w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/></w:style>`;
@@ -56,6 +59,11 @@ export function docx(parts: DocxParts): Uint8Array {
           ([id]) =>
             `<Override PartName="/word/${id}.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.footer+xml"/>`,
         )
+        .join("")}${headers
+        .map(
+          ([id]) =>
+            `<Override PartName="/word/${id}.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.header+xml"/>`,
+        )
         .join("")}</Types>`,
     ],
     ["_rels/.rels", rels([["rId1", `${REL}/officeDocument`, "word/document.xml"]])],
@@ -64,6 +72,7 @@ export function docx(parts: DocxParts): Uint8Array {
       rels([
         ["rIdStyles", `${REL}/styles`, "styles.xml"],
         ...footers.map(([id]): [string, string, string] => [id, `${REL}/footer`, `${id}.xml`]),
+        ...headers.map(([id]): [string, string, string] => [id, `${REL}/header`, `${id}.xml`]),
       ]),
     ],
     ["word/styles.xml", `${HEAD}<w:styles xmlns:w="${W}">${styles}</w:styles>`],
@@ -74,6 +83,10 @@ export function docx(parts: DocxParts): Uint8Array {
     ...footers.map(([id, xml]): [string, string] => [
       `word/${id}.xml`,
       `${HEAD}<w:ftr xmlns:w="${W}" xmlns:r="${REL}">${xml}</w:ftr>`,
+    ]),
+    ...headers.map(([id, xml]): [string, string] => [
+      `word/${id}.xml`,
+      `${HEAD}<w:hdr xmlns:w="${W}" xmlns:r="${REL}">${xml}</w:hdr>`,
     ]),
   ];
   return writeZip(files.map(([name, xml]) => ({ name, data: enc(xml) })));

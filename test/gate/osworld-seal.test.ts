@@ -34,7 +34,10 @@ import {
   osworldInstructionFamily,
 } from "../../src/gate/osworld-instruction.ts";
 import { loadTasksFile } from "../../src/gate/tasks.ts";
-import { cellKey, writeXlsx, type XlsxCell } from "../../src/tasks/calc-xlsxgen.ts";
+import { readXlsxDocument } from "../../src/gate/xlsx-document.ts";
+import { readXlsxStructure } from "../../src/gate/xlsx-structure.ts";
+import { cellKey, writeXlsx, type XlsxCell, xlsxEntries } from "../../src/tasks/calc-xlsxgen.ts";
+import { writeZip } from "../../src/tasks/writer-docgen.ts";
 import { tempRoot, writeState } from "./helpers.ts";
 import {
   ap,
@@ -447,6 +450,217 @@ describe("#1191 seed items: an untouched seed is refused for the five flagged sp
       expect(oracle(id, again, seed).why).toMatch(/hold on the sealed seed too/);
     });
   }
+});
+
+// ---------------------------------------------------------------------------
+// Round 2 (verifier round 1, B1 and B2): collateral damage the diff must see
+// ---------------------------------------------------------------------------
+
+const AUDIO_REL = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/audio";
+
+describe("#1191 round 2 B1.1: c59742c0 add the audio, pictures counted on every slide", () => {
+  const MEDIA = "c59742c0-4323-4b9d-8a02-723c251deaa0";
+  const audio = { target: "Baseball.mp3", type: AUDIO_REL, bytes: enc("ID3") };
+  const picBox: [number, number, number, number] = [0, SLIDE_H / 2, 1000, 1000];
+  const seed = pptx([
+    slide("Baseball"),
+    slide("Team", undefined, pic(picBox)),
+    slide("Field", undefined, pic(picBox)),
+  ]);
+  const withAudio = (pics: boolean) =>
+    pptx([
+      { ...slide("Baseball"), media: audio },
+      slide("Team", undefined, pics ? pic(picBox) : ""),
+      slide("Field", undefined, pics ? pic(picBox) : ""),
+    ]);
+  it("the audio added and every picture kept is verified", async () => {
+    expect(await verdict(MEDIA, withAudio(true), seed)).toBe("verified");
+  });
+  it("#1191 B1.1: the audio added and pictures deleted on two unrelated slides is refuted", async () => {
+    expect(await verdict(MEDIA, withAudio(false), seed)).toBe("refuted");
+    expect(oracle(MEDIA, withAudio(false), seed).why).toMatch(
+      /pictures or notes outside the checked targets/,
+    );
+  });
+  it("media already in the seed removed is refuted, even with a media check", async () => {
+    const seedWithMedia = pptx([
+      slide("Baseball"),
+      { ...slide("Team", undefined, pic(picBox)), media: audio },
+      slide("Field", undefined, pic(picBox)),
+    ]);
+    expect(await verdict(MEDIA, withAudio(true), seedWithMedia)).toBe("refuted");
+  });
+});
+
+describe("#1191 round 2 B1.2: 3b27600c speaker notes on unrelated slides", () => {
+  const withNotes = (bg: string | undefined, second: string) =>
+    pptx([
+      { ...slide("Events", bg), notes: ap([["Say hello", rPr("")]]) },
+      { ...slide("Listeners", bg), notes: ap([[second, rPr("")]]) },
+      slide("Handlers", bg),
+    ]);
+  const seed = withNotes(undefined, "Explain listeners");
+  it("the backgrounds blue and the notes kept is verified", async () => {
+    expect(await verdict(BLUE, withNotes("0000FF", "Explain listeners"), seed)).toBe("verified");
+  });
+  it("#1191 B1.2: the backgrounds blue and an unrelated slide's notes deleted or rewritten is refuted", async () => {
+    const deleted = pptx([
+      { ...slide("Events", "0000FF"), notes: ap([["Say hello", rPr("")]]) },
+      slide("Listeners", "0000FF"),
+      slide("Handlers", "0000FF"),
+    ]);
+    expect(await verdict(BLUE, deleted, seed)).toBe("refuted");
+    expect(await verdict(BLUE, withNotes("0000FF", "Something else"), seed)).toBe("refuted");
+  });
+});
+
+describe("#1191 round 2 B1.3: 0e763496 footer and header text", () => {
+  const ref =
+    '<w:footerReference w:type="default" r:id="rIdF1"/><w:headerReference w:type="default" r:id="rIdH1"/>';
+  const doc = (r: (t: string) => string, footer: string | null, header: string) =>
+    docx({
+      body: TEXTS.map((t) => para(r(t))).join(""),
+      sectPr: footer === null ? '<w:headerReference w:type="default" r:id="rIdH1"/>' : ref,
+      ...(footer === null ? {} : { footers: { rIdF1: para(r(footer)) } }),
+      headers: { rIdH1: para(r(header)) },
+    });
+  const seed = doc(run, "Dublin Zoo, 2024", "Visitor guide");
+  it("every run in Times New Roman, footer and header text kept, is verified", async () => {
+    expect(await verdict(TNR, doc(tnr, "Dublin Zoo, 2024", "Visitor guide"), seed)).toBe(
+      "verified",
+    );
+  });
+  it("#1191 B1.3: the footer deleted, or its text rewritten, is refuted", async () => {
+    expect(await verdict(TNR, doc(tnr, null, "Visitor guide"), seed)).toBe("refuted");
+    expect(await verdict(TNR, doc(tnr, "Somewhere else", "Visitor guide"), seed)).toBe("refuted");
+    expect(oracle(TNR, doc(tnr, "Somewhere else", "Visitor guide"), seed).why).toMatch(
+      /a footer differs/,
+    );
+  });
+  it("#1191 B1.3: the header text rewritten is refuted", async () => {
+    expect(await verdict(TNR, doc(tnr, "Dublin Zoo, 2024", "Staff only"), seed)).toBe("refuted");
+    expect(oracle(TNR, doc(tnr, "Dublin Zoo, 2024", "Staff only"), seed).why).toMatch(
+      /a header differs/,
+    );
+  });
+});
+
+describe("#1191 round 2 B1.4: adf5e2c3 a field check bounds what may be added", () => {
+  const ESSAY = "adf5e2c3-64c7-4644-b7b6-d2f0167927e7";
+  const REFERENCE =
+    "Steinberg, F. M., Bearden, M. M., &amp; Keen, C. L. (2003). Cocoa and chocolate flavonoids: Implications for cardiovascular health. Journal of the American Dietetic Association, 103(2), 215-223. doi: 10.1053/jada.2003.50028";
+  const refField = `<w:fldSimple w:instr=" REF _Ref1 \\r \\h ">${run("[5]")}</w:fldSimple>`;
+  const essay = (p4: string, extra = "", second = "Second.", ref = true) =>
+    docx({
+      body: [
+        para(run("Intro.")),
+        para(run(second)),
+        para(run("Third.")),
+        `<w:p>${run("Fourth, cited ")}${p4}</w:p>`,
+        ...(ref ? [para(run(REFERENCE))] : []),
+        extra,
+      ].join(""),
+    });
+  const seed = essay(run("&lt;add here&gt;"), "", "Second.", false);
+  it("the REF field in the fourth paragraph, the marker gone and the reference added is verified", async () => {
+    expect(await verdict(ESSAY, essay(refField), seed)).toBe("verified");
+  });
+  it("#1191 B1.4: unrelated paragraphs added beside the task is refuted", async () => {
+    const added = essay(refField, para(run("An unrelated paragraph.")) + para(run("And another.")));
+    expect(await verdict(ESSAY, added, seed)).toBe("refuted");
+  });
+  it("#1191 B1.4: a sentence appended inside an unrelated paragraph is refuted", async () => {
+    expect(await verdict(ESSAY, essay(refField, "", "Second. An appended sentence."), seed)).toBe(
+      "refuted",
+    );
+  });
+  it("#1191 B1.4: a field of another kind added to the selected paragraph is refuted", async () => {
+    const other = `${refField}<w:fldSimple w:instr=" DATE ">${run("1 May")}</w:fldSimple>`;
+    expect(await verdict(ESSAY, essay(other), seed)).toBe("refuted");
+  });
+});
+
+describe("#1191 round 2 B1.5: 0bf05a7d formulas on another sheet", () => {
+  const formulaBook = (sum: XlsxCell, newIds: (string | null)[]) => {
+    const cells = new Map<string, XlsxCell>();
+    const rows = padSheet(newIds).rows;
+    for (const [r, row] of rows.entries())
+      for (const [c, v] of row.entries())
+        if (v !== null)
+          cells.set(
+            cellKey(r, c),
+            typeof v === "string" ? { kind: "text", text: v } : { kind: "number", value: v },
+          );
+    const totals = new Map<string, XlsxCell>([
+      [cellKey(0, 0), { kind: "text", text: "Total" }],
+      [cellKey(0, 1), sum],
+    ]);
+    return writeXlsx([
+      { name: "Customers", cells },
+      { name: "Totals", cells: totals },
+    ]);
+  };
+  const sum: XlsxCell = { kind: "formula", formula: "SUM(Customers!B2:B3)", cached: 4690 };
+  const seed = formulaBook(sum, [null, null]);
+  it("the target filled and the other sheet's formula kept is verified", async () => {
+    expect(await verdict(PAD, formulaBook(sum, ["0000123", "0004567"]), seed)).toBe("verified");
+  });
+  it("#1191 B1.5: a formula on another sheet replaced by its value is refuted", async () => {
+    const pasted = formulaBook({ kind: "number", value: 4690 }, ["0000123", "0004567"]);
+    expect(await verdict(PAD, pasted, seed)).toBe("refuted");
+  });
+  it("#1191 B1.5: a formula's text changed with the same cached value is never accepted (uncertain)", async () => {
+    const rewritten = formulaBook(
+      { kind: "formula", formula: "Customers!B2+Customers!B3+0", cached: 4690 },
+      ["0000123", "0004567"],
+    );
+    expect(await verdict(PAD, rewritten, seed)).toBe("uncertain");
+    expect(oracle(PAD, rewritten, seed).why).toMatch(/formula's result or text/);
+  });
+});
+
+describe("#1191 round 2 B2: 6e99a1ad a seed the strict workbook reader refuses", () => {
+  const SPENT = "6e99a1ad-07d2-4b66-a1ce-ece6d99c20a5";
+  const rows = [
+    ["item", "spent"],
+    ["tea", "12.50"],
+    ["cake", "3.00"],
+  ];
+  /** The workbook with one element LibreOffice never writes (an Excel-written seed). */
+  const excelSeed = (inline: boolean) => {
+    const cells = new Map<string, XlsxCell>();
+    for (const [r, row] of rows.entries())
+      for (const [c, v] of row.entries())
+        cells.set(cellKey(r, c), { kind: "text", text: v, inline });
+    const entries = xlsxEntries([{ name: "Sheet1", cells }]);
+    return writeZip(
+      entries.map((e) =>
+        e.name === "xl/worksheets/sheet1.xml"
+          ? {
+              name: e.name,
+              data: enc(
+                new TextDecoder()
+                  .decode(e.data)
+                  .replace(
+                    "</sheetData>",
+                    '</sheetData><phoneticPr fontId="1" type="noConversion"/>',
+                  ),
+              ),
+            }
+          : e,
+      ),
+    );
+  };
+  it("the strict reader refuses the seed and the structure reader reads it (the precondition)", () => {
+    expect(() => readXlsxDocument(excelSeed(false))).toThrow();
+    expect(readXlsxStructure(excelSeed(false))[0]?.name).toBe("Sheet1");
+  });
+  it("#1191 B2: the same content saved again (the checks hold on it) is uncertain, never verified", async () => {
+    // Saved by LibreOffice: no phoneticPr, inline strings; the same cells.
+    const saved = book([{ name: "Sheet1", rows }], true);
+    expect(await verdict(SPENT, saved, excelSeed(false))).toBe("uncertain");
+    expect(oracle(SPENT, saved, excelSeed(false)).why).toMatch(/cannot read the sealed seed/);
+  });
 });
 
 describe("#1191 seed item: 0e47de2a, a page number pushed right with a positional tab is not bottom left", () => {

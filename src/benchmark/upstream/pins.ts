@@ -84,7 +84,7 @@ export const OSWORLD_HARNESS = {
    * updater off, explicitly (`recording_update="off"`, #1177; pre-registration v6). A run stamp
    * must carry the actual patched pins below.
    */
-  patchedAgentRunnerSha256: "852b4cf3f91c0d4c0c1a27c5721936c5a21a0cfc884f0e88d4f11d85aaa3023f",
+  patchedAgentRunnerSha256: "e61ca65f6671c1666c21b3e9780141bda52ee3d942303e50038fd69a62ebb75e",
   /**
    * Every harness file a run uses patched, with its patched SHA-256: the runner ($0 route, gate
    * hook and the `myco-fleet` provider choice), the task loop's skip for already-prepared
@@ -95,7 +95,7 @@ export const OSWORLD_HARNESS = {
    */
   patchedFiles: {
     "scripts/python/run_multienv_claude.py":
-      "852b4cf3f91c0d4c0c1a27c5721936c5a21a0cfc884f0e88d4f11d85aaa3023f",
+      "e61ca65f6671c1666c21b3e9780141bda52ee3d942303e50038fd69a62ebb75e",
     "lib_run_single.py": "1acb49e64ec46684c20e350016d6c8ed13ab6d72ebe0b9ea316973a457a22864",
     "desktop_env/desktop_env.py":
       "383fc1e64c5aaa22de779645ab7911180878242379413d38fb59e002ed75340d",
@@ -110,7 +110,7 @@ export const OSWORLD_HARNESS = {
    * added, changed, removed or linked) is refused; the upstream CI job recomputes it.
    */
   importSurface: "src/benchmark/upstream/osworld-import-surface.json",
-  importSurfaceSha256: "0797bd895b91d3d7750907d52cfc43fef5ec5b1cfe34910832cc70ae7b091d21",
+  importSurfaceSha256: "4294f2a4c18b8d87b004efbe6d78f6612d66c62903c77e4f91f13b904f91e838",
   /** Providers the patched runner's --provider_name accepts (upstream's six plus the fleet). */
   providers: ["aws", "virtualbox", "vmware", "docker", "azure", "pyromind", "myco-fleet"],
   files: {

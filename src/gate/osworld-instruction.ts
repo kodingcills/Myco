@@ -1319,8 +1319,8 @@ function sealDiff(
  *  - content outside the checked targets that provably differs from the seed is `refuted`, and
  *    a difference the comparison cannot attribute is `uncertain` (`osworld-seed-diff.ts`);
  *  - an edit in place whose checks ALL hold on the seed too is `uncertain`: the checks cannot
- *    tell the saved document from the untouched one. (A seed the check reader refuses is not
- *    run through the checks; the byte and content comparisons still apply.)
+ *    tell the saved document from the untouched one. A seed the check reader refuses cannot be
+ *    run through the checks, so that edit in place is `uncertain` too (#1191 round 2, B2).
  */
 export function decideInstruction(
   bytes: Uint8Array,
@@ -1386,7 +1386,17 @@ export function decideInstruction(
     } catch {
       seedModel = undefined;
     }
-    if (seedModel !== undefined && runChecks(seedModel, checks).every((o) => o === "holds"))
+    // #1191 round 2, B2: a seed the check reader refuses (an Excel-written workbook, say) cannot
+    // be run through the checks, so the gate cannot tell the saved document from the untouched
+    // one by them: uncertain, never a silent pass.
+    if (seedModel === undefined)
+      return {
+        status: "uncertain",
+        reasons: [
+          `the ${spec.reader} reader cannot read the sealed seed, so whether the checks also hold on the untouched document is unknown`,
+        ],
+      };
+    if (runChecks(seedModel, checks).every((o) => o === "holds"))
       return {
         status: "uncertain",
         reasons: [

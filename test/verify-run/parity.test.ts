@@ -171,8 +171,15 @@ function instructionFixtures(): Fixture[] {
   const root = tempRoot();
   const entries = loadTasksFile(join(ROOT, "src", "gate", "osworld-tasks.json"));
   const taskId = "9cf05d24-6bd9-4dae-8967-f67d88f5d38a";
-  const stateFile = entries.find((e) => e.id === taskId)?.stateFile as string;
+  const entry = entries.find((e) => e.id === taskId);
+  if (!entry) throw new Error(`no spec for ${taskId}`);
+  const stateFile = entry.stateFile;
+  // #1191: the spec compares the saved deck with its sealed seed, written where the capture
+  // seals it; the seed is the deck before the change (no background of its own).
+  const seed = (entry.spec as { seed: string }).seed;
   const deck = (hex: string) => pptx([{ tree: "", bg: bgSolid(hex) }]);
+  for (const runId of ["deck-green", "deck-red"])
+    writeState(root, runId, seed, pptx([{ tree: "" }]));
   writeState(root, "deck-green", stateFile, deck("00A933"));
   writeState(root, "deck-red", stateFile, deck("FF0000"));
   return ["deck-green", "deck-red", "deck-missing"].map((runId) => ({
