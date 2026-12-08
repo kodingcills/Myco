@@ -166,6 +166,18 @@ function intAttr(el: XmlElement | undefined, local: string): number | undefined 
   return Number(v);
 }
 
+/**
+ * Finite decimal number for `w:spacing/@w:line` (#1199): Google Docs `.docx` export writes
+ * fractional line spacing (e.g. `406.9565217391305`) instead of rounding to an integer.
+ * Refuses scientific notation, units, non-finite values, leading/trailing dots, or >16 fraction digits.
+ */
+function decimalAttr(el: XmlElement | undefined, local: string): number | undefined {
+  const v = wAttr(el, local);
+  if (v === undefined) return undefined;
+  if (!/^-?\d{1,9}(?:\.\d{1,16})?$/.test(v)) ooxmlFail("DOCX_PROPERTY");
+  return Number(v);
+}
+
 function readRunProps(rPr: XmlElement | undefined): RawRun {
   const out: RawRun = {};
   if (!rPr) return out;
@@ -232,7 +244,7 @@ function readParaProps(pPr: XmlElement | undefined): RawPara {
   const jc = wAttr(kid(pPr, "jc", W_NS), "val");
   if (jc !== undefined) out.align = ALIGN[jc] ?? jc;
   const spacing = kid(pPr, "spacing", W_NS);
-  const line = intAttr(spacing, "line");
+  const line = decimalAttr(spacing, "line");
   if (line !== undefined) out.line = line;
   const rule = wAttr(spacing, "lineRule");
   if (rule !== undefined) out.lineRule = rule;

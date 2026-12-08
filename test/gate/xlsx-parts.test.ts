@@ -80,11 +80,15 @@ describe("checkPartNames", () => {
     "xl/worksheets/sheet0.xml",
     "xl/worksheets/sheet01.xml",
     "xl/worksheets/Sheet1.xml",
-    "xl/worksheets/_rels/sheet1.xml.rels",
+    "xl/worksheets/_rels/sheet0.xml.rels",
     "xl/media/image1.png",
-    "xl/drawings/drawing1.xml",
+    "xl/drawings/drawing0.xml",
+    "xl/drawings/drawing01.xml",
     "xl/theme/theme2.xml",
-    "docProps/custom.xml",
+    "docProps/evil.xml",
+    "docProps/_rels/custom.xml.rels",
+    "customXml/item0.xml",
+    "customXml/evil.xml",
     "xl/sharedstrings.xml",
     "workbook.xml",
   ])("refuses %s (XLSX_PART_UNEXPECTED)", (name) => {
@@ -275,12 +279,12 @@ describe("end to end on a real LibreOffice workbook: never verified", () => {
       "XLSX_REL_TARGET",
     ],
     [
-      "a worksheet relationships part",
+      "a worksheet relationships part holding non-drawing relationships",
       () =>
         loWith({
           "xl/worksheets/_rels/sheet1.xml.rels": loText(ROOT_RELS),
         }),
-      "XLSX_PART_UNEXPECTED",
+      "XLSX_REL_TARGET",
     ],
     [
       "a decoy content-type override",

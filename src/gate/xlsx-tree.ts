@@ -108,6 +108,7 @@ export const LO_TREES: Readonly<
       "pageMargins",
       "pageSetup",
       "headerFooter",
+      "drawing",
     ],
     "worksheet/sheetPr": ["pageSetUpPr"],
     "worksheet/sheetViews": ["sheetView*"],
@@ -124,7 +125,18 @@ export const LO_TREES: Readonly<
     ...under("sst/si", STRING_ITEM),
   },
   styles: {
-    styleSheet: ["numFmts", "fonts", "fills", "borders", "cellStyleXfs", "cellXfs", "cellStyles"],
+    styleSheet: [
+      "numFmts",
+      "fonts",
+      "fills",
+      "borders",
+      "cellStyleXfs",
+      "cellXfs",
+      "cellStyles",
+      "colors",
+    ],
+    "styleSheet/colors": ["indexedColors"],
+    "styleSheet/colors/indexedColors": ["rgbColor*"],
     "styleSheet/numFmts": ["numFmt*"],
     "styleSheet/fonts": ["font*"],
     "styleSheet/fonts/font": RUN_PROPERTIES,
@@ -308,6 +320,7 @@ export const LO_ATTRS: Readonly<
       "copies",
     ],
     "worksheet/headerFooter": ["differentFirst", "differentOddEven"],
+    "worksheet/drawing": ["r:id"],
   },
   sst: {
     sst: ["xmlns", "count", "uniqueCount"],
@@ -343,6 +356,7 @@ export const LO_ATTRS: Readonly<
     "styleSheet/cellXfs/xf/protection": XF_PROTECTION,
     "styleSheet/cellStyles": ["count"],
     "styleSheet/cellStyles/cellStyle": ["name", "xfId", "builtinId"],
+    "styleSheet/colors/indexedColors/rgbColor": ["rgb"],
   },
   types: {
     Types: ["xmlns"],

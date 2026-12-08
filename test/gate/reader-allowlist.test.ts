@@ -1,0 +1,683 @@
+/**
+ * #1199: Narrow allowlist for benign parts in real LibreOffice/Excel OOXML files, plus
+ * root-cause regressions and one-or-more mutants per allowance proving that disguised fakes
+ * under every allowed name are still refused.
+ */
+import { deflateRawSync } from "node:zlib";
+import { describe, expect, it } from "vitest";
+import { readDocxDocument } from "../../src/gate/docx-document.ts";
+import { OoxmlError } from "../../src/gate/ooxml-package.ts";
+import { xlsxSeedDiff } from "../../src/gate/osworld-seed-diff.ts";
+import { readPptxDocument } from "../../src/gate/pptx-document.ts";
+import {
+  readXlsxDocument,
+  readZipEntries,
+  XLSX_LIMITS,
+  XlsxError,
+} from "../../src/gate/xlsx-document.ts";
+import { prescanXmlPart } from "../../src/gate/xlsx-prescan.ts";
+import { readXlsxStructure } from "../../src/gate/xlsx-structure.ts";
+import { cellKey, type XlsxCell, xlsxEntries } from "../../src/tasks/calc-xlsxgen.ts";
+import { writeZip } from "../../src/tasks/writer-docgen.ts";
+import { ap, docx, para, pptx, rPr, run, SLIDE_H, SLIDE_W, sp } from "./ooxml-fixtures.ts";
+import {
+  editOnce,
+  gateOn,
+  graderOn,
+  loEdit,
+  loText,
+  loWith,
+  ROOT_RELS,
+  SHEET1,
+  STYLES,
+  TYPES,
+} from "./xlsx-lo-mutate.ts";
+
+const enc = (s: string) => new TextEncoder().encode(s);
+const dec = (b: Uint8Array) => new TextDecoder().decode(b);
+
+const OD = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+const PKG_REL = "http://schemas.openxmlformats.org/package/2006/relationships";
+const CUSTOM_PROPS_NS = "http://schemas.openxmlformats.org/officeDocument/2006/custom-properties";
+const CUSTOM_PROPS_CT = "application/vnd.openxmlformats-officedocument.custom-properties+xml";
+const CUSTOM_XML_NS = "http://schemas.openxmlformats.org/officeDocument/2006/customXml";
+const CUSTOM_XML_PROPS_CT = "application/vnd.openxmlformats-officedocument.customXmlProperties+xml";
+const DRAWING_NS = "http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing";
+const A_NS = "http://schemas.openxmlformats.org/drawingml/2006/main";
+const DRAWING_CT = "application/vnd.openxmlformats-officedocument.drawing+xml";
+
+const DECL = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n';
+const DECL_PKG = '<?xml version="1.0" encoding="UTF-8"?>\n';
+
+const VALID_CUSTOM_PROPS = `${DECL}<Properties xmlns="${CUSTOM_PROPS_NS}" xmlns:vt="http://schemas.openxmlformats.org/officeDocument/2006/docPropsVTypes"></Properties>`;
+const VALID_DRAWING_EMPTY = `${DECL}<xdr:wsDr xmlns:xdr="${DRAWING_NS}" xmlns:a="${A_NS}"/>`;
+const VALID_DRAWING_PIC = `${DECL}<xdr:wsDr xmlns:xdr="${DRAWING_NS}" xmlns:a="${A_NS}"><xdr:twoCellAnchor><xdr:pic><xdr:blipFill><a:blip/></xdr:blipFill></xdr:pic></xdr:twoCellAnchor></xdr:wsDr>`;
+const VALID_DRAWING_SHAPE = `${DECL}<xdr:wsDr xmlns:xdr="${DRAWING_NS}" xmlns:a="${A_NS}"><xdr:twoCellAnchor><xdr:sp/></xdr:twoCellAnchor></xdr:wsDr>`;
+const VALID_CUSTOM_XML_ITEM = `${DECL_PKG}<FormTemplates xmlns="http://schemas.microsoft.com/sharepoint/v3/contenttype/forms"><Display>Form</Display></FormTemplates>`;
+const VALID_CUSTOM_XML_ITEM_PI = `${DECL_PKG}<?mso-contentType ?><FormTemplates xmlns="http://schemas.microsoft.com/sharepoint/v3/contenttype/forms"><Display>Form</Display></FormTemplates>`;
+const VALID_CUSTOM_XML_ITEM_PI_NOSPACE = `<?mso-contentType?><FormTemplates xmlns="http://schemas.microsoft.com/sharepoint/v3/contenttype/forms"><Display>Form</Display></FormTemplates>`;
+const VALID_CUSTOM_XML_PROPS = `${DECL_PKG}<ds:datastoreItem xmlns:ds="${CUSTOM_XML_NS}" ds:itemID="{10F6F3FF-A170-4132-9A3A-417413122759}"/>`;
+const VALID_CUSTOM_XML_RELS = `${DECL_PKG}<Relationships xmlns="${PKG_REL}"><Relationship Id="rId1" Type="${OD}/customXmlProps" Target="itemProps1.xml"/>\n</Relationships>`;
+
+function xlsxCode(bytes: Uint8Array): string {
+  try {
+    readXlsxDocument(bytes);
+    return "read";
+  } catch (err) {
+    if (err instanceof XlsxError) return err.code;
+    throw err;
+  }
+}
+
+function structCode(bytes: Uint8Array): string {
+  try {
+    readXlsxStructure(bytes);
+    return "read";
+  } catch (err) {
+    if (err instanceof OoxmlError) return err.code;
+    throw err;
+  }
+}
+
+function pptxCode(bytes: Uint8Array): string {
+  try {
+    readPptxDocument(bytes);
+    return "read";
+  } catch (err) {
+    if (err instanceof OoxmlError) return err.code;
+    throw err;
+  }
+}
+
+function docxCode(bytes: Uint8Array): string {
+  try {
+    readDocxDocument(bytes);
+    return "read";
+  } catch (err) {
+    if (err instanceof OoxmlError) return err.code;
+    throw err;
+  }
+}
+
+/** Patch entries of an existing zip archive (preserving all other entries). */
+function patchZip(
+  base: Uint8Array,
+  patches: Readonly<Record<string, Uint8Array | string | null>>,
+  deflateEntries?: ReadonlySet<string>,
+): Uint8Array {
+  const map = readZipEntries(base);
+  for (const [k, v] of Object.entries(patches)) {
+    if (v === null) map.delete(k);
+    else map.set(k, typeof v === "string" ? enc(v) : v);
+  }
+  return writeZip(
+    [...map.entries()].map(([name, data]) => ({
+      name,
+      data,
+      ...(deflateEntries?.has(name) ? { compress: true } : {}),
+    })),
+  );
+}
+
+/** Build a zip with one raw deflated entry (for zip-bomb ratio mutants without writing 20MB uncompressed). */
+function zipWithBombEntry(base: Uint8Array, entryName: string, sizeBytes: number): Uint8Array {
+  const payload = new Uint8Array(sizeBytes).fill(0x20); // highly compressible spaces
+  // Confirm the deflated ratio exceeds maxRatio (100x) and size > ratioGraceBytes (256 KiB).
+  const deflated = deflateRawSync(payload);
+  expect(payload.length).toBeGreaterThan(XLSX_LIMITS.ratioGraceBytes);
+  expect(payload.length).toBeGreaterThan(deflated.length * XLSX_LIMITS.maxRatio);
+  const map = readZipEntries(base);
+  map.set(entryName, payload);
+  return writeZip(
+    [...map.entries()].map(([name, data]) => ({
+      name,
+      data,
+      compress: name === entryName,
+    })),
+  );
+}
+
+function withDocPropsCustom(opts?: {
+  content?: string;
+  contentType?: string;
+  skipRel?: boolean;
+  skipOverride?: boolean;
+  extraRelAttr?: string;
+}): Uint8Array {
+  const rel = `<Relationship Id="rId4" Type="${OD}/custom-properties" Target="docProps/custom.xml"${opts?.extraRelAttr ?? ""}/>`;
+  const override = `<Override PartName="/docProps/custom.xml" ContentType="${opts?.contentType ?? CUSTOM_PROPS_CT}"/>`;
+  return loWith({
+    ...(opts?.skipRel
+      ? {}
+      : {
+          [ROOT_RELS]: editOnce(
+            loText(ROOT_RELS),
+            "\n</Relationships>",
+            `${rel}\n</Relationships>`,
+          ),
+        }),
+    ...(opts?.skipOverride
+      ? {}
+      : { [TYPES]: editOnce(loText(TYPES), "\n</Types>", `${override}\n</Types>`) }),
+    "docProps/custom.xml": opts?.content ?? VALID_CUSTOM_PROPS,
+  });
+}
+
+function withXlsxDrawing(opts?: {
+  drawingXml?: string;
+  contentType?: string;
+  skipOverride?: boolean;
+  skipSheetTag?: boolean;
+  sheetRelsXml?: string;
+  drawingRelsXml?: string;
+}): Uint8Array {
+  const sheetRels =
+    opts?.sheetRelsXml ??
+    `${DECL_PKG}<Relationships xmlns="${PKG_REL}"><Relationship Id="rId1" Type="${OD}/drawing" Target="../drawings/drawing1.xml"/>\n</Relationships>`;
+  const override = `<Override PartName="/xl/drawings/drawing1.xml" ContentType="${opts?.contentType ?? DRAWING_CT}"/>`;
+  const relsOverride = `<Override PartName="/xl/worksheets/_rels/sheet1.xml.rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>`;
+  return loWith({
+    ...(opts?.skipSheetTag
+      ? {}
+      : {
+          [SHEET1]: editOnce(loText(SHEET1), "</worksheet>", '<drawing r:id="rId1"/></worksheet>'),
+        }),
+    "xl/worksheets/_rels/sheet1.xml.rels": sheetRels,
+    "xl/drawings/drawing1.xml": opts?.drawingXml ?? VALID_DRAWING_EMPTY,
+    ...(opts?.drawingRelsXml !== undefined
+      ? { "xl/drawings/_rels/drawing1.xml.rels": opts.drawingRelsXml }
+      : {}),
+    [TYPES]: editOnce(
+      loText(TYPES),
+      "\n</Types>",
+      `${relsOverride}${opts?.skipOverride ? "" : override}\n</Types>`,
+    ),
+  });
+}
+
+function withXlsxCustomXml(opts?: {
+  target?: string;
+  itemXml?: string;
+  propsXml?: string;
+  itemRelsXml?: string;
+  itemCt?: string;
+  propsCt?: string;
+  rootRelExtra?: string;
+}): Uint8Array {
+  const rel = `<Relationship Id="rId4" Type="${OD}/customXml" Target="${opts?.target ?? "../customXml/item1.xml"}"${opts?.rootRelExtra ?? ""}/>`;
+  const overrides = [
+    opts?.itemCt !== undefined
+      ? `<Override PartName="/customXml/item1.xml" ContentType="${opts.itemCt}"/>`
+      : "",
+    `<Override PartName="/customXml/itemProps1.xml" ContentType="${opts?.propsCt ?? CUSTOM_XML_PROPS_CT}"/>`,
+  ].join("");
+  return loWith({
+    [ROOT_RELS]: editOnce(loText(ROOT_RELS), "\n</Relationships>", `${rel}\n</Relationships>`),
+    [TYPES]: editOnce(loText(TYPES), "\n</Types>", `${overrides}\n</Types>`),
+    "customXml/item1.xml": opts?.itemXml ?? VALID_CUSTOM_XML_ITEM,
+    "customXml/itemProps1.xml": opts?.propsXml ?? VALID_CUSTOM_XML_PROPS,
+    "customXml/_rels/item1.xml.rels": opts?.itemRelsXml ?? VALID_CUSTOM_XML_RELS,
+  });
+}
+
+const baseDeck = () =>
+  pptx([{ tree: sp("title", [0, 0, SLIDE_W, SLIDE_H / 5], ap([["Hello", rPr("")]])) }]);
+
+function pptxWithCustomXml(opts?: {
+  rootTarget?: string;
+  rootType?: string;
+  rootExtra?: string;
+  itemXml?: string;
+  propsXml?: string;
+  itemRelsXml?: string;
+  itemCt?: string;
+  propsCt?: string;
+  extraEntry?: [string, string];
+}): Uint8Array {
+  const base = baseDeck();
+  const entries = readZipEntries(base);
+  const rootRels = dec(entries.get("_rels/.rels") as Uint8Array).replace(
+    "</Relationships>",
+    `<Relationship Id="rId9" Type="${opts?.rootType ?? `${OD}/customXml`}" Target="${opts?.rootTarget ?? "../customXml/item1.xml"}"${opts?.rootExtra ?? ""}/></Relationships>`,
+  );
+  const types = dec(entries.get("[Content_Types].xml") as Uint8Array).replace(
+    "</Types>",
+    `${opts?.itemCt ? `<Override PartName="/customXml/item1.xml" ContentType="${opts.itemCt}"/>` : ""}<Override PartName="/customXml/itemProps1.xml" ContentType="${opts?.propsCt ?? CUSTOM_XML_PROPS_CT}"/></Types>`,
+  );
+  return patchZip(base, {
+    "_rels/.rels": rootRels,
+    "[Content_Types].xml": types,
+    "customXml/item1.xml": opts?.itemXml ?? VALID_CUSTOM_XML_ITEM_PI,
+    "customXml/itemProps1.xml": opts?.propsXml ?? VALID_CUSTOM_XML_PROPS,
+    "customXml/_rels/item1.xml.rels": opts?.itemRelsXml ?? VALID_CUSTOM_XML_RELS,
+    ...(opts?.extraEntry ? { [opts.extraEntry[0]]: opts.extraEntry[1] } : {}),
+  });
+}
+
+// ---------------------------------------------------------------------------
+// 1. docProps/custom.xml
+// ---------------------------------------------------------------------------
+
+describe("#1199 allowance 1: docProps/custom.xml", () => {
+  it("accepts a real LibreOffice workbook carrying docProps/custom.xml, and the grader agrees", async () => {
+    const bytes = withDocPropsCustom();
+    expect(xlsxCode(bytes)).toBe("read");
+    expect((await gateOn(bytes)).verdict).toBe("verified");
+    expect(graderOn(bytes)).toBe("pass");
+  });
+
+  it("mutants (xlsx): disguised fakes under docProps/custom.xml are refused", () => {
+    // Non-XML bytes
+    expect(xlsxCode(withDocPropsCustom({ content: "NOT XML AT ALL" }))).toBe("XLSX_PRESCAN_DECL");
+    // Wrong content type override
+    expect(xlsxCode(withDocPropsCustom({ contentType: "application/xml" }))).toBe(
+      "XLSX_CONTENT_TYPE",
+    );
+    // Missing content type override
+    expect(xlsxCode(withDocPropsCustom({ skipOverride: true }))).toBe("XLSX_CONTENT_TYPE");
+    // Wrong root element (decoy workbook/worksheet)
+    expect(
+      xlsxCode(
+        withDocPropsCustom({
+          content: `${DECL}<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"/>`,
+        }),
+      ),
+    ).toBe("XLSX_CONTENT_TYPE");
+    // Decoy structural element nested inside valid Properties root
+    expect(
+      xlsxCode(
+        withDocPropsCustom({
+          content: `${DECL}<Properties xmlns="${CUSTOM_PROPS_NS}"><sheetData/></Properties>`,
+        }),
+      ),
+    ).toBe("XLSX_TREE_ELEMENT");
+    // Unreferenced docProps/custom.xml (no package relationship)
+    expect(xlsxCode(withDocPropsCustom({ skipRel: true }))).toBe("XLSX_PART_UNREFERENCED");
+    // External relationship on docProps/custom.xml
+    expect(xlsxCode(withDocPropsCustom({ extraRelAttr: ' TargetMode="External"' }))).toBe(
+      "XLSX_EXTERNAL_LINK",
+    );
+    // Unexpected docProps/_rels/custom.xml.rels
+    expect(
+      xlsxCode(
+        patchZip(withDocPropsCustom(), {
+          "docProps/_rels/custom.xml.rels": `${DECL_PKG}<Relationships xmlns="${PKG_REL}"><Relationship Id="rId1" Type="${OD}/hyperlink" Target="https://evil.example/" TargetMode="External"/></Relationships>`,
+        }),
+      ),
+    ).toBe("XLSX_PART_UNEXPECTED");
+    // Oversized / zip bomb under docProps/custom.xml
+    expect(
+      xlsxCode(zipWithBombEntry(withDocPropsCustom(), "docProps/custom.xml", 512 * 1024)),
+    ).toBe("XLSX_RATIO_EXCEEDED");
+  });
+
+  it("mutants (docx/pptx via ooxml-package): valid docProps/custom.xml accepted, disguised fakes refused", () => {
+    const base = docx({ body: para(run("Hello")) });
+    const entries = readZipEntries(base);
+    const valid = patchZip(base, {
+      "_rels/.rels": dec(entries.get("_rels/.rels") as Uint8Array).replace(
+        "</Relationships>",
+        `<Relationship Id="rId9" Type="${OD}/custom-properties" Target="docProps/custom.xml"/></Relationships>`,
+      ),
+      "[Content_Types].xml": dec(entries.get("[Content_Types].xml") as Uint8Array).replace(
+        "</Types>",
+        `<Override PartName="/docProps/custom.xml" ContentType="${CUSTOM_PROPS_CT}"/></Types>`,
+      ),
+      "docProps/custom.xml": VALID_CUSTOM_PROPS,
+    });
+    expect(docxCode(valid)).toBe("read");
+    // Not XML
+    expect(docxCode(patchZip(valid, { "docProps/custom.xml": "plain text not xml" }))).toBe(
+      "OOXML_XML_MALFORMED",
+    );
+    // Wrong content type
+    expect(
+      docxCode(
+        patchZip(valid, {
+          "[Content_Types].xml": dec(
+            readZipEntries(valid).get("[Content_Types].xml") as Uint8Array,
+          ).replace(CUSTOM_PROPS_CT, "application/xml"),
+        }),
+      ),
+    ).toBe("OOXML_CONTENT_TYPE");
+    // External relationship carried by docProps/_rels/custom.xml.rels
+    expect(
+      docxCode(
+        patchZip(valid, {
+          "docProps/_rels/custom.xml.rels": `${DECL_PKG}<Relationships xmlns="${PKG_REL}"><Relationship Id="rId1" Type="${OD}/hyperlink" Target="https://evil.example/" TargetMode="External"/></Relationships>`,
+        }),
+      ),
+    ).toBe("OOXML_EXTERNAL_LINK");
+    // Zip bomb
+    expect(docxCode(zipWithBombEntry(valid, "docProps/custom.xml", 512 * 1024))).toBe(
+      "OOXML_RATIO_EXCEEDED",
+    );
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 2. customXml/item*.xml, customXml/itemProps*.xml, and their _rels
+// ---------------------------------------------------------------------------
+
+describe("#1199 allowance 2: customXml/item*, itemProps*, and _rels", () => {
+  it("accepts package-level ../customXml/item*.xml in pptx (with SharePoint mso-contentType PI) and xlsx", async () => {
+    expect(pptxCode(pptxWithCustomXml())).toBe("read");
+    expect(pptxCode(pptxWithCustomXml({ itemXml: VALID_CUSTOM_XML_ITEM_PI_NOSPACE }))).toBe("read");
+    expect(pptxCode(pptxWithCustomXml({ rootTarget: "customXml/item1.xml" }))).toBe("read");
+
+    const x = withXlsxCustomXml();
+    expect(xlsxCode(x)).toBe("read");
+    expect((await gateOn(x)).verdict).toBe("verified");
+    expect(graderOn(x)).toBe("pass");
+  });
+
+  it("mutants (pptx/ooxml): disguised fakes and external targets under customXml are refused", () => {
+    // External target in _rels/.rels
+    expect(
+      pptxCode(
+        pptxWithCustomXml({
+          rootTarget: "https://evil.example/item1.xml",
+          rootExtra: ' TargetMode="External"',
+        }),
+      ),
+    ).toBe("OOXML_EXTERNAL_LINK");
+    // External target inside customXml/_rels/item1.xml.rels (even with hyperlink type!)
+    expect(
+      pptxCode(
+        pptxWithCustomXml({
+          itemRelsXml: `${DECL_PKG}<Relationships xmlns="${PKG_REL}"><Relationship Id="rId1" Type="${OD}/hyperlink" Target="https://evil.example/" TargetMode="External"/></Relationships>`,
+        }),
+      ),
+    ).toBe("OOXML_EXTERNAL_LINK");
+    // Path traversal climbing above root for non-customXml or non-item target
+    expect(pptxCode(pptxWithCustomXml({ rootTarget: "../ppt/presentation.xml" }))).toBe(
+      "OOXML_REL_TARGET",
+    );
+    expect(pptxCode(pptxWithCustomXml({ rootTarget: "../../customXml/item1.xml" }))).toBe(
+      "OOXML_REL_TARGET",
+    );
+    expect(pptxCode(pptxWithCustomXml({ rootTarget: "../customXml/item0.xml" }))).toBe(
+      "OOXML_REL_TARGET",
+    );
+    expect(
+      pptxCode(
+        pptxWithCustomXml({
+          rootType: `${OD}/extended-properties`,
+          rootTarget: "../customXml/item1.xml",
+        }),
+      ),
+    ).toBe("OOXML_REL_TARGET");
+    // Disallowed PI / DTD / non-XML inside customXml/item1.xml
+    expect(pptxCode(pptxWithCustomXml({ itemXml: `${DECL_PKG}<?evil payload?><a/>` }))).toBe(
+      "OOXML_XML_UNSUPPORTED",
+    );
+    expect(
+      pptxCode(pptxWithCustomXml({ itemXml: `${DECL_PKG}<!DOCTYPE a [<!ENTITY x "y">]><a/>` })),
+    ).toBe("OOXML_DTD");
+    expect(pptxCode(pptxWithCustomXml({ itemXml: "not xml" }))).toBe("OOXML_XML_MALFORMED");
+    // Wrong content type on item or itemProps
+    expect(pptxCode(pptxWithCustomXml({ itemCt: "application/octet-stream" }))).toBe(
+      "OOXML_CONTENT_TYPE",
+    );
+    expect(pptxCode(pptxWithCustomXml({ propsCt: "application/xml" }))).toBe("OOXML_CONTENT_TYPE");
+    // Unexpected file under customXml/
+    expect(pptxCode(pptxWithCustomXml({ extraEntry: ["customXml/evil.xml", "<a/>"] }))).toBe(
+      "OOXML_PART_UNEXPECTED",
+    );
+    // Zip bomb under customXml/item1.xml
+    expect(pptxCode(zipWithBombEntry(pptxWithCustomXml(), "customXml/item1.xml", 512 * 1024))).toBe(
+      "OOXML_RATIO_EXCEEDED",
+    );
+  });
+
+  it("mutants (xlsx): disguised fakes under customXml are refused", () => {
+    // External target in customXml/_rels/item1.xml.rels
+    expect(
+      xlsxCode(
+        withXlsxCustomXml({
+          itemRelsXml: `${DECL_PKG}<Relationships xmlns="${PKG_REL}"><Relationship Id="rId1" Type="${OD}/customXmlProps" Target="https://evil.example/" TargetMode="External"/></Relationships>`,
+        }),
+      ),
+    ).toBe("XLSX_EXTERNAL_LINK");
+    // Wrong content type on itemProps1.xml
+    expect(xlsxCode(withXlsxCustomXml({ propsCt: "application/xml" }))).toBe("XLSX_CONTENT_TYPE");
+    // Decoy element inside customXml/item1.xml
+    expect(
+      xlsxCode(
+        withXlsxCustomXml({ itemXml: `${DECL_PKG}<FormTemplates><sheetData/></FormTemplates>` }),
+      ),
+    ).toBe("XLSX_TREE_ELEMENT");
+    // Zip bomb
+    expect(xlsxCode(zipWithBombEntry(withXlsxCustomXml(), "customXml/item1.xml", 512 * 1024))).toBe(
+      "XLSX_RATIO_EXCEEDED",
+    );
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 3. xlsx drawing parts + #1195 collateral and picture diff
+// ---------------------------------------------------------------------------
+
+describe("#1199 allowance 3: xlsx drawing parts and #1195 collateral/picture diff", () => {
+  it("accepts a valid drawing part (empty or with empty drawing rels), and the grader agrees", async () => {
+    const empty = withXlsxDrawing();
+    expect(xlsxCode(empty)).toBe("read");
+    expect(structCode(empty)).toBe("read");
+    expect((await gateOn(empty)).verdict).toBe("verified");
+    expect(graderOn(empty)).toBe("pass");
+
+    const withEmptyDrawingRels = withXlsxDrawing({
+      drawingRelsXml: `${DECL_PKG}<Relationships xmlns="${PKG_REL}">\n</Relationships>`,
+    });
+    expect(xlsxCode(withEmptyDrawingRels)).toBe("read");
+    expect(structCode(withEmptyDrawingRels)).toBe("read");
+  });
+
+  it("mutants: disguised fakes under xl/drawings/drawing*.xml are refused", () => {
+    // Zip bomb in drawing1.xml
+    expect(
+      xlsxCode(zipWithBombEntry(withXlsxDrawing(), "xl/drawings/drawing1.xml", 512 * 1024)),
+    ).toBe("XLSX_RATIO_EXCEEDED");
+    expect(
+      structCode(zipWithBombEntry(withXlsxDrawing(), "xl/drawings/drawing1.xml", 512 * 1024)),
+    ).toBe("OOXML_RATIO_EXCEEDED");
+    // Not a drawing content type
+    expect(xlsxCode(withXlsxDrawing({ contentType: "application/xml" }))).toBe("XLSX_CONTENT_TYPE");
+    expect(structCode(withXlsxDrawing({ contentType: "application/xml" }))).toBe(
+      "OOXML_CONTENT_TYPE",
+    );
+    expect(xlsxCode(withXlsxDrawing({ skipOverride: true }))).toBe("XLSX_CONTENT_TYPE");
+    // Non-XML bytes
+    expect(xlsxCode(withXlsxDrawing({ drawingXml: "not xml" }))).toBe("XLSX_PRESCAN_DECL");
+    // Wrong root element
+    expect(
+      xlsxCode(
+        withXlsxDrawing({
+          drawingXml: `${DECL}<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"/>`,
+        }),
+      ),
+    ).toBe("XLSX_CONTENT_TYPE");
+    // Decoy element inside wsDr
+    expect(
+      xlsxCode(
+        withXlsxDrawing({
+          drawingXml: `${DECL}<xdr:wsDr xmlns:xdr="${DRAWING_NS}"><sheetData/></xdr:wsDr>`,
+        }),
+      ),
+    ).toBe("XLSX_TREE_ELEMENT");
+    // Missing <drawing r:id="..."/> in sheet1.xml (unreferenced drawing)
+    expect(xlsxCode(withXlsxDrawing({ skipSheetTag: true }))).toBe("XLSX_PART_UNREFERENCED");
+    // External target inside xl/drawings/_rels/drawing1.xml.rels
+    const extDrawingRels = withXlsxDrawing({
+      drawingRelsXml: `${DECL_PKG}<Relationships xmlns="${PKG_REL}"><Relationship Id="rId1" Type="${OD}/image" Target="https://evil.example/x.png" TargetMode="External"/></Relationships>`,
+    });
+    expect(xlsxCode(extDrawingRels)).toBe("XLSX_EXTERNAL_LINK");
+    expect(structCode(extDrawingRels)).toBe("OOXML_EXTERNAL_LINK");
+  });
+
+  it("#1195 collateral and picture diff counts drawing objects and pictures", () => {
+    const makeBook = (drawingXml?: string) => {
+      const cells = new Map<string, XlsxCell>([
+        [cellKey(0, 0), { kind: "text", text: "Name" }],
+        [cellKey(0, 1), { kind: "text", text: "Val" }],
+        [cellKey(1, 0), { kind: "text", text: "Ada" }],
+        [cellKey(1, 1), { kind: "number", value: 42 }],
+      ]);
+      const base = xlsxEntries([{ name: "Sheet1", cells }]);
+      if (drawingXml === undefined) return writeZip(base);
+      const patched = base.map((e) => {
+        if (e.name === "xl/worksheets/sheet1.xml") {
+          return {
+            name: e.name,
+            data: enc(dec(e.data).replace("</worksheet>", '<drawing r:id="rId1"/></worksheet>')),
+          };
+        }
+        if (e.name === "[Content_Types].xml") {
+          return {
+            name: e.name,
+            data: enc(
+              dec(e.data).replace(
+                "</Types>",
+                `<Override PartName="/xl/drawings/drawing1.xml" ContentType="${DRAWING_CT}"/></Types>`,
+              ),
+            ),
+          };
+        }
+        return e;
+      });
+      patched.push(
+        {
+          name: "xl/worksheets/_rels/sheet1.xml.rels",
+          data: enc(
+            `${DECL_PKG}<Relationships xmlns="${PKG_REL}"><Relationship Id="rId1" Type="${OD}/drawing" Target="../drawings/drawing1.xml"/></Relationships>`,
+          ),
+        },
+        { name: "xl/drawings/drawing1.xml", data: enc(drawingXml) },
+      );
+      return writeZip(patched);
+    };
+
+    const noDrawing = readXlsxStructure(makeBook());
+    const emptyDrawing = readXlsxStructure(makeBook(VALID_DRAWING_EMPTY));
+    const onePic = readXlsxStructure(makeBook(VALID_DRAWING_PIC));
+    const oneShape = readXlsxStructure(makeBook(VALID_DRAWING_SHAPE));
+
+    expect(noDrawing[0]).toMatchObject({ drawings: 0, pictures: 0 });
+    expect(emptyDrawing[0]).toMatchObject({ drawings: 0, pictures: 0 });
+    expect(onePic[0]).toMatchObject({ drawings: 1, pictures: 1 });
+    expect(oneShape[0]).toMatchObject({ drawings: 1, pictures: 0 });
+
+    // Empty <xdr:wsDr/> (as in Google Sheets seeds) dropped on LO save: 0 === 0 -> same
+    expect(xlsxSeedDiff(emptyDrawing, noDrawing, []).outcome).toBe("same");
+    // Picture kept: 1 === 1 -> same
+    expect(xlsxSeedDiff(onePic, onePic, []).outcome).toBe("same");
+    // Picture deleted: 1 -> 0 -> changed (refuted)
+    expect(xlsxSeedDiff(onePic, noDrawing, [])).toMatchObject({
+      outcome: "changed",
+      why: expect.stringMatching(/drawings or pictures/),
+    });
+    // Picture added: 0 -> 1 -> changed (refuted)
+    expect(xlsxSeedDiff(noDrawing, onePic, []).outcome).toBe("changed");
+    // Picture replaced by non-picture shape: (1,1) -> (1,0) -> changed (refuted)
+    expect(xlsxSeedDiff(onePic, oneShape, []).outcome).toBe("changed");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 4. LibreOffice 7.3 (R1 fleet) worksheet 5-xmlns root & styles <colors>
+// ---------------------------------------------------------------------------
+
+describe("#1199 LibreOffice 7.3 fleet save compatibility", () => {
+  it("accepts LO 7.3 worksheet root (without xmlns:xr2) and styles <colors><indexedColors><rgbColor>", async () => {
+    const lo73Sheet = loEdit(
+      SHEET1,
+      ' xmlns:xr2="http://schemas.microsoft.com/office/spreadsheetml/2015/revision2"',
+      "",
+    );
+    expect(xlsxCode(lo73Sheet)).toBe("read");
+    expect((await gateOn(lo73Sheet)).verdict).toBe("verified");
+    expect(graderOn(lo73Sheet)).toBe("pass");
+
+    const withColors = loEdit(
+      STYLES,
+      "</styleSheet>",
+      '<colors><indexedColors><rgbColor rgb="FF000000"/><rgbColor rgb="FF374151"/></indexedColors></colors></styleSheet>',
+    );
+    expect(xlsxCode(withColors)).toBe("read");
+    expect((await gateOn(withColors)).verdict).toBe("verified");
+    expect(graderOn(withColors)).toBe("pass");
+  });
+
+  it("mutants: missing another xmlns or decoy inside <colors> is still refused", () => {
+    const missingMc = loEdit(
+      SHEET1,
+      ' xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"',
+      "",
+    );
+    expect(xlsxCode(missingMc)).toBe("XLSX_PRESCAN_NAMESPACE");
+
+    const decoyInColors = loEdit(
+      STYLES,
+      "</styleSheet>",
+      '<colors><indexedColors><numFmt numFmtId="165" formatCode="0"/></indexedColors></colors></styleSheet>',
+    );
+    expect(xlsxCode(decoyInColors)).toBe("XLSX_TREE_ELEMENT");
+
+    const badColorAttr = loEdit(
+      STYLES,
+      "</styleSheet>",
+      '<colors><indexedColors><rgbColor rgb="FF000000" extra="1"/></indexedColors></colors></styleSheet>',
+    );
+    expect(xlsxCode(badColorAttr)).toBe("XLSX_TREE_ATTRIBUTE");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 5. Root-cause regressions: DOCX_PROPERTY & XLSX_PRESCAN_SYNTAX
+// ---------------------------------------------------------------------------
+
+describe("#1199 root causes: DOCX_PROPERTY (w:spacing/@w:line) and XLSX_PRESCAN_SYNTAX", () => {
+  it("accepts finite decimal w:spacing/@w:line written by Google Docs (e.g. 0e47de2a)", () => {
+    const bytes = docx({
+      body: para(run("Hello"), '<w:spacing w:line="406.9565217391305" w:lineRule="auto"/>'),
+    });
+    const doc = readDocxDocument(bytes);
+    expect(doc.paragraphs[0]?.line).toBeCloseTo(406.9565217391305, 10);
+  });
+
+  it("mutants: malformed w:spacing/@w:line or decimal on w:sz / w:tab/@w:pos is still DOCX_PROPERTY", () => {
+    for (const bad of [
+      "abc",
+      "12pt",
+      "1e3",
+      "NaN",
+      "Infinity",
+      "12.",
+      ".5",
+      "1.00000000000000001",
+    ]) {
+      expect(
+        docxCode(docx({ body: para(run("Hello"), `<w:spacing w:line="${bad}"/>`) })),
+        bad,
+      ).toBe("DOCX_PROPERTY");
+    }
+    // w:sz and w:tab/@w:pos remain strict integers
+    expect(docxCode(docx({ body: para(run("Hello", '<w:sz w:val="24.5"/>')) }))).toBe(
+      "DOCX_PROPERTY",
+    );
+    expect(
+      docxCode(
+        docx({ body: para(run("Hello"), '<w:tabs><w:tab w:val="left" w:pos="720.5"/></w:tabs>') }),
+      ),
+    ).toBe("DOCX_PROPERTY");
+  });
+
+  it("XLSX_PRESCAN_SYNTAX: CRLF and bare CR after XML declaration stay refused", () => {
+    const crlf =
+      '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\r\n<sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"/>';
+    const cr =
+      '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\r<sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"/>';
+    expect(prescanXmlPart(enc(crlf), "sst")).toBe("XLSX_PRESCAN_SYNTAX");
+    expect(prescanXmlPart(enc(cr), "sst")).toBe("XLSX_PRESCAN_SYNTAX");
+  });
+});

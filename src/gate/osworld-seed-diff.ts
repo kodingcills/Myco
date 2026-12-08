@@ -196,6 +196,11 @@ export function xlsxSeedDiff(
       if (sheet.cells !== other.cells) out.push(changed("a sheet changed kind"));
       continue; // a chart sheet: its content is not compared (a limit)
     }
+    if (sheet.drawings !== other.drawings || sheet.pictures !== other.pictures) {
+      out.push(
+        changed("drawings or pictures outside the checked targets differ from the sealed seed"),
+      );
+    }
     if (i === 0) {
       out.push(firstSheetDiff(sheet.cells, other.cells, checks));
       continue;

@@ -92,10 +92,17 @@
 import { crc32, inflateRawSync } from "node:zlib";
 import { cellRef } from "../core/filepersist.ts";
 import {
+  CUSTOM_XML_ITEM_PART,
+  CUSTOM_XML_PROPS_PART,
+  CUSTOM_XML_RELS_PART,
   checkPartNames,
   checkRelationships,
+  DRAWING_PART,
+  DRAWING_RELS_PART,
   type PartsCode,
   type RawRelationship,
+  SHEET_PART,
+  SHEET_RELS_PART,
 } from "./xlsx-parts.ts";
 import {
   type ContentPartKind,
@@ -524,7 +531,10 @@ const XML_DECL =
   /^<\?xml\s+version\s*=\s*(["'])1\.[0-9]+\1(?:\s+encoding\s*=\s*(["'])utf-8\2)?(?:\s+standalone\s*=\s*(["'])(?:yes|no)\3)?\s*\?>/i;
 
 /** Parse one XML part. UTF-8 only; no DTD, CDATA or processing instructions. */
-export function parseXml(bytes: Uint8Array): XmlElement {
+export function parseXml(
+  bytes: Uint8Array,
+  options?: { readonly allowMsoContentTypePi?: boolean },
+): XmlElement {
   let text: string;
   try {
     text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: false }).decode(bytes);
@@ -567,6 +577,16 @@ export function parseXml(bytes: Uint8Array): XmlElement {
       continue;
     }
     if (text.startsWith("<!DOCTYPE", i) || text.startsWith("<!ENTITY", i)) fail("XLSX_DTD");
+    if (options?.allowMsoContentTypePi) {
+      if (text.startsWith("<?mso-contentType ?>", i)) {
+        i += "<?mso-contentType ?>".length;
+        continue;
+      }
+      if (text.startsWith("<?mso-contentType?>", i)) {
+        i += "<?mso-contentType?>".length;
+        continue;
+      }
+    }
     if (text.startsWith("<!", i) || text.startsWith("<?", i)) fail("XLSX_XML_UNSUPPORTED");
     if (text.startsWith("</", i)) {
       CLOSE_TAG.lastIndex = i;
@@ -660,6 +680,14 @@ const REL_TYPE = {
 } as const;
 const WORKBOOK_CONTENT_TYPE =
   "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml";
+const CUSTOM_PROPS_CONTENT_TYPE =
+  "application/vnd.openxmlformats-officedocument.custom-properties+xml";
+const CUSTOM_PROPS_NS = "http://schemas.openxmlformats.org/officeDocument/2006/custom-properties";
+const DRAWING_CONTENT_TYPE = "application/vnd.openxmlformats-officedocument.drawing+xml";
+const DRAWING_NS = "http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing";
+const CUSTOM_XML_PROPS_CONTENT_TYPE =
+  "application/vnd.openxmlformats-officedocument.customXmlProperties+xml";
+const CUSTOM_XML_NS = "http://schemas.openxmlformats.org/officeDocument/2006/customXml";
 
 /** The part's root must be `{ns}local`, under any prefix (or the default namespace). */
 function rootIn(element: XmlElement, ns: string, local: string): XmlElement {
@@ -704,7 +732,13 @@ function relationships(
     if (id === undefined || type === undefined || target === undefined || out.has(id))
       fail("XLSX_NOT_WORKBOOK");
     if (rel.attrs.get("TargetMode") === "External") fail("XLSX_EXTERNAL_LINK");
-    out.set(id, { type, target: resolvePart(owner, target) });
+    const resolved =
+      owner === "" &&
+      type === `${NS.rel}/customXml` &&
+      /^(?:\.\.\/)?customXml\/item[1-9][0-9]*\.xml$/.test(target)
+        ? target.replace(/^\.\.\//, "")
+        : resolvePart(owner, target);
+    out.set(id, { type, target: resolved });
   }
   return out;
 }
@@ -747,12 +781,19 @@ function rawRelationships(part: XmlElement | undefined): RawRelationship[] {
   }));
 }
 
-/** The content type the package declares for `part` (Override, else Default by extension). */
-function contentTypeOf(types: XmlElement, part: string): string | undefined {
+/** The explicit Override content type the package declares for `part`, if any. */
+function overrideContentTypeOf(types: XmlElement, part: string): string | undefined {
   for (const o of elements(types, "Override")) {
     if (o.attrs.get("PartName")?.toLowerCase() === `/${part}`.toLowerCase())
       return o.attrs.get("ContentType");
   }
+  return undefined;
+}
+
+/** The content type the package declares for `part` (Override, else Default by extension). */
+function contentTypeOf(types: XmlElement, part: string): string | undefined {
+  const override = overrideContentTypeOf(types, part);
+  if (override !== undefined) return override;
   const ext = part.slice(part.lastIndexOf(".") + 1).toLowerCase();
   for (const d of elements(types, "Default")) {
     if (d.attrs.get("Extension")?.toLowerCase() === ext) return d.attrs.get("ContentType");
@@ -1517,14 +1558,68 @@ export function readXlsxDocument(bytes: Uint8Array): XlsxDocument {
     if (rel.type.endsWith("/macrosheet") || rel.type.endsWith("/xlMacrosheet")) fail("XLSX_MACROS");
     return rel;
   });
+  const sheetRelsMap = new Map<string, RawRelationship[]>();
+  const sheetDrawingIds = new Map<string, (string | undefined)[]>();
+  const drawingRelsMap = new Map<string, RawRelationship[]>();
+  const customXmlRelsMap = new Map<string, RawRelationship[]>();
+  for (const [name, root] of parts) {
+    if (SHEET_RELS_PART.test(name)) {
+      const owner = name.replace("/_rels/", "/").replace(/\.rels$/, "");
+      sheetRelsMap.set(owner, rawRelationships(root));
+    } else if (SHEET_PART.test(name)) {
+      const drawings = elements(root, "drawing");
+      if (drawings.length > 0)
+        sheetDrawingIds.set(
+          name,
+          drawings.map((d) => d.attrs.get("r:id")),
+        );
+    } else if (DRAWING_RELS_PART.test(name)) {
+      const owner = name.replace("/_rels/", "/").replace(/\.rels$/, "");
+      drawingRelsMap.set(owner, rawRelationships(root));
+    } else if (CUSTOM_XML_RELS_PART.test(name)) {
+      const owner = name.replace("/_rels/", "/").replace(/\.rels$/, "");
+      customXmlRelsMap.set(owner, rawRelationships(root));
+    }
+  }
   const relsRefusal = checkRelationships({
     names: entries.keys(),
     rootRels: rawRelationships(parts.get("_rels/.rels")),
     workbookRels: rawRelationships(parts.get("xl/_rels/workbook.xml.rels")),
     sheetIds: sheets.map((s) => s.attrs.get("r:id")),
     overrides: elements(types, "Override").map((o) => o.attrs.get("PartName")),
+    sheetRels: sheetRelsMap,
+    sheetDrawingIds,
+    drawingRels: drawingRelsMap,
+    customXmlRels: customXmlRelsMap,
   });
   if (relsRefusal) fail(relsRefusal);
+  // Narrow content-type and root-element checks for every optional benign part (#1199).
+  for (const [name, root] of parts) {
+    if (name === "docProps/custom.xml") {
+      if (
+        overrideContentTypeOf(types, name) !== CUSTOM_PROPS_CONTENT_TYPE ||
+        root.local !== "Properties" ||
+        root.ns !== CUSTOM_PROPS_NS
+      )
+        fail("XLSX_CONTENT_TYPE");
+    } else if (DRAWING_PART.test(name)) {
+      if (
+        overrideContentTypeOf(types, name) !== DRAWING_CONTENT_TYPE ||
+        root.local !== "wsDr" ||
+        root.ns !== DRAWING_NS
+      )
+        fail("XLSX_CONTENT_TYPE");
+    } else if (CUSTOM_XML_ITEM_PART.test(name)) {
+      if (contentTypeOf(types, name) !== "application/xml") fail("XLSX_CONTENT_TYPE");
+    } else if (CUSTOM_XML_PROPS_PART.test(name)) {
+      if (
+        overrideContentTypeOf(types, name) !== CUSTOM_XML_PROPS_CONTENT_TYPE ||
+        root.local !== "datastoreItem" ||
+        root.ns !== CUSTOM_XML_NS
+      )
+        fail("XLSX_CONTENT_TYPE");
+    }
+  }
   const first = sheetRels[0] as Relationship;
   if (first.type !== REL_TYPE.worksheet) fail("XLSX_NOT_WORKBOOK");
 
