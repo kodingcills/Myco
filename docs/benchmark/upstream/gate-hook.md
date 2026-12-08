@@ -846,10 +846,11 @@ XML parser (`ooxml-package.ts`).
 A spec marked `uncertain` is always uncertain. If a task has no spec, the gate refuses to
 start for it, and the hook answers uncertain.
 
-**Known limit.** The checks do not establish that content the instruction does not name is
-unchanged, because the gate holds no seed fixture for these tasks. A state that does the task
-and also changes something else is accepted. This can turn a wrong state into `verified`.
-It cannot refuse a right one.
+**Unnamed content (#1191).** Each of the 54 document specs with checks names a `seed`: the
+sealed copy of the document the setup opened. The gate compares the saved document with it on
+content outside the checked targets (see "Document capture and seed seal" below). What stays
+open: formatting outside the checked targets is not compared, and neither is a chart sheet's
+content.
 
 **Uncertain: 60 of 115.**
 
@@ -867,9 +868,67 @@ It cannot refuse a right one.
 | `NOT_PERSISTED` | 1 | Sharing a document. |
 
 **Capture.** Each spec's `stateFile` is the guest path of the document, under
-`osworld/home/user/`, or the captured profile. Today the capture copies only the profile
-(#1092), so every document task is `uncertain` STATE_MISSING until document capture copies
-that path at DONE. This fails closed.
+`osworld/home/user/`, or the captured profile. The path comes from the task setup's own
+download and open paths (#1191, below), so Writer and Impress documents are under
+`home/user/Desktop/`.
+
+## Document capture and seed seal (#1191)
+
+**Where the documents are.** `scripts/build-osworld-setup-paths.ts` reads each pinned OSWorld
+task file and keeps only the setup fields that say which file is opened and where:
+- a step's `type`;
+- a download step's `files[].path`;
+- an open step's `path`;
+- a launch step's `command`.
+
+It never reads URLs, the evaluator, getters, expected values or gold files (lead ruling 1 on
+#1188; `test/benchmark/independence.test.ts` "#1191"). Its output,
+`src/gate/osworld-setup-paths.json`, records each task file's SHA-256, which equals the imported
+task set's own digest. A relative setup path lands under `/home/user`, because the desktop's
+server runs from there (`fleet/start.sh`). The spec builder places each `stateFile` and `seed`
+from this file, and writes the runner's table `src/osworld-route/myco_document_targets.py`.
+
+**Capture at DONE.** In arm `gate-before-done`, for a task whose spec reads a document,
+`wrap_agent` binds the runner patch's `GuestDocument(env.provider.read_guest_file,
+env.path_to_vm)` (`src/osworld-route/myco_document_capture.py`) in place of the profile capture.
+On every DONE, before the gate is asked:
+- it copies the `stateFile`'s guest path into `<root>/<runId>/<stateFile>`, atomically and
+  read-only, after removing any older copy;
+- it appends one line (path, status, SHA-256, size) to `<root>/<runId>/osworld-capture.jsonl`;
+- it does not close or reopen LibreOffice: it copies the saved file as it is.
+
+A document missing at DONE leaves no copy, and the gate answers `uncertain` STATE_MISSING. A
+provider failure is `StateNotCaptured`, a harness fault. Profile tasks keep the profile capture
+above.
+
+**Seed seal.** On the episode's first turn, before the agent's first action runs
+(`DoneGate._seal`), the same capture copies the seed into `<root>/<runId>/osworld/seed/<guest
+path>`, read-only and hashed in the same record. The runner resets the environment before the
+first `predict`, so the sealed copy is the document as the setup left it. A seed missing at that
+point ends the episode as `StateNotCaptured` (`SEED_NOT_SEALED`) before the agent acts. The gate
+reads the seed beside the document and records both digests; a missing seal is `uncertain`
+STATE_MISSING.
+
+**The diff** (`src/gate/osworld-seed-diff.ts`, family version 2):
+- **Workbooks:** sheet names and order, and every cell outside the target column(s), on every
+  sheet. Both sides are read through `xlsx-structure.ts`, so an Excel-written seed is readable.
+- **Writer documents:** paragraph text, tables and pictures. Text the instruction removes or
+  adds, and case changes it asks for, are left out.
+- **Impress decks:** the slide count (plus the duplicates the instruction adds), and each slide's
+  text, tables and pictures outside the shapes the checks name.
+
+Outcomes:
+- a provable difference: `refuted`;
+- a difference the diff cannot attribute (a formula result, an ambiguous target, an unreadable
+  side): `uncertain`;
+- an edit in place saved byte-identical to the seed: `refuted`;
+- an edit in place on which every check also holds on the seed: `uncertain`, because the checks
+  cannot tell it from the untouched document.
+
+**Paths the provider refuses.** The fleet provider's pinned guest-path grammar refuses a space
+or `#` in a file name. Four tasks have one. The capture never asks for them and records
+`path-unsupported`, and the gate answers `uncertain` for those tasks until the provider is
+re-pinned.
 
 ## The capture (#1092)
 

@@ -1265,6 +1265,7 @@ describe("the route is independent of the evaluator and the gate (#954)", () => 
     );
   const ALLOWED = new Set([
     "base64",
+    "hashlib", // #1191: the document capture hashes each copy it records.
     "json",
     "os",
     "queue",
@@ -1277,6 +1278,7 @@ describe("the route is independent of the evaluator and the gate (#954)", () => 
     "tempfile",
     "threading",
     "time",
+    "myco_document_targets",
     "myco_osworld_shim",
     "myco_profile_capture",
     "myco_run_record",
@@ -1289,6 +1291,9 @@ describe("the route is independent of the evaluator and the gate (#954)", () => 
   it("has the route, task setup and profile capture files", () => {
     expect(files.sort()).toEqual([
       "myco_claude_code_agent.py",
+      // #1191: arm (b)'s document capture and seed seal, and its generated target table.
+      "myco_document_capture.py",
+      "myco_document_targets.py",
       "myco_impress_setup.py",
       "myco_osworld_shim.py",
       "myco_profile_capture.py",

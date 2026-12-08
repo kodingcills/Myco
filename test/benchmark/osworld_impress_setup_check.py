@@ -179,6 +179,7 @@ def scenario(arm, failure=None, task=setup.SLIDE_PANE_TASK):
     run = load_function(RUNNER, "run_env_tasks", {
         "DesktopEnv": Desktop, "MycoClaudeCodeAgent": Agent, "current_process": lambda: SimpleNamespace(name="test"),
         "MycoControllerHandle": lambda *args: None, "MycoGuestProfile": lambda *args: None,
+        "MycoGuestDocument": lambda *args: None,  # #1191: the arm (b) document capture
         "SLIDE_PANE_TASK": setup.SLIDE_PANE_TASK, "myco_pin_hf_assets": lambda example: example,
         "prepare_slide_pane": lambda env, example: setup.prepare_slide_pane(env, example, sleep=clock.sleep),
         "myco_wrap_agent": wrap, "lib_run_single": SimpleNamespace(run_single_example=loop),

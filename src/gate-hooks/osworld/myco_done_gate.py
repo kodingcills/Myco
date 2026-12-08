@@ -123,6 +123,13 @@ with one). A confirmed Impress save prompt at the close deadline refutes the DON
 decision. The capture is src/osworld-route/myco_profile_capture.py; this file
 does no file access.
 
+Document capture and seed seal (#1191): for a task whose gate spec reads a saved document,
+``wrap_agent`` binds the runner patch's ``GuestDocument`` instead
+(src/osworld-route/myco_document_capture.py). Its capture copies that document on every DONE, and
+its seal copies the task's seed once, on the episode's first turn, before the agent's first action
+runs (``DoneGate._seal``). A seal fault ends the episode with ``StateNotCaptured``
+(``SEED_NOT_SEALED``) before the agent acts.
+
 Wiring: the pinned runner constructs ``AnthropicAgent`` inline. The documented runner patch
 (``docs/benchmark/upstream/gate-hook.md``, "Patch surface") removes that construction, its
 import and the runner's paid API sample call, builds the $0 route from its route file instead,
@@ -923,7 +930,7 @@ class DoneGate:
     """Wraps the runner's agent. Only DONE handling differs between arms."""
 
     def __init__(self, agent, arm, gate=None, task_id=None, run_id=None, feedback=None,
-                 controller=None, clock=time.monotonic, recorder=None, capture=None):
+                 controller=None, clock=time.monotonic, recorder=None, capture=None, seal=None):
         if arm not in RUNNER_ARMS:
             raise ValueError("unknown arm: %r" % (arm,))
         if arm == "gate-before-done":
@@ -931,9 +938,11 @@ class DoneGate:
                 raise ValueError("arm gate-before-done needs a gate, a task id and a run id")
             if not callable(capture):
                 raise ValueError(CAPTURE_REQUIRED)
+            if seal is not None and not callable(seal):
+                raise ValueError("a seed seal must be callable")
         elif gate is not None:
             raise ValueError("arm %s takes no gate" % arm)
-        elif capture is not None:
+        elif capture is not None or seal is not None:
             raise ValueError("arm %s takes no state capture" % arm)
         if arm in SELF_CHECK_ARMS:
             if not isinstance(controller, ControllerHandle):
@@ -955,11 +964,13 @@ class DoneGate:
         self.clock = clock
         self.recorder = recorder
         self.capture = capture
+        self.seal = seal
         self._task_expired = getattr(agent, "myco_stop_if_task_expired", lambda: False)
         self.started = clock()
         self.decisions = []
         self._pending = None
         self._reverified = False
+        self._sealed = False
 
     def __getattr__(self, name):
         return getattr(self.agent, name)
@@ -968,10 +979,30 @@ class DoneGate:
         self.decisions = []
         self._pending = None
         self._reverified = False
+        self._sealed = False
         self.started = self.clock()
         return self.agent.reset(*args, **kwargs)
 
+    def _seal(self):
+        """Seal the task's seed on the episode's first turn, before the agent acts (#1191).
+
+        The runner resets the environment (the task's setup) before the first ``predict``, and
+        no action of the agent runs before ``predict`` returns, so what is sealed here is the
+        document as the setup left it. The seal lives outside this file, which does no file
+        access. If it raises, the episode stops here with ``StateNotCaptured``: a harness fault,
+        never an outcome and never an acceptance.
+        """
+        self._sealed = True
+        if self.seal is None:
+            return
+        try:
+            self.seal({"taskId": self.task_id, "runId": self.run_id, "seq": 0})
+        except Exception as exc:  # noqa: BLE001 - any seal failure is a harness fault
+            raise StateNotCaptured("SEED_NOT_SEALED") from exc
+
     def predict(self, instruction, obs=None, *args, **kwargs):
+        if not self._sealed:
+            self._seal()
         if self._pending is not None:
             self.feedback(self.agent, self._pending)
             self._pending = None
@@ -1154,7 +1185,7 @@ def gate_evidence_root(argv):
 
 
 def wrap_agent(agent, arm, gate_argv=None, task_id=None, run_id=None, controller=None,
-               profile=None):
+               profile=None, document=None):
     """Entry point for the runner patch, called once per task (the gate is bound to one trial).
 
     ``gate_argv`` is the operator's server command; ``{taskId}`` and ``{runId}`` in it are
@@ -1176,12 +1207,19 @@ def wrap_agent(agent, arm, gate_argv=None, task_id=None, run_id=None, controller
     myco_profile_capture.py, #1092). Only arm gate-before-done keeps it: it is bound to this
     trial with the evidence root of this trial's own gate command (``gate_evidence_root``), and
     the bound capture runs on every DONE before the gate is asked. No capture, no episode.
+
+    ``document`` is the ``GuestDocument`` the patch builds (src/osworld-route/
+    myco_document_capture.py, #1191). In arm gate-before-done, for a task whose gate spec reads a
+    saved document, it is bound in the profile's place: its capture copies that document on every
+    DONE, and its seal copies the task's seed on the episode's first turn. For a profile task it
+    binds to nothing and the profile capture runs as before.
     """
     bind = getattr(agent, "myco_bind_trial", None)
     if getattr(type(agent), "myco_model_route", None) != MODEL_ROUTE or not callable(bind):
         raise ValueError(STOCK_AGENT_REFUSED)
     gate = None
     capture = None
+    seal = None
     if arm == "gate-before-done":
         if not gate_argv:
             raise ValueError("arm gate-before-done needs the gate server command")
@@ -1190,7 +1228,11 @@ def wrap_agent(agent, arm, gate_argv=None, task_id=None, run_id=None, controller
         evidence_root = gate_evidence_root(argv)
         if profile is None:
             raise ValueError(CAPTURE_REQUIRED)
-        capture = profile.bind(task_id, run_id, evidence_root)
+        bound = document.bind(task_id, run_id, evidence_root) if document is not None else None
+        if bound is not None:
+            capture, seal = bound, bound.seal
+        else:
+            capture = profile.bind(task_id, run_id, evidence_root)
         gate = StdioGateClient(
             argv, task_time_remaining=getattr(agent, "myco_task_time_remaining", None))
     if arm not in SELF_CHECK_ARMS:
@@ -1198,4 +1240,4 @@ def wrap_agent(agent, arm, gate_argv=None, task_id=None, run_id=None, controller
     # DoneGate refuses a missing or non-callable recorder (RECORDER_REQUIRED): no episode starts.
     recorder = bind(task_id, run_id)
     return DoneGate(agent, arm, gate=gate, task_id=task_id, run_id=run_id, controller=controller,
-                    recorder=recorder, capture=capture)
+                    recorder=recorder, capture=capture, seal=seal)

@@ -156,7 +156,7 @@ export function buildRegistry(
     const spec = structuredClone(entry.spec);
     let stateFiles: string[] = [entry.stateFile];
     if (family.stateFiles) {
-      const listed = stateFilesProblem(family.stateFiles(spec), entry.stateFile);
+      const listed = stateFilesProblem(family.stateFiles(spec, entry.stateFile), entry.stateFile);
       if (typeof listed === "string") {
         problems.push(`${where}: ${listed}`);
         continue;
