@@ -94,6 +94,8 @@ and a Wilson 95% interval. Demo rows use 30 trials; R1 uses about 100 (decision 
 | **R7** | **Cost per verified task** | Reported for both R2 arms: model cost, wall clock and VM time, each as the total over ALL of the arm's trials (failed and refuted trials still cost) divided by the arm's `verified` count, with the denominators. A null cost is unmeasured and never counts as 0 | Per-trial cost fields in the ledgers | The check sums cost fields over all trials and divides by the verified count |
 | **R8** | **Reach** | A Linux path an outsider can run without our Windows VM, exercised in public CI; the false-completion benchmark published (tasks, grader, results); a 90-second demo of: the agent says done → REFUTED → retry → VERIFIED | The CI job; the published benchmark; the demo recording and the run it shows | CI runs the Linux path; the benchmark's grader recomputes its published numbers |
 
+**R2 reporting: model scope.** R2 results are conditional on the tested model. Any cross-model claim needs a second model run under both arms (#976).
+
 ### 2.1a Experiment row: corrections ON/OFF A/B (experiment-only, never R1 evidence)
 
 Tiffany asked for this row; the lead fixed its design (#524, comment 7196445749) and ruled it gets
