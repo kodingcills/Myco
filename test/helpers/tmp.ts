@@ -1,5 +1,5 @@
 import { mkdtempSync, rmSync } from "node:fs";
-import { mkdtemp } from "node:fs/promises";
+import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -62,12 +62,17 @@ export function removeTempDir(dir: string): void {
   rmSync(dir, { recursive: true, force: true, maxRetries: 3 });
 }
 
-/** Remove every registered directory. Called from `afterAll` by the setup file. */
-export function removeTempDirs(): void {
+/**
+ * Remove every registered directory. Called from `afterAll` by the setup file.
+ * Asynchronous so a file with thousands of dirs does not block the worker's
+ * event loop (vitest's progress RPC times out when it is starved).
+ */
+export async function removeTempDirs(): Promise<void> {
   const errors: unknown[] = [];
   for (const dir of [...live]) {
+    live.delete(dir);
     try {
-      removeTempDir(dir);
+      await rm(dir, { recursive: true, force: true, maxRetries: 3 });
     } catch (error) {
       errors.push(error);
     }

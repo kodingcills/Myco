@@ -18,7 +18,7 @@ import { createHash } from "node:crypto";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { afterAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { gradeUpstreamTask, type UpstreamEndState } from "../../src/benchmark/upstream/evaluate.ts";
 import type { UpstreamManifest, UpstreamTask } from "../../src/benchmark/upstream/import.ts";
 import { OSWORLD_PIN, WAA_PIN } from "../../src/benchmark/upstream/pins.ts";
@@ -43,7 +43,12 @@ function load(version: string): { manifest: UpstreamManifest; tasks: UpstreamTas
   };
 }
 
-const work = mkdtempSync(join(tmpdir(), "myco-upstream-mock-"));
+// Made in beforeAll, not at module scope: when every test skips, vitest runs
+// no hooks, and a module-scope dir was never removed (#1202).
+let work = "";
+beforeAll(() => {
+  work = mkdtempSync(join(tmpdir(), "myco-upstream-mock-"));
+});
 afterAll(() => rmSync(work, { recursive: true, force: true }));
 let n = 0;
 const xlsx = (cells: Record<string, TestCell>) => {

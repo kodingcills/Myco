@@ -10,6 +10,7 @@ import {
   rmSync,
   writeFileSync,
 } from "node:fs";
+import { rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, relative } from "node:path";
 
@@ -185,6 +186,9 @@ function check(root: string, env: NodeJS.ProcessEnv, allowed: readonly AllowedLe
   const allowedHits: { name: string; prefix: string }[] = [];
   for (const name of entries.sort()) {
     if (name === GUARD_SENTINEL || name === SANDBOX_LEDGER) continue;
+    // An empty sandbox whose afterAll never ran is a file whose tests all
+    // skipped (vitest runs no hooks then): it left nothing, so it is no leak.
+    if (name.startsWith(SANDBOX_PREFIX) && isEmptyDir(join(root, name))) continue;
     const hit = allowed.find((a) => name.startsWith(a.prefix));
     if (hit) allowedHits.push({ name, prefix: hit.prefix });
     else leaked.push(describeLeftover(root, name));
@@ -213,6 +217,15 @@ function removeRoot(root: string): void {
   } catch {
     // Reported by the caller's next run as a leftover myco-vt- dir; never
     // mask the leak report itself.
+  }
+}
+
+function isEmptyDir(path: string): boolean {
+  try {
+    const stat = lstatSync(path);
+    return stat.isDirectory() && readdirSync(path).length === 0;
+  } catch {
+    return false;
   }
 }
 
@@ -253,7 +266,7 @@ function readLedger(path: string): { file: string; entries: number }[] {
 export interface FileSandbox {
   readonly dir: string;
   /** Remove the sandbox, restore TMPDIR, and record what had to be removed. */
-  close(testFile: string): number;
+  close(testFile: string): Promise<number>;
 }
 
 /**
@@ -270,7 +283,7 @@ export function openFileSandbox(env: NodeJS.ProcessEnv = process.env): FileSandb
   let closed = false;
   return {
     dir,
-    close(testFile: string): number {
+    async close(testFile: string): Promise<number> {
       if (closed) return 0;
       closed = true;
       let count = 0;
@@ -281,7 +294,7 @@ export function openFileSandbox(env: NodeJS.ProcessEnv = process.env): FileSandb
       }
       if (previous === undefined) delete env.TMPDIR;
       else env.TMPDIR = previous;
-      rmSync(dir, { recursive: true, force: true, maxRetries: 5 });
+      await rm(dir, { recursive: true, force: true, maxRetries: 5 });
       if (count > 0 && guardRoot !== undefined) {
         const rel = relative(process.cwd(), testFile) || testFile;
         appendFileSync(join(guardRoot, SANDBOX_LEDGER), `${count}\t${rel}\n`);

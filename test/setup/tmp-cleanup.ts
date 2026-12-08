@@ -15,13 +15,20 @@ import { openFileSandbox } from "../helpers/tmp-leak-guard.ts";
  *
  * What the sandbox had to remove is appended to the run's ledger, and the
  * leak guard prints the files that rely on it most at the end of the run.
+ *
+ * The removal is asynchronous and has its own timeout: a file such as
+ * test/pilot/live-launch.test.ts leaves thousands of entries, and removing
+ * them synchronously on a loaded Mac ran past vitest's 10 s hook timeout and
+ * starved the worker's event loop (see test/setup/yield-to-event-loop.ts).
  */
 const sandbox = openFileSandbox();
 
-afterAll(() => {
+const CLEANUP_TIMEOUT_MS = 300_000;
+
+afterAll(async () => {
   try {
-    removeTempDirs();
+    await removeTempDirs();
   } finally {
-    sandbox.close(expect.getState().testPath ?? "unknown");
+    await sandbox.close(expect.getState().testPath ?? "unknown");
   }
-});
+}, CLEANUP_TIMEOUT_MS);

@@ -162,7 +162,7 @@ describe("test/helpers/tmp.ts", () => {
 });
 
 describe("openFileSandbox", () => {
-  test("redirects TMPDIR, removes everything on close, restores TMPDIR, records the count", () => {
+  test("redirects TMPDIR, removes everything on close, restores TMPDIR, records the count", async () => {
     const env: NodeJS.ProcessEnv = {};
     const guard = startLeakGuard({ env, base });
     // A worker process inherits a copy of the main process's env.
@@ -172,12 +172,19 @@ describe("openFileSandbox", () => {
     expect(dirname(sandbox.dir)).toBe(guard.root);
     mkdirSync(join(sandbox.dir, "myco-pilot-leftover"));
     mkdirSync(join(sandbox.dir, "pol-v1-leftover"));
-    expect(sandbox.close("test/example.test.ts")).toBe(2);
+    expect(await sandbox.close("test/example.test.ts")).toBe(2);
     expect(existsSync(sandbox.dir)).toBe(false);
     expect(workerEnv.TMPDIR).toBe(guard.root);
     const report = guard.finish();
     expect(report.leaked).toEqual([]);
     expect(report.sandboxed).toEqual([{ file: "test/example.test.ts", entries: 2 }]);
+  });
+
+  test("an empty sandbox whose file never closed it (all tests skipped) is no leak", () => {
+    const env: NodeJS.ProcessEnv = {};
+    const guard = startLeakGuard({ env, base });
+    openFileSandbox({ ...env });
+    expect(guard.finish().leaked).toEqual([]);
   });
 
   test("a sandbox whose file never closed it fails the run and names its contents", () => {
