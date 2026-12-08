@@ -11,11 +11,25 @@
 #   neither before it holds the VM lock, so a refused lock leaves the run id free for a retry.
 # - Holds the VM lock (scripts/vm-lock.sh) for the whole trial. A held lock is refused with
 #   vm-lock's exit 10.
-# - Calls scripts/r1-launch.ts once, without --plumbing, with --max-steps 32, --task-timeout 100
+# - Linux runner mode (#1193, docs/benchmark/upstream/host-requirements.md section 1b): set
+#   MYCO_R1_RUNNER_IMAGE (runner image by digest, name@sha256:<64 hex>) and
+#   MYCO_R1_CLAUDE_CONFIG_DIR (absolute plain path on the docker host holding Claude Code's login,
+#   mounted at /home/runner/.claude-config; a path only, never a secret value). The driver then
+#   launches the runner through scripts/r1-runner-docker.sh inside that image, naming the
+#   container myco-r1-runner-<run id> (MYCO_R1_RUNNER_CONTAINER_NAME). Because the image supplies
+#   --osworld, --python and --claude, OSWORLD_CHECKOUT, VENV_PYTHON and CLAUDE need not exist on
+#   the host in this mode (pass "-" or host paths).
+# - Arm (c) (self-check) requires MYCO_R1_RUNNER_IMAGE (refused with RUNNER_IMAGE_REQUIRED,
+#   exit 2, before taking the lock if unset), because its self-check sandbox is Linux-only. Arms
+#   (a) (no-gate) and (b) (gate-before-done) are unaffected when MYCO_R1_RUNNER_IMAGE is unset
+#   and may also run through the Linux runner image when it is set.
+# - Calls scripts/r1-launch.ts once (directly on the host, or inside the runner container through
+#   scripts/r1-runner-docker.sh), without --plumbing, with --max-steps 32, --task-timeout 100
 #   and an explicit --turn-timeout 100, under a hard wall cap (scripts/r1-runner-bound.mjs).
 #   The cap is above the launcher's own bound (the 100 s task clock plus TRIAL_OVERHEAD_S,
 #   1500 s, plus its kill grace of at most 30 s). It never relaunches, whatever the outcome.
-# - The lock is held until no process of the trial is left. The launcher starts in a session
+# - The lock is held until no process of the trial (nor its Linux runner container, if any) is
+#   left. The launcher starts in a session
 #   of its own under the wall cap, the runner in another under the launcher's bound, either can
 #   outlive its parent, and the runner does not inherit the lock descriptor. So the trial has an
 #   identity every process of it carries from its first instant: its process groups. The driver
@@ -28,10 +42,23 @@
 #   of every registered group, and, to a fixed point, their children and the members of their
 #   groups (rescanned every second). When the launch ends, is interrupted (SIGHUP, SIGINT,
 #   SIGQUIT, SIGTERM), reaches the wall cap, or the driver exits through its EXIT trap for any
-#   other reason after the launch, every process so enumerated is sent SIGTERM, then SIGKILL
-#   with its group after a 60 s grace, and the lock is released only after a fresh enumeration
-#   finds none left. If one survives SIGKILL, a keeper process holds the lock until it is gone
-#   and the driver exits 125.
+#   other reason after the launch, every process so enumerated is sent SIGTERM (and the named
+#   runner container, if running, is sent docker kill --signal=TERM), then SIGKILL with its group
+#   (and docker kill / docker rm -f on the container) after a 60 s grace, and the lock is
+#   released only after a fresh enumeration finds no trial process and `docker container inspect`
+#   confirms the runner container is absent. Every docker call in the sweep is bounded to
+#   DOCKER_TIMEOUT_S (5 s) through `scripts/r1-trial-procs.py docker` (portable across macOS and
+#   Linux; ignores HUP/INT/QUIT/TERM so a group signal mid-sweep cannot kill the helper and
+#   orphan docker, kills the timed-out docker process group and returns 124). A timeout or any
+#   docker error other than "No such object"/"No such container" is never treated as absent. The
+#   TERM grace is anchored to the sweep's start (`kill_grace + 1 s`), and the post-SIGKILL check
+#   window is bounded by wall clock (`POST_KILL_WINDOW_S`, 10 s, hard-capped at `kill_grace +
+#   15 s`). Worst-case sweep duration at defaults (even when every docker call takes ~4.8 s) is
+#   <= 90 s (measured 85.1 s; <= 95 s if a group signal interrupts an in-flight 5 s call during
+#   the post-LAUNCH_END sweep), so `start_keeper` (exit 125) always runs with >= 25 s of margin
+#   before the watchdog's 120 s SIGKILL. The keeper itself bounds every `docker container inspect`
+#   call to 5 s, treats timeouts and errors as not absent, and keeps holding the lock until both
+#   trial processes and the container are confirmed gone.
 # - A hangup or a quit never reaches the runner as such: both bounds pass SIGHUP and SIGQUIT on
 #   as SIGTERM, which the pinned OSWorld runner and the agent's Session handle. So a closed
 #   terminal or Ctrl-\ stops `claude` (which runs in a session of its own) through Session's
@@ -72,13 +99,15 @@
 #   unparseable (21), without a turn timeout (22), not explicit (23), for another run, task or
 #   arm (24), edited after it was written (25), not a run stamp (26) or with a turn timeout that
 #   is not a whole number of seconds from 1 to 100 (27), without recordingUpdate "off" (29), or
-#   whose desktop ledger names an image digest other than the pre-registered one (30) is refused
-#   with that exit code and no RECORD.md line; 28 when the check itself could not run.
+#   whose desktop ledger names an image digest other than the pre-registered one (30), or an
+#   arm (c) (self-check) stamp whose runnerHost is not Linux (31) or shows blocked user
+#   namespaces (32), is refused with that exit code and no RECORD.md line; 28 when the check
+#   itself could not run.
 #
 # Exit: the launch's exit code (0 ran, 1 runner failed, 2 launcher refusal, 124 stopped at the
 # wall cap) when the stamp is accepted; 2 usage; 3 run directory, output or disk refusal; 10
-# lock held; 20 to 30 stamp refusals; 125 a trial process survived SIGKILL (the lock is kept
-# until it exits); 129, 130, 131, 143 on SIGHUP, SIGINT, SIGQUIT, SIGTERM.
+# lock held; 20 to 32 stamp refusals; 125 a trial process or container survived SIGKILL (the lock
+# is kept until it exits); 129, 130, 131, 143 on SIGHUP, SIGINT, SIGQUIT, SIGTERM.
 #
 # For the driver's own tests only: MYCO_R1_DRIVE_WALL_CAP_S lowers the wall cap (1 to 1800 s)
 # and MYCO_R1_DRIVE_KILL_GRACE_S lowers the kill grace (1 to 60 s). Either override is written
@@ -91,10 +120,14 @@ readonly TURN_TIMEOUT_S=100
 readonly MODEL=claude-sonnet-5-5
 readonly PROVIDER=myco-fleet
 readonly GATED_ARM=gate-before-done
+readonly SELF_CHECK_ARM=self-check
 # The launcher bounds its runner at TASK_TIMEOUT_S + TRIAL_OVERHEAD_S (1600 s) and kills its
 # group at most 30 s later; this cap sits above both.
 readonly WALL_CAP_DEFAULT_S=1800
 readonly KILL_GRACE_DEFAULT_S=60
+readonly DOCKER_TIMEOUT_S=5
+readonly POST_KILL_WINDOW_S=10
+readonly REAP_HARD_EXTRA_S=15
 readonly DISK_FLOOR_KIB=10485760
 readonly LOCK_KEPT_EXIT=125
 
@@ -127,6 +160,7 @@ for arg in "$@"; do
 done
 
 segment='^[A-Za-z0-9][A-Za-z0-9._-]*$'
+digest_ref='^[a-z0-9][a-z0-9._/:-]*@sha256:[0-9a-f]{64}$'
 image=$4
 task=$5
 arm=$6
@@ -141,15 +175,37 @@ case "$arm" in
 esac
 if [ "$arm" = "$GATED_ARM" ] && [ -z "$gate" ]; then refuse GATE_CMD_MISSING 2; fi
 [[ $image == *@sha256:* ]] || refuse IMAGE_NOT_DIGEST_PINNED 2
-osworld=$(cd -- "$1" 2>/dev/null && pwd -P) || refuse OSWORLD_MISSING 2
-myco=$(cd -- "$2" 2>/dev/null && pwd -P) || refuse MYCO_MISSING 2
+
+runner_image=${MYCO_R1_RUNNER_IMAGE:-}
+claude_config_dir=${MYCO_R1_CLAUDE_CONFIG_DIR:-}
+if [ "$arm" = "$SELF_CHECK_ARM" ] && [ -z "$runner_image" ]; then
+  refuse RUNNER_IMAGE_REQUIRED 2
+fi
+osworld=
 python=$3
-for path in "$python" "$claude"; do
-  [[ $path == /* ]] && [ -f "$path" ] && [ -x "$path" ] || refuse EXECUTABLE_MISSING 2
-done
+if [ -n "$runner_image" ]; then
+  [[ $runner_image =~ $digest_ref ]] || refuse RUNNER_IMAGE_NOT_DIGEST_PINNED 2
+  [ -n "$claude_config_dir" ] || refuse CLAUDE_CONFIG_DIR_MISSING 2
+  case "$claude_config_dir" in
+    /?*) ;;
+    *) refuse CLAUDE_CONFIG_DIR_INVALID 2 ;;
+  esac
+  case "/$claude_config_dir/" in
+    */../* | */./* | *:*) refuse CLAUDE_CONFIG_DIR_INVALID 2 ;;
+  esac
+  myco=$(cd -- "$2" 2>/dev/null && pwd -P) || refuse MYCO_MISSING 2
+  [ -f "$myco/scripts/r1-runner-docker.sh" ] || refuse MYCO_CHECKOUT_INCOMPLETE 2
+else
+  osworld=$(cd -- "$1" 2>/dev/null && pwd -P) || refuse OSWORLD_MISSING 2
+  myco=$(cd -- "$2" 2>/dev/null && pwd -P) || refuse MYCO_MISSING 2
+  for path in "$python" "$claude"; do
+    [[ $path == /* ]] && [ -f "$path" ] && [ -x "$path" ] || refuse EXECUTABLE_MISSING 2
+  done
+  [ -f "$myco/scripts/r1-launch.ts" ] || refuse MYCO_CHECKOUT_INCOMPLETE 2
+fi
 tsx=$myco/node_modules/.bin/tsx
 procs=$myco/scripts/r1-trial-procs.py
-for path in scripts/r1-launch.ts scripts/vm-lock.sh scripts/r1-runner-bound.mjs \
+for path in scripts/vm-lock.sh scripts/r1-runner-bound.mjs \
   scripts/r1-trial-procs.py scripts/r1-stamp-check.ts; do
   [ -f "$myco/$path" ] || refuse MYCO_CHECKOUT_INCOMPLETE 2
 done
@@ -161,8 +217,18 @@ kill_grace=${MYCO_R1_DRIVE_KILL_GRACE_S:-$KILL_GRACE_DEFAULT_S}
 [[ $kill_grace =~ ^[1-9][0-9]{0,1}$ ]] || refuse KILL_GRACE_INVALID 2
 [ "$kill_grace" -le "$KILL_GRACE_DEFAULT_S" ] || refuse KILL_GRACE_INVALID 2
 
+if [ -n "$runner_image" ]; then
+  case "$8" in
+    / | *:*) refuse RESULTS_ROOT_INVALID 2 ;;
+  esac
+fi
 mkdir -p -- "$8"
 results_root=$(cd -- "$8" && pwd -P)
+if [ -n "$runner_image" ]; then
+  case "$results_root" in
+    / | *:*) refuse RESULTS_ROOT_INVALID 2 ;;
+  esac
+fi
 run_id=$prefix-$task
 run_dir=$results_root/$run_id
 logs_dir=$results_root/drive-logs/$run_id
@@ -189,6 +255,52 @@ bound_pid=
 trial=
 groups=
 retired=-
+runner_container=
+# Run a docker subcommand with a hard per-call timeout (portable across macOS and Linux).
+# Exits with docker's exit code, 124 on timeout, or 127 if docker could not be started.
+docker_bounded() {
+  python3 -I "$procs" docker "$DOCKER_TIMEOUT_S" "$@"
+}
+# Container state for a Linux-runner trial: absent, stopped, running, timeout, or unknown.
+container_state() {
+  if [ -z "$runner_container" ]; then
+    echo absent
+    return 0
+  fi
+  local out status=0
+  out=$(docker_bounded container inspect -f '{{.State.Running}}' "$runner_container" 2>&1) || status=$?
+  if [ "$status" -eq 0 ]; then
+    case "$out" in
+      true) echo running ;;
+      false) echo stopped ;;
+      *) echo unknown ;;
+    esac
+  elif [ "$status" -eq 124 ]; then
+    echo timeout
+  else
+    case "$out" in
+      *"No such object"* | *"No such container"*) echo absent ;;
+      *) echo unknown ;;
+    esac
+  fi
+}
+# Remove a stopped container (if --rm did not finish), record its latest state in cstate, and
+# return 0 iff confirmed absent, 2 on timeout, or 1 otherwise (running, stopped, unknown error).
+container_gone() {
+  cstate=absent
+  if [ -z "$runner_container" ]; then return 0; fi
+  cstate=$(container_state)
+  if [ "$cstate" = stopped ]; then
+    if docker_bounded rm -f "$runner_container" >/dev/null 2>&1; then
+      cstate=$(container_state)
+    fi
+  fi
+  case "$cstate" in
+    absent) return 0 ;;
+    timeout) return 2 ;;
+    *) return 1 ;;
+  esac
+}
 # scan SIGNAL: refresh the tracked set (and send SIGNAL to it unless it is -). Fails, leaving
 # the set as it was, when the process table or the register could not be read.
 scan() {
@@ -199,36 +311,85 @@ scan() {
   trial=${out%%$'\n'*}
   retired=${out#*$'\n'}
 }
-# Stop every process of the trial: SIGTERM, the grace, then SIGKILL with its group. Succeeds,
-# and settles the trial, only when a fresh enumeration (registered groups included) finds none.
+# Stop every process of the trial (and its Linux runner container, if any): SIGTERM, the grace,
+# then SIGKILL with its group (and bounded docker kill / docker rm -f). Succeeds, and settles the
+# trial, only when a fresh enumeration finds no trial process and `docker container inspect`
+# confirms the runner container is absent. Every docker call is bounded by DOCKER_TIMEOUT_S and
+# the whole sweep is bounded by wall clock (<= 90 s at defaults, <= 95 s if interrupted mid-sweep)
+# so start_keeper always runs with >= 25 s of margin before the watchdog's 120 s kill grace.
 reap() {
-  local i end
-  if scan - && [ -z "$trial" ]; then settled=1; return 0; fi
-  note "TRIAL_STOP SIGTERM to $trial" || true
+  local reap_start term_end post_end hard_end last_kill cstate cg_rc kill_rc docker_hung
+  reap_start=$SECONDS
+  cstate=absent
+  if scan - && [ -z "$trial" ]; then
+    if container_gone; then settled=1; return 0; fi
+  else
+    container_gone || true
+  fi
+  note "TRIAL_STOP SIGTERM to ${trial:-none}${runner_container:+ container=$runner_container($cstate)}" || true
   scan TERM || true
+  if [ -n "$runner_container" ] && [ "$cstate" != absent ]; then
+    docker_bounded kill --signal=TERM "$runner_container" >/dev/null 2>&1 || true
+  fi
   # SECONDS counts whole seconds, so the grace runs between kill_grace and kill_grace + 1 s
-  # (round 2 measured 1.4 times the nominal grace when it was counted in polls).
-  end=$((SECONDS + kill_grace + 1))
-  while [ "$SECONDS" -lt "$end" ]; do
-    if scan - && [ -z "$trial" ]; then settled=1; return 0; fi
+  # (round 2 measured 1.4 times the nominal grace when it was counted in polls). Anchored to
+  # reap_start so slow or timed-out docker calls never push the sweep past the watchdog's grace.
+  term_end=$((reap_start + kill_grace + 1))
+  while [ "$SECONDS" -lt "$term_end" ]; do
+    if scan - && [ -z "$trial" ] && container_gone; then settled=1; return 0; fi
     sleep 0.2
   done
-  note "TRIAL_STOP SIGKILL to $trial" || true
+  note "TRIAL_STOP SIGKILL to ${trial:-none}${runner_container:+ container=$runner_container}" || true
   scan KILL || true
-  for ((i = 0; i < 50; i++)); do
-    if scan - && [ -z "$trial" ]; then settled=1; return 0; fi
-    if [ "$i" -gt 0 ] && [ $((i % 10)) -eq 0 ]; then scan KILL || true; fi
+  docker_hung=
+  if [ -n "$runner_container" ]; then
+    kill_rc=0
+    docker_bounded kill "$runner_container" >/dev/null 2>&1 || kill_rc=$?
+    if [ "$kill_rc" -eq 124 ]; then
+      docker_hung=1
+    else
+      docker_bounded rm -f "$runner_container" >/dev/null 2>&1 || kill_rc=$?
+      if [ "$kill_rc" -eq 124 ]; then docker_hung=1; fi
+    fi
+  fi
+  hard_end=$((reap_start + kill_grace + REAP_HARD_EXTRA_S))
+  post_end=$((SECONDS + POST_KILL_WINDOW_S))
+  if [ "$post_end" -gt "$hard_end" ]; then post_end=$hard_end; fi
+  last_kill=$SECONDS
+  while [ "$SECONDS" -lt "$post_end" ]; do
+    if scan - && [ -z "$trial" ]; then
+      if [ -n "$docker_hung" ]; then return 1; fi
+      cg_rc=0
+      container_gone || cg_rc=$?
+      if [ "$cg_rc" -eq 0 ]; then settled=1; return 0; fi
+      if [ "$cg_rc" -eq 2 ]; then return 1; fi
+    fi
+    if [ $((SECONDS - last_kill)) -ge 2 ]; then
+      last_kill=$SECONDS
+      scan KILL || true
+      if [ -n "$runner_container" ] && [ -z "$docker_hung" ]; then
+        kill_rc=0
+        docker_bounded kill "$runner_container" >/dev/null 2>&1 || kill_rc=$?
+        if [ "$kill_rc" -eq 124 ]; then
+          docker_hung=1
+        else
+          docker_bounded rm -f "$runner_container" >/dev/null 2>&1 || kill_rc=$?
+          if [ "$kill_rc" -eq 124 ]; then docker_hung=1; fi
+        fi
+      fi
+    fi
     sleep 0.2
   done
   return 1
 }
-# A process of the trial survived SIGKILL (or the table could not be read): a keeper in its own
-# session keeps the lock descriptor until the register and the tokens name nothing alive.
+# A process of the trial survived SIGKILL (or the table could not be read, or the runner
+# container could not be confirmed absent): a keeper in its own session keeps the lock
+# descriptor until the register, the tokens and the container name nothing alive.
 start_keeper() {
   settled=1
-  note "LOCK_KEPT trial processes alive: ${trial:-unknown}; a keeper holds the lock until they exit" || true
+  note "LOCK_KEPT trial processes alive: ${trial:-unknown}${runner_container:+ container=$runner_container}; a keeper holds the lock until they exit" || true
   # shellcheck disable=SC2086
-  nohup python3 -I "$procs" hold "$driver_pgid" "$groups" "$retired" $trial \
+  MYCO_R1_KEEPER_CONTAINER=$runner_container nohup python3 -I "$procs" hold "$driver_pgid" "$groups" "$retired" $trial \
     </dev/null >/dev/null 2>&1 &
   note "KEEPER pid $!" || true
 }
@@ -289,9 +450,7 @@ fi
 export DOCKER_CONTEXT=colima-myco-r1
 cd "$myco"
 
-launch=(
-  "$tsx" "$myco/scripts/r1-launch.ts"
-  --osworld "$osworld"
+launch_args=(
   --results-root "$results_root"
   --run-prefix "$prefix"
   --task "$task"
@@ -302,14 +461,32 @@ launch=(
   --task-timeout "$TASK_TIMEOUT_S"
   --turn-timeout "$TURN_TIMEOUT_S"
   --image "$image"
-  --claude "$claude"
-  --python "$python"
 )
+if [ -n "$runner_image" ]; then
+  runner_container="myco-r1-runner-$run_id"
+  export MYCO_R1_RUNNER_CONTAINER_NAME=$runner_container
+  launch=(
+    bash "$myco/scripts/r1-runner-docker.sh"
+    "$runner_image"
+    "$results_root"
+    "$claude_config_dir"
+    launch
+    "${launch_args[@]}"
+  )
+else
+  launch=(
+    "$tsx" "$myco/scripts/r1-launch.ts"
+    --osworld "$osworld"
+    "${launch_args[@]}"
+    --claude "$claude"
+    --python "$python"
+  )
+fi
 if [ -n "$gate" ]; then launch+=(--gate-cmd "$gate"); fi
 
 groups=$logs_dir/trial-groups
 : > "$groups"
-note "LAUNCH_START run $run_id task $task arm $arm wall cap ${wall_cap}s"
+note "LAUNCH_START run $run_id task $task arm $arm wall cap ${wall_cap}s${runner_image:+ runner_image=$runner_image container=$runner_container}"
 launched=1
 MYCO_R1_TRIAL_GROUPS=$groups node "$myco/scripts/r1-runner-bound.mjs" "$wall_cap" "$kill_grace" \
   "${launch[@]}" 3>>"$progress" >>"$launch_log" 2>&1 </dev/null &
@@ -347,6 +524,8 @@ case "$stamp_status" in
   27) refuse TURN_TIMEOUT_OUT_OF_RANGE 27 ;;
   29) refuse RECORDING_UPDATE_NOT_OFF 29 ;;
   30) refuse IMAGE_DIGEST_NOT_REGISTERED 30 ;;
+  31) refuse RUNNER_HOST_NOT_LINUX 31 ;;
+  32) refuse RUNNER_USERNS_BLOCKED 32 ;;
   *) refuse STAMP_CHECK_FAILED 28 ;;
 esac
 IFS=$'\t' read -r seconds source sha <<< "$stamp"
