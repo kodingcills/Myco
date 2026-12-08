@@ -83,10 +83,11 @@ RUN cd /opt/myco && pnpm install --frozen-lockfile --ignore-scripts && pnpm stor
   && install -m 0755 src/benchmark/upstream/runner/entrypoint.sh /usr/local/bin/myco-r1-runner
 
 # The build fails unless the pinned runner path imports: DesktopEnv (its evaluators load every
-# metric and getter module), the task loop, the AWS manager the runner always imports, and the
-# Myco provider, asset pin, hook and route modules, from the paths the launcher stages them from.
+# metric and getter module), the task loop, and the Myco provider, asset pin, hook and route
+# modules, from the paths the launcher stages them from. (Not the AWS manager: it refuses to load
+# without AWS_REGION, and the patched runner imports it only for --provider_name aws.)
 RUN cd /opt/osworld && PYTHONPATH=/opt/myco/src/benchmark/upstream/fleet:/opt/myco/src/benchmark/upstream:/opt/myco/src/gate-hooks/osworld:/opt/myco/src/osworld-route:/opt/osworld \
-    /opt/r1-venv/bin/python -c "import desktop_env.desktop_env, lib_run_single, desktop_env.providers.aws.manager, myco_fleet_provider, hf_asset_pin, myco_done_gate, myco_claude_code_agent, myco_profile_capture, myco_impress_setup" \
+    /opt/r1-venv/bin/python -c "import desktop_env.desktop_env, lib_run_single, myco_fleet_provider, hf_asset_pin, myco_done_gate, myco_claude_code_agent, myco_profile_capture, myco_impress_setup" \
   && find /opt/osworld -name __pycache__ -prune -exec rm -rf {} +
 
 # The runner user (not root: Claude Code refuses some modes as root). The operator adds the
