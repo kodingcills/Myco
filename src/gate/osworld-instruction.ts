@@ -143,11 +143,15 @@ export function inColorClass(hex: string, name: ColorClass): boolean {
 }
 
 const HEX6 = /^[0-9A-F]{6}$/;
+/** One exact colour, or exact alternatives joined by `|`. */
+const HEX_ALTS = /^[0-9A-F]{6}(\|[0-9A-F]{6})*$/;
 
 /** Does a persisted colour match a spec colour (a class name or an exact upper-case hex)? */
 function colorOutcome(actual: string | undefined, want: string): Outcome {
   if (actual === undefined || !HEX6.test(actual)) return "unknown";
-  if (HEX6.test(want)) return actual === want ? "holds" : "differs";
+  // `A|B`: exact alternatives (a colour name with two exact readings, such as LibreOffice's
+  // palette Green 00A933 and pure green 00FF00).
+  if (HEX_ALTS.test(want)) return want.split("|").includes(actual) ? "holds" : "differs";
   return inColorClass(actual, want as ColorClass) ? "holds" : "differs";
 }
 
@@ -170,7 +174,7 @@ const posNum: Validator = (v) => typeof v === "number" && Number.isFinite(v) && 
 const bool: Validator = (v) => typeof v === "boolean";
 const isTrue: Validator = (v) => v === true;
 const color: Validator = (v) =>
-  typeof v === "string" && (HEX6.test(v) || (COLOR_CLASSES as readonly string[]).includes(v));
+  typeof v === "string" && (HEX_ALTS.test(v) || (COLOR_CLASSES as readonly string[]).includes(v));
 const colors: Validator = (v) => Array.isArray(v) && v.length > 0 && v.every(color);
 const oneOf =
   (...values: string[]): Validator =>
@@ -186,10 +190,7 @@ const isObj = (v: unknown): v is Record<string, unknown> =>
 const paraSel: Validator = (v) =>
   v === "all" ||
   v === "body" ||
-  (isObj(v) &&
-    Object.keys(v).length === 1 &&
-    (posInt(v.first) || posInt(v.last)) &&
-    ("first" in v || "last" in v));
+  (isObj(v) && Object.keys(v).length === 1 && (posInt(v.first) || posInt(v.last) || posInt(v.nth)));
 /** pptx slide selector: a 1-based number, a list of them, "last", "only" or "all". */
 const slideSel: Validator = (v) =>
   posInt(v) ||
@@ -490,9 +491,10 @@ function selectParagraphs(doc: DocxDocument, sel: unknown): DocxParagraph[] | "d
   const body = doc.paragraphs.filter((p) => !p.inTable && hasText(p));
   if (sel === "all") return doc.paragraphs.filter(hasText);
   if (sel === "body") return body;
-  const s = sel as { first?: number; last?: number };
-  const n = (s.first ?? s.last) as number;
+  const s = sel as { first?: number; last?: number; nth?: number };
+  const n = (s.first ?? s.last ?? s.nth) as number;
   if (body.length < n) return "differs";
+  if (s.nth !== undefined) return [body[n - 1] as DocxParagraph];
   return s.first !== undefined ? body.slice(0, n) : body.slice(body.length - n);
 }
 
@@ -615,17 +617,29 @@ const docxChecks: Record<string, CheckDef<DocxDocument>> = {
       const out: Outcome[] = [];
       for (const section of doc.sections) {
         for (const f of section.footers) current.set(f.type, f.paragraphs);
-        const types = section.titlePage ? ["default", "first"] : ["default"];
+        // Every page: the default footer, the first-page one when the section has a title page,
+        // and the even-page one when the document has one.
+        const types = ["default"];
+        if (section.titlePage) types.push("first");
+        if (current.has("even")) types.push("even");
         for (const type of types) {
           const paras = current.get(type);
           if (!paras) {
             out.push("differs");
             continue;
           }
-          const numbered = paras.filter((q) => q.fields.some((f) => /^\s*PAGE\b/i.test(f)));
-          out.push(
-            numbered.length > 0 && numbered.every((q) => q.align === p.align) ? "holds" : "differs",
+          // Where the number shows: the paragraph's alignment, and nothing that moves the field
+          // along the line. A tab before the field puts it at a tab stop, not at the paragraph's
+          // aligned edge, so a tabbed page number is refused whatever the alignment says.
+          const fields = paras.flatMap((q) =>
+            q.fieldsAt.filter((f) => /^\s*PAGE\b/i.test(f.instr)).map((f) => ({ q, f })),
           );
+          if (fields.length === 0) {
+            out.push("differs");
+            continue;
+          }
+          for (const { q, f } of fields)
+            out.push(q.align === p.align && !f.before.includes("\t") ? "holds" : "differs");
         }
       }
       return all(out);
@@ -689,10 +703,13 @@ const docxChecks: Record<string, CheckDef<DocxDocument>> = {
   },
   "docx.field": {
     reader: "docx",
-    params: { instr: str },
+    params: { paragraphs: paraSel, instr: str },
     run(doc, p) {
+      // The field must be IN each selected paragraph: a field elsewhere does not count.
+      const paras = selectParagraphs(doc, p.paragraphs);
+      if (paras === "differs" || paras.length === 0) return "differs";
       const re = new RegExp(`^\\s*${p.instr as string}\\b`, "i");
-      return doc.paragraphs.some((q) => q.fields.some((f) => re.test(f))) ? "holds" : "differs";
+      return all(paras.map((q) => (q.fields.some((f) => re.test(f)) ? "holds" : "differs")));
     },
   },
   "docx.case": {
@@ -894,9 +911,14 @@ const pptxChecks: Record<string, CheckDef<PptxDocument>> = {
       overShapes(doc, p, (s) => {
         const b = s.box;
         if (!b) return "unknown";
+        // The shape must be on the slide: its whole box inside the slide's bounds.
+        const onSlide = b.x >= 0 && b.y >= 0 && b.x + b.cx <= doc.width && b.y + b.cy <= doc.height;
+        if (!onSlide) return "differs";
+        // top / bottom: the named edge of the shape within the slide's outer tenth.
         if (p.where === "top") return b.y <= 0.1 * doc.height ? "holds" : "differs";
         if (p.where === "bottom") return b.y + b.cy >= 0.9 * doc.height ? "holds" : "differs";
-        return b.x + b.cx / 2 > doc.width / 2 ? "holds" : "differs";
+        // right: the whole shape in the right half (its left edge at or past the midline).
+        return b.x >= doc.width / 2 ? "holds" : "differs";
       }),
   },
   "pptx.pictureSize": {

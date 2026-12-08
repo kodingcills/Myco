@@ -913,7 +913,7 @@ describe("#1184: the instruction specs and their builder never read the evaluato
         mod !== file &&
         mod !== ENTRY_HELPER &&
         !mod.startsWith(`${GATE_DIR}/`) &&
-        !mod.startsWith(join(ROOT, "src", "core"))
+        !mod.startsWith(`${join(ROOT, "src", "core")}/`)
       )
         out.push(`${relative(ROOT, mod)} reached from ${relative(ROOT, file)}`);
       for (const spec of specs)
@@ -924,6 +924,28 @@ describe("#1184: the instruction specs and their builder never read the evaluato
         )
           out.push(`${relative(ROOT, mod)} imports ${spec}`);
     }
+    out.push(...fileReads(file));
+    return out;
+  };
+
+  /**
+   * What a spec module reads from disk, by call site rather than by name (round-1 N1: a path
+   * assembled from split strings passes a name scan). The builder may read exactly one thing,
+   * `TASKS_JSON` (the gate's own tasks file it rewrites); the family and the readers read no
+   * file at all. Dynamic imports and `require` are refused outright.
+   */
+  const READ_CALL =
+    /\b(readFileSync|readFile|openSync|createReadStream|readdirSync|readSync)\s*\(\s*([^,)]*)/g;
+  const fileReads = (file: string): string[] => {
+    const code = strip(readFileSync(file, "utf8"));
+    const out: string[] = [];
+    for (const m of code.matchAll(READ_CALL)) {
+      const arg = (m[2] as string).trim();
+      if (!(file === BUILDER && arg === "TASKS_JSON"))
+        out.push(`${relative(ROOT, file)} reads ${m[1]}(${arg})`);
+    }
+    if (/\bimport\s*\(|\brequire\s*\(/.test(code))
+      out.push(`${relative(ROOT, file)} loads code dynamically`);
     return out;
   };
 
@@ -973,9 +995,16 @@ describe("#1184: the instruction specs and their builder never read the evaluato
         planted,
         'import { readFileSync } from "node:fs";\nconst rows = readFileSync("tasks.jsonl", "utf8");\nconst e = JSON.parse(rows).evaluator;\n',
       );
-      expect(codeProblems(planted)).toEqual([
-        expect.stringMatching(/names (tasks\.jsonl|evaluat)/i),
-      ]);
+      expect(codeProblems(planted)).toEqual(
+        expect.arrayContaining([expect.stringMatching(/names (tasks\.jsonl|evaluat)/i)]),
+      );
+      // Round-1 N1: the same read with the path and field name assembled from pieces.
+      const split = join(dir, "split.ts");
+      writeFileSync(
+        split,
+        'import { readFileSync } from "node:fs";\nconst p = ["tasks", "jsonl"].join(".");\nconst rows = readFileSync(p, "utf8");\nconst e = JSON.parse(rows)["eval" + "uator"];\n',
+      );
+      expect(codeProblems(split)).toEqual([expect.stringMatching(/reads readFileSync\(p\)/)]);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

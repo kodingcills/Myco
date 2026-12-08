@@ -33,9 +33,11 @@ import {
   docx,
   font,
   para,
+  pic,
   pptx,
   rPr,
   run,
+  SLIDE_H,
   SLIDE_W,
   solid,
   sp,
@@ -477,5 +479,181 @@ describe("fail closed (mutant guards)", () => {
     expect(inColorClass("FF0000", "blue")).toBe(false);
     expect(inColorClass("808080", "blue")).toBe(false);
     expect(inColorClass("00FFFF", "green")).toBe(false);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Round 2 (verifier round 1 findings B1-B5, N3-N5)
+// ---------------------------------------------------------------------------
+
+const verdict = async (taskId: string, bytes: Uint8Array) =>
+  (await check(taskId, at(taskId, bytes))).verdict;
+
+describe("paragraph targets are honoured: {first: n}, {last: n}, {nth: n} (B5)", () => {
+  const DOUBLE = "0810415c-bde4-4443-9047-d5f70165a697";
+  const STRIKE = "72b810ef-4156-4d09-8f08-a0cf57e7cefe";
+  const HEADING = "3ef2b351-8a84-4ff2-8724-d86eae9b842e";
+  const spacing = (lines: readonly number[]) =>
+    docx({
+      body: lines
+        .map((l, i) =>
+          para(run(`paragraph ${i + 1}`), `<w:spacing w:line="${l}" w:lineRule="auto"/>`),
+        )
+        .join(""),
+    });
+
+  it("0810415c {first: 2}: the first two double and the third single is verified; the first single is refuted", async () => {
+    expect(await verdict(DOUBLE, spacing([480, 480, 240]))).toBe("verified");
+    expect(await verdict(DOUBLE, spacing([240, 480, 480]))).toBe("refuted");
+    expect(await verdict(DOUBLE, spacing([480, 240, 480]))).toBe("refuted");
+  });
+
+  it("72b810ef {last: 1}: only the last paragraph struck is verified; only the first struck is refuted", async () => {
+    const struck = (which: number) =>
+      docx({
+        body: [0, 1, 2]
+          .map((i) => para(run(`paragraph ${i + 1}`, i === which ? "<w:strike/>" : "")))
+          .join(""),
+      });
+    expect(await verdict(STRIKE, struck(2))).toBe("verified");
+    expect(await verdict(STRIKE, struck(0))).toBe("refuted");
+  });
+
+  it("3ef2b351 {first: 1}: only the first paragraph centred is verified; only the second is refuted", async () => {
+    const centred = (which: number) =>
+      docx({
+        body: [0, 1]
+          .map((i) => para(run(`line ${i + 1}`), i === which ? '<w:jc w:val="center"/>' : ""))
+          .join(""),
+      });
+    expect(await verdict(HEADING, centred(0))).toBe("verified");
+    expect(await verdict(HEADING, centred(1))).toBe("refuted");
+  });
+});
+
+describe("adf5e2c3: the cross reference is a REF field in the fourth paragraph (B4)", () => {
+  const ESSAY = "adf5e2c3-64c7-4644-b7b6-d2f0167927e7";
+  const REFERENCE =
+    "Steinberg, F. M., Bearden, M. M., & Keen, C. L. (2003). Cocoa and chocolate flavonoids: Implications for cardiovascular health. Journal of the American Dietetic Association, 103(2), 215-223. doi: 10.1053/jada.2003.50028";
+  const refField = `<w:fldSimple w:instr=" REF _Ref1 \\r \\h ">${run("[5]")}</w:fldSimple>`;
+  const essay = (p1: string, p4: string) =>
+    docx({
+      body: [
+        `<w:p>${run("Intro. ")}${p1}</w:p>`,
+        para(run("Second.")),
+        para(run("Third.")),
+        `<w:p>${run("Fourth, cited ")}${p4}</w:p>`,
+        para(run(REFERENCE.replaceAll("&", "&amp;"))),
+      ].join(""),
+    });
+
+  it("verified: the REF field sits in the fourth paragraph and the marker is gone", async () => {
+    expect(await verdict(ESSAY, essay("", refField))).toBe("verified");
+  });
+
+  it("refuted: plain text [5] in the fourth paragraph, even with an older REF field elsewhere", async () => {
+    expect(await verdict(ESSAY, essay(refField, run("[5]")))).toBe("refuted");
+  });
+
+  it("refuted: the marker left in place", async () => {
+    expect(await verdict(ESSAY, essay("", `${refField}${run("&lt;add here&gt;")}`))).toBe(
+      "refuted",
+    );
+  });
+});
+
+describe("0e47de2a: the page number's position on the footer line (B3)", () => {
+  const PAGENUM = "0e47de2a-32e0-456c-a366-8c607ef7a9d2";
+  const page = `<w:fldSimple w:instr=" PAGE ">${run("1")}</w:fldSimple>`;
+  const doc = (footers: Record<string, string>, refs: string) =>
+    docx({ body: para(run("text")), sectPr: refs, footers });
+  const def = '<w:footerReference w:type="default" r:id="rIdF1"/>';
+
+  it("verified: the number at the start of a left-aligned line, with or without leading text", async () => {
+    expect(await verdict(PAGENUM, doc({ rIdF1: `<w:p>${page}</w:p>` }, def))).toBe("verified");
+    expect(await verdict(PAGENUM, doc({ rIdF1: `<w:p>${run("Page ")}${page}</w:p>` }, def))).toBe(
+      "verified",
+    );
+  });
+
+  it("refuted: a number tabbed to the right, whatever the paragraph's alignment", async () => {
+    const tabbed = `<w:p><w:pPr><w:tabs><w:tab w:val="center" w:pos="4680"/><w:tab w:val="right" w:pos="9360"/></w:tabs></w:pPr><w:r><w:tab/></w:r><w:r><w:tab/></w:r>${page}</w:p>`;
+    expect(await verdict(PAGENUM, doc({ rIdF1: tabbed }, def))).toBe("refuted");
+  });
+
+  it("refuted: an even-page footer that centres the number", async () => {
+    const both = `${def}<w:footerReference w:type="even" r:id="rIdF2"/>`;
+    const footers = {
+      rIdF1: `<w:p>${page}</w:p>`,
+      rIdF2: `<w:p><w:pPr><w:jc w:val="center"/></w:pPr>${page}</w:p>`,
+    };
+    expect(await verdict(PAGENUM, doc(footers, both))).toBe("refuted");
+  });
+});
+
+describe("positions: on the slide, and clearly at the named side (B1, B2)", () => {
+  const RIGHT = "2b94c692-6abb-48ae-ab0b-b3e8a19cb340";
+  const BOTTOM = "15aece23-a215-4579-91b4-69eec72e18da";
+  const TABLE_BOTTOM = "ac1b39ff-ee4d-4483-abce-c117e98942f0";
+  const TOP = "ed43c15f-00cb-4054-9c95-62c880865d68";
+  const W = SLIDE_W;
+  const H = SLIDE_H;
+  const onSlide2 = (tree: string) => pptx([{ tree: title("One") }, { tree }]);
+
+  it("2b94c692: the picture wholly in the right half is verified; centre 1% right of middle, or past the edge, is refuted", async () => {
+    const cx = W / 4;
+    expect(await verdict(RIGHT, onSlide2(pic([W / 2, 0, cx, cx])))).toBe("verified");
+    expect(await verdict(RIGHT, onSlide2(pic([W * 0.51 - cx / 2, 0, cx, cx])))).toBe("refuted");
+    expect(await verdict(RIGHT, onSlide2(pic([W - cx / 2, 0, cx, cx])))).toBe("refuted");
+  });
+
+  it("15aece23: a title flush with the bottom is verified; one below the slide is refuted", async () => {
+    const t = (y: number) => sp("title", [0, y, W, H / 10], ap([["Title", rPr("")]]));
+    expect(await verdict(BOTTOM, onSlide2(t(H - H / 10)))).toBe("verified");
+    expect(await verdict(BOTTOM, onSlide2(t(1.5 * H)))).toBe("refuted");
+  });
+
+  it("ac1b39ff: a table at the bottom of slide 3 is verified; one hanging off the slide is refuted", async () => {
+    const table = (y: number) =>
+      `<p:graphicFrame><p:nvGraphicFramePr><p:cNvPr id="4" name="t"/><p:cNvGraphicFramePr/><p:nvPr/></p:nvGraphicFramePr><p:xfrm><a:off x="0" y="${y}"/><a:ext cx="${W / 2}" cy="${H / 5}"/></p:xfrm><a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/table"><a:tbl><a:tr h="1"><a:tc><a:txBody><a:bodyPr/><a:p><a:r><a:t>x</a:t></a:r></a:p></a:txBody></a:tc></a:tr></a:tbl></a:graphicData></a:graphic></p:graphicFrame>`;
+    const deck = (y: number) =>
+      pptx([{ tree: title("One") }, { tree: title("Two") }, { tree: table(y) }]);
+    expect(await verdict(TABLE_BOTTOM, deck(H - H / 5))).toBe("verified");
+    expect(await verdict(TABLE_BOTTOM, deck(H - H / 10))).toBe("refuted");
+  });
+
+  it("ed43c15f: a picture at the top of slide 2 is verified; one wholly above the slide is refuted", async () => {
+    const under = (text: string) => sp("", [0, H / 2, W, H / 10], ap([[text, rPr('u="sng"')]]));
+    const deck = (y: number) =>
+      pptx([{ tree: under("one") }, { tree: under("two") + pic([0, y, W / 4, H / 4]) }]);
+    expect(await verdict(TOP, deck(0))).toBe("verified");
+    expect(await verdict(TOP, deck(-2 * H))).toBe("refuted");
+  });
+});
+
+describe("04578141 'exactly green', and reader refusals (N3-N5)", () => {
+  const TOP_TO_BOTTOM = "04578141-1d42-4146-b9cf-6fab4ce5fd74";
+  const box = (y: number, hex: string) =>
+    sp("", [0, y, 4000000, 500000], ap([["t", rPr("", solid(hex))]]));
+  const three = (green: string) =>
+    pptx([{ tree: box(100000, "FFFF00") + box(1500000, "FF0000") + box(3000000, green) }]);
+
+  it("pure green and LibreOffice's palette Green are both exact readings; a darker green is refused", async () => {
+    expect(await verdict(TOP_TO_BOTTOM, three("00FF00"))).toBe("verified");
+    expect(await verdict(TOP_TO_BOTTOM, three("00A933"))).toBe("verified");
+    expect(await verdict(TOP_TO_BOTTOM, three("008000"))).toBe("refuted");
+  });
+
+  it("w:altChunk (content the reader never reads) is STATE_CORRUPT", async () => {
+    const chunk = docx({
+      body: `${para(run("x", font("Times New Roman")))}<w:altChunk r:id="rIdX"/>`,
+    });
+    expect((await check(TNR, at(TNR, chunk))).reasonCodes).toEqual(["STATE_CORRUPT"]);
+  });
+
+  it("a slide part listed twice is STATE_CORRUPT", async () => {
+    const GREEN_BG = "9cf05d24-6bd9-4dae-8967-f67d88f5d38a";
+    const twice = pptx([{ tree: title("A"), bg: bgSolid("00A933") }], undefined, true);
+    expect((await check(GREEN_BG, at(GREEN_BG, twice))).reasonCodes).toEqual(["STATE_CORRUPT"]);
   });
 });

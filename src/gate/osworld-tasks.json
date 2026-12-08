@@ -64,7 +64,7 @@
         "instructionSha256": "28b081761cc1b951be0d31272e93768ea86e45d165e30a43b32f8c24f3f65f17",
         "uncertain": {
           "reason": "READER_FIRST_SHEET_ONLY",
-          "detail": "the totals table goes on a second sheet; the xlsx-document reader reads the first worksheet only"
+          "detail": "the totals table: the result is on a second sheet; the xlsx-document reader reads the first worksheet only"
         }
       }
     },
@@ -134,7 +134,7 @@
         "instructionSha256": "8c51246d57e693cefa9d56c51a0ea8056a0aa7db98fbb6db150f242b31723f03",
         "uncertain": {
           "reason": "READER_FIRST_SHEET_ONLY",
-          "detail": "the copied column goes on a second sheet; the xlsx-document reader reads the first worksheet only"
+          "detail": "the copied column: the result is on a second sheet; the xlsx-document reader reads the first worksheet only"
         }
       }
     },
@@ -218,7 +218,7 @@
         "instructionSha256": "6172283c8f5114b7368decce365992860710480cc5e443804fcb526a39ffe2dd",
         "uncertain": {
           "reason": "READER_FIRST_SHEET_ONLY",
-          "detail": "the changes table goes on a second sheet; the xlsx-document reader reads the first worksheet only"
+          "detail": "the changes table: the result is on a second sheet; the xlsx-document reader reads the first worksheet only"
         }
       }
     },
@@ -301,7 +301,7 @@
         "instructionSha256": "09ae7acca2b8d90ad9de3ebfa73e8c0e54768cc8ef806534fcf7651d93d381f3",
         "uncertain": {
           "reason": "READER_FIRST_SHEET_ONLY",
-          "detail": "the totals table goes on a second sheet; the xlsx-document reader reads the first worksheet only"
+          "detail": "the totals table: the result is on a second sheet; the xlsx-document reader reads the first worksheet only"
         }
       }
     },
@@ -329,7 +329,7 @@
         "instructionSha256": "1316687389d73d3755c42b1386a1106cd7b21bb13fff5a19e278dec78e8fc70a",
         "uncertain": {
           "reason": "READER_FIRST_SHEET_ONLY",
-          "detail": "the Year_Profit column goes on a second sheet; the xlsx-document reader reads the first worksheet only"
+          "detail": "the Year_Profit column: the result is on a second sheet; the xlsx-document reader reads the first worksheet only"
         }
       }
     },
@@ -561,7 +561,7 @@
         "instructionSha256": "0de28f39d06df1430129a738ad92f9ef08aaaf575e37fd329b66618cad8d7250",
         "uncertain": {
           "reason": "READER_FIRST_SHEET_ONLY",
-          "detail": "the merged headers goes on a second sheet; the xlsx-document reader reads the first worksheet only"
+          "detail": "the merged headers: the result is on a second sheet; the xlsx-document reader reads the first worksheet only"
         }
       }
     },
@@ -827,7 +827,8 @@
           }
         ],
         "limits": [
-          "content the instruction does not name is not compared with the seed document (the gate has no seed fixture)"
+          "content the instruction does not name is not compared with the seed document (the gate has no seed fixture)",
+          "every page's footer (default, first-page, even-page) holds a PAGE field in a left-aligned paragraph with no tab before it; a page number tabbed along the line is refused"
         ]
       }
     },
@@ -1042,12 +1043,15 @@
           },
           {
             "check": "docx.field",
+            "paragraphs": {
+              "nth": 4
+            },
             "instr": "REF"
           }
         ],
         "limits": [
           "content the instruction does not name is not compared with the seed document (the gate has no seed fixture)",
-          "the cross reference must be a REF field; that it sits in the fourth paragraph and names the new entry's number is not checked"
+          "the cross reference is a REF field in the fourth body paragraph (a REF elsewhere, or plain text such as \"[5]\", does not count) and the marker is gone; that it names the new entry's number is not checked"
         ]
       }
     },
@@ -1437,7 +1441,7 @@
         "instructionSha256": "fb75bb8e51cede219168ef0c8437e916f34c6a140abf78e7f60c6d802b900bb1",
         "uncertain": {
           "reason": "SEED_RELATIVE",
-          "detail": "the indentation of \"main idea\" and \"sub topics\" to match is inherited from the layout, which the pptx reader does not resolve"
+          "detail": "the indentation to match is that of the seed's \"main idea\" and \"sub topics\" lines, which the slide inherits from its layout (the pptx reader judges only what the slide sets)"
         }
       }
     },
@@ -1480,7 +1484,7 @@
         ],
         "limits": [
           "content the instruction does not name is not compared with the seed document (the gate has no seed fixture)",
-          "at the bottom: the title's lower edge in the lowest tenth of the slide"
+          "at the bottom: the title wholly on the slide, its lower edge in the lowest tenth"
         ]
       }
     },
@@ -1650,7 +1654,7 @@
         ],
         "limits": [
           "content the instruction does not name is not compared with the seed document (the gate has no seed fixture)",
-          "on the right side: the image's centre right of the slide's middle"
+          "on the right side: the image wholly on the slide and wholly in its right half (left edge at or past the midline)"
         ]
       }
     },
@@ -1784,7 +1788,7 @@
         ],
         "limits": [
           "content the instruction does not name is not compared with the seed document (the gate has no seed fixture)",
-          "at the bottom: the table's lower edge in the lowest tenth of the slide"
+          "at the bottom: the table wholly on the slide, its lower edge in the lowest tenth"
         ]
       }
     },
@@ -2102,7 +2106,7 @@
         ],
         "limits": [
           "content the instruction does not name is not compared with the seed document (the gate has no seed fixture)",
-          "at the top: the picture's upper edge in the highest tenth of the slide"
+          "at the top: the picture wholly on the slide, its upper edge in the highest tenth"
         ]
       }
     },
@@ -2150,12 +2154,12 @@
           {
             "check": "pptx.colorsTopToBottom",
             "slides": 1,
-            "colors": ["FFFF00", "FF0000", "00FF00"]
+            "colors": ["FFFF00", "FF0000", "00FF00|00A933"]
           }
         ],
         "limits": [
           "content the instruction does not name is not compared with the seed document (the gate has no seed fixture)",
-          "\"exactly\" yellow, red, green are FFFF00, FF0000, 00FF00; slide 1 must have exactly three text boxes"
+          "\"exactly\" yellow and red are FFFF00 and FF0000 (pure, and LibreOffice's palette Yellow and Red); \"exactly\" green is pure 00FF00 or LibreOffice's palette Green 00A933, the two exact readings of the name; a shade (dark, light) is refused; slide 1 must have exactly three text boxes"
         ]
       }
     }

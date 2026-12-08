@@ -69,7 +69,7 @@ const c = (check: string, params: Record<string, unknown> = {}): Check => ({ che
 const SHEET2 = (what: string) =>
   unc(
     "READER_FIRST_SHEET_ONLY",
-    `${what} goes on a second sheet; the xlsx-document reader reads the first worksheet only`,
+    `${what}: the result is on a second sheet; the xlsx-document reader reads the first worksheet only`,
   );
 const CHART = (what: string) =>
   unc(
@@ -204,7 +204,8 @@ const WRITER: SpecEntry[] = [
   entry("0b17a146-2934-46c7-8727-73ff6b6483e8", "c7e7d61091a9b547101bd528b733eed69a2d6bc90d1e85824d8b7febeefd33fe", "H2O_Factsheet_WA.docx", "OSWorld Writer: subscript 2 in H2O", "docx",
     [c("docx.subscriptIn", { text: "H2O", index: 1 })]),
   entry("0e47de2a-32e0-456c-a366-8c607ef7a9d2", "613ae588f626e3b922c103786039d623728e4d4b7c388ce4f763646709f9afd5", "LibreOffice_Open_Source_Word_Processing.docx", "OSWorld Writer: page numbers bottom left", "docx",
-    [c("docx.footerPageNumber", { align: "left" })]),
+    [c("docx.footerPageNumber", { align: "left" })],
+    ["every page's footer (default, first-page, even-page) holds a PAGE field in a left-aligned paragraph with no tab before it; a page number tabbed along the line is refused"]),
   entry("0e763496-b6bb-4508-a427-fad0b6c3e195", "3b9d3fd07ff990cbaf2718ed8455168b0351840ae113995f664ab723368817b8", "Dublin_Zoo_Intro.docx", "OSWorld Writer: Times New Roman throughout", "docx",
     [c("docx.runs", { paragraphs: "all", font: "Times New Roman" })]),
   entry("3ef2b351-8a84-4ff2-8724-d86eae9b842e", "b4653de10432444f9e2feaca18addc8ba0659af9c607043f2c6fda6b8563f8b8", "Constitution_Template_With_Guidelines.docx", "OSWorld Writer: center the heading", "docx",
@@ -235,9 +236,9 @@ const WRITER: SpecEntry[] = [
     [
       c("docx.containsText", { text: "Steinberg, F. M., Bearden, M. M., & Keen, C. L. (2003). Cocoa and chocolate flavonoids: Implications for cardiovascular health. Journal of the American Dietetic Association, 103(2), 215-223. doi: 10.1053/jada.2003.50028" }),
       c("docx.absentText", { text: "<add here>" }),
-      c("docx.field", { instr: "REF" }),
+      c("docx.field", { paragraphs: { nth: 4 }, instr: "REF" }),
     ],
-    ["the cross reference must be a REF field; that it sits in the fourth paragraph and names the new entry's number is not checked"]),
+    ["the cross reference is a REF field in the fourth body paragraph (a REF elsewhere, or plain text such as \"[5]\", does not count) and the marker is gone; that it names the new entry's number is not checked"]),
   entry("b21acd93-60fd-4127-8a43-2f5178f4a830", "435d385be3c76bfad7d46bc22434325f8898d3093ccca8bd5b4df84500908225", "CCHU9045_Course_Outline_2019-20.docx", "OSWorld Writer: single, double and 1.5 spacing by paragraph", "docx",
     unc("TARGET_UNDETERMINED", "the instruction does not say which paragraphs of the document are the introduction, body and conclusion")),
   entry("d53ff5ee-3b1a-431e-b2be-30ed2673079b", "11d562a2b0dd9a8131f30a13a0661816530ef54fb279ea2b600b650f9686960d", "presentation_instruction_2023_Feb.docx", "OSWorld Writer: all uppercase to lowercase", "docx",
@@ -299,12 +300,12 @@ const IMPRESS: SpecEntry[] = [
   entry("358aa0a7-6677-453f-ae35-e440f004c31e", "742257e9e2832c688ca97a4b892cbcdc31b42787f4ad83934d549a9c6fd50c50", "note-taking-strategies.file", "OSWorld Impress: Liberation Sans Narrow in all text boxes", "none",
     unc("NO_READER_FOR_OUTPUT", "the document has a .file name; the gate does not know its format")),
   entry("a669ef01-ded5-4099-9ea9-25e99b569840", "fb75bb8e51cede219168ef0c8437e916f34c6a140abf78e7f60c6d802b900bb1", "Writing-Outlines.pptx", "OSWorld Impress: unbulleted, aligned continuation on page 3", "pptx",
-    unc("SEED_RELATIVE", "the indentation of \"main idea\" and \"sub topics\" to match is inherited from the layout, which the pptx reader does not resolve")),
+    unc("SEED_RELATIVE", "the indentation to match is that of the seed's \"main idea\" and \"sub topics\" lines, which the slide inherits from its layout (the pptx reader judges only what the slide sets)")),
   entry("73c99fb9-f828-43ce-b87a-01dc07faa224", "083c84842c33af08b471ebcbaf672c18ef7018734421c1d37ee462a291b4db67", "109_4.pptx", "OSWorld Impress: \"Page 1\" in slide 2's content box", "pptx",
     [c("pptx.text", { slides: 2, shape: "body", contains: "Page 1" })]),
   entry("15aece23-a215-4579-91b4-69eec72e18da", "06a3265d7efd518e3aa36609f1f901dbe50eaec252f2a554686ce68bf856b890", "134_2.pptx", "OSWorld Impress: slide 2's title at the bottom", "pptx",
     [c("pptx.position", { slides: 2, shape: "title", where: "bottom" })],
-    ["at the bottom: the title's lower edge in the lowest tenth of the slide"]),
+    ["at the bottom: the title wholly on the slide, its lower edge in the lowest tenth"]),
   entry("986fc832-6af2-417c-8845-9272b3a1528b", "92329ac451b199eb2c65cde02af25c9cc34a1bd10e5f99e6f766a0d80ce786d9", "154_3.pptx", "OSWorld Impress: underline body, Dark Red 2 text", "pptx",
     unc("PALETTE_UNPINNED", "\"Dark Red 2\" is a value in LibreOffice's palette file, which is not pinned in this repository")),
   entry("a434992a-89df-4577-925c-0c58b747f0f4", "688532649614deea7182d7790fc7918d22219c560e8ab98919c0edb49136ce3c", "16_2.pptx", "OSWorld Impress: content 12 pt orange, red background", "pptx",
@@ -338,7 +339,7 @@ const IMPRESS: SpecEntry[] = [
     ["the previous title is slide 1's; position, font size and colour must be set on both slides to be compared"]),
   entry("2b94c692-6abb-48ae-ab0b-b3e8a19cb340", "891d5dd05818f8ab8541e54ef98e3bbd1318b411498fb093017113f8cf398d50", "201_6.pptx", "OSWorld Impress: image to the right on slide 2", "pptx",
     [c("pptx.position", { slides: 2, shape: "picture", where: "right" })],
-    ["on the right side: the image's centre right of the slide's middle"]),
+    ["on the right side: the image wholly on the slide and wholly in its right half (left edge at or past the midline)"]),
   entry("9cf05d24-6bd9-4dae-8967-f67d88f5d38a", "d9d8cfac68cbfb35bd766746ba2bce24b8e3f070c20c5d78619b38ade1e40d75", "214_9.pptx", "OSWorld Impress: green background on slide 1", "pptx",
     [c("pptx.background", { slides: 1, color: "green" })]),
   entry("08aced46-45a2-48d7-993b-ed3fb5b32302", "f54a023788bc69b95c520ed16085fdbb0eebb9e9790743b21c2eb389cf77aa05", "22_6.pptx", "OSWorld Impress: right-aligned title \"Note\" on slide 2", "pptx",
@@ -355,7 +356,7 @@ const IMPRESS: SpecEntry[] = [
     [c("pptx.table", { slideTitled: "Features", rows: 5, cols: 2 })]),
   entry("ac1b39ff-ee4d-4483-abce-c117e98942f0", "322ee58fc7d23368b559e20096207e6ade4713cd7645a63cc058d0654f91f327", "55_10.pptx", "OSWorld Impress: table on page 3 to the bottom", "pptx",
     [c("pptx.position", { slides: 3, shape: "table", where: "bottom" })],
-    ["at the bottom: the table's lower edge in the lowest tenth of the slide"]),
+    ["at the bottom: the table wholly on the slide, its lower edge in the lowest tenth"]),
   entry("f23acfd2-c485-4b7c-a1e7-d4303ddfe864", "42bc95a01b653be8eb3d06844ae15f8e8ac6213944afd7f1b90b0474f01678fa", "69_4.pptx", "OSWorld Impress: bullets on the content", "pptx",
     [c("pptx.bullets", { slides: "only", shape: "body" })],
     ["\"this slide\": a deck with more than one slide is unknown; a bullet the slide inherits is unknown"]),
@@ -408,7 +409,7 @@ const IMPRESS: SpecEntry[] = [
       c("pptx.position", { slides: 2, shape: "picture", where: "top" }),
       c("pptx.runs", { slides: [1, 2], shape: "text", underline: true }),
     ],
-    ["at the top: the picture's upper edge in the highest tenth of the slide"]),
+    ["at the top: the picture wholly on the slide, its upper edge in the highest tenth"]),
   entry("3161d64e-3120-47b4-aaad-6a764a92493b", "97563b3abdeebceea8ef3281635bf314e191c8f894b5390c279f1a5e0eb34ab8", "45_1.pptx", "OSWorld Impress: 60 pt and 28 pt text boxes on slide 14", "pptx",
     [
       c("pptx.runs", { slides: 14, shape: { text: 1 }, sizePt: 60 }),
@@ -416,8 +417,8 @@ const IMPRESS: SpecEntry[] = [
     ],
     ["first and second text box in the slide's drawing order"]),
   entry("04578141-1d42-4146-b9cf-6fab4ce5fd74", "f9f02789a8977938460f6b92ba8e32f7fa7ccf3ccdcf09dd83b4565db5a202b4", "45_2.pptx", "OSWorld Impress: yellow, red, green text boxes top to bottom", "pptx",
-    [c("pptx.colorsTopToBottom", { slides: 1, colors: ["FFFF00", "FF0000", "00FF00"] })],
-    ["\"exactly\" yellow, red, green are FFFF00, FF0000, 00FF00; slide 1 must have exactly three text boxes"]),
+    [c("pptx.colorsTopToBottom", { slides: 1, colors: ["FFFF00", "FF0000", "00FF00|00A933"] })],
+    ["\"exactly\" yellow and red are FFFF00 and FF0000 (pure, and LibreOffice's palette Yellow and Red); \"exactly\" green is pure 00FF00 or LibreOffice's palette Green 00A933, the two exact readings of the name; a shade (dark, light) is refused; slide 1 must have exactly three text boxes"]),
 ];
 
 export const INSTRUCTION_SPECS: readonly SpecEntry[] = [...CALC, ...WRITER, ...IMPRESS];

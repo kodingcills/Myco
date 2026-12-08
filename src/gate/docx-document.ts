@@ -71,6 +71,11 @@ export interface DocxParagraph {
   readonly tabs: readonly { readonly val: string; readonly pos: number }[];
   /** Field instructions in the paragraph (`w:fldSimple`, `w:instrText`). */
   readonly fields: readonly string[];
+  /**
+   * Each field of `fields`, in the same order, with the paragraph text that precedes it (so a
+   * check can tell a field tabbed away from the paragraph start from one at the start).
+   */
+  readonly fieldsAt: readonly { readonly instr: string; readonly before: string }[];
   readonly images: number;
   readonly inTable: boolean;
 }
@@ -305,6 +310,7 @@ const REFUSED: Record<string, string> = {
   delText: "DOCX_TRACKED_CHANGES",
   txbxContent: "DOCX_TEXT_BOX",
   subDoc: "DOCX_SUBDOCUMENT",
+  altChunk: "DOCX_ALT_CHUNK",
   sym: "DOCX_SYMBOL",
 };
 
@@ -327,7 +333,7 @@ function readParagraph(p: XmlElement, walk: Walk, inTable: boolean): DocxParagra
   for (const layer of paraLayers) Object.assign(para, stripUndef(layer));
   const baseRun = [styles.defaultRun, ...pChain.map((s) => s.run)];
   const runs: DocxRun[] = [];
-  const fields: string[] = [];
+  const fieldsAt: { instr: string; before: string }[] = [];
   let images = 0;
   let text = "";
   if (onOff(kid(pPr, "pageBreakBefore", W_NS))) text += "\f";
@@ -367,7 +373,7 @@ function readParagraph(p: XmlElement, walk: Walk, inTable: boolean): DocxParagra
           runText += "-";
           break;
         case "instrText":
-          fields.push(ownText(c));
+          fieldsAt.push({ instr: ownText(c), before: text + runText });
           break;
         case "drawing":
         case "pict":
@@ -390,7 +396,7 @@ function readParagraph(p: XmlElement, walk: Walk, inTable: boolean): DocxParagra
       if (refused) ooxmlFail(refused);
       if (c.local === "r") readRun(c);
       else if (c.local === "fldSimple") {
-        fields.push(wAttr(c, "instr") ?? "");
+        fieldsAt.push({ instr: wAttr(c, "instr") ?? "", before: text });
         visit(c);
       } else if (c.local === "sdt") visit(kid(c, "sdtContent", W_NS) ?? c);
       else if (RUN_CONTAINERS.has(c.local)) visit(c);
@@ -404,7 +410,8 @@ function readParagraph(p: XmlElement, walk: Walk, inTable: boolean): DocxParagra
     line: para.line,
     lineRule: para.lineRule,
     tabs: mergeTabs(paraLayers),
-    fields,
+    fields: fieldsAt.map((f) => f.instr),
+    fieldsAt,
     images,
     inTable,
   };

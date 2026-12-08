@@ -308,10 +308,15 @@ export function readPptxDocument(bytes: Uint8Array): PptxDocument {
   if (width === undefined || height === undefined || width <= 0 || height <= 0)
     ooxmlFail("PPTX_PRESENTATION");
   const rels = pkg.rels(pkg.main);
+  const listed = new Set<string>();
   const slides: PptxSlide[] = kids(kid(pres, "sldIdLst", P_NS), "sldId", P_NS).map((sldId) => {
     const id = nsAttr(sldId, REL_NS, "id");
     const rel = id === undefined ? undefined : rels.get(id);
     if (!rel || rel.external || rel.type !== `${REL_NS}/slide`) ooxmlFail("PPTX_SLIDE");
+    // One slide part listed twice would make two "slides" that are one part (a duplicate
+    // nobody made): refused.
+    if (listed.has(rel.target)) ooxmlFail("PPTX_SLIDE_REPEATED");
+    listed.add(rel.target);
     const { root, shapes } = readSlidePart(pkg, rel.target);
     if (root.local !== "sld") ooxmlFail("PPTX_SLIDE");
     const slideRels = [...pkg.rels(rel.target).values()];

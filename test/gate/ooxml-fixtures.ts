@@ -126,6 +126,8 @@ export const SLIDE_H = 6858000;
 export function pptx(
   slides: readonly SlideParts[],
   size: readonly [number, number] = [SLIDE_W, SLIDE_H],
+  /** Fault test: list slide 1's part a second time at the end of the slide list. */
+  repeatFirst = false,
 ): Uint8Array {
   const files: [string, string | Uint8Array][] = [];
   const overrides: string[] = [
@@ -174,6 +176,7 @@ export function pptx(
       "ppt/presentation.xml",
       `${HEAD}<p:presentation xmlns:p="${P}" xmlns:a="${A}" xmlns:r="${REL}"><p:sldIdLst>${slides
         .map((_, i) => `<p:sldId id="${256 + i}" r:id="rId${i + 10}"/>`)
+        .concat(repeatFirst ? ['<p:sldId id="999" r:id="rId10"/>'] : [])
         .join(
           "",
         )}</p:sldIdLst><p:sldSz cx="${size[0]}" cy="${size[1]}"/><p:notesSz cx="${size[1]}" cy="${size[0]}"/></p:presentation>`,
