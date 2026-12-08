@@ -23,10 +23,11 @@
  * the reader refuses is `uncertain` STATE_CORRUPT. Reasons name checks by number only, never a
  * value. A task with no spec is unknown to the gate (`uncertain` UNKNOWN_TASK).
  *
- * What no check establishes (the `limits` of a spec say it per task): that content the
- * instruction does not name is unchanged. The gate has no seed fixture for these tasks, so
- * a state that does what the instruction asks and also changes something else is accepted.
- * This can turn a wrong state into `verified`; it cannot refuse a right one.
+ * Content the instruction does not name (#1191): a spec with checks on a document names its
+ * `seed`, the copy of the document the setup opened, sealed before the agent acted. The gate
+ * reads it beside the state file and `osworld-seed-diff.ts` compares the two outside the checked
+ * targets: a provable change is `refuted`, one it cannot attribute is `uncertain`. Formatting
+ * outside the targets is not compared (the `limits` of each spec say so).
  *
  * Independence (pre-registration v6 `gateOracleConstraint`): gate code only. The checks come
  * from the instruction text, never from OSWorld's evaluator, its getters, its gold files or
