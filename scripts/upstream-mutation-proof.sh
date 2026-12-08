@@ -877,13 +877,13 @@ run_mutant V20-v7-runner-digest-stringified "$P" '  if (prereg.status === "froze
 echo "Pre-registration v7, round 3 of #1198: the runner digest bound to how the trial launched (B3)"
 TPL=test/benchmark/osworld-plumbing.test.ts
 TUL=test/benchmark/upstream-r1-launch.test.ts
-run_mutant V21-null-accepted-on-host-arms-regardless-of-runner-host "$R" '    if (container !== false) return no;' '' "$TP2" 'a null runner digest passes only for a proven host launch' 'RUN_STAMP_RUNNER_IMAGE_NOT_REGISTERED'
-run_mutant V22-driver-result-not-compared scripts/r1-stamp-check.ts ', { launched })' ')' "$TLR" 'a runner trial stamped as a consistent host launch'
-run_mutant V23-entrypoint-flag-optional src/benchmark/upstream/runner/entrypoint.sh 'if [ "$digest_flags" != 1 ] || [ "$prev" = --runner-image-digest ]; then' 'if false; then' "$TLR" 'refuse to start without --runner-image-digest'
-run_mutant V23b-wrapper-flag-optional scripts/r1-runner-docker.sh '  if [ "$digest_flags" != 1 ] || [ "$prev" = --runner-image-digest ]; then' '  if false; then' "$TLR" 'refuse to start without --runner-image-digest'
-run_mutant V24-grader-runner-check-disabled "$R" '    : runnerLaunchProblems(stamp);' '    : [];' "$TP2" 'the grader refuses the null-digest runner stamp' 'RUN_STAMP_RUNNER_IMAGE_NOT_REGISTERED'
-run_mutant V24b-plumbing-grader-runner-check-disabled src/benchmark/upstream/plumbing.ts '        registeredRunnerImageDigest: r1RegisteredRunnerImageDigest(),' '' "$TPL" 'runner check runs in production'
-run_mutant V25-launcher-writes-null-in-container src/benchmark/upstream/launch.ts '    throw new LaunchError("RUNNER_IMAGE_DIGEST_REQUIRED");' '    void 0;' "$TUL" 'a launch in a container without --runner-image-digest'
+run_mutant V26-null-accepted-on-host-arms-regardless-of-runner-host "$R" '    if (container !== false) return no;' '' "$TP2" 'a null runner digest passes only for a proven host launch' 'RUN_STAMP_RUNNER_IMAGE_NOT_REGISTERED'
+run_mutant V27-driver-result-not-compared scripts/r1-stamp-check.ts ', { launched })' ')' "$TLR" 'a runner trial stamped as a consistent host launch'
+run_mutant V28-entrypoint-flag-optional src/benchmark/upstream/runner/entrypoint.sh 'if [ "$digest_flags" != 1 ] || [ "$prev" = --runner-image-digest ]; then' 'if false; then' "$TLR" 'refuse to start without --runner-image-digest'
+run_mutant V28b-wrapper-flag-optional scripts/r1-runner-docker.sh '  if [ "$digest_flags" != 1 ] || [ "$prev" = --runner-image-digest ]; then' '  if false; then' "$TLR" 'refuse to start without --runner-image-digest'
+run_mutant V29-grader-runner-check-disabled "$R" '    : runnerLaunchProblems(stamp);' '    : [];' "$TP2" 'the grader refuses the null-digest runner stamp' 'RUN_STAMP_RUNNER_IMAGE_NOT_REGISTERED'
+run_mutant V29b-plumbing-grader-runner-check-disabled src/benchmark/upstream/plumbing.ts '        registeredRunnerImageDigest: r1RegisteredRunnerImageDigest(),' '' "$TPL" 'runner check runs in production'
+run_mutant V30-launcher-writes-null-in-container src/benchmark/upstream/launch.ts '    throw new LaunchError("RUNNER_IMAGE_DIGEST_REQUIRED");' '    void 0;' "$TUL" 'a launch in a container without --runner-image-digest'
 
 if ! git diff --quiet -- src/benchmark/upstream benchmark/upstream src/gate-hooks src/gate docs/benchmark/upstream test/benchmark scripts/r1-launch.ts scripts/r1-runner-bound.mjs scripts/osworld-plumbing.ts scripts/r1-stamp-check.ts scripts/r1-setup-probe.py scripts/r1-evidence-drive.sh scripts/r1-runner-docker.sh; then
   echo "FILES LEFT MODIFIED"
