@@ -1,0 +1,53 @@
+# The R1 runner's Python imports (#1187): the patched run_multienv_claude.py, lib_run_single,
+# DesktopEnv (its evaluators package imports every metric and getter module at load), the
+# controllers, the AWS manager the pinned runner always imports (boto3, no credentials), and
+# the Myco route, hook, capture and asset-pin modules (standard library only).
+# Versions follow OSWorld's requirements.txt at 0ad41bee where it pins one.
+# Compiled to requirements-runner.txt (hash-pinned, linux aarch64, CPython 3.12):
+#   uv pip compile --generate-hashes --python-version 3.12 \
+#     --python-platform aarch64-unknown-linux-gnu --no-annotate --no-header \
+#     -o requirements-runner.txt requirements-runner.in
+numpy~=1.26.0
+Pillow~=11.0.0
+gymnasium~=0.28.1
+requests
+urllib3
+websocket-client>=1.8.0
+pytz~=2024.1
+torch~=2.5.0
+opencv-python-headless~=4.8.1.78
+psutil~=5.9.6
+pandas~=2.2.3
+requests-toolbelt~=1.0.0
+filelock
+lxml
+cssselect
+xmltodict
+openpyxl
+python-docx
+python-pptx
+pypdf
+pypdf2
+pdfplumber
+rapidfuzz
+pyacoustid
+ImageHash
+scikit-image
+librosa
+pymupdf
+chardet
+playwright
+backoff
+formulas
+pydrive
+fastdtw
+odfpy
+beautifulsoup4
+PyYaml
+mutagen
+easyocr
+borb<3
+wrapt_timeout_decorator
+boto3
+python-dotenv
+tldextract
