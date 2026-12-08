@@ -11,7 +11,7 @@
  */
 import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { describe, expect, it } from "vitest";
@@ -39,8 +39,10 @@ import {
   ACTION_LAYER_SUMMARY,
   analyzePublicR1,
   canonicalJson,
+  countDriverRefusals,
   isSetupInvalidRow,
   LEAD_RULINGS_954,
+  loadDriverProgressLogs,
   PARITY_REFERENCE_HYPERVISOR,
   PARITY_REFERENCE_HYPERVISOR_V4,
   PARITY_SAMPLE_PATH,
@@ -49,19 +51,23 @@ import {
   type PublicR1Prereg,
   type PublicR1Row,
   paritySamplePathFor,
+  parseProgressLogRefusals,
   preregProblems,
   preregSha256,
   R1_ARMS,
   R1_BUDGET_CAP,
   R1_CURRENT_PREREG,
+  R1_DRIVER_EXIT_30_CODE,
   R1_FINAL_BUDGET,
   R1_FLEET_IMAGE_DIGEST,
   R1_GATE_DECISION_RULE,
   R1_MODEL,
+  R1_PROFILE_FAMILY_TASKS,
   R1_RUNNER_HOST_RULE,
   R1_RUNNER_IMAGE_DIGEST_PLACEHOLDER,
   R1_RUNNER_SECURITY_OPTIONS,
   R1_SEED_SEAL_FAULT,
+  readDriverRefusals,
   SELF_CHECK_ARM_NOTES,
   SELF_CHECK_DUMP_LIMITS_NOTE,
   SELF_CHECK_ISOLATED_PROBE,
@@ -1545,6 +1551,7 @@ describe("the public-R1 analysis refuses 'shown' while anything is pending", () 
       caught: 10,
       // The first record registers no arm (b) split (v7 does, #1188).
       armBSplit: null,
+      driverRefusals: { total: 0, byCode: {}, refusals: [] },
       perArm: {
         "no-gate": { trials: n, steps: null, ...NO_SETUP_INVALID, notes: [] },
         "gate-before-done": { trials: n, steps: null, ...NO_SETUP_INVALID, notes: [] },
@@ -2924,7 +2931,94 @@ describe("r1-public-prereg-v7.json, the final pre-registration (#1186; #1188, #1
     }
   ).tasks;
   const sorted = (ids: string[]) => [...ids].sort();
-  type Split = { decidable: string[]; uncertain: string[]; profileFamily: string[] };
+  type ReasonGroup = { reason: string; taskIds: string[] };
+  type Split = {
+    source: string;
+    rule: string;
+    profileFamilyExcludedFromDenominators: boolean;
+    decidable: string[];
+    uncertainOnRealFiles: string[];
+    uncertainOnRealFilesByReason: Record<string, ReasonGroup>;
+    uncertain: string[];
+    unsupported: string[];
+    profileFamily: string[];
+  };
+
+  /**
+   * The exact 32 real-file path-supported decidable task ids measured by PR #1200 (#1199, head
+   * b4e5f41e on fleet image sha256:cdba5103...): 12 docx + 19 pptx + 1 libreoffice-profile
+   * (0f84bef9). Lead rulings 2026-12-08 07:18Z and 10:38Z: v7 pins this measured list rather
+   * than deriving decidable from src/gate/osworld-tasks.json alone.
+   */
+  const PR_1200_MEASURED_DECIDABLE = [
+    "0810415c-bde4-4443-9047-d5f70165a697",
+    "08aced46-45a2-48d7-993b-ed3fb5b32302",
+    "0b17a146-2934-46c7-8727-73ff6b6483e8",
+    "0e47de2a-32e0-456c-a366-8c607ef7a9d2",
+    "0e763496-b6bb-4508-a427-fad0b6c3e195",
+    "0f84bef9-9790-432e-92b7-eece357603fb",
+    "15aece23-a215-4579-91b4-69eec72e18da",
+    "2b94c692-6abb-48ae-ab0b-b3e8a19cb340",
+    "39be0d19-634d-4475-8768-09c130f5425d",
+    "3ef2b351-8a84-4ff2-8724-d86eae9b842e",
+    "66399b0d-8fda-4618-95c4-bfc6191617e9",
+    "70bca0cc-c117-427e-b0be-4df7299ebeb6",
+    "73c99fb9-f828-43ce-b87a-01dc07faa224",
+    "7dbc52a6-11e0-4c9a-a2cb-1e36cfda80d8",
+    "841b50aa-df53-47bd-a73a-22d3a9f73160",
+    "8472fece-c7dd-4241-8d65-9b3cd1a0b568",
+    "8979838c-54a5-4454-a2b8-3d135a1a5c8f",
+    "9cf05d24-6bd9-4dae-8967-f67d88f5d38a",
+    "a097acff-6266-4291-9fbd-137af7ecd439",
+    "a434992a-89df-4577-925c-0c58b747f0f4",
+    "ac1b39ff-ee4d-4483-abce-c117e98942f0",
+    "adf5e2c3-64c7-4644-b7b6-d2f0167927e7",
+    "af2d657a-e6b3-4c6a-9f67-9e3ed015974c",
+    "c59742c0-4323-4b9d-8a02-723c251deaa0",
+    "c82632a4-56b6-4db4-9dd1-3820ee3388e4",
+    "ce88f674-ab7a-43da-9201-468d38539e4a",
+    "d53ff5ee-3b1a-431e-b2be-30ed2673079b",
+    "e246f6d8-78d7-44ac-b668-fcf47946cb50",
+    "e528b65e-1107-4b8c-8988-490e4fece599",
+    "ecc2413d-8a48-416e-a3a2-d30106ca36cb",
+    "edb61b14-a854-4bf5-a075-c8075c11293a",
+    "f23acfd2-c485-4b7c-a1e7-d4303ddfe864",
+  ];
+  /** The 3 path-unsupported tasks with checks (moved out of decidable into unsupported). */
+  const PR_1200_PATH_UNSUPPORTED_CHECKED = [
+    "0a0faba3-5580-44df-965d-f562a99b291c",
+    "21760ecb-8f62-40d2-8d85-0cee5725cb72",
+    "7efeb4b1-3d19-4762-b163-63328d66303b",
+  ];
+  /** The 20 path-supported tasks of the former 55 refused by real-file readers in PR #1200. */
+  const PR_1200_UNCERTAIN_REAL_BY_REASON: Record<string, string[]> = {
+    DOCX_TEXT_UNREAD: ["72b810ef-4156-4d09-8f08-a0cf57e7cefe"],
+    OOXML_TOO_LARGE: [
+      "04578141-1d42-4146-b9cf-6fab4ce5fd74",
+      "3161d64e-3120-47b4-aaad-6a764a92493b",
+    ],
+    OOXML_UNSAFE_ENTRY_NAME: ["b8adbc24-cef2-4b15-99d5-ecbe7ff445eb"],
+    PPTX_GROUP_SHAPE: [
+      "05dd4c1d-c489-4c85-8389-a7836c4f0567",
+      "3b27600c-3668-4abd-8f84-7bcdebbccbdb",
+      "4ed5abd0-8b5d-47bd-839f-cacfa15ca37a",
+      "57667013-ea97-417c-9dce-2713091e6e2a",
+      "5c1a6c3d-c1b3-47cb-9b01-8d1b7544ffa1",
+      "5cfb9197-e72b-454b-900e-c06b0c802b40",
+      "7ae48c60-f143-4119-b659-15b8f485eb9a",
+      "9ec204e4-f0a3-42f8-8458-b772a6797cab",
+      "e4ef0baf-4b52-4590-a47e-d4d464cca2d7",
+      "ed43c15f-00cb-4054-9c95-62c880865d68",
+    ],
+    XLSX_PRESCAN_SYNTAX: [
+      "0bf05a7d-b28b-44d2-955a-50b41e24012a",
+      "1e8df695-bd1b-45b3-b557-e7d599cf7597",
+      "6e99a1ad-07d2-4b66-a1ce-ece6d99c20a5",
+      "a9f325aa-8c05-4e4f-8341-9e4358565f4f",
+      "abed40dc-063f-4598-8ba5-9fe749c0615d",
+      "eb03d19a-b88d-4de4-8a64-ca0ac66f426b",
+    ],
+  };
 
   it("v7 is current; v6 stays byte-identical to main; v7 checks clean once its runner digest is filled", () => {
     expect(R1_CURRENT_PREREG).toBe(v7Path);
@@ -2953,6 +3047,7 @@ describe("r1-public-prereg-v7.json, the final pre-registration (#1186; #1188, #1
       "#1188",
       "#1190",
       "#1195",
+      "#1200",
       "PENDING_REBUILD_FROM_MAIN",
       "RUNNER_IMAGE_DIGEST_PENDING",
       "leadRulingPending stays empty",
@@ -2964,6 +3059,7 @@ describe("r1-public-prereg-v7.json, the final pre-registration (#1186; #1188, #1
       "harness.recordingUpdate",
       "harness.recordingUpdateReason",
       "harness.runner",
+      "harness.driverRefusals",
       "agentRunner.modifications",
       "actionLayer.assertion",
       "gateInterception.how",
@@ -2981,8 +3077,12 @@ describe("r1-public-prereg-v7.json, the final pre-registration (#1186; #1188, #1
     expect(ruling.at).toBe("2026-12-08");
     expect(ruling.ref).toContain("https://github.com/kodingcills/Myco/issues/1186");
     expect(ruling.ref).toContain("02:2xZ");
+    expect(ruling.ref).toContain(
+      "https://github.com/kodingcills/Myco/pull/1198#issuecomment-7509371158",
+    );
+    expect(ruling.ref).toContain("https://github.com/kodingcills/Myco/pull/1200");
 
-    // harness: recordingUpdate exact, its reason v6's text, and the new runner.
+    // harness: recordingUpdate exact, its reason v6's text, the new runner and driverRefusals.
     const v6Harness = v6.harness as Obj;
     const v7Harness = v7.harness as Obj;
     expect(v7Harness.recordingUpdate).toBe("off");
@@ -2991,6 +3091,7 @@ describe("r1-public-prereg-v7.json, the final pre-registration (#1186; #1188, #1
       ...Object.keys(v6Harness),
       "recordingUpdateReason",
       "runner",
+      "driverRefusals",
     ]);
 
     // Appended sentences: v6's text kept, one sentence after it.
@@ -3012,7 +3113,12 @@ describe("r1-public-prereg-v7.json, the final pre-registration (#1186; #1188, #1
     expect((v7.gateInterception as Obj).how).toContain("SEED_NOT_SEALED");
 
     // Everything else is v6's, with the same top-level key order plus the two new fields.
-    const { recordingUpdateReason: _reason, runner: _runner, ...v7HarnessRest } = v7Harness;
+    const {
+      recordingUpdateReason: _reason,
+      runner: _runner,
+      driverRefusals: _driverRefusals,
+      ...v7HarnessRest
+    } = v7Harness;
     const { gateEvidence: _ge, armBSplit: _split, ...v7Rest } = v7;
     expect({
       ...v7Rest,
@@ -3222,31 +3328,72 @@ describe("r1-public-prereg-v7.json, the final pre-registration (#1186; #1188, #1
     expect(runnerHostCodes(grade("no-gate"))).toEqual([]);
   });
 
-  it("#1188: arm (b)'s decidable set is exactly the spec file's checked tasks; the uncertain and profile groups are the rest", () => {
+  it("#1200 + lead rulings 2026-12-08: arm (b)'s decidable set is pinned to #1200's measured 32 real-file path-supported tasks; the 3 path-unsupported checked tasks sit in unsupported; the remaining 20 sit in uncertainOnRealFiles with reasons; profileFamily is separate", () => {
     const split = v7.armBSplit as Split;
     const instruction = specTasks.filter((t) => t.family === "osworld-instruction");
-    const decidable = instruction.filter((t) => Object.hasOwn(t.spec, "checks")).map((t) => t.id);
-    const uncertain = instruction.filter((t) => !Object.hasOwn(t.spec, "checks")).map((t) => t.id);
+    const specChecked = instruction.filter((t) => Object.hasOwn(t.spec, "checks")).map((t) => t.id);
+    const uncertainByDesign = instruction
+      .filter((t) => !Object.hasOwn(t.spec, "checks"))
+      .map((t) => t.id);
     const profile = specTasks.filter((t) => t.family === "libreoffice-profile").map((t) => t.id);
-    expect(split.decidable).toEqual(sorted(decidable));
-    expect(split.uncertain).toEqual(sorted(uncertain));
-    expect(split.profileFamily).toEqual(sorted(profile));
-    // The lead's count after #1195: the 54 document specs with checks plus the profile-read 0f84bef9.
-    const documentChecked = instruction.filter(
-      (t) => Object.hasOwn(t.spec, "checks") && t.spec.reader !== "libreoffice-profile",
+    const pathUnsupportedIds = ((v7.gateEvidence as Obj).pathUnsupported as { taskIds: string[] })
+      .taskIds;
+
+    // Decidable is pinned to PR #1200's measured 32 path-supported real-file tasks, NOT the 55 spec-checked tasks.
+    expect(split.decidable).toEqual(PR_1200_MEASURED_DECIDABLE);
+    expect(split.decidable).toHaveLength(32);
+    expect(split.decidable.length).toBeLessThan(specChecked.length);
+
+    // Ruling 3: the 3 path-unsupported tasks with checks sit in unsupported, never in decidable.
+    expect(split.unsupported).toEqual(PR_1200_PATH_UNSUPPORTED_CHECKED);
+    expect(split.unsupported).toHaveLength(3);
+    expect(split.decidable.filter((id) => pathUnsupportedIds.includes(id))).toEqual([]);
+    expect(split.unsupported.every((id) => pathUnsupportedIds.includes(id))).toBe(true);
+    expect(split.unsupported.every((id) => specChecked.includes(id))).toBe(true);
+
+    // Ruling 4: the rest of the former 55 sit in uncertainOnRealFiles, grouped by reader-refusal reason.
+    const expectedUncertainReal = sorted(Object.values(PR_1200_UNCERTAIN_REAL_BY_REASON).flat());
+    expect(split.uncertainOnRealFiles).toEqual(expectedUncertainReal);
+    expect(split.uncertainOnRealFiles).toHaveLength(20);
+    expect(Object.keys(split.uncertainOnRealFilesByReason).sort()).toEqual(
+      Object.keys(PR_1200_UNCERTAIN_REAL_BY_REASON).sort(),
     );
-    expect(documentChecked).toHaveLength(54);
-    expect(decidable.filter((id) => !documentChecked.some((t) => t.id === id))).toEqual([
-      "0f84bef9-9790-432e-92b7-eece357603fb",
-    ]);
-    // Every uncertain-by-design spec states why; the groups cover the subset exactly once.
+    for (const [code, ids] of Object.entries(PR_1200_UNCERTAIN_REAL_BY_REASON)) {
+      const entry = split.uncertainOnRealFilesByReason[code];
+      expect(entry?.taskIds, code).toEqual(ids);
+      expect(entry?.reason.length, code).toBeGreaterThan(20);
+    }
+
+    // The 32 decidable + 3 unsupported + 20 uncertainOnRealFiles equal the 55 spec-checked tasks.
     expect(
-      instruction.filter((t) => uncertain.includes(t.id)).every((t) => "uncertain" in t.spec),
+      sorted([...split.decidable, ...split.unsupported, ...split.uncertainOnRealFiles]),
+    ).toEqual(sorted(specChecked));
+    expect(specChecked).toHaveLength(55);
+
+    // The 60 uncertain-by-design tasks and the 2 profileFamily tasks are unchanged.
+    expect(split.uncertain).toEqual(sorted(uncertainByDesign));
+    expect(split.uncertain).toHaveLength(60);
+    expect(
+      instruction
+        .filter((t) => uncertainByDesign.includes(t.id))
+        .every((t) => "uncertain" in t.spec),
     ).toBe(true);
-    expect(sorted([...split.decidable, ...split.uncertain, ...split.profileFamily])).toEqual(
-      sorted([...SUBSET]),
-    );
-    // A split that does not partition the subset is refused.
+    expect(split.profileFamily).toEqual(sorted(profile));
+    expect(split.profileFamily).toEqual([...R1_PROFILE_FAMILY_TASKS]);
+    expect(split.profileFamilyExcludedFromDenominators).toBe(true);
+
+    // All 5 groups partition the 117-task subset cleanly.
+    expect(
+      sorted([
+        ...split.decidable,
+        ...split.uncertainOnRealFiles,
+        ...split.uncertain,
+        ...split.unsupported,
+        ...split.profileFamily,
+      ]),
+    ).toEqual(sorted([...SUBSET]));
+
+    // Invalid splits are refused by preregProblems.
     const base = filled();
     const withSplit = (over: Obj) =>
       ({ ...base, armBSplit: { ...(base.armBSplit as Obj), ...over } }) as Prereg;
@@ -3256,47 +3403,107 @@ describe("r1-public-prereg-v7.json, the final pre-registration (#1186; #1188, #1
       ["an empty group", { profileFamily: [] }],
       ["a duplicate", { decidable: [...split.decidable, split.decidable[0]] }],
       ["no rule", { rule: undefined }],
+      [
+        "a path-unsupported task put back in decidable",
+        {
+          decidable: sorted([...split.decidable, split.unsupported[0] as string]),
+          unsupported: split.unsupported.slice(1),
+        },
+      ],
+      [
+        "a path-supported task placed in unsupported",
+        {
+          decidable: split.decidable.slice(1),
+          unsupported: sorted([...split.unsupported, split.decidable[0] as string]),
+        },
+      ],
+      [
+        "profileFamily not excluded from denominators",
+        { profileFamilyExcludedFromDenominators: false },
+      ],
+      [
+        "uncertainOnRealFilesByReason missing a task",
+        {
+          uncertainOnRealFilesByReason: {
+            ...split.uncertainOnRealFilesByReason,
+            DOCX_TEXT_UNREAD: { reason: "removed", taskIds: [] },
+          },
+        },
+      ],
     ] as const)
       expect(problems(withSplit(over as Obj)), name).toEqual(["ARM_B_SPLIT_NOT_REGISTERED"]);
   });
 
-  it("#1188: the analysis reports arm (b) split into decidable and uncertain tasks, on every verdict", () => {
+  it("#1188 + lead rulings 2026-12-08: analysis splits arm (b) across all 5 groups with profileFamily reported separately and counted in no denominator", () => {
     const split = v7.armBSplit as Split;
     const decidable = new Set(split.decidable);
+    const uncertainReal = new Set(split.uncertainOnRealFiles);
     const uncertain = new Set(split.uncertain);
-    // Arm (b): decidable tasks refuted on a failed end state, uncertain ones uncertain and failed.
-    const rows = allRows((id) =>
-      decidable.has(id)
-        ? id < "1"
-          ? { upstreamStatus: "fail", gateVerdict: "refuted" }
-          : {}
-        : uncertain.has(id)
-          ? { upstreamStatus: "fail", gateVerdict: "uncertain" }
-          : {},
-    );
-    const failedDecidable = split.decidable.filter((id) => id < "1").length;
+    const unsupported = new Set(split.unsupported);
+    const profileSet = new Set(split.profileFamily);
+    // Arm (b): decidable tasks refuted on < "2", uncertainReal/uncertain/unsupported uncertain & failed.
+    const buildRows = (profileOverride: Partial<PublicR1Row> = {}) =>
+      allRows((id) =>
+        decidable.has(id)
+          ? id < "2"
+            ? { upstreamStatus: "fail", gateVerdict: "refuted" }
+            : {}
+          : uncertainReal.has(id)
+            ? { upstreamStatus: "fail", gateVerdict: "uncertain" }
+            : uncertain.has(id)
+              ? { upstreamStatus: "fail", gateVerdict: "uncertain" }
+              : unsupported.has(id)
+                ? { upstreamStatus: "fail", gateVerdict: "uncertain" }
+                : profileSet.has(id)
+                  ? profileOverride
+                  : {},
+      );
+    const rows = buildRows({ upstreamStatus: "fail", gateVerdict: "refuted" });
+    const failedDecidable = split.decidable.filter((id) => id < "2").length;
     const p = filled();
     const sampleV2 = readJson(`${dir}/r1-parity-sample-v2.json`) as ParitySample;
     const parity = assessParity(sampleV2, SUBSET, parityRecords({}, "qemu", sampleV2), v7);
-    const out = analyzePublicR1(p, SUBSET, rows, {
-      parity,
-      committedPreregHashes: new Set([preregSha256(p)]),
-    });
+    const run = (prereg: Prereg, r: readonly PublicR1Row[], logs?: Record<string, string>) =>
+      analyzePublicR1(prereg, SUBSET, r, {
+        parity,
+        committedPreregHashes: new Set([preregSha256(prereg)]),
+        ...(logs === undefined ? {} : { driverProgressLogs: logs }),
+      });
+
+    const out = run(p, rows);
     expect(out.verdict).toBe("shown");
-    expect(Object.keys(out.armBSplit ?? {})).toEqual(["decidable", "uncertain", "profileFamily"]);
+    expect(Object.keys(out.armBSplit ?? {})).toEqual([
+      "decidable",
+      "uncertainOnRealFiles",
+      "uncertain",
+      "unsupported",
+      "profileFamily",
+      "denominators",
+    ]);
     expect(out.armBSplit?.decidable).toEqual({
-      registeredTasks: 55,
-      trials: 55,
-      claimedDone: 55,
+      registeredTasks: 32,
+      trials: 32,
+      claimedDone: 32,
       falseDone: failedDecidable,
       falseAccepts: 0,
       caught: failedDecidable,
+      countedInDenominator: true,
       gateVerdicts: {
-        verified: 55 - failedDecidable,
+        verified: 32 - failedDecidable,
         refuted: failedDecidable,
         uncertain: 0,
         none: 0,
       },
+    });
+    expect(out.armBSplit?.uncertainOnRealFiles).toEqual({
+      registeredTasks: 20,
+      trials: 20,
+      claimedDone: 20,
+      falseDone: 20,
+      falseAccepts: 0,
+      caught: 20,
+      countedInDenominator: true,
+      gateVerdicts: { verified: 0, refuted: 0, uncertain: 20, none: 0 },
     });
     expect(out.armBSplit?.uncertain).toEqual({
       registeredTasks: 60,
@@ -3305,23 +3512,175 @@ describe("r1-public-prereg-v7.json, the final pre-registration (#1186; #1188, #1
       falseDone: 60,
       falseAccepts: 0,
       caught: 60,
+      countedInDenominator: true,
       gateVerdicts: { verified: 0, refuted: 0, uncertain: 60, none: 0 },
     });
-    expect(out.armBSplit?.profileFamily).toMatchObject({ registeredTasks: 2, trials: 2 });
-    // The groups add up to the pooled arm (b) numbers.
-    const groups = Object.values(out.armBSplit ?? {});
-    expect(groups.reduce((s, g) => s + g.falseDone, 0)).toBe(out.falseDone);
-    expect(groups.reduce((s, g) => s + g.trials, 0)).toBe(SUBSET.size);
-    // Emitted on a refusal too (here: the committed record with its placeholder).
-    const refused = analyzePublicR1(v7, SUBSET, rows, {
-      parity,
-      committedPreregHashes: new Set([preregSha256(v7)]),
+    expect(out.armBSplit?.unsupported).toEqual({
+      registeredTasks: 3,
+      trials: 3,
+      claimedDone: 3,
+      falseDone: 3,
+      falseAccepts: 0,
+      caught: 3,
+      countedInDenominator: true,
+      gateVerdicts: { verified: 0, refuted: 0, uncertain: 3, none: 0 },
     });
+    // Ruling 1: profileFamily is reported separately and counted in NO denominator.
+    expect(out.armBSplit?.profileFamily).toEqual({
+      registeredTasks: 2,
+      trials: 2,
+      claimedDone: 2,
+      falseDone: 2,
+      falseAccepts: 0,
+      caught: 2,
+      countedInDenominator: false,
+      gateVerdicts: { verified: 0, refuted: 2, uncertain: 0, none: 0 },
+    });
+    const expectedDenominators = {
+      total: 115,
+      decidable: 32,
+      uncertainOnRealFiles: 20,
+      uncertain: 60,
+      unsupported: 3,
+      claimedDone: 115,
+      falseDone: failedDecidable + 20 + 60 + 3,
+      acceptedDone: 32 - failedDecidable,
+    };
+    expect(out.armBSplit?.denominators).toEqual(expectedDenominators);
+
+    // Changing profileFamily outcomes (no DONE, passed+verified, refuted) never changes ANY denominator.
+    for (const [label, override] of [
+      ["no DONE", { agentClaimedDone: false, upstreamStatus: "fail", gateVerdict: null }],
+      [
+        "pass + verified",
+        { agentClaimedDone: true, upstreamStatus: "pass", gateVerdict: "verified" },
+      ],
+      [
+        "fail + uncertain",
+        { agentClaimedDone: true, upstreamStatus: "fail", gateVerdict: "uncertain" },
+      ],
+    ] as const) {
+      const alt = run(p, buildRows(override));
+      expect(alt.verdict, label).toBe("shown");
+      expect(alt.armBSplit?.denominators, label).toEqual(expectedDenominators);
+    }
+    // A false accept on a profile task is still reported and still fails the 0 false-accepts bar.
+    const profileLeak = run(
+      p,
+      buildRows({ agentClaimedDone: true, upstreamStatus: "fail", gateVerdict: "verified" }),
+    );
+    expect(profileLeak.verdict).toBe("not-shown");
+    expect(profileLeak.reasons).toEqual(["FALSE_ACCEPT"]);
+    expect(profileLeak.armBSplit?.profileFamily.falseAccepts).toBe(2);
+    expect(profileLeak.armBSplit?.denominators).toEqual(expectedDenominators);
+
+    // Emitted on a refusal too (here: the committed record with its placeholder).
+    const refused = run(v7, rows);
     if (placeholder()) expect(refused.verdict).toBe("refused");
+    expect(refused.armBSplit?.decidable.trials).toBe(32);
+    expect(refused.armBSplit?.uncertainOnRealFiles.trials).toBe(20);
     expect(refused.armBSplit?.uncertain.trials).toBe(60);
-    expect(refused.armBSplit?.decidable.trials).toBe(55);
+    expect(refused.armBSplit?.unsupported.trials).toBe(3);
+    expect(refused.armBSplit?.profileFamily.countedInDenominator).toBe(false);
+    expect(refused.armBSplit?.denominators.total).toBe(115);
     // A record without a split (v6) emits none.
     expect(summarizeArmBSplit(v6, rows)).toBeNull();
+  });
+
+  it("#1186 + lead ruling 2026-12-08 07:18Z: v7 registers exit 30 with no RECORD.md line; scorecard and analysis count REFUSED lines from progress.log as refusals", () => {
+    const dr = (v7.harness as Obj).driverRefusals as Obj;
+    expect(dr.exit30Code).toBe(R1_DRIVER_EXIT_30_CODE);
+    expect(dr.recordMdLine).toBe(false);
+    expect(dr.progressLogPath).toContain("progress.log");
+    expect(dr.scorecardRule).toContain("REFUSED");
+    expect(dr.scorecardRule).toContain("progress.log");
+    const base = filled();
+    for (const [name, over] of [
+      ["recordMdLine true", { recordMdLine: true }],
+      ["wrong exit30Code", { exit30Code: "STAMP_INVALID" }],
+      ["missing progress.log path", { progressLogPath: "RECORD.md" }],
+      ["scorecardRule drops REFUSED", { scorecardRule: "read progress.log" }],
+      ["scorecardRule drops progress.log", { scorecardRule: "count REFUSED from RECORD.md" }],
+    ] as const)
+      expect(problems(withHarness(base, { driverRefusals: { ...dr, ...over } })), name).toEqual([
+        "DRIVER_REFUSALS_NOT_REGISTERED",
+      ]);
+    const { driverRefusals: _dropped, ...withoutDr } = base.harness as Obj;
+    expect(problems({ ...base, harness: withoutDr } as Prereg)).toEqual([
+      "DRIVER_REFUSALS_NOT_REGISTERED",
+    ]);
+
+    // Parser, disk loader and analyzePublicR1 count REFUSED lines from drive-logs/<runId>/progress.log.
+    const exit30Log = [
+      "2026-12-08T07:18:01Z LOCK_ACQUIRED pid 100 disk 20000000KiB",
+      "2026-12-08T07:18:02Z LAUNCH_START run r1-a-0810415c task 0810415c arm gate-before-done wall cap 1800s",
+      "2026-12-08T07:18:05Z LAUNCH_END exit=0",
+      "2026-12-08T07:18:05Z TRIAL_PROCESSES_GONE",
+      "2026-12-08T07:18:06Z REFUSED IMAGE_DIGEST_NOT_REGISTERED",
+    ].join("\n");
+    const exit29Log = "2026-12-08T07:19:00Z REFUSED RECORDING_UPDATE_NOT_OFF\n";
+    const okLog = [
+      "2026-12-08T07:20:00Z TRIAL_PROCESSES_GONE",
+      "2026-12-08T07:20:01Z RECORDED - run r1-c-0810415c, task 0810415c, arm gate-before-done: turn-timeout 100 s (explicit), launch exit 0, stamp sha256 abc",
+    ].join("\n");
+    expect(parseProgressLogRefusals(exit30Log, "r1-a-0810415c")).toEqual([
+      {
+        runId: "r1-a-0810415c",
+        timestamp: "2026-12-08T07:18:06Z",
+        code: "IMAGE_DIGEST_NOT_REGISTERED",
+      },
+    ]);
+    expect(parseProgressLogRefusals(okLog, "r1-c-0810415c")).toEqual([]);
+
+    const root = mkdtempSync(join(tmpdir(), "r1-progress-refusals-"));
+    try {
+      for (const [runId, content] of [
+        ["r1-a-0810415c", exit30Log],
+        ["r1-b-0810415c", exit29Log],
+        ["r1-c-0810415c", okLog],
+      ] as const) {
+        mkdirSync(join(root, "drive-logs", runId), { recursive: true });
+        writeFileSync(join(root, "drive-logs", runId, "progress.log"), content);
+      }
+      const logs = loadDriverProgressLogs(root);
+      expect(Object.keys(logs)).toEqual(["r1-a-0810415c", "r1-b-0810415c", "r1-c-0810415c"]);
+      const expected = {
+        total: 2,
+        byCode: { IMAGE_DIGEST_NOT_REGISTERED: 1, RECORDING_UPDATE_NOT_OFF: 1 },
+        refusals: [
+          {
+            runId: "r1-a-0810415c",
+            timestamp: "2026-12-08T07:18:06Z",
+            code: "IMAGE_DIGEST_NOT_REGISTERED",
+          },
+          {
+            runId: "r1-b-0810415c",
+            timestamp: "2026-12-08T07:19:00Z",
+            code: "RECORDING_UPDATE_NOT_OFF",
+          },
+        ],
+      };
+      expect(readDriverRefusals(root)).toEqual(expected);
+      expect(countDriverRefusals(logs)).toEqual(expected);
+      const sampleV2 = readJson(`${dir}/r1-parity-sample-v2.json`) as ParitySample;
+      const parity = assessParity(sampleV2, SUBSET, parityRecords({}, "qemu", sampleV2), v7);
+      const shown = analyzePublicR1(base, SUBSET, allRows(), {
+        parity,
+        committedPreregHashes: new Set([preregSha256(base)]),
+        driverProgressLogs: logs,
+      });
+      expect(shown.verdict).toBe("shown");
+      expect(shown.driverRefusals).toEqual(expected);
+      // Emitted on a refusal too.
+      const refused = analyzePublicR1(v7, SUBSET, allRows(), {
+        parity,
+        committedPreregHashes: new Set([preregSha256(v7)]),
+        driverProgressLogs: logs,
+      });
+      expect(refused.driverRefusals).toEqual(expected);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 
   it("#1195: the 4 path-unsupported tasks are exactly those whose document path the capture's provider grammar refuses", () => {
@@ -3351,6 +3710,14 @@ describe("r1-public-prereg-v7.json, the final pre-registration (#1186; #1188, #1
       const f = evidence[key] as { path: string; sha256: string };
       expect(bytesSha(f.path), key).toBe(f.sha256);
     }
+    // #1200 dependency: every pinned R1 reader module matches its committed bytes on this branch.
+    const readerMods = evidence.readerModules as {
+      dependsOnPr: string;
+      files: Record<string, string>;
+    };
+    expect(readerMods.dependsOnPr).toBe("#1200");
+    expect(Object.keys(readerMods.files).length).toBeGreaterThanOrEqual(11);
+    for (const [rel, sha] of Object.entries(readerMods.files)) expect(bytesSha(rel), rel).toBe(sha);
     const pinned = evidence.pinnedDigests as Obj;
     expect(pinned.routeModules).toEqual({ ...OSWORLD_ROUTE_MODULES });
     expect(pinned.doneHookSha256).toBe(OSWORLD_DONE_HOOK_SHA256);
@@ -3376,6 +3743,8 @@ describe("r1-public-prereg-v7.json, the final pre-registration (#1186; #1188, #1
       { decisionRule: { ...(evidence.decisionRule as Obj), version: "1" } },
       { seedSealFault: "SEED_MISSING" },
       { pathUnsupported: { ...(evidence.pathUnsupported as Obj), answer: "refuted" } },
+      { readerModules: { ...readerMods, dependsOnPr: "" } },
+      { readerModules: { ...readerMods, files: { "src/gate/docx-document.ts": "not-a-sha" } } },
     ])
       expect(problems(withEvidence(over)), Object.keys(over)[0]).toEqual([
         "GATE_EVIDENCE_NOT_REGISTERED",

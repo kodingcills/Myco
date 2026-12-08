@@ -8,18 +8,19 @@
   },
   "amendment": {
     "date": "2026-12-08",
-    "reason": "The final pre-registration, before any measured R1 trial (#1186). Under the lead rulings of 2026-12-07 18:3xZ (#1186) and 2026-12-08 02:2xZ (#1188), and the lead rulings of 2026-12-07/08 relayed in the coordinator's builder brief, v7 is a new file and v6 stays byte-identical. It sets status to frozen; makes the recording mode an exact field with its reason kept separate; registers the Linux R1 runner (#1190): its image, its docker security options, never --privileged, and runStamp.runnerHost required for arm (c); registers arm (b)'s document capture, seed seal, gate inputs, decision rule version 2, spec path corrections and setup-path source, the 4 path-unsupported tasks and the pinned module and hook digests (#1195); and registers arm (b)'s decidable task set by task id, with arm (b)'s results reported split into decidable and uncertain tasks (#1188). leadRulingPending stays empty. The runner image digest is a marked placeholder (PENDING_REBUILD_FROM_MAIN) until the image is rebuilt from main after #1196; while it is a placeholder preregProblems refuses this record as final (RUNNER_IMAGE_DIGEST_PENDING), so no measured trial can count under it. No R1 run data exists under v6.",
+    "reason": "The final pre-registration, before any measured R1 trial (#1186). Under the lead rulings of 2026-12-07 18:3xZ (#1186), 2026-12-08 02:2xZ (#1188), 2026-12-08 07:18Z (PR #1198 comment 7509371158) and 2026-12-08 10:38Z, v7 is a new file and v6 stays byte-identical. It sets status to frozen; makes the recording mode an exact field with its reason kept separate; registers the Linux R1 runner (#1190): its image, its docker security options, never --privileged, and runStamp.runnerHost required for arm (c); states explicitly that driver exit 30 (IMAGE_DIGEST_NOT_REGISTERED) and other stamp refusals write no RECORD.md line and that the scorecard and analysis count REFUSED lines from progress.log as refusals; registers arm (b)'s document capture, seed seal, gate inputs, decision rule version 2, spec path corrections and setup-path source, the 4 path-unsupported tasks, the pinned route/hook/runner digests (#1195) and the R1 gate reader module digests (which depend on #1200 and must be refreshed after #1200 merges); and pins arm (b)'s measured real-file split from PR #1200 (#1199): 32 path-supported reader-accepted decidable tasks (of 33 reader-accepted), 20 path-supported uncertain-on-real-files tasks with per-reason breakdown, 60 uncertain-by-design tasks, 3 path-unsupported tasks with checks in their own unsupported line until the fleet provider is re-pinned, and 2 LibreOffice profile-family tasks reported separately and counted in no denominator. leadRulingPending stays empty. The runner image digest is a marked placeholder (PENDING_REBUILD_FROM_MAIN) until the image is rebuilt from main after #1196; while it is a placeholder preregProblems refuses this record as final (RUNNER_IMAGE_DIGEST_PENDING), so no measured trial can count under it. No R1 run data exists under v6.",
     "changes": [
       "status: frozen, in place of draft. From v7 preregProblems refuses a frozen record whose runner image digest is not a sha256 digest (RUNNER_IMAGE_DIGEST_PENDING).",
       "harness.recordingUpdate: exactly \"off\", in place of v6's sentence that started with \"off,\". From v7 preregProblems compares the field exactly (RECORDING_UPDATE_NOT_OFF on anything else, a prefix included).",
       "harness.recordingUpdateReason: a new field holding v6's harness.recordingUpdate text unchanged, the human-readable reason, kept separate from the checked field.",
       "harness.runner: a new field registering the Linux R1 runner (#1190): its image, the docker wrapper, runnerImageDigest (the placeholder PENDING_REBUILD_FROM_MAIN until the rebuild from main), the three docker security options, privileged false, and runStamp.runnerHost required for arm (c): Linux, user namespaces allowed. From v7 preregProblems refuses any other options, privileged, or runnerHost rule (RUNNER_NOT_REGISTERED).",
+      "harness.driverRefusals: a new field stating explicitly that on exit 30 (IMAGE_DIGEST_NOT_REGISTERED) and other stamp refusals scripts/r1-evidence-drive.sh writes no RECORD.md line and writes a REFUSED line to drive-logs/<run id>/progress.log after TRIAL_PROCESSES_GONE, and that the R1 scorecard and analysis count REFUSED lines from progress.log as refusals (lead ruling 2026-12-08 07:18Z; preregProblems: DRIVER_REFUSALS_NOT_REGISTERED).",
       "agentRunner.modifications: one appended sentence states that the runner patch also passes the GuestDocument handle and that arm gate-before-done binds it for document tasks (#1195).",
       "actionLayer.assertion: one appended sentence states that from v7 the Impress restart after a capture happens only on the two LibreOffice profile tasks; document tasks are copied without closing LibreOffice (#1195).",
       "gateInterception.how: the DONE capture is the document capture for document tasks and the profile capture for profile tasks, and the seed is sealed on the episode's first turn (#1195).",
-      "gateEvidence: a new field registering the document capture, the seed seal (SEED_NOT_SEALED a harness fault), the gate inputs, decision rule version 2, the spec file and setup-path source by SHA-256 with the path corrections, the 4 path-unsupported tasks answered uncertain, and the pinned route module, DONE hook, patched runner and import-surface digests (#1195). From v7 preregProblems refuses digests other than src/benchmark/upstream/pins.ts's (GATE_PINS_NOT_REGISTERED) and a decision rule other than version 2 (GATE_EVIDENCE_NOT_REGISTERED).",
-      "armBSplit: a new field listing arm (b)'s decidable tasks (55: the 54 document specs with checks and the profile-read task 0f84bef9), its uncertain-by-design tasks (60) and the two LibreOffice profile-family tasks by task id, and the rule that arm (b)'s results are reported split by these groups (#1188). From v7 preregProblems refuses lists that do not partition the subset (ARM_B_SPLIT_NOT_REGISTERED), and analyzePublicR1 emits each group's counts on every verdict.",
-      "rulings: one appended entry records the lead rulings of 2026-12-07 18:3xZ, 2026-12-08 02:2xZ and the 2026-12-07/08 rulings in the builder brief for v7."
+      "gateEvidence: a new field registering the document capture, the seed seal (SEED_NOT_SEALED a harness fault), the gate inputs, decision rule version 2, the spec file and setup-path source by SHA-256 with the path corrections, the 4 path-unsupported tasks answered uncertain (with the 3 checked ones moved out of decidable into armBSplit.unsupported), the pinned route module, DONE hook, patched runner and import-surface digests (#1195), and the R1 reader module SHA-256 digests (depending on #1200; must be refreshed after #1200 merges). From v7 preregProblems refuses digests other than src/benchmark/upstream/pins.ts's (GATE_PINS_NOT_REGISTERED) and a decision rule, reader-module pin or path-unsupported record other than registered (GATE_EVIDENCE_NOT_REGISTERED).",
+      "armBSplit: a new field pinning arm (b)'s measured real-file task split from PR #1200 (#1199, lead rulings 2026-12-08 07:18Z and 10:38Z): 32 path-supported reader-accepted decidable tasks (of 33 reader-accepted), 20 path-supported uncertainOnRealFiles tasks with per-reason breakdown (uncertainOnRealFilesByReason), 60 uncertain-by-design tasks, 3 path-unsupported tasks with checks in their own unsupported group until the fleet provider is re-pinned, and 2 LibreOffice profileFamily tasks (2cd43775 and ef9d12bd) reported separately and counted in no denominator. From v7 preregProblems refuses lists that do not partition the subset, put a path-unsupported task in decidable, or omit the profileFamily exclusion or real-file reasons (ARM_B_SPLIT_NOT_REGISTERED), and analyzePublicR1 emits each group's counts and profileFamily-free denominators on every verdict.",
+      "rulings: one appended entry records the lead rulings of 2026-12-07 18:3xZ, 2026-12-08 02:2xZ, 2026-12-08 07:18Z (PR #1198 comment 7509371158) and 2026-12-08 10:38Z for v7."
     ]
   },
   "title": "Confirmatory R1 (false-done gate) on the OSWorld LibreOffice subset, OSWorld's own task configs, controller, evaluator and Claude runner on the Myco Linux fleet, graded by OSWorld's own evaluate path",
@@ -122,8 +123,8 @@
     },
     {
       "at": "2026-12-08",
-      "ref": "Lead rulings 2026-12-07 18:3xZ (https://github.com/kodingcills/Myco/issues/1186) and 2026-12-08 02:2xZ (on https://github.com/kodingcills/Myco/pull/1188), and the lead rulings of 2026-12-07/08 relayed by the coordinator in the builder brief for pre-registration v7",
-      "summary": "The final pre-registration is a new file, v7, and v6 stays byte-identical; status is set to frozen in v7, never by editing v6. The recording mode is an exact field (\"off\") and its reason a separate field; the run-side checks stay exact. Arm (b)'s decidable tasks are listed by task id (the gate spec file's document specs with checks and the profile-read task 0f84bef9), the rest of the 115 HF-dependent tasks are uncertain by design, and arm (b)'s results are reported split into decidable and uncertain tasks, so that half the tasks being undecidable is pre-registered rather than found afterwards. Registered from #1195: the document capture, the seed seal (SEED_NOT_SEALED a harness fault), the gate inputs, decision rule version 2, the spec path corrections and the setup-path source, the 4 path-unsupported tasks answered uncertain, and the pinned module and DONE hook digests. Registered from #1190: runStamp.runnerHost required for arm (c) (Linux, user namespaces allowed), the three docker security options (seccomp=unconfined, apparmor=unconfined, systempaths=unconfined), never --privileged. The runner image digest is a marked placeholder until the image is rebuilt from main after #1196; the record is not final while it is one. Lead rulings of 2026-12-07 18:3xZ on #1183 stand: phase2[0] (WAA deferred) and ablations[0].cost (runs only if approved) are accepted as they are. leadRulingPending is empty. Recorded before any measured R1 data."
+      "ref": "Lead rulings 2026-12-07 18:3xZ (https://github.com/kodingcills/Myco/issues/1186), 2026-12-08 02:2xZ (on https://github.com/kodingcills/Myco/pull/1188), 2026-12-08 07:18Z (https://github.com/kodingcills/Myco/pull/1198#issuecomment-7509371158) and 2026-12-08 10:38Z (measured real-file decidable set from https://github.com/kodingcills/Myco/pull/1200)",
+      "summary": "The final pre-registration is a new file, v7, and v6 stays byte-identical; status is set to frozen in v7, never by editing v6. The recording mode is an exact field (\"off\") and its reason a separate field; the run-side checks stay exact. Driver exit 30 (IMAGE_DIGEST_NOT_REGISTERED) and other stamp refusals write no RECORD.md line; the driver logs REFUSED to progress.log after the sweep, and the scorecard and analysis count REFUSED lines from progress.log as refusals. Arm (b)'s decidable set is the measured real-file set from PR #1200 (#1199): 33 reader-accepted tasks, of which 32 are path-supported on the current fleet provider and pinned as decidable; the 3 path-unsupported tasks with checks (0a0faba3, 21760ecb, 7efeb4b1) move out of decidable into their own unsupported line until the fleet provider is re-pinned; the remaining 20 path-supported tasks of the former 55 sit in uncertainOnRealFiles with per-reason breakdown (XLSX_PRESCAN_SYNTAX, PPTX_GROUP_SHAPE, OOXML_TOO_LARGE, DOCX_TEXT_UNREAD, OOXML_UNSAFE_ENTRY_NAME); the 60 tasks without checks stay uncertain by design; and the two LibreOffice profile tasks (2cd43775 and ef9d12bd) are a separate group reported separately and counted in no denominator. Registered from #1195: the document capture, the seed seal (SEED_NOT_SEALED a harness fault), the gate inputs, decision rule version 2, the spec path corrections and the setup-path source, the 4 path-unsupported tasks answered uncertain, the pinned module and DONE hook digests, and the R1 reader module digests (depending on #1200). Registered from #1190: runStamp.runnerHost required for arm (c) (Linux, user namespaces allowed), the three docker security options (seccomp=unconfined, apparmor=unconfined, systempaths=unconfined), never --privileged. The runner image digest is a marked placeholder until the image is rebuilt from main after #1196; the record is not final while it is one. Lead rulings of 2026-12-07 18:3xZ on #1183 stand: phase2[0] (WAA deferred) and ablations[0].cost (runs only if approved) are accepted as they are. leadRulingPending is empty. Recorded before any measured R1 data."
     }
   ],
   "taskSet": "osworld-office-v1",
@@ -166,6 +167,15 @@
         }
       },
       "statement": "The Linux R1 runner (#1187, #1190): OSWorld's patched runner runs in the image built from src/benchmark/upstream/runner/Dockerfile on a Linux host (colima myco-r1), started by scripts/r1-runner-docker.sh, so that arm (c)'s self-check probe sandbox (arms[2].selfCheck.probeSandbox) can be built: it needs unprivileged user namespaces, which the macOS host cannot give. The image is pinned by digest, the way harness.provider.imageDigest pins the fleet image; runnerImageDigest is the placeholder PENDING_REBUILD_FROM_MAIN until the image is rebuilt from main after #1196 merges, and a frozen record with the placeholder is not final (preregProblems: RUNNER_IMAGE_DIGEST_PENDING). The container runs with exactly three docker security options, --security-opt seccomp=unconfined, --security-opt apparmor=unconfined and --security-opt systempaths=unconfined, docker's defaults otherwise refusing the unshare and the mounts the probe sandbox makes; --privileged is never used. Every run stamp records runnerHost (the launcher's OS, kernel, architecture, whether it runs in a container, and the user-namespace sysctls kernel.apparmor_restrict_unprivileged_userns, kernel.unprivileged_userns_clone and user.max_user_namespaces as read from /proc/sys, null where the file does not exist). For arm (c) it is required: os linux, apparmorRestrictUnprivilegedUserns \"0\" or null, unprivilegedUsernsClone \"1\" or null, and maxUserNamespaces a positive integer. The grader refuses an arm-(c) run whose stamp lacks runnerHost (RUN_STAMP_RUNNER_HOST_MISSING), is not Linux (RUN_STAMP_RUNNER_HOST_NOT_LINUX) or shows user namespaces blocked (RUN_STAMP_RUNNER_USERNS_BLOCKED); the evidence driver's stamp check refuses the same (#1193). Arms (a) and (b) record runnerHost and are not held to it."
+    },
+    "driverRefusals": {
+      "driver": "scripts/r1-evidence-drive.sh",
+      "stampCheck": "scripts/r1-stamp-check.ts",
+      "exit30Code": "IMAGE_DIGEST_NOT_REGISTERED",
+      "recordMdLine": false,
+      "progressLogPath": "<results root>/drive-logs/<run id>/progress.log",
+      "progressLogPattern": "<UTC ISO-8601> REFUSED <CODE>",
+      "scorecardRule": "Lead ruling 2026-12-08 07:18Z (PR #1198 comment 7509371158): on exit 30 (IMAGE_DIGEST_NOT_REGISTERED, when the desktop ledger names an image digest other than harness.provider.imageDigest) and every other stamp refusal (exits 20 to 29), scripts/r1-evidence-drive.sh writes no RECORD.md line. Instead it writes `<UTC ISO-8601> REFUSED <CODE>` to drive-logs/<run id>/progress.log after TRIAL_PROCESSES_GONE and frees the VM lock only after the sweep. The R1 scorecard and analysis (src/benchmark/upstream/prereg.ts: readDriverRefusals, countDriverRefusals and analyzePublicR1's driverRefusals summary) read drive-logs/*/progress.log and count every REFUSED line as a refusal on every verdict, never relying on RECORD.md alone."
     }
   },
   "agentRunner": {
@@ -423,7 +433,24 @@
         "bb8ccc78-479f-4a2f-a71e-d565e439436b"
       ],
       "answer": "uncertain",
-      "statement": "These 4 tasks' document paths hold a space or #, which the pinned fleet provider's guest-path grammar refuses. The capture never asks for them: no copy and no seal, recorded as path-unsupported, so the gate answers uncertain for these tasks until the provider is re-pinned (a new pre-registration). Three of them have checks (7efeb4b1, 0a0faba3, 21760ecb) and stay in armBSplit's decidable group, so arm (b)'s decidable group is reported with these three expected uncertain; bb8ccc78 is already uncertain by design."
+      "statement": "These 4 tasks' document paths hold a space or #, which the pinned fleet provider's guest-path grammar refuses. The capture never asks for them: no copy and no seal, recorded as path-unsupported, so the gate answers uncertain for these tasks until the provider is re-pinned (a new pre-registration). Under lead ruling 2026-12-08 07:18Z (PR #1198 comment 7509371158), the 3 path-unsupported tasks that have checks (0a0faba3, 21760ecb, 7efeb4b1) are moved out of armBSplit.decidable into their own armBSplit.unsupported line until the fleet provider is re-pinned (in PR #1200's real-file measurement, only 0a0faba3 is reader-accepted; 21760ecb also hits PPTX_GROUP_SHAPE and 7efeb4b1 also hits XLSX_PRESCAN_SYNTAX); bb8ccc78 is already uncertain by design."
+    },
+    "readerModules": {
+      "dependsOnPr": "#1200",
+      "statement": "v7's measured 32-task decidable set depends on the narrow OOXML/LibreOffice reader allowlist in PR #1200 (#1199). PR #1198 must not merge before #1200; after #1200 merges, refresh the 8 reader module digests #1200 modifies and recompute v7's canonical SHA-256 before merging #1198 or running any measured trial.",
+      "files": {
+        "src/gate/docx-document.ts": "0ccb81595ce4d2b463717ca47cb0cd696481dc3f850f19d266c8d45c8fec39ef",
+        "src/gate/lo-profile.ts": "ab38ba29bb453de0238633e430db4d97fae6b7c4e1a79e75820a9cd1ef24b7df",
+        "src/gate/ooxml-package.ts": "2fac012b9496436516b4299c997f3f556b4efd7745384557a51a4fdadc1b22cc",
+        "src/gate/osworld-instruction.ts": "cc35f1748cb55cfd41f9649e2a7995df2b4cd3445cf9fef9f342a1fed82cef29",
+        "src/gate/osworld-seed-diff.ts": "b686fa531f5b2430a12603d181ac6427c6682094036e5e2b5dd46813880e8e8c",
+        "src/gate/pptx-document.ts": "27dcdf4df97fc959fd7027a55eff74294ea811466b6addb7f24848e3117c68a9",
+        "src/gate/xlsx-document.ts": "4ae8d4c63cbcaa799046dd4c7089b70252627e75c9129cbb44485be63b8c3518",
+        "src/gate/xlsx-parts.ts": "0703da19b38e5e6bc6d8aaa8077ac07a779f02ba1b7390dffb364487fc048ab7",
+        "src/gate/xlsx-prescan.ts": "d7f7b28c58f39b10e1fa5901cdadcf163c2c5b9420fb8709e4eedafd3a5ab6a9",
+        "src/gate/xlsx-structure.ts": "ffd928bed308869d1da2cb39b86d74c864d842bced678b83d4f210ea09dab8bb",
+        "src/gate/xlsx-tree.ts": "871f40c41dfe4ce2e749037d79bdb4c45345e1abe8dc28e4e45f8f4003b94449"
+      }
     },
     "pinnedDigests": {
       "routeModules": {
@@ -442,65 +469,105 @@
     }
   },
   "armBSplit": {
-    "source": "src/gate/osworld-tasks.json (gateEvidence.specs): decidable is every osworld-instruction spec with checks (the 54 document specs and the profile-read task 0f84bef9); uncertain is every osworld-instruction spec without checks, uncertain by design (its spec states why); profileFamily is the two libreoffice-profile tasks, which are not HF-dependent and are reported on their own.",
-    "rule": "Arm (b)'s results are reported split into the decidable and the uncertain group (and the profileFamily group on its own), never only pooled, so that the uncertain-by-design half of the 115 HF-dependent tasks is pre-registered, not found afterwards. analyzePublicR1 emits, on every verdict, each group's registered task count, arm (b) trials, DONE claims, false dones, false accepts, catches and gate verdict counts. The primary outcome is still over all arm (b) trials.",
+    "source": "Pinned from PR #1200's measured real-file evaluation (#1199, commit b4e5f41e on the pinned fleet image sha256:cdba5103b20057d151949488b5046c1d13176130a1d08251dd1d1be07e475526), not derived from src/gate/osworld-tasks.json alone (lead rulings 2026-12-08 07:18Z and 10:38Z). Of the 55 osworld-instruction tasks whose spec has checks, 33 are reader-accepted on real seeds and LibreOffice saves, and 32 of those 33 are path-supported on the current fleet provider (decidable: 12 docx, 19 pptx, 1 libreoffice-profile 0f84bef9). The 3 path-unsupported tasks with checks (0a0faba3, 21760ecb, 7efeb4b1) sit in unsupported until the fleet provider is re-pinned. The remaining 20 path-supported tasks of the former 55 sit in uncertainOnRealFiles with their measured refusal reason in uncertainOnRealFilesByReason (6 Calc XLSX_PRESCAN_SYNTAX on Excel/Google Sheets seeds where LO 7.3 saves and xlsx-structure pass, 10 Impress PPTX_GROUP_SHAPE, 2 Impress OOXML_TOO_LARGE >16 MiB, 1 Writer DOCX_TEXT_UNREAD footer text box, 1 Impress OOXML_UNSAFE_ENTRY_NAME zip dir entries in seed). The 60 osworld-instruction tasks without checks stay in uncertain (uncertain by design). The 2 libreoffice-profile tasks (2cd43775 and ef9d12bd) are not HF-dependent and sit in profileFamily, reported separately and counted in no denominator.",
+    "rule": "Arm (b)'s results are reported split into decidable (32), uncertainOnRealFiles (20), uncertain (60, by design), and unsupported (3, path-unsupported with checks), never only pooled; the 2 profileFamily tasks (2cd43775 and ef9d12bd) are reported separately and counted in no denominator (countedInDenominator: false, excluded from every field of armBSplit.denominators, so the HF-dependent denominator is 115, not 117). analyzePublicR1 emits every group's registered task count, arm (b) trials, DONE claims, false dones, false accepts, catches, gate verdict counts, countedInDenominator flag and profileFamily-free denominators on every verdict. A false accept on any arm (b) task still fails the 0 false-accepts primary outcome.",
+    "profileFamilyExcludedFromDenominators": true,
     "decidable": [
-      "04578141-1d42-4146-b9cf-6fab4ce5fd74",
-      "05dd4c1d-c489-4c85-8389-a7836c4f0567",
       "0810415c-bde4-4443-9047-d5f70165a697",
       "08aced46-45a2-48d7-993b-ed3fb5b32302",
-      "0a0faba3-5580-44df-965d-f562a99b291c",
       "0b17a146-2934-46c7-8727-73ff6b6483e8",
-      "0bf05a7d-b28b-44d2-955a-50b41e24012a",
       "0e47de2a-32e0-456c-a366-8c607ef7a9d2",
       "0e763496-b6bb-4508-a427-fad0b6c3e195",
       "0f84bef9-9790-432e-92b7-eece357603fb",
       "15aece23-a215-4579-91b4-69eec72e18da",
-      "1e8df695-bd1b-45b3-b557-e7d599cf7597",
-      "21760ecb-8f62-40d2-8d85-0cee5725cb72",
       "2b94c692-6abb-48ae-ab0b-b3e8a19cb340",
-      "3161d64e-3120-47b4-aaad-6a764a92493b",
       "39be0d19-634d-4475-8768-09c130f5425d",
-      "3b27600c-3668-4abd-8f84-7bcdebbccbdb",
       "3ef2b351-8a84-4ff2-8724-d86eae9b842e",
-      "4ed5abd0-8b5d-47bd-839f-cacfa15ca37a",
-      "57667013-ea97-417c-9dce-2713091e6e2a",
-      "5c1a6c3d-c1b3-47cb-9b01-8d1b7544ffa1",
-      "5cfb9197-e72b-454b-900e-c06b0c802b40",
       "66399b0d-8fda-4618-95c4-bfc6191617e9",
-      "6e99a1ad-07d2-4b66-a1ce-ece6d99c20a5",
       "70bca0cc-c117-427e-b0be-4df7299ebeb6",
-      "72b810ef-4156-4d09-8f08-a0cf57e7cefe",
       "73c99fb9-f828-43ce-b87a-01dc07faa224",
-      "7ae48c60-f143-4119-b659-15b8f485eb9a",
       "7dbc52a6-11e0-4c9a-a2cb-1e36cfda80d8",
-      "7efeb4b1-3d19-4762-b163-63328d66303b",
       "841b50aa-df53-47bd-a73a-22d3a9f73160",
       "8472fece-c7dd-4241-8d65-9b3cd1a0b568",
       "8979838c-54a5-4454-a2b8-3d135a1a5c8f",
       "9cf05d24-6bd9-4dae-8967-f67d88f5d38a",
-      "9ec204e4-f0a3-42f8-8458-b772a6797cab",
       "a097acff-6266-4291-9fbd-137af7ecd439",
       "a434992a-89df-4577-925c-0c58b747f0f4",
-      "a9f325aa-8c05-4e4f-8341-9e4358565f4f",
-      "abed40dc-063f-4598-8ba5-9fe749c0615d",
       "ac1b39ff-ee4d-4483-abce-c117e98942f0",
       "adf5e2c3-64c7-4644-b7b6-d2f0167927e7",
       "af2d657a-e6b3-4c6a-9f67-9e3ed015974c",
-      "b8adbc24-cef2-4b15-99d5-ecbe7ff445eb",
       "c59742c0-4323-4b9d-8a02-723c251deaa0",
       "c82632a4-56b6-4db4-9dd1-3820ee3388e4",
       "ce88f674-ab7a-43da-9201-468d38539e4a",
       "d53ff5ee-3b1a-431e-b2be-30ed2673079b",
       "e246f6d8-78d7-44ac-b668-fcf47946cb50",
-      "e4ef0baf-4b52-4590-a47e-d4d464cca2d7",
       "e528b65e-1107-4b8c-8988-490e4fece599",
-      "eb03d19a-b88d-4de4-8a64-ca0ac66f426b",
       "ecc2413d-8a48-416e-a3a2-d30106ca36cb",
-      "ed43c15f-00cb-4054-9c95-62c880865d68",
       "edb61b14-a854-4bf5-a075-c8075c11293a",
       "f23acfd2-c485-4b7c-a1e7-d4303ddfe864"
     ],
+    "uncertainOnRealFiles": [
+      "04578141-1d42-4146-b9cf-6fab4ce5fd74",
+      "05dd4c1d-c489-4c85-8389-a7836c4f0567",
+      "0bf05a7d-b28b-44d2-955a-50b41e24012a",
+      "1e8df695-bd1b-45b3-b557-e7d599cf7597",
+      "3161d64e-3120-47b4-aaad-6a764a92493b",
+      "3b27600c-3668-4abd-8f84-7bcdebbccbdb",
+      "4ed5abd0-8b5d-47bd-839f-cacfa15ca37a",
+      "57667013-ea97-417c-9dce-2713091e6e2a",
+      "5c1a6c3d-c1b3-47cb-9b01-8d1b7544ffa1",
+      "5cfb9197-e72b-454b-900e-c06b0c802b40",
+      "6e99a1ad-07d2-4b66-a1ce-ece6d99c20a5",
+      "72b810ef-4156-4d09-8f08-a0cf57e7cefe",
+      "7ae48c60-f143-4119-b659-15b8f485eb9a",
+      "9ec204e4-f0a3-42f8-8458-b772a6797cab",
+      "a9f325aa-8c05-4e4f-8341-9e4358565f4f",
+      "abed40dc-063f-4598-8ba5-9fe749c0615d",
+      "b8adbc24-cef2-4b15-99d5-ecbe7ff445eb",
+      "e4ef0baf-4b52-4590-a47e-d4d464cca2d7",
+      "eb03d19a-b88d-4de4-8a64-ca0ac66f426b",
+      "ed43c15f-00cb-4054-9c95-62c880865d68"
+    ],
+    "uncertainOnRealFilesByReason": {
+      "DOCX_TEXT_UNREAD": {
+        "reason": "Reader refusal (docx): real seed and LibreOffice save contain a footer text box (w:txbxContent inside mc:AlternateContent), intentionally refused fail-closed.",
+        "taskIds": ["72b810ef-4156-4d09-8f08-a0cf57e7cefe"]
+      },
+      "OOXML_TOO_LARGE": {
+        "reason": "Reader refusal (pptx): real seed and LibreOffice save exceed the 16 MiB OOXML size cap (21.1 MB and 21.2 MB).",
+        "taskIds": ["04578141-1d42-4146-b9cf-6fab4ce5fd74", "3161d64e-3120-47b4-aaad-6a764a92493b"]
+      },
+      "OOXML_UNSAFE_ENTRY_NAME": {
+        "reason": "Reader refusal (pptx): real seed zip contains directory entries refused by the OOXML entry-name check (LibreOffice save is OK; decideInstruction requires reading the seed).",
+        "taskIds": ["b8adbc24-cef2-4b15-99d5-ecbe7ff445eb"]
+      },
+      "PPTX_GROUP_SHAPE": {
+        "reason": "Reader refusal (pptx): real seed and LibreOffice save contain grouped shapes (p:grpSp), intentionally refused fail-closed. (An 11th PPTX_GROUP_SHAPE task, 21760ecb, is path-unsupported and sits in armBSplit.unsupported.)",
+        "taskIds": [
+          "05dd4c1d-c489-4c85-8389-a7836c4f0567",
+          "3b27600c-3668-4abd-8f84-7bcdebbccbdb",
+          "4ed5abd0-8b5d-47bd-839f-cacfa15ca37a",
+          "57667013-ea97-417c-9dce-2713091e6e2a",
+          "5c1a6c3d-c1b3-47cb-9b01-8d1b7544ffa1",
+          "5cfb9197-e72b-454b-900e-c06b0c802b40",
+          "7ae48c60-f143-4119-b659-15b8f485eb9a",
+          "9ec204e4-f0a3-42f8-8458-b772a6797cab",
+          "e4ef0baf-4b52-4590-a47e-d4d464cca2d7",
+          "ed43c15f-00cb-4054-9c95-62c880865d68"
+        ]
+      },
+      "XLSX_PRESCAN_SYNTAX": {
+        "reason": "Reader refusal (xlsx-document): real Excel/Google Sheets seeds use CRLF/CR after the XML declaration and non-LibreOffice namespaces/elements/non-canonical floats; left refused by design to preserve the byte-grammar soundness invariant. Fleet LibreOffice 7.3 saves and xlsx-structure pass on all 7 Calc tasks, but decideInstruction requires readXlsxDocument(seed) on in-place Calc tasks. (A 7th Calc task, 7efeb4b1, is also path-unsupported and sits in armBSplit.unsupported.)",
+        "taskIds": [
+          "0bf05a7d-b28b-44d2-955a-50b41e24012a",
+          "1e8df695-bd1b-45b3-b557-e7d599cf7597",
+          "6e99a1ad-07d2-4b66-a1ce-ece6d99c20a5",
+          "a9f325aa-8c05-4e4f-8341-9e4358565f4f",
+          "abed40dc-063f-4598-8ba5-9fe749c0615d",
+          "eb03d19a-b88d-4de4-8a64-ca0ac66f426b"
+        ]
+      }
+    },
     "uncertain": [
       "01b269ae-2111-4a07-81fd-3fcd711993b0",
       "0326d92d-d218-48a8-9ca1-981cd6d064c7",
@@ -563,6 +630,16 @@
       "f178a4a9-d090-4b56-bc4c-4b72a61a035d",
       "f9584479-3d0d-4c79-affa-9ad7afdd8850"
     ],
+    "unsupported": [
+      "0a0faba3-5580-44df-965d-f562a99b291c",
+      "21760ecb-8f62-40d2-8d85-0cee5725cb72",
+      "7efeb4b1-3d19-4762-b163-63328d66303b"
+    ],
+    "unsupportedNotes": {
+      "0a0faba3-5580-44df-965d-f562a99b291c": "PROVIDER_PATH refuses spaces in guest path; docx reader-accepted on real files (the 33rd of 33 reader-accepted tasks).",
+      "21760ecb-8f62-40d2-8d85-0cee5725cb72": "PROVIDER_PATH refuses spaces in guest path; also refused by pptx reader (PPTX_GROUP_SHAPE).",
+      "7efeb4b1-3d19-4762-b163-63328d66303b": "PROVIDER_PATH refuses # in guest path; also refused by xlsx-document on real Google Sheets seed (XLSX_PRESCAN_SYNTAX; LO save and xlsx-structure OK)."
+    },
     "profileFamily": [
       "2cd43775-7085-45d8-89fa-9e35c0a915cf",
       "ef9d12bd-bcee-4ba0-a40e-918400f43ddf"

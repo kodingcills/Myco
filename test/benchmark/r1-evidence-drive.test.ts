@@ -22,7 +22,7 @@ import {
 import { tmpdir } from "node:os";
 import { delimiter, dirname, join, resolve } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { R1_CURRENT_PREREG } from "../../src/benchmark/upstream/prereg.ts";
+import { R1_CURRENT_PREREG, readDriverRefusals } from "../../src/benchmark/upstream/prereg.ts";
 import {
   RUN_STAMP_SCHEMA,
   resultTxtPath,
@@ -1064,6 +1064,12 @@ describe("r1-evidence-drive.sh RECORD.md", SLOW, () => {
     expect(gone, progress).toBeGreaterThan(-1);
     expect(refusedAt, progress).toBeGreaterThan(gone);
     expect(progress.slice(refusedAt)).not.toContain("RECORDED");
+    // Lead ruling 2026-12-08 07:18Z: the scorecard/analysis counts REFUSED from progress.log.
+    expect(readDriverRefusals(f.results)).toEqual({
+      total: 1,
+      byCode: { IMAGE_DIGEST_NOT_REGISTERED: 1 },
+      refusals: [expect.objectContaining({ runId: RUN_ID, code: "IMAGE_DIGEST_NOT_REGISTERED" })],
+    });
   });
 
   it("#1186: a desktop ledger on the registered digest is accepted through the driver and recorded", () => {
@@ -1071,6 +1077,7 @@ describe("r1-evidence-drive.sh RECORD.md", SLOW, () => {
     expect(drive(f).status).toBe(0);
     expect(record(f)).toBe(recordLine(100, 0, shaOf()));
     expect(lockFree(f.lock)).toBe(true);
+    expect(readDriverRefusals(f.results)).toEqual({ total: 0, byCode: {}, refusals: [] });
   });
 });
 
