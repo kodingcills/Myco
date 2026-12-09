@@ -7,7 +7,7 @@
 Settings on `main`:
 
 - Pull request required before merging; **0 approving reviews** required. Only the coordinator merges (`CLAUDE.md` §9).
-- Required status checks: `scripts/ci-required-checks.json`.
+- Required status checks: the five in `scripts/ci-required-checks.json`, plus `attribution guard` (`CLAUDE.md` §9 lists all six).
 - Branch must be up to date with `main` before merging: merge `origin/main` into the branch (or `gh pr update-branch`), then push normally.
 - Force pushes and deletions of `main` blocked. **Agents never force push any Myco branch, PR branches included (TIF-262; lead rule 2026-11-25 15:15Z).**
 
