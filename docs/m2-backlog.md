@@ -1,0 +1,16 @@
+# M2 backlog (gated on measured R1)
+
+Purpose: these are approved additions, gated on measured R1, recorded here rather than in the scorecard, because the scorecard holds measured rows only.
+
+- [#1219](https://github.com/kodingcills/Myco/issues/1219): verified episode dataset v0
+- [#1220](https://github.com/kodingcills/Myco/issues/1220): one-command eval runner (Fleet API v0) and a measured sustained-throughput job
+- [#1221](https://github.com/kodingcills/Myco/issues/1221): oracle-authoring kit (tracks C, R, T; requires R5 measured)
+- [#1222](https://github.com/kodingcills/Myco/issues/1222): verified best-of-N (requires Track L measured)
+- [#1223](https://github.com/kodingcills/Myco/issues/1223): canvas operator queue (depends on [#1111](https://github.com/kodingcills/Myco/issues/1111); UI, needs the lead's taste review)
+- [#1224](https://github.com/kodingcills/Myco/issues/1224): the planner half of Track V (gated on v-v1 measured)
+- [#1225](https://github.com/kodingcills/Myco/issues/1225): shared spawn and process-group test helper (CI hygiene, allowed before R1)
+- [#1226](https://github.com/kodingcills/Myco/issues/1226): power ruling for tracks K and M at n=40
+
+Also gated on measured R1: [#669](https://github.com/kodingcills/Myco/issues/669) (verify-before-done plugin) and [#1192](https://github.com/kodingcills/Myco/issues/1192) (gate reader widening).
+
+`docs/m2-scorecard.md` is the status of record, and nothing here is a scorecard row.
