@@ -22,6 +22,7 @@ import {
 import { tmpdir } from "node:os";
 import { delimiter, dirname, join, resolve } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
+import { R1_CURRENT_PREREG, readDriverRefusals } from "../../src/benchmark/upstream/prereg.ts";
 import {
   RUN_STAMP_SCHEMA,
   resultTxtPath,
@@ -43,6 +44,19 @@ const SLOW = { timeout: 120_000 };
 
 type Fields = Record<string, unknown>;
 
+/** The runner host a launch on this macOS host records (#1187): not in a container. */
+const HOST_LAUNCH = {
+  os: "darwin",
+  kernel: "25.0.0",
+  arch: "arm64",
+  container: false,
+  userns: {
+    apparmorRestrictUnprivilegedUserns: null,
+    unprivilegedUsernsClone: null,
+    maxUserNamespaces: null,
+  },
+};
+
 /** A run stamp as the launcher writes it for this trial, with its real digest. */
 function stampFields(over: Fields = {}): Fields {
   const body: Fields = {
@@ -56,6 +70,10 @@ function stampFields(over: Fields = {}): Fields {
     routeSha256: "d".repeat(64),
     turnTimeout: { seconds: 100, source: "explicit" },
     recordingUpdate: "off",
+    // #1198 round 2: a host launch runs no runner image; the launcher writes null.
+    runnerImageDigest: null,
+    // #1198 round 3 (B3): and records that it ran on the host (no /.dockerenv).
+    runnerHost: HOST_LAUNCH,
     ...over,
   };
   for (const [k, v] of Object.entries(body)) if (v === undefined) delete body[k];
@@ -95,6 +113,7 @@ done
 run="$root/$prefix-$task"
 mkdir "$run"
 if [ -f "$STUB_DIR/stamp.json" ]; then cat "$STUB_DIR/stamp.json" > "$run/myco-run-stamp.json"; fi
+if [ -f "$STUB_DIR/ledger.jsonl" ]; then cat "$STUB_DIR/ledger.jsonl" > "$run/myco-fleet-desktops.jsonl"; fi
 touch "$STUB_DIR/started"
 if [ -n "\${STUB_RUNNER:-}" ]; then
   script=runner.py
@@ -338,16 +357,25 @@ fi
 `;
 
 /**
- * ps that records each full-table read (one per driver scan) before running the real one, and,
- * while the hide file exists, leaves out the rows of the process group it names.
+ * ps that records each full-table read (one per driver scan) both before (`scans`) and after
+ * (`scans-done`) running `/bin/ps`, and, while the hide file exists, leaves out the rows of the
+ * process group it names. Recording both ends closes the window-gate race (#1189 N1 / #1182):
+ * the gate opens only after `/bin/ps` has finished (`scans-done`), so that scan can never have
+ * seen a process started after the gate; `inWindow` checks `scans`, so any next scan that has
+ * even started `/bin/ps` counts as leaving the window.
  */
 const SCAN_PS = `#!/bin/bash
 if [ "$*" = "-A -o pid=,ppid=,pgid=,stat=,lstart=" ]; then
   echo scan >> "$STUB_DIR/scans"
   if [ -f "$STUB_DIR/hide" ]; then
     /bin/ps "$@" | awk -v g="$(cat "$STUB_DIR/hide")" '$3 != g'
-    exit "\${PIPESTATUS[0]}"
+    rc="\${PIPESTATUS[0]}"
+  else
+    /bin/ps "$@"
+    rc=$?
   fi
+  echo scan >> "$STUB_DIR/scans-done"
+  exit "$rc"
 fi
 exec /bin/ps "$@"
 `;
@@ -370,6 +398,8 @@ interface FixtureOptions {
   env?: Record<string, string>;
   /** The stamp the stub launcher writes; null writes none. */
   stamp?: string | null;
+  /** The desktop ledger (myco-fleet-desktops.jsonl) the stub launcher writes; none by default. */
+  ledger?: string;
   /** Replaces the real stamp check in the fake checkout (a mutant). */
   stampCheck?: string;
   /** Replaces the real scripts/r1-trial-procs.py in the fake checkout (a mutant). */
@@ -440,6 +470,7 @@ function fixture(opts: FixtureOptions = {}): Fixture {
   writeFileSync(join(stub, "docker_runner.py"), DOCKER_RUNNER_PY);
   const stamp = opts.stamp === undefined ? stampJson() : opts.stamp;
   if (stamp !== null) writeFileSync(join(stub, "stamp.json"), stamp);
+  if (opts.ledger !== undefined) writeFileSync(join(stub, "ledger.jsonl"), opts.ledger);
   const python = join(dir, "python");
   const claude = join(dir, "claude");
   exe(python, "#!/bin/bash\nexit 99\n");
@@ -658,11 +689,11 @@ const readPid = (f: Fixture, name: string) =>
 type Action =
   | NodeJS.Signals
   | null
-  | { group: NodeJS.Signals; afterMs: number }
+  | { group: NodeJS.Signals; afterMs: number; orphanWorker?: boolean }
   | { killLauncher: true; afterMs: number; readOnlyLog?: boolean };
 
-const scanCount = (f: Fixture) => {
-  const path = join(f.stub, "scans");
+const scanCount = (f: Fixture, file: "scans" | "scans-done" = "scans-done") => {
+  const path = join(f.stub, file);
   return existsSync(path) ? readFileSync(path, "utf8").split("\n").length - 1 : 0;
 };
 
@@ -703,14 +734,14 @@ async function runWithRunner(
   let afterScan = 0;
   if (aligned) {
     await waitFor(join(f.stub, "at-gate"), 30_000, 5);
-    const before = scanCount(f);
+    const before = scanCount(f, "scans-done");
     // Scans are a second apart; under load one python start can take far longer (#1166).
     const until = Date.now() + 30_000;
-    while (scanCount(f) === before) {
+    while (scanCount(f, "scans-done") === before) {
       if (Date.now() > until) throw new Error("the driver never scanned");
       await sleep(5);
     }
-    afterScan = scanCount(f);
+    afterScan = scanCount(f, "scans");
     writeFileSync(join(f.stub, "go"), "");
   }
   await waitFor(join(f.stub, "runner-started"), 30_000, aligned ? 5 : 50);
@@ -726,13 +757,34 @@ async function runWithRunner(
   if (typeof action === "string") child.kill(action);
   else if (action !== null) {
     await sleep(action.afterMs);
-    if ("group" in action) process.kill(-(child.pid as number), action.group);
-    else {
+    if ("group" in action) {
+      // #1189 N1 / #1182: on a loaded runner, the driver's reap() scan on SIGHUP/SIGINT can run
+      // before outer-bound -> inner-bound -> runner -> worker.terminate() finishes killing the
+      // worker. While the worker is still live, reap() finds an unregistered docker cp via
+      // worker's ppid instead of the register (making the unregistered-docker mutant fail
+      // `escaped(r)` in runs 48077629011 and 48078564324). Stopping the worker first (still
+      // inside the scan window, verified by `inWindow` below) guarantees docker cp is already
+      // orphaned before the group signal arrives, so only the register can stop it.
+      if (action.orphanWorker) {
+        const workerPid = readPid(f, "worker");
+        const dockerPid = readPid(f, "docker");
+        process.kill(workerPid, "SIGKILL");
+        const reparentedUntil = Date.now() + 500;
+        while (Date.now() < reparentedUntil) {
+          const ppid = spawnSync("ps", ["-o", "ppid=", "-p", String(dockerPid)], {
+            encoding: "utf8",
+          }).stdout.trim();
+          if (ppid !== "" && ppid !== String(workerPid)) break;
+          await sleep(5);
+        }
+      }
+      process.kill(-(child.pid as number), action.group);
+    } else {
       if (action.readOnlyLog)
         chmodSync(join(f.results, "drive-logs", RUN_ID, "progress.log"), 0o444);
       process.kill(readPid(f, "stub"), "SIGKILL");
     }
-    inWindow = scanCount(f) === afterScan;
+    inWindow = scanCount(f, "scans") === afterScan;
   }
   let violations = 0;
   let polls = 0;
@@ -1011,6 +1063,18 @@ describe("r1-evidence-drive.sh RECORD.md", SLOW, () => {
       "RECORDING_UPDATE_NOT_OFF",
       stampJson({ recordingUpdate: "auto" }),
     ],
+    [
+      "no runnerImageDigest (#1198 round 2)",
+      33,
+      "RUNNER_IMAGE_DIGEST_NOT_REGISTERED",
+      stampJson({ runnerImageDigest: undefined }),
+    ],
+    [
+      "a runner image digest that is not v7's registered one (#1198 round 2)",
+      33,
+      "RUNNER_IMAGE_DIGEST_NOT_REGISTERED",
+      stampJson({ runnerImageDigest: `sha256:${"e".repeat(64)}` }),
+    ],
     ["a turn timeout above 100 s", 27, "TURN_TIMEOUT_OUT_OF_RANGE", tt(500)],
     ["a fractional turn timeout", 27, "TURN_TIMEOUT_OUT_OF_RANGE", tt(2.5)],
     ["a zero turn timeout", 27, "TURN_TIMEOUT_OUT_OF_RANGE", tt(0)],
@@ -1029,6 +1093,50 @@ describe("r1-evidence-drive.sh RECORD.md", SLOW, () => {
     expect(record(f)).toBeNull();
     expect(calls(f)).toHaveLength(1);
     expect(lockFree(f.lock)).toBe(true);
+  });
+
+  /** A desktop ledger line for this trial's stamp on `imageDigest` (#1186, exit 30). */
+  const ledgerLine = (imageDigest: string) =>
+    `${JSON.stringify({ schema: "myco.fleet.desktop/1", imageDigest, stampSha256: shaOf() })}\n`;
+  const registeredDigest = (
+    JSON.parse(readFileSync(join(ROOT, R1_CURRENT_PREREG), "utf8")) as {
+      harness: { provider: { imageDigest: string } };
+    }
+  ).harness.provider.imageDigest;
+
+  it("#1186: a desktop ledger on another image digest exits 30 through the driver: its REFUSED record lands after the sweep, no RECORD.md line, the lock freed after", () => {
+    const other = `sha256:${"c".repeat(64)}`;
+    expect(other).not.toBe(registeredDigest);
+    const f = fixture({ ledger: ledgerLine(registeredDigest) + ledgerLine(other) });
+    const r = drive(f);
+    expect(r.status, r.stderr).toBe(30);
+    expect(r.stderr).toContain("REFUSED: IMAGE_DIGEST_NOT_REGISTERED");
+    // The refusal is the trial's record: no RECORD.md line, one launch, the lock free after.
+    expect(record(f)).toBeNull();
+    expect(calls(f)).toHaveLength(1);
+    expect(readFileSync(join(f.stub, "lock-during"), "utf8").trim()).toBe("held");
+    expect(lockFree(f.lock)).toBe(true);
+    // Its progress line comes after the sweep found no trial process left.
+    const progress = readFileSync(join(f.results, "drive-logs", RUN_ID, "progress.log"), "utf8");
+    const gone = progress.indexOf("TRIAL_PROCESSES_GONE");
+    const refusedAt = progress.indexOf("REFUSED IMAGE_DIGEST_NOT_REGISTERED");
+    expect(gone, progress).toBeGreaterThan(-1);
+    expect(refusedAt, progress).toBeGreaterThan(gone);
+    expect(progress.slice(refusedAt)).not.toContain("RECORDED");
+    // Lead ruling 2026-12-08 07:18Z: the scorecard/analysis counts REFUSED from progress.log.
+    expect(readDriverRefusals(f.results)).toEqual({
+      total: 1,
+      byCode: { IMAGE_DIGEST_NOT_REGISTERED: 1 },
+      refusals: [expect.objectContaining({ runId: RUN_ID, code: "IMAGE_DIGEST_NOT_REGISTERED" })],
+    });
+  });
+
+  it("#1186: a desktop ledger on the registered digest is accepted through the driver and recorded", () => {
+    const f = fixture({ ledger: ledgerLine(registeredDigest) });
+    expect(drive(f).status).toBe(0);
+    expect(record(f)).toBe(recordLine(100, 0, shaOf()));
+    expect(lockFree(f.lock)).toBe(true);
+    expect(readDriverRefusals(f.results)).toEqual({ total: 0, byCode: {}, refusals: [] });
   });
 });
 
@@ -1277,7 +1385,7 @@ describe("r1-evidence-drive.sh lock and exit paths", SLOW, () => {
     async (signal, status) => {
       const r = await runInWindow(
         "docker",
-        { group: signal, afterMs: 100 },
+        { group: signal, afterMs: 100, orphanWorker: true },
         { MYCO_R1_DRIVE_KILL_GRACE_S: "10" },
       );
       expect(r.inWindow).toBe(true);
@@ -1653,7 +1761,7 @@ describe("r1-evidence-drive.sh mutants", SLOW, () => {
     const dir = providerMutant("    if os.environ.get(TRIAL_GROUPS_ENV):\n", "    if False:\n");
     const r = await mutantInWindow(
       "docker",
-      { group: "SIGHUP", afterMs: 100 },
+      { group: "SIGHUP", afterMs: 100, orphanWorker: true },
       { MYCO_R1_DRIVE_KILL_GRACE_S: "10", STUB_FLEET_DIR: dir },
     );
     expect(r.inWindow).toBe(true);

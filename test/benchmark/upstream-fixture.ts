@@ -124,6 +124,37 @@ export function writePinnedRunStamp(
     routeSha256: createHash("sha256").update(readFileSync(routeFile)).digest("hex"),
     // #1177 (v6): the launcher writes the recording updater mode.
     recordingUpdate: "off",
+    // #1198 round 3 (B3): where the launcher ran. Arms (a) and (b) launch on the host (no
+    // container, no runner digest); arm (c) runs in the Linux runner image, which it names.
+    ...(opts.arm === "self-check"
+      ? {
+          runnerHost: {
+            os: "linux",
+            kernel: "6.8.0-117-generic",
+            arch: "arm64",
+            container: true,
+            userns: {
+              apparmorRestrictUnprivilegedUserns: "0",
+              unprivilegedUsernsClone: "1",
+              maxUserNamespaces: "15447",
+            },
+          },
+          runnerImageDigest: `sha256:${"5".repeat(64)}`,
+        }
+      : {
+          runnerHost: {
+            os: "darwin",
+            kernel: "25.0.0",
+            arch: "arm64",
+            container: false,
+            userns: {
+              apparmorRestrictUnprivilegedUserns: null,
+              unprivilegedUsernsClone: null,
+              maxUserNamespaces: null,
+            },
+          },
+          runnerImageDigest: null,
+        }),
   };
   opts.edit?.(unsigned);
   const stamp = {

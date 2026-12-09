@@ -52,6 +52,7 @@ import {
   type PublicR1Row,
   R1_BUDGET_CAP,
   R1_MODEL,
+  r1RegisteredRunnerImageDigest,
 } from "./prereg.ts";
 import {
   DESKTOP_LEDGER_FILE,
@@ -614,7 +615,9 @@ export function evaluateOsworldPlumbingRun(
       // (`pins.ts`), never to the stamp's digest (#1103). Plumbing, never evidence, so one
       // input only the pre-registration fixes for an R1 row stands in: the image digest is the
       // one digest the ledger records for this stamp (its form, its binding and its being one
-      // digest are still checked).
+      // digest are still checked). #1186 round 3 (N9): the runner check runs here too, held to
+      // the current pre-registration's runner digest: a runner trial must record the
+      // registered runner image, and a null digest passes only for a proven host launch.
       const ledger = ledgerImageDigest(
         readRegular(join(root, DESKTOP_LEDGER_FILE)) ?? null,
         String(stamp.sha256),
@@ -623,6 +626,7 @@ export function evaluateOsworldPlumbingRun(
         runId: manifest.runId,
         taskId: manifest.taskId,
         registeredImageDigest: ledger.digest ?? "",
+        registeredRunnerImageDigest: r1RegisteredRunnerImageDigest(),
       });
       scored = grade.status === "ungradable" ? [...grade.codes] : [];
     }
