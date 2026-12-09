@@ -800,7 +800,16 @@ async function runWithRunner(
   }
   const { code } = await exit;
   const survivors = pids.filter(alive);
-  for (const pid of survivors) process.kill(pid, "SIGKILL");
+  // #1241: a survivor can finish exiting between alive() and this cleanup kill (macOS CI, the
+  // SIGQUIT mutant case). It was alive after the driver exited, so it stays a survivor; ESRCH
+  // here only means it is gone now. Any other kill error still fails the case.
+  for (const pid of survivors) {
+    try {
+      process.kill(pid, "SIGKILL");
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code !== "ESRCH") throw e;
+    }
+  }
   const progress = readFileSync(join(f.results, "drive-logs", RUN_ID, "progress.log"), "utf8");
   return { f, code, violations, polls, survivors, inWindow, progress, freeAfter: lockFree(f.lock) };
 }
