@@ -749,6 +749,40 @@ jobs:
       - name: Reproduce the grader from the archive alone
         run: scripts/benchmark-release-repro.sh "$RUNNER_TEMP/release-a/myco-false-completion-fc-v1.tar"
 
+  # Track G (#667): the static false-completion site, verified results only. Builds the site
+  # twice from a fresh clone of the commit and requires byte-identical output. The build exits
+  # non-zero on ANY refused row or pack: a MOCK, simulated, smoke, plumbing, experiment or
+  # test-fixture number, a pack that fails the M2 evidence check, an unadmitted task set, or
+  # a leak in the output. With no verified result the page says so and shows no number.
+  # TSX_DISABLE_CACHE=1: the CLI refuses without it, so tsx's transform cache never supplies
+  # the code. No deploy and no upload: nothing is published. Not required. No VM, no model,
+  # no secrets.
+  benchmark-site:
+    name: benchmark site (verified results only)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 24
+      - name: Install pnpm
+        run: npm install -g pnpm@10
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+      - name: Build the site twice (fails on any refused row)
+        env:
+          TSX_DISABLE_CACHE: "1"
+        run: |
+          pnpm exec tsx scripts/benchmark-site.ts --out "$RUNNER_TEMP/site-a"
+          pnpm exec tsx scripts/benchmark-site.ts --out "$RUNNER_TEMP/site-b"
+      - name: Builds are byte-identical
+        run: diff -r "$RUNNER_TEMP/site-a" "$RUNNER_TEMP/site-b"
+      - name: Checksums hold
+        run: cd "$RUNNER_TEMP/site-a" && sha256sum -c SHA256SUMS
+
   # Track L2: strict per-trial isolation (strict-linux-ns). Ubuntu 24.04 restricts
   # unprivileged user namespaces through AppArmor, so the job lifts that sysctl first;
   # MYCO_STRICT_NS_REQUIRED=1 makes the namespace suite FAIL instead of skip when the
