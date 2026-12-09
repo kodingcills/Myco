@@ -60,7 +60,7 @@ import {
 } from "./calc-document.ts";
 import { crossAppFamily } from "./cross-app.ts";
 import { loProfileFamily } from "./lo-profile.ts";
-import { osworldInstructionFamily } from "./osworld-instruction.ts";
+import { osworldInstructionFailClosedFamily } from "./osworld-fail-closed.ts";
 import { errorCode } from "./reasons.ts";
 import { StateCorruptError } from "./state-corrupt.ts";
 
@@ -463,6 +463,8 @@ export const FAMILIES: ReadonlyMap<string, OracleFamily> = new Map(
     calcMultiStepFamily,
     crossAppFamily,
     loProfileFamily,
-    osworldInstructionFamily,
+    // Post-R1 (#1186): version 3, version 2's decision with the fail-closed audit. Version 2
+    // (`osworldInstructionFamily`) stays as pre-registration v7 pinned it, for R1 replays.
+    osworldInstructionFailClosedFamily,
   ].map((family) => [family.id, family]),
 );
