@@ -36,7 +36,7 @@
       },
       "manifest": {
         "path": "benchmark/agent-checks/pc-v2/manifest.json",
-        "sha256": "2c2dd127ada18675a8332c49822465b7a8ee01dbc3a68108df132db8c48f5860"
+        "sha256": "f6e2cc025791e98a3c73060bf6823658f0d493ed9994840835b5c05d7470b55b"
       },
       "builder": "test/agent-checks/pc-v2-corpus.ts (pc-v1-corpus.ts with the hang-as-catch planted check changed, #1230); test/agent-checks/pc-v2-freeze.test.ts keeps the frozen file equal to the build and different from frozen pc-v1 in that one case only",
       "conformance": "test/agent-checks/pc-v2-shard-1.test.ts, pc-v2-shard-2.test.ts, pc-v2-shard-3.test.ts (they run the frozen file through proposeAgentCheck)",
@@ -149,5 +149,5 @@
       "Ratification of C's proposal-refusal property bar itself: track C has no spec section, so the bar is proposed in this file (#863)."
     ]
   },
-  "preregSha256": "70af0432a29bcb0092c5787e6bc08979a322f7c8a939111afe55e1bab8e03787"
+  "preregSha256": "e1e1250b3a82dbf3736c2a112e4093d7903ff23d5a4927b52b20a21ada7f7bc3"
 }

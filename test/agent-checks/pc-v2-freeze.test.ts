@@ -7,9 +7,16 @@
  * cases in the same order, and that case keeps its id, origin, binding, task and expected code.
  * No sandbox here; the conformance runs are in `pc-v2-shard-*.test.ts`.
  */
+import { readFileSync } from "node:fs";
+import { join, resolve } from "node:path";
 import { describe, expect, it } from "vitest";
 import { freezeSuite, loadFrozenCases } from "./corpus-freeze.ts";
-import { CASES_PATH as PC_V1_CASES_PATH } from "./pc-v1-corpus.ts";
+import {
+  PC_V1,
+  CASES_PATH as PC_V1_CASES_PATH,
+  MANIFEST_PATH as PC_V1_MANIFEST_PATH,
+  sha256,
+} from "./pc-v1-corpus.ts";
 import { buildPcV2, CASES_PATH, CHANGED_FROM_PC_V1, MANIFEST_PATH, PC_V2 } from "./pc-v2-corpus.ts";
 
 freezeSuite({
@@ -21,6 +28,22 @@ freezeSuite({
 });
 
 describe("pc-v2: one planted check changed from pc-v1", () => {
+  it("pins frozen pc-v1 (cases and manifest) by SHA-256, so pc-v1 is never edited", () => {
+    const root = resolve(import.meta.dirname, "..", "..");
+    const read = (rel: string) => readFileSync(join(root, rel));
+    const manifest = JSON.parse(read(MANIFEST_PATH).toString("utf8")) as {
+      supersedes: Record<string, { path: string; sha256: string } | string>;
+    };
+    const s = manifest.supersedes;
+    expect(s.corpus).toBe(PC_V1);
+    for (const [key, path] of [
+      ["cases", PC_V1_CASES_PATH],
+      ["manifest", PC_V1_MANIFEST_PATH],
+    ] as const) {
+      expect(s[key]).toEqual({ path, sha256: sha256(read(path)) });
+    }
+  });
+
   it("differs from frozen pc-v1 only in the hang-as-catch check's manifest and source", () => {
     const v1 = loadFrozenCases(PC_V1_CASES_PATH);
     const v2 = loadFrozenCases(CASES_PATH);

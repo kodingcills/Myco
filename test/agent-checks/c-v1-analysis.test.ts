@@ -236,6 +236,13 @@ describe("c-v1 analysis: what the counted rows must show (nothing pending)", () 
         r.corpusSha256 = "0".repeat(64);
       }),
     ).toThrow("CORPUS_MISMATCH");
+    // c-v1 pins pc-v2 (#1230): a pack that names the superseded pc-v1 is refused, even with
+    // pc-v2's hash.
+    expect(
+      a((r) => {
+        r.corpus = "pc-v1";
+      }),
+    ).toThrow("CORPUS_MISMATCH");
     expect(
       a((r) => {
         r.schema = "other";
