@@ -48,6 +48,7 @@
     "scripts/s-v1-freeze.ts",
     "scripts/s-v1-analysis.ts",
     "scripts/archive-to-drive.ts",
-    "scripts/r1-stamp-check.ts"
+    "scripts/r1-stamp-check.ts",
+    "scripts/strip-attribution-footer.ts"
   ]
 }
