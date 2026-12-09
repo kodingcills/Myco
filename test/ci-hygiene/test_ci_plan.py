@@ -895,6 +895,11 @@ EXPR_TOKEN = re.compile(r"\s*(\$\{\{|\}\}|==|!=|&&|\|\||!|\(|\)|'[^']*'|[A-Za-z_
 
 
 def gh_eval(expr, ctx):
+    return gh_value(expr, ctx) not in ("", None, False)
+
+
+def gh_value(expr, ctx):
+    """The value `expr` evaluates to (a string or a bool), as GitHub's `&&`/`||` return it."""
     toks, pos = [], 0
     expr = expr.strip()
     while pos < len(expr):
@@ -967,7 +972,7 @@ def gh_eval(expr, ctx):
     v = orexpr()
     if i != len(toks):
         raise ValueError(f"trailing tokens in {expr!r}")
-    return truthy(v)
+    return v
 
 
 class UniqueKeyLoader(yaml.SafeLoader):
@@ -1041,8 +1046,39 @@ def run_step(step, env, cwd=None, shell=None):
             return dict(line.split("=", 1) for line in fh.read().splitlines() if line)
 
 
+def make_repo(d, base, head):
+    """A git repo in `d`: commit `base` (path -> text), then apply `head` (path -> text, or
+    None to delete) and commit. Return the base commit's SHA."""
+    os.makedirs(d, exist_ok=True)
+
+    def git(*args):
+        cfg = ["-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false"]
+        cfg += ["-c", "init.defaultBranch=main"]
+        return subprocess.run(["git", *cfg, *args], cwd=d, check=True, capture_output=True, text=True).stdout.strip()
+
+    def apply(files):
+        for path, text in files.items():
+            full = os.path.join(d, path)
+            if text is None:
+                os.remove(full)
+                continue
+            os.makedirs(os.path.dirname(full), exist_ok=True)
+            with open(full, "w", encoding="utf-8") as fh:
+                fh.write(text)
+
+    git("init", "-q")
+    apply(base)
+    git("add", "-A")
+    git("commit", "-q", "--allow-empty", "-m", "base")
+    sha = git("rev-parse", "HEAD")
+    apply(head)
+    git("add", "-A")
+    git("commit", "-q", "--allow-empty", "-m", "head")
+    return sha
+
+
 PLAN_RESULTS = ("success", "failure", "skipped", "cancelled", "")
-PLAN_MODES = ("full", "targeted", "docs", "", "garbage", "Full", "targeted ", "docs\ntargeted")
+PLAN_MODES = ("full", "targeted", "docs", "", "garbage", "Full", "targeted ", "docs\ntargeted", '["docs"]')
 
 
 def check_names(jobs):
@@ -1134,6 +1170,46 @@ echo "MODE=$mode" >> "$GITHUB_ENV"
 echo "LAUNCHER=$launcher" >> "$GITHUB_ENV"
 echo "mode: $mode, launcher: $launcher"
 """
+# #837, defence in depth: the `check` jobs read the diff themselves in docs mode, with no
+# plan output and no repo file, and run the full suite unless every changed path is a
+# `.md` file outside the code roots. Executed by DocsModeGuard below.
+DOCS_GUARD_STEP_NAME = "Docs mode only for a docs-only diff"
+DOCS_GUARD_RUN = """\
+# The base must be a bare hex SHA before git sees it (no option, no second line).
+# Line output, not -z: git quotes a path holding a newline, a quote or a non-ASCII
+# byte, so such a path ends in `"` and never passes as `.md`. --no-renames lists
+# both sides of a move, so `src/x.ts` -> `docs/x.md` shows `src/x.ts`.
+mode=docs
+changed=""
+if ! [[ "$BASE_SHA" =~ ^[0-9a-f]{7,40}$ ]]; then
+  mode=full
+elif ! changed=$(git diff --name-only --no-renames "$BASE_SHA" HEAD); then
+  mode=full
+fi
+if [ "$mode" = docs ]; then
+  while IFS= read -r path; do
+    case "$path" in
+      .github/* | .githooks/* | src/* | viewer/src/* | scripts/* | schemas/* | agent/* | runtime/*) mode=full ;;
+      *.md) ;;
+      *) mode=full ;;
+    esac
+  done <<< "$changed"
+fi
+if [ "$mode" != docs ]; then
+  echo "::warning::plan mode 'docs', but the diff is not docs only or cannot be read: running the full suite (fail safe)"
+  echo "MODE=full" >> "$GITHUB_ENV"
+fi
+echo "docs-only diff check: $mode"
+"""
+# The code roots the guard refuses even for a `.md` file. The honest planner never names
+# docs mode for any of them (DocsModeGuard.test_the_guard_is_never_stricter_than_the_planner).
+DOCS_GUARD_CODE_ROOTS = (".github/", ".githooks/", "src/", "viewer/src/", "scripts/", "schemas/", "agent/", "runtime/")
+DOCS_GUARD_STEP = {
+    "name": DOCS_GUARD_STEP_NAME,
+    "if": "env.MODE == 'docs'",
+    "env": {"BASE_SHA": "${{ github.event.pull_request.base.sha }}"},
+    "run": DOCS_GUARD_RUN,
+}
 CHECK_STEPS = [
     {
         "name": "CI plan",
@@ -1148,8 +1224,12 @@ CHECK_STEPS = [
     },
     {
         "uses": "actions/checkout@11d5960a326750d5838078e36cf38b85af677262",
-        "with": {"fetch-depth": "${{ env.MODE == 'targeted' && '0' || '1' }}", "persist-credentials": False},
+        "with": {
+            "fetch-depth": "${{ (env.MODE == 'targeted' || env.MODE == 'docs') && '0' || '1' }}",
+            "persist-credentials": False,
+        },
     },
+    DOCS_GUARD_STEP,
     {"uses": "actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020", "with": {"node-version": 24}},
     {"name": "Install pnpm", "run": "npm install -g pnpm@10"},
     {"name": "Install dependencies", "run": "pnpm install --frozen-lockfile"},
@@ -1217,6 +1297,58 @@ REPORT_STEP = {
     "  exit 1\n"
     "fi\n",
 }
+# #837: the `ci plan (path classes)` job, every key and step verbatim. Its outputs decide
+# which steps of every required job run, so a step that printed `mode=docs` would skip
+# typecheck, lint, the test suite and build in both `check` jobs. The step env, the job
+# outputs, a job or step `if:`, `env`, `defaults`, `shell`, `container` or `services`
+# can change that result, so none may change without changing this too, in review.
+# PLAN_OUTPUTS are the planner's outputs minus `reason` (test_plan_job_exports_every_planner_output).
+PLAN_OUTPUTS = (
+    "mode",
+    "linux_path",
+    "m2",
+    "launcher",
+    "doc_tests",
+    "smoke",
+    "scanners",
+    "safety",
+    "related",
+    "affected_all",
+)
+PLAN_RUN = "python3 -I scripts/ci-plan.py"
+PLAN_JOB = {
+    "name": "ci plan (path classes)",
+    "runs-on": "ubuntu-latest",
+    "timeout-minutes": 5,
+    "outputs": {k: f"${{{{ steps.plan.outputs.{k} }}}}" for k in PLAN_OUTPUTS},
+    "steps": [
+        {
+            "uses": "actions/checkout@11d5960a326750d5838078e36cf38b85af677262",
+            "with": {"fetch-depth": 0, "persist-credentials": False},
+        },
+        {
+            "name": "Plan",
+            "id": "plan",
+            "env": {
+                "EVENT_NAME": "${{ github.event_name }}",
+                "BASE_SHA": "${{ github.event.pull_request.base.sha }}",
+                "PR_LABELS": "${{ toJSON(github.event.pull_request.labels.*.name) }}",
+                "PR_TITLE": "${{ github.event.pull_request.title }}",
+                "PR_BODY": "${{ github.event.pull_request.body }}",
+                "PR_DRAFT": "${{ github.event.pull_request.draft }}",
+            },
+            "run": PLAN_RUN,
+        },
+    ],
+}
+
+
+def plan_job_pin_diffs(job):
+    """The keys of `job` (a loaded `plan` job) that differ from PLAN_JOB, sorted. A key on
+    either side only counts too, so an added `if:`, `env` or `defaults` is reported."""
+    return sorted((k for k in set(job) | set(PLAN_JOB) if job.get(k, "<absent>") != PLAN_JOB.get(k, "<absent>")), key=str)
+
+
 # The external commands the steps above call. Stubbed by test_a_failing_command_fails_its_step.
 STUBBED_COMMANDS = ("pnpm", "npm", "sudo")
 
@@ -1712,7 +1844,8 @@ class Workflow(unittest.TestCase):
                 "Schema validate",
                 "Build",
             },
-            "docs": common | {LAUNCHER_STEP, SMOKE_STEP},
+            # #837: docs mode alone re-reads the diff before trusting the plan.
+            "docs": common | {DOCS_GUARD_STEP_NAME, LAUNCHER_STEP, SMOKE_STEP},
         }
         # The macOS shards (#757) run the same steps in every mode as `check`.
         for key in ("check", "check-macos-shard"):
@@ -1723,6 +1856,8 @@ class Workflow(unittest.TestCase):
                 env = self.check_env("success", mode, "false")
                 self.assertNotIn(LAUNCHER_STEP, self.steps_that_run(key, env), (key, mode))
                 self.assertIn(SMOKE_STEP, self.steps_that_run(key, env), (key, mode))
+                if mode == "docs":
+                    self.assertIn(DOCS_GUARD_STEP_NAME, self.steps_that_run(key, env), (key, mode))
             # A failed plan runs exactly what full mode runs.
             self.assertEqual(
                 self.steps_that_run(key, self.check_env("failure", "docs")),
@@ -1852,6 +1987,60 @@ class Workflow(unittest.TestCase):
         self.assertEqual(self.jobs["check-macos-shard"]["steps"], shard_steps)
         self.assertEqual(self.jobs["check-macos"]["steps"], [REPORT_STEP])
 
+    def test_the_plan_job_is_pinned_verbatim(self):
+        # #837 (#768 round 3, "Plan job step unpinned"): the plan job, key for key and
+        # character for character, as `check` is above.
+        self.assertEqual(plan_job_pin_diffs(self.jobs["plan"]), [])
+        self.assertEqual(self.jobs["plan"], PLAN_JOB)
+        self.assertEqual(set(PLAN_OUTPUTS), set(cp.Plan().outputs()) - {"reason"})
+
+    def test_a_plan_step_forced_to_docs_fails_the_pin(self):
+        # #837: each way to make the plan job name `docs` for a code change, or to change
+        # what decides its result, is reported by the pin (and so fails the test above).
+        import copy
+
+        def tampered(edit):
+            job = copy.deepcopy(self.jobs["plan"])
+            edit(job)
+            return plan_job_pin_diffs(job)
+
+        def step(job):
+            return job["steps"][1]
+
+        forced = 'echo "mode=docs" >> "$GITHUB_OUTPUT"'
+        cases = {
+            "run replaced": (lambda j: step(j).update(run=forced), ["steps"]),
+            "run appended": (lambda j: step(j).update(run=f"{PLAN_RUN}\n{forced}\n"), ["steps"]),
+            "isolation dropped": (lambda j: step(j).update(run="python3 scripts/ci-plan.py"), ["steps"]),
+            "step env": (lambda j: step(j)["env"].update(EVENT_NAME="pull_request"), ["steps"]),
+            "step env added": (lambda j: step(j)["env"].update(PYTHONPATH="scripts"), ["steps"]),
+            "step shell": (lambda j: step(j).update(shell="bash {0}"), ["steps"]),
+            "step if": (lambda j: step(j).update({"if": "false"}), ["steps"]),
+            "step added": (lambda j: j["steps"].append({"run": forced}), ["steps"]),
+            "checkout depth": (lambda j: j["steps"][0]["with"].update({"fetch-depth": 1}), ["steps"]),
+            "output literal": (lambda j: j["outputs"].update(mode="docs"), ["outputs"]),
+            "output array-wrapped": (lambda j: j["outputs"].update(mode=["docs"]), ["outputs"]),
+            "output malformed": (lambda j: j["outputs"].update(mode="docs\nfull"), ["outputs"]),
+            "job if": (lambda j: j.update({"if": "false"}), ["if"]),
+            "job env": (lambda j: j.update(env={"BASH_ENV": "x.sh"}), ["env"]),
+            "job defaults": (lambda j: j.update(defaults={"run": {"shell": "bash {0}"}}), ["defaults"]),
+            "container": (lambda j: j.update(container="python:3"), ["container"]),
+            "job removed key": (lambda j: j.pop("timeout-minutes"), ["timeout-minutes"]),
+        }
+        for what, (edit, want) in cases.items():
+            self.assertEqual(tampered(edit), want, what)
+        # The forced step really prints docs, and `check` then trusts it as far as its own
+        # plan step goes; the docs-mode guard (DocsModeGuard) is what refuses it.
+        # Malformed or array-wrapped modes fail closed right in `CI plan`.
+        with tempfile.TemporaryDirectory() as d:
+            out = os.path.join(d, "out")
+            run_step({"run": forced}, {"GITHUB_OUTPUT": out})
+            with open(out, encoding="utf-8") as fh:
+                self.assertEqual(fh.read(), "mode=docs\n")
+        self.assertEqual(self.check_env("success", "docs")["MODE"], "docs")
+        for bad_mode in ('["docs"]', "docs\nfull", ""):
+            self.assertEqual(self.check_env("success", bad_mode)["MODE"], "full", repr(bad_mode))
+
     def stubbed_step(self, key, step, env, fail_at):
         """Run a step of job `key` under its real shell with stub pnpm, npm and sudo on PATH
         that succeed, except the `fail_at`-th call of any of them (0: none fails). Return the
@@ -1938,8 +2127,12 @@ class Workflow(unittest.TestCase):
                         self.assertEqual(calls, want[name], (key, shard, name))
                     else:
                         # The plan step calls nothing; the sysctl step calls sudo only where
-                        # the AppArmor knob exists.
-                        self.assertIn(name, ("CI plan", "Allow user namespaces (plugin sandbox network layer)"))
+                        # the AppArmor knob exists; the docs-mode guard calls only git
+                        # (executed in DocsModeGuard).
+                        self.assertIn(
+                            name,
+                            ("CI plan", "Allow user namespaces (plugin sandbox network layer)", DOCS_GUARD_STEP_NAME),
+                        )
                     for k in range(1, calls + 1):
                         with self.assertRaises(subprocess.CalledProcessError, msg=(key, shard, name, k)):
                             self.stubbed_step(key, step, env, k)
@@ -1997,6 +2190,99 @@ class Workflow(unittest.TestCase):
         for d in ("", "viewer"):
             self.assertFalse(os.path.exists(os.path.join(REPO_ROOT, d, ".npmrc")), d or "root")
         self.assertEqual(load_workflow(os.path.join(REPO_ROOT, "pnpm-workspace.yaml")), {"packages": ["viewer"]})
+
+    def test_nothing_around_the_plan_step_can_change_its_result(self):
+        # #837 class hunt, the plan job. Its failure is safe (every consumer runs full); the
+        # danger is a plan that succeeds with a narrower mode than the change deserves. What
+        # reaches that result:
+        # 1. The job's keys, outputs, steps and step env: pinned verbatim
+        #    (test_the_plan_job_is_pinned_verbatim). The plan job is in the required closure,
+        #    so no `continue-on-error` or `shell` on it or its steps
+        #    (test_no_required_job_can_go_green_on_a_failure), and the workflow carries no
+        #    `env` or `defaults` and no BASH_ENV, ENV, SHELLOPTS or BASHOPTS
+        #    (test_nothing_around_the_pinned_steps_can_mask_a_failure).
+        self.assertIn("plan", self.required_closure())
+        job = self.jobs["plan"]
+        self.assertEqual(set(job) & {"if", "env", "defaults", "container", "services", "continue-on-error"}, set())
+        for step in job["steps"]:
+            self.assertEqual(set(step) & {"if", "shell", "continue-on-error", "timeout-minutes"}, set(), step)
+        self.assertEqual(set(self.doc) & {"env", "defaults"}, set())
+        # 2. Python's startup. `python3 scripts/ci-plan.py` puts scripts/ first on sys.path,
+        #    so a committed scripts/json.py (or re.py, os.py ...) runs inside the planner
+        #    before it classifies anything, and can print `mode=docs`. `-I` (isolated mode)
+        #    leaves the script's directory and the user site off sys.path and ignores every
+        #    PYTHON* variable. Executed below, both ways, on a code change.
+        self.assertEqual(job["steps"][1]["run"], PLAN_RUN)
+        self.assertEqual(self.planned_mode_with_a_shadow_module(PLAN_RUN), "full")
+        self.assertEqual(self.planned_mode_with_a_shadow_module("python3 scripts/ci-plan.py"), "docs")
+        # ...and the planner needs nothing from scripts/: it imports the standard library only.
+        import ast
+
+        with open(SCRIPT, encoding="utf-8") as fh:
+            tree = ast.parse(fh.read())
+        imported = {a.name.split(".")[0] for n in ast.walk(tree) if isinstance(n, ast.Import) for a in n.names}
+        imported |= {n.module.split(".")[0] for n in ast.walk(tree) if isinstance(n, ast.ImportFrom) and n.module}
+        self.assertTrue(imported, "no imports found")
+        self.assertEqual(imported - set(sys.stdlib_module_names) - {"__future__"}, set())
+        # 3. scripts/ci-plan.py itself: its decisions are the Decisions tests above. A PR that
+        #    rewrites it to name docs mode for a code change is refused by the `check` jobs'
+        #    own docs-only diff check (DocsModeGuard, test_a_forced_docs_plan_runs_the_full_check).
+
+    def planned_mode_with_a_shadow_module(self, run):
+        """The `mode` the plan step `run` writes for a PR adding src/x.ts and a scripts/json.py
+        that prints `mode=docs` and exits 0, in a copy of the planner's repo layout."""
+        with tempfile.TemporaryDirectory() as d:
+            with open(SCRIPT, encoding="utf-8") as fh:
+                planner = fh.read()
+            shadow = 'import os, sys\nopen(os.environ["GITHUB_OUTPUT"], "a").write("mode=docs\\n")\nsys.exit(0)\n'
+            base = make_repo(
+                d,
+                {"scripts/ci-plan.py": planner, "test/guard.test.ts": GUARD["test/guard.test.ts"]},
+                {"src/x.ts": "export const x = 1;\n", "scripts/json.py": shadow},
+            )
+            out = os.path.join(d, "github_output")
+            env = {"EVENT_NAME": "pull_request", "BASE_SHA": base, "PR_LABELS": "[]", "GITHUB_OUTPUT": out}
+            step = self.jobs["plan"]["steps"][1] | {"run": run}
+            self.run_job_step("plan", step, env, cwd=d)
+            with open(out, encoding="utf-8") as fh:
+                modes = [line.split("=", 1)[1] for line in fh.read().splitlines() if line.startswith("mode=")]
+        self.assertEqual(len(modes), 1, modes)
+        return modes[0]
+
+    def test_a_forced_docs_plan_runs_the_full_check(self):
+        # #837: a plan step forced to print `mode=docs` for a code change. `check`'s own plan
+        # step takes the mode (it cannot see the diff before checkout); the docs-only diff
+        # check after checkout reads the diff, refuses docs, and every later step then runs
+        # as in full mode: typecheck, lint, `pnpm test`, build. The same on each macOS shard.
+        with tempfile.TemporaryDirectory() as d:
+            base = make_repo(d, {"README.md": "x\n"}, {"src/x.ts": "export const x = 1;\n", "docs/a.md": "y\n"})
+            for key in ("check", "check-macos-shard"):
+                for launcher in ("true", "false"):
+                    env = self.check_env("success", "docs", launcher=launcher)
+                    self.assertEqual(env["MODE"], "docs", (key, launcher))
+                    self.assertIn(DOCS_GUARD_STEP_NAME, self.steps_that_run(key, env), (key, launcher))
+                    guard = next(s for s in self.jobs[key]["steps"] if s.get("name") == DOCS_GUARD_STEP_NAME)
+                    env |= self.run_job_step(key, guard, {"BASE_SHA": base}, cwd=d)
+                    self.assertEqual(env["MODE"], "full", (key, launcher))
+                    ran = self.steps_that_run(key, env)
+                    for name in ("Typecheck", "Lint", "Test", "Build"):
+                        self.assertIn(name, ran, (key, launcher, name))
+                    self.assertNotIn(SMOKE_STEP, ran, (key, launcher))
+            # The guard runs right after checkout, which fetches the full history in docs
+            # mode (with depth 1 the base commit is missing, and the guard would always
+            # refuse docs).
+            for key in ("check", "check-macos-shard"):
+                steps = self.jobs[key]["steps"]
+                at = [s.get("name") for s in steps].index(DOCS_GUARD_STEP_NAME)
+                checkout = steps[at - 1]
+                self.assertTrue(checkout["uses"].startswith("actions/checkout@"), key)
+                depth = checkout["with"]["fetch-depth"]
+                for mode, want in (("docs", "0"), ("targeted", "0"), ("full", "1")):
+                    self.assertEqual(gh_value(depth, {"env.MODE": mode}), want, (key, mode))
+            # A real docs-only diff keeps docs mode.
+            docs_only = make_repo(os.path.join(d, "docs-only"), {"README.md": "x\n"}, {"docs/a.md": "y\n"})
+            guard = next(s for s in self.jobs["check"]["steps"] if s.get("name") == DOCS_GUARD_STEP_NAME)
+            self.assertEqual(self.run_job_step("check", guard, {"BASE_SHA": docs_only}, cwd=os.path.join(d, "docs-only")), {})
 
     def test_targeted_steps_run_the_planned_commands(self):
         steps = {s.get("name"): s for s in self.jobs["check"]["steps"]}
@@ -2904,6 +3190,140 @@ class RunnerResolution(unittest.TestCase):
         ]
         for doc in on_pr:
             self.assertFalse(off_pr_path(doc), doc)
+
+
+class DocsModeGuard(unittest.TestCase):
+    """#837, defence in depth: the `check` jobs' own docs-only diff check, executed against
+    real git repos under the shell the runner uses. It reads no plan output and no repo
+    file, so a tampered plan job or scripts/ci-plan.py cannot turn it off."""
+
+    @classmethod
+    def setUpClass(cls):
+        doc = load_workflow(CI)
+        cls.steps = {
+            key: next(s for s in doc["jobs"][key]["steps"] if s.get("name") == DOCS_GUARD_STEP_NAME)
+            for key in ("check", "check-macos-shard")
+        }
+        cls.shells = {key: declared_shell(doc, doc["jobs"][key], cls.steps[key]) for key in cls.steps}
+
+    def mode(self, base, head, sha=None):
+        """MODE after the guard, on both `check` and the shards: 'docs' when it wrote nothing."""
+        with tempfile.TemporaryDirectory() as d:
+            base_sha = make_repo(d, base, head)
+            seen = set()
+            for key, step in self.steps.items():
+                env = run_step(step, {"BASE_SHA": base_sha if sha is None else sha}, cwd=d, shell=self.shells[key])
+                self.assertIn(env, ({}, {"MODE": "full"}), key)
+                seen.add(env.get("MODE", "docs"))
+        self.assertEqual(len(seen), 1, seen)
+        return seen.pop()
+
+    def test_the_step_is_pinned_and_reads_no_plan_output(self):
+        for key, step in self.steps.items():
+            self.assertEqual(step, DOCS_GUARD_STEP, key)
+            self.assertEqual(self.shells[key], GH_DEFAULT_SHELL, key)
+            # The step's `if:` depends only on env.MODE == 'docs', never on LAUNCHER or plan outputs.
+            for launcher in ("true", "false", ""):
+                self.assertTrue(gh_eval(step["if"], {"env.MODE": "docs", "env.LAUNCHER": launcher}), (key, launcher))
+                self.assertFalse(gh_eval(step["if"], {"env.MODE": "full", "env.LAUNCHER": launcher}), (key, launcher))
+                self.assertFalse(gh_eval(step["if"], {"env.MODE": "targeted", "env.LAUNCHER": launcher}), (key, launcher))
+        self.assertNotIn("needs.", str(DOCS_GUARD_STEP))
+        self.assertNotIn("scripts/", DOCS_GUARD_RUN.replace("scripts/* |", ""))
+        # Its only input is the PR base: every variable it reads is its own, BASE_SHA (the
+        # step's one env entry) or GITHUB_ENV. MODE, LAUNCHER or a PLAN_* value cannot reach it.
+        self.assertEqual(DOCS_GUARD_STEP["env"], {"BASE_SHA": "${{ github.event.pull_request.base.sha }}"})
+        read = set(re.findall(r"\$\{?([A-Za-z_]\w*)", DOCS_GUARD_RUN))
+        self.assertEqual(read, {"BASE_SHA", "GITHUB_ENV", "mode", "changed", "path"})
+        assigned = set(re.findall(r"(?:^|\s)([a-z_]\w*)=", DOCS_GUARD_RUN)) | {"path"}  # `read -r path`
+        self.assertEqual(read - {"BASE_SHA", "GITHUB_ENV"}, assigned & read)
+        # Executed: plan-shaped variables in its environment change nothing.
+        with tempfile.TemporaryDirectory() as d:
+            base = make_repo(d, {"README.md": "x\n"}, {"src/x.ts": "x\n"})
+            noise = {"MODE": "docs", "PLAN_MODE": "docs", "PLAN_RESULT": "success", "LAUNCHER": "true"}
+            self.assertEqual(run_step(self.steps["check"], {"BASE_SHA": base, **noise}, cwd=d), {"MODE": "full"})
+
+    def test_a_docs_only_diff_keeps_docs_mode(self):
+        base = {"README.md": "x\n", "src/x.ts": "export const x = 1;\n"}
+        self.assertEqual(self.mode(base, {"docs/a.md": "y\n", "README.md": "z\n", "test/notes.md": "n\n"}), "docs")
+        self.assertEqual(self.mode(base, {"README.md": None}), "docs")  # deleting a doc
+
+    def test_any_code_path_refuses_docs_mode(self):
+        base = {"README.md": "x\n", "src/x.ts": "export const x = 1;\n"}
+        for head in (
+            {"src/x.ts": "export const x = 2;\n"},
+            {"src/x.ts": None},  # a deleted source file
+            {"viewer/src/a.tsx": "x\n"},
+            {"test/a.test.ts": "x\n"},
+            {"package.json": "{}\n"},
+            {"scripts/a.py": "x\n"},
+            {"docs/notes.txt": "x\n"},
+            {"docs/a.md": "y\n", ".github/workflows/x.yml": "x\n"},
+            {"Makefile.md.sh": "x\n"},
+        ):
+            self.assertEqual(self.mode(base, head), "full", head)
+
+    def test_a_md_file_under_a_code_root_refuses_docs_mode(self):
+        # Literal paths, not DOCS_GUARD_CODE_ROOTS: dropping a root from the step and the
+        # constant together must still fail here.
+        for path in (
+            ".github/PULL_REQUEST_TEMPLATE.md",
+            ".githooks/README.md",
+            "src/gate/README.md",
+            "viewer/src/notes.md",
+            "scripts/README.md",
+            "schemas/README.md",
+            "agent/README.md",
+            "runtime/README.md",
+        ):
+            self.assertEqual(self.mode({"README.md": "x\n"}, {path: "y\n"}), "full", path)
+        self.assertEqual(len(DOCS_GUARD_CODE_ROOTS), 8)
+
+    def test_a_move_out_of_code_into_docs_refuses_docs_mode(self):
+        # `git diff` detects renames by default and would list only docs/x.md.
+        text = "export const value = 1;\n" * 20
+        self.assertEqual(self.mode({"src/x.ts": text}, {"src/x.ts": None, "docs/x.md": text}), "full")
+
+    def test_quoted_paths_refuse_docs_mode(self):
+        # git quotes these names, so they end in `"`: never read as `.md`.
+        for name in ("docs/a.ts\nb.md", "docs/é.md", 'docs/a".md'):
+            self.assertEqual(self.mode({"README.md": "x\n"}, {name: "y\n"}), "full", repr(name))
+
+    def test_an_empty_diff_refuses_docs_mode(self):
+        self.assertEqual(self.mode({"README.md": "x\n"}, {}), "full")
+
+    def test_a_base_that_is_not_a_bare_sha_refuses_docs_mode(self):
+        head = {"docs/a.md": "y\n"}
+        for sha in ("", "HEAD~1", "main", "--output=x", "abc12", "ABCDEF1234", "0" * 41, "0" * 40):
+            self.assertEqual(self.mode({"README.md": "x\n"}, head, sha=sha), "full", sha)
+        with tempfile.TemporaryDirectory() as d:
+            base = make_repo(d, {"README.md": "x\n"}, head)
+            # Expressions git itself would resolve (revs with ^/~0 or a <7-char prefix) must
+            # still be refused by the anchored SHA regex.
+            for sha in (f"{base}\nHEAD", f"HEAD\n{base}", f" {base}", f"{base}^", f"{base}~0", base[:6]):
+                env = run_step(self.steps["check"], {"BASE_SHA": sha}, cwd=d, shell=self.shells["check"])
+                self.assertEqual(env, {"MODE": "full"}, repr(sha))
+            # A seven-character prefix of a real base is a bare SHA and reads the diff.
+            self.assertEqual(run_step(self.steps["check"], {"BASE_SHA": base[:7]}, cwd=d), {})
+
+    def test_outside_a_repo_refuses_docs_mode(self):
+        with tempfile.TemporaryDirectory() as d:
+            self.assertEqual(run_step(self.steps["check"], {"BASE_SHA": "a" * 40}, cwd=d), {"MODE": "full"})
+
+    def test_the_guard_is_never_stricter_than_the_planner(self):
+        # Every path the guard refuses is one the honest planner never puts in docs mode, so
+        # the guard changes nothing unless the plan is wrong (an empty diff aside).
+        roots = re.search(r"^\s*(\.github/\*.*?)\) mode=full ;;$", DOCS_GUARD_RUN, re.MULTILINE)
+        self.assertIsNotNone(roots)
+        self.assertEqual(tuple(r.strip().removesuffix("*") for r in roots.group(1).split("|")), DOCS_GUARD_CODE_ROOTS)
+        for root in DOCS_GUARD_CODE_ROOTS:
+            self.assertNotEqual(cp.classify(f"{root}notes.md"), "docs", root)
+            self.assertEqual(pr([f"{root}notes.md"]).mode, "full", root)
+        for path in ("docs/notes.txt", "src/x.ts", "test/a.test.ts", "Makefile"):
+            self.assertNotEqual(cp.classify(path), "docs", path)
+        # ...and a docs-only diff the planner narrows to docs, the guard keeps as docs.
+        files = {"docs/a.md": "y\n", "README.md": "z\n"}
+        self.assertEqual(pr(files).mode, "docs")
+        self.assertEqual(self.mode({"README.md": "x\n"}, files), "docs")
 
 
 if __name__ == "__main__":
