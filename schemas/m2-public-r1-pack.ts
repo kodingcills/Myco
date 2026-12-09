@@ -14,8 +14,9 @@ import type { JsonSchema } from "./validate.ts";
  *                      (`m2PublicR1UngradedSchema`);
  *  - `README.md`       optional prose.
  *
- * The check is `src/m2/public-r1-pack.ts` (it runs v7's own `analyzePublicR1` over the rows). The
- * builder is `scripts/m2-public-r1-pack.ts`. The run recorded no host load, no reset timing and no
+ * The check is `src/m2/public-r1-pack.ts` (it runs v7's own `analyzePublicR1` over the rows, passed
+ * in by `scripts/m2-public-r1-upstream.ts`: no src/ module reaches the upstream grader, #682). The
+ * builder is `scripts/m2-public-r1-upstream.ts`, run by `scripts/m2-public-r1-pack.ts`. The run recorded no host load, no reset timing and no
  * attempt ledger or anchor: the manifest says so (`notRecordedByThisRun`), and the check refuses
  * a pack that carries any of those fields or leaves the declaration out.
  */

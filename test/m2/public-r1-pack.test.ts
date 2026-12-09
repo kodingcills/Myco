@@ -10,18 +10,35 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
-import type { R1RunGrade } from "../../src/benchmark/upstream/r1-grade.ts";
+// The builder and v7's own code are bound outside src/ (#682: no src/ module reaches the
+// upstream grader); these are the check and reader with v7 bound.
+import {
+  buildPublicR1Pack,
+  checkPublicR1PackV7 as checkPublicR1Pack,
+  PUBLIC_R1_V7,
+  readPublicR1PackV7 as readPublicR1Pack,
+} from "../../scripts/m2-public-r1-upstream.ts";
+import {
+  analyzePublicR1,
+  preregSha256,
+  GATED_ARM as V7_GATED_ARM,
+  R1_ARMS as V7_R1_ARMS,
+  SELF_CHECK_ARM as V7_SELF_CHECK_ARM,
+  canonicalJson as v7CanonicalJson,
+} from "../../src/benchmark/upstream/prereg.ts";
+import { OSWORLD_EVALUATE_GRADER, type R1RunGrade } from "../../src/benchmark/upstream/r1-grade.ts";
 import { anchorPathFor } from "../../src/m2/attempt-ledger.ts";
 import { checkPack } from "../../src/m2/evidence.ts";
 import {
-  buildPublicR1Pack,
-  checkPublicR1Pack,
+  canonicalJson,
+  GATED_ARM,
   PUBLIC_R1_NOT_RECORDED,
   PUBLIC_R1_PREREG_FILE,
   type PublicR1PackRow,
   type PublicR1Ungraded,
-  readPublicR1Pack,
+  R1_ARMS,
   registeredTasks,
+  SELF_CHECK_ARM,
 } from "../../src/m2/public-r1-pack.ts";
 
 const REPO = resolve(import.meta.dirname, "..", "..");
@@ -160,6 +177,27 @@ function checked(spec: Spec, tag = "x") {
   writePublicPack(dir, spec);
   return checkPublicR1Pack(readPublicR1Pack(dir, REPO));
 }
+
+describe("public-R1 pack: v7's own code, bound outside src/ (#682)", () => {
+  it("the arm names src/m2 restates are v7's", () => {
+    expect([...R1_ARMS]).toEqual([...V7_R1_ARMS]);
+    expect(GATED_ARM).toBe(V7_GATED_ARM);
+    expect(SELF_CHECK_ARM).toBe(V7_SELF_CHECK_ARM);
+  });
+
+  it("the binding passes v7's analyzePublicR1, preregSha256 and grader version unchanged", () => {
+    expect(PUBLIC_R1_V7.analyzePublicR1).toBe(analyzePublicR1);
+    expect(PUBLIC_R1_V7.preregSha256).toBe(preregSha256);
+    expect(PUBLIC_R1_V7.graderVersion).toBe(OSWORLD_EVALUATE_GRADER);
+  });
+
+  it("the pre-registration path is the frozen v7 record, and the local canonical JSON is v7's", () => {
+    expect([PREREG.status, PREREG.version]).toEqual(["frozen", 7]);
+    expect(PUBLIC_R1_PREREG_FILE.endsWith("r1-public-prereg-v7.json")).toBe(true);
+    for (const v of [PUBLIC_R1_NOT_RECORDED, PREREG, { b: [1, { d: null, c: "x" }], a: true }])
+      expect(canonicalJson(v)).toBe(v7CanonicalJson(v));
+  });
+});
 
 describe("public-R1 pack: a good synthetic pack", () => {
   it(

@@ -1,6 +1,7 @@
 /**
  * Build a public-R1 evidence pack (`myco.m2.public-r1-pack/1`, schemas/m2-public-r1-pack.ts)
- * from a measured-R1 results root. See src/m2/public-r1-pack.ts.
+ * from a measured-R1 results root. The builder is scripts/m2-public-r1-upstream.ts (it calls the
+ * upstream grader, which no src/ module may reach, #682); the check is src/m2/public-r1-pack.ts.
  *
  *   node --import tsx scripts/m2-public-r1-pack.ts <results root> <pack dir>
  *
@@ -16,9 +17,9 @@ import { mkdirSync, realpathSync, writeFileSync } from "node:fs";
 import { join, relative, resolve } from "node:path";
 import {
   buildPublicR1Pack,
-  checkPublicR1Pack,
-  readPublicR1Pack,
-} from "../src/m2/public-r1-pack.ts";
+  checkPublicR1PackV7,
+  readPublicR1PackV7,
+} from "./m2-public-r1-upstream.ts";
 
 const REPO = resolve(import.meta.dirname, "..");
 const [rootArg, outArg, ...rest] = process.argv.slice(2);
@@ -42,7 +43,7 @@ if (!built.ok) {
 }
 mkdirSync(out, { recursive: true });
 for (const [name, text] of Object.entries(built.files)) writeFileSync(join(out, name), text);
-const result = checkPublicR1Pack(readPublicR1Pack(out, REPO, root));
+const result = checkPublicR1PackV7(readPublicR1PackV7(out, REPO, root));
 process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
 for (const e of result.errors) process.stderr.write(`ERROR ${e}\n`);
 process.exit(result.ok ? 0 : 1);

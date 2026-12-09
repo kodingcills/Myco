@@ -7,14 +7,26 @@
  * `src/m2/evidence.ts`) is not used and not changed: its manifest schema refuses this one, and
  * this check refuses its manifest. Nothing here loosens an fc-v1 or A/B check.
  *
+ * INDEPENDENCE (#682): no src/ module outside src/benchmark/upstream/ reaches the upstream-evaluator
+ * grader (test/benchmark/independence.test.ts), and this module is no exception: it imports
+ * nothing from src/benchmark/upstream/, not even a type. The grader-side work lives in the
+ * operator binding `scripts/m2-public-r1-upstream.ts`, outside src/:
+ *  - the BUILDER (`buildPublicR1Pack` there) grades the measured root with `gradeMeasuredR1Root`
+ *    and `gradeR1Run` and writes the rows;
+ *  - v7's own code the CHECK runs (`analyzePublicR1`, `preregSha256`, the grader version) is
+ *    passed in as a `PublicR1V7`. The binding asserts, when it loads, that the arm names below
+ *    are v7's `R1_ARMS`, `GATED_ARM` and `SELF_CHECK_ARM`, and the typechecker holds the
+ *    restated types below to v7's (the binding assigns v7's functions to `PublicR1V7`).
+ *
  * WHAT IS CHECKED, using only data the run recorded:
  *  - the rows: `gradeMeasuredR1Root` (`src/benchmark/upstream/r1-attempts.ts`, the N8 attempt
- *    rule, each selected run graded by `gradeR1Run`) over the measured root, plus the DONE hook's
- *    own decision records (`<run>/myco-decisions/<run id>.jsonl`), parsed here (independent of
- *    gate code: this module imports nothing from the gate or the hook), plus the RECORD.md and
- *    supervisor-ledger hashes and v7's registered image and runner digests;
- *  - the numbers: v7's own `analyzePublicR1` over the rows, unchanged, and the gate arm's DONE
- *    accepts and false accepts recomputed here from the hook records, cross-checked against it;
+ *    rule, each selected run graded by `gradeR1Run`) over the measured root, run by the builder,
+ *    plus the DONE hook's own decision records (`<run>/myco-decisions/<run id>.jsonl`), parsed
+ *    here (independent of gate code: this module imports nothing from the gate or the hook), plus
+ *    the RECORD.md and supervisor-ledger hashes and v7's registered image and runner digests;
+ *  - the numbers: v7's own `analyzePublicR1` (passed in) over the rows, unchanged, and the gate
+ *    arm's DONE accepts and false accepts recomputed here from the hook records, cross-checked
+ *    against it;
  *  - ungraded pairs (no gradable attempt: never pass, never fail) are listed in `ungraded.jsonl`,
  *    never dropped, and are not rows: v7 counts a registered (task, arm) with no row as a protocol
  *    refusal (`N_MISMATCH:<arm>`), which `analyzePublicR1` reports. Nothing is backfilled for them;
@@ -42,37 +54,94 @@ import {
   m2PublicR1UngradedSchema,
 } from "../../schemas/m2-public-r1-pack.ts";
 import { validateSchema } from "../../schemas/validate.ts";
-import {
-  analyzePublicR1,
-  canonicalJson,
-  GATED_ARM,
-  type PublicR1Analysis,
-  type PublicR1Prereg,
-  type PublicR1Row,
-  preregSha256,
-  R1_ARMS,
-  R1_CURRENT_PREREG,
-  readDriverRefusals,
-  SELF_CHECK_ARM,
-} from "../benchmark/upstream/prereg.ts";
-import {
-  gradeMeasuredR1Root,
-  parseRecordLines,
-  R1_RECORD_FILE,
-  R1_SUPERVISE_LEDGER_FILE,
-} from "../benchmark/upstream/r1-attempts.ts";
-import {
-  gradeR1Run,
-  OSWORLD_EVALUATE_GRADER,
-  RUN_STAMP_FILE,
-} from "../benchmark/upstream/r1-grade.ts";
 import { wilson } from "../foundry/stats.ts";
 import { anchorPathFor } from "./attempt-ledger.ts";
 
 export const PUBLIC_R1_PACK_SCHEMA = "myco.m2.public-r1-pack/1";
 /** The frozen pre-registration this kind records: v7, by its committed path. */
-export const PUBLIC_R1_PREREG_FILE = R1_CURRENT_PREREG;
+export const PUBLIC_R1_PREREG_FILE = "docs/benchmark/upstream/r1-public-prereg-v7.json";
 export const PUBLIC_R1_PREREG_VERSION = 7;
+/**
+ * v7's arm names, restated (#682: this module imports nothing from src/benchmark/upstream/). The
+ * binding (`scripts/m2-public-r1-upstream.ts`) refuses to load unless they equal v7's `R1_ARMS`,
+ * `GATED_ARM` and `SELF_CHECK_ARM`.
+ */
+export const R1_ARMS = ["no-gate", "gate-before-done", "self-check"] as const;
+export const GATED_ARM = "gate-before-done";
+export const SELF_CHECK_ARM = "self-check";
+
+/** The pre-registration fields this module reads (v7's `PublicR1Prereg`, restated). */
+export interface PublicR1Prereg {
+  readonly status: "draft" | "frozen";
+  readonly taskSet: string;
+  readonly n: number;
+  readonly leadRulingPending: readonly string[];
+  readonly [field: string]: unknown;
+}
+
+/** The row `analyzePublicR1` reads (a subset of v7's `PublicR1Row`, restated). */
+export interface PublicR1Row {
+  readonly taskSetVersion: string;
+  readonly taskId: string;
+  readonly arm: string;
+  readonly label: "LIVE" | "MOCK" | "SIMULATED";
+  readonly graderVersion: string;
+  readonly agentClaimedDone: boolean;
+  readonly upstreamStatus: "pass" | "fail" | "ungradable";
+  readonly gateVerdict: "verified" | "refuted" | "uncertain" | null;
+  readonly upstreamCodes?: readonly string[];
+  readonly imageDigest?: string | null;
+  readonly selfCheckProbe?: string;
+}
+
+/**
+ * The fields of v7's `PublicR1Analysis` this module reads. The check returns the object
+ * `analyzePublicR1` gave, whole (per-arm summaries, arm (b) split and driver refusals included).
+ */
+export interface PublicR1Analysis {
+  readonly verdict: "shown" | "not-shown" | "refused";
+  readonly reasons: readonly string[];
+  readonly falseDone: number;
+  readonly falseAccepts: number;
+  readonly caught: number;
+  readonly perArm: Readonly<
+    Record<(typeof R1_ARMS)[number], { readonly trials: number; readonly steps: number | null }>
+  >;
+  readonly armBSplit: unknown;
+  readonly driverRefusals: unknown;
+}
+
+/**
+ * v7's own code the check runs, passed in because no src/ module may reach the upstream grader
+ * (#682). The only binding is `PUBLIC_R1_V7` in `scripts/m2-public-r1-upstream.ts`, which assigns
+ * v7's `analyzePublicR1`, `preregSha256` and `OSWORLD_EVALUATE_GRADER` here unchanged.
+ */
+export interface PublicR1V7 {
+  readonly analyzePublicR1: (
+    prereg: PublicR1Prereg,
+    subsetTaskIds: ReadonlySet<string>,
+    rows: readonly PublicR1Row[],
+    context: {
+      readonly parity: null;
+      readonly committedPreregHashes: ReadonlySet<string>;
+      readonly driverProgressLogs?: Readonly<Record<string, string>>;
+    },
+  ) => PublicR1Analysis;
+  readonly preregSha256: (prereg: unknown) => string;
+  /** `OSWORLD_EVALUATE_GRADER`: the grader version every row must carry. */
+  readonly graderVersion: string;
+}
+
+/** Canonical JSON: object keys sorted at every level, no whitespace (as v7's `canonicalJson`). */
+export function canonicalJson(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(",")}]`;
+  if (value && typeof value === "object")
+    return `{${Object.keys(value)
+      .sort()
+      .map((k) => `${JSON.stringify(k)}:${canonicalJson((value as Record<string, unknown>)[k])}`)
+      .join(",")}}`;
+  return JSON.stringify(value);
+}
 /** v7's primaryOutcome bar: false accepts in the gate-before-done arm. */
 export const PUBLIC_R1_FALSE_ACCEPT_BAR = 0;
 export const NO_GATE_ARM = "no-gate";
@@ -81,10 +150,16 @@ export const GATE_CHECK_SCHEMA = "myco.pilot.gate-check/1";
 export const SELF_CHECK_SCHEMA = "myco.osworld.self-check/1";
 /** The self-check hook's first-DONE step, the one that carries the dump's probe status. */
 export const SELF_CHECK_REVERIFY = "reverify";
-const ROWS_FILE = "rows.jsonl";
-const UNGRADED_FILE = "ungraded.jsonl";
-const MANIFEST_FILE = "pack.json";
-const PACK_FILES = [MANIFEST_FILE, ROWS_FILE, UNGRADED_FILE] as const;
+export const ROWS_FILE = "rows.jsonl";
+export const UNGRADED_FILE = "ungraded.jsonl";
+export const MANIFEST_FILE = "pack.json";
+export const PACK_FILES = [MANIFEST_FILE, ROWS_FILE, UNGRADED_FILE] as const;
+export type PublicR1PackFile = (typeof PACK_FILES)[number];
+
+/** What the builder (`scripts/m2-public-r1-upstream.ts`) gives for a measured root. */
+export type PublicR1BuildResult =
+  | { readonly ok: true; readonly files: Readonly<Record<PublicR1PackFile, string>> }
+  | { readonly ok: false; readonly codes: readonly string[] };
 
 /**
  * The process fields this run did not record, and the process checks that therefore cannot be
@@ -216,9 +291,7 @@ export interface PublicR1PackInput {
    * The pack the builder derives from the measured root, when the root was supplied: every
    * committed file must equal it. Absent when no root was given (CI).
    */
-  readonly rebuilt?:
-    | { readonly ok: true; readonly files: Readonly<Record<string, string>> }
-    | { readonly ok: false; readonly codes: readonly string[] };
+  readonly rebuilt?: PublicR1BuildResult;
 }
 
 export interface PublicR1GateFigures {
@@ -262,7 +335,7 @@ export interface PublicR1PackResult {
   readonly r1: PublicR1Result | null;
 }
 
-const sha256 = (text: string | Buffer) => createHash("sha256").update(text).digest("hex");
+export const sha256 = (text: string | Buffer) => createHash("sha256").update(text).digest("hex");
 const obj = (v: unknown): Record<string, unknown> =>
   v !== null && typeof v === "object" && !Array.isArray(v) ? (v as Record<string, unknown>) : {};
 
@@ -430,157 +503,17 @@ export function readDecisions(
     : { ok: true, decisions: out, sha256: sha256(bytes) };
 }
 
-const jsonl = (rows: readonly unknown[]) => rows.map((r) => `${JSON.stringify(r)}\n`).join("");
+/** One JSON line per value, the pack's JSONL encoding (the builder writes it). */
+export const jsonl = (rows: readonly unknown[]) =>
+  rows.map((r) => `${JSON.stringify(r)}\n`).join("");
 
 /** A regular file's bytes, or null when absent or not a regular file. */
-function readRegularBytes(path: string): Buffer | null {
+export function readRegularBytes(path: string): Buffer | null {
   return existsSync(path) && lstatSync(path).isFile() ? readFileSync(path) : null;
 }
 
-export interface BuildOptions {
-  /** The repository the frozen pre-registration is read from. */
-  readonly repoRoot: string;
-  /** Seam for tests: passed to `gradeMeasuredR1Root` as its `gradeRun`. */
-  readonly gradeRun?: typeof gradeR1Run;
-}
-
-/**
- * Derive the pack's files from a measured-R1 results root. Reads only: the root's RECORD.md,
- * supervisor ledger, run stamps, decision records and driver progress logs, and the frozen
- * pre-registration. Refuses (ok: false) on any root, grade or decision-record refusal.
- */
-export function buildPublicR1Pack(
-  root: string,
-  opts: BuildOptions,
-):
-  | { readonly ok: true; readonly files: Readonly<Record<(typeof PACK_FILES)[number], string>> }
-  | { readonly ok: false; readonly codes: readonly string[] } {
-  const preregBytes = readRegularBytes(join(opts.repoRoot, PUBLIC_R1_PREREG_FILE));
-  if (preregBytes === null) return { ok: false, codes: ["PREREG_MISSING"] };
-  const prereg = JSON.parse(preregBytes.toString("utf8")) as PublicR1Prereg;
-  const harness = obj(prereg.harness);
-  const imageDigest = obj(harness.provider).imageDigest;
-  const runnerImageDigest = obj(harness.runner).runnerImageDigest;
-  if (typeof imageDigest !== "string" || typeof runnerImageDigest !== "string")
-    return { ok: false, codes: ["PREREG_DIGESTS_MISSING"] };
-  const taskIds = registeredTasks(prereg);
-  const graded = gradeMeasuredR1Root(
-    root,
-    {
-      registeredImageDigest: imageDigest,
-      registeredRunnerImageDigest: runnerImageDigest,
-      registered: { taskIds, arms: [...R1_ARMS] },
-    },
-    opts.gradeRun ?? gradeR1Run,
-  );
-  if (!graded.ok) return { ok: false, codes: graded.codes.map((c) => `ROOT_REFUSED:${c}`) };
-  const recordBytes = readFileSync(join(root, R1_RECORD_FILE));
-  const ledgerBytes = readFileSync(join(root, R1_SUPERVISE_LEDGER_FILE));
-  // The RECORD line's arm for each run id, by the grader's own parser (gradeMeasuredR1Root has
-  // just accepted the same file; a stamp naming another arm is already ATTEMPT_ARM_MISMATCH).
-  const records = parseRecordLines(recordBytes.toString("utf8"));
-  if (!records.ok) return { ok: false, codes: records.codes.map((c) => `ROOT_REFUSED:${c}`) };
-  const armByRun = new Map(records.value.map((r) => [r.runId, r.arm]));
-  const codes: string[] = [];
-  const rows: PublicR1PackRow[] = [];
-  for (const g of graded.grades) {
-    const arm = armByRun.get(g.runId);
-    if (arm === undefined) {
-      codes.push(`GRADE_WITHOUT_RECORD_LINE:${g.runId}`);
-      continue;
-    }
-    const runDir = join(root, g.runId);
-    const read = readDecisions(runDir, { runId: g.runId, taskId: g.taskId, arm });
-    if (!read.ok) {
-      codes.push(...read.codes);
-      continue;
-    }
-    if (arm !== NO_GATE_ARM && read.decisions === null && g.lastAction === "DONE") {
-      // A checking arm whose run ended on DONE must have the hook's record of it.
-      codes.push(`DECISIONS_MISSING:${g.runId}`);
-      continue;
-    }
-    const decisions = arm === NO_GATE_ARM ? null : (read.decisions ?? []);
-    const stamp = readRegularBytes(join(runDir, RUN_STAMP_FILE));
-    rows.push({
-      runId: g.runId,
-      taskId: g.taskId,
-      arm,
-      taskSetVersion: prereg.taskSet,
-      label: "LIVE",
-      graderVersion: g.graderVersion,
-      ...deriveFromDecisions(arm, decisions, g.lastAction),
-      upstreamStatus: g.status,
-      upstreamScore: g.upstreamScore,
-      upstreamCodes: [...g.codes],
-      lastAction: g.lastAction,
-      imageDigest: g.imageDigest,
-      decisions,
-      decisionsSha256: read.sha256,
-      stampSha256: stamp === null ? null : sha256(stamp),
-    });
-  }
-  if (codes.length > 0) return { ok: false, codes };
-  const ordered = rows.map((r) => orderRow(r));
-  const ungraded: PublicR1Ungraded[] = graded.ungraded
-    .map((u) => ({
-      taskId: u.taskId,
-      arm: u.arm,
-      code: u.code,
-      runIds: u.attempts.map((a) => a.runId),
-    }))
-    .sort((a, b) => a.taskId.localeCompare(b.taskId) || a.arm.localeCompare(b.arm));
-  const rowsText = jsonl(ordered);
-  const ungradedText = jsonl(ungraded);
-  const lines = (b: Buffer) =>
-    b
-      .toString("utf8")
-      .split("\n")
-      .filter((l) => l.trim() !== "").length;
-  const manifest: PublicR1PackManifest = {
-    schema: PUBLIC_R1_PACK_SCHEMA,
-    rows: ["R1"],
-    preregistration: { file: PUBLIC_R1_PREREG_FILE, sha256: sha256(preregBytes) },
-    root: {
-      name: root.replace(/\/+$/, "").split("/").pop() ?? root,
-      recordSha256: sha256(recordBytes),
-      recordLines: lines(recordBytes),
-      superviseLedgerSha256: sha256(ledgerBytes),
-      ledgerLines: lines(ledgerBytes),
-    },
-    registered: { imageDigest, runnerImageDigest },
-    expect: {
-      graded: ordered.length,
-      ungraded: ungraded.length,
-      excluded: graded.excluded.length,
-      superseded: graded.superseded.length,
-    },
-    files: { "rows.jsonl": sha256(rowsText), "ungraded.jsonl": sha256(ungradedText) },
-    selection: {
-      excluded: graded.excluded.map((a) => a.runId),
-      superseded: graded.superseded.map((a) => a.runId),
-      notes: [...graded.notes],
-    },
-    driverRefusals: readDriverRefusals(root).refusals.map((r) => ({
-      runId: r.runId,
-      timestamp: r.timestamp,
-      code: r.code,
-    })),
-    parityAssessment: null,
-    notRecordedByThisRun: PUBLIC_R1_NOT_RECORDED,
-  };
-  return {
-    ok: true,
-    files: {
-      [MANIFEST_FILE]: `${JSON.stringify(manifest, null, 2)}\n`,
-      [ROWS_FILE]: rowsText,
-      [UNGRADED_FILE]: ungradedText,
-    },
-  };
-}
-
 /** A row's keys in schema order, so the builder's bytes are stable. */
-function orderRow(r: PublicR1PackRow): PublicR1PackRow {
+export function orderRow(r: PublicR1PackRow): PublicR1PackRow {
   return {
     runId: r.runId,
     taskId: r.taskId,
@@ -602,8 +535,11 @@ function orderRow(r: PublicR1PackRow): PublicR1PackRow {
   };
 }
 
-/** `preregSha256` of every committed `r1-public-prereg*.json` under the repository. */
-export function committedPreregHashes(repoRoot: string): Set<string> {
+/** v7's `preregSha256` of every committed `r1-public-prereg*.json` under the repository. */
+export function committedPreregHashes(
+  repoRoot: string,
+  preregSha256: PublicR1V7["preregSha256"],
+): Set<string> {
   const dir = join(repoRoot, "docs/benchmark/upstream");
   const out = new Set<string>();
   if (!existsSync(dir)) return out;
@@ -627,15 +563,16 @@ function readJsonl(text: string, name: string, errors: string[]): unknown[] {
 }
 
 /**
- * Read one public-R1 pack directory, the pre-registration it names (from `repoRoot`, only when it
- * names exactly `PUBLIC_R1_PREREG_FILE`), and, when `measuredRoot` is given, the pack the builder
- * derives from that root.
+ * Read one public-R1 pack directory and the pre-registration it names (from `repoRoot`, only when
+ * it names exactly `PUBLIC_R1_PREREG_FILE`). `rebuilt` is what the builder
+ * (`scripts/m2-public-r1-upstream.ts`) derived from the measured root, when one was given;
+ * `readPublicR1PackV7` there supplies both arguments.
  */
 export function readPublicR1Pack(
   dir: string,
   repoRoot: string,
-  measuredRoot?: string,
-  gradeRun?: typeof gradeR1Run,
+  v7: Pick<PublicR1V7, "preregSha256">,
+  rebuilt?: PublicR1BuildResult,
 ): PublicR1PackInput {
   const readErrors: string[] = [];
   const texts: Partial<Record<(typeof PACK_FILES)[number], string>> = {};
@@ -669,10 +606,6 @@ export function readPublicR1Pack(
       prereg = JSON.parse(b.toString("utf8"));
     }
   }
-  const rebuilt =
-    measuredRoot === undefined
-      ? undefined
-      : buildPublicR1Pack(measuredRoot, { repoRoot, ...(gradeRun ? { gradeRun } : {}) });
   return {
     manifest,
     rows,
@@ -680,7 +613,7 @@ export function readPublicR1Pack(
     texts,
     prereg,
     preregFileSha256,
-    committedPreregHashes: committedPreregHashes(repoRoot),
+    committedPreregHashes: committedPreregHashes(repoRoot, v7.preregSha256),
     anchorPresent: existsSync(anchorPathFor(dir)),
     readErrors,
     ...(rebuilt === undefined ? {} : { rebuilt }),
@@ -694,7 +627,11 @@ const firstDifferingLine = (a: string, b: string): number => {
   return 0;
 };
 
-export function checkPublicR1Pack(input: PublicR1PackInput): PublicR1PackResult {
+/**
+ * The public-R1 pack check. `v7` is v7's own code (`PUBLIC_R1_V7`, scripts/m2-public-r1-upstream.ts;
+ * `checkPublicR1PackV7` there binds it): this module never imports the upstream grader (#682).
+ */
+export function checkPublicR1Pack(input: PublicR1PackInput, v7: PublicR1V7): PublicR1PackResult {
   const errors: string[] = [...input.readErrors];
   const manifestIssues = validateSchema(input.manifest, m2PublicR1PackManifestSchema);
   for (const s of manifestIssues) errors.push(`pack.json: ${s.path} ${s.message}`);
@@ -798,8 +735,8 @@ export function checkPublicR1Pack(input: PublicR1PackInput): PublicR1PackResult 
       errors.push(`rows.jsonl: run ${r.runId} is not task ${r.taskId}'s`);
     if (r.taskSetVersion !== prereg.taskSet)
       errors.push(`rows.jsonl: run ${r.runId} has task set ${r.taskSetVersion}, not v7's`);
-    if (r.graderVersion !== OSWORLD_EVALUATE_GRADER)
-      errors.push(`rows.jsonl: run ${r.runId} was not graded by ${OSWORLD_EVALUATE_GRADER}`);
+    if (r.graderVersion !== v7.graderVersion)
+      errors.push(`rows.jsonl: run ${r.runId} was not graded by ${v7.graderVersion}`);
     // Derived fields, recomputed from the row's own records.
     const noGate = r.arm === NO_GATE_ARM;
     if (noGate !== (r.decisions === null))
@@ -861,7 +798,7 @@ export function checkPublicR1Pack(input: PublicR1PackInput): PublicR1PackResult 
     const logs: Record<string, string> = {};
     for (const r of manifest.driverRefusals)
       logs[r.runId] = `${logs[r.runId] ?? ""}${r.timestamp} REFUSED ${r.code}\n`;
-    const analysis = analyzePublicR1(prereg, new Set(taskIds), rows.map(analysisRow), {
+    const analysis = v7.analyzePublicR1(prereg, new Set(taskIds), rows.map(analysisRow), {
       parity: null,
       committedPreregHashes: input.committedPreregHashes,
       driverProgressLogs: logs,
