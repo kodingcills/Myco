@@ -372,19 +372,23 @@ describe("myco verify is never an agent tool: the import graph (#831 item 3, spe
       const py = plant("tool.py", 'subprocess.run(["bin/myco", "verify", run_id])\n');
       const pyBare = plant("tool2.py", "subprocess.run(['myco', 'verify', run_id])\n");
 
-      const planted = graphOf([
-        ...modules,
-        computedPath,
-        computedRequire,
-        viaLauncher,
-        viaPath,
-        named,
-        hop1,
-        hop2,
-        hop3,
-        dirHop,
-        self,
-        typeOnly,
+      // Reuse the repo graph already parsed above (#1182): only the planted temp-dir files
+      // are new, so re-parsing every repo module here only burned CPU under CI load.
+      const planted = new Map([
+        ...graph,
+        ...graphOf([
+          computedPath,
+          computedRequire,
+          viaLauncher,
+          viaPath,
+          named,
+          hop1,
+          hop2,
+          hop3,
+          dirHop,
+          self,
+          typeOnly,
+        ]),
       ]);
       expect(computedImporters(planted)).toEqual(
         [
@@ -403,5 +407,5 @@ describe("myco verify is never an agent tool: the import graph (#831 item 3, spe
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
-  });
+  }, 15_000);
 });
