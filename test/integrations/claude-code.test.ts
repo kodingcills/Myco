@@ -1,5 +1,5 @@
 /**
- * #669 slice 1 (M2 R8 reach): the Claude Code `myco-verify` plugin's contract, pinned as
+ * #669 slice 1 (M2 R8 reach): the Claude Code `verify-before-done` plugin's contract, pinned as
  * code before any wiring file is written.
  *
  * Field lists are the documented ones, fetched 2026-12-09 from
@@ -76,6 +76,38 @@ describe("each builder's output passes its validator", () => {
     const manifest = buildMarketplaceManifest();
     expect(manifest.plugins.map((p) => p.name)).toEqual([PLUGIN_NAME]);
     expect(validateMarketplaceManifest(manifest)).toEqual([]);
+  });
+});
+
+describe("spec #589 §3.1: the plugin reaches the gate only, never `myco verify`", () => {
+  // The generated manifests will live under `integrations/`, outside the roots the verify
+  // surface test scans, so the boundary is pinned on the builders' output here as well.
+  const VERIFY_NAMES = /verify-run|myco-verify/;
+  const outputs = {
+    entry: buildMcpServerEntry(),
+    plugin: buildPluginManifest(),
+    marketplace: buildMarketplaceManifest(),
+  };
+
+  it("the plugin is named after #669, not after the operator-only verify entry", () => {
+    expect(PLUGIN_NAME).toBe("verify-before-done");
+  });
+
+  it("no builder output names the verify entry script or the verify module", () => {
+    for (const [name, value] of Object.entries(outputs))
+      expect(JSON.stringify(value), name).not.toMatch(VERIFY_NAMES);
+  });
+
+  it("the server entry launches the gate's MCP mode and passes no `verify` argument", () => {
+    const { args } = outputs.entry;
+    expect(args?.[0]).toMatch(/\/scripts\/myco-gate\.ts$/);
+    expect(args?.[1]).toBe("mcp");
+    expect(args).not.toContain("verify");
+  });
+
+  it("the check bites: a plugin named after the verify entry is reported", () => {
+    const planted = { ...outputs.plugin, name: ["myco", "verify"].join("-") };
+    expect(JSON.stringify(planted)).toMatch(VERIFY_NAMES);
   });
 });
 

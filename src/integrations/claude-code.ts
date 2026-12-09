@@ -1,7 +1,7 @@
 /**
  * Claude Code integration for the verify-before-done gate (#669, slice 1).
  *
- * Typed builders that RETURN the three objects the `myco-verify` Claude Code plugin needs:
+ * Typed builders that RETURN the three objects the `verify-before-done` Claude Code plugin needs:
  * the marketplace manifest (`.claude-plugin/marketplace.json`), the plugin manifest
  * (`.claude-plugin/plugin.json`) and the plugin's MCP server entry for the `myco-gate`
  * stdio server. Nothing here writes a file: the wiring files are generated from these
@@ -166,10 +166,16 @@ export const MCP_STDIO_FIELDS: readonly string[] = [
 ];
 
 // ---------------------------------------------------------------------------------------
-// Names and the userConfig of the myco-verify plugin.
+// Names and the userConfig of the verify-before-done plugin.
+//
+// The plugin is named after #669 ("verify-before-done plugin"), not after the `myco verify`
+// CLI: the hyphenated form is the basename of that operator-only entry script, and spec #589
+// §3.1 keeps every agent-facing source file from naming it or the verify module's directory
+// (the `myco verify` doc under `docs/gate/`, pinned by the verify surface test). This plugin is
+// agent-facing and starts only the gate (`scripts/myco-gate.ts`), never `myco verify`.
 
 export const MARKETPLACE_NAME = "myco";
-export const PLUGIN_NAME = "myco-verify";
+export const PLUGIN_NAME = "verify-before-done";
 export const MCP_SERVER_NAME = "myco-gate";
 /** The plugin root, relative to the marketplace root: the marketplace and the plugin share `integrations/claude-code/`. */
 export const PLUGIN_SOURCE = "./";
@@ -278,7 +284,7 @@ export function buildMcpServerEntry(): McpStdioServer {
   };
 }
 
-/** The `myco-verify` plugin manifest, with the MCP server entry inline under `mcpServers`. */
+/** The `verify-before-done` plugin manifest, with the MCP server entry inline under `mcpServers`. */
 export function buildPluginManifest(): PluginManifest {
   return {
     name: PLUGIN_NAME,
@@ -320,7 +326,7 @@ export function buildPluginManifest(): PluginManifest {
   };
 }
 
-/** The marketplace manifest: one plugin, `myco-verify`, rooted next to the manifest. */
+/** The marketplace manifest: one plugin, `verify-before-done`, rooted next to the manifest. */
 export function buildMarketplaceManifest(): MarketplaceManifest {
   return {
     name: MARKETPLACE_NAME,

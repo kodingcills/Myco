@@ -1,4 +1,4 @@
-# Claude Code: `myco-verify` plugin (verify before done)
+# Claude Code: `verify-before-done` plugin
 
 Status: **slice 1 of #669, code only.** This directory holds the plugin's skill. The
 plugin's manifest files and its MCP wiring are not committed yet: they are generated from
@@ -8,13 +8,18 @@ installed from this directory.
 
 ## What the plugin will contain
 
-A local Claude Code marketplace named `myco` with one plugin, `myco-verify`. The marketplace
-and the plugin share this directory (`source: "./"`).
+A local Claude Code marketplace named `myco` with one plugin, `verify-before-done`. The
+marketplace and the plugin share this directory (`source: "./"`).
+
+The plugin is not named after the `myco verify` CLI. That CLI is operator-only, and spec #589
+§3.1 keeps every agent-facing source file from naming its entry script
+([docs/gate/verify-run.md](../../docs/gate/verify-run.md)). This plugin is agent-facing and
+starts only the gate.
 
 | File (path in this directory) | What it is | Status |
 |---|---|---|
 | `.claude-plugin/marketplace.json` | marketplace manifest: name `myco`, one plugin entry | generated later from `buildMarketplaceManifest()` |
-| `.claude-plugin/plugin.json` | plugin manifest: name `myco-verify`, the `userConfig` options below, and the `myco-gate` server under `mcpServers` | generated later from `buildPluginManifest()` |
+| `.claude-plugin/plugin.json` | plugin manifest: name `verify-before-done`, the `userConfig` options below, and the `myco-gate` server under `mcpServers` | generated later from `buildPluginManifest()` |
 | `skills/verify-before-done/SKILL.md` | the rule: no "done" without a `verified` gate verdict, and what to do on `refuted` or `uncertain` | **committed** |
 
 The plugin starts one MCP server, `myco-gate` (stdio), from your Myco checkout:
@@ -47,11 +52,11 @@ A human runs these; no agent runs them for you. From a Myco checkout:
 2. Check the files: `claude plugin validate ./integrations/claude-code`
 3. Add the marketplace: `claude plugin marketplace add ./integrations/claude-code`
    (in a session: `/plugin marketplace add ./integrations/claude-code`).
-4. Install the plugin: `claude plugin install myco-verify@myco`
-   (in a session: `/plugin install myco-verify@myco`).
+4. Install the plugin: `claude plugin install verify-before-done@myco`
+   (in a session: `/plugin install verify-before-done@myco`).
 5. When asked, enter the four `userConfig` values above.
 6. In a session, check the tool is there: the gate's tool appears as
-   `mcp__plugin_myco-verify_myco-gate__myco_gate_check`.
+   `mcp__plugin_verify-before-done_myco-gate__myco_gate_check`.
 
 To remove: `claude plugin marketplace remove myco`.
 
