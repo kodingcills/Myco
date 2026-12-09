@@ -24,6 +24,7 @@ import {
   planOsworldPlumbing,
 } from "../../src/benchmark/upstream/plumbing.ts";
 import { R1_MODEL } from "../../src/benchmark/upstream/prereg.ts";
+import { socketTempDir } from "../helpers/tmp.ts";
 import { writePinnedRunStamp } from "./upstream-fixture.ts";
 
 const ROOT = resolve(import.meta.dirname, "..", "..");
@@ -63,7 +64,8 @@ function seam(scenario: "pass" | "never-connected") {
       dir,
       scenario,
     ],
-    { encoding: "utf8", timeout: 90_000 },
+    // The route makes its relay socket dir under TMPDIR: keep it short (#1202).
+    { encoding: "utf8", timeout: 90_000, env: { ...process.env, TMPDIR: socketTempDir("mrs-") } },
   );
   expect(done.status, done.stderr).toBe(0);
   const episode = JSON.parse(done.stdout.trim().split("\n").at(-1) ?? "null") as {

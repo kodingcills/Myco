@@ -20,7 +20,6 @@ import {
   linkSync,
   lstatSync,
   mkdirSync,
-  mkdtempSync,
   readdirSync,
   readFileSync,
   readlinkSync,
@@ -58,6 +57,7 @@ import {
   TOML_END,
 } from "../../src/setup/init.ts";
 import { nodeSetupFs } from "../../src/setup/node-io.ts";
+import { trackedMkdtempSync } from "../helpers/tmp.ts";
 
 const REPO = resolve(import.meta.dirname, "..", "..");
 const TSX = join(REPO, "node_modules", ".bin", "tsx");
@@ -160,7 +160,7 @@ let sb: Sandbox;
 
 beforeEach(() => {
   // Canonical, so that recorded paths compare equal on macOS (/var -> /private/var).
-  const base = realpathSync(mkdtempSync(join(tmpdir(), "myco-init-test-")));
+  const base = realpathSync(trackedMkdtempSync(join(tmpdir(), "myco-init-test-")));
   const home = join(base, "home");
   const project = join(base, "project");
   mkdirSync(home);

@@ -1,16 +1,17 @@
 import { createHash } from "node:crypto";
-import { lstatSync, mkdtempSync, readdirSync, readFileSync } from "node:fs";
+import { lstatSync, readdirSync, readFileSync } from "node:fs";
 import { request } from "node:http";
-import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { deflateSync } from "node:zlib";
+import { tempDir as sharedTempDir } from "../helpers/tmp.ts";
 
 export const MARKER = "PLANTED_FAKE_MARKER";
 /** A fake absolute host path (never exists); planted to prove paths do not reach the stream. */
 export const FAKE_ABS_PATH = "/srv/planted-fake-host/operator/secret-vault/ground-truth.json";
 
+/** A scratch dir removed after the test file (#1202; test/helpers/tmp.ts). */
 export function tempDir(prefix = "myco-watch-test-"): string {
-  return mkdtempSync(join(tmpdir(), prefix));
+  return sharedTempDir(prefix);
 }
 
 export interface Raw {
