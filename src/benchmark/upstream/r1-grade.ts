@@ -367,6 +367,119 @@ export const RUNNER_USERNS_SYSCTLS = {
   maxUserNamespaces: "user/max_user_namespaces",
 } as const;
 
+/**
+ * #1190, registered in pre-registration v7 (`harness.runner.runnerHost`): an arm-(c) run stamp
+ * must show where its self-check sandbox could be built: a `runnerHost` (else
+ * `RUN_STAMP_RUNNER_HOST_MISSING`) on Linux (else `RUN_STAMP_RUNNER_HOST_NOT_LINUX`) with
+ * unprivileged user namespaces allowed: `apparmorRestrictUnprivilegedUserns` "0" or null,
+ * `unprivilegedUsernsClone` "1" or null, and `maxUserNamespaces` a positive integer (else
+ * `RUN_STAMP_RUNNER_USERNS_BLOCKED`). Other arms record it and are not held to it. `gradeR1Run`
+ * applies it; it is kept out of `runStampProblems`, which the evidence driver's stamp check maps
+ * to its own exit codes.
+ */
+export function runnerHostProblems(stamp: {
+  readonly arm?: unknown;
+  readonly runnerHost?: unknown;
+}): string[] {
+  if (stamp.arm !== "self-check") return [];
+  const host = stamp.runnerHost;
+  if (!host || typeof host !== "object" || Array.isArray(host))
+    return ["RUN_STAMP_RUNNER_HOST_MISSING"];
+  const h = host as { os?: unknown; userns?: unknown };
+  if (h.os !== "linux") return ["RUN_STAMP_RUNNER_HOST_NOT_LINUX"];
+  const u = h.userns;
+  if (!u || typeof u !== "object" || Array.isArray(u)) return ["RUN_STAMP_RUNNER_USERNS_BLOCKED"];
+  const userns = u as Record<string, unknown>;
+  const apparmor = userns.apparmorRestrictUnprivilegedUserns;
+  const clone = userns.unprivilegedUsernsClone;
+  const maxNs = userns.maxUserNamespaces;
+  if (
+    (apparmor !== null && apparmor !== "0") ||
+    (clone !== null && clone !== "1") ||
+    typeof maxNs !== "string" ||
+    !/^[1-9][0-9]*$/.test(maxNs)
+  )
+    return ["RUN_STAMP_RUNNER_USERNS_BLOCKED"];
+  return [];
+}
+
+/** The refusal `runnerImageProblems` returns (the stamp check's exit 33 maps to it). */
+export const RUN_STAMP_RUNNER_IMAGE_NOT_REGISTERED = "RUN_STAMP_RUNNER_IMAGE_NOT_REGISTERED";
+
+/**
+ * #1186 round 2, pre-registration v7 (`harness.runner.runnerImageDigest`): the runner image a
+ * trial ran in is the registered one, as `harness.provider.imageDigest` holds the fleet image.
+ * Fail closed: first `runnerLaunchProblems` (the digest bound to where the launcher ran: null
+ * only for a proven host launch, `runnerHost.container === false`, of arm (a) or (b); a digest
+ * only in a container). Then, when `driver` is given (the evidence driver's own result: `host`,
+ * or the digest it resolved), the stamp must match it exactly: null for `host`, that digest
+ * otherwise. Then any non-null value must equal `registered`, which must itself be a
+ * `sha256:<64 hex>` string, so the placeholder `PENDING_REBUILD_FROM_MAIN`, an array-wrapped
+ * digest or a missing registration refuses every trial that ran in the runner. Returns
+ * `[RUN_STAMP_RUNNER_IMAGE_NOT_REGISTERED]` or `[]`. scripts/r1-stamp-check.ts applies it with the
+ * driver's result (exit 33, `RUNNER_IMAGE_DIGEST_NOT_REGISTERED`), and `gradeR1Run` when given
+ * the registered digest (it applies `runnerLaunchProblems` to every run).
+ */
+export function runnerImageProblems(
+  stamp: {
+    readonly arm?: unknown;
+    readonly runnerImageDigest?: unknown;
+    readonly runnerHost?: unknown;
+  },
+  registered: unknown,
+  driver?: { readonly launched: unknown },
+): string[] {
+  const no = [RUN_STAMP_RUNNER_IMAGE_NOT_REGISTERED];
+  if (runnerLaunchProblems(stamp).length > 0) return no;
+  const used = stamp.runnerImageDigest;
+  // #1186 round 3 (B3): the driver binds what it actually did. `host` for a host launch (the
+  // stamp must record null), else the digest it resolved with `docker image inspect` (the stamp
+  // must record exactly it). Any other value, or a mismatch either way, refuses.
+  if (driver !== undefined) {
+    const launched = driver.launched;
+    if (launched === "host") {
+      if (used !== null) return no;
+    } else if (typeof launched !== "string" || !IMAGE_DIGEST.test(launched) || used !== launched)
+      return no;
+  }
+  if (used === null) return [];
+  if (typeof registered !== "string" || !IMAGE_DIGEST.test(registered) || used !== registered)
+    return no;
+  return [];
+}
+
+/**
+ * #1186 round 3 (B3, outer-loop ruling 2026-12-08): the stamp's runner digest is bound to where
+ * the launcher ran. Fail closed: the stamp must carry `runnerImageDigest` and a `runnerHost`
+ * object whose `container` is a boolean. `null` is accepted only with `runnerHost.container`
+ * `false` (a launch proven on the host) and only for arm (a) or (b); a non-null value must be a
+ * `sha256:<64 hex>` string with `container` `true` (the runner image). So `container: true` with
+ * null (a runner trial labelled as a host arm) and `container: false` with a digest refuse, as
+ * do a missing, array, string or otherwise malformed `runnerHost`. Returns
+ * `[RUN_STAMP_RUNNER_IMAGE_NOT_REGISTERED]` or `[]`. It needs no registered digest, so
+ * `gradeR1Run` applies it to every run; `runnerImageProblems` applies it first.
+ */
+export function runnerLaunchProblems(stamp: {
+  readonly arm?: unknown;
+  readonly runnerImageDigest?: unknown;
+  readonly runnerHost?: unknown;
+}): string[] {
+  const no = [RUN_STAMP_RUNNER_IMAGE_NOT_REGISTERED];
+  if (!stamp || typeof stamp !== "object" || Array.isArray(stamp)) return no;
+  if (!Object.hasOwn(stamp, "runnerImageDigest")) return no;
+  const host = stamp.runnerHost;
+  if (!host || typeof host !== "object" || Array.isArray(host)) return no;
+  const container = (host as { container?: unknown }).container;
+  if (typeof container !== "boolean") return no;
+  const used = stamp.runnerImageDigest;
+  if (used === null) {
+    if (container !== false) return no;
+    return stamp.arm === "no-gate" || stamp.arm === "gate-before-done" ? [] : no;
+  }
+  if (typeof used !== "string" || !IMAGE_DIGEST.test(used) || container !== true) return no;
+  return [];
+}
+
 export interface RunnerHost {
   /** `process.platform` of the launcher (`linux` for the Linux runner, #1187). */
   readonly os: string;
@@ -413,11 +526,20 @@ export interface RunStamp {
    * #1187: where the runner ran, so the evidence shows where arm (c)'s self-check sandbox was
    * (or could not be) built: the launcher's OS, kernel release and architecture, and the kernel's
    * user-namespace settings as read from /proc/sys (`null` when the file does not exist, as on
-   * macOS). Recorded only; no pre-registration up to v6 registers it, so `runStampProblems` does
-   * not require it (the v6-to-final follow-up, #1186, registers it). Stamps written before
-   * #1187 have none.
+   * macOS). Pre-registration v7 (#1186) registers it: `runnerHostProblems` (applied by
+   * `gradeR1Run`, not by `runStampProblems`) requires it for arm (c), on Linux with user
+   * namespaces allowed. Stamps written before #1187 have none.
    */
   readonly runnerHost?: RunnerHost;
+  /**
+   * #1186 round 2 (pre-registration v7 `harness.runner.runnerImageDigest`): the Linux runner
+   * image the trial ran in, as docker resolved it (`sha256:<64 hex>`, the digest of the
+   * requested repository's `RepoDigests` entry, read by scripts/r1-evidence-drive.sh with
+   * `docker image inspect` and passed to the launcher as `--runner-image-digest`), or `null` for
+   * a launch on the host (no runner image; arms (a) and (b) only). `runnerImageProblems` holds it
+   * to the registered digest. Stamps written before it have none, and are refused.
+   */
+  readonly runnerImageDigest?: string | null;
   /** SHA-256 of the canonical JSON of every other field: an edited stamp no longer matches. */
   readonly sha256: string;
 }
@@ -674,6 +796,11 @@ export function gradeR1Run(
     readonly runId: string;
     readonly taskId: string;
     readonly registeredImageDigest: string;
+    /**
+     * v7's `harness.runner.runnerImageDigest`. When given (key present), the stamp's runner
+     * image is held to it (`runnerImageProblems`); callers grading pre-v7 runs omit it.
+     */
+    readonly registeredRunnerImageDigest?: unknown;
   },
 ): R1RunGrade {
   const refused = (codes: readonly string[]): R1RunGrade => ({
@@ -715,7 +842,20 @@ export function gradeR1Run(
     runId: stamp.runId,
     arm: stamp.arm,
   };
-  const before = [...ledger.codes, ...imports, ...route];
+  // #1190 (v7): an arm-(c) run must have run on Linux with user namespaces allowed.
+  // #1186 round 2 (v7): and in the registered runner image, when the caller names it.
+  // #1186 round 3 (B3): the runner digest is bound to where the launcher ran on every run, given
+  // a registered digest or not.
+  const runnerImage = Object.hasOwn(expected, "registeredRunnerImageDigest")
+    ? runnerImageProblems(stamp, expected.registeredRunnerImageDigest)
+    : runnerLaunchProblems(stamp);
+  const before = [
+    ...ledger.codes,
+    ...imports,
+    ...route,
+    ...runnerHostProblems(stamp),
+    ...runnerImage,
+  ];
   if (before.length === 0) return grade;
   const harness = grade.status === "ungradable" ? grade.codes : [];
   return {
