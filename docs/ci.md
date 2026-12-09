@@ -28,7 +28,10 @@ nothing is skipped or fails for lack of one.
 | `ci.yml` | `m2 evidence and scorecard` | yes, when the plan says so | no |
 | `ci.yml` | `strict isolation (ubuntu-latest)` | yes | no |
 | `ci.yml` | `benchmark release (bundle alone)` | yes (every PR; not gated by the plan) | no |
-| `ci.yml` | `viewer verdict budget (…)` | only with the `perf` label | no |
+| `ci.yml` | `upstream evaluators (osworld, waa)` | yes, unless the plan is docs-only | no |
+| `ci.yml` | `fleet image (build, controller answers)` | yes, unless the plan is docs-only | no |
+| `ci.yml` | `viewer verdict budget (macos-latest)`, `viewer verdict budget (ubuntu-latest)` | only with the `perf` label | no |
+| `attribution-guard.yml` | `attribution guard` | yes | yes (not listed in `scripts/ci-required-checks.json`) |
 | `tif-170-race-diagnostics.yml` | `race x1` | only when the PR touches its paths | no |
 | `macos-post-merge.yml` | `myco-agent tests (macos-latest)`, `newcomer path (macos-latest)` | never (pushes to `main` and nightly only) | no |
 
@@ -208,7 +211,8 @@ satisfy the required checks; see [Draft PRs](#draft-prs-affected-mode)):
   `schemas/`, `scripts/`, `.github/`, `agent/` and `runtime/` forces `full`, and that every
   listed prefix matches a tracked file;
 - a changed tooling path: `.github/`, `.githooks/`, `package.json`, the lockfile,
-  `tsconfig*`, `vitest.config.ts`, `biome.json`, `test/setup/`, `test/ci-hygiene/`.
+  `pnpm-workspace.yaml`, `tsconfig*`, `vitest.config.ts`, `biome.json`, `test/setup/`,
+  `test/ci-hygiene/`, `viewer/package.json`, `viewer/vite*`, `viewer/tsconfig*`.
 
 The workflow also runs on `labeled` and `unlabeled`. Adding `tier-2` after a targeted run
 starts a new run, which cancels the old one, so the required checks go back to pending
@@ -262,9 +266,10 @@ python3 scripts/ci-plan.py --event pull_request --files $(git diff --name-only o
 CI speed, #678. While a PR is a draft, CI runs only what the change can affect, on ubuntu
 only, whatever the tier. Three things still run the full jobs in a draft:
 
-- a tooling path (`.github/`, `.githooks/`, `package.json`, the lockfile, `tsconfig*`,
-  `vitest.config.ts`, `biome.json`, `test/setup/`, `test/ci-hygiene/`), because those change
-  CI itself;
+- a tooling path (`.github/`, `.githooks/`, `package.json`, the lockfile,
+  `pnpm-workspace.yaml`, `tsconfig*`, `vitest.config.ts`, `biome.json`, `test/setup/`,
+  `test/ci-hygiene/`, `viewer/package.json`, `viewer/vite*`, `viewer/tsconfig*`), because
+  those change CI itself;
 - the `full-ci` label;
 - a diff the planner cannot read, or one over 300 files.
 
@@ -374,8 +379,12 @@ static `ubuntu-latest` runner.
 
 ## Security posture
 
-The `ci hygiene (workflows)` job enforces these rules with `scripts/ci-hygiene-check.py`;
-a workflow change that breaks one fails CI. Rule list and rationale:
+The `ci hygiene (workflows)` job enforces the least-privilege, pinned-actions,
+hosted-runner and one-source-per-required-check rules below with
+`scripts/ci-hygiene-check.py`, plus no `pull_request_target` trigger and no write
+permission in a `workflow_run` workflow; a workflow change that breaks one fails CI. The
+script does not check the no-persisted-credentials or no-untrusted-interpolation rules
+today. Rule list and rationale:
 [docs/security/public-release-safety.md](security/public-release-safety.md) (M2-14).
 
 - **Least privilege.** Each workflow sets `permissions: contents: read` at the top
@@ -429,7 +438,7 @@ a workflow change that breaks one fails CI. Rule list and rationale:
 ## Concurrency
 
 A newer push to a PR cancels that PR's superseded run (`cancel-in-progress` is true
-only for `pull_request`). Each push to `main`, and each manual dispatch, gets its own
+only for `pull_request`). Each push to `main` gets its own
 group keyed on `github.run_id`, so a `main` run is never cancelled or displaced by a
 later one. A cancelled PR run shows as "cancelled", not failed; the newest run is
 the one that counts.
