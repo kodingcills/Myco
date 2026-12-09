@@ -1,5 +1,4 @@
-import { mkdtemp, readFile, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import {
@@ -29,6 +28,7 @@ import {
   runBoundMs,
   until,
 } from "../../scripts/orgo/run.ts";
+import { tempDirAsync } from "../helpers/tmp.ts";
 
 // Fixtures are assembled at runtime so no literal looks like a real credential to secret scanners.
 const prefixShape = ["sk", "_"].join("");
@@ -141,7 +141,7 @@ describe("stats", () => {
 
 describe("ledger", () => {
   it("appends redacted JSONL rows", async () => {
-    const dir = await mkdtemp(join(tmpdir(), "orgo-ledger-"));
+    const dir = await tempDirAsync("orgo-ledger-");
     const path = join(dir, "ledger.jsonl");
     const row = {
       operation: "create",
@@ -229,7 +229,7 @@ describe("preflight", () => {
 
 describe("dry run (fake service, no network)", () => {
   async function dry(scenario: Scenario) {
-    const dir = await mkdtemp(join(tmpdir(), "orgo-dry-test-"));
+    const dir = await tempDirAsync("orgo-dry-test-");
     const raw = await main(["run", "--dry-run", "--scenario", scenario, "--out", dir]);
     return { raw, dir, ledger: await readFile(join(dir, "ledger.jsonl"), "utf8") };
   }
@@ -264,7 +264,7 @@ describe("dry run (fake service, no network)", () => {
     "deletes an unexpected %s before any further work",
     async (action) => {
       const fake = fakeOrgo({ scenario: `free-${action}-open` });
-      const dir = await mkdtemp(join(tmpdir(), "orgo-unexpected-"));
+      const dir = await tempDirAsync("orgo-unexpected-");
       const raw = await main(["--dry-run", "--out", dir], { fake: () => fake });
       expect(raw.errors).toEqual([`Unexpected probe ${action} success; ending the run`]);
       expect(raw.cleanup.finalCount).toBe(0);
@@ -301,7 +301,7 @@ describe("dry run (fake service, no network)", () => {
   });
 
   it("stops allocating at the $1.20 threshold, still cleans up", async () => {
-    const dir = await mkdtemp(join(tmpdir(), "orgo-dry-test-"));
+    const dir = await tempDirAsync("orgo-dry-test-");
     const raw = await main([
       "run",
       "--dry-run",
@@ -334,7 +334,7 @@ describe("cli plumbing", () => {
   it("parses arguments and loads the key without echoing it", async () => {
     expect(parseArgs(["cleanup", "--dry-run"])).toMatchObject({ command: "cleanup", dryRun: true });
     expect(parseArgs(["--dry-run", "--out", "x", "preflight"]).command).toBe("preflight");
-    const dir = await mkdtemp(join(tmpdir(), "orgo-key-"));
+    const dir = await tempDirAsync("orgo-key-");
     const path = join(dir, "orgo.env");
     await writeFile(path, `ORGO_API_KEY="${key}"\n`, { mode: 0o600 });
     expect(await loadKey(path)).toBe(key);
@@ -357,7 +357,7 @@ describe("cleanup scope (P1-1)", () => {
   });
 
   it("deletes the fork and source when the run throws mid-E2", async () => {
-    const dir = await mkdtemp(join(tmpdir(), "orgo-dry-test-"));
+    const dir = await tempDirAsync("orgo-dry-test-");
     const raw = await main([
       "run",
       "--dry-run",
@@ -375,7 +375,7 @@ describe("cleanup scope (P1-1)", () => {
 
 describe("E5 guards and documented codes (P1-2)", () => {
   it("records NOT_FORKABLE and NOT_CLONABLE for a stopped source after allow()", async () => {
-    const dir = await mkdtemp(join(tmpdir(), "orgo-dry-test-"));
+    const dir = await tempDirAsync("orgo-dry-test-");
     const raw = await main(["run", "--dry-run", "--scenario", "paid-open", "--out", dir]);
     const e5 = raw.experiments.E5?.observations ?? [];
     expect(e5[0]).toMatchObject({ status: 409, code: "NOT_FORKABLE" });
@@ -383,7 +383,7 @@ describe("E5 guards and documented codes (P1-2)", () => {
   });
 
   it("never POSTs the E5 fork or clone once spend is at the stop rule", async () => {
-    const dir = await mkdtemp(join(tmpdir(), "orgo-dry-test-"));
+    const dir = await tempDirAsync("orgo-dry-test-");
     const raw = await main([
       "run",
       "--dry-run",
@@ -579,7 +579,7 @@ describe("run bound (P2-1)", () => {
   });
 
   it("stops before the first create when the bound is already reached, then cleans up", async () => {
-    const dir = await mkdtemp(join(tmpdir(), "orgo-dry-test-"));
+    const dir = await tempDirAsync("orgo-dry-test-");
     const raw = await main([
       "run",
       "--dry-run",
@@ -598,7 +598,7 @@ describe("run bound (P2-1)", () => {
 
 describe("report wording (P2-2) and history (P2-3)", () => {
   it("is marked not cleared and drops the unsourced claims", async () => {
-    const dir = await mkdtemp(join(tmpdir(), "orgo-dry-test-"));
+    const dir = await tempDirAsync("orgo-dry-test-");
     const raw = await main(["run", "--dry-run", "--scenario", "free", "--out", dir]);
     const md = await renderResults(raw);
     expect(md).toContain("NOT CLEARED FOR LIVE USE");
@@ -719,7 +719,7 @@ describe("probe spend and inventory guard", () => {
         return new Response('{"balanceCents":285,"tier":"free"}');
       return response;
     };
-    const dir = await mkdtemp(join(tmpdir(), "orgo-spend-"));
+    const dir = await tempDirAsync("orgo-spend-");
     const raw = await main(["--dry-run", "--out", dir], {
       fake: () => ({ ...fake, request }),
     });
@@ -736,7 +736,7 @@ describe("API and live-run gating", () => {
     const calls = new Set<string>();
     for (const scenario of ["free", "paid-open"] as const) {
       const fake = fakeOrgo({ scenario });
-      const dir = await mkdtemp(join(tmpdir(), "orgo-routes-"));
+      const dir = await tempDirAsync("orgo-routes-");
       const request: typeof fetch = async (input, init) => {
         const reply = await fake.request(input, init);
         return fake.calls.at(-1)?.endsWith("/suspend")
@@ -792,7 +792,7 @@ describe("API and live-run gating", () => {
     "refuses a Free live experiment with incomplete switches %j",
     async (env) => {
       const fake = fakeOrgo({ scenario: "free" });
-      const dir = await mkdtemp(join(tmpdir(), "orgo-approval-"));
+      const dir = await tempDirAsync("orgo-approval-");
       const raw = await main(["run", "--out", dir], {
         env,
         loadKey: async () => key,
@@ -815,7 +815,7 @@ describe("API and live-run gating", () => {
 });
 
 describe("independent review reproductions", () => {
-  const newOut = () => mkdtemp(join(tmpdir(), "orgo-review-"));
+  const newOut = () => tempDirAsync("orgo-review-");
   const runFake = (dir: string, fake: ReturnType<typeof fakeOrgo>, extra: string[] = []) =>
     main(["run", "--dry-run", "--out", dir, ...extra], { fake: () => fake });
   const recoveryAt = async (dir: string) =>

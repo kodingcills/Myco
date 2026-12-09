@@ -21,7 +21,7 @@ import { spawnSync } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { pythonBinary, pythonUnoAvailable } from "../../src/linux/actuator.ts";
 import {
   libreOfficeCrossAppActuator,
@@ -87,7 +87,12 @@ describe("prerequisites", () => {
 });
 
 describe.skipIf(!available)("cross-app task against real headless Calc and Writer", () => {
-  const root = mkdtempSync(join(tmpdir(), "myco-cross-app-lo-"));
+  // Made in beforeAll, not in the describe body: when the block skips, vitest
+  // runs no hooks, and a dir made at collection was never removed (#1202).
+  let root = "";
+  beforeAll(() => {
+    root = mkdtempSync(join(tmpdir(), "myco-cross-app-lo-"));
+  });
   afterAll(() => rmSync(root, { recursive: true, force: true }));
 
   it(`${TASK.taskId}: every scenario gets its expected verdict, checkpoint and code; the grader agrees`, async () => {

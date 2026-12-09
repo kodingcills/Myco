@@ -56,6 +56,7 @@ import {
   RUN_RESULTS_DIR,
   STAGED_MODULES,
 } from "../../src/benchmark/upstream/r1-grade.ts";
+import { socketTempDir } from "../helpers/tmp.ts";
 import { DONE_HOOK_NAME, DONE_HOOK_REL, EXTRA_MODULE_PINS } from "./upstream-fixture.ts";
 import {
   asOnPinnedCheckout,
@@ -158,6 +159,7 @@ function executable(t: ReturnType<typeof trial>, args: string[]) {
         MYCO_TEST_TSX: tsx,
         MYCO_TEST_FAKE: fake,
         MYCO_TEST_RUNNER_DIR: fakeDir,
+        MYCO_TEST_SOCKET_TMP: socketTempDir("mrs-"),
       },
       encoding: "utf8",
       timeout: 90_000,
