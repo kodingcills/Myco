@@ -18,7 +18,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, join, resolve } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterAll, afterEach, describe, expect, it, onTestFinished } from "vitest";
 import { classifyTraj, classifyTrial } from "../../scripts/r1-supervise-classify.ts";
 
 const ROOT = resolve(import.meta.dirname, "../..");
@@ -120,10 +120,63 @@ echo "10:00  up 1 day, 2 users, load averages: $load 1.00 1.00"
 `;
 
 let dir = "";
+/** Every temp dir this file made (a test may call setup() more than once). */
+const dirs: string[] = [];
+/**
+ * Every supervisor the tests start runs as the leader of its own process group (`detached`).
+ * The stub watchdog it starts with nohup, and that stub's `sleep`, stay in that group even when
+ * a test SIGKILLs the supervisor or the stub on purpose, so killing the group reaps them all.
+ * Without it a stub left sleeping after a test wakes later and recreates its results directory
+ * under a sandbox the leak guard has already removed (#1234).
+ */
+const groups = new Set<number>();
 const children: ChildProcess[] = [];
+
+function groupAlive(pgid: number): boolean {
+  try {
+    process.kill(-pgid, 0);
+    return true;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code === "EPERM";
+  }
+}
+
+/** SIGKILL every process group the tests started, then wait (bounded) until each is gone. */
+async function reapGroups(timeoutMs = 10_000): Promise<void> {
+  for (const pgid of groups) {
+    try {
+      process.kill(-pgid, "SIGKILL");
+    } catch {
+      // already gone
+    }
+  }
+  const t0 = Date.now();
+  while ([...groups].some(groupAlive)) {
+    if (Date.now() - t0 > timeoutMs) {
+      throw new Error(
+        `process groups still alive after ${timeoutMs} ms: ${[...groups].filter(groupAlive).join(", ")}`,
+      );
+    }
+    await new Promise((r) => setTimeout(r, 50));
+  }
+  groups.clear();
+  children.length = 0;
+}
+
+/** Synchronous last resort if the worker exits before the hooks run. */
+process.on("exit", () => {
+  for (const pgid of groups) {
+    try {
+      process.kill(-pgid, "SIGKILL");
+    } catch {
+      // already gone
+    }
+  }
+});
 
 function setup() {
   dir = mkdtempSync(join(tmpdir(), "myco-supervise-test-"));
+  dirs.push(dir);
   const myco = join(dir, "myco");
   const bin = join(dir, "bin");
   const stub = join(dir, "stub");
@@ -178,9 +231,13 @@ function start(e: Env, extra: Record<string, string | undefined> = {}, tasks = e
   const child = spawn(
     "bash",
     [SUPERVISE, e.myco, e.prereg, tasks, "img@sha256:abc", e.results, "mr1t", "/opt/gate {taskId}"],
-    { env, stdio: ["ignore", "ignore", "pipe"] },
+    { env, stdio: ["ignore", "ignore", "pipe"], detached: true },
   );
   children.push(child);
+  if (child.pid !== undefined) groups.add(child.pid);
+  // Reap this spawn's group when its test ends, pass, fail or timeout (afterEach and afterAll
+  // reap every group again).
+  onTestFinished(() => reapGroups());
   const exited = new Promise<number | null>((res) => child.on("exit", (code) => res(code)));
   return { child, exited };
 }
@@ -194,6 +251,25 @@ const records = (e: Env) => lines(join(e.results, "RECORD.md"));
 const supLog = (e: Env) => read(join(e.results, "supervise/supervise.log"));
 const progressLine = (e: Env) => read(join(e.results, "supervise/progress.txt"));
 const touch = (e: Env, name: string, body = "") => writeFileSync(join(e.stub, name), body);
+
+/**
+ * Poll progress.txt (every 100 ms, at most `ms`) until it matches `want`. Throws with the last
+ * line seen if it never does, or at once if the line shows the trial recorded or the run
+ * complete, which a pause must never pass through.
+ */
+async function waitForProgress(e: Env, want: RegExp, ms = 20_000): Promise<string> {
+  const t0 = Date.now();
+  let last = "";
+  for (;;) {
+    last = progressLine(e);
+    if (want.test(last)) return last;
+    if (/state=COMPLETE|\(RECORDED\)/.test(last))
+      throw new Error(`progress passed through a recorded or complete state: ${last.trim()}`);
+    if (Date.now() - t0 > ms)
+      throw new Error(`progress never matched ${want} within ${ms} ms; last: ${last.trim()}`);
+    await new Promise((r) => setTimeout(r, 100));
+  }
+}
 
 async function until(pred: () => boolean, ms = 30_000) {
   const t0 = Date.now();
@@ -221,10 +297,19 @@ function recordedPairs(e: Env) {
 
 const ALL_PAIRS = TASKS.flatMap((t) => ARMS.map((a) => `${t} ${a}`)).sort();
 
-afterEach(() => {
-  for (const c of children.splice(0)) if (c.exitCode === null) c.kill("SIGKILL");
-  if (dir) rmSync(dir, { recursive: true, force: true });
-});
+async function cleanUp(): Promise<void> {
+  try {
+    await reapGroups();
+  } finally {
+    for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true });
+    dir = "";
+  }
+}
+
+afterEach(cleanUp, 20_000);
+// Runs after the file whatever happened in it (vitest runs afterAll after a test timeout too):
+// nothing the file started may outlive it and write under its sandbox.
+afterAll(cleanUp, 20_000);
 
 describe("r1-supervise-classify.ts (the repo's own vocabulary, src/pilot/claude-cli.ts)", () => {
   it("names a usage limit from stderr text, with or without a Claude fault", () => {
@@ -293,7 +378,10 @@ describe("r1-supervise.sh", () => {
       expect(read(join(e.results, "supervise/ledger.tsv"))).toMatch(
         /^mr1ta-t0\tUSAGE_LIMIT\tt0\tno-gate\t/m,
       );
-      expect(progressLine(e)).toMatch(/state=PAUSED_USAGE_LIMIT until .* done 0\/12/);
+      // The supervisor rewrites progress.txt just after the log line: poll for the pause state
+      // (bounded), never accepting a RECORDED or COMPLETE state on the way.
+      const paused = await waitForProgress(e, /state=PAUSED_USAGE_LIMIT until .* done 0\/12/);
+      expect(paused).toMatch(/state=PAUSED_USAGE_LIMIT until .* done 0\/12/);
       // The reset epoch (now + 3600) sets the sleep: no further launch while it lasts.
       expect(supLog(e)).toMatch(/USAGE_LIMIT_PAUSE mr1ta-t0: USAGE_LIMIT; sleeping 36[0-3]\ds/);
       await new Promise((r) => setTimeout(r, 2000));
