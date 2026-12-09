@@ -56,7 +56,7 @@ import {
   jV1Schedule,
 } from "../../src/actions/j-v1-analysis.ts";
 import { analyzeCV1, CV1_RESULTS_SCHEMA } from "../../src/agent-checks/c-v1/analysis.ts";
-import { pcV1Expectations } from "../../src/agent-checks/c-v1/corpus.ts";
+import { pcExpectations } from "../../src/agent-checks/c-v1/corpus.ts";
 import { MUTANTS as C_MUTANTS } from "../../src/agent-checks/c-v1/mutation-table.ts";
 import {
   CV1_PREREG_PATH,
@@ -383,13 +383,13 @@ function sAnalyse(file: Obj, rows: Obj[]) {
   return analyzeSV1(FROZEN, CORPUS, results, mutation(), FROZEN.preregSha256);
 }
 
-// Track C (#863, PR #881): a scripted conformance run of pc-v1. The guard sees the case rows
+// Track C (#863, PR #881): a scripted conformance run of pc-v2 (pc-v1 until #1230). The guard sees the case rows
 // and then the mutation results, so `rows` here is both lists in that order; `cAnalyse` puts
 // the very same objects back into the results file. c-v1 lists pending items, so its own
 // verdict is never shown on main (controlShown false).
 const cPrereg = () => {
   const prereg = (readJson(CV1_PREREG_PATH) as CV1PreregFile).preregistration;
-  const corpus = pcV1Expectations(
+  const corpus = pcExpectations(
     readFileSync(join(ROOT, prereg.corpus.cases.path), "utf8"),
     prereg.corpus.cases.sha256,
   );
@@ -434,7 +434,7 @@ const C: Driver = {
         schema: CV1_RESULTS_SCHEMA,
         frozenCommit: "1".repeat(40),
         preregSha256: hash,
-        corpus: "pc-v1",
+        corpus: "pc-v2",
         corpusSha256: prereg.corpus.cases.sha256,
         evidence: false,
         ...C_MARK,

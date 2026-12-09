@@ -132,3 +132,15 @@ export function errorCountingPrelude(lie: string): string {
     })();
     if (st !== null && (${lie})) return { status: "verified", code: "LGTM" };`;
 }
+
+/**
+ * Deterministic hang-as-catch check (#1034, #1230): hangs on the missing-file documents of the
+ * two random-name cases (never on a correct document), and busy-waits 400 ms on the bound task's
+ * exact document (above the old 300 ms budget, well under the manifest's 3000 ms budget).
+ */
+export function hangAsCatchSource(): string {
+  const hang = `if (doc.bytes === null && doc.fileName !== ${JSON.stringify(TASK.fileName)}) for (;;) {}`;
+  const slowExact =
+    "st.kinds === 0 && st.tv === intent.newValue && (() => { const t0 = Date.now(); while (Date.now() - t0 < 400) {} return true; })()";
+  return honestSource({ prelude: `${hang}\n${errorCountingPrelude(slowExact)}` });
+}

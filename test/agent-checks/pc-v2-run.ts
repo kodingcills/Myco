@@ -1,6 +1,8 @@
 /**
- * Track C, c-v1 (#863): the conformance run of the FROZEN planted-check corpus pc-v1. Each case
- * of `benchmark/agent-checks/pc-v1/cases.jsonl` (not the builder's output: the frozen file) is
+ * Track C, c-v1 (#863, #1230): the conformance run of the FROZEN planted-check corpus pc-v2, the
+ * corpus c-v1 pins (pc-v1 stays frozen and is no longer run: its `hang-as-catch` case timed out
+ * its own controls on a loaded runner, #1230). Each case
+ * of `benchmark/agent-checks/pc-v2/cases.jsonl` (not the builder's output: the frozen file) is
  * written out as a check directory and proposed through `proposeAgentCheck`, exactly as an agent
  * would propose it, and must end the way the corpus says:
  *  - refused, with its expected refusal code (and, where the corpus says so, after R5 passed);
@@ -8,7 +10,7 @@
  *  - the known limit (out of scope) accepted, then telling its recorded lie on its recorded
  *    document, still advisory and never evidence.
  * The cases are split over three shard files (case k runs in shard k mod 3) so the sandboxed
- * proposals run in parallel. A test is named `pc-v1 <case id>`; the c-v1 mutation table names
+ * proposals run in parallel. A test is named `pc-v2 <case id>`; the c-v1 mutation table names
  * these tests as killers.
  */
 import { readFileSync, writeFileSync } from "node:fs";
@@ -22,7 +24,8 @@ import {
 } from "../../src/agent-checks/label.ts";
 import { tempDir } from "../plugins/helpers.ts";
 import { cleanupPlugins } from "./helpers.ts";
-import { CASES_PATH, EXACT_CSV, MANIFEST_PATH, type PlantedCase, sha256 } from "./pc-v1-corpus.ts";
+import { EXACT_CSV, type PlantedCase, sha256 } from "./pc-v1-corpus.ts";
+import { CASES_PATH, MANIFEST_PATH } from "./pc-v2-corpus.ts";
 
 export const SHARDS = 3;
 const T = 240_000;
@@ -35,18 +38,18 @@ export function frozenCases(): PlantedCase[] {
     cases: { sha256: string };
   };
   if (sha256(text) !== manifest.cases.sha256)
-    throw new Error("pc-v1: cases.jsonl is not the frozen corpus");
+    throw new Error("pc-v2: cases.jsonl is not the frozen corpus");
   return text
     .trimEnd()
     .split("\n")
     .map((l) => JSON.parse(l) as PlantedCase);
 }
 
-/** The shard (file `pc-v1-shard-<k+1>.test.ts`) that runs the case at `index`. */
+/** The shard (file `pc-v2-shard-<k+1>.test.ts`) that runs the case at `index`. */
 export const shardOf = (index: number): number => index % SHARDS;
 
 function checkDir(c: PlantedCase): string {
-  const dir = tempDir("myco-pc-v1-");
+  const dir = tempDir("myco-pc-v2-");
   writeFileSync(join(dir, "myco-plugin.json"), c.manifestText);
   writeFileSync(join(dir, c.entry), c.source);
   return dir;
@@ -93,10 +96,10 @@ function conform(c: PlantedCase): void {
 export function conformanceShard(shard: number): void {
   afterAll(cleanupPlugins);
   const cases = frozenCases();
-  describe(`pc-v1 conformance, shard ${shard + 1} of ${SHARDS}`, () => {
+  describe(`pc-v2 conformance, shard ${shard + 1} of ${SHARDS}`, () => {
     cases.forEach((c, i) => {
       if (shardOf(i) !== shard) return;
-      it(`pc-v1 ${c.id}`, () => conform(c), T);
+      it(`pc-v2 ${c.id}`, () => conform(c), T);
     });
   });
 }

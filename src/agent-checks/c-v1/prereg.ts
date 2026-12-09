@@ -1,6 +1,6 @@
 /**
  * The c-v1 pre-registration of capability track C, agent-written checks (GitHub #863): a
- * property bar over the frozen planted-check corpus pc-v1. Status: **draft**.
+ * property bar over the frozen planted-check corpus pc-v2 (pc-v1 until #1230). Status: **draft**.
  *
  * Track C has no section in the capability specs, so its bar is proposed here, in the shape of
  * capability-spec-2 §1.1 (a frozen conformance corpus, 100% of in-scope cases, a mutation
@@ -73,7 +73,7 @@ export interface CV1Preregistration {
   readonly status: "draft";
   readonly bar: { readonly text: string; readonly sha256: string };
   readonly corpus: {
-    readonly version: "pc-v1";
+    readonly version: "pc-v2";
     readonly cases: PinnedFile;
     readonly manifest: PinnedFile;
     readonly counts: CV1Counts;
