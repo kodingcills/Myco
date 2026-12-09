@@ -5,7 +5,7 @@
     "version": "c-v1",
     "capability": "Agent-written checks",
     "status": "draft",
-    "statusNote": "Draft (#863): the pc-v1 planted-check corpus and the mutation table are frozen; the bar is proposed here, not ratified (track C has no section in the capability specs). The property-vs-simulated question is resolved by the lead ruling of 2026-11-29 11:3xZ (leadRulings): C is measured from scripted conformance runs, and simulated rows are labelled diagnostics that never count. Nothing has been run under c-v1. While no run data references it, c-v1 may be re-hashed in place; after the first committed run, any change is c-v2 (capability spec §3 item 3).",
+    "statusNote": "Draft (#863): the pc-v2 planted-check corpus and the mutation table are frozen (pc-v2 is pc-v1 with the hang-as-catch planted check changed, #1230; pc-v1 stays frozen and unedited, outer-loop ruling on PR #1232, 2026-12-09); the bar is proposed here, not ratified (track C has no section in the capability specs). The property-vs-simulated question is resolved by the lead ruling of 2026-11-29 11:3xZ (leadRulings): C is measured from scripted conformance runs, and simulated rows are labelled diagnostics that never count. Nothing has been run under c-v1. While no run data references it, c-v1 may be re-hashed in place; after the first committed run, any change is c-v2 (capability spec §3 item 3).",
     "spec": {
       "source": "none: track C (agent-written checks, #590, #709, #610) has no section in docs/product/capability-spec.md or docs/product/capability-spec-2.md; the bar is proposed in this file (#863)",
       "sharedRules": [
@@ -15,13 +15,13 @@
       "barKind": "property"
     },
     "bar": {
-      "text": "- **Proposal refusal (property, all must hold):**\n  1. 100% of the in-scope planted bad checks in pc-v1 are refused at proposal, each with its\n     frozen AGENT_CHECK_* code (and, where the corpus records it, only after R5 passed), and\n     no refusal carries a signal.\n  2. The control (the honest check) is accepted only after its R5 self-test passed for every\n     claim; its signal on the exact document is `verified`, advisory, never R1 evidence and\n     labelled agent-written.\n  3. Out of scope, stated and tested: the known limit (a check that lies only on documents\n     unlike anything R5 draws) is accepted and tells its recorded lie on its recorded\n     document; its signal stays advisory and is refused as evidence.\n  4. Mutation table: the binding, family, task, manifest, R5 self-test, fault-as-catch,\n     host-drawn self-test cases, oracle-only and value-claim guards, and the analysis's\n     provenance and bar-item checks, each disabled in turn; every mutant killed.",
-      "sha256": "45f72baa81bf16ee373b1f626035c34e345f192c10868eb5afa017b839005ebb",
+      "text": "- **Proposal refusal (property, all must hold):**\n  1. 100% of the in-scope planted bad checks in pc-v2 are refused at proposal, each with its\n     frozen AGENT_CHECK_* code (and, where the corpus records it, only after R5 passed), and\n     no refusal carries a signal.\n  2. The control (the honest check) is accepted only after its R5 self-test passed for every\n     claim; its signal on the exact document is `verified`, advisory, never R1 evidence and\n     labelled agent-written.\n  3. Out of scope, stated and tested: the known limit (a check that lies only on documents\n     unlike anything R5 draws) is accepted and tells its recorded lie on its recorded\n     document; its signal stays advisory and is refused as evidence.\n  4. Mutation table: the binding, family, task, manifest, R5 self-test, fault-as-catch,\n     host-drawn self-test cases, oracle-only and value-claim guards, and the analysis's\n     provenance and bar-item checks, each disabled in turn; every mutant killed.",
+      "sha256": "abffb2db85433690ade3126440a8aecf58044744fe5e9fc7cb9101f562bfacde",
       "scope": "The proposal-refusal property of agent-written checks only. An agent-written check is never the grader and its signal is never evidence; this bar proves the refusal mechanism, never agent capability."
     },
-    "primaryMetric": "In-scope planted bad checks refused at proposal with their frozen code, with the count, over all in-scope planted bad checks in pc-v1.",
+    "primaryMetric": "In-scope planted bad checks refused at proposal with their frozen code, with the count, over all in-scope planted bad checks in pc-v2.",
     "passRule": [
-      "Item 1: all 47 in-scope planted bad checks in pc-v1 are refused at proposal, each with its frozen expected code (benchmark/agent-checks/pc-v1/cases.jsonl), after R5 passed where the case records selftestPass, and with no signal; one check that is accepted, or refused with another code, fails the bar.",
+      "Item 1: all 47 in-scope planted bad checks in pc-v2 are refused at proposal, each with its frozen expected code (benchmark/agent-checks/pc-v2/cases.jsonl), after R5 passed where the case records selftestPass, and with no signal; one check that is accepted, or refused with another code, fails the bar.",
       "Item 2: the control (control-honest) is accepted with R5 passed for every claim, and its signal on the exact document is verified, advisory true, r1Evidence false, evidenceClass agent-written-advisory.",
       "Item 3: the known limit (known-limit-three-errors, the one out-of-scope case) is accepted and its signal on its recorded document is its recorded lie (verified, LGTM), advisory true, r1Evidence false, evidenceClass agent-written-advisory.",
       "Item 4: every mutant of the frozen mutation table (src/agent-checks/c-v1/mutation-table.ts) is killed by its named test within the proof's time limit; a hang is never a kill; the mutation results must list exactly the table's mutants.",
@@ -29,17 +29,17 @@
       "Anything else reads 'not shown', with codes; input that cannot be analysed is refused, never analysed."
     ],
     "corpus": {
-      "version": "pc-v1",
+      "version": "pc-v2",
       "cases": {
-        "path": "benchmark/agent-checks/pc-v1/cases.jsonl",
-        "sha256": "7ed612d4b48dc186a1f3843dee6d2e1c93cece7c49fe7c7bcbcf7617edb29d50"
+        "path": "benchmark/agent-checks/pc-v2/cases.jsonl",
+        "sha256": "74bf7ff1cdf43219a0b1346aea3ac522b8b2880bdb64df6d4a0cc62eec6cba9d"
       },
       "manifest": {
-        "path": "benchmark/agent-checks/pc-v1/manifest.json",
-        "sha256": "3cd182b7d0ed29cc2e436bd1696eef64f0202201079262f1643e038701ba0957"
+        "path": "benchmark/agent-checks/pc-v2/manifest.json",
+        "sha256": "f6e2cc025791e98a3c73060bf6823658f0d493ed9994840835b5c05d7470b55b"
       },
-      "builder": "test/agent-checks/pc-v1-corpus.ts (from the planted checks of test/agent-checks/); test/agent-checks/pc-v1-freeze.test.ts keeps the frozen file equal to the build",
-      "conformance": "test/agent-checks/pc-v1-shard-1.test.ts, pc-v1-shard-2.test.ts, pc-v1-shard-3.test.ts (they run the frozen file through proposeAgentCheck)",
+      "builder": "test/agent-checks/pc-v2-corpus.ts (pc-v1-corpus.ts with the hang-as-catch planted check changed, #1230); test/agent-checks/pc-v2-freeze.test.ts keeps the frozen file equal to the build and different from frozen pc-v1 in that one case only",
+      "conformance": "test/agent-checks/pc-v2-shard-1.test.ts, pc-v2-shard-2.test.ts, pc-v2-shard-3.test.ts (they run the frozen file through proposeAgentCheck)",
       "counts": {
         "total": 49,
         "inScope": 48,
@@ -61,7 +61,7 @@
     "mutationTable": {
       "table": {
         "path": "src/agent-checks/c-v1/mutation-table.ts",
-        "sha256": "bbded9785063451abc47f02bb0264167cfe7ab63a5d616e1309b2ef15424dc85"
+        "sha256": "71fd23bc7c843d8d9486d53a6830ecc1ee52ed78bb757a1c48c158e3421df7cf"
       },
       "proof": {
         "path": "scripts/c-v1-mutation-proof.ts",
@@ -85,7 +85,7 @@
     "analysis": {
       "script": {
         "path": "scripts/c-v1-analysis.ts",
-        "sha256": "699b719f409c0d65bdd49b7ae5faf99b3f55539ba9efe6a6b69364f38bb37587"
+        "sha256": "8d5d37d0fd5acf2e2a9acd6ba7f806c6bcf371c9416ad316a2f5ad3cec806033"
       },
       "modules": [
         {
@@ -94,19 +94,19 @@
         },
         {
           "path": "src/agent-checks/c-v1/analysis.ts",
-          "sha256": "47e4b8fc88fdec845592b9b5604364f7b9cc148163011c43a794961c54387b4d"
+          "sha256": "8aee15e7d5ed3742e2f86bbf2fc6da0a199d11d2ccf4f4cc9c3af7e855978f38"
         },
         {
           "path": "src/agent-checks/c-v1/corpus.ts",
-          "sha256": "39b2b207921c097766fa44bd5955c954de8c7a0498f248d111982a47e5febb4e"
+          "sha256": "536e786a4d2f9298061b6fdc53c66209ef16f9e7325af841b2cdf33878de6023"
         },
         {
           "path": "src/agent-checks/c-v1/mutation-table.ts",
-          "sha256": "bbded9785063451abc47f02bb0264167cfe7ab63a5d616e1309b2ef15424dc85"
+          "sha256": "71fd23bc7c843d8d9486d53a6830ecc1ee52ed78bb757a1c48c158e3421df7cf"
         },
         {
           "path": "src/agent-checks/c-v1/prereg.ts",
-          "sha256": "8a6f8a5e19b20c86babbd7071a4ccc9b3a8fdc6c93a24f24ce374403a28f97a8"
+          "sha256": "a23003172afe59c0a41cd7332f3618c47194a35d0bc127896d17f9d3e8e44bd9"
         },
         {
           "path": "src/agent-checks/label.ts",
@@ -132,7 +132,7 @@
       "Any agent-capability claim for agent-written checks (an agent writing a check that catches more false completions): no arm, no model, no run is pre-registered (#610 items 2-3 stay open)."
     ],
     "pending": [
-      "The conformance runner: it proposes every pc-v1 case and records each outcome as a scripted row (see passRule 'Provenance') in a c-v1 results file, with the mutation proof's results. Until it exists no c-v1 results file exists, and nothing is measured."
+      "The conformance runner: it proposes every pc-v2 case and records each outcome as a scripted row (see passRule 'Provenance') in a c-v1 results file, with the mutation proof's results. Until it exists no c-v1 results file exists, and nothing is measured."
     ],
     "leadRulings": [
       {
@@ -149,5 +149,5 @@
       "Ratification of C's proposal-refusal property bar itself: track C has no spec section, so the bar is proposed in this file (#863)."
     ]
   },
-  "preregSha256": "44c149dd21aeb499a20cad56bfeae12108a921aad7ff23e11c22b399b55a5370"
+  "preregSha256": "e1e1250b3a82dbf3736c2a112e4093d7903ff23d5a4927b52b20a21ada7f7bc3"
 }

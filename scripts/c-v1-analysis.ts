@@ -1,5 +1,5 @@
 /**
- * Track C: analyse a pc-v1 conformance run against the c-v1 pre-registration (draft; #863).
+ * Track C: analyse a pc-v2 conformance run against the c-v1 pre-registration (draft; #863).
  *
  *   npx tsx scripts/c-v1-analysis.ts --results <c-v1-results.json>
  *
@@ -22,7 +22,7 @@ import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { analyzeCV1, resultsFrozenCommit } from "../src/agent-checks/c-v1/analysis.ts";
-import { pcV1Expectations } from "../src/agent-checks/c-v1/corpus.ts";
+import { pcExpectations } from "../src/agent-checks/c-v1/corpus.ts";
 import { CV1Refusal, readCV1Prereg } from "../src/agent-checks/c-v1/prereg.ts";
 
 function loadFrozenCorpus(root: string, commit: string) {
@@ -67,7 +67,7 @@ try {
   }
   const commit = resultsFrozenCommit(results);
   const { prereg, hash, cases } = loadFrozenCorpus(root, commit);
-  const corpus = pcV1Expectations(cases.toString("utf8"), prereg.corpus.cases.sha256);
+  const corpus = pcExpectations(cases.toString("utf8"), prereg.corpus.cases.sha256);
   const report = analyzeCV1(prereg, hash, corpus, results, hash);
   process.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
   process.exit(report.verdict === "property holds" ? 0 : 1);

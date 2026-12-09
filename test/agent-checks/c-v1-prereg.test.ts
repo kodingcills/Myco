@@ -49,7 +49,9 @@ describe("c-v1 pre-registration", () => {
   });
 
   it("pins the frozen corpus, the mutation table and proof, and the analysis with the guard", () => {
-    expect(P.corpus.cases.path).toBe("benchmark/agent-checks/pc-v1/cases.jsonl");
+    expect(P.corpus.version).toBe("pc-v2");
+    expect(P.corpus.cases.path).toBe("benchmark/agent-checks/pc-v2/cases.jsonl");
+    expect(P.corpus.manifest.path).toBe("benchmark/agent-checks/pc-v2/manifest.json");
     expect(P.mutationTable.table.path).toBe("src/agent-checks/c-v1/mutation-table.ts");
     expect(P.mutationTable.mutants).toBe(MUTANTS.length);
     expect(P.analysis.script.path).toBe("scripts/c-v1-analysis.ts");
