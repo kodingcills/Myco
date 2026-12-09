@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import {
   accessSync,
@@ -50,8 +51,9 @@ import { dirname, isAbsolute, join, relative, resolve } from "node:path";
  *   if its file's hooks never ran) and fails the run if one was not empty.
  * - Wherever a test points `TMPDIR` during a file. The per-file sandbox lists
  *   that dir when `TMPDIR` first points there and again at the end of the
- *   file; anything new is removed and fails the run, whether or not `TMPDIR`
- *   was put back.
+ *   file; anything new fails the run, whether or not `TMPDIR` was put back.
+ *   It is removed only if that first listing succeeded and the dir is not the
+ *   run's base temp dir or a shared temp root; otherwise it is only reported.
  */
 
 export const GUARD_PREFIX = "m-";
@@ -481,24 +483,74 @@ interface Excursion {
   readonly before: ReadonlySet<string> | null;
 }
 
-/**
- * Shared temp roots: other processes write there all the time, so new entries
- * in them are reported but never removed (they may not be this file's).
- */
-function isSharedTempRoot(dir: string): boolean {
-  const shared = ["/tmp", "/private/tmp", "/var/tmp", "/private/var/tmp", tmpdir()];
-  try {
-    const real = realpathSync(dir);
-    return shared.some((s) => {
-      try {
-        return realpathSync(s) === real;
-      } catch {
-        return false;
-      }
-    });
-  } catch {
-    return shared.includes(resolve(dir));
+let perUserTempDir: string | null | undefined;
+
+/** The macOS per-user temp dir (`getconf DARWIN_USER_TEMP_DIR`), or null. Cached. */
+function darwinUserTempDir(): string | null {
+  if (perUserTempDir !== undefined) return perUserTempDir;
+  perUserTempDir = null;
+  if (process.platform === "darwin") {
+    try {
+      const out = execFileSync("/usr/bin/getconf", ["DARWIN_USER_TEMP_DIR"], {
+        encoding: "utf8",
+        stdio: ["ignore", "pipe", "ignore"],
+      }).trim();
+      if (out !== "") perUserTempDir = out;
+    } catch {
+      // The /var/folders pattern in cleanupRefusal still covers it.
+    }
   }
+  return perUserTempDir;
+}
+
+/** Shared temp roots: other processes write there all the time. */
+export function defaultSharedTempRoots(): string[] {
+  const roots = ["/tmp", "/private/tmp", "/var/tmp", "/private/var/tmp", tmpdir()];
+  const perUser = darwinUserTempDir();
+  if (perUser !== null) roots.push(perUser);
+  return roots;
+}
+
+// Any user's macOS per-user temp dir, after realpath: /private/var/folders/xx/yyyy/T.
+const DARWIN_PER_USER_TEMP = /^\/private\/var\/folders\/[^/]+\/[^/]+\/T$/;
+
+/**
+ * Why new entries in `dir` must not be removed, or undefined if they may be.
+ * They must not be when `dir` is the run's base temp dir or a shared temp root
+ * (other processes write there too, so new entries may not be this file's), or
+ * when `dir` cannot be resolved. Every path is compared after `realpath`, so
+ * an alias (`/var/folders/...` and `/private/var/folders/...`, or a symlink)
+ * cannot slip past.
+ */
+export function cleanupRefusal(
+  dir: string,
+  runBase: string,
+  sharedRoots: readonly string[] = defaultSharedTempRoots(),
+): string | undefined {
+  let real: string;
+  try {
+    real = realpathSync(dir);
+  } catch (error) {
+    return `its real path cannot be resolved: ${String(error)}`;
+  }
+  try {
+    if (realpathSync(runBase) === real) {
+      return "the run's base temp dir, other processes write there too";
+    }
+  } catch (error) {
+    return `the run's base temp dir ${runBase} cannot be resolved: ${String(error)}`;
+  }
+  const shared = sharedRoots.some((s) => {
+    try {
+      return realpathSync(s) === real;
+    } catch {
+      return false;
+    }
+  });
+  if (shared || (process.platform === "darwin" && DARWIN_PER_USER_TEMP.test(real))) {
+    return "a shared temp dir, other processes write there too";
+  }
+  return undefined;
 }
 
 /**
@@ -520,6 +572,8 @@ export function openFileSandbox(
   const guardRoot = env[GUARD_ROOT_ENV];
   const parent = guardRoot ?? resolveBase(tmpdir());
   const dir = mkShortDir(parent, SANDBOX_PREFIX, SANDBOX_RANDOM_CHARS);
+  // The run's base temp dir: the guard root's parent, or the sandbox's parent without a guard.
+  const runBase = guardRoot !== undefined ? dirname(guardRoot) : parent;
   const previous = env.TMPDIR;
   env.TMPDIR = dir;
 
@@ -537,7 +591,9 @@ export function openFileSandbox(
     try {
       before = new Set(readdirSync(target));
     } catch {
-      // Missing or unreadable now: everything found there at close is new.
+      // Missing, unreadable, or not a directory now: nothing found there at
+      // close can be told apart from what was already there, so close reports
+      // it all and removes nothing.
     }
     excursions.set(target, { dir: target, before });
   };
@@ -588,7 +644,7 @@ export function openFileSandbox(
         );
       }
       for (const excursion of excursions.values()) {
-        const problem = await settleExcursion(excursion, rel);
+        const problem = await settleExcursion(excursion, rel, runBase);
         if (problem !== undefined) problems.push(problem);
       }
       try {
@@ -618,24 +674,36 @@ export function openFileSandbox(
 
 /**
  * Compare a directory `TMPDIR` pointed at during a file with its listing at
- * that time. New entries are a leak: removed (unless it is a shared temp root)
- * and described. Returns undefined when nothing is new.
+ * that time. New entries are a leak, described, and removed only when that
+ * time's listing succeeded and the dir is neither the run's base temp dir nor
+ * a shared temp root (see `cleanupRefusal`). Returns undefined when nothing is
+ * new.
  */
-async function settleExcursion(excursion: Excursion, rel: string): Promise<string | undefined> {
+async function settleExcursion(
+  excursion: Excursion,
+  rel: string,
+  runBase: string,
+): Promise<string | undefined> {
   let now: string[];
   try {
     now = readdirSync(excursion.dir);
-  } catch {
-    if (excursion.before === null) return undefined;
+  } catch (error) {
+    // Missing (or not a directory) then and now: nothing can be in it.
+    const code = (error as NodeJS.ErrnoException).code;
+    if (excursion.before === null && (code === "ENOENT" || code === "ENOTDIR")) return undefined;
     return (
       `tmp-leak-guard: ${rel} pointed TMPDIR at ${excursion.dir}, ` +
       "which can no longer be read; refusing to report no leaks there"
     );
   }
-  const added = now.filter((name) => !excursion.before?.has(name)).sort();
+  const before = excursion.before;
+  const added = now.filter((name) => before === null || !before.has(name)).sort();
   if (added.length === 0) return undefined;
-  const shared = isSharedTempRoot(excursion.dir);
-  if (!shared) {
+  const refusal =
+    before === null
+      ? "it could not be listed when TMPDIR first pointed there, so these may not be new"
+      : cleanupRefusal(excursion.dir, runBase);
+  if (refusal === undefined) {
     for (const name of added) {
       const path = join(excursion.dir, name);
       try {
@@ -650,7 +718,7 @@ async function settleExcursion(excursion: Excursion, rel: string): Promise<strin
   return (
     `tmp-leak-guard: ${rel} pointed TMPDIR at ${excursion.dir} outside its sandbox and left ` +
     `${added.length} entr${added.length === 1 ? "y" : "ies"} there: [${shown}] ` +
-    (shared ? "(not removed: a shared temp dir, other processes write there too)" : "(removed)")
+    (refusal !== undefined ? `(not removed: ${refusal})` : "(removed)")
   );
 }
 

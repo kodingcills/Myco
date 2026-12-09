@@ -26,6 +26,8 @@ import {
 } from "./helpers/tmp.ts";
 import {
   ALLOWED_LEAKS,
+  cleanupRefusal,
+  defaultSharedTempRoots,
   GUARD_PREFIX,
   GUARD_ROOT_ENV,
   GUARD_SENTINEL,
@@ -333,6 +335,227 @@ describe("openFileSandbox", () => {
       rmSync(mine, { recursive: true, force: true });
       expect(() => guard.finish()).toThrow(/shared temp dir/);
     }
+  });
+
+  // #1212 round 3, B1: the cleanup after a TMPDIR change must never delete
+  // entries the test did not make. `base` is a stand-in for the run's base
+  // temp dir (the guard root's parent); no test here touches the real
+  // per-user temp dir or /tmp contents.
+  describe("cleanup never deletes outside its own dirs", () => {
+    // Another process writing into a dir: a real child process, outside the test's code path.
+    function otherProcessWrites(path: string) {
+      const res = spawnSync(
+        process.execPath,
+        ["-e", "require('node:fs').writeFileSync(process.argv[1], 'x')", path],
+        { encoding: "utf8" },
+      );
+      expect(res.status, res.stderr).toBe(0);
+    }
+
+    test("base dir: another process's file in the run's base temp dir is reported, kept, and fails the run", async () => {
+      const env: NodeJS.ProcessEnv = {};
+      const guard = startLeakGuard({ env, base });
+      const host = { env: { ...env } };
+      const sandbox = openFileSandbox(host.env, host);
+      writeFileSync(join(base, "pre-existing.txt"), "x");
+      const previous = host.env.TMPDIR;
+      host.env.TMPDIR = base;
+      const foreign = join(base, "foreign-file.txt");
+      otherProcessWrites(foreign);
+      host.env.TMPDIR = previous;
+      await expect(sandbox.close("test/base.test.ts")).rejects.toThrow(
+        /pointed TMPDIR at .* outside its sandbox and left 1 entry there: \[foreign-file\.txt\] \(not removed: the run's base temp dir/,
+      );
+      expect(existsSync(foreign)).toBe(true);
+      expect(existsSync(join(base, "pre-existing.txt"))).toBe(true);
+      expect(() => guard.finish()).toThrow(/run's base temp dir/);
+      expect(existsSync(foreign)).toBe(true);
+    });
+
+    test("base dir through an alias: a symlink to the run's base is compared after realpath", async () => {
+      const env: NodeJS.ProcessEnv = {};
+      const guard = startLeakGuard({ env, base });
+      const host = { env: { ...env } };
+      const sandbox = openFileSandbox(host.env, host);
+      const alias = join(base, "alias-of-base");
+      symlinkSync(base, alias);
+      const previous = host.env.TMPDIR;
+      host.env.TMPDIR = alias;
+      const foreign = join(base, "foreign-via-alias.txt");
+      otherProcessWrites(foreign);
+      host.env.TMPDIR = previous;
+      await expect(sandbox.close("test/alias.test.ts")).rejects.toThrow(
+        /left 1 entry there: \[foreign-via-alias\.txt\] \(not removed: the run's base temp dir/,
+      );
+      expect(existsSync(foreign)).toBe(true);
+      expect(() => guard.finish()).toThrow(/run's base temp dir/);
+    });
+
+    test.skipIf(process.getuid?.() === 0)(
+      "failed pre-listing: a dir unreadable when TMPDIR pointed there keeps every pre-existing file, reports, and fails the run",
+      async () => {
+        const env: NodeJS.ProcessEnv = {};
+        const guard = startLeakGuard({ env, base });
+        const host = { env: { ...env } };
+        const sandbox = openFileSandbox(host.env, host);
+        const outer = join(base, "locked");
+        mkdirSync(outer);
+        writeFileSync(join(outer, "keep.txt"), "x");
+        mkdirSync(join(outer, "keep-dir"));
+        writeFileSync(join(outer, "keep-dir", "inner.txt"), "x");
+        const previous = host.env.TMPDIR;
+        chmodSync(outer, 0o000);
+        host.env.TMPDIR = outer;
+        chmodSync(outer, 0o700);
+        writeFileSync(join(outer, "new-leak.txt"), "x");
+        host.env.TMPDIR = previous;
+        await expect(sandbox.close("test/locked.test.ts")).rejects.toThrow(
+          /left 3 entries there: \[keep-dir, keep\.txt, new-leak\.txt\] \(not removed: it could not be listed when TMPDIR first pointed there/,
+        );
+        expect(readdirSync(outer).sort()).toEqual(["keep-dir", "keep.txt", "new-leak.txt"]);
+        expect(existsSync(join(outer, "keep-dir", "inner.txt"))).toBe(true);
+        expect(() => guard.finish()).toThrow(/could not be listed/);
+        expect(readdirSync(outer).sort()).toEqual(["keep-dir", "keep.txt", "new-leak.txt"]);
+      },
+    );
+
+    test.skipIf(process.getuid?.() === 0)(
+      "failed pre-listing: a dir unreadable then and at close fails the run, deleting nothing",
+      async () => {
+        const env: NodeJS.ProcessEnv = {};
+        const guard = startLeakGuard({ env, base });
+        const host = { env: { ...env } };
+        const sandbox = openFileSandbox(host.env, host);
+        const outer = join(base, "locked-throughout");
+        mkdirSync(outer);
+        writeFileSync(join(outer, "keep.txt"), "x");
+        const previous = host.env.TMPDIR;
+        chmodSync(outer, 0o000);
+        try {
+          host.env.TMPDIR = outer;
+          host.env.TMPDIR = previous;
+          await expect(sandbox.close("test/locked.test.ts")).rejects.toThrow(
+            /which can no longer be read; refusing to report no leaks there/,
+          );
+        } finally {
+          chmodSync(outer, 0o700);
+        }
+        expect(readdirSync(outer)).toEqual(["keep.txt"]);
+        expect(() => guard.finish()).toThrow(/can no longer be read/);
+      },
+    );
+
+    test("failed pre-listing: a dir missing when TMPDIR pointed there is reported, not removed", async () => {
+      const env: NodeJS.ProcessEnv = {};
+      const guard = startLeakGuard({ env, base });
+      const host = { env: { ...env } };
+      const sandbox = openFileSandbox(host.env, host);
+      const outer = join(base, "not-yet");
+      const previous = host.env.TMPDIR;
+      host.env.TMPDIR = outer;
+      mkdirSync(outer);
+      writeFileSync(join(outer, "made-later.txt"), "x");
+      host.env.TMPDIR = previous;
+      await expect(sandbox.close("test/missing.test.ts")).rejects.toThrow(
+        /left 1 entry there: \[made-later\.txt\] \(not removed: it could not be listed/,
+      );
+      expect(existsSync(join(outer, "made-later.txt"))).toBe(true);
+      expect(() => guard.finish()).toThrow(/could not be listed/);
+    });
+
+    test("failed pre-listing: a dir still missing at close is no leak", async () => {
+      const env: NodeJS.ProcessEnv = {};
+      const guard = startLeakGuard({ env, base });
+      const host = { env: { ...env } };
+      const sandbox = openFileSandbox(host.env, host);
+      const previous = host.env.TMPDIR;
+      host.env.TMPDIR = join(base, "never-made");
+      host.env.TMPDIR = previous;
+      expect(await sandbox.close("test/missing.test.ts")).toBe(0);
+      expect(guard.finish().leaked).toEqual([]);
+    });
+
+    test("failed pre-listing: a regular file then, a dir with entries at close, is reported, not removed", async () => {
+      const env: NodeJS.ProcessEnv = {};
+      const guard = startLeakGuard({ env, base });
+      const host = { env: { ...env } };
+      const sandbox = openFileSandbox(host.env, host);
+      const outer = join(base, "was-a-file");
+      writeFileSync(outer, "x");
+      const previous = host.env.TMPDIR;
+      host.env.TMPDIR = outer;
+      unlinkSync(outer);
+      mkdirSync(outer);
+      writeFileSync(join(outer, "inside.txt"), "x");
+      host.env.TMPDIR = previous;
+      await expect(sandbox.close("test/not-a-dir.test.ts")).rejects.toThrow(
+        /left 1 entry there: \[inside\.txt\] \(not removed: it could not be listed/,
+      );
+      expect(existsSync(join(outer, "inside.txt"))).toBe(true);
+      expect(() => guard.finish()).toThrow(/could not be listed/);
+    });
+
+    test("control: a private dir listed successfully still has its new entries removed, and the run fails", async () => {
+      const env: NodeJS.ProcessEnv = {};
+      const guard = startLeakGuard({ env, base });
+      const host = { env: { ...env } };
+      const sandbox = openFileSandbox(host.env, host);
+      const outer = join(base, "private-outer");
+      mkdirSync(outer);
+      writeFileSync(join(outer, "already-there.txt"), "x");
+      const link = join(base, "private-outer-link");
+      symlinkSync(outer, link);
+      const previous = host.env.TMPDIR;
+      host.env.TMPDIR = link;
+      mkdirSync(join(outer, "myco-private-leak"));
+      host.env.TMPDIR = previous;
+      await expect(sandbox.close("test/control.test.ts")).rejects.toThrow(
+        /left 1 entry there: \[myco-private-leak\] \(removed\)/,
+      );
+      expect(readdirSync(outer)).toEqual(["already-there.txt"]);
+      expect(() => guard.finish()).toThrow(/outside its sandbox/);
+    });
+
+    test("cleanupRefusal: base, shared, aliases and unresolvable dirs are refused; a private dir is not", () => {
+      const runBase = join(base, "run-base");
+      const shared = join(base, "shared-root");
+      const priv = join(base, "private");
+      for (const d of [runBase, shared, priv]) mkdirSync(d);
+      symlinkSync(shared, join(base, "shared-link"));
+      const roots = [shared];
+      expect(cleanupRefusal(runBase, runBase, roots)).toMatch(/run's base temp dir/);
+      expect(cleanupRefusal(shared, runBase, roots)).toMatch(/shared temp dir/);
+      expect(cleanupRefusal(join(base, "shared-link"), runBase, roots)).toMatch(/shared temp dir/);
+      expect(cleanupRefusal(join(base, "gone"), runBase, roots)).toMatch(/cannot be resolved/);
+      expect(cleanupRefusal(priv, join(base, "gone"), roots)).toMatch(/cannot be resolved/);
+      expect(cleanupRefusal(priv, runBase, roots)).toBeUndefined();
+      // macOS: /var and /tmp are symlinks into /private, so both spellings must match.
+      const real = realpathSync(runBase);
+      if (real.startsWith("/private/")) {
+        const short = real.slice("/private".length);
+        expect(cleanupRefusal(short, real, roots)).toMatch(/run's base temp dir/);
+        expect(cleanupRefusal(real, short, roots)).toMatch(/run's base temp dir/);
+      }
+    });
+
+    test("shared roots include /tmp, /var/tmp and, on macOS, the per-user temp dir (read-only check)", () => {
+      const roots = defaultSharedTempRoots();
+      expect(roots).toEqual(expect.arrayContaining(["/tmp", "/private/tmp", "/var/tmp"]));
+      const priv = join(base, "private");
+      mkdirSync(priv);
+      for (const root of ["/tmp", "/private/tmp", "/var/tmp"]) {
+        expect(cleanupRefusal(root, priv)).toMatch(/shared temp dir/);
+      }
+      if (process.platform === "darwin") {
+        const res = spawnSync("/usr/bin/getconf", ["DARWIN_USER_TEMP_DIR"], { encoding: "utf8" });
+        const perUser = res.stdout.trim();
+        expect(perUser).not.toBe("");
+        expect(roots).toContain(perUser);
+        // Both spellings, /var/folders/... and /private/var/folders/...
+        expect(cleanupRefusal(perUser, priv, [])).toMatch(/shared temp dir/);
+        expect(cleanupRefusal(realpathSync(perUser), priv, [])).toMatch(/shared temp dir/);
+      }
+    });
   });
 
   test("a sandbox whose file never closed it fails the run and names its contents", () => {
