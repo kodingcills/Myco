@@ -51,6 +51,7 @@ import {
   L_TASK_SPEC,
   lTaskRegistry,
 } from "../../src/parallel/throughput.ts";
+import { removeTempDir, socketTempDir } from "../helpers/tmp.ts";
 import { type FakeBackend, fakeBackend, STRONG } from "./fake-backend.ts";
 
 let base: string;
@@ -588,7 +589,8 @@ describe.skipIf(process.platform === "win32")(
     ] as const)(
       "capture refuses a %s with code %s, at once",
       (kind, code) => {
-        const ws = join(base, `ws-${kind}`);
+        // A socket needs a short path whatever TMPDIR is (macOS caps it at 104 bytes; #1202).
+        const ws = kind === "socket" ? join(socketTempDir("mps-"), "ws") : join(base, `ws-${kind}`);
         mkdirSync(ws);
         const path = join(ws, "sheet.csv");
         if (kind === "fifo") spawnSync("mkfifo", [path]);
@@ -622,12 +624,12 @@ describe.skipIf(process.platform === "win32")(
       "pool: an agent that plants a %s as its state file gets capture-refused, and the pool returns",
       (kind) => {
         // A short root: macOS caps a unix socket path at 104 bytes, and its tmpdir is long.
-        const short = mkdtempSync(join(process.platform === "darwin" ? "/tmp" : tmpdir(), "mps-"));
+        const short = socketTempDir("mps-");
         let out: ReturnType<typeof child>;
         try {
           out = child(["pool", join(short, "r"), kind]);
         } finally {
-          rmSync(short, { recursive: true, force: true });
+          removeTempDir(short);
         }
         expect(out.disqualifiers).toEqual(["capture-refused"]);
         expect(out.counted).toBe(false);
@@ -712,9 +714,11 @@ interface EvidenceOutcome {
 }
 
 function evidenceChild(site: string, kind: string): EvidenceOutcome {
-  const short = mkdtempSync(join(tmpdir(), "mpe-"));
+  const short = socketTempDir("mpe-");
   try {
-    const r = spawnSync(TSX, [CHILD, "evidence", join(short, "r"), site, kind], {
+    // One level down: the dirlink case plants its decoy two levels above the run root, which
+    // must still be inside `short` so it is removed with it (#1202).
+    const r = spawnSync(TSX, [CHILD, "evidence", join(short, "e", "r"), site, kind], {
       encoding: "utf8",
       timeout: HARD_LIMIT_MS,
       killSignal: "SIGKILL",
@@ -725,7 +729,7 @@ function evidenceChild(site: string, kind: string): EvidenceOutcome {
       );
     return JSON.parse(r.stdout.trim().split("\n").pop() ?? "{}") as EvidenceOutcome;
   } finally {
-    rmSync(short, { recursive: true, force: true });
+    removeTempDir(short);
   }
 }
 

@@ -10,7 +10,7 @@
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { pythonUnoAvailable } from "../../src/linux/actuator.ts";
 import { sofficeVersion } from "../../src/linux/soffice.ts";
 import { compileRecording } from "../../src/recording/compile.ts";
@@ -25,7 +25,12 @@ const optedIn = required || process.env.MYCO_LINUX_PATH === "1";
 const available = optedIn && sofficeVersion() !== null && pythonUnoAvailable();
 const TIMEOUT = 180_000;
 
-const work = mkdtempSync(join(tmpdir(), "myco-track-r-calc-"));
+// Made in beforeAll, not at module scope: when every test skips, vitest runs
+// no hooks, and a module-scope dir was never removed (#1202).
+let work = "";
+beforeAll(() => {
+  work = mkdtempSync(join(tmpdir(), "myco-track-r-calc-"));
+});
 afterAll(() => rmSync(work, { recursive: true, force: true }));
 
 describe("track R with real Calc (opt-in)", () => {

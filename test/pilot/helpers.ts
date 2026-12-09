@@ -2,8 +2,7 @@
  * Shared fixtures for the pilot tests: the published fc-v1 task set, the reviewed config,
  * a private temp run directory and a dry run on a virtual clock. No model, no `claude`, no VM.
  */
-import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { readFileSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { PILOT_MODEL } from "../../src/pilot/claude-cli.ts";
 import { DEFAULT_PACING, type PacingConfig, pilotConfig } from "../../src/pilot/config.ts";
@@ -16,6 +15,7 @@ import {
 } from "../../src/pilot/hcu-actuator.ts";
 import { publishedTasks } from "../../src/pilot/reviewed.ts";
 import { type PilotDriver, runPilot } from "../../src/pilot/runner.ts";
+import { tempDir } from "../helpers/tmp.ts";
 
 export const ROOT = resolve(import.meta.dirname, "..", "..");
 
@@ -577,7 +577,8 @@ export const NBSP = String.fromCharCode(0x00a0);
 /** `phrase` with every ASCII space replaced by `space`. */
 export const spaced = (phrase: string, space: string) => phrase.replaceAll(" ", space);
 
-export const tmp = (prefix = "myco-pilot-") => mkdtempSync(join(tmpdir(), prefix));
+/** A scratch dir removed after the test file (#1202; test/helpers/tmp.ts). */
+export const tmp = (prefix = "myco-pilot-") => tempDir(prefix);
 
 export function config(pacing: Partial<PacingConfig> = {}) {
   return pilotConfig(PUBLISHED, { ...DEFAULT_PACING, ...pacing });

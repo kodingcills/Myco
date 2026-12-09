@@ -10,8 +10,7 @@
  */
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { describe, expect, it } from "vitest";
 import { benchmarkArmRowSchema } from "../../../schemas/benchmark-ledger.ts";
@@ -52,6 +51,7 @@ import {
 import { LOAD_GATE as M2_LOAD_GATE } from "../../../src/m2/evidence.ts";
 import { DEFAULT_PACING } from "../../../src/pilot/config.ts";
 import { groundTruth } from "../../../src/tasks/intent.ts";
+import { tempDir } from "../../helpers/tmp.ts";
 import { fakeCalc } from "../hcu-shell/fake-calc.ts";
 import { honest, type ScriptedPlanner } from "../hcu-shell/planners.ts";
 import { useClaudeTrap, useFetchTrap } from "./helpers.ts";
@@ -62,7 +62,7 @@ useFetchTrap();
 const ROOT = resolve(".");
 const TASKS = demoTasks(loadFcV1(ROOT));
 const PLAN = hcuRunPlan(TASKS, { hcuGuestCommand: "hcu mcp", guestShellSha256: "0".repeat(64) });
-const tmp = () => mkdtempSync(join(tmpdir(), "hcu-run-"));
+const tmp = () => tempDir("hcu-run-");
 const sha = (b: Uint8Array | string) => createHash("sha256").update(b).digest("hex");
 
 interface Fake {
