@@ -862,7 +862,10 @@ describe("#825: a failed PAUSE write never lets a further attempt start", () => 
   const errno = (code: string, what: string, path: string) =>
     Object.assign(new Error(`${code}: ${what}, open '${path}'`), { code });
   const eacces = (path: string) => errno("EACCES", "permission denied", path);
-  /** A genuine ENOENT from the real `wx` writer: the PAUSE file's directory is gone. */
+  /**
+   * A genuine ENOENT from a `wx` `writeFileSync` (the PAUSE file's directory is gone), made here
+   * and thrown through the `writePause` seam. The product's default writer is not called (#843 N3).
+   */
   const realEnoent = (path: string): unknown => {
     try {
       writeFileSync(join(path, "gone", PAUSE_FILE), "", { flag: "wx" });
@@ -874,7 +877,8 @@ describe("#825: a failed PAUSE write never lets a further attempt start", () => 
   /**
    * D1 (round 1): the latch holds for ANY failed write but EEXIST, not just EACCES. A full disk
    * and a read-only remount are the likelier causes in a real run; a writer error may carry no
-   * code at all (reported as UNKNOWN). Each one, before and after the deadline, must latch.
+   * code at all (reported as UNKNOWN). Each one, before and after the deadline, must latch: the
+   * real-runner tests below run each of them on both sides of the deadline (#843 N2).
    */
   const OTHER_WRITE_FAILURES: readonly {
     readonly name: string;
@@ -896,7 +900,7 @@ describe("#825: a failed PAUSE write never lets a further attempt start", () => 
       code: "UNKNOWN",
       error: (p) => new Error(`the write failed: ${p}`),
     },
-    { name: "a genuine ENOENT from the real writer", code: "ENOENT", error: realEnoent },
+    { name: "a genuine ENOENT from a wx write", code: "ENOENT", error: realEnoent },
   ];
   /** What `fn` threw (it must throw). */
   const thrownBy = (fn: () => unknown): unknown => {
@@ -935,7 +939,10 @@ describe("#825: a failed PAUSE write never lets a further attempt start", () => 
 
   /**
    * One `runStage0` invocation; `fail` picks the PAUSE paths whose write fails, with `error`'s
-   * error (EACCES by default).
+   * error (EACCES by default). Every write goes through the `writePause` seam (#843 N3): a path
+   * that does not fail gets a `wx` `writeFileSync` like the product's default writer, but the
+   * default writer itself is never called here. Only the latch unit tests that pass no
+   * `writePause` (the two N1 ones) go through it.
    */
   async function pauseFailRun(o: {
     afterDeadline: boolean;
@@ -1121,6 +1128,36 @@ describe("#825: a failed PAUSE write never lets a further attempt start", () => 
       });
     }, 120_000);
 
+  // #843 N2: the same failures before the deadline. The write error is not a HarnessFault, so the
+  // runner stops at once: one attempt touches the VM, its start line is left open (a resume
+  // closes it as a crash), no second `transport()` call, exit 5.
+  for (const w of OTHER_WRITE_FAILURES)
+    it(`before the deadline, ${w.name} on PAUSE: the write error stops the runner at once, one attempt touches the VM, exit 5`, async () => {
+      const run = await pauseFailRun({ afterDeadline: false, fail: "all", error: w.error });
+      const { r, vm, lines, writes, transports, ledger, stagePause, rootPause } = run;
+      expect(r.exitCode).toBe(EXIT.subscriptionStop);
+      expect(r.result).toBeNull();
+      expect(r.transportStop).toMatch(/^ab-s0-(on|off)-.*-a1$/);
+      const key = r.transportStop as string;
+      expect(vm.built).toBe(1);
+      expect(vm.events).toEqual(["reset", "deploy"]);
+      expect(transports).toEqual([key]);
+      expect(ledger).toEqual([["start", key]]);
+      expect(writes).toEqual([stagePause, rootPause]);
+      expect(existsSync(stagePause)).toBe(false);
+      expect(existsSync(rootPause)).toBe(false);
+      const stopLine = new RegExp(
+        `^STOP transport-error: ${key}; could NOT write .*stage0/PAUSE \\(${w.code}\\); exit 5$`,
+      );
+      expect(lines.at(-1)).toMatch(stopLine);
+      expect(heartbeat(run.out)).toMatchObject({
+        exitCode: EXIT.subscriptionStop,
+        runnerExitCode: null,
+        transportStop: key,
+      });
+      expect(heartbeat(run.out).lastLog).toMatch(stopLine);
+    }, 120_000);
+
   it("control, after the deadline with a writable PAUSE: one attempt, a transport-error fault, PAUSE written, exit 5", async () => {
     const run = await pauseFailRun({ afterDeadline: true, fail: "none" });
     const { r, vm, lines, writes, transports, ledger, stagePause, rootPause } = run;
@@ -1258,7 +1295,7 @@ describe("#825: a failed PAUSE write never lets a further attempt start", () => 
   // N1 (round 1): `wx` fails with EEXIST on a dangling or looping symlink named PAUSE, but the
   // runner and the gate (existsSync) see no PAUSE file there, so it holds nothing. Such an
   // EEXIST is a failed write: the root hold is written and the failure is latched.
-  it("N1, after the deadline, a dangling symlink at the stage PAUSE (real writer): the root PAUSE holds, nothing further starts", async () => {
+  it("N1, after the deadline, a dangling symlink at the stage PAUSE (a wx write through the writePause seam): the root PAUSE holds, nothing further starts", async () => {
     const run = await pauseFailRun({
       afterDeadline: true,
       fail: "none",
@@ -1286,7 +1323,7 @@ describe("#825: a failed PAUSE write never lets a further attempt start", () => 
     expect(heartbeat(run.out)).toMatchObject({ exitCode: 5, runnerExitCode: EXIT.paused });
   }, 120_000);
 
-  it("N1, the latch alone: a looping symlink at PAUSE and a dangling one at the hold (real writer) latch, never hold", async () => {
+  it("N1, the latch alone: a looping symlink at PAUSE and a dangling one at the hold (the product's default writer) latch, never hold", async () => {
     let built = 0;
     const inner: PilotDriver = {
       simulated: true,
@@ -1332,6 +1369,62 @@ describe("#825: a failed PAUSE write never lets a further attempt start", () => 
     expect(built).toBe(1);
     expect(existsSync(pause)).toBe(false);
     expect(existsSync(hold)).toBe(false);
+  });
+
+  // #843 N1 (mutant W10): the failure is latched even when the root hold WAS written. The
+  // product's default writer (no `writePause`): the stage PAUSE's directory is missing (ENOENT),
+  // the hold's is writable. On the real runner the root PAUSE would stop the run anyway; the latch
+  // must not depend on that.
+  it("N1, the latch with a written hold (the product's default writer): the hold is written, and every later transport() still throws the write error", async () => {
+    let built = 0;
+    const inner: PilotDriver = {
+      simulated: true,
+      transport: () => {
+        built++;
+        return {
+          runAgent: async () => {
+            throw new HarnessFault("transport-error", "deploy failed");
+          },
+          captureAfterStop: async () => ({}),
+          report: () => ({ claim: "no-claim", usage: null }),
+        };
+      },
+    };
+    const dir = tmp();
+    const pause = join(dir, "missing", PAUSE_FILE);
+    const hold = join(dir, "ROOT-PAUSE");
+    const stops: [string, string | null, string | null][] = [];
+    const wrapped = pauseOnTransportError(inner, pause, (k, e, h) => stops.push([k, e, h]), {
+      holdPath: hold,
+    });
+    const ctx = (k: string) => ({
+      task: PUBLISHED[0] as never,
+      runId: k,
+      trialKey: k,
+      trialDir: tmp(),
+      signal: new AbortController().signal,
+    });
+    const err = await wrapped
+      .transport(ctx("k-a1"))
+      .runAgent({} as never, null)
+      .then(
+        () => null,
+        (e: unknown) => e,
+      );
+    expect(err).not.toBeInstanceOf(HarnessFault);
+    expect((err as NodeJS.ErrnoException).code).toBe("ENOENT");
+    // The hold was written, and the stop names it.
+    expect(stops).toEqual([["k-a1", "ENOENT", hold]]);
+    expect(readFileSync(hold, "utf8")).toMatch(
+      /^PAUSE: Stage 0 stopped on a transport-error harness fault \(k-a1\), and the stage's PAUSE file .* could NOT be written \(ENOENT\)/,
+    );
+    expect(existsSync(pause)).toBe(false);
+    // Latched all the same: every later transport() throws that same error, before the inner
+    // driver is asked for anything.
+    for (const k of ["k-a2", "k-a3", "other-a1"])
+      expect(thrownBy(() => wrapped.transport(ctx(k)))).toBe(err);
+    expect(built).toBe(1);
+    expect(stops).toHaveLength(1);
   });
 });
 

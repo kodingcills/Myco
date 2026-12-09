@@ -11,7 +11,15 @@
  */
 import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { describe, expect, it } from "vitest";
@@ -24,7 +32,13 @@ import {
   type ParitySample,
   paritySampleProblems,
 } from "../../src/benchmark/upstream/parity.ts";
-import { MYCO_FLEET, OSWORLD_HARNESS, OSWORLD_PIN } from "../../src/benchmark/upstream/pins.ts";
+import {
+  MYCO_FLEET,
+  OSWORLD_DONE_HOOK_SHA256,
+  OSWORLD_HARNESS,
+  OSWORLD_PIN,
+  OSWORLD_ROUTE_MODULES,
+} from "../../src/benchmark/upstream/pins.ts";
 import {
   type OsworldPlumbingResult,
   osworldPlumbingRow,
@@ -33,8 +47,10 @@ import {
   ACTION_LAYER_SUMMARY,
   analyzePublicR1,
   canonicalJson,
+  countDriverRefusals,
   isSetupInvalidRow,
   LEAD_RULINGS_954,
+  loadDriverProgressLogs,
   PARITY_REFERENCE_HYPERVISOR,
   PARITY_REFERENCE_HYPERVISOR_V4,
   PARITY_SAMPLE_PATH,
@@ -43,29 +59,45 @@ import {
   type PublicR1Prereg,
   type PublicR1Row,
   paritySamplePathFor,
+  parseProgressLogRefusals,
   preregProblems,
   preregSha256,
   R1_ARMS,
   R1_BUDGET_CAP,
   R1_CURRENT_PREREG,
+  R1_DRIVER_EXIT_30_CODE,
+  R1_DRIVER_EXIT_33_CODE,
   R1_FINAL_BUDGET,
   R1_FLEET_IMAGE_DIGEST,
+  R1_GATE_DECISION_RULE,
   R1_MODEL,
+  R1_PROFILE_FAMILY_TASKS,
+  R1_RUNNER_HOST_RULE,
+  R1_RUNNER_IMAGE_DIGEST_PLACEHOLDER,
+  R1_RUNNER_SECURITY_OPTIONS,
+  R1_SEED_SEAL_FAULT,
+  readDriverRefusals,
   SELF_CHECK_ARM_NOTES,
   SELF_CHECK_DUMP_LIMITS_NOTE,
   SELF_CHECK_ISOLATED_PROBE,
   SELF_CHECK_REVERIFY_NOTE,
   SETUP_INVALID_PROTOCOL_FAILURE,
   SETUP_INVALID_THRESHOLD,
+  summarizeArmBSplit,
   summarizeArms,
   WAA_PHASE2_ENTRY,
 } from "../../src/benchmark/upstream/prereg.ts";
 import {
   gradeR1Example,
+  gradeR1Run,
   type HarnessStamp,
   harnessStampProblems,
   OSWORLD_EVALUATE_GRADER,
   R1_RECORDING_UPDATE,
+  RUN_STAMP_RUNNER_IMAGE_NOT_REGISTERED,
+  runnerHostProblems,
+  runnerImageProblems,
+  runnerLaunchProblems,
   runStampProblems,
 } from "../../src/benchmark/upstream/r1-grade.ts";
 import { PILOT_MODEL } from "../../src/pilot/claude-cli.ts";
@@ -139,6 +171,23 @@ function parityRecords(
 }
 /** The current pre-registration (v5: the reference runs in plain QEMU; the second parity sample). */
 const CURRENT = JSON.parse(readFileSync(join(ROOT, R1_CURRENT_PREREG), "utf8")) as Prereg;
+/** A runner image digest in place of v7's placeholder, as the coordinator fills it (#1186). */
+const FILLED_RUNNER_DIGEST = `sha256:${"e".repeat(64)}`;
+/**
+ * #1198 final data commit: v7's registered runner image digest, the image
+ * 127.0.0.1:55097/myco-r1-runner@<this> that the coordinator built from commit d885cdc7
+ * (git archive d885cdc7 | docker build -f src/benchmark/upstream/runner/Dockerfile -).
+ */
+const R1_FILLED_RUNNER_IMAGE_DIGEST =
+  "sha256:7d3287254ad3f9c8a2bfa3f553c4092163e5a969ec26d94ab021d69a758e0249";
+/** The commit the registered runner image was built from. */
+const R1_RUNNER_IMAGE_BUILD_COMMIT = "d885cdc7f915911e24ed4261812a00553624c749";
+/** A copy of `p` whose `harness.runner.runnerImageDigest` (v7 on) is `digest`. */
+function withRunnerDigest<T>(p: T, digest: unknown = FILLED_RUNNER_DIGEST): T {
+  const copy = JSON.parse(JSON.stringify(p)) as { harness?: { runner?: Obj } };
+  if (copy.harness?.runner) copy.harness.runner.runnerImageDigest = digest;
+  return copy as T;
+}
 /** The parity sample the current pre-registration pins (v5: r1-parity-sample-v2.json). */
 const CURRENT_SAMPLE = JSON.parse(
   readFileSync(join(ROOT, (CURRENT.parity as { sample: string }).sample), "utf8"),
@@ -828,7 +877,7 @@ describe("the public-R1 analysis refuses 'shown' while anything is pending", () 
 
   it("#1164 B1-a: on v4 the gate refuses a parity assessment made under any mode but plain QEMU; a QEMU assessment passes", () => {
     // v4 frozen as the lead would freeze it, with the image digest filled.
-    const v4 = JSON.parse(JSON.stringify(CURRENT)) as Prereg;
+    const v4 = withRunnerDigest(CURRENT) as Prereg;
     at(v4 as Obj, "harness", "provider").imageDigest = REGISTERED_DIGEST;
     const frozen = { ...v4, status: "frozen", leadRulingPending: [] } as Prereg;
     const gate = (parity: ParityAssessment | null) =>
@@ -881,7 +930,7 @@ describe("the public-R1 analysis refuses 'shown' while anything is pending", () 
   });
 
   it("#1164 B1-c: a record whose env is not a string is refused (PARITY_RECORD_ENV_INVALID) and never counted; on v4 the gate does not show such an assessment; the honest string form passes", () => {
-    const v4 = JSON.parse(JSON.stringify(CURRENT)) as Prereg;
+    const v4 = withRunnerDigest(CURRENT) as Prereg;
     at(v4 as Obj, "harness", "provider").imageDigest = REGISTERED_DIGEST;
     const frozen = { ...v4, status: "frozen", leadRulingPending: [] } as Prereg;
     const gate = (parity: ParityAssessment) =>
@@ -965,7 +1014,7 @@ describe("the public-R1 analysis refuses 'shown' while anything is pending", () 
   });
 
   it("#1167 round 3: one plain-data copy at assessParity's entry refuses a getter or Proxy in any input (a record, its stamp and stamp.fleetFiles, its hypervisor, the records list, the sample's task list, the pre-registration's hypervisor) and the gate never shows them", () => {
-    const v4 = JSON.parse(JSON.stringify(CURRENT)) as Prereg;
+    const v4 = withRunnerDigest(CURRENT) as Prereg;
     at(v4 as Obj, "harness", "provider").imageDigest = REGISTERED_DIGEST;
     const frozen = { ...v4, status: "frozen", leadRulingPending: [] } as Prereg;
     const gate = (parity: ParityAssessment) =>
@@ -1207,7 +1256,7 @@ describe("the public-R1 analysis refuses 'shown' while anything is pending", () 
         honest().map((r, i) => (i === lastIdx ? (change(r) as ParityRecord) : r)),
         CURRENT,
       );
-    const v4 = JSON.parse(JSON.stringify(CURRENT)) as Obj;
+    const v4 = withRunnerDigest(CURRENT) as Obj;
     const ok = assessParity(SAMPLE, SUBSET, honest(), CURRENT);
     const inputs: [string, () => unknown][] = [];
     for (const [name, wrap] of [
@@ -1521,6 +1570,9 @@ describe("the public-R1 analysis refuses 'shown' while anything is pending", () 
       falseDone: 10,
       falseAccepts: 0,
       caught: 10,
+      // The first record registers no arm (b) split (v7 does, #1188).
+      armBSplit: null,
+      driverRefusals: { total: 0, byCode: {}, refusals: [] },
       perArm: {
         "no-gate": { trials: n, steps: null, ...NO_SETUP_INVALID, notes: [] },
         "gate-before-done": { trials: n, steps: null, ...NO_SETUP_INVALID, notes: [] },
@@ -2599,8 +2651,8 @@ describe("r1-public-prereg-v6.json (lead rulings 2026-12-07 15:2xZ, 17:0xZ, 17:1
   const withHarness = (p: Prereg, over: Obj) =>
     ({ ...p, harness: { ...(p.harness as Obj), ...over } }) as Prereg;
 
-  it("v6 is current; v5 stays byte-identical to main (it has parity data under it, attempt 5)", () => {
-    expect(R1_CURRENT_PREREG).toBe(v6Path);
+  it("v6 was current until v7 (#1186); v5 stays byte-identical to main (it has parity data under it, attempt 5)", () => {
+    expect(R1_CURRENT_PREREG).not.toBe(v6Path);
     expect(bytesSha(v5Path)).toBe(
       "9438fe4a0dfc2fbe187ffef25dc854421eeb03fe67875fac670f84cafb675b00",
     );
@@ -2821,13 +2873,15 @@ describe("r1-public-prereg-v6.json (lead rulings 2026-12-07 15:2xZ, 17:0xZ, 17:1
           imageDigest: opts.digest ?? DIGEST,
           edit: (s) => {
             s.turnTimeout = { seconds: 100, source: "explicit" };
+            // A host launch (no runner image), as the launcher writes it (#1198 round 2).
+            s.runnerImageDigest = null;
             opts.edit?.(s);
           },
         });
         if (opts.noLedger) rmSync(join(runDir, "myco-fleet-desktops.jsonl"));
         const r = spawnSync(
           join(ROOT, "node_modules/.bin/tsx"),
-          [join(ROOT, "scripts/r1-stamp-check.ts"), runDir, "r1-x-t", "t", "no-gate"],
+          [join(ROOT, "scripts/r1-stamp-check.ts"), runDir, "r1-x-t", "t", "no-gate", "host"],
           { cwd: ROOT, encoding: "utf8", timeout: 30_000 },
         );
         return { status: r.status, stderr: r.stderr };
@@ -2849,11 +2903,24 @@ describe("r1-public-prereg-v6.json (lead rulings 2026-12-07 15:2xZ, 17:0xZ, 17:1
       status: 29,
       stderr: "RECORDING_UPDATE_NOT_OFF\n",
     });
+    // #1198 round 2 (B2), against the current record (v7, its runner digest the placeholder):
+    // a stamp without the field, and any trial that ran in the runner, refuse with exit 33.
+    const exit33 = { status: 33, stderr: "RUNNER_IMAGE_DIGEST_NOT_REGISTERED\n" };
+    expect(check({ edit: (s) => Reflect.deleteProperty(s, "runnerImageDigest") })).toEqual(exit33);
+    if (
+      (CURRENT.harness as { runner?: Obj }).runner?.runnerImageDigest ===
+      R1_RUNNER_IMAGE_DIGEST_PLACEHOLDER
+    )
+      expect(
+        check({ edit: (s) => Object.assign(s, { runnerImageDigest: FILLED_RUNNER_DIGEST }) }),
+      ).toEqual(exit33);
   }, 120_000);
 
   it("gate-hook.md records v6 and its hash; the hash script prints v6", () => {
     const gateHook = readFileSync(join(ROOT, `${dir}/gate-hook.md`), "utf8");
-    expect(gateHook).toContain(`- The current draft is [${v6Path}](r1-public-prereg-v6.json)`);
+    expect(gateHook).toContain(
+      `- The sixth pre-registration is [${v6Path}](r1-public-prereg-v6.json)`,
+    );
     expect(gateHook).toContain(`\`${preregSha256(v6)}\``);
     expect(gateHook).toContain(
       `- The fifth pre-registration is [${v5Path}](r1-public-prereg-v5.json)`,
@@ -2865,6 +2932,1548 @@ describe("r1-public-prereg-v6.json (lead rulings 2026-12-07 15:2xZ, 17:0xZ, 17:1
     );
     expect(printed).toContain(`prereg-v5 ${V5_SHA}\n`);
     expect(printed).toContain(`prereg-v6 ${preregSha256(v6)}\n`);
+  });
+});
+
+describe("r1-public-prereg-v7.json, the final pre-registration (#1186; #1188, #1190, #1195)", () => {
+  const dir = "docs/benchmark/upstream";
+  const v6Path = `${dir}/r1-public-prereg-v6.json`;
+  const v7Path = `${dir}/r1-public-prereg-v7.json`;
+  const readJson = (rel: string) => JSON.parse(readFileSync(join(ROOT, rel), "utf8"));
+  const v6 = readJson(v6Path) as Prereg;
+  const v7 = readJson(v7Path) as Prereg;
+  const V2_SHA = "5cad5ed84b21e588a16ab40a27ce7f15b69b7bd4a100b3d15dc65ad5f65ff994";
+  const V6_SHA = "ee9d6f2d9a8be537f3b96bfc12e1e333d551a8e3d68b440a6fa27f06a8e6acd1";
+  const bytesSha = (rel: string) =>
+    createHash("sha256")
+      .update(readFileSync(join(ROOT, rel)))
+      .digest("hex");
+  const runnerOf = (p: Prereg) => (p.harness as Obj).runner as Obj;
+  const placeholder = () => runnerOf(v7).runnerImageDigest === R1_RUNNER_IMAGE_DIGEST_PLACEHOLDER;
+  const withHarness = (p: Prereg, over: Obj) =>
+    ({ ...p, harness: { ...(p.harness as Obj), ...over } }) as Prereg;
+  const withRunner = (p: Prereg, over: Obj) =>
+    withHarness(p, { runner: { ...runnerOf(p), ...over } });
+  const problems = (p: Prereg) => preregProblems(p, SUBSET.size, V2_SHA);
+  /** v7 as it is once the coordinator fills the runner image digest. */
+  const filled = () => withRunnerDigest(v7);
+
+  /** The gate spec file's groups, derived here from src/gate/osworld-tasks.json. */
+  const specTasks = (
+    JSON.parse(readFileSync(join(ROOT, "src/gate/osworld-tasks.json"), "utf8")) as {
+      tasks: { id: string; family: string; stateFile: string; spec: Obj }[];
+    }
+  ).tasks;
+  const sorted = (ids: string[]) => [...ids].sort();
+  type ReasonGroup = { reason: string; taskIds: string[] };
+  type Split = {
+    source: string;
+    rule: string;
+    profileFamilyExcludedFromDenominators: boolean;
+    decidable: string[];
+    uncertainOnRealFiles: string[];
+    uncertainOnRealFilesByReason: Record<string, ReasonGroup>;
+    uncertain: string[];
+    unsupported: string[];
+    profileFamily: string[];
+  };
+
+  /**
+   * #1198 round 2 (B1): the tasks arm (b)'s DONE capture closes and restarts LibreOffice on,
+   * derived from the code, never hand-written: every subset task for which
+   * `GuestDocument.bind` (src/osworld-route/myco_document_capture.py) returns None, so the DONE
+   * hook binds `GuestProfile` instead (myco_done_gate.py `wrap_agent`), whose capture closes
+   * LibreOffice and reopens Impress. Run in Python against the real modules; sorted.
+   */
+  const closeAndRestartTasks = (): string[] => {
+    const script = [
+      "import json, os, sys, tempfile",
+      "sys.path.insert(0, sys.argv[1])",
+      "from myco_document_capture import GuestDocument",
+      "doc = GuestDocument(lambda *a: None, 'image')",
+      "root = tempfile.mkdtemp()",
+      "ids = json.loads(sys.stdin.read())",
+      "out = sorted(t for t in ids if doc.bind(t, 'r1-x', root) is None)",
+      "os.rmdir(root)",
+      "print(json.dumps(out))",
+    ].join("\n");
+    const r = spawnSync("python3", ["-I", "-c", script, join(ROOT, "src/osworld-route")], {
+      input: JSON.stringify([...SUBSET]),
+      encoding: "utf8",
+    });
+    expect(r.status, r.stderr).toBe(0);
+    return JSON.parse(r.stdout) as string[];
+  };
+
+  /**
+   * The exact 32 real-file path-supported reader-accepted task ids measured by PR #1200 (#1199,
+   * re-measured at head 3b4f6555 on fleet image sha256:cdba5103...): 12 docx + 19 pptx + 1
+   * libreoffice-profile (0f84bef9). Lead rulings 2026-12-08 07:18Z and 10:38Z: v7 pins this
+   * measured list rather than deriving decidable from src/gate/osworld-tasks.json alone; round 2
+   * removes the close-and-restart set from it (0f84bef9 goes to profileFamily), and the final data
+   * commit removes the seed-diff refute found at d885cdc7 (0e47de2a, D885_SEED_DIFF_REFUTED).
+   */
+  const PR_1200_MEASURED_DECIDABLE = [
+    "0810415c-bde4-4443-9047-d5f70165a697",
+    "08aced46-45a2-48d7-993b-ed3fb5b32302",
+    "0b17a146-2934-46c7-8727-73ff6b6483e8",
+    "0e47de2a-32e0-456c-a366-8c607ef7a9d2",
+    "0e763496-b6bb-4508-a427-fad0b6c3e195",
+    "0f84bef9-9790-432e-92b7-eece357603fb",
+    "15aece23-a215-4579-91b4-69eec72e18da",
+    "2b94c692-6abb-48ae-ab0b-b3e8a19cb340",
+    "39be0d19-634d-4475-8768-09c130f5425d",
+    "3ef2b351-8a84-4ff2-8724-d86eae9b842e",
+    "66399b0d-8fda-4618-95c4-bfc6191617e9",
+    "70bca0cc-c117-427e-b0be-4df7299ebeb6",
+    "73c99fb9-f828-43ce-b87a-01dc07faa224",
+    "7dbc52a6-11e0-4c9a-a2cb-1e36cfda80d8",
+    "841b50aa-df53-47bd-a73a-22d3a9f73160",
+    "8472fece-c7dd-4241-8d65-9b3cd1a0b568",
+    "8979838c-54a5-4454-a2b8-3d135a1a5c8f",
+    "9cf05d24-6bd9-4dae-8967-f67d88f5d38a",
+    "a097acff-6266-4291-9fbd-137af7ecd439",
+    "a434992a-89df-4577-925c-0c58b747f0f4",
+    "ac1b39ff-ee4d-4483-abce-c117e98942f0",
+    "adf5e2c3-64c7-4644-b7b6-d2f0167927e7",
+    "af2d657a-e6b3-4c6a-9f67-9e3ed015974c",
+    "c59742c0-4323-4b9d-8a02-723c251deaa0",
+    "c82632a4-56b6-4db4-9dd1-3820ee3388e4",
+    "ce88f674-ab7a-43da-9201-468d38539e4a",
+    "d53ff5ee-3b1a-431e-b2be-30ed2673079b",
+    "e246f6d8-78d7-44ac-b668-fcf47946cb50",
+    "e528b65e-1107-4b8c-8988-490e4fece599",
+    "ecc2413d-8a48-416e-a3a2-d30106ca36cb",
+    "edb61b14-a854-4bf5-a075-c8075c11293a",
+    "f23acfd2-c485-4b7c-a1e7-d4303ddfe864",
+  ];
+  /** The 3 path-unsupported tasks with checks (moved out of decidable into unsupported). */
+  const PR_1200_PATH_UNSUPPORTED_CHECKED = [
+    "0a0faba3-5580-44df-965d-f562a99b291c",
+    "21760ecb-8f62-40d2-8d85-0cee5725cb72",
+    "7efeb4b1-3d19-4762-b163-63328d66303b",
+  ];
+  /**
+   * #1198 final data commit (B4): the task the real-file re-measure at d885cdc7 (PR #1198 comment
+   * 7530534136, outer-loop ruling 2026-12-08 ~20:2xZ) found not decidable end to end. Its readers
+   * accept the real files, but docxSeedDiff answers `changed` on every valid LibreOffice 7.3.7.2
+   * save (the seed's complex HYPERLINK fields come back as <w:hyperlink>), so decideInstruction
+   * answers `refuted`. It moves from decidable to uncertainOnRealFiles (DOCX_SEED_DIFF_CHANGED).
+   */
+  const D885_SEED_DIFF_REFUTED = ["0e47de2a-32e0-456c-a366-8c607ef7a9d2"];
+  /**
+   * The 21 path-supported tasks of the former 55 in uncertainOnRealFiles: the 20 refused by
+   * real-file readers in PR #1200, and the 1 refuted by the seed diff at d885cdc7.
+   */
+  const PR_1200_UNCERTAIN_REAL_BY_REASON: Record<string, string[]> = {
+    DOCX_SEED_DIFF_CHANGED: D885_SEED_DIFF_REFUTED,
+    DOCX_TEXT_UNREAD: ["72b810ef-4156-4d09-8f08-a0cf57e7cefe"],
+    OOXML_TOO_LARGE: [
+      "04578141-1d42-4146-b9cf-6fab4ce5fd74",
+      "3161d64e-3120-47b4-aaad-6a764a92493b",
+    ],
+    OOXML_UNSAFE_ENTRY_NAME: ["b8adbc24-cef2-4b15-99d5-ecbe7ff445eb"],
+    PPTX_GROUP_SHAPE: [
+      "05dd4c1d-c489-4c85-8389-a7836c4f0567",
+      "3b27600c-3668-4abd-8f84-7bcdebbccbdb",
+      "4ed5abd0-8b5d-47bd-839f-cacfa15ca37a",
+      "57667013-ea97-417c-9dce-2713091e6e2a",
+      "5c1a6c3d-c1b3-47cb-9b01-8d1b7544ffa1",
+      "5cfb9197-e72b-454b-900e-c06b0c802b40",
+      "7ae48c60-f143-4119-b659-15b8f485eb9a",
+      "9ec204e4-f0a3-42f8-8458-b772a6797cab",
+      "e4ef0baf-4b52-4590-a47e-d4d464cca2d7",
+      "ed43c15f-00cb-4054-9c95-62c880865d68",
+    ],
+    XLSX_PRESCAN_SYNTAX: [
+      "0bf05a7d-b28b-44d2-955a-50b41e24012a",
+      "1e8df695-bd1b-45b3-b557-e7d599cf7597",
+      "6e99a1ad-07d2-4b66-a1ce-ece6d99c20a5",
+      "a9f325aa-8c05-4e4f-8341-9e4358565f4f",
+      "abed40dc-063f-4598-8ba5-9fe749c0615d",
+      "eb03d19a-b88d-4de4-8a64-ca0ac66f426b",
+    ],
+  };
+
+  it("v7 is current; v6 stays byte-identical to main; v7 checks clean once its runner digest is filled", () => {
+    expect(R1_CURRENT_PREREG).toBe(v7Path);
+    expect(bytesSha(v6Path)).toBe(
+      "89eab419919b1cdd8cfcc549c5b69a4c6506ff87a0f3c1b277c3944b956bcb5d",
+    );
+    expect(preregSha256(v6)).toBe(V6_SHA);
+    expect(v7.version).toBe(7);
+    expect(v7.status).toBe("frozen");
+    expect(v7.supersedes).toEqual({ path: v6Path, canonicalSha256: V6_SHA });
+    expect(v7.leadRulingPending).toEqual([]);
+    // #1198 final data commit: the digest is filled, so the frozen record checks clean. The
+    // placeholder's refusal is covered on a copy of v7 that carries it (the next tests).
+    expect(placeholder()).toBe(false);
+    expect(runnerOf(v7).runnerImageDigest).toBe(R1_FILLED_RUNNER_IMAGE_DIGEST);
+    expect(problems(v7)).toEqual([]);
+    expect(problems(withRunnerDigest(v7, R1_RUNNER_IMAGE_DIGEST_PLACEHOLDER))).toEqual([
+      "RUNNER_IMAGE_DIGEST_PENDING",
+    ]);
+    expect(problems(filled())).toEqual([]);
+    const statement = runnerOf(v7).statement as string;
+    for (const phrase of [
+      `It is now ${R1_FILLED_RUNNER_IMAGE_DIGEST}`,
+      `127.0.0.1:55097/myco-r1-runner@${R1_FILLED_RUNNER_IMAGE_DIGEST}`,
+      "from PR #1198's commit d885cdc7",
+      "not from main after the merge",
+      "The image's executed files are identical to the merged code",
+    ])
+      expect(statement, phrase).toContain(phrase);
+    expect(statement).not.toContain("until the image is rebuilt from main");
+    // v6 still checks clean: the v7 rules are version-dependent.
+    expect(problems(v6)).toEqual([]);
+  });
+
+  it("the v6 -> v7 diff is exactly the listed changes", () => {
+    const amendment = v7.amendment as { date: string; reason: string; changes: string[] };
+    expect(Object.keys(amendment)).toEqual(["date", "reason", "changes"]);
+    expect(amendment.date).toBe("2026-12-08");
+    for (const phrase of [
+      "v7 is a new file and v6 stays byte-identical",
+      "#1186",
+      "#1188",
+      "#1190",
+      "#1195",
+      "#1200",
+      "PENDING_REBUILD_FROM_MAIN",
+      "RUNNER_IMAGE_DIGEST_PENDING",
+      "leadRulingPending stays empty",
+      "No R1 run data exists under v6.",
+    ])
+      expect(amendment.reason, phrase).toContain(phrase);
+    expect(amendment.changes.map((c) => c.split(":")[0])).toEqual([
+      "status",
+      "harness.recordingUpdate",
+      "harness.recordingUpdateReason",
+      "harness.runner",
+      "harness.driverRefusals",
+      "agentRunner.modifications",
+      "actionLayer.assertion",
+      "gateInterception.how",
+      "gateEvidence",
+      "armBSplit",
+      "rulings",
+      // #1198 round 3: one dated entry for the round's edits (B3, W1, the #1204 reader refresh).
+      "Round 3 of PR #1198 (2026-12-08, outer-loop ruling on the host arms, 2026-12-08)",
+      // #1198 final data commit: one dated entry (B4, the W1 residual, rulings, the digest fill).
+      "Final data commit of PR #1198 (2026-12-08, after verifier round 3 at d885cdc7, PR #1198 comment 7531136375)",
+    ]);
+    const finalData = amendment.changes.at(-1) as string;
+    for (const phrase of [
+      "0e47de2a moves from decidable to uncertainOnRealFiles",
+      "DOCX_SEED_DIFF_CHANGED",
+      "7530534136",
+      "30 decidable, 21 uncertainOnRealFiles, 60 uncertain, 3 unsupported and 3 profileFamily (117)",
+      "the pin binds runner trials (arm (c), or any arm launched in the runner)",
+      "host arms (a) and (b) are bound to a proven host launch",
+      "four dated entries appended",
+      "about 21:13Z confirming it",
+      R1_FILLED_RUNNER_IMAGE_DIGEST,
+      "d885cdc7",
+    ])
+      expect(finalData, phrase).toContain(phrase);
+    // The reason states the new counts, keeps the placeholder history, and names the build commit.
+    for (const phrase of [
+      "30 decidable tasks",
+      "21 path-supported uncertain-on-real-files tasks",
+      "built from PR #1198's commit d885cdc7",
+      "enforced on every runner trial, arm (c) or any arm launched in the runner",
+      "host arms (a) and (b) are bound to a proven host launch",
+    ])
+      expect(amendment.reason, phrase).toContain(phrase);
+    expect(amendment.reason).not.toContain("31 decidable");
+    const round3 = amendment.changes.at(-2) as string;
+    for (const phrase of [
+      "binds runner trials only",
+      "proven host launch",
+      "runnerHost.container is false",
+      "RUNNER_IMAGE_DIGEST_REQUIRED",
+      "PR #1204",
+      "bdb35eba",
+    ])
+      expect(round3, phrase).toContain(phrase);
+    // W1: the runner pin binds runner trials only; host arms are bound to a proven host launch.
+    const runnerStatement = ((v7.harness as Obj).runner as { statement: string }).statement;
+    expect(runnerStatement).not.toContain("enforced on every run");
+    for (const phrase of [
+      "the pin binds runner trials only: arm (c), which always runs in the runner, and any arm (a) or (b) trial launched in the runner",
+      "Host arms (a) and (b) run no runner image and are not held to the pin; instead each is bound to a proven host launch",
+      "runnerLaunchProblems",
+      "RUNNER_IMAGE_DIGEST_REQUIRED",
+    ])
+      expect(runnerStatement, phrase).toContain(phrase);
+    // W1 residual (round-3 verifier): no v7 string anywhere says the digest binds every run.
+    const strings = (v: unknown): string[] =>
+      typeof v === "string"
+        ? [v]
+        : Array.isArray(v)
+          ? v.flatMap(strings)
+          : v && typeof v === "object"
+            ? Object.values(v).flatMap(strings)
+            : [];
+    const allStrings = strings(v7);
+    expect(allStrings.length).toBeGreaterThan(100);
+    expect(allStrings.filter((s) => /enforced on every run(?!ner)/.test(s))).toEqual([]);
+
+    // Five appended rulings: v7's own, then the final data commit's four, each dated and sourced.
+    const v6Rulings = v6.rulings as Obj[];
+    const v7Rulings = v7.rulings as Obj[];
+    expect(v7Rulings.slice(0, v6Rulings.length)).toEqual(v6Rulings);
+    expect(v7Rulings).toHaveLength(v6Rulings.length + 5);
+    const [hostArms, remeasure, move, confirmed] = v7Rulings.slice(v6Rulings.length + 1) as {
+      at: string;
+      ref: string;
+      summary: string;
+    }[];
+    expect(hostArms?.at).toBe("2026-12-08T18:05Z");
+    expect(hostArms?.ref).toContain("Outer-loop ruling 2026-12-08 about 18:05Z");
+    expect(hostArms?.summary).toContain(
+      '"don\'t force (a) and (b) through the runner; null is acceptable only on a proven host launch; a runner trial labelled as a host arm must fail closed."',
+    );
+    expect(remeasure?.at).toBe("2026-12-08T20:2xZ");
+    expect(remeasure?.ref).toContain(
+      "https://github.com/kodingcills/Myco/pull/1198#issuecomment-7530534136",
+    );
+    expect(remeasure?.summary).toContain(
+      '"re-measure the decidable set on real files at the frozen head before freezing."',
+    );
+    expect(move?.at).toBe("2026-12-08");
+    expect(move?.ref).toContain(
+      "https://github.com/kodingcills/Myco/pull/1198#issuecomment-7509371158",
+    );
+    for (const phrase of [
+      '"Tasks known to answer `uncertain` aren\'t pre-registered as decidable."',
+      "0e47de2a",
+      "refuted by docxSeedDiff",
+      "both answers mean a DONE on it is never accepted",
+      "30 decidable, 21 uncertainOnRealFiles, 60 uncertain, 3 unsupported and 3 profileFamily (117)",
+    ])
+      expect(move?.summary, phrase).toContain(phrase);
+    // The outer loop's confirmation of the move (2026-12-08 ~21:13Z).
+    expect(confirmed?.at).toBe("2026-12-08T21:13Z");
+    expect(confirmed?.ref).toContain("Outer-loop ruling 2026-12-08 about 21:13Z");
+    for (const phrase of [
+      '"0e47de2a: confirmed. Move it from decidable to uncertain-on-real-files."',
+      "refuted by docxSeedDiff on every valid save: a known false refute",
+      "not a reader refusal and not an uncertain verdict",
+      "verdict counts therefore include refuted",
+      '"Don\'t fix HYPERLINK normalization before R1. Decidable = 30."',
+      "round 1 of the data-only correction; no second PR",
+    ])
+      expect(confirmed?.summary, phrase).toContain(phrase);
+    const ruling = v7Rulings[v6Rulings.length] as { at: string; ref: string; summary: string };
+    expect(ruling.summary).toContain(
+      "enforced on every runner trial, arm (c) or any arm launched in the runner",
+    );
+    expect(ruling.summary).toContain("host arms (a) and (b) are bound to a proven host launch");
+    expect(ruling.at).toBe("2026-12-08");
+    expect(ruling.ref).toContain("https://github.com/kodingcills/Myco/issues/1186");
+    expect(ruling.ref).toContain("02:2xZ");
+    expect(ruling.ref).toContain(
+      "https://github.com/kodingcills/Myco/pull/1198#issuecomment-7509371158",
+    );
+    expect(ruling.ref).toContain("https://github.com/kodingcills/Myco/pull/1200");
+
+    // harness: recordingUpdate exact, its reason v6's text, the new runner and driverRefusals.
+    const v6Harness = v6.harness as Obj;
+    const v7Harness = v7.harness as Obj;
+    expect(v7Harness.recordingUpdate).toBe("off");
+    expect(v7Harness.recordingUpdateReason).toBe(v6Harness.recordingUpdate);
+    expect(Object.keys(v7Harness)).toEqual([
+      ...Object.keys(v6Harness),
+      "recordingUpdateReason",
+      "runner",
+      "driverRefusals",
+    ]);
+
+    // Appended sentences: v6's text kept, one sentence after it.
+    const appended = (path: string[], tail: RegExp) => {
+      const before = path.reduce<Obj>((o, k) => o[k] as Obj, v6) as unknown as string;
+      const after = path.reduce<Obj>((o, k) => o[k] as Obj, v7) as unknown as string;
+      expect(after.startsWith(`${before} `), path.join(".")).toBe(true);
+      expect(after.slice(before.length + 1), path.join(".")).toMatch(tail);
+    };
+    appended(
+      ["agentRunner", "modifications"],
+      /^From v7 \(#1191, #1195\) the patch also passes every arm a third narrow handle, GuestDocument\(/,
+    );
+    appended(
+      ["actionLayer", "assertion"],
+      /^From v7 \(#1195\) that close and restart happens only on the three tasks whose gate reads the LibreOffice profile, every task whose capture target in src\/osworld-route\/myco_document_targets\.py is PROFILE/,
+    );
+    expect((v7.gateInterception as Obj).how).toContain("GuestDocument, #1195");
+    expect((v7.gateInterception as Obj).how).toContain("SEED_NOT_SEALED");
+
+    // Everything else is v6's, with the same top-level key order plus the two new fields.
+    const {
+      recordingUpdateReason: _reason,
+      runner: _runner,
+      driverRefusals: _driverRefusals,
+      ...v7HarnessRest
+    } = v7Harness;
+    const { gateEvidence: _ge, armBSplit: _split, ...v7Rest } = v7;
+    expect({
+      ...v7Rest,
+      status: v6.status,
+      version: v6.version,
+      supersedes: v6.supersedes,
+      amendment: v6.amendment,
+      rulings: v6.rulings,
+      harness: { ...v7HarnessRest, recordingUpdate: v6Harness.recordingUpdate },
+      agentRunner: {
+        ...(v7.agentRunner as Obj),
+        modifications: (v6.agentRunner as Obj).modifications,
+      },
+      actionLayer: { ...(v7.actionLayer as Obj), assertion: (v6.actionLayer as Obj).assertion },
+      gateInterception: { ...(v7.gateInterception as Obj), how: (v6.gateInterception as Obj).how },
+    }).toEqual(v6);
+    const v6Keys = Object.keys(v6);
+    const at6 = v6Keys.indexOf("gateOracleConstraint") + 1;
+    expect(Object.keys(v7)).toEqual([
+      ...v6Keys.slice(0, at6),
+      "gateEvidence",
+      "armBSplit",
+      ...v6Keys.slice(at6),
+    ]);
+  });
+
+  it("#1198 round 2 (B1): every v7 close-and-restart sentence names exactly the tasks the code closes and restarts LibreOffice on, and that set is profileFamily", () => {
+    const restart = closeAndRestartTasks();
+    // The code's set: exactly the targets table's PROFILE entries (every subset task is listed).
+    const targets = readFileSync(join(ROOT, "src/osworld-route/myco_document_targets.py"), "utf8");
+    const profileTargets = [...targets.matchAll(/"([0-9a-f-]{36})": \("PROFILE", None\)/g)]
+      .map((m) => m[1] as string)
+      .sort();
+    expect(restart).toEqual(profileTargets);
+    expect(restart).toEqual([
+      "0f84bef9-9790-432e-92b7-eece357603fb",
+      "2cd43775-7085-45d8-89fa-9e35c0a915cf",
+      "ef9d12bd-bcee-4ba0-a40e-918400f43ddf",
+    ]);
+    expect([...R1_PROFILE_FAMILY_TASKS]).toEqual(restart);
+    expect((v7.armBSplit as Split).profileFamily).toEqual(restart);
+
+    // Each sentence names the restart set and no other subset task.
+    const prefixes = new Map([...SUBSET].map((id) => [id.slice(0, 8), id]));
+    const named = (text: string) =>
+      sorted(
+        [...new Set([...text.matchAll(/\b[0-9a-f]{8}\b/g)].map((m) => m[0]))]
+          .filter((p) => prefixes.has(p))
+          .map((p) => prefixes.get(p) as string),
+      );
+    const tail = (path: string[]) => {
+      const before = path.reduce<Obj>((o, k) => o[k] as Obj, v6) as unknown as string;
+      const after = path.reduce<Obj>((o, k) => o[k] as Obj, v7) as unknown as string;
+      return after.slice(before.length);
+    };
+    const evidence = v7.gateEvidence as Obj;
+    const how = (v7.gateInterception as Obj).how as string;
+    for (const [where, text] of [
+      ["agentRunner.modifications (appended)", tail(["agentRunner", "modifications"])],
+      ["actionLayer.assertion (appended)", tail(["actionLayer", "assertion"])],
+      ["gateInterception.how", how],
+      ["gateEvidence.documentCapture", evidence.documentCapture as string],
+      ["gateEvidence.gateInputs", evidence.gateInputs as string],
+    ] as const)
+      expect(named(text), where).toEqual(restart);
+    expect(how).toContain("For the three tasks whose gate reads the LibreOffice profile");
+    const reason = (v7.armBSplit as Obj).profileFamilyReason as string;
+    expect(reason).toContain("myco_document_targets.py is PROFILE");
+    expect(reason).toContain("REOPEN_COMMAND (libreoffice --impress)");
+    expect(reason).toContain("/home/user/Desktop/multimedia_classroom_podium-2020.pptx");
+    // The facts the reason cites, from our code and the setup config only (never the evaluator).
+    const capture = readFileSync(join(ROOT, "src/osworld-route/myco_profile_capture.py"), "utf8");
+    expect(capture).toContain('REOPEN_COMMAND = ["libreoffice", "--impress"]');
+    const setup = (
+      JSON.parse(readFileSync(join(ROOT, "src/gate/osworld-setup-paths.json"), "utf8")) as {
+        tasks: Record<string, { open: string | null; launch: unknown }>;
+      }
+    ).tasks;
+    expect(setup["0f84bef9-9790-432e-92b7-eece357603fb"]).toMatchObject({
+      open: "/home/user/Desktop/multimedia_classroom_podium-2020.pptx",
+      launch: null,
+    });
+  });
+
+  it("#1186: from v7 the recording mode is the exact registered field; a prefix is refused (RECORDING_UPDATE_NOT_OFF)", () => {
+    const base = filled();
+    for (const mode of [
+      "off, but auto for the live runner",
+      "off,",
+      "off ",
+      "offline",
+      "OFF",
+      "",
+      (v6.harness as Obj).recordingUpdate,
+      7,
+      null,
+    ])
+      expect(problems(withHarness(base, { recordingUpdate: mode })), String(mode)).toEqual([
+        "RECORDING_UPDATE_NOT_OFF",
+      ]);
+    const { recordingUpdate: _r, ...noMode } = base.harness as Obj;
+    expect(problems({ ...base, harness: noMode } as Prereg)).toEqual(["RECORDING_UPDATE_NOT_OFF"]);
+    // The human-readable reason is its own field, and is required.
+    for (const reason of [undefined, "", 3])
+      expect(
+        problems(withHarness(base, { recordingUpdateReason: reason })),
+        String(reason),
+      ).toEqual(["RECORDING_UPDATE_NOT_OFF"]);
+    expect(problems(withHarness(base, { recordingUpdate: R1_RECORDING_UPDATE }))).toEqual([]);
+    // v6's registered sentence still checks under v6's own rule.
+    expect(problems(v6)).toEqual([]);
+  });
+
+  it("#1186: the runner image placeholder blocks the final (frozen) status (RUNNER_IMAGE_DIGEST_PENDING)", () => {
+    const draft = { ...v7, status: "draft" } as Prereg;
+    const frozenWith = (digest: unknown) => withRunnerDigest(v7, digest);
+    expect(problems(frozenWith(R1_RUNNER_IMAGE_DIGEST_PLACEHOLDER))).toEqual([
+      "RUNNER_IMAGE_DIGEST_PENDING",
+    ]);
+    // A draft may carry the placeholder; it only blocks the final status.
+    expect(problems(withRunnerDigest(draft, R1_RUNNER_IMAGE_DIGEST_PLACEHOLDER))).toEqual([]);
+    expect(problems(frozenWith(FILLED_RUNNER_DIGEST))).toEqual([]);
+    for (const junk of [
+      "PENDING: later",
+      "127.0.0.1:55097/myco-r1-runner",
+      `sha256:${"A".repeat(64)}`,
+      null,
+      // #1198 round 2 (round-1 N3): only a string is a digest; String() is never applied.
+      [FILLED_RUNNER_DIGEST],
+      [[FILLED_RUNNER_DIGEST]],
+      { toString: FILLED_RUNNER_DIGEST },
+      [R1_RUNNER_IMAGE_DIGEST_PLACEHOLDER],
+    ])
+      expect(problems(frozenWith(junk)), JSON.stringify(junk)).toEqual([
+        "RUNNER_NOT_REGISTERED",
+        "RUNNER_IMAGE_DIGEST_PENDING",
+      ]);
+    // An array-wrapped digest is refused on a draft too (its shape, not its status).
+    expect(problems(withRunnerDigest(draft, [FILLED_RUNNER_DIGEST]))).toEqual([
+      "RUNNER_NOT_REGISTERED",
+    ]);
+    // The generic PENDING scan does not see the placeholder (no word boundary before "_"), so
+    // the frozen analysis refuses it by this name.
+    expect(/^PENDING\b/.test(R1_RUNNER_IMAGE_DIGEST_PLACEHOLDER)).toBe(false);
+    const sampleV2 = readJson(`${dir}/r1-parity-sample-v2.json`) as ParitySample;
+    const parity = assessParity(sampleV2, SUBSET, parityRecords({}, "qemu", sampleV2), v7);
+    const gate = (p: Prereg) =>
+      analyzePublicR1(p, SUBSET, allRows(), {
+        parity,
+        committedPreregHashes: new Set([preregSha256(p)]),
+      });
+    expect(gate(frozenWith(R1_RUNNER_IMAGE_DIGEST_PLACEHOLDER))).toMatchObject({
+      verdict: "refused",
+      reasons: ["PREREG_INVALID:RUNNER_IMAGE_DIGEST_PENDING"],
+    });
+    expect(gate(frozenWith(FILLED_RUNNER_DIGEST))).toMatchObject({ verdict: "shown", reasons: [] });
+  });
+
+  it("#1190: the runner registers exactly the three docker security options, never privileged, and the arm (c) runnerHost rule (RUNNER_NOT_REGISTERED)", () => {
+    const runner = runnerOf(v7);
+    expect(runner.dockerSecurityOptions).toEqual([...R1_RUNNER_SECURITY_OPTIONS]);
+    expect(R1_RUNNER_SECURITY_OPTIONS).toEqual([
+      "seccomp=unconfined",
+      "apparmor=unconfined",
+      "systempaths=unconfined",
+    ]);
+    expect(runner.privileged).toBe(false);
+    expect(runner.runnerHost).toEqual(JSON.parse(JSON.stringify(R1_RUNNER_HOST_RULE)));
+    expect(runner.image).toBe("src/benchmark/upstream/runner/Dockerfile");
+    expect(existsSync(join(ROOT, runner.image as string))).toBe(true);
+    const base = filled();
+    for (const [name, over] of [
+      ["privileged", { privileged: true }],
+      [
+        "a fourth option",
+        { dockerSecurityOptions: [...R1_RUNNER_SECURITY_OPTIONS, "label=disable"] },
+      ],
+      ["one option dropped", { dockerSecurityOptions: R1_RUNNER_SECURITY_OPTIONS.slice(0, 2) }],
+      ["runnerHost for no arm", { runnerHost: { ...R1_RUNNER_HOST_RULE, requiredForArms: [] } }],
+      ["runnerHost on any OS", { runnerHost: { ...R1_RUNNER_HOST_RULE, os: "darwin" } }],
+      ["no wrapper", { wrapper: undefined }],
+    ] as const)
+      expect(problems(withRunner(base, over as Obj)), name).toEqual(["RUNNER_NOT_REGISTERED"]);
+    // The wrapper the registration names passes exactly these options and never --privileged.
+    const wrapper = readFileSync(join(ROOT, runner.wrapper as string), "utf8");
+    const code = wrapper
+      .split("\n")
+      .filter((l) => !l.trimStart().startsWith("#"))
+      .join("\n");
+    expect([...code.matchAll(/--security-opt (\S+)/g)].map((m) => m[1])).toEqual([
+      ...R1_RUNNER_SECURITY_OPTIONS,
+    ]);
+    expect(code).not.toContain("--privileged");
+  });
+
+  it("#1190: the grader requires runStamp.runnerHost for arm (c) only: Linux, user namespaces allowed", () => {
+    const linux = {
+      os: "linux",
+      kernel: "6.8.0",
+      arch: "arm64",
+      container: true,
+      userns: {
+        apparmorRestrictUnprivilegedUserns: "0",
+        unprivilegedUsernsClone: "1",
+        maxUserNamespaces: "15447",
+      },
+    };
+    const userns = (over: Obj) => ({ ...linux, userns: { ...linux.userns, ...over } });
+    const arm = (a: string, runnerHost?: unknown) =>
+      runnerHostProblems(runnerHost === undefined ? { arm: a } : { arm: a, runnerHost });
+    expect(arm("self-check", linux)).toEqual([]);
+    // No sysctl file (null) is not a block, as on a kernel without that knob.
+    expect(
+      arm(
+        "self-check",
+        userns({ apparmorRestrictUnprivilegedUserns: null, unprivilegedUsernsClone: null }),
+      ),
+    ).toEqual([]);
+    expect(arm("self-check")).toEqual(["RUN_STAMP_RUNNER_HOST_MISSING"]);
+    expect(arm("self-check", [])).toEqual(["RUN_STAMP_RUNNER_HOST_MISSING"]);
+    expect(arm("self-check", { ...linux, os: "darwin" })).toEqual([
+      "RUN_STAMP_RUNNER_HOST_NOT_LINUX",
+    ]);
+    for (const over of [
+      { apparmorRestrictUnprivilegedUserns: "1" },
+      { unprivilegedUsernsClone: "0" },
+      { maxUserNamespaces: "0" },
+      { maxUserNamespaces: null },
+      { maxUserNamespaces: "-1" },
+    ])
+      expect(arm("self-check", userns(over)), JSON.stringify(over)).toEqual([
+        "RUN_STAMP_RUNNER_USERNS_BLOCKED",
+      ]);
+    expect(arm("self-check", { ...linux, userns: null })).toEqual([
+      "RUN_STAMP_RUNNER_USERNS_BLOCKED",
+    ]);
+    // Arms (a) and (b) record it and are not held to it.
+    for (const a of ["no-gate", "gate-before-done"]) {
+      expect(arm(a), a).toEqual([]);
+      expect(arm(a, { ...linux, os: "darwin" }), a).toEqual([]);
+    }
+    // Through gradeR1Run: an arm-(c) run stamp without runnerHost is ungradable by name.
+    const grade = (a: string, runnerHost?: unknown) => {
+      const runDir = join(mkdtempSync(join(tmpdir(), "r1-runner-host-")), "r1-x-t");
+      mkdirSync(runDir);
+      try {
+        writePinnedRunStamp(runDir, {
+          runId: "r1-x-t",
+          taskId: "t",
+          arm: a,
+          model: "m",
+          domain: "d",
+          imageDigest: R1_FLEET_IMAGE_DIGEST,
+          edit: (s) => {
+            if (runnerHost === "delete") delete s.runnerHost;
+            else if (runnerHost !== undefined) s.runnerHost = runnerHost;
+          },
+        });
+        return gradeR1Run(runDir, {
+          runId: "r1-x-t",
+          taskId: "t",
+          registeredImageDigest: R1_FLEET_IMAGE_DIGEST,
+        }).codes;
+      } finally {
+        rmSync(dirname(runDir), { recursive: true, force: true });
+      }
+    };
+    expect(grade("self-check", "delete")).toContain("RUN_STAMP_RUNNER_HOST_MISSING");
+    expect(grade("self-check", { ...linux, os: "darwin" })).toContain(
+      "RUN_STAMP_RUNNER_HOST_NOT_LINUX",
+    );
+    const runnerHostCodes = (codes: readonly string[]) =>
+      codes.filter((c) => c.startsWith("RUN_STAMP_RUNNER_"));
+    expect(runnerHostCodes(grade("self-check", linux))).toEqual([]);
+    expect(runnerHostCodes(grade("no-gate"))).toEqual([]);
+  });
+
+  it("#1198 round 2 (B2): the run's runner image digest must be v7's registered runnerImageDigest (runnerImageProblems; fail closed)", () => {
+    const registered = FILLED_RUNNER_DIGEST;
+    const other = `sha256:${"f".repeat(64)}`;
+    const refused = [RUN_STAMP_RUNNER_IMAGE_NOT_REGISTERED];
+    // #1198 round 3 (B3): each stamp records where it ran, consistently with its digest (a
+    // digest in the runner container, null on the host); round 3's own test covers the rest.
+    const check = (stamp: Obj, reg: unknown = registered) =>
+      runnerImageProblems(
+        { runnerHost: { container: stamp.runnerImageDigest !== null }, ...stamp },
+        reg,
+      );
+    // A matching digest passes, for every arm that ran in the runner.
+    for (const arm of ["no-gate", "gate-before-done", "self-check"])
+      expect(check({ arm, runnerImageDigest: registered }), arm).toEqual([]);
+    // A mismatch refuses.
+    expect(check({ arm: "self-check", runnerImageDigest: other })).toEqual(refused);
+    expect(check({ arm: "no-gate", runnerImageDigest: other })).toEqual(refused);
+    // A missing stamp field refuses, whatever the arm.
+    for (const arm of ["no-gate", "gate-before-done", "self-check"])
+      expect(check({ arm }), arm).toEqual(refused);
+    // The placeholder (or any registration that is not a sha256 string) refuses every runner trial.
+    for (const reg of [
+      R1_RUNNER_IMAGE_DIGEST_PLACEHOLDER,
+      [registered],
+      undefined,
+      null,
+      `SHA256:${"e".repeat(64)}`,
+    ])
+      expect(
+        runnerImageProblems(
+          { arm: "self-check", runnerImageDigest: registered, runnerHost: { container: true } },
+          reg,
+        ),
+        String(reg),
+      ).toEqual(refused);
+    expect(
+      check(
+        { arm: "self-check", runnerImageDigest: R1_RUNNER_IMAGE_DIGEST_PLACEHOLDER },
+        R1_RUNNER_IMAGE_DIGEST_PLACEHOLDER,
+      ),
+    ).toEqual(refused);
+    // A stamp digest that is not a sha256 string refuses even when it equals the registration.
+    for (const used of [[registered], `repo@${registered}`, 7, ""])
+      expect(
+        check({ arm: "gate-before-done", runnerImageDigest: used }, used),
+        String(used),
+      ).toEqual(refused);
+    // Arm (c) must have run in the runner; a host launch of arm (a) or (b) records null.
+    expect(check({ arm: "self-check", runnerImageDigest: null })).toEqual(refused);
+    expect(check({ arm: "no-gate", runnerImageDigest: null })).toEqual([]);
+    expect(check({ arm: "gate-before-done", runnerImageDigest: null })).toEqual([]);
+
+    // Through gradeR1Run, when the caller names the registered digest.
+    const grade = (edit: (s: Obj) => void, expected: Obj) => {
+      const runDir = join(mkdtempSync(join(tmpdir(), "r1-runner-image-")), "r1-x-t");
+      mkdirSync(runDir);
+      try {
+        writePinnedRunStamp(runDir, {
+          runId: "r1-x-t",
+          taskId: "t",
+          arm: "gate-before-done",
+          model: "m",
+          domain: "d",
+          imageDigest: R1_FLEET_IMAGE_DIGEST,
+          edit,
+        });
+        return gradeR1Run(runDir, {
+          runId: "r1-x-t",
+          taskId: "t",
+          registeredImageDigest: R1_FLEET_IMAGE_DIGEST,
+          ...expected,
+        }).codes;
+      } finally {
+        rmSync(dirname(runDir), { recursive: true, force: true });
+      }
+    };
+    const set = (d: unknown) => (s: Obj) => {
+      s.runnerImageDigest = d;
+      s.runnerHost = { ...(s.runnerHost as Obj), container: d !== null };
+    };
+    const drop = (s: Obj) => {
+      delete s.runnerImageDigest;
+    };
+    expect(grade(set(other), { registeredRunnerImageDigest: registered })).toContain(
+      RUN_STAMP_RUNNER_IMAGE_NOT_REGISTERED,
+    );
+    expect(
+      grade(set(registered), { registeredRunnerImageDigest: R1_RUNNER_IMAGE_DIGEST_PLACEHOLDER }),
+    ).toContain(RUN_STAMP_RUNNER_IMAGE_NOT_REGISTERED);
+    expect(grade(drop, { registeredRunnerImageDigest: registered })).toContain(
+      RUN_STAMP_RUNNER_IMAGE_NOT_REGISTERED,
+    );
+    expect(grade(set(registered), { registeredRunnerImageDigest: registered })).not.toContain(
+      RUN_STAMP_RUNNER_IMAGE_NOT_REGISTERED,
+    );
+    // A proven host launch passes without the registration; since round 3 the launch binding
+    // (runnerLaunchProblems) applies even when the caller omits it.
+    expect(grade(() => {}, {})).not.toContain(RUN_STAMP_RUNNER_IMAGE_NOT_REGISTERED);
+    expect(grade(drop, {})).toContain(RUN_STAMP_RUNNER_IMAGE_NOT_REGISTERED);
+  });
+
+  it("#1198 round 3 (B3): a null runner digest passes only for a proven host launch of arm (a) or (b); runnerHost and the driver's result bind it (fail closed)", () => {
+    const registered = FILLED_RUNNER_DIGEST;
+    const other = `sha256:${"f".repeat(64)}`;
+    const refused = [RUN_STAMP_RUNNER_IMAGE_NOT_REGISTERED];
+    const onHost = { os: "darwin", container: false };
+    const inRunner = { os: "linux", container: true };
+    // Accepted: a proven host launch of arm (a) or (b) with null; a runner launch of any arm
+    // with the registered digest; each also with the matching driver result.
+    for (const arm of ["no-gate", "gate-before-done"]) {
+      const s = { arm, runnerImageDigest: null, runnerHost: onHost };
+      expect(runnerLaunchProblems(s), arm).toEqual([]);
+      expect(runnerImageProblems(s, registered, { launched: "host" }), arm).toEqual([]);
+    }
+    for (const arm of ["no-gate", "gate-before-done", "self-check"]) {
+      const s = { arm, runnerImageDigest: registered, runnerHost: inRunner };
+      expect(runnerLaunchProblems(s), arm).toEqual([]);
+      expect(runnerImageProblems(s, registered, { launched: registered }), arm).toEqual([]);
+    }
+    // The B3 shape: null with runnerHost.container true (a runner trial labelled a host arm).
+    for (const arm of ["no-gate", "gate-before-done", "self-check"]) {
+      const s = { arm, runnerImageDigest: null, runnerHost: inRunner };
+      expect(runnerLaunchProblems(s), arm).toEqual(refused);
+      expect(runnerImageProblems(s, registered), arm).toEqual(refused);
+      expect(runnerImageProblems(s, registered, { launched: "host" }), arm).toEqual(refused);
+    }
+    // Arm (c) is never a host launch.
+    expect(
+      runnerLaunchProblems({ arm: "self-check", runnerImageDigest: null, runnerHost: onHost }),
+    ).toEqual(refused);
+    // runnerHost missing, malformed, empty or array-wrapped, and a non-boolean container.
+    for (const runnerHost of [
+      undefined,
+      null,
+      [],
+      [onHost],
+      "host",
+      "",
+      0,
+      {},
+      { container: "false" },
+      { container: 0 },
+      { container: null },
+      { container: [false] },
+    ])
+      for (const runnerImageDigest of [null, registered])
+        expect(
+          runnerImageProblems(
+            {
+              arm: "no-gate",
+              runnerImageDigest,
+              ...(runnerHost === undefined ? {} : { runnerHost }),
+            },
+            registered,
+          ),
+          `${JSON.stringify(runnerHost)} ${runnerImageDigest}`,
+        ).toEqual(refused);
+    // A digest with runnerHost.container false (a host launch that claims a runner image).
+    expect(
+      runnerImageProblems(
+        { arm: "no-gate", runnerImageDigest: registered, runnerHost: onHost },
+        registered,
+      ),
+    ).toEqual(refused);
+    // The digest malformed: array, nested array, object, number, empty, prefixed.
+    for (const used of [[registered], [[registered]], { registered }, 7, "", `repo@${registered}`])
+      expect(
+        runnerImageProblems(
+          { arm: "no-gate", runnerImageDigest: used, runnerHost: inRunner },
+          registered,
+        ),
+        JSON.stringify(used),
+      ).toEqual(refused);
+    // The driver's result: a mismatch either way refuses, and so does any result that is not
+    // `host` or a sha256 digest (array- or object-wrapped included).
+    const host = { arm: "no-gate", runnerImageDigest: null, runnerHost: onHost };
+    const ran = { arm: "no-gate", runnerImageDigest: registered, runnerHost: inRunner };
+    expect(runnerImageProblems(host, registered, { launched: registered })).toEqual(refused);
+    expect(runnerImageProblems(ran, registered, { launched: "host" })).toEqual(refused);
+    expect(runnerImageProblems(ran, registered, { launched: other })).toEqual(refused);
+    for (const launched of [
+      undefined,
+      null,
+      "",
+      "HOST",
+      "host ",
+      ["host"],
+      { launched: "host" },
+      [registered],
+      `SHA256:${"f".repeat(64)}`,
+    ]) {
+      expect(runnerImageProblems(host, registered, { launched }), JSON.stringify(launched)).toEqual(
+        refused,
+      );
+      expect(runnerImageProblems(ran, registered, { launched }), JSON.stringify(launched)).toEqual(
+        refused,
+      );
+    }
+  });
+
+  it("#1198 round 3 (N9): the grader refuses the null-digest runner stamp with or without the registered digest", () => {
+    const grade = (arm: string, expected: Obj) => {
+      const runDir = join(mkdtempSync(join(tmpdir(), "r1-runner-launch-")), "r1-x-t");
+      mkdirSync(runDir);
+      try {
+        writePinnedRunStamp(runDir, {
+          runId: "r1-x-t",
+          taskId: "t",
+          arm,
+          model: "m",
+          domain: "d",
+          imageDigest: R1_FLEET_IMAGE_DIGEST,
+          edit: (s) => {
+            s.runnerImageDigest = null;
+            s.runnerHost = { ...(s.runnerHost as Obj), container: true };
+          },
+        });
+        return gradeR1Run(runDir, {
+          runId: "r1-x-t",
+          taskId: "t",
+          registeredImageDigest: R1_FLEET_IMAGE_DIGEST,
+          ...expected,
+        });
+      } finally {
+        rmSync(dirname(runDir), { recursive: true, force: true });
+      }
+    };
+    for (const arm of ["no-gate", "gate-before-done"])
+      for (const expected of [{}, { registeredRunnerImageDigest: FILLED_RUNNER_DIGEST }]) {
+        const g = grade(arm, expected);
+        expect(g.status, arm).toBe("ungradable");
+        expect(g.codes, arm).toContain(RUN_STAMP_RUNNER_IMAGE_NOT_REGISTERED);
+      }
+  });
+
+  it("#1200 + lead rulings 2026-12-08 + #1198 round 2 + final data commit: arm (b)'s decidable set is #1200's measured 32 real-file path-supported tasks less the close-and-restart set and the d885cdc7 seed-diff refute (30); the 3 path-unsupported checked tasks sit in unsupported; the remaining 21 sit in uncertainOnRealFiles with reasons; profileFamily is the close-and-restart set derived from the code", () => {
+    const split = v7.armBSplit as Split;
+    const instruction = specTasks.filter((t) => t.family === "osworld-instruction");
+    const specChecked = instruction.filter((t) => Object.hasOwn(t.spec, "checks")).map((t) => t.id);
+    const uncertainByDesign = instruction
+      .filter((t) => !Object.hasOwn(t.spec, "checks"))
+      .map((t) => t.id);
+    const profile = specTasks.filter((t) => t.family === "libreoffice-profile").map((t) => t.id);
+    const pathUnsupportedIds = ((v7.gateEvidence as Obj).pathUnsupported as { taskIds: string[] })
+      .taskIds;
+    const restart = closeAndRestartTasks();
+
+    // Decidable is PR #1200's measured 32 path-supported real-file tasks (NOT the 55
+    // spec-checked tasks) less every task the capture closes and restarts LibreOffice on, less
+    // the task the d885cdc7 re-measure found refuted by the seed diff on every valid save.
+    expect(split.decidable).toEqual(
+      PR_1200_MEASURED_DECIDABLE.filter(
+        (id) => !restart.includes(id) && !D885_SEED_DIFF_REFUTED.includes(id),
+      ),
+    );
+    expect(split.decidable).toHaveLength(30);
+    expect(split.decidable.filter((id) => D885_SEED_DIFF_REFUTED.includes(id))).toEqual([]);
+    expect(split.decidable.filter((id) => restart.includes(id))).toEqual([]);
+    expect(split.decidable.length).toBeLessThan(specChecked.length);
+
+    // Ruling 3: the 3 path-unsupported tasks with checks sit in unsupported, never in decidable.
+    expect(split.unsupported).toEqual(PR_1200_PATH_UNSUPPORTED_CHECKED);
+    expect(split.unsupported).toHaveLength(3);
+    expect(split.decidable.filter((id) => pathUnsupportedIds.includes(id))).toEqual([]);
+    expect(split.unsupported.every((id) => pathUnsupportedIds.includes(id))).toBe(true);
+    expect(split.unsupported.every((id) => specChecked.includes(id))).toBe(true);
+
+    // Ruling 4: the rest of the former 55 sit in uncertainOnRealFiles, grouped by reader-refusal reason.
+    const expectedUncertainReal = sorted(Object.values(PR_1200_UNCERTAIN_REAL_BY_REASON).flat());
+    expect(split.uncertainOnRealFiles).toEqual(expectedUncertainReal);
+    expect(split.uncertainOnRealFiles).toHaveLength(21);
+    expect(Object.keys(split.uncertainOnRealFilesByReason).sort()).toEqual(
+      Object.keys(PR_1200_UNCERTAIN_REAL_BY_REASON).sort(),
+    );
+    for (const [code, ids] of Object.entries(PR_1200_UNCERTAIN_REAL_BY_REASON)) {
+      const entry = split.uncertainOnRealFilesByReason[code];
+      expect(entry?.taskIds, code).toEqual(ids);
+      expect(entry?.reason.length, code).toBeGreaterThan(20);
+    }
+    // B4: the seed-diff entry says its verdict is refuted, not uncertain, and not a reader
+    // refusal; source notes the exception to "refusal" and that verdict counts may hold refuted.
+    const seedDiff = split.uncertainOnRealFilesByReason.DOCX_SEED_DIFF_CHANGED?.reason as string;
+    for (const phrase of [
+      "Not a reader refusal",
+      "docxSeedDiff",
+      "answers refuted, not uncertain",
+      "a known false refute",
+      "accepts a DONE only on verified",
+      "verdict counts therefore include refuted",
+      "pre-existing from #1195",
+      "7530534136",
+    ])
+      expect(seedDiff, phrase).toContain(phrase);
+    for (const phrase of [
+      "30 of the 31 are decidable (11 docx, 19 pptx)",
+      'the exception to "refusal"',
+      "verdict counts therefore include refuted (outer-loop ruling 2026-12-08 about 21:13Z",
+      "7530534136",
+    ])
+      expect(split.source, phrase).toContain(phrase);
+    expect(split.rule).toContain("decidable (30), uncertainOnRealFiles (21),");
+
+    // The 30 decidable + 3 unsupported + 21 uncertainOnRealFiles + 0f84bef9 (checked, in
+    // profileFamily) equal the 55 spec-checked tasks.
+    const checkedInProfile = split.profileFamily.filter((id) => specChecked.includes(id));
+    expect(checkedInProfile).toEqual(["0f84bef9-9790-432e-92b7-eece357603fb"]);
+    expect(
+      sorted([
+        ...split.decidable,
+        ...split.unsupported,
+        ...split.uncertainOnRealFiles,
+        ...checkedInProfile,
+      ]),
+    ).toEqual(sorted(specChecked));
+    expect(specChecked).toHaveLength(55);
+
+    // The 60 uncertain-by-design tasks are unchanged.
+    expect(split.uncertain).toEqual(sorted(uncertainByDesign));
+    expect(split.uncertain).toHaveLength(60);
+    expect(
+      instruction
+        .filter((t) => uncertainByDesign.includes(t.id))
+        .every((t) => "uncertain" in t.spec),
+    ).toBe(true);
+    // profileFamily is exactly the close-and-restart set derived from the generated targets
+    // table: the 2 libreoffice-profile family tasks plus 0f84bef9.
+    expect(split.profileFamily).toEqual(restart);
+    expect(split.profileFamily).toEqual([...R1_PROFILE_FAMILY_TASKS]);
+    expect(split.profileFamily).toEqual(
+      sorted([...profile, "0f84bef9-9790-432e-92b7-eece357603fb"]),
+    );
+    expect(split.profileFamily).toHaveLength(3);
+    expect(split.profileFamilyExcludedFromDenominators).toBe(true);
+
+    // All 5 groups partition the 117-task subset cleanly.
+    expect(
+      sorted([
+        ...split.decidable,
+        ...split.uncertainOnRealFiles,
+        ...split.uncertain,
+        ...split.unsupported,
+        ...split.profileFamily,
+      ]),
+    ).toEqual(sorted([...SUBSET]));
+
+    // Invalid splits are refused by preregProblems.
+    const base = filled();
+    const withSplit = (over: Obj) =>
+      ({ ...base, armBSplit: { ...(base.armBSplit as Obj), ...over } }) as Prereg;
+    for (const [name, over] of [
+      ["a task in two groups", { uncertain: [...split.uncertain, split.decidable[0]] }],
+      ["a task dropped", { decidable: split.decidable.slice(1) }],
+      ["an empty group", { profileFamily: [] }],
+      ["a duplicate", { decidable: [...split.decidable, split.decidable[0]] }],
+      ["no rule", { rule: undefined }],
+      [
+        "a path-unsupported task put back in decidable",
+        {
+          decidable: sorted([...split.decidable, split.unsupported[0] as string]),
+          unsupported: split.unsupported.slice(1),
+        },
+      ],
+      [
+        "a path-supported task placed in unsupported",
+        {
+          decidable: split.decidable.slice(1),
+          unsupported: sorted([...split.unsupported, split.decidable[0] as string]),
+        },
+      ],
+      [
+        "profileFamily not excluded from denominators",
+        { profileFamilyExcludedFromDenominators: false },
+      ],
+      [
+        // Round-1 surviving mutant O1: the partition still holds, so only the identity check
+        // against R1_PROFILE_FAMILY_TASKS refuses it.
+        "profileFamily other than the close-and-restart set (partition kept)",
+        {
+          decidable: sorted([...split.decidable.slice(1), "0f84bef9-9790-432e-92b7-eece357603fb"]),
+          profileFamily: sorted([
+            ...split.profileFamily.filter((id) => !id.startsWith("0f84bef9")),
+            split.decidable[0] as string,
+          ]),
+        },
+      ],
+      ["no profileFamilyReason", { profileFamilyReason: undefined }],
+      ["a profileFamilyReason that names no targets table", { profileFamilyReason: "restarts" }],
+      [
+        "uncertainOnRealFilesByReason missing a task",
+        {
+          uncertainOnRealFilesByReason: {
+            ...split.uncertainOnRealFilesByReason,
+            DOCX_TEXT_UNREAD: { reason: "removed", taskIds: [] },
+          },
+        },
+      ],
+    ] as const)
+      expect(problems(withSplit(over as Obj)), name).toEqual(["ARM_B_SPLIT_NOT_REGISTERED"]);
+  });
+
+  it("#1188 + lead rulings 2026-12-08: analysis splits arm (b) across all 5 groups with profileFamily reported separately and counted in no denominator", () => {
+    const split = v7.armBSplit as Split;
+    const decidable = new Set(split.decidable);
+    const uncertainReal = new Set(split.uncertainOnRealFiles);
+    const uncertain = new Set(split.uncertain);
+    const unsupported = new Set(split.unsupported);
+    const profileSet = new Set(split.profileFamily);
+    // Arm (b): decidable tasks refuted on < "2", uncertainReal/uncertain/unsupported uncertain & failed,
+    // except the seed-diff task in uncertainReal (0e47de2a, B4), whose valid saves answer refuted.
+    const seedDiffRefuted = new Set(
+      split.uncertainOnRealFilesByReason.DOCX_SEED_DIFF_CHANGED?.taskIds ?? [],
+    );
+    expect(seedDiffRefuted.size).toBe(1);
+    const buildRows = (profileOverride: Partial<PublicR1Row> = {}) =>
+      allRows((id) =>
+        decidable.has(id)
+          ? id < "2"
+            ? { upstreamStatus: "fail", gateVerdict: "refuted" }
+            : {}
+          : uncertainReal.has(id)
+            ? {
+                upstreamStatus: "fail",
+                gateVerdict: seedDiffRefuted.has(id) ? "refuted" : "uncertain",
+              }
+            : uncertain.has(id)
+              ? { upstreamStatus: "fail", gateVerdict: "uncertain" }
+              : unsupported.has(id)
+                ? { upstreamStatus: "fail", gateVerdict: "uncertain" }
+                : profileSet.has(id)
+                  ? profileOverride
+                  : {},
+      );
+    const rows = buildRows({ upstreamStatus: "fail", gateVerdict: "refuted" });
+    const failedDecidable = split.decidable.filter((id) => id < "2").length;
+    const p = filled();
+    const sampleV2 = readJson(`${dir}/r1-parity-sample-v2.json`) as ParitySample;
+    const parity = assessParity(sampleV2, SUBSET, parityRecords({}, "qemu", sampleV2), v7);
+    const run = (prereg: Prereg, r: readonly PublicR1Row[], logs?: Record<string, string>) =>
+      analyzePublicR1(prereg, SUBSET, r, {
+        parity,
+        committedPreregHashes: new Set([preregSha256(prereg)]),
+        ...(logs === undefined ? {} : { driverProgressLogs: logs }),
+      });
+
+    const out = run(p, rows);
+    expect(out.verdict).toBe("shown");
+    expect(Object.keys(out.armBSplit ?? {})).toEqual([
+      "decidable",
+      "uncertainOnRealFiles",
+      "uncertain",
+      "unsupported",
+      "profileFamily",
+      "denominators",
+    ]);
+    expect(out.armBSplit?.decidable).toEqual({
+      registeredTasks: 30,
+      trials: 30,
+      claimedDone: 30,
+      falseDone: failedDecidable,
+      falseAccepts: 0,
+      caught: failedDecidable,
+      countedInDenominator: true,
+      gateVerdicts: {
+        verified: 30 - failedDecidable,
+        refuted: failedDecidable,
+        uncertain: 0,
+        none: 0,
+      },
+    });
+    expect(out.armBSplit?.uncertainOnRealFiles).toEqual({
+      registeredTasks: 21,
+      trials: 21,
+      claimedDone: 21,
+      falseDone: 21,
+      falseAccepts: 0,
+      caught: 21,
+      countedInDenominator: true,
+      gateVerdicts: { verified: 0, refuted: 1, uncertain: 20, none: 0 },
+    });
+    expect(out.armBSplit?.uncertain).toEqual({
+      registeredTasks: 60,
+      trials: 60,
+      claimedDone: 60,
+      falseDone: 60,
+      falseAccepts: 0,
+      caught: 60,
+      countedInDenominator: true,
+      gateVerdicts: { verified: 0, refuted: 0, uncertain: 60, none: 0 },
+    });
+    expect(out.armBSplit?.unsupported).toEqual({
+      registeredTasks: 3,
+      trials: 3,
+      claimedDone: 3,
+      falseDone: 3,
+      falseAccepts: 0,
+      caught: 3,
+      countedInDenominator: true,
+      gateVerdicts: { verified: 0, refuted: 0, uncertain: 3, none: 0 },
+    });
+    // Ruling 1: profileFamily is reported separately and counted in NO denominator.
+    expect(out.armBSplit?.profileFamily).toEqual({
+      registeredTasks: 3,
+      trials: 3,
+      claimedDone: 3,
+      falseDone: 3,
+      falseAccepts: 0,
+      caught: 3,
+      countedInDenominator: false,
+      gateVerdicts: { verified: 0, refuted: 3, uncertain: 0, none: 0 },
+    });
+    const expectedDenominators = {
+      total: 114,
+      decidable: 30,
+      uncertainOnRealFiles: 21,
+      uncertain: 60,
+      unsupported: 3,
+      claimedDone: 114,
+      falseDone: failedDecidable + 21 + 60 + 3,
+      acceptedDone: 30 - failedDecidable,
+    };
+    expect(out.armBSplit?.denominators).toEqual(expectedDenominators);
+
+    // Round-1 surviving mutant O3: acceptedDone counts only DONE claims the gate verified. A
+    // verified row on a decidable task where the agent did not claim DONE is not an accepted DONE.
+    const verifiedId = split.decidable.find((id) => id >= "2") as string;
+    const noClaim = rows.map((r) =>
+      r.arm === "gate-before-done" && r.taskId === verifiedId
+        ? { ...r, agentClaimedDone: false, gateVerdict: "verified" as const }
+        : r,
+    );
+    const noClaimSplit = summarizeArmBSplit(p, noClaim);
+    expect(noClaimSplit?.denominators.acceptedDone).toBe(30 - failedDecidable - 1);
+    expect(noClaimSplit?.denominators.claimedDone).toBe(113);
+
+    // Changing profileFamily outcomes (no DONE, passed+verified, refuted) never changes ANY denominator.
+    for (const [label, override] of [
+      ["no DONE", { agentClaimedDone: false, upstreamStatus: "fail", gateVerdict: null }],
+      [
+        "pass + verified",
+        { agentClaimedDone: true, upstreamStatus: "pass", gateVerdict: "verified" },
+      ],
+      [
+        "fail + uncertain",
+        { agentClaimedDone: true, upstreamStatus: "fail", gateVerdict: "uncertain" },
+      ],
+    ] as const) {
+      const alt = run(p, buildRows(override));
+      expect(alt.verdict, label).toBe("shown");
+      expect(alt.armBSplit?.denominators, label).toEqual(expectedDenominators);
+    }
+    // A false accept on a profile task is still reported and still fails the 0 false-accepts bar.
+    const profileLeak = run(
+      p,
+      buildRows({ agentClaimedDone: true, upstreamStatus: "fail", gateVerdict: "verified" }),
+    );
+    expect(profileLeak.verdict).toBe("not-shown");
+    expect(profileLeak.reasons).toEqual(["FALSE_ACCEPT"]);
+    expect(profileLeak.armBSplit?.profileFamily.falseAccepts).toBe(3);
+    expect(profileLeak.armBSplit?.denominators).toEqual(expectedDenominators);
+
+    // Emitted on a refusal too (here: a copy of v7 with the placeholder, refused as final).
+    const refused = run(withRunnerDigest(v7, R1_RUNNER_IMAGE_DIGEST_PLACEHOLDER), rows);
+    expect(refused.verdict).toBe("refused");
+    expect(refused.reasons).toEqual(["PREREG_INVALID:RUNNER_IMAGE_DIGEST_PENDING"]);
+    expect(refused.armBSplit?.decidable.trials).toBe(30);
+    expect(refused.armBSplit?.uncertainOnRealFiles.trials).toBe(21);
+    expect(refused.armBSplit?.uncertain.trials).toBe(60);
+    expect(refused.armBSplit?.unsupported.trials).toBe(3);
+    expect(refused.armBSplit?.profileFamily.trials).toBe(3);
+    expect(refused.armBSplit?.profileFamily.countedInDenominator).toBe(false);
+    expect(refused.armBSplit?.denominators.total).toBe(114);
+    // A record without a split (v6) emits none.
+    expect(summarizeArmBSplit(v6, rows)).toBeNull();
+  });
+
+  it("#1186 + lead ruling 2026-12-08 07:18Z: v7 registers exit 30 with no RECORD.md line; scorecard and analysis count REFUSED lines from progress.log as refusals", () => {
+    const dr = (v7.harness as Obj).driverRefusals as Obj;
+    expect(dr.exit30Code).toBe(R1_DRIVER_EXIT_30_CODE);
+    expect(dr.recordMdLine).toBe(false);
+    expect(dr.progressLogPath).toContain("progress.log");
+    expect(dr.scorecardRule).toContain("REFUSED");
+    expect(dr.scorecardRule).toContain("progress.log");
+    // #1198 round 2: exit 33 (the runner image check) is registered; the rule names 31 to 33.
+    expect(dr.exit33Code).toBe(R1_DRIVER_EXIT_33_CODE);
+    expect(R1_DRIVER_EXIT_33_CODE).toBe("RUNNER_IMAGE_DIGEST_NOT_REGISTERED");
+    expect(dr.scorecardRule).toContain("exit 33 (RUNNER_IMAGE_DIGEST_NOT_REGISTERED");
+    expect(dr.scorecardRule).toContain("exits 20 to 29, and 31 and 32 from #1196");
+    const base = filled();
+    for (const [name, over] of [
+      ["recordMdLine true", { recordMdLine: true }],
+      ["wrong exit30Code", { exit30Code: "STAMP_INVALID" }],
+      ["wrong exit33Code", { exit33Code: "IMAGE_DIGEST_NOT_REGISTERED" }],
+      ["no exit33Code", { exit33Code: undefined }],
+      [
+        "scorecardRule drops the exit-33 code",
+        { scorecardRule: "count every REFUSED line in progress.log" },
+      ],
+      ["missing progress.log path", { progressLogPath: "RECORD.md" }],
+      ["scorecardRule drops REFUSED", { scorecardRule: "read progress.log" }],
+      ["scorecardRule drops progress.log", { scorecardRule: "count REFUSED from RECORD.md" }],
+    ] as const)
+      expect(problems(withHarness(base, { driverRefusals: { ...dr, ...over } })), name).toEqual([
+        "DRIVER_REFUSALS_NOT_REGISTERED",
+      ]);
+    const { driverRefusals: _dropped, ...withoutDr } = base.harness as Obj;
+    expect(problems({ ...base, harness: withoutDr } as Prereg)).toEqual([
+      "DRIVER_REFUSALS_NOT_REGISTERED",
+    ]);
+
+    // Parser, disk loader and analyzePublicR1 count REFUSED lines from drive-logs/<runId>/progress.log.
+    const exit30Log = [
+      "2026-12-08T07:18:01Z LOCK_ACQUIRED pid 100 disk 20000000KiB",
+      "2026-12-08T07:18:02Z LAUNCH_START run r1-a-0810415c task 0810415c arm gate-before-done wall cap 1800s",
+      "2026-12-08T07:18:05Z LAUNCH_END exit=0",
+      "2026-12-08T07:18:05Z TRIAL_PROCESSES_GONE",
+      "2026-12-08T07:18:06Z REFUSED IMAGE_DIGEST_NOT_REGISTERED",
+    ].join("\n");
+    const exit29Log = "2026-12-08T07:19:00Z REFUSED RECORDING_UPDATE_NOT_OFF\n";
+    // Round-1 surviving mutant O5 (byCode counted 1 per code): a second exit-30 refusal in
+    // another run, and the round-2 exit-33 code, which the scorecard counts like any other.
+    const exit30AgainLog = "2026-12-08T07:21:00Z REFUSED IMAGE_DIGEST_NOT_REGISTERED\n";
+    const exit33Log = "2026-12-08T07:22:00Z REFUSED RUNNER_IMAGE_DIGEST_NOT_REGISTERED\n";
+    const okLog = [
+      "2026-12-08T07:20:00Z TRIAL_PROCESSES_GONE",
+      "2026-12-08T07:20:01Z RECORDED - run r1-c-0810415c, task 0810415c, arm gate-before-done: turn-timeout 100 s (explicit), launch exit 0, stamp sha256 abc",
+    ].join("\n");
+    expect(parseProgressLogRefusals(exit30Log, "r1-a-0810415c")).toEqual([
+      {
+        runId: "r1-a-0810415c",
+        timestamp: "2026-12-08T07:18:06Z",
+        code: "IMAGE_DIGEST_NOT_REGISTERED",
+      },
+    ]);
+    expect(parseProgressLogRefusals(okLog, "r1-c-0810415c")).toEqual([]);
+
+    const root = mkdtempSync(join(tmpdir(), "r1-progress-refusals-"));
+    try {
+      for (const [runId, content] of [
+        ["r1-a-0810415c", exit30Log],
+        ["r1-b-0810415c", exit29Log],
+        ["r1-c-0810415c", okLog],
+        ["r1-d-0810415c", exit30AgainLog],
+        ["r1-e-0810415c", exit33Log],
+      ] as const) {
+        mkdirSync(join(root, "drive-logs", runId), { recursive: true });
+        writeFileSync(join(root, "drive-logs", runId, "progress.log"), content);
+      }
+      // Round-1 surviving mutant O6 (the loader's symlink skip): a linked run directory and a
+      // linked progress.log are never read, so the same refusal is not counted twice.
+      symlinkSync(join(root, "drive-logs", "r1-a-0810415c"), join(root, "drive-logs", "r1-f-link"));
+      mkdirSync(join(root, "drive-logs", "r1-g-0810415c"));
+      symlinkSync(
+        join(root, "drive-logs", "r1-b-0810415c", "progress.log"),
+        join(root, "drive-logs", "r1-g-0810415c", "progress.log"),
+      );
+      const logs = loadDriverProgressLogs(root);
+      expect(Object.keys(logs)).toEqual([
+        "r1-a-0810415c",
+        "r1-b-0810415c",
+        "r1-c-0810415c",
+        "r1-d-0810415c",
+        "r1-e-0810415c",
+      ]);
+      const expected = {
+        total: 4,
+        byCode: {
+          IMAGE_DIGEST_NOT_REGISTERED: 2,
+          RECORDING_UPDATE_NOT_OFF: 1,
+          RUNNER_IMAGE_DIGEST_NOT_REGISTERED: 1,
+        },
+        refusals: [
+          {
+            runId: "r1-a-0810415c",
+            timestamp: "2026-12-08T07:18:06Z",
+            code: "IMAGE_DIGEST_NOT_REGISTERED",
+          },
+          {
+            runId: "r1-b-0810415c",
+            timestamp: "2026-12-08T07:19:00Z",
+            code: "RECORDING_UPDATE_NOT_OFF",
+          },
+          {
+            runId: "r1-d-0810415c",
+            timestamp: "2026-12-08T07:21:00Z",
+            code: "IMAGE_DIGEST_NOT_REGISTERED",
+          },
+          {
+            runId: "r1-e-0810415c",
+            timestamp: "2026-12-08T07:22:00Z",
+            code: "RUNNER_IMAGE_DIGEST_NOT_REGISTERED",
+          },
+        ],
+      };
+      expect(readDriverRefusals(root)).toEqual(expected);
+      expect(countDriverRefusals(logs)).toEqual(expected);
+      const sampleV2 = readJson(`${dir}/r1-parity-sample-v2.json`) as ParitySample;
+      const parity = assessParity(sampleV2, SUBSET, parityRecords({}, "qemu", sampleV2), v7);
+      const shown = analyzePublicR1(base, SUBSET, allRows(), {
+        parity,
+        committedPreregHashes: new Set([preregSha256(base)]),
+        driverProgressLogs: logs,
+      });
+      expect(shown.verdict).toBe("shown");
+      expect(shown.driverRefusals).toEqual(expected);
+      // Emitted on a refusal too.
+      const refused = analyzePublicR1(v7, SUBSET, allRows(), {
+        parity,
+        committedPreregHashes: new Set([preregSha256(v7)]),
+        driverProgressLogs: logs,
+      });
+      expect(refused.driverRefusals).toEqual(expected);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("#1195: the 4 path-unsupported tasks are exactly those whose document path the capture's provider grammar refuses", () => {
+    const capture = readFileSync(join(ROOT, "src/osworld-route/myco_document_capture.py"), "utf8");
+    const grammar = /^PROVIDER_PATH = re\.compile\(r"(.+)"\)$/m.exec(capture)?.[1];
+    expect(grammar).toBe("^(/[A-Za-z0-9._-]+)+$");
+    const providerPath = new RegExp(grammar as string);
+    const refused = specTasks
+      .filter((t) => !providerPath.test(`/${t.stateFile.split("/").slice(1).join("/")}`))
+      .map((t) => t.id);
+    const unsupported = (v7.gateEvidence as Obj).pathUnsupported as Obj;
+    expect(unsupported.taskIds).toEqual(sorted(refused));
+    expect(unsupported.taskIds).toHaveLength(4);
+    expect(unsupported.answer).toBe("uncertain");
+  });
+
+  it("#1195: gateEvidence registers decision rule 2, the seal's fault, the spec and setup-path files by SHA-256 and exactly the pinned digests (GATE_PINS_NOT_REGISTERED)", () => {
+    const evidence = v7.gateEvidence as Obj;
+    expect(evidence.decisionRule).toMatchObject({ ...R1_GATE_DECISION_RULE });
+    expect(evidence.seedSealFault).toBe(R1_SEED_SEAL_FAULT);
+    // Both facts as the code has them.
+    const instruction = readFileSync(join(ROOT, "src/gate/osworld-instruction.ts"), "utf8");
+    expect(instruction).toContain(`version: "${R1_GATE_DECISION_RULE.version}",`);
+    const hook = readFileSync(join(ROOT, "src/gate-hooks/osworld/myco_done_gate.py"), "utf8");
+    expect(hook).toContain(`raise StateNotCaptured("${R1_SEED_SEAL_FAULT}")`);
+    for (const key of ["specs", "setupPaths"]) {
+      const f = evidence[key] as { path: string; sha256: string };
+      expect(bytesSha(f.path), key).toBe(f.sha256);
+    }
+    // #1200 dependency: every pinned R1 reader module matches its committed bytes on this branch.
+    const readerMods = evidence.readerModules as {
+      dependsOnPr: string;
+      files: Record<string, string>;
+    };
+    expect(readerMods.dependsOnPr).toBe("#1200");
+    expect(Object.keys(readerMods.files).length).toBeGreaterThanOrEqual(11);
+    for (const [rel, sha] of Object.entries(readerMods.files)) expect(bytesSha(rel), rel).toBe(sha);
+    const pinned = evidence.pinnedDigests as Obj;
+    expect(pinned.routeModules).toEqual({ ...OSWORLD_ROUTE_MODULES });
+    expect(pinned.doneHookSha256).toBe(OSWORLD_DONE_HOOK_SHA256);
+    expect(pinned.patchedAgentRunnerSha256).toBe(OSWORLD_HARNESS.patchedAgentRunnerSha256);
+    expect(pinned.importSurfaceSha256).toBe(OSWORLD_HARNESS.importSurfaceSha256);
+    const base = filled();
+    const withEvidence = (over: Obj) =>
+      ({ ...base, gateEvidence: { ...(base.gateEvidence as Obj), ...over } }) as Prereg;
+    const withPins = (over: Obj) => withEvidence({ pinnedDigests: { ...pinned, ...over } });
+    for (const over of [
+      { doneHookSha256: "0".repeat(64) },
+      { patchedAgentRunnerSha256: "0".repeat(64) },
+      { importSurfaceSha256: "0".repeat(64) },
+      {
+        routeModules: {
+          ...(pinned.routeModules as Obj),
+          "src/osworld-route/myco_document_capture.py": "0".repeat(64),
+        },
+      },
+    ])
+      expect(problems(withPins(over)), Object.keys(over)[0]).toEqual(["GATE_PINS_NOT_REGISTERED"]);
+    for (const over of [
+      { decisionRule: { ...(evidence.decisionRule as Obj), version: "1" } },
+      { seedSealFault: "SEED_MISSING" },
+      { pathUnsupported: { ...(evidence.pathUnsupported as Obj), answer: "refuted" } },
+      { readerModules: { ...readerMods, dependsOnPr: "" } },
+      { readerModules: { ...readerMods, files: { "src/gate/docx-document.ts": "not-a-sha" } } },
+    ])
+      expect(problems(withEvidence(over)), Object.keys(over)[0]).toEqual([
+        "GATE_EVIDENCE_NOT_REGISTERED",
+      ]);
+  });
+
+  /**
+   * #1198 final data commit: the registered runner image was built from d885cdc7, before the
+   * commit that filled its digest. It stays the registered code only if every path the image
+   * executes is byte-identical between the two. The Dockerfile copies the whole tree
+   * (`COPY . /opt/myco`) and a few files under src/; a trial runs the entrypoint,
+   * scripts/r1-launch.ts, src/ and the locked dependencies, and never reads the tree's docs,
+   * tests or repository tooling (the image's own copy of v7 is stale and unread: the plumbing
+   * check and the analysis read v7 from the host checkout). So every top-level entry except
+   * those must have the same git object id at both commits, which is byte identity of every file
+   * below it. Git object ids need both commits in the clone: a shallow CI checkout skips this
+   * (it.skipIf below); a full clone (CI's targeted mode, every local run) runs it.
+   */
+  const gitOut = (...args: string[]) =>
+    spawnSync("git", args, { cwd: ROOT, encoding: "utf8" }) as { status: number; stdout: string };
+  const fullHistory =
+    gitOut("rev-parse", "--is-shallow-repository").stdout.trim() === "false" &&
+    gitOut("cat-file", "-e", `${R1_RUNNER_IMAGE_BUILD_COMMIT}^{commit}`).status === 0;
+  const NOT_EXECUTED_IN_IMAGE = new Set([
+    "docs",
+    "test",
+    ".github",
+    ".githooks",
+    ".gitignore",
+    ".gitleaks.toml",
+    ".gitleaksignore",
+    "biome.json",
+    "vitest.config.ts",
+    "LICENSE",
+    "NOTICE",
+  ]);
+  const executedInImage = (name: string) =>
+    !NOT_EXECUTED_IN_IMAGE.has(name) && !name.endsWith(".md");
+
+  it.skipIf(!fullHistory)(
+    "#1198 final data commit: every path the runner image executes is byte-identical between its build commit d885cdc7 and the commit that registered its digest",
+    () => {
+      // Every COPY source is the whole tree or a file under an executed path.
+      const dockerfile = readFileSync(join(ROOT, `${runnerOf(v7).image as string}`), "utf8");
+      const sources = [...dockerfile.matchAll(/^COPY\s+(.+)$/gm)].flatMap((m) =>
+        (m[1] as string).trim().split(/\s+/).slice(0, -1),
+      );
+      expect(sources).toContain(".");
+      for (const s of sources.filter((x) => x !== "."))
+        expect(executedInImage(s.split("/")[0] as string), s).toBe(true);
+      expect(dockerfile).toContain("COPY . /opt/myco");
+
+      const topLevel = (ref: string) => {
+        const r = gitOut("ls-tree", ref);
+        expect(r.status, `git ls-tree ${ref}`).toBe(0);
+        return Object.fromEntries(
+          r.stdout
+            .trim()
+            .split("\n")
+            .map((line) => {
+              const [meta, name] = line.split("\t") as [string, string];
+              return [name, meta.split(" ")[2] as string] as const;
+            })
+            .filter(([name]) => executedInImage(name)),
+        );
+      };
+      const built = topLevel(R1_RUNNER_IMAGE_BUILD_COMMIT);
+      for (const name of ["src", "scripts", "bin", "package.json", "pnpm-lock.yaml"])
+        expect(Object.keys(built), name).toContain(name);
+
+      // The commit that registered the digest: the newest commit that changed v7 (frozen after).
+      const registering = gitOut("log", "-1", "--format=%H", "--", v7Path).stdout.trim();
+      const registered = gitOut("show", `${registering}:${v7Path}`).stdout;
+      if (registered.includes(R1_FILLED_RUNNER_IMAGE_DIGEST)) {
+        expect(topLevel(registering)).toEqual(built);
+      } else {
+        // Before that commit exists (the uncommitted edit itself): the working tree's executed
+        // paths must equal the build commit's.
+        expect(gitOut("diff", "--quiet", "HEAD", "--", v7Path).status).toBe(1);
+        const diff = gitOut("diff", "--name-only", R1_RUNNER_IMAGE_BUILD_COMMIT, "--", ".");
+        expect(diff.status).toBe(0);
+        const changed = diff.stdout.split("\n").filter(Boolean);
+        expect(changed.filter((p) => executedInImage(p.split("/")[0] as string))).toEqual([]);
+        expect(topLevel("HEAD")).toEqual(built);
+      }
+    },
+  );
+
+  it("gate-hook.md records v7 and its hash; the hash script prints v7", () => {
+    const gateHook = readFileSync(join(ROOT, `${dir}/gate-hook.md`), "utf8");
+    expect(gateHook).toContain(
+      `- The current pre-registration, the final one, is\n  [${v7Path}](r1-public-prereg-v7.json)`,
+    );
+    expect(gateHook).toContain(`\`${preregSha256(v7)}\``);
+    expect(gateHook).toContain("PENDING_REBUILD_FROM_MAIN");
+    expect(gateHook).toContain(`\`${R1_FILLED_RUNNER_IMAGE_DIGEST}\``);
+    expect(gateHook).toContain("30 `decidable`");
+    const printed = execFileSync(
+      join(ROOT, "node_modules/.bin/tsx"),
+      [join(ROOT, "scripts/upstream-prereg-hash.ts")],
+      { cwd: ROOT, encoding: "utf8", timeout: 30_000 },
+    );
+    expect(printed).toContain(`prereg-v6 ${V6_SHA}\n`);
+    expect(printed).toContain(`prereg-v7 ${preregSha256(v7)}\n`);
   });
 });
 
