@@ -19,6 +19,7 @@ import {
   type LedgerHead,
 } from "../../src/m2/attempt-ledger.ts";
 import type { PackInput, PackManifest, TrialOps } from "../../src/m2/evidence.ts";
+import { digestManifestPathFor, packDigestManifest } from "../../src/m2/pack-digests.ts";
 
 const FIX = "a".repeat(64);
 const INSTR = "b".repeat(64);
@@ -362,5 +363,16 @@ export function writePack(
   writeFileSync(join(dir, "arm.jsonl"), jsonl(trials.map((t) => t.arm)));
   writeFileSync(join(dir, "grades.jsonl"), jsonl(trials.map((t) => t.grade)));
   writeFileSync(join(dir, "ops.jsonl"), jsonl(trials.map((t) => t.ops)));
+  writeDigestManifest(dir);
   return dir;
+}
+
+/**
+ * Test data only: writes the canonical digest manifest of pack `dir` as it stands (#814), with
+ * none of `writePackDigests`'s guards, so a fixture pack is checked for what it is testing and
+ * not refused for a missing manifest. Call it again after changing a fixture pack's files.
+ */
+export function writeDigestManifest(dir: string): void {
+  mkdirSync(dirname(digestManifestPathFor(dir)), { recursive: true });
+  writeFileSync(digestManifestPathFor(dir), packDigestManifest(dir));
 }
