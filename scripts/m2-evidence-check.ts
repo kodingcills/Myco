@@ -9,6 +9,13 @@
  * experiment row; schemas/m2-ab-pack.ts) and is checked by src/m2/ab-pack.ts. Every other pack is
  * an R pack, checked by src/m2/evidence.ts, which refuses the A/B manifest and A/B rows.
  *
+ * A pack whose pack.json says `myco.m2.public-r1-pack/1` is a public-R1 pack (the measured OSWorld
+ * R1 run under the frozen v7 pre-registration; schemas/m2-public-r1-pack.ts) and is checked by
+ * src/m2/public-r1-pack.ts. `--r1-root DIR` (named packs only) also re-derives each public-R1 pack
+ * from the measured results root DIR and refuses any committed file that differs:
+ *
+ *   npx tsx scripts/m2-evidence-check.ts --r1-root DIR PACK_DIR...
+ *
  * DIR defaults to docs/research/experiments. Every `m2-*` directory there is a pack and
  * must hold a valid pack.json (a directory without one fails, so evidence cannot skip the
  * check by leaving the manifest out). `--all` with no pack at all prints an empty list and
@@ -34,9 +41,27 @@ import {
   SIGN_TEST_UNDERPOWERED,
 } from "../src/m2/evidence.ts";
 import { packProvenanceErrors } from "../src/m2/provenance.ts";
+import {
+  checkPublicR1Pack,
+  PUBLIC_R1_PACK_SCHEMA,
+  readPublicR1Pack,
+} from "../src/m2/public-r1-pack.ts";
 
 const ROOT = resolve(import.meta.dirname, "..");
-const args = process.argv.slice(2);
+let args = process.argv.slice(2);
+let r1Root: string | undefined;
+if (args[0] === "--r1-root") {
+  if (args[1] === undefined || args[1].startsWith("--")) {
+    process.stderr.write("usage: m2-evidence-check.ts --r1-root DIR PACK_DIR...\n");
+    process.exit(2);
+  }
+  r1Root = resolve(args[1]);
+  args = args.slice(2);
+  if (args.length === 0 || args.some((a) => a.startsWith("--"))) {
+    process.stderr.write("usage: m2-evidence-check.ts --r1-root DIR PACK_DIR...\n");
+    process.exit(2);
+  }
+}
 
 if (args[0] === "--constants") {
   process.stdout.write(
@@ -54,6 +79,7 @@ if (args[0] === "--constants") {
       abAlpha: AB_ALPHA,
       abEvidenceUse: AB_EVIDENCE_USE,
       abPackSchema: AB_PACK_SCHEMA,
+      publicR1PackSchema: PUBLIC_R1_PACK_SCHEMA,
     })}\n`,
   );
   process.exit(0);
@@ -101,6 +127,21 @@ function packSchema(dir: string): unknown {
 }
 
 const packs = dirs.map((dir) => {
+  if (packSchema(dir) === PUBLIC_R1_PACK_SCHEMA) {
+    // Its own reader and check (src/m2/public-r1-pack.ts): derived rows and hashes, v7's own
+    // analysis, and the not-recorded process fields failing closed. Not an R pack: checkPack's
+    // manifest schema refuses this manifest, so none of its checks is bypassed or loosened.
+    return {
+      pack: relative(ROOT, dir) || ".",
+      result: checkPublicR1Pack(readPublicR1Pack(dir, ROOT, r1Root)),
+    };
+  }
+  if (r1Root !== undefined) {
+    return {
+      pack: relative(ROOT, dir) || ".",
+      result: { ok: false, errors: ["--r1-root applies to public-R1 packs only"] },
+    };
+  }
   if (packSchema(dir) === AB_PACK_SCHEMA) {
     const input = readAbPack(dir, ROOT);
     const result = checkAbPack(input);

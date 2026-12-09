@@ -18,13 +18,15 @@ import {
   trial,
   writePack,
 } from "./pack-fixture.ts";
+import { scorecardSkeleton } from "./scorecard-skeleton.ts";
 
 // TIF-273: scripts/m2-scorecard-check.py recomputes every number in docs/m2-scorecard.md
 // from committed evidence packs and fails on a mismatch, an unattributed number, an
 // unknown heading or zero input. Fixture packs live in private temp dirs.
 const CHECK = "scripts/m2-scorecard-check.py";
-const DOC = "docs/m2-scorecard.md";
-const COMMITTED = readFileSync(DOC, "utf8");
+// The committed doc with its R1 row put back to PENDING: the fixture roots below do not hold the
+// public-R1 pack the committed R1 row cites (scorecard-skeleton.ts).
+const COMMITTED = scorecardSkeleton();
 const PLAN = readFileSync("docs/product/m2-plan-draft.md", "utf8");
 const T = 120_000;
 
@@ -181,13 +183,13 @@ const PREREG_GATE = (row: string) =>
 
 describe("m2-scorecard-check: the committed skeleton", () => {
   it(
-    "passes on docs/m2-scorecard.md with every row PENDING",
+    "passes on docs/m2-scorecard.md: R1 NOT DONE from the public-R1 pack, every other row PENDING",
     () => {
       const r = run([]);
       expect(r.stderr).toBe("");
       expect(r.status).toBe(0);
       expect(r.stdout).toContain("M2 SCORECARD CHECK OK");
-      expect(r.stdout).toMatch(/rows: 0 DONE, 0 NOT DONE, 8 PENDING/);
+      expect(r.stdout).toMatch(/rows: 0 DONE, 1 NOT DONE, 7 PENDING/);
       expect(r.stdout).toMatch(/\d+ ok, 0 mismatch, 0 unattributed/);
     },
     T,
