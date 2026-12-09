@@ -1940,7 +1940,8 @@ class Workflow(unittest.TestCase):
     def test_macos_shard_test_step_is_pnpm_test_split(self):
         # Executed, not grepped: over all shards the step runs exactly `pnpm test`, with its
         # first command's files split by `--shard k/N`, one k per shard, and the other two
-        # commands once, on shard 1 (vitest's split gives shard 2 the heavier files).
+        # commands once, on shard 1. Which files each `--shard k/N` gets is the configured
+        # sequencer's partition, checked in test/ci-shard-partition.test.ts (#1238).
         import json
 
         with open(os.path.join(REPO_ROOT, "package.json"), encoding="utf-8") as fh:

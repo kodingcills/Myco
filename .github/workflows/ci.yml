@@ -293,13 +293,16 @@ jobs:
   # on main (run 46108755963: `pnpm test` 12.5 min, 2 vitest workers on 3 CPUs) and up
   # to 17 min.
   # Each shard runs every step of `check` above, unchanged, except the full-suite `Test`:
-  # there vitest's `--shard N/2` gives each shard half of the same test files (a
+  # there vitest's `--shard N/2` gives each shard part of the same test files (a
   # partition: every file runs in exactly one shard), and shard 1 also runs the rest of
-  # `pnpm test` (the forked s0 launcher test and schema validation): vitest's split gave
-  # shard 2 the heavier files (728 s of test time vs 565 s, run 46200205061). Narrow modes
-  # run their small sets in full on both shards. No test leaves macOS. Not required by
-  # name: `check-macos` below reports `check (macos-latest)` from these results.
-  # Pinned by test/ci-check-timeout.test.ts and test/ci-hygiene/test_ci_plan.py.
+  # `pnpm test` (the forked s0 launcher test and schema validation). #1238: the split is
+  # by measured macOS duration per file (test/setup/duration-sequencer.ts, set in
+  # vitest.config.ts), not vitest's path hash, which gave shard 2 2407 s of test time vs
+  # 1256 s on main; docs/ci.md says how to refresh the timings. Narrow modes run their
+  # small sets in full on both shards. No test leaves macOS. Not required by name:
+  # `check-macos` below reports `check (macos-latest)` from these results. Pinned by
+  # test/ci-check-timeout.test.ts, test/ci-hygiene/test_ci_plan.py and (the partition)
+  # test/ci-shard-partition.test.ts.
   check-macos-shard:
     name: check shard ${{ matrix.shard }}/2 (macos-latest)
     needs: plan
@@ -312,13 +315,13 @@ jobs:
     runs-on: macos-latest
     # 35 (#1238 part 1): shard 2 on main ran 22-25 min and timed out at the old 25, the
     # value #747 step 1 set for the unsharded job and #1000 gave each shard after both
-    # shards of #972 were cancelled at 15 under macOS runner contention. Stays until the
-    # #1238 part 2 rebalance lands. Only shard run time; no retries.
+    # shards of #972 were cancelled at 15 under macOS runner contention. Kept as headroom
+    # after the #1238 part 2 rebalance. Only shard run time; no retries.
     timeout-minutes: 35
     env:
       SHARD: ${{ matrix.shard }}
       SHARDS: 2
-      # #715: as in `check`. Every shard installs Chromium: vitest's `--shard` picks which one
+      # #715: as in `check`. Every shard installs Chromium: the `--shard` split picks which one
       # runs test/watch/scrubber-e2e.test.ts, and the narrow modes run it on both.
       PLAYWRIGHT_BROWSERS_PATH: ${{ github.workspace }}/.playwright-browsers
     steps:
