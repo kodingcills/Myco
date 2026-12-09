@@ -40,6 +40,7 @@ import {
   type RunStamp,
   runStampSha256,
 } from "../../src/benchmark/upstream/r1-grade.ts";
+import { socketTempDir } from "../helpers/tmp.ts";
 import { pinnedImports, pinnedStamp } from "./upstream-fixture.ts";
 
 export const ROOT = resolve(import.meta.dirname, "..", "..");
@@ -134,8 +135,15 @@ export function patchImportFailures(
   return failed;
 }
 
-/** The fake patched runner: argparse, the patch's imports, the ledger line, one route episode. */
-export function patchedRunner(work: string) {
+/**
+ * The fake patched runner: argparse, the patch's imports, the ledger line, one route episode.
+ *
+ * `socketTmp` is the TMPDIR the route's relay socket dir goes in. A process outside the test
+ * worker (the operator command's fake runner process) must pass one its test made; inside the
+ * worker each episode gets a fresh one from the temp helper (#1202).
+ */
+export function patchedRunner(work: string, socketTmp?: string) {
+  const relayTmp = () => socketTmp ?? socketTempDir("mrs-");
   const calls: RunnerInvocation[] = [];
   const importFailures: string[][] = [];
   const run = (inv: RunnerInvocation): number => {
@@ -192,7 +200,8 @@ export function patchedRunner(work: string) {
         "pass",
         runnerJson,
       ],
-      { encoding: "utf8", timeout: 90_000 },
+      // The route makes its relay socket dir under TMPDIR: keep it short (#1202).
+      { encoding: "utf8", timeout: 90_000, env: { ...process.env, TMPDIR: relayTmp() } },
     );
     assert.equal(done.status, 0, done.stderr);
     const episode = JSON.parse(done.stdout.trim().split("\n").at(-1) ?? "null") as {
