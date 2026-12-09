@@ -15,6 +15,8 @@ Also gated on measured R1: [#669](https://github.com/kodingcills/Myco/issues/669
 
 `docs/m2-scorecard.md` is the status of record, and nothing here is a scorecard row.
 
-## R1 grading rule for repeated attempts (pending implementation)
+## R1 grading rule for repeated attempts
 
 Outer-loop ruling 2026-12-09 05:43Z (N8, option a): when one (task, arm) has several RECORD lines in the measured-R1 results root, grade the last attempt that wasn't a usage-limit pause, and exclude limit-hit attempts. This is a grading rule, not a pre-registration change: no v8, and the frozen v7 file is untouched. [#1235](https://github.com/kodingcills/Myco/issues/1235) is the supervisor that can produce repeated attempts; context is in [#1236](https://github.com/kodingcills/Myco/issues/1236).
+
+Implemented in `src/benchmark/upstream/r1-attempts.ts` (`gradeMeasuredR1Root`), per the 2026-12-09 12:4xZ ruling on #1236: each RECORD line's cause comes from the supervisor ledger (`supervise/ledger.tsv`, joined by run id; anything that does not parse or join refuses the root); `USAGE_LIMIT`, `POSSIBLE_USAGE_LIMIT` and `TRANSIENT_RATE_LIMIT` attempts are excluded; "last" is RECORD.md append order, with any disagreement with run-id suffix order listed in the grading notes; a pair whose every attempt is limit-hit is reported ungraded, never graded from a limit-hit attempt.
