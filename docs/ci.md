@@ -436,7 +436,7 @@ the one that counts.
 
 ## Job timeouts
 
-`check (ubuntu-latest)` has `timeout-minutes: 25`, each macOS check shard has 25,
+`check (ubuntu-latest)` has `timeout-minutes: 25`, each macOS check shard has 35,
 `check (macos-latest)` (which only reads the shards' result) has 5, and
 `myco-agent tests` has 10. By 2026-11-27 the unsharded macOS `check` took 11-14 min on
 plain `main` and was cancelled at the 15-min limit (once on `main`, twice on #711); #747 step 1 (#758) raised it to 25
@@ -449,6 +449,11 @@ This covers shard run time only: no test is retried or skipped.
 The same day #1029 raised `check (ubuntu-latest)` from 15 to 25 (lead ruling, option 1):
 the pc-v1 R5 shards (#881) push it past 15, and they stay under this required check, so a
 shard failure still blocks the merge. Its name and branch protection are unchanged.
+On 2026-12-09 the macOS shards were unbalanced: on `main` shard 1 ran 13-15 min and
+shard 2 22-25 min, and shard 2 timed out at 25 (as did docs-only PRs). #1238 part 1
+raised each shard to 35 until part 2 rebalances them by measured duration. Part 2 (the
+duration split under "macOS check shards" below) keeps 35 as headroom; lowering it is a
+separate decision, once main's shards have shown their new times.
 
 From 2026-11-23 to 11-25, macOS `myco-agent tests` took at most 0.9 min. A hang ends
 as "timed out" in the step that hung, not as an unexplained cancel. `viewer-perf` keeps
@@ -464,16 +469,31 @@ macOS. No test leaves macOS.
 
 **How.** `check-macos-shard` (`check shard 1/2 (macos-latest)`, `check shard 2/2
 (macos-latest)`) runs every step of `check`, unchanged, except the full-suite `Test`: there
-`vitest run --shard k/2` gives each shard half of the same test files (a partition: each
+`vitest run --shard k/2` gives each shard part of the same test files (a partition: each
 file runs in exactly one shard), and shard 1 also runs the rest of `pnpm test` (the forked
-s0 launcher test and `pnpm schema-validate`), because vitest's split gives shard 2 the
-heavier files. Narrow modes run their small sets in
+s0 launcher test and `pnpm schema-validate`, under half a minute together). Narrow modes run their small sets in
 full on both shards. `check-macos` reports the required `check (macos-latest)` on an ubuntu
 runner: it passes only when `needs.check-macos-shard.result` is exactly `success`, which
 GitHub sets only when every shard succeeded, so a failed, cancelled, timed-out or skipped
 shard fails it. It is a matrix job with the same condition as `check`, so in a draft's
 `affected` run it is skipped under the unexpanded name and the required name stays
 unreported.
+
+**Which files each shard runs (#1238).** vitest's own `--shard` cuts the files by path hash
+into equal counts, which on `main` gave shard 2 2407 s of test time and shard 1 1256 s
+(medians of 4 runs each, 2026-12-09), so shard 2 ran 22-25 min against shard 1's 13-16.
+`vitest.config.ts` therefore sets `test/setup/duration-sequencer.ts`, which replaces only
+the split (`shard()`; run order is vitest's own and nothing changes without `--shard`):
+files listed in `test/setup/macos-shard-timings.json` (median macOS time per file from
+main's shard logs) go longest first to the shard with the least time so far, and files
+not listed there (new since the timings were taken) are split among themselves by
+vitest's hash rule. With no readable timings file it is vitest's split, file for file.
+With the committed timings each shard has about 1823 s. `test/ci-shard-partition.test.ts`
+asks vitest for the file list the shards' command sees and checks that the configured
+sequencer's shards are exactly that list with no overlap, for 2 shards and others, plus
+both fallbacks and the balance. Refresh the timings when the shards drift apart: save
+both shards' logs of a few full runs on `main` with `gh run view --job <id> --log` and
+run `python3 scripts/macos-shard-timings.py <logs>`.
 
 **Pinned by** `test/ci-check-timeout.test.ts` (names, matrices, timeouts, the shard count)
 and `test/ci-hygiene/test_ci_plan.py` (the shards' steps equal `check`'s; the `Test` step,
