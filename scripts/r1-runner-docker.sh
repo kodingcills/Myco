@@ -45,6 +45,26 @@ for p in "$results" "$config"; do
 done
 case $1 in host | preflight | launch | help) ;; *) usage ;; esac
 
+# #1186 round 3 (B3): a launch in the runner image must name the runner digest it runs in, so
+# the launcher never records null there. Exactly one --runner-image-digest sha256:<64 hex>, or
+# the launch is refused before docker starts (the image's entrypoint refuses the same).
+if [ "$1" = launch ]; then
+  digest_flags=0
+  prev=
+  for a in "${@:2}"; do
+    if [ "$prev" = --runner-image-digest ] && ! [[ $a =~ ^sha256:[0-9a-f]{64}$ ]]; then
+      echo 'REFUSED: RUNNER_IMAGE_DIGEST_REQUIRED' >&2
+      exit 2
+    fi
+    if [ "$a" = --runner-image-digest ]; then digest_flags=$((digest_flags + 1)); fi
+    prev=$a
+  done
+  if [ "$digest_flags" != 1 ] || [ "$prev" = --runner-image-digest ]; then
+    echo 'REFUSED: RUNNER_IMAGE_DIGEST_REQUIRED' >&2
+    exit 2
+  fi
+fi
+
 container_name=${MYCO_R1_RUNNER_CONTAINER_NAME:-}
 if [ -n "$container_name" ]; then
   [[ $container_name =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || {

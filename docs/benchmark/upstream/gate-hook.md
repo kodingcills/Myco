@@ -1073,7 +1073,7 @@ by the hook (which itself still does no file access):
   `osworld_parity.py --sample` and `scripts/fleet-setup-probe.py` default to the second sample.
   Its canonical SHA-256 is
   `3dcea5a3387896afc2ba2d07c739e10bf82d6b254fdb9175b85ff2af2f5c79e6`.
-- The current draft is [docs/benchmark/upstream/r1-public-prereg-v6.json](r1-public-prereg-v6.json)
+- The sixth pre-registration is [docs/benchmark/upstream/r1-public-prereg-v6.json](r1-public-prereg-v6.json)
   (2026-12-07, lead rulings 15:2xZ, 17:0xZ and 17:1xZ, the pre-measured-R1 change). Parity
   attempt 5 ran under v5 with the second sample and `assessParity` passed with all five tasks
   MATCH (#1181), so parity data exists under v5: v6 is a new file and v1 to v5 stay
@@ -1090,6 +1090,82 @@ by the hook (which itself still does no file access):
   (`scripts/r1-stamp-check.ts`) refuses a stamp without `recordingUpdate: "off"` (exit 29) and a
   desktop ledger on any other digest (exit 30). Its canonical SHA-256 is
   `ee9d6f2d9a8be537f3b96bfc12e1e333d551a8e3d68b440a6fa27f06a8e6acd1`.
+- The current pre-registration, the final one, is
+  [docs/benchmark/upstream/r1-public-prereg-v7.json](r1-public-prereg-v7.json) (2026-12-08,
+  #1186; lead rulings 2026-12-07 18:3xZ, 2026-12-08 02:2xZ, 2026-12-08 07:18Z and 10:38Z).
+  It is a new file and v6 stays byte-identical. No R1 run data exists under v6.
+  v7 sets `status` to `frozen`; makes `harness.recordingUpdate` exactly `"off"`, with v6's sentence
+  moved unchanged to `harness.recordingUpdateReason`; adds `harness.runner` (the Linux R1 runner,
+  #1190: its image and wrapper, the three docker security options, never `--privileged`, and the
+  run stamp's `runnerHost` required for arm (c), Linux with user namespaces allowed); adds
+  `harness.driverRefusals` (explicitly stating that on exit 30 `IMAGE_DIGEST_NOT_REGISTERED` and
+  other stamp refusals `scripts/r1-evidence-drive.sh` writes no `RECORD.md` line and logs
+  `REFUSED` to `drive-logs/<run id>/progress.log`, and that the scorecard and analysis count those
+  `REFUSED` lines as refusals); appends one sentence each to `agentRunner.modifications` and
+  `actionLayer.assertion` and rewrites `gateInterception.how` for arm (b)'s document capture and
+  seed seal (#1195); adds `gateEvidence` (the document capture, the seed seal with
+  `SEED_NOT_SEALED` a harness fault, the gate inputs, decision rule version 2, the spec file and
+  setup-path source by SHA-256 with the path corrections, the 4 path-unsupported tasks answered
+  `uncertain`, the R1 reader module SHA-256 digests depending on #1200, and the pinned route
+  module, DONE hook, patched runner and import-surface digests) and `armBSplit` (pinned from PR
+  #1200's real-file measurement rather than derived from the spec file alone: 30 `decidable`
+  tasks, the 32 path-supported reader-accepted tasks (of 33 reader-accepted) less `0f84bef9` and
+  less `0e47de2a`; 21 path-supported `uncertainOnRealFiles` tasks with per-reason breakdown in
+  `uncertainOnRealFilesByReason`, 20 refused by a reader and `0e47de2a`, which the real-file
+  re-measure at `d885cdc7` (PR #1198 comment 7530534136) found refuted by `docxSeedDiff` on every
+  valid LibreOffice 7.3 save (`DOCX_SEED_DIFF_CHANGED`: its verdict is `refuted`, not
+  `uncertain`, a known false refute, so the group's verdict counts include `refuted`; in arm (b)
+  both mean a DONE is never accepted; outer-loop ruling 2026-12-08 about 21:13Z: decidable = 30,
+  no HYPERLINK normalisation fix before R1); 60 `uncertain`-by-design tasks; 3 path-unsupported tasks with
+  checks in their own `unsupported` line until the fleet provider is re-pinned; and 3
+  `profileFamily` tasks, `0f84bef9`, `2cd43775` and `ef9d12bd`, reported separately and counted
+  in no denominator. That group is the close-and-restart set: every task whose capture target in
+  `myco_document_targets.py` is `PROFILE`, so its DONE capture closes LibreOffice and reopens
+  Impress. On `0f84bef9` the reopen loses the task's open document
+  (`armBSplit.profileFamilyReason`, round 2 of PR #1198). It also appends five `rulings` entries:
+  v7's own, and, in the final data commit, the outer-loop rulings of 2026-12-08 about 18:05Z (host
+  arms) and about 20:2xZ (re-measure on real files at the frozen head), the `0e47de2a` move, and
+  the outer-loop ruling of about 21:13Z confirming it. From v7 `preregProblems` compares the recording mode exactly (`RECORDING_UPDATE_NOT_OFF`
+  on a prefix), refuses another runner registration (`RUNNER_NOT_REGISTERED`), missing driver
+  refusal registration (`DRIVER_REFUSALS_NOT_REGISTERED`), other gate digests than `pins.ts`
+  (`GATE_PINS_NOT_REGISTERED`), another decision rule or reader-module pin
+  (`GATE_EVIDENCE_NOT_REGISTERED`) and groups that do not partition the subset, keep a
+  path-unsupported task in `decidable`, or drop the `profileFamily` denominator exclusion or
+  real-file reasons (`ARM_B_SPLIT_NOT_REGISTERED`); the grader refuses an arm-(c) run without a
+  Linux `runnerHost` with user namespaces allowed (`RUN_STAMP_RUNNER_HOST_MISSING`,
+  `RUN_STAMP_RUNNER_HOST_NOT_LINUX`, `RUN_STAMP_RUNNER_USERNS_BLOCKED`); the runner image
+  digest binds runner trials (arm (c), and any arm launched in the runner): the driver seals the
+  digest docker resolved in the stamp's `runnerImageDigest`, and the stamp check refuses a
+  missing field, arm (c) off the runner, or any digest other than
+  `harness.runner.runnerImageDigest` (exit 33, `RUNNER_IMAGE_DIGEST_NOT_REGISTERED`, registered
+  in `harness.driverRefusals.exit33Code`). Host arms (a) and (b) are bound to a proven host
+  launch instead (round 3 of PR #1198): `null` passes only with `runnerHost.container` `false`
+  (`runnerLaunchProblems`), the driver passes the check its own result (the digest it resolved,
+  or `host`) and a mismatch refuses, and the runner entrypoint, `r1-runner-docker.sh … launch`
+  and an in-container launcher refuse a launch without `--runner-image-digest`
+  (`RUNNER_IMAGE_DIGEST_REQUIRED`). `gradeR1Run` applies the launch binding to every run and the
+  registration check when given the digest; the plumbing check gives it v7's; and `analyzePublicR1`
+  emits `armBSplit` (with `profileFamily`-free `denominators`) and `driverRefusals` (counted from
+  `progress.log` `REFUSED` lines) on every verdict. **`harness.runner.runnerImageDigest` was the
+  placeholder `PENDING_REBUILD_FROM_MAIN`** until the runner image was built, and is now
+  `sha256:7d3287254ad3f9c8a2bfa3f553c4092163e5a969ec26d94ab021d69a758e0249`, the image
+  `127.0.0.1:55097/myco-r1-runner@sha256:7d3287254ad3f9c8a2bfa3f553c4092163e5a969ec26d94ab021d69a758e0249`
+  built on 2026-12-08 from PR #1198's commit `d885cdc7` (`git archive` of that commit, built with
+  `src/benchmark/upstream/runner/Dockerfile`), not from main after the merge. The commit that
+  filled it changes only `docs/` and `test/` files, so the image's executed files are identical
+  to the merged code; `test/benchmark/upstream-prereg.test.ts` checks every path the image
+  executes is identical between `d885cdc7` and the registering commit. Run the plumbing check and
+  the analysis from the host checkout, never inside the image: its copy of v7 is the stale
+  `d885cdc7` one. `gateEvidence.readerModules` holds the reader digests of main `bdb35eba`: #1200's
+  merged readers (identical to its measured head `3b4f6555`), with the 5 that #1204 then changed
+  (`docx-document`, `osworld-instruction`, `osworld-seed-diff`, `pptx-document`,
+  `xlsx-structure`) refreshed in round 3 of PR #1198. While a record's runner digest is the
+  placeholder, `preregProblems` refuses it as frozen (`RUNNER_IMAGE_DIGEST_PENDING`) and the
+  stamp check refuses every runner trial (exit 33), so nothing counts under it. Its canonical
+  SHA-256, with the filled runner digest, the 30/21/60/3/3 split and main `bdb35eba`'s reader
+  digests (final data commit of PR #1198), is
+  `1b0192aab15123952e20a97bdc96c2914c4cfd8dc27311c0f962c959fe6a539f` (with the placeholder, at
+  round 3, it was `a393711869809004a7e5a0f90d5e3afa04b96a5e841b92d2c84faea501390238`).
 - `wrap_agent` binds it to this one trial (task id, run id) with the evidence root taken from
   this trial's own gate command: its one `--evidence-root <absolute dir>`, after `{taskId}` and
   `{runId}` are filled in. A gate command without exactly one absolute `--evidence-root`, or
