@@ -15,7 +15,7 @@ import {
 } from "node:fs";
 import { rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join, relative } from "node:path";
+import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 
 /**
  * Run-level temp-dir leak guard (#1202).
@@ -42,6 +42,16 @@ import { join, relative } from "node:path";
  * not exactly the sentinel, an after-snapshot without the sentinel (directory
  * emptied, replaced, or unreadable), the directory replaced by a symlink, or
  * `TMPDIR` changed under it all throw instead of passing as "no leaks".
+ *
+ * Two kinds of temp dir sit outside the run's directory, and both are covered:
+ * - Unix socket dirs. macOS caps a socket path at 104 bytes, so tests make them
+ *   with `socketTempDir()` in `/tmp` when `TMPDIR` is long. Each is recorded in
+ *   the run's outside-dir ledger, and `finish()` removes any still there (even
+ *   if its file's hooks never ran) and fails the run if one was not empty.
+ * - Wherever a test points `TMPDIR` during a file. The per-file sandbox lists
+ *   that dir when `TMPDIR` first points there and again at the end of the
+ *   file; anything new is removed and fails the run, whether or not `TMPDIR`
+ *   was put back.
  */
 
 export const GUARD_PREFIX = "m-";
@@ -50,6 +60,12 @@ export const GUARD_SENTINEL = ".myco-tmp-leak-guard";
 export const SANDBOX_LEDGER = ".myco-tmp-sandbox-ledger";
 /** Lines describing worker-side guard violations (for example TMPDIR mutated). */
 export const SANDBOX_VIOLATIONS = ".myco-tmp-sandbox-violations";
+/**
+ * Absolute paths, one per line, of directories tests made outside the guard
+ * directory because a unix socket path under it would be too long (see
+ * `socketTempDir()` in the temp helper). The guard removes any still there.
+ */
+export const OUTSIDE_LEDGER = ".myco-tmp-outside-dirs";
 /** Prefix of a per-test-file sandbox directory inside the guard directory. */
 export const SANDBOX_PREFIX = "_";
 /** Set by `startLeakGuard` so each file's sandbox finds the run's directory. */
@@ -82,7 +98,6 @@ export const ALLOWED_LEAKS: readonly AllowedLeak[] = [
   { prefix: "verify-surface-", why: "verify-run surface test; #1182" },
   { prefix: "verify-graph-", why: "verify-run surface test; #1182" },
   { prefix: "myco-vm-session-test-", why: "vm-session test; #1182" },
-  { prefix: "r1s-", why: "r1-evidence-drive test (Python relay dir); #1182" },
 ];
 
 export interface LeakReport {
@@ -194,20 +209,29 @@ export function startLeakGuard(options: LeakGuardOptions = {}): LeakGuard {
     finish(): LeakReport {
       if (finished) throw new LeakGuardError("tmp-leak-guard: finish() called twice");
       finished = true;
+      // Read the outside-dir ledger before anything can throw, so those dirs
+      // are removed even when the check below fails closed.
+      const outside = readOutsideDirs(root);
       try {
-        return check(root, env, allowed);
+        return check(root, env, allowed, outside);
       } finally {
         if (previous === undefined) delete env.TMPDIR;
         else env.TMPDIR = previous;
         if (previousRoot === undefined) delete env[GUARD_ROOT_ENV];
         else env[GUARD_ROOT_ENV] = previousRoot;
+        for (const dir of outside) if (isRealDir(dir)) removeRoot(dir);
         removeRoot(root);
       }
     },
   };
 }
 
-function check(root: string, env: NodeJS.ProcessEnv, allowed: readonly AllowedLeak[]): LeakReport {
+function check(
+  root: string,
+  env: NodeJS.ProcessEnv,
+  allowed: readonly AllowedLeak[],
+  outside: readonly string[],
+): LeakReport {
   if (env.TMPDIR !== root) {
     throw new LeakGuardError(
       `tmp-leak-guard: TMPDIR was changed during the run (now ${env.TMPDIR ?? "unset"}, expected ${root})`,
@@ -231,7 +255,13 @@ function check(root: string, env: NodeJS.ProcessEnv, allowed: readonly AllowedLe
   const leaked: string[] = [];
   const allowedHits: { name: string; prefix: string }[] = [];
   for (const name of entries.sort()) {
-    if (name === GUARD_SENTINEL || name === SANDBOX_LEDGER || name === SANDBOX_VIOLATIONS) continue;
+    if (
+      name === GUARD_SENTINEL ||
+      name === SANDBOX_LEDGER ||
+      name === SANDBOX_VIOLATIONS ||
+      name === OUTSIDE_LEDGER
+    )
+      continue;
     // An empty sandbox whose afterAll never ran is a file whose tests all
     // skipped (vitest runs no hooks then): it left nothing, so it is no leak.
     if (name.startsWith(SANDBOX_PREFIX) && isEmptyDir(join(root, name))) continue;
@@ -239,6 +269,7 @@ function check(root: string, env: NodeJS.ProcessEnv, allowed: readonly AllowedLe
     if (hit) allowedHits.push({ name, prefix: hit.prefix });
     else leaked.push(describeLeftover(root, name));
   }
+  leaked.push(...outsideLeftovers(outside));
   const violations = readViolations(join(root, SANDBOX_VIOLATIONS));
   const report: LeakReport = {
     root,
@@ -294,6 +325,87 @@ function removeRoot(root: string): void {
     } catch {
       // Never mask the leak report itself.
     }
+  }
+}
+
+/** Parents an outside dir may have: the short system temp dir only. */
+const OUTSIDE_PARENTS: ReadonlySet<string> = new Set(["/tmp", "/private/tmp"]);
+
+/**
+ * Record a directory a test made outside the guard directory (a short unix
+ * socket dir), so the guard removes it at the end of the run even if the
+ * test file's afterAll never ran. Without a guarded run (no guard root) or
+ * for a dir inside the guard root, it does nothing.
+ */
+export function recordOutsideDir(dir: string, env: NodeJS.ProcessEnv = process.env): void {
+  const guardRoot = env[GUARD_ROOT_ENV];
+  if (guardRoot === undefined || isInside(guardRoot, dir)) return;
+  if (!isAbsolute(dir) || !OUTSIDE_PARENTS.has(dirname(dir))) {
+    throw new LeakGuardError(
+      `tmp-leak-guard: an outside temp dir must sit directly in /tmp, not ${dir}`,
+    );
+  }
+  appendFileSync(join(guardRoot, OUTSIDE_LEDGER), `${dir}\n`);
+}
+
+function readOutsideDirs(root: string): string[] {
+  let text: string;
+  try {
+    text = readFileSync(join(root, OUTSIDE_LEDGER), "utf8");
+  } catch {
+    return [];
+  }
+  const dirs = new Set<string>();
+  for (const line of text.split("\n")) {
+    const dir = line.trim();
+    // Only ever act on a direct child of /tmp, whatever the ledger says.
+    if (dir && isAbsolute(dir) && OUTSIDE_PARENTS.has(dirname(dir))) dirs.add(dir);
+  }
+  return [...dirs].sort();
+}
+
+/**
+ * Outside dirs still on disk at the end of the run. An empty one is a file
+ * whose tests all skipped (vitest runs no hooks then): no leak, still removed.
+ */
+function outsideLeftovers(dirs: readonly string[]): string[] {
+  const left: string[] = [];
+  for (const dir of dirs) {
+    if (!isRealDir(dir)) continue;
+    let inside: string[];
+    try {
+      inside = readdirSync(dir).sort();
+    } catch {
+      left.push(`${dir} (outside dir for unix sockets, unreadable)`);
+      continue;
+    }
+    if (inside.length === 0) continue;
+    const shown = inside.slice(0, 5).join(", ") + (inside.length > 5 ? ", ..." : "");
+    left.push(`${dir} (outside dir for unix sockets whose file's afterAll never ran: [${shown}])`);
+  }
+  return left;
+}
+
+function isRealDir(path: string): boolean {
+  try {
+    const stat = lstatSync(path);
+    return stat.isDirectory() && !stat.isSymbolicLink();
+  } catch {
+    return false;
+  }
+}
+
+/** Whether `path` is `dir` or below it, by spelling or by real path. */
+function isInside(dir: string, path: string): boolean {
+  const below = (d: string, p: string) => {
+    const rel = relative(d, p);
+    return rel === "" || (!rel.startsWith("..") && !isAbsolute(rel));
+  };
+  if (below(resolve(dir), resolve(path))) return true;
+  try {
+    return below(realpathSync(dir), realpathSync(path));
+  } catch {
+    return false;
   }
 }
 
@@ -357,25 +469,108 @@ export interface FileSandbox {
   close(testFile: string): Promise<number>;
 }
 
+/** Where an object's `env` lives, so the sandbox can watch writes to it (`process` by default). */
+export interface EnvHost {
+  env: NodeJS.ProcessEnv;
+}
+
+/** A directory `TMPDIR` pointed at during a file, outside its sandbox. */
+interface Excursion {
+  readonly dir: string;
+  /** Its entries when `TMPDIR` first pointed there; null if it was unreadable or missing. */
+  readonly before: ReadonlySet<string> | null;
+}
+
+/**
+ * Shared temp roots: other processes write there all the time, so new entries
+ * in them are reported but never removed (they may not be this file's).
+ */
+function isSharedTempRoot(dir: string): boolean {
+  const shared = ["/tmp", "/private/tmp", "/var/tmp", "/private/var/tmp", tmpdir()];
+  try {
+    const real = realpathSync(dir);
+    return shared.some((s) => {
+      try {
+        return realpathSync(s) === real;
+      } catch {
+        return false;
+      }
+    });
+  } catch {
+    return shared.includes(resolve(dir));
+  }
+}
+
 /**
  * Point `TMPDIR` at a fresh directory for one test file (opened by the
  * per-file cleanup setup). Inside a guarded run it lives in the guard
  * directory; without the guard (a one-off config) it lives in `os.tmpdir()`.
+ *
+ * With a `host` (by default `process` when `env` is `process.env`), it also
+ * watches every write to `TMPDIR` during the file: `host.env` is swapped for a
+ * proxy that passes every operation through and, on a write that points
+ * `TMPDIR` outside the sandbox, lists that directory. `close()` lists it
+ * again; whatever is new there is a leak the sandbox could not catch, so it is
+ * removed and the file fails, even if `TMPDIR` was put back before the end.
  */
-export function openFileSandbox(env: NodeJS.ProcessEnv = process.env): FileSandbox {
+export function openFileSandbox(
+  env: NodeJS.ProcessEnv = process.env,
+  host: EnvHost | undefined = env === process.env ? process : undefined,
+): FileSandbox {
   const guardRoot = env[GUARD_ROOT_ENV];
   const parent = guardRoot ?? resolveBase(tmpdir());
   const dir = mkShortDir(parent, SANDBOX_PREFIX, SANDBOX_RANDOM_CHARS);
   const previous = env.TMPDIR;
   env.TMPDIR = dir;
+
+  const excursions = new Map<string, Excursion>();
+  const noteTmpdir = (value: unknown) => {
+    // Unset or empty: os.tmpdir() and child processes fall back to /tmp.
+    const target =
+      typeof value === "string" && value !== ""
+        ? resolve(value)
+        : process.platform === "win32"
+          ? undefined
+          : "/tmp";
+    if (target === undefined || excursions.has(target) || isInside(dir, target)) return;
+    let before: Set<string> | null = null;
+    try {
+      before = new Set(readdirSync(target));
+    } catch {
+      // Missing or unreadable now: everything found there at close is new.
+    }
+    excursions.set(target, { dir: target, before });
+  };
+  const watched = host?.env;
+  if (host !== undefined && watched !== undefined) {
+    host.env = new Proxy(watched, {
+      set(target, key, value) {
+        if (key === "TMPDIR") noteTmpdir(value);
+        return Reflect.set(target, key, value);
+      },
+      defineProperty(target, key, descriptor) {
+        if (key === "TMPDIR") noteTmpdir(descriptor.value);
+        return Reflect.defineProperty(target, key, descriptor);
+      },
+      deleteProperty(target, key) {
+        if (key === "TMPDIR") noteTmpdir(undefined);
+        return Reflect.deleteProperty(target, key);
+      },
+    });
+  }
+
   let closed = false;
   return {
     dir,
     async close(testFile: string): Promise<number> {
       if (closed) return 0;
       closed = true;
+      if (host !== undefined && watched !== undefined) host.env = watched;
       const actualTmpdir = env.TMPDIR;
       const tampered = actualTmpdir !== dir;
+      // An unrestored change made without the proxy (a copy of the env, or a
+      // write that bypassed it) is still an excursion to check.
+      if (tampered) noteTmpdir(actualTmpdir);
       let count = 0;
       try {
         count = readdirSync(dir).length;
@@ -384,20 +579,29 @@ export function openFileSandbox(env: NodeJS.ProcessEnv = process.env): FileSandb
       }
       if (previous === undefined) delete env.TMPDIR;
       else env.TMPDIR = previous;
+      const rel = relative(process.cwd(), testFile) || testFile;
+      const problems: string[] = [];
+      if (tampered) {
+        problems.push(
+          `tmp-leak-guard: TMPDIR was changed during ${rel} ` +
+            `(now ${actualTmpdir ?? "unset"}, expected ${dir})`,
+        );
+      }
+      for (const excursion of excursions.values()) {
+        const problem = await settleExcursion(excursion, rel);
+        if (problem !== undefined) problems.push(problem);
+      }
       try {
         await rm(dir, { recursive: true, force: true, maxRetries: 5 });
       } catch {
         makeTreeWritable(dir);
         await rm(dir, { recursive: true, force: true, maxRetries: 5 });
       }
-      const rel = relative(process.cwd(), testFile) || testFile;
       if (count > 0 && guardRoot !== undefined) {
         appendFileSync(join(guardRoot, SANDBOX_LEDGER), `${count}\t${rel}\n`);
       }
-      if (tampered) {
-        const message =
-          `tmp-leak-guard: TMPDIR was changed during ${rel} ` +
-          `(now ${actualTmpdir ?? "unset"}, expected ${dir})`;
+      if (problems.length > 0) {
+        const message = problems.join("\n");
         if (guardRoot !== undefined) {
           try {
             appendFileSync(join(guardRoot, SANDBOX_VIOLATIONS), `${message}\n`);
@@ -410,6 +614,44 @@ export function openFileSandbox(env: NodeJS.ProcessEnv = process.env): FileSandb
       return count;
     },
   };
+}
+
+/**
+ * Compare a directory `TMPDIR` pointed at during a file with its listing at
+ * that time. New entries are a leak: removed (unless it is a shared temp root)
+ * and described. Returns undefined when nothing is new.
+ */
+async function settleExcursion(excursion: Excursion, rel: string): Promise<string | undefined> {
+  let now: string[];
+  try {
+    now = readdirSync(excursion.dir);
+  } catch {
+    if (excursion.before === null) return undefined;
+    return (
+      `tmp-leak-guard: ${rel} pointed TMPDIR at ${excursion.dir}, ` +
+      "which can no longer be read; refusing to report no leaks there"
+    );
+  }
+  const added = now.filter((name) => !excursion.before?.has(name)).sort();
+  if (added.length === 0) return undefined;
+  const shared = isSharedTempRoot(excursion.dir);
+  if (!shared) {
+    for (const name of added) {
+      const path = join(excursion.dir, name);
+      try {
+        await rm(path, { recursive: true, force: true, maxRetries: 5 });
+      } catch {
+        makeTreeWritable(path);
+        await rm(path, { recursive: true, force: true, maxRetries: 5 }).catch(() => undefined);
+      }
+    }
+  }
+  const shown = added.slice(0, 5).join(", ") + (added.length > 5 ? ", ..." : "");
+  return (
+    `tmp-leak-guard: ${rel} pointed TMPDIR at ${excursion.dir} outside its sandbox and left ` +
+    `${added.length} entr${added.length === 1 ? "y" : "ies"} there: [${shown}] ` +
+    (shared ? "(not removed: a shared temp dir, other processes write there too)" : "(removed)")
+  );
 }
 
 /** The files whose sandboxes removed the most, for the end-of-run note. */

@@ -5,6 +5,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readdirSync,
+  readFileSync,
   realpathSync,
   renameSync,
   rmSync,
@@ -15,14 +16,23 @@ import {
 import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { afterEach, beforeEach, describe, expect, test } from "vitest";
-import { liveTempDirs, removeTempDir, tempDir } from "./helpers/tmp.ts";
+import {
+  liveTempDirs,
+  removeTempDir,
+  SOCKET_BASE_MAX_BYTES,
+  socketBase,
+  socketTempDir,
+  tempDir,
+} from "./helpers/tmp.ts";
 import {
   ALLOWED_LEAKS,
   GUARD_PREFIX,
   GUARD_ROOT_ENV,
   GUARD_SENTINEL,
   LeakGuardError,
+  OUTSIDE_LEDGER,
   openFileSandbox,
+  recordOutsideDir,
   SANDBOX_PREFIX,
   startLeakGuard,
 } from "./helpers/tmp-leak-guard.ts";
@@ -229,6 +239,102 @@ describe("openFileSandbox", () => {
     expect(existsSync(guard.root)).toBe(false);
   });
 
+  // B2 (round 2): a change that is put back before close used to be invisible.
+  test("TMPDIR changed and restored with a leak fails, and the leak is removed", async () => {
+    const env: NodeJS.ProcessEnv = {};
+    const guard = startLeakGuard({ env, base });
+    const host = { env: { ...env } };
+    const workerEnv = host.env;
+    const sandbox = openFileSandbox(workerEnv, host);
+    const outer = join(base, "outer");
+    mkdirSync(outer);
+    writeFileSync(join(outer, "already-there"), "x");
+    const previous = host.env.TMPDIR;
+    host.env.TMPDIR = outer;
+    mkdirSync(join(outer, "myco-restored-leak-1"));
+    host.env.TMPDIR = previous;
+    expect(host.env.TMPDIR).toBe(sandbox.dir);
+    await expect(sandbox.close("test/restorer.test.ts")).rejects.toThrow(
+      /test\/restorer\.test\.ts pointed TMPDIR at .*outer outside its sandbox and left 1 entry there: \[myco-restored-leak-1\] \(removed\)/,
+    );
+    // The leak is gone, what was there before is not, and the host has its env back.
+    expect(readdirSync(outer)).toEqual(["already-there"]);
+    expect(host.env).toBe(workerEnv);
+    expect(workerEnv.TMPDIR).toBe(guard.root);
+    expect(() => guard.finish()).toThrow(/outside its sandbox/);
+  });
+
+  test("TMPDIR changed and restored without a leak passes", async () => {
+    const env: NodeJS.ProcessEnv = {};
+    const guard = startLeakGuard({ env, base });
+    const host = { env: { ...env } };
+    const sandbox = openFileSandbox(host.env, host);
+    const outer = join(base, "outer-clean");
+    mkdirSync(outer);
+    const previous = host.env.TMPDIR;
+    host.env.TMPDIR = outer;
+    const scratch = join(outer, "scratch");
+    mkdirSync(scratch);
+    rmSync(scratch, { recursive: true });
+    host.env.TMPDIR = previous;
+    expect(await sandbox.close("test/restorer.test.ts")).toBe(0);
+    expect(guard.finish().leaked).toEqual([]);
+  });
+
+  test("TMPDIR pointed at a dir inside the sandbox and restored is no excursion", async () => {
+    const env: NodeJS.ProcessEnv = {};
+    const guard = startLeakGuard({ env, base });
+    const host = { env: { ...env } };
+    const sandbox = openFileSandbox(host.env, host);
+    const inner = join(sandbox.dir, "plugin-root");
+    mkdirSync(inner);
+    const previous = host.env.TMPDIR;
+    host.env.TMPDIR = inner;
+    mkdirSync(join(inner, "left-in-sandbox"));
+    host.env.TMPDIR = previous;
+    expect(await sandbox.close("test/inner.test.ts")).toBe(1);
+    expect(guard.finish().leaked).toEqual([]);
+  });
+
+  test("an unrestored change fails and its leak is removed too", async () => {
+    const env: NodeJS.ProcessEnv = {};
+    const guard = startLeakGuard({ env, base });
+    const host = { env: { ...env } };
+    const workerEnv = host.env;
+    const sandbox = openFileSandbox(workerEnv, host);
+    const outer = join(base, "outer-unrestored");
+    mkdirSync(outer);
+    host.env.TMPDIR = outer;
+    mkdirSync(join(outer, "myco-escaped-leak-1"));
+    const close = sandbox.close("test/mutator.test.ts");
+    await expect(close).rejects.toThrow(/TMPDIR was changed during test\/mutator\.test\.ts/);
+    await expect(close).rejects.toThrow(/left 1 entry there: \[myco-escaped-leak-1\] \(removed\)/);
+    expect(readdirSync(outer)).toEqual([]);
+    expect(workerEnv.TMPDIR).toBe(guard.root);
+    expect(() => guard.finish()).toThrow(/TMPDIR was changed/);
+  });
+
+  test("new entries in a shared temp root are reported, never removed", async () => {
+    const env: NodeJS.ProcessEnv = {};
+    const guard = startLeakGuard({ env, base });
+    const host = { env: { ...env } };
+    const sandbox = openFileSandbox(host.env, host);
+    const previous = host.env.TMPDIR;
+    // Unset: os.tmpdir() falls back to /tmp, which other processes share.
+    delete host.env.TMPDIR;
+    const mine = mkdtempSync("/tmp/myco-shared-probe-");
+    try {
+      host.env.TMPDIR = previous;
+      await expect(sandbox.close("test/unsetter.test.ts")).rejects.toThrow(
+        /pointed TMPDIR at \/tmp outside its sandbox .*not removed: a shared temp dir/,
+      );
+      expect(existsSync(mine)).toBe(true);
+    } finally {
+      rmSync(mine, { recursive: true, force: true });
+      expect(() => guard.finish()).toThrow(/shared temp dir/);
+    }
+  });
+
   test("a sandbox whose file never closed it fails the run and names its contents", () => {
     const env: NodeJS.ProcessEnv = {};
     const guard = startLeakGuard({ env, base });
@@ -245,6 +351,80 @@ describe("openFileSandbox", () => {
   });
 });
 
+// B1 and B3 (round 2): unix socket dirs live in a short base whatever TMPDIR
+// is, and the guard removes them even when the file's hooks never ran.
+describe.skipIf(process.platform === "win32")("socket dirs outside the guard directory", () => {
+  test("socketBase is at most 20 bytes whatever TMPDIR is", () => {
+    expect(Buffer.byteLength(socketBase())).toBeLessThanOrEqual(SOCKET_BASE_MAX_BYTES);
+    const previous = process.env.TMPDIR;
+    const long = join(base, "a-long-temp-dir-name-like-a-fresh-mktemp-on-macos");
+    mkdirSync(long);
+    process.env.TMPDIR = long;
+    try {
+      expect(socketBase()).toBe("/tmp");
+    } finally {
+      process.env.TMPDIR = previous;
+    }
+  });
+
+  test("socketTempDir is tracked and recorded with the guard when it is outside", () => {
+    const dir = socketTempDir("mlu-");
+    try {
+      expect(liveTempDirs()).toContain(dir);
+      if (!dir.startsWith(`${tmpdir()}/`)) {
+        expect(dirname(dir)).toBe("/tmp");
+        const ledger = join(process.env[GUARD_ROOT_ENV] as string, OUTSIDE_LEDGER);
+        expect(readFileSync(ledger, "utf8").split("\n")).toContain(dir);
+      }
+    } finally {
+      removeTempDir(dir);
+    }
+  });
+
+  test("the guard removes an outside dir left empty and passes", () => {
+    const env: NodeJS.ProcessEnv = {};
+    const guard = startLeakGuard({ env, base });
+    const dir = mkdtempSync("/tmp/mlu-");
+    recordOutsideDir(dir, env);
+    expect(guard.finish().leaked).toEqual([]);
+    expect(existsSync(dir)).toBe(false);
+  });
+
+  test("the guard fails on an outside dir left with content, and removes it", () => {
+    const env: NodeJS.ProcessEnv = {};
+    const guard = startLeakGuard({ env, base });
+    const dir = mkdtempSync("/tmp/mlu-");
+    writeFileSync(join(dir, "relay.sock.stale"), "x");
+    recordOutsideDir(dir, env);
+    expect(() => guard.finish()).toThrow(
+      new RegExp(`${dir}.*outside dir for unix sockets.*relay\\.sock\\.stale`),
+    );
+    expect(existsSync(dir)).toBe(false);
+  });
+
+  test("the guard removes outside dirs even when it fails closed", () => {
+    const env: NodeJS.ProcessEnv = {};
+    const guard = startLeakGuard({ env, base });
+    const dir = mkdtempSync("/tmp/mlu-");
+    recordOutsideDir(dir, env);
+    unlinkSync(join(guard.root, GUARD_SENTINEL));
+    expect(() => guard.finish()).toThrow(/sentinel missing/);
+    expect(existsSync(dir)).toBe(false);
+  });
+
+  test("an outside dir must sit directly in /tmp; the ledger is never trusted further", () => {
+    const env: NodeJS.ProcessEnv = {};
+    const guard = startLeakGuard({ env, base });
+    const elsewhere = join(base, "not-tmp");
+    mkdirSync(elsewhere);
+    expect(() => recordOutsideDir(elsewhere, env)).toThrow(/directly in \/tmp/);
+    // A forged ledger line naming another dir is ignored, not removed.
+    writeFileSync(join(guard.root, OUTSIDE_LEDGER), `${elsewhere}\n/\n`);
+    expect(guard.finish().leaked).toEqual([]);
+    expect(existsSync(elsewhere)).toBe(true);
+  });
+});
+
 // The named end-to-end proof: a child vitest under the real guard fails when a
 // test deliberately leaks a dir, and passes when tests use the helper, even if
 // they fail or time out.
@@ -253,8 +433,8 @@ describe("guard end to end", () => {
   const vitest = join(repo, "node_modules", ".bin", "vitest");
   const config = join(repo, "test", "fixtures", "tmp-leak-guard", "vitest.config.ts");
 
-  function runFixture(fixture: string, extra: NodeJS.ProcessEnv = {}) {
-    const res = spawnSync(vitest, ["run", "--config", config], {
+  function runFixture(fixture: string, extra: NodeJS.ProcessEnv = {}, args: string[] = []) {
+    const res = spawnSync(vitest, ["run", "--config", config, ...args], {
       cwd: repo,
       encoding: "utf8",
       timeout: 150_000,
@@ -296,13 +476,108 @@ describe("guard end to end", () => {
       expect(status, out).toBe(1);
       expect(out).toContain("tmp-leak-guard");
       expect(out).toContain("TMPDIR was changed");
-      // Confirm the fixture actually escaped into outerTmp before close caught it.
-      const escaped = readdirSync(outerTmp).filter((n) => n.startsWith("myco-escaped-leak-"));
-      expect(escaped.length).toBe(1);
+      // The fixture really escaped into outerTmp (it asserts so itself), and the sandbox
+      // found the escaped dir there and removed it.
+      expect(out).toMatch(/left 1 entry there: \[myco-escaped-leak-\w+\] \(removed\)/);
+      expect(readdirSync(outerTmp)).toEqual([]);
     } finally {
       rmSync(outerTmp, { recursive: true, force: true });
     }
   }, 180_000);
+
+  test("worker test that changes TMPDIR, leaks there and restores it fails the run, and the leak is removed", () => {
+    const outerTmp = mkdtempSync(join(tmpdir(), "myco-outer-restore-"));
+    try {
+      const { status, out } = runFixture("mutate-restore.fixture.ts", {
+        LEAK_GUARD_SANDBOX: "1",
+        LEAK_GUARD_OUTER_TMP: outerTmp,
+        LEAK_GUARD_RESTORE_LEAK: "1",
+      });
+      expect(status, out).toBe(1);
+      expect(out).toMatch(
+        /mutate-restore\.fixture\.ts pointed TMPDIR at \S+ outside its sandbox and left 1 entry there: \[myco-restored-scratch-\w+\] \(removed\)/,
+      );
+      expect(out).not.toContain("TMPDIR was changed during");
+      expect(readdirSync(outerTmp)).toEqual([]);
+    } finally {
+      rmSync(outerTmp, { recursive: true, force: true });
+    }
+  }, 180_000);
+
+  test("worker test that changes TMPDIR and restores it without a leak passes", () => {
+    const outerTmp = mkdtempSync(join(tmpdir(), "myco-outer-restore-"));
+    try {
+      const { status, out } = runFixture("mutate-restore.fixture.ts", {
+        LEAK_GUARD_SANDBOX: "1",
+        LEAK_GUARD_OUTER_TMP: outerTmp,
+      });
+      expect(status, out).toBe(0);
+      expect(out).not.toContain("outside its sandbox");
+      expect(readdirSync(outerTmp)).toEqual([]);
+    } finally {
+      rmSync(outerTmp, { recursive: true, force: true });
+    }
+  }, 180_000);
+
+  // B3 (round 2): with a -t filter that matches nothing vitest runs no hooks,
+  // so a socket dir made at module scope is never removed by its file.
+  describe.skipIf(process.platform === "win32")("a -t filter that matches nothing", () => {
+    const prefix = `mlg${process.pid % 1000}-`;
+    const leftovers = () => readdirSync("/tmp").filter((n) => n.startsWith(prefix));
+
+    test("leaves zero socket dirs behind and passes", () => {
+      expect(leftovers()).toEqual([]);
+      const { status, out } = runFixture(
+        "socket-dir.fixture.ts",
+        { LEAK_GUARD_SANDBOX: "1", LEAK_GUARD_SOCKET_PREFIX: prefix },
+        ["-t", "zz-no-such-test-name"],
+      );
+      expect(status, out).toBe(0);
+      expect(out).toMatch(/1 skipped/);
+      expect(out).not.toContain("leaked by tests");
+      expect(leftovers()).toEqual([]);
+    }, 180_000);
+
+    test("fails on a socket dir left with content, and still leaves zero behind", () => {
+      const { status, out } = runFixture(
+        "socket-dir.fixture.ts",
+        {
+          LEAK_GUARD_SANDBOX: "1",
+          LEAK_GUARD_SOCKET_PREFIX: prefix,
+          LEAK_GUARD_SOCKET_FILL: "1",
+        },
+        ["-t", "zz-no-such-test-name"],
+      );
+      expect(status, out).toBe(1);
+      expect(out).toMatch(
+        /outside dir for unix sockets whose file's afterAll never ran: \[left-inside\]/,
+      );
+      expect(leftovers()).toEqual([]);
+    }, 180_000);
+
+    // Their dirs are made in hooks now, so nothing is made at all. (Counting /tmp here would
+    // race with the same files running in parallel in a full run; the fixture tests above
+    // count a prefix no other file uses.)
+    test("the real socket-dir files make nothing and pass under the real config", () => {
+      const res = spawnSync(
+        vitest,
+        [
+          "run",
+          "test/benchmark/osworld-claude-code-shutdown.test.ts",
+          "test/benchmark/osworld-claude-code.test.ts",
+          "-t",
+          "zz-no-such-test-name",
+        ],
+        { cwd: repo, encoding: "utf8", timeout: 150_000, env: { ...process.env, CI: "1" } },
+      );
+      const out = `${res.stdout}\n${res.stderr}`;
+      expect(res.status, out).toBe(0);
+      expect(out).toMatch(/skipped/);
+      expect(out).not.toContain("tmp-leak-guard: per-file sandboxes removed");
+      expect(out).not.toContain("leaked by tests");
+      expect(out).not.toContain("outside dir for unix sockets");
+    }, 180_000);
+  });
 
   test("guard passes when tests use the helper", () => {
     const { status, out } = runFixture("clean.fixture.ts");

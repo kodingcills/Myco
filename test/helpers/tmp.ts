@@ -2,6 +2,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { recordOutsideDir } from "./tmp-leak-guard.ts";
 
 /**
  * Scratch directories for tests, removed when the test file finishes (#1202).
@@ -47,6 +48,39 @@ export function trackedMkdtempSync(prefixPath: string): string {
 export async function trackedMkdtemp(prefixPath: string): Promise<string> {
   const dir = await mkdtemp(prefixPath);
   live.add(dir);
+  return dir;
+}
+
+/**
+ * The longest temp dir a socket dir may sit in. macOS caps a unix socket path
+ * at 104 bytes (sun_path); the deepest socket a test makes is about 70 bytes
+ * below its socket dir's parent, and a fresh `mktemp -d` TMPDIR on macOS is
+ * already 63 bytes before the guard and sandbox add 11.
+ */
+export const SOCKET_BASE_MAX_BYTES = 20;
+
+/**
+ * Where to make a directory that will hold unix sockets: `os.tmpdir()` when it
+ * is short (under the guard with `TMPDIR=/tmp` that is still the file's
+ * sandbox), otherwise `/tmp`, whatever `TMPDIR` is.
+ */
+export function socketBase(): string {
+  const dir = tmpdir();
+  if (process.platform === "win32" || Buffer.byteLength(dir) <= SOCKET_BASE_MAX_BYTES) return dir;
+  return "/tmp";
+}
+
+/**
+ * A fresh directory for unix sockets (#1202), short whatever `TMPDIR` is (see
+ * `socketBase()`). It is removed with the file's other temp dirs, and when it
+ * is outside the leak guard's directory it is also recorded with the guard,
+ * which removes it at the end of the run even if the file's hooks never ran
+ * (every test skipped) and fails the run if anything was left inside it.
+ */
+export function socketTempDir(prefix: string): string {
+  const dir = mkdtempSync(join(socketBase(), prefix));
+  live.add(dir);
+  recordOutsideDir(dir);
   return dir;
 }
 

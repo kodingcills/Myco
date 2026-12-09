@@ -1,18 +1,24 @@
 import { spawnSync } from "node:child_process";
 import { rmSync } from "node:fs";
-import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { trackedMkdtempSync } from "../helpers/tmp.ts";
+import { socketTempDir } from "../helpers/tmp.ts";
 
 const ROOT = resolve(import.meta.dirname, "../..");
-// On macOS, /tmp keeps nested relay socket paths well under the 104-byte AF_UNIX limit;
-// trackedMkdtempSync guarantees removal even if beforeAll fails or times out.
-const work = trackedMkdtempSync(join(process.platform === "darwin" ? "/tmp" : tmpdir(), "mcs-"));
+// socketTempDir keeps nested relay socket paths under the 104-byte AF_UNIX limit whatever
+// TMPDIR is, and the temp helper and leak guard remove it even if beforeAll fails or times out.
+// Made on first use, so a run that skips every test here makes none (#1202).
+let work: string | undefined;
+const workDir = (): string => {
+  work ??= socketTempDir("mcs-");
+  return work;
+};
 type Shutdown = { status: number; separateSession: boolean; survivors: string[] };
 let report: Record<"terminate" | "interrupt" | "normal", Shutdown>;
 
-afterAll(() => rmSync(work, { recursive: true, force: true }));
+afterAll(() => {
+  if (work !== undefined) rmSync(work, { recursive: true, force: true });
+});
 
 describe("runner shutdown", () => {
   beforeAll(() => {
@@ -22,9 +28,9 @@ describe("runner shutdown", () => {
         "-I",
         join(ROOT, "test/benchmark/osworld_route_shutdown_check.py"),
         join(ROOT, "src/osworld-route"),
-        work,
+        workDir(),
       ],
-      { encoding: "utf8", timeout: 25_000, env: { PATH: process.env.PATH, TMPDIR: work } },
+      { encoding: "utf8", timeout: 25_000, env: { PATH: process.env.PATH, TMPDIR: workDir() } },
     );
     expect(result.status, result.stderr).toBe(0);
     report = JSON.parse(result.stdout);
@@ -60,10 +66,10 @@ it.each([
       "-IB",
       join(ROOT, "test/benchmark/osworld_route_shutdown_faults.py"),
       join(ROOT, "src/osworld-route"),
-      work,
+      workDir(),
       testCase,
     ],
-    { encoding: "utf8", timeout: 5_000, env: { PATH: process.env.PATH, TMPDIR: work } },
+    { encoding: "utf8", timeout: 5_000, env: { PATH: process.env.PATH, TMPDIR: workDir() } },
   );
   expect(result.status, result.stderr || result.error?.message).toBe(0);
 });

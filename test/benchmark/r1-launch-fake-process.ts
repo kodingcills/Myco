@@ -5,9 +5,12 @@ import { patchedRunner } from "./upstream-r1-launch-fakes.ts";
 
 const work = process.env.MYCO_TEST_RUNNER_DIR;
 if (!work) throw new Error("Missing fake runner directory");
+// Made and removed by the test that started this process (#1202).
+const socketTmp = process.env.MYCO_TEST_SOCKET_TMP;
+if (!socketTmp) throw new Error("Missing fake runner socket directory");
 const args = process.argv.slice(2);
 appendFileSync(join(work, "invocations.jsonl"), `${JSON.stringify(args)}\n`);
-process.exitCode = patchedRunner(work).run({
+process.exitCode = patchedRunner(work, socketTmp).run({
   command: process.execPath,
   args,
   cwd: process.cwd(),
