@@ -606,18 +606,37 @@ it("the CLI refuses an absent, invalid, or mismatched frozen commit", () => {
   });
   expect(old.status).toBe(0);
   const oldCommit = old.stdout.trimEnd().split("\n").at(-1);
+  const oldCasesSha =
+    oldCommit !== undefined && old.stdout.trimEnd().includes("\n")
+      ? (
+          JSON.parse(
+            spawnSync("git", ["show", `${oldCommit}:${CV1_PREREG_PATH}`], {
+              cwd: ROOT,
+              encoding: "utf8",
+            }).stdout,
+          ) as CV1PreregFile
+        ).preregistration.corpus.cases.sha256
+      : undefined;
   try {
-    for (const [commit, code] of [
-      [undefined, "RESULTS_FROZEN_COMMIT_INVALID"],
-      ["HEAD", "RESULTS_FROZEN_COMMIT_INVALID"],
-      ["0".repeat(40), "PREREG_HASH_MISMATCH"],
-      ...(old.stdout.trimEnd().includes("\n") ? [[oldCommit, "PREREG_HASH_MISMATCH"]] : []),
-    ]) {
+    for (const [commit, code, corpusSha] of [
+      [undefined, "RESULTS_FROZEN_COMMIT_INVALID", undefined],
+      ["HEAD", "RESULTS_FROZEN_COMMIT_INVALID", undefined],
+      ["0".repeat(40), "PREREG_HASH_MISMATCH", undefined],
+      ...(oldCasesSha !== undefined
+        ? [
+            [oldCommit, "PREREG_HASH_MISMATCH", oldCasesSha],
+            ...(oldCasesSha !== REAL.corpus.cases.sha256
+              ? [[oldCommit, "CORPUS_MISMATCH", REAL.corpus.cases.sha256]]
+              : []),
+          ]
+        : []),
+    ] as [string | undefined, string, string | undefined][]) {
       writeFileSync(
         path,
         JSON.stringify(
           results(REAL_HASH, (r) => {
             r.frozenCommit = commit;
+            if (corpusSha !== undefined) r.corpusSha256 = corpusSha;
           }),
         ),
       );

@@ -32,11 +32,11 @@
       "version": "pc-v1",
       "cases": {
         "path": "benchmark/agent-checks/pc-v1/cases.jsonl",
-        "sha256": "7ed612d4b48dc186a1f3843dee6d2e1c93cece7c49fe7c7bcbcf7617edb29d50"
+        "sha256": "74bf7ff1cdf43219a0b1346aea3ac522b8b2880bdb64df6d4a0cc62eec6cba9d"
       },
       "manifest": {
         "path": "benchmark/agent-checks/pc-v1/manifest.json",
-        "sha256": "3cd182b7d0ed29cc2e436bd1696eef64f0202201079262f1643e038701ba0957"
+        "sha256": "0d7a39cd751cb25ac01d7aec2f2e44a62554937d292b3f6f56bc8445ce2fb6dc"
       },
       "builder": "test/agent-checks/pc-v1-corpus.ts (from the planted checks of test/agent-checks/); test/agent-checks/pc-v1-freeze.test.ts keeps the frozen file equal to the build",
       "conformance": "test/agent-checks/pc-v1-shard-1.test.ts, pc-v1-shard-2.test.ts, pc-v1-shard-3.test.ts (they run the frozen file through proposeAgentCheck)",
@@ -149,5 +149,5 @@
       "Ratification of C's proposal-refusal property bar itself: track C has no spec section, so the bar is proposed in this file (#863)."
     ]
   },
-  "preregSha256": "44c149dd21aeb499a20cad56bfeae12108a921aad7ff23e11c22b399b55a5370"
+  "preregSha256": "6b76391d35b028d0005680b8bc8e44e5a3b8ee8a5f8a288ab56ce1a40f29a2e6"
 }
