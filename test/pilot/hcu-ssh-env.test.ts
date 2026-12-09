@@ -19,7 +19,6 @@ import {
   chmodSync,
   existsSync,
   mkdirSync,
-  mkdtempSync,
   readdirSync,
   readFileSync,
   writeFileSync,
@@ -55,6 +54,7 @@ import {
   realHcuProbe,
   VM_FAULT,
 } from "../../src/pilot/vm-capture.ts";
+import { trackedMkdtempSync } from "../helpers/tmp.ts";
 import { config, fakeActuatorState, PUBLISHED, ROOT, verboseOutput } from "./helpers.ts";
 
 /** Placeholder values only. The point is the NAMES: what the harness has beyond the allowlist. */
@@ -121,7 +121,7 @@ async function claudeEnvFor(env: Record<string, string>): Promise<Record<string,
     });
     return child;
   };
-  const trialDir = mkdtempSync(join(tmpdir(), "hcu-env-trial-"));
+  const trialDir = trackedMkdtempSync(join(tmpdir(), "hcu-env-trial-"));
   const task = PUBLISHED.find((t) => t.taskId === "fc-v1-001");
   if (task === undefined) throw new Error("fixture");
   const plan = trialLaunchPlan(config(), task, { runId: "k", trialKey: "k" }, trialDir, ROOT);
@@ -193,7 +193,7 @@ describe("#750 end to end: the names a fake ssh received from the real probe and
   it("are identical, and the actuator CLI records the loss it then saw (#743)", {
     timeout: 60_000,
   }, async () => {
-    const root = mkdtempSync(join(tmpdir(), "hcu-env-e2e-"));
+    const root = trackedMkdtempSync(join(tmpdir(), "hcu-env-e2e-"));
     const bin = join(root, "bin");
     const home = join(root, "home");
     const trialDir = join(root, "trial");
@@ -304,7 +304,7 @@ describe("#743 round 2, B2: the real actuator CLI with no ssh to spawn", () => {
     it(`the first ${first} is answered with a code, the record says lost (connect), exit 0`, {
       timeout: 60_000,
     }, async () => {
-      const root = mkdtempSync(join(tmpdir(), "hcu-cli-enoent-"));
+      const root = trackedMkdtempSync(join(tmpdir(), "hcu-cli-enoent-"));
       const bin = join(root, "empty-bin");
       const home = join(root, "home");
       const trialDir = join(root, "trial");
@@ -434,7 +434,7 @@ describe("#743 round 3: the agent's OWN session dies while a new one works (real
 
   /** One trial: the real CLI driven by `steps`, then the real harness check. */
   async function trial(plan: object | null, steps: readonly Step[]) {
-    const root = mkdtempSync(join(tmpdir(), "hcu-own-"));
+    const root = trackedMkdtempSync(join(tmpdir(), "hcu-own-"));
     const bin = join(root, "bin");
     const home = join(root, "home");
     const vmDir = join(home, "VMs", "myco-win11");
@@ -721,7 +721,7 @@ describe("#743 round 3: the agent's OWN session dies while a new one works (real
     "round-2 X9: a restarted actuator (its record already there) refuses every call and never opens ssh",
     T,
     async () => {
-      const root = mkdtempSync(join(tmpdir(), "hcu-restart-"));
+      const root = trackedMkdtempSync(join(tmpdir(), "hcu-restart-"));
       const bin = join(root, "bin");
       const home = join(root, "home");
       const vmDir = join(home, "VMs", "myco-win11");
@@ -795,7 +795,7 @@ describe("#743 round 3: the agent's OWN session dies while a new one works (real
    * sent `calls` one at a time (each waits for its reply), then stdin closed.
    */
   function realCli(o: { readonly cwd?: string; readonly prepare?: (trialDir: string) => void }) {
-    const root = mkdtempSync(join(tmpdir(), "hcu-cli-"));
+    const root = trackedMkdtempSync(join(tmpdir(), "hcu-cli-"));
     const bin = join(root, "bin");
     const home = join(root, "home");
     const vmDir = join(home, "VMs", "myco-win11");
@@ -893,7 +893,7 @@ describe("#743 round 3: the agent's OWN session dies while a new one works (real
     "#833 hardening: started in the WRONG working directory, the CLI still writes all three records beside --state-file, and nothing in its working directory",
     T,
     async () => {
-      const wrong = mkdtempSync(join(tmpdir(), "hcu-wrong-cwd-"));
+      const wrong = trackedMkdtempSync(join(tmpdir(), "hcu-wrong-cwd-"));
       const c = realCli({ cwd: wrong });
       expect(await c.call("screenshot")).toMatchObject({ content: [{ type: "image" }] });
       expect(await c.call("click", { x: 1, y: 1 })).toMatchObject({ outcome: "delivered" });
@@ -936,7 +936,7 @@ describe("#743 round 3: the agent's OWN session dies while a new one works (real
       [null, "no-record"],
     ];
     for (const [text, cause] of records) {
-      const d = mkdtempSync(join(tmpdir(), "hcu-held-"));
+      const d = trackedMkdtempSync(join(tmpdir(), "hcu-held-"));
       if (text !== null) writeFileSync(join(d, HCU_ACTUATOR_RECORD), text);
       let confirms = 0;
       const lines: string[] = [];
@@ -965,7 +965,7 @@ describe("#743 round 3: the agent's OWN session dies while a new one works (real
     }
     // held and idle reach the backstop, and its failure is the same fault.
     for (const state of ["held", "idle"]) {
-      const d = mkdtempSync(join(tmpdir(), "hcu-held-"));
+      const d = trackedMkdtempSync(join(tmpdir(), "hcu-held-"));
       writeFileSync(
         join(d, HCU_ACTUATOR_RECORD),
         JSON.stringify({ schema: HCU_ACTUATOR_RECORD_SCHEMA, state }),

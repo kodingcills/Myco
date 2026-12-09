@@ -250,9 +250,12 @@ afterEach(() => {
         process.kill(pid, "SIGKILL");
       } catch {}
     }
-    rmSync(f.dir, { recursive: true, force: true });
+    // A stub just sent SIGKILL may still write one more file here before it dies; retry
+    // instead of failing on ENOTEMPTY (seen once on a loaded macOS runner, #1202 round 3).
+    rmSync(f.dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
-  for (const dir of mutantDirs.splice(0)) rmSync(dir, { recursive: true, force: true });
+  for (const dir of mutantDirs.splice(0))
+    rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
 });
 
 // Case checks, shared with the mutation block: each returns whether the watchdog passed.

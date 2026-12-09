@@ -28,6 +28,7 @@ import {
   resultTxtPath,
   runStampSha256,
 } from "../../src/benchmark/upstream/r1-grade.ts";
+import { socketTempDir } from "../helpers/tmp.ts";
 
 const ROOT = resolve(import.meta.dirname, "../..");
 const DRIVER = join(ROOT, "scripts/r1-evidence-drive.sh");
@@ -487,6 +488,9 @@ function fixture(opts: FixtureOptions = {}): Fixture {
     REAL_TSX,
     MYCO_VM_LOCK_PATH: lock,
     FAKE_DF_FREE_KIB: String(50 * 1024 * 1024),
+    // The Python worker's relay socket dir (r1s-*) and multiprocessing dirs (pymp-*) go under
+    // TMPDIR: a short dir the temp helper and leak guard remove, not the system /tmp (#1182).
+    TMPDIR: socketTempDir("mrd-"),
     ...opts.env,
   };
   const args = [osworld, myco, python, IMAGE, TASK, ARM, PREFIX, results, claude, GATE];

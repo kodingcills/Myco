@@ -10,8 +10,7 @@
  * and guardrails carry the dated amendment with the old text still visible.
  */
 import { createHash } from "node:crypto";
-import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { cpSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join, relative, resolve } from "node:path";
 import { describe, expect, it } from "vitest";
 import {
@@ -32,6 +31,7 @@ import {
   nonInferiorityUpper,
   zeroEventUpperBound,
 } from "../../src/capability/pol-v1-stats.ts";
+import { tempDir } from "../helpers/tmp.ts";
 
 const ROOT = resolve(import.meta.dirname, "..", "..");
 const read = (p: string) => readFileSync(join(ROOT, p), "utf8");
@@ -48,7 +48,7 @@ const FILES = [
 
 /** A copy of the four files pol-v1 reads, in a temp root, with `edit` applied. */
 function fixture(edit: (put: (p: string, v: unknown) => void, get: (p: string) => Json) => void) {
-  const root = mkdtempSync(join(tmpdir(), "pol-v1-"));
+  const root = tempDir("pol-v1-");
   for (const f of FILES) {
     mkdirSync(dirname(join(root, f)), { recursive: true });
     cpSync(join(ROOT, f), join(root, f));
