@@ -1,0 +1,380 @@
+/**
+ * Prompt-to-DAG planner, slice 2 (capability track V, #1224): run a validated plan step by
+ * step, with every step's done-check decided by the gate, and the operator-approval seam in
+ * front of it. No model call, no measurement.
+ *
+ * The loop (`runPlan`) is deterministic. Each round it takes the first step `nextRunnable`
+ * offers (the plan's topological order), asks the injected agent to perform it, then asks the
+ * injected gate adapter to decide that step's done-check. Only a result that is `verified`,
+ * `accepted` and about that very step unlocks dependents (`verifiedSteps` from slice 1). The
+ * agent's "done" claim is passed to the gate as the request's `claim`, which the gate records
+ * and the oracle never reads: a claim never counts by itself.
+ *
+ * The run stops at the first step that is not verified, with a typed outcome:
+ *  - `ALL_VERIFIED`: every step has a verified, accepted gate result.
+ *  - `STEP_REFUTED`: the gate refuted the step (its state does not meet the done-check).
+ *  - `STEP_UNCERTAIN`: anything else (unreadable, missing or corrupt state, an inconsistent
+ *    result, a result about another step, an adapter that threw). Never treated as verified.
+ *  - `NO_PROGRESS`: steps remain but none is runnable. Unreachable for a validated plan under
+ *    this stop-at-first-failure policy; kept as a fail-closed guard, never a silent loop.
+ *  - `ROUND_LIMIT`: `maxRounds` rounds ran and steps remain.
+ * Every round, including the one that stops the run, is recorded in the trace.
+ *
+ * Trust: the agent is given only the step's id and instruction, never its done-check (the
+ * gate's split: the agent being gated never sends or sees the spec). The done-checks of a
+ * model-proposed plan reach the gate's registry only through `approvePlan`, after an injected
+ * operator approver has accepted every one of them.
+ */
+import type { GateResult, GateVerdict } from "../gate/api.ts";
+import { FAMILIES, type OracleFamily } from "../gate/families.ts";
+import {
+  buildRegistry,
+  createGate,
+  type EvidenceReader,
+  type GateConfig,
+  type TaskRegistry,
+} from "../gate/gate.ts";
+import {
+  type DoneCheck,
+  nextRunnable,
+  PLANNER_DONE_CHECK_KINDS,
+  type Plan,
+  planTaskEntries,
+  validatePlan,
+  verifiedSteps,
+} from "./plan.ts";
+
+// ---------------------------------------------------------------------------
+// Seams
+// ---------------------------------------------------------------------------
+
+/** What the agent is told about a step: no done-check, no spec. */
+export interface AgentStep {
+  readonly id: string;
+  readonly instruction: string;
+}
+
+/** The agent's report after acting on a step. `claim` is recorded, never trusted. */
+export interface AgentReport {
+  readonly claim: string;
+}
+
+/** The worker being gated. It acts on the environment and says what it did. */
+export interface StepAgent {
+  performStep(step: AgentStep): AgentReport | Promise<AgentReport>;
+}
+
+/**
+ * Operator side: decides one step's done-check from persisted state. `planGate` is the
+ * adapter over the real gate; tests may inject others.
+ */
+export interface StepGate {
+  check(stepId: string, claim: string): Promise<GateResult>;
+}
+
+/** `runPlan`'s dependencies. */
+export interface RunDeps {
+  readonly agent: StepAgent;
+  readonly gate: StepGate;
+  /** The most rounds (one step each) the run may take. A positive integer. */
+  readonly maxRounds: number;
+}
+
+// ---------------------------------------------------------------------------
+// Outcome and trace
+// ---------------------------------------------------------------------------
+
+export const RUN_OUTCOMES = [
+  "ALL_VERIFIED",
+  "STEP_REFUTED",
+  "STEP_UNCERTAIN",
+  "NO_PROGRESS",
+  "ROUND_LIMIT",
+] as const;
+
+export type RunOutcomeKind = (typeof RUN_OUTCOMES)[number];
+
+export type RunOutcome =
+  | { readonly kind: "ALL_VERIFIED" }
+  | { readonly kind: "STEP_REFUTED"; readonly stepId: string }
+  | { readonly kind: "STEP_UNCERTAIN"; readonly stepId: string }
+  | { readonly kind: "NO_PROGRESS"; readonly remaining: readonly string[] }
+  | {
+      readonly kind: "ROUND_LIMIT";
+      readonly maxRounds: number;
+      readonly remaining: readonly string[];
+    };
+
+/** One round, as JSON. Holds no timestamps or paths, so a fixed plan and agent give the same trace. */
+export interface RoundTrace {
+  readonly round: number;
+  readonly stepId: string;
+  /** What the agent said. Recorded only; it decides nothing. */
+  readonly claim: string;
+  readonly verdict: GateVerdict;
+  readonly accepted: boolean;
+  readonly reasonCodes: readonly string[];
+  /** Whether this round's result unlocked the step (verified, accepted, about this step). */
+  readonly unlocked: boolean;
+}
+
+export interface RunResult {
+  readonly outcome: RunOutcome;
+  readonly trace: readonly RoundTrace[];
+  /** Verified step ids, in the order they were verified. */
+  readonly verified: readonly string[];
+}
+
+/** The code recorded when the gate adapter throws (the real gate never does). */
+export const GATE_ADAPTER_THREW = "GATE_ADAPTER_THREW";
+
+/** The code recorded when the adapter returns a result about some other step. */
+export const GATE_RESULT_WRONG_STEP = "GATE_RESULT_WRONG_STEP";
+
+// ---------------------------------------------------------------------------
+// runPlan
+// ---------------------------------------------------------------------------
+
+function isPositiveInteger(value: unknown): value is number {
+  return typeof value === "number" && Number.isInteger(value) && value > 0;
+}
+
+interface Decision {
+  readonly verdict: GateVerdict;
+  readonly accepted: boolean;
+  readonly reasonCodes: readonly string[];
+}
+
+/** Ask the gate, failing closed: a throw or a result about another step is `uncertain`. */
+async function decide(gate: StepGate, stepId: string, claim: string): Promise<Decision> {
+  let result: GateResult;
+  try {
+    result = await gate.check(stepId, claim);
+  } catch {
+    return { verdict: "uncertain", accepted: false, reasonCodes: [GATE_ADAPTER_THREW] };
+  }
+  if (result?.request?.taskId !== stepId)
+    return { verdict: "uncertain", accepted: false, reasonCodes: [GATE_RESULT_WRONG_STEP] };
+  return { verdict: result.verdict, accepted: result.accepted, reasonCodes: result.reasonCodes };
+}
+
+/**
+ * Run a validated plan to a typed outcome. Throws on an invalid plan or a `maxRounds` that is
+ * not a positive integer (caller bugs, never a run outcome). An error thrown by the agent
+ * propagates: no gate result exists for that round.
+ */
+export async function runPlan(plan: Plan, deps: RunDeps): Promise<RunResult> {
+  const valid = validatePlan(plan);
+  if (!valid.ok) throw new Error(`runPlan: invalid plan (${valid.code}: ${valid.detail})`);
+  if (!isPositiveInteger(deps.maxRounds))
+    throw new Error("runPlan: maxRounds must be a positive integer");
+  const trace: RoundTrace[] = [];
+  const results = new Map<string, Pick<GateResult, "verdict" | "accepted">>();
+  const order: string[] = [];
+  const remaining = (verified: ReadonlySet<string>) =>
+    valid.order.filter((id) => !verified.has(id));
+  const finish = (outcome: RunOutcome): RunResult => ({ outcome, trace, verified: [...order] });
+
+  for (let round = 1; ; round += 1) {
+    const verified = verifiedSteps(results);
+    if (verified.size === plan.steps.length) return finish({ kind: "ALL_VERIFIED" });
+    const runnable = nextRunnable(plan, verified);
+    const step = runnable[0];
+    if (step === undefined) return finish({ kind: "NO_PROGRESS", remaining: remaining(verified) });
+    if (round > deps.maxRounds)
+      return finish({
+        kind: "ROUND_LIMIT",
+        maxRounds: deps.maxRounds,
+        remaining: remaining(verified),
+      });
+
+    const report = await deps.agent.performStep({ id: step.id, instruction: step.instruction });
+    const claim = typeof report?.claim === "string" ? report.claim : "";
+    const result = await decide(deps.gate, step.id, claim);
+    results.set(step.id, result);
+    const unlocked = verifiedSteps(results).has(step.id);
+    if (unlocked) order.push(step.id);
+    trace.push({
+      round,
+      stepId: step.id,
+      claim,
+      verdict: result.verdict,
+      accepted: result.accepted,
+      reasonCodes: [...result.reasonCodes],
+      unlocked,
+    });
+    if (unlocked) continue;
+    return finish(
+      result.verdict === "refuted"
+        ? { kind: "STEP_REFUTED", stepId: step.id }
+        : { kind: "STEP_UNCERTAIN", stepId: step.id },
+    );
+  }
+}
+
+// ---------------------------------------------------------------------------
+// The real-gate adapter
+// ---------------------------------------------------------------------------
+
+export interface PlanGateConfig {
+  /** The operator's registry: from an approved plan (`approvePlan`). */
+  readonly tasks: TaskRegistry;
+  readonly reader: EvidenceReader;
+  /** The run whose persisted state every step's done-check reads. */
+  readonly runId: string;
+  readonly onDecision?: GateConfig["onDecision"];
+}
+
+/**
+ * A `StepGate` over the real gate: one `createGate` per check, assigned to that step's task
+ * and the plan's run, so a step can never be decided against another step's done-check.
+ */
+export function planGate(config: PlanGateConfig): StepGate {
+  return {
+    check(stepId, claim) {
+      const gate = createGate({
+        tasks: config.tasks,
+        reader: config.reader,
+        assignment: { taskId: stepId, runId: config.runId },
+        ...(config.onDecision === undefined ? {} : { onDecision: config.onDecision }),
+      });
+      return gate.check({ taskId: stepId, runId: config.runId, claim });
+    },
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Operator approval
+// ---------------------------------------------------------------------------
+
+/** What the approver is shown for one step: the whole proposal, done-check included. */
+export interface DoneCheckProposal {
+  readonly stepId: string;
+  readonly instruction: string;
+  readonly doneCheck: DoneCheck;
+}
+
+/** The approver's answer. Anything other than exactly `{ approved: true }` is a rejection. */
+export type ApprovalDecision =
+  | { readonly approved: true }
+  | { readonly approved: false; readonly reason: string };
+
+/** The operator (a person or a policy) who reviews a model-proposed done-check. */
+export interface DoneCheckApprover {
+  review(proposal: DoneCheckProposal): ApprovalDecision | Promise<ApprovalDecision>;
+}
+
+export const APPROVAL_REFUSAL_CODES = ["PLAN_INVALID", "DONE_CHECK_REJECTED"] as const;
+
+export type ApprovalRefusalCode = (typeof APPROVAL_REFUSAL_CODES)[number];
+
+export type ApprovalResult =
+  | {
+      readonly ok: true;
+      /** The plan exactly as reviewed (a private copy). */
+      readonly plan: Plan;
+      /** The gate registry built from the approved done-checks, and only from them. */
+      readonly tasks: TaskRegistry;
+    }
+  | {
+      readonly ok: false;
+      readonly code: ApprovalRefusalCode;
+      /** DONE_CHECK_REJECTED only: the step whose done-check was rejected. */
+      readonly stepId?: string;
+      readonly detail: string;
+    };
+
+function plannerFamilies(): ReadonlyMap<string, OracleFamily> {
+  const out = new Map<string, OracleFamily>();
+  for (const kind of PLANNER_DONE_CHECK_KINDS) {
+    const family = FAMILIES.get(kind);
+    if (family) out.set(kind, family);
+  }
+  return out;
+}
+
+/**
+ * Put every done-check of a (model-proposed) plan in front of the approver, one step at a
+ * time in the plan's topological order, and build the gate registry only once all of them
+ * are accepted. The first rejection stops: no later step is reviewed and nothing is
+ * registered. An approver that throws, or answers anything but `{ approved: true }`, rejects.
+ *
+ * The plan is copied first; the approver sees copies, and the registry is built from the
+ * copy it reviewed, so changing the caller's plan afterwards changes nothing registered.
+ */
+export async function approvePlan(
+  plan: Plan,
+  approver: DoneCheckApprover,
+): Promise<ApprovalResult> {
+  const reviewed: Plan = structuredClone(plan);
+  const valid = validatePlan(reviewed);
+  if (!valid.ok)
+    return { ok: false, code: "PLAN_INVALID", detail: `${valid.code}: ${valid.detail}` };
+  const byId = new Map(reviewed.steps.map((step) => [step.id, step]));
+  for (const id of valid.order) {
+    const step = byId.get(id);
+    if (step === undefined) throw new Error("approvePlan: ordered id is not a step");
+    let decision: unknown;
+    try {
+      decision = await approver.review(
+        structuredClone({
+          stepId: step.id,
+          instruction: step.instruction,
+          doneCheck: step.doneCheck,
+        }),
+      );
+    } catch {
+      return { ok: false, code: "DONE_CHECK_REJECTED", stepId: id, detail: "the approver threw" };
+    }
+    const accepted =
+      typeof decision === "object" &&
+      decision !== null &&
+      (decision as { approved?: unknown }).approved === true;
+    if (!accepted) {
+      const reason = (decision as { reason?: unknown } | null)?.reason;
+      return {
+        ok: false,
+        code: "DONE_CHECK_REJECTED",
+        stepId: id,
+        detail: typeof reason === "string" ? reason : "not approved",
+      };
+    }
+  }
+  try {
+    const tasks = buildRegistry(planTaskEntries(reviewed), plannerFamilies());
+    return { ok: true, plan: reviewed, tasks };
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    return { ok: false, code: "PLAN_INVALID", detail: message };
+  }
+}
+
+export interface ApprovedRunDeps {
+  readonly approver: DoneCheckApprover;
+  readonly agent: StepAgent;
+  /** Builds the gate adapter from the approved registry (e.g. `planGate`). Called only on approval. */
+  readonly makeGate: (tasks: TaskRegistry) => StepGate;
+  readonly maxRounds: number;
+}
+
+export type ApprovedRunResult =
+  | ({ readonly approved: true } & RunResult)
+  | { readonly approved: false; readonly refusal: Extract<ApprovalResult, { ok: false }> };
+
+/**
+ * Approve, then run. A refused approval returns before the gate adapter is built and before
+ * the agent is asked to do anything.
+ */
+export async function runApprovedPlan(
+  plan: Plan,
+  deps: ApprovedRunDeps,
+): Promise<ApprovedRunResult> {
+  const approval = await approvePlan(plan, deps.approver);
+  if (!approval.ok) return { approved: false, refusal: approval };
+  const run = await runPlan(approval.plan, {
+    agent: deps.agent,
+    gate: deps.makeGate(approval.tasks),
+    maxRounds: deps.maxRounds,
+  });
+  return { approved: true, ...run };
+}
