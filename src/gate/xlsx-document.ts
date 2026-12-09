@@ -85,9 +85,30 @@
  * reader lists it (`isUngradedDate`, `XlsxDocument.ungradedDates`) and the family refuses
  * it (XLSX_DATE_DOMAIN), never refutes it as no day.
  *
- * Sheets: the reader returns the first worksheet's cells and the number of sheets in the
- * workbook. The fixture is one sheet; the family refutes any other sheet set
+ * Sheets: `readXlsxDocument` returns the first worksheet's cells and the number of sheets in
+ * the workbook. The fixture is one sheet; the family refutes any other sheet set
  * (SHEET_SET_MISMATCH).
+ *
+ * Selecting a sheet (#1192 slice 1, opt-in): `readXlsxSheet` reads one named or indexed
+ * worksheet instead, through the same package checks (every part, every worksheet included,
+ * is parsed, pre-scanned and tree-pinned whichever sheet is read). No R1 spec calls it, and
+ * `readXlsxDocument` is unchanged. It fails closed with a typed code (`SheetSelectCode`):
+ *  - the workbook holds more than `MAX_SELECTABLE_SHEETS` sheets: XLSX_SHEET_COUNT_BOUND,
+ *    checked before any name or index is resolved;
+ *  - a malformed selector (an empty or over-long name, an index that is not a non-negative
+ *    integer): XLSX_SHEET_SELECTOR;
+ *  - an index past the last `<sheet>`: XLSX_SHEET_INDEX_RANGE. The index is the 0-based
+ *    position in the workbook's `<sheets>` list (tab order), hidden sheets counted, as
+ *    LibreOffice and Excel number them;
+ *  - a name is matched exactly (code points as stored, after XML unescaping). Sheet names are
+ *    case-insensitive in both Calc and Excel, so if more than one sheet's name folds (NFC,
+ *    lower case) to the selector's: XLSX_SHEET_NAME_AMBIGUOUS, even when one of them matches
+ *    exactly. No exact match: XLSX_SHEET_NOT_FOUND (a case-only match is not a match);
+ *  - the selected sheet is `hidden` or `veryHidden`: XLSX_SHEET_HIDDEN. An instruction that
+ *    names a sheet means one the user can see; a value stashed in a hidden sheet is never
+ *    read as the result. A `state` other than `visible`, `hidden` or `veryHidden` on the
+ *    selected sheet is the same refusal. (The default first-sheet read does not look at
+ *    `state`, as before.)
  */
 import { crc32, inflateRawSync } from "node:zlib";
 import { cellRef } from "../core/filepersist.ts";
@@ -183,6 +204,7 @@ export type XlsxErrorCode =
   | "XLSX_FORMULA_UNCACHED"
   | "XLSX_STYLE_MALFORMED"
   | "XLSX_NUMFMT_UNSUPPORTED"
+  | SheetSelectCode
   | PrescanCode
   | PartsCode
   | TreeCode;
@@ -1501,10 +1523,123 @@ function pinTrees(parts: ReadonlyMap<string, XmlElement>): void {
 }
 
 /**
+ * Which worksheet `readXlsxSheet` reads: by exact name, or by 0-based position in the
+ * workbook's `<sheets>` list. Exactly one of the two.
+ */
+export type SheetSelector = { readonly name: string } | { readonly index: number };
+
+/** Why a sheet selection was refused (`readXlsxSheet`). Agent-facing: codes only. */
+export type SheetSelectCode =
+  | "XLSX_SHEET_SELECTOR"
+  | "XLSX_SHEET_COUNT_BOUND"
+  | "XLSX_SHEET_INDEX_RANGE"
+  | "XLSX_SHEET_NOT_FOUND"
+  | "XLSX_SHEET_NAME_AMBIGUOUS"
+  | "XLSX_SHEET_HIDDEN";
+
+export const SHEET_SELECT_CODES: ReadonlySet<SheetSelectCode> = new Set<SheetSelectCode>([
+  "XLSX_SHEET_SELECTOR",
+  "XLSX_SHEET_COUNT_BOUND",
+  "XLSX_SHEET_INDEX_RANGE",
+  "XLSX_SHEET_NOT_FOUND",
+  "XLSX_SHEET_NAME_AMBIGUOUS",
+  "XLSX_SHEET_HIDDEN",
+]);
+
+/**
+ * The most sheets a workbook may hold for `readXlsxSheet` to select from. The OSWorld Calc
+ * tasks that need another sheet use two or three; 32 leaves an order of magnitude of
+ * headroom while keeping name resolution trivially bounded.
+ */
+export const MAX_SELECTABLE_SHEETS = 32;
+
+/** Excel's and Calc's longest sheet name is 31 characters; a longer selector names no sheet. */
+const MAX_SHEET_NAME = 31;
+
+/** A selected worksheet in the gate's cell model, and which sheet it was. */
+export interface XlsxSheetDocument extends XlsxDocument {
+  readonly sheet: { readonly index: number; readonly name: string };
+}
+
+const foldName = (name: string) => name.normalize("NFC").toLowerCase();
+
+/** Validate a selector's shape; a refusal code, or undefined. */
+function selectorProblem(selector: unknown): SheetSelectCode | undefined {
+  if (typeof selector !== "object" || selector === null) return "XLSX_SHEET_SELECTOR";
+  const keys = Object.keys(selector);
+  if (keys.length !== 1) return "XLSX_SHEET_SELECTOR";
+  const s = selector as Record<string, unknown>;
+  if (keys[0] === "name") {
+    const name = s.name;
+    if (typeof name !== "string" || name === "" || [...name].length > MAX_SHEET_NAME)
+      return "XLSX_SHEET_SELECTOR";
+    return undefined;
+  }
+  if (keys[0] === "index") {
+    const index = s.index;
+    if (typeof index !== "number" || !Number.isSafeInteger(index) || index < 0)
+      return "XLSX_SHEET_SELECTOR";
+    return undefined;
+  }
+  return "XLSX_SHEET_SELECTOR";
+}
+
+/**
+ * Resolve a selector against the workbook's `<sheet>` elements (in order); the selected
+ * position, or a thrown `XlsxError` with a `SheetSelectCode`.
+ */
+function resolveSheet(sheets: readonly XmlElement[], selector: SheetSelector): number {
+  if (sheets.length > MAX_SELECTABLE_SHEETS) fail("XLSX_SHEET_COUNT_BOUND");
+  let index: number;
+  if ("index" in selector) {
+    if (selector.index >= sheets.length) fail("XLSX_SHEET_INDEX_RANGE");
+    index = selector.index;
+  } else {
+    const want = foldName(selector.name);
+    const folded = sheets.flatMap((s, i) => {
+      const name = s.attrs.get("name");
+      return name !== undefined && foldName(name) === want ? [i] : [];
+    });
+    if (folded.length > 1) fail("XLSX_SHEET_NAME_AMBIGUOUS");
+    const hit = folded[0];
+    if (hit === undefined || sheets[hit]?.attrs.get("name") !== selector.name)
+      fail("XLSX_SHEET_NOT_FOUND");
+    index = hit;
+  }
+  const state = sheets[index]?.attrs.get("state");
+  if (state !== undefined && state !== "visible") fail("XLSX_SHEET_HIDDEN");
+  return index;
+}
+
+/**
  * Read a workbook's bytes into the gate's cell model. Throws `XlsxError` (a code only) on
  * anything malformed, truncated, encrypted, oversized, active or of an unexpected type.
+ * Reads the FIRST worksheet; `readXlsxSheet` reads another one.
  */
 export function readXlsxDocument(bytes: Uint8Array): XlsxDocument {
+  return readWorkbook(bytes, undefined);
+}
+
+/**
+ * Read one named or indexed worksheet of a workbook (#1192 slice 1; opt-in, unused by the R1
+ * specs). Every check `readXlsxDocument` makes still runs over the whole package; on top, the
+ * selection fails closed with a `SheetSelectCode` (see the module comment).
+ */
+export function readXlsxSheet(bytes: Uint8Array, selector: SheetSelector): XlsxSheetDocument {
+  checkSheetSelector(selector);
+  return readWorkbook(bytes, selector) as XlsxSheetDocument;
+}
+
+/** Throw `XlsxError` XLSX_SHEET_SELECTOR unless `selector` is a well-formed `SheetSelector`. */
+export function checkSheetSelector(selector: unknown): asserts selector is SheetSelector {
+  const problem = selectorProblem(selector);
+  if (problem) fail(problem);
+}
+
+function readWorkbook(
+  bytes: Uint8Array,
+  selector: SheetSelector | undefined,
+): XlsxDocument | XlsxSheetDocument {
   const entries = readZipEntries(bytes);
   if (!entries.has("[Content_Types].xml")) fail("XLSX_NOT_WORKBOOK");
   refuseActiveNames(entries);
@@ -1622,7 +1757,9 @@ export function readXlsxDocument(bytes: Uint8Array): XlsxDocument {
         fail("XLSX_CONTENT_TYPE");
     }
   }
-  const first = sheetRels[0] as Relationship;
+  // The default read is the first sheet, exactly as before; a selector picks another one.
+  const selected = selector === undefined ? 0 : resolveSheet(sheets, selector);
+  const first = sheetRels[selected] as Relationship;
   if (first.type !== REL_TYPE.worksheet) fail("XLSX_NOT_WORKBOOK");
 
   const sharedRel = [...rels.values()].filter((r) => r.type === REL_TYPE.sharedStrings);
@@ -1646,5 +1783,13 @@ export function readXlsxDocument(bytes: Uint8Array): XlsxDocument {
   // skip would be read by the grader and never by the gate (round 1, D1 V1-V5). It runs
   // last so the readers' own, more specific codes win where both refuse.
   pinTrees(parts);
-  return { cells, numbers, ungradedDates, sheetCount: sheets.length };
+  if (selector === undefined) return { cells, numbers, ungradedDates, sheetCount: sheets.length };
+  const name = (sheets[selected] as XmlElement).attrs.get("name") ?? "";
+  return {
+    cells,
+    numbers,
+    ungradedDates,
+    sheetCount: sheets.length,
+    sheet: { index: selected, name },
+  };
 }

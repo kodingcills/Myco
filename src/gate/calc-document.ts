@@ -42,10 +42,13 @@ import {
 } from "../tasks/fixture.ts";
 import { groundTruth, isAutoCorrectImmune, locateInFixture } from "../tasks/intent.ts";
 import {
+  checkSheetSelector,
   isAmbiguousDateText,
   looksLikeZip,
   type NumberColumnType,
   readXlsxDocument,
+  readXlsxSheet,
+  type SheetSelector,
   XlsxError,
 } from "./xlsx-document.ts";
 
@@ -196,6 +199,44 @@ export function readSavedDocument(bytes: Uint8Array, format: PersistedFormat): S
     throw new DocumentReadError("CSV_NOT_UTF8");
   }
   return { ...parseDocument(text), sheetCount: 1 };
+}
+
+/** A selected sheet of a saved document, and which sheet it was (`readSavedSheet`). */
+export interface SavedSheet extends SavedDocument {
+  readonly sheet: { readonly index: number; readonly name: string };
+}
+
+/**
+ * Read one named or indexed sheet of saved bytes (#1192 slice 1; opt-in, unused by the R1
+ * specs and by every Calc family, which keep `readSavedDocument`). xlsx goes through
+ * `readXlsxSheet` and its typed refusals (the `XLSX_SHEET_*` codes). A CSV document is one
+ * unnamed sheet: index 0 reads it exactly as `readSavedDocument` does; any other index is
+ * `CSV_SHEET_INDEX_RANGE`, and any name is `CSV_SHEET_UNNAMED` (CSV has no sheet names, so a
+ * name can never be confirmed). A malformed selector is `XLSX_SHEET_SELECTOR` on either path.
+ */
+export function readSavedSheet(
+  bytes: Uint8Array,
+  format: PersistedFormat,
+  selector: SheetSelector,
+): SavedSheet {
+  if (format === "xlsx") {
+    try {
+      return readXlsxSheet(bytes, selector);
+    } catch (error) {
+      if (error instanceof XlsxError) throw new DocumentReadError(error.code);
+      throw error;
+    }
+  }
+  // Shape first, so a malformed selector is refused alike on both paths.
+  try {
+    checkSheetSelector(selector);
+  } catch (error) {
+    if (error instanceof XlsxError) throw new DocumentReadError(error.code);
+    throw error;
+  }
+  if ("name" in selector) throw new DocumentReadError("CSV_SHEET_UNNAMED");
+  if (selector.index !== 0) throw new DocumentReadError("CSV_SHEET_INDEX_RANGE");
+  return { ...readSavedDocument(bytes, "csv"), sheet: { index: 0, name: "" } };
 }
 
 /**
