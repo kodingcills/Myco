@@ -31,7 +31,10 @@
  *  - `osworld-instruction`: the 115 Hugging Face-dependent OSWorld office tasks of the R1
  *                          public path (#1184): per-task specs written from the instruction
  *                          alone, judged over the saved document (`xlsx-document`, `docx`,
- *                          `pptx`) or the profile (`osworld-instruction.ts`).
+ *                          `pptx`) or the profile (`osworld-instruction.ts`). Registered at
+ *                          version 3 (post-R1, #1186, `osworld-fail-closed.ts`): version 2's
+ *                          decision, then a `verified` answer that cannot be confirmed exactly
+ *                          outside the checks becomes `uncertain`.
  * M2-08 (Writer) adds a family here.
  */
 
