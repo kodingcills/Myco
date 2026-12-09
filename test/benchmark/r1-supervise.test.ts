@@ -1,8 +1,9 @@
 /**
- * scripts/r1-supervise.sh with fakes only: a stub watchdog in a fake Myco checkout (it writes
- * the watchdog log, a RECORD.md line and an END line as the real watchdog and driver do), a
- * four-task fake pre-registration, and df, colima and uptime shadowed on PATH. No VM, Docker,
- * model call, VM lock or real driver is touched.
+ * scripts/r1-supervise.sh and scripts/r1-supervise-classify.ts with fakes only: a stub watchdog
+ * in a fake Myco checkout (it writes the watchdog log, the route's on-disk files under
+ * `<run>/claude-code/<run id>/`, a RECORD.md line and an END line as the real watchdog, route and
+ * driver do), a four-task fake pre-registration, and df, colima and uptime shadowed on PATH. No
+ * VM, Docker, model call, VM lock or real driver is touched.
  */
 import { type ChildProcess, spawn } from "node:child_process";
 import {
@@ -18,13 +19,31 @@ import {
 import { tmpdir } from "node:os";
 import { delimiter, join, resolve } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
+import { classifyTrial } from "../../scripts/r1-supervise-classify.ts";
 
 const ROOT = resolve(import.meta.dirname, "../..");
 const SUPERVISE = join(ROOT, "scripts/r1-supervise.sh");
 const TASKS = ["t0", "t1", "t2", "t3"];
 const ARMS = ["no-gate", "gate-before-done", "self-check"];
-const SLOW = { timeout: 60_000 };
+const SLOW = { timeout: 90_000 };
 
+/** The route's record of an errored Claude result (myco_claude_code_agent.py), no free text. */
+const TURN_ERROR_EPISODE =
+  '{"event": "turn-end", "isError": true, "numTurns": 1, "subtype": "success", "turn": 1}\n' +
+  '{"code": "CLAUDE_TURN_ERROR", "event": "harness-fault"}\n';
+const CLEAN_EPISODE =
+  '{"event": "turn-end", "isError": false, "numTurns": 3, "subtype": "success", "turn": 1}\n';
+const LIMIT_STDERR = "Claude AI usage limit reached\n";
+const RATE_429_STDERR = "API Error (429 rate_limit_error) - Retrying in 1 seconds (attempt 1/10)\n";
+
+/**
+ * Control files in $STUB_DIR, each consumed by the next launch that sees it ("-always" files are
+ * not consumed): refuse10-once (lock held), refuse2-always (RUNNER_IMAGE_REQUIRED), disk3-once
+ * (DISK_FLOOR), exists3-once (RUN_DIR_EXISTS), stamp30-once (exit 30, no RECORD line),
+ * limit-once (usage-limit text on stderr), turnerr-once / turnerr-always (the route's turn-error
+ * records with an empty stderr), rate429-once (a 429 retry line on a trial that completed),
+ * sleep (seconds the trial runs).
+ */
 const STUB_WATCHDOG = `#!/bin/bash
 task=$5 arm=$6 prefix=$7 root=$8
 run=$prefix-$task
@@ -32,23 +51,29 @@ log=$root/drive-logs/$run.watchdog.log
 [ -e "$log" ] && exit 3
 mkdir -p "$root/drive-logs"
 echo "x WATCHDOG DRIVER_START" >> "$log"
-echo "$run $arm" >> "$STUB_DIR/calls"
-if [ -f "$STUB_DIR/refuse-once" ]; then
-  rm "$STUB_DIR/refuse-once"
-  echo "x WATCHDOG END driver_exit=10 reason=DRIVER_EXIT elapsed=0s" >> "$log"
-  exit 0
-fi
+echo "$run $arm $(date +%s)" >> "$STUB_DIR/calls"
+take() { [ -f "$STUB_DIR/$1" ] && { rm "$STUB_DIR/$1"; return 0; }; return 1; }
+refuse() { echo "REFUSED: $1" >> "$log"; echo "x WATCHDOG END driver_exit=$2 reason=DRIVER_EXIT elapsed=0s" >> "$log"; exit "$2"; }
+take refuse10-once && refuse VM_LOCKED 10
+[ -f "$STUB_DIR/refuse2-always" ] && refuse RUNNER_IMAGE_REQUIRED 2
+take disk3-once && refuse DISK_FLOOR 3
+[ -f "$STUB_DIR/disk3-always" ] && refuse DISK_FLOOR 3
+take exists3-once && refuse RUN_DIR_EXISTS 3
 sleep "$(cat "$STUB_DIR/sleep" 2>/dev/null || echo 0)"
-mkdir -p "$root/$run/claude-code"
-if [ -f "$STUB_DIR/limit-once" ]; then
-  rm "$STUB_DIR/limit-once"
-  echo "Claude AI usage limit reached" > "$root/$run/claude-code/claude.stderr"
-fi
+rd=$root/$run/claude-code/$run
+mkdir -p "$rd"
+: > "$rd/claude.stderr"
+printf '%s\\n' '${CLEAN_EPISODE.trim()}' > "$rd/episode.jsonl"
+if take limit-once; then printf '%s' '${LIMIT_STDERR}' > "$rd/claude.stderr"; fi
+if take turnerr-once || [ -f "$STUB_DIR/turnerr-always" ]; then printf '%s' '${TURN_ERROR_EPISODE}' > "$rd/episode.jsonl"; fi
+if take rate429-once; then printf '%s' '${RATE_429_STDERR}' > "$rd/claude.stderr"; fi
+if take stamp30-once; then refuse IMAGE_DIGEST_NOT_REGISTERED 30; fi
 echo "- run $run, task $task, arm $arm: launch exit 0" >> "$root/RECORD.md"
 echo "x WATCHDOG END driver_exit=0 reason=DRIVER_EXIT elapsed=1s" >> "$log"
 `;
 
 const FAKE_DF = `#!/bin/bash
+[ -f "$STUB_DIR/df-broken" ] && exit 1
 free=104857600
 [ -f "$STUB_DIR/df-free" ] && free=$(cat "$STUB_DIR/df-free")
 echo "Filesystem 1024-blocks Used Available Capacity Mounted on"
@@ -74,7 +99,9 @@ function setup() {
   const bin = join(dir, "bin");
   const stub = join(dir, "stub");
   const results = join(dir, "results");
-  for (const d of [join(myco, "scripts"), bin, stub, results]) mkdirSync(d, { recursive: true });
+  const config = join(dir, "claude-config");
+  for (const d of [join(myco, "scripts"), bin, stub, results, config])
+    mkdirSync(d, { recursive: true });
   const exe = (p: string, body: string) => {
     writeFileSync(p, body);
     chmodSync(p, 0o755);
@@ -99,27 +126,30 @@ function setup() {
   );
   const tasks = join(dir, "tasks.txt");
   writeFileSync(tasks, `${TASKS.join("\n")}\n`);
-  return { myco, bin, stub, results, prereg, tasks };
+  return { myco, bin, stub, results, prereg, tasks, config };
 }
 
 type Env = ReturnType<typeof setup>;
 
-function start(e: Env, extra: Record<string, string> = {}, tasks = e.tasks) {
+function start(e: Env, extra: Record<string, string | undefined> = {}, tasks = e.tasks) {
+  const env: Record<string, string> = {};
+  const all: Record<string, string | undefined> = {
+    PATH: `${e.bin}${delimiter}${process.env.PATH ?? "/usr/bin:/bin"}`,
+    STUB_DIR: e.stub,
+    MYCO_R1_RUNNER_IMAGE: `127.0.0.1:5000/myco-r1-runner@sha256:${"a".repeat(64)}`,
+    MYCO_R1_CLAUDE_CONFIG_DIR: e.config,
+    MYCO_R1_SUPERVISE_POLL_S: "1",
+    MYCO_R1_SUPERVISE_LOAD_POLL_S: "1",
+    MYCO_R1_SUPERVISE_LOCK_RETRY_S: "0",
+    MYCO_R1_SUPERVISE_LIMIT_SLEEP_S: "1",
+    MYCO_R1_SUPERVISE_RATE_BACKOFF_S: "1",
+    ...extra,
+  };
+  for (const [k, v] of Object.entries(all)) if (v !== undefined) env[k] = v;
   const child = spawn(
     "bash",
     [SUPERVISE, e.myco, e.prereg, tasks, "img@sha256:abc", e.results, "mr1t", "/opt/gate {taskId}"],
-    {
-      env: {
-        PATH: `${e.bin}${delimiter}${process.env.PATH ?? "/usr/bin:/bin"}`,
-        STUB_DIR: e.stub,
-        MYCO_R1_SUPERVISE_POLL_S: "1",
-        MYCO_R1_SUPERVISE_LOAD_POLL_S: "1",
-        MYCO_R1_SUPERVISE_LOCK_RETRY_S: "0",
-        MYCO_R1_SUPERVISE_LIMIT_SLEEP_S: "1",
-        ...extra,
-      },
-      stdio: ["ignore", "ignore", "pipe"],
-    },
+    { env, stdio: ["ignore", "ignore", "pipe"] },
   );
   children.push(child);
   const exited = new Promise<number | null>((res) => child.on("exit", (code) => res(code)));
@@ -128,8 +158,13 @@ function start(e: Env, extra: Record<string, string> = {}, tasks = e.tasks) {
 
 const read = (p: string) => (existsSync(p) ? readFileSync(p, "utf8") : "");
 const lines = (p: string) => read(p).split("\n").filter(Boolean);
-const calls = (e: Env) => lines(join(e.stub, "calls"));
+const calls = (e: Env) =>
+  lines(join(e.stub, "calls")).map((l) => l.split(" ").slice(0, 2).join(" "));
+const callTimes = (e: Env) => lines(join(e.stub, "calls")).map((l) => Number(l.split(" ")[2]));
 const records = (e: Env) => lines(join(e.results, "RECORD.md"));
+const supLog = (e: Env) => read(join(e.results, "supervise/supervise.log"));
+const progressLine = (e: Env) => read(join(e.results, "supervise/progress.txt"));
+const touch = (e: Env, name: string, body = "") => writeFileSync(join(e.stub, name), body);
 
 async function until(pred: () => boolean, ms = 30_000) {
   const t0 = Date.now();
@@ -139,17 +174,17 @@ async function until(pred: () => boolean, ms = 30_000) {
   }
 }
 
-/** The (task, arm) pairs of RECORD.md, ignoring trials a ledger marks USAGE_LIMIT. */
+/** The (task, arm) pairs of RECORD.md, ignoring run ids the ledger marks as a harness cause. */
 function recordedPairs(e: Env) {
-  const limited = new Set(
+  const harness = new Set(
     lines(join(e.results, "supervise/ledger.tsv"))
       .map((l) => l.split("\t"))
-      .filter((f) => f[1] === "USAGE_LIMIT")
+      .filter((f) => /USAGE_LIMIT|RATE_LIMIT/.test(f[1] ?? ""))
       .map((f) => f[0]),
   );
   return records(e)
     .map((l) => /^- run (\S+), task (\S+), arm (\S+):/.exec(l))
-    .filter((m): m is RegExpExecArray => m !== null && !limited.has(m[1]))
+    .filter((m): m is RegExpExecArray => m !== null && !harness.has(m[1]))
     .map((m) => `${m[2]} ${m[3]}`);
 }
 
@@ -160,14 +195,36 @@ afterEach(() => {
   if (dir) rmSync(dir, { recursive: true, force: true });
 });
 
+describe("r1-supervise-classify.ts (the repo's own vocabulary, src/pilot/claude-cli.ts)", () => {
+  it("names a usage limit from stderr text, with or without a Claude fault", () => {
+    expect(classifyTrial(LIMIT_STDERR, CLEAN_EPISODE)).toBe("USAGE_LIMIT");
+    expect(classifyTrial(LIMIT_STDERR, TURN_ERROR_EPISODE)).toBe("USAGE_LIMIT");
+  });
+  it("reads a Claude turn error with no text (the route keeps no result text) as a possible limit", () => {
+    expect(classifyTrial("", TURN_ERROR_EPISODE)).toBe("POSSIBLE_USAGE_LIMIT");
+    expect(classifyTrial("", '{"code": "CLAUDE_EXITED", "event": "harness-fault"}\n')).toBe(
+      "POSSIBLE_USAGE_LIMIT",
+    );
+  });
+  it("keeps a transient 429 apart from the quota", () => {
+    expect(classifyTrial(RATE_429_STDERR, CLEAN_EPISODE)).toBe("CLEAN");
+    expect(classifyTrial(RATE_429_STDERR, TURN_ERROR_EPISODE)).toBe("TRANSIENT_RATE_LIMIT");
+  });
+  it("stops on a lost login or billing text, and is clean otherwise", () => {
+    expect(classifyTrial("Please run /login\n", TURN_ERROR_EPISODE)).toBe("AUTH");
+    expect(classifyTrial("Credit balance is too low\n", CLEAN_EPISODE)).toBe("BILLING");
+    expect(classifyTrial("", CLEAN_EPISODE)).toBe("CLEAN");
+    expect(classifyTrial("", '{"code": "TASK_TIME_UP", "event": "harness-fault"}\n')).toBe("CLEAN");
+  });
+});
+
 describe("r1-supervise.sh", () => {
   it(
     "runs every trial once, task by task, with the arm order rotating (abc, bca, cab)",
     SLOW,
     async () => {
       const e = setup();
-      const { exited } = start(e);
-      expect(await exited).toBe(0);
+      expect(await start(e).exited).toBe(0);
       expect(calls(e)).toEqual([
         "mr1ta-t0 no-gate",
         "mr1tb-t0 gate-before-done",
@@ -183,7 +240,7 @@ describe("r1-supervise.sh", () => {
         "mr1tc-t3 self-check",
       ]);
       expect(recordedPairs(e).sort()).toEqual(ALL_PAIRS);
-      expect(read(join(e.results, "supervise/progress.txt"))).toMatch(
+      expect(progressLine(e)).toMatch(
         /state=COMPLETE done 12\/12 last=mr1tc-t3\(RECORDED\) causes: RECORDED=12/,
       );
     },
@@ -194,101 +251,244 @@ describe("r1-supervise.sh", () => {
     SLOW,
     async () => {
       const e = setup();
-      writeFileSync(join(e.stub, "sleep"), "2");
+      touch(e, "sleep", "2");
       const first = start(e);
       await until(() => calls(e).length === 5);
       first.child.kill("SIGKILL");
       await first.exited;
-      // Trial 5 is still running under its (orphaned) watchdog; the restart must wait for it,
-      // not launch it again.
-      writeFileSync(join(e.stub, "sleep"), "0");
-      const second = start(e);
-      expect(await second.exited).toBe(0);
+      touch(e, "sleep", "0");
+      expect(await start(e).exited).toBe(0);
       const ids = calls(e).map((c) => c.split(" ")[0]);
       expect(ids.length).toBe(12);
       expect(new Set(ids).size).toBe(12);
       const recordIds = records(e).map((l) => l.split(" ")[2]);
-      expect(recordIds.length).toBe(12);
       expect(new Set(recordIds).size).toBe(12);
       expect(recordedPairs(e).sort()).toEqual(ALL_PAIRS);
-      expect(read(join(e.results, "supervise/supervise.log"))).toMatch(
-        /CLASSIFIED trial 5\/12 mr1tc-t1 RECORDED/,
-      );
+      expect(supLog(e)).toMatch(/CLASSIFIED trial 5\/12 mr1tc-t1 RECORDED/);
     },
   );
 
-  it("pauses on a usage limit and reruns only that trial, under a new run id", SLOW, async () => {
+  it(
+    "checkpoint matches the whole run id: a near-miss RECORD line does not skip a trial (mutant: substring match)",
+    SLOW,
+    async () => {
+      const e = setup();
+      writeFileSync(
+        join(e.results, "RECORD.md"),
+        "- run mr1ta-t00, task t00, arm no-gate: launch exit 0\n- run xmr1ta-t0, task t9, arm no-gate: launch exit 0\n",
+      );
+      expect(await start(e).exited).toBe(0);
+      expect(calls(e)[0]).toBe("mr1ta-t0 no-gate");
+      expect(calls(e).length).toBe(12);
+    },
+  );
+
+  it(
+    "refuses a takeover when RECORD.md holds a planned (task, arm) under another run id",
+    SLOW,
+    async () => {
+      const e = setup();
+      writeFileSync(
+        join(e.results, "RECORD.md"),
+        "- run other-t0, task t0, arm self-check: launch exit 0\n",
+      );
+      expect(await start(e).exited).toBe(2);
+      writeFileSync(
+        join(e.results, "RECORD.md"),
+        "- run mr1ta-t0, task t0, arm self-check: launch exit 0\n",
+      );
+      expect(await start(e).exited).toBe(2);
+      expect(calls(e)).toEqual([]);
+    },
+  );
+
+  it(
+    "a usage limit on stderr pauses for the reset, then reruns only that trial under a new run id",
+    SLOW,
+    async () => {
+      const e = setup();
+      touch(e, "limit-once");
+      expect(await start(e).exited).toBe(0);
+      expect(calls(e).slice(0, 3)).toEqual([
+        "mr1ta-t0 no-gate",
+        "mr1ta-r1-t0 no-gate",
+        "mr1tb-t0 gate-before-done",
+      ]);
+      expect(calls(e).length).toBe(13);
+      expect(supLog(e)).toMatch(
+        /USAGE_LIMIT_PAUSE mr1ta-t0: USAGE_LIMIT; sleeping 1s, then rerunning this trial only \(rerun 1\/3\)/,
+      );
+      expect(read(join(e.results, "supervise/ledger.tsv"))).toMatch(
+        /^mr1ta-t0\tUSAGE_LIMIT\tt0\tno-gate\t/m,
+      );
+      expect(recordedPairs(e).sort()).toEqual(ALL_PAIRS);
+      expect(progressLine(e)).toMatch(/done 12\/12 .*USAGE_LIMIT=1/);
+    },
+  );
+
+  it(
+    "the limit pause really waits before the rerun (mutant: rerun with no pause)",
+    SLOW,
+    async () => {
+      const e = setup();
+      touch(e, "limit-once");
+      expect(await start(e, { MYCO_R1_SUPERVISE_LIMIT_SLEEP_S: "4" }).exited).toBe(0);
+      const t = callTimes(e);
+      expect((t[1] ?? 0) - (t[0] ?? 0)).toBeGreaterThanOrEqual(4);
+    },
+  );
+
+  it(
+    "a Claude turn error with empty stderr (the route's exact records) pauses and reruns, never RECORDED",
+    SLOW,
+    async () => {
+      const e = setup();
+      touch(e, "turnerr-once");
+      expect(await start(e).exited).toBe(0);
+      expect(calls(e).slice(0, 2)).toEqual(["mr1ta-t0 no-gate", "mr1ta-r1-t0 no-gate"]);
+      expect(read(join(e.results, "supervise/ledger.tsv"))).toMatch(
+        /^mr1ta-t0\tPOSSIBLE_USAGE_LIMIT\t/m,
+      );
+      expect(recordedPairs(e).sort()).toEqual(ALL_PAIRS);
+    },
+  );
+
+  it("caps reruns of one trial and stops (exit 7) instead of looping", SLOW, async () => {
     const e = setup();
-    writeFileSync(join(e.stub, "limit-once"), "");
-    const { exited } = start(e);
-    expect(await exited).toBe(0);
-    expect(calls(e).slice(0, 3)).toEqual([
-      "mr1ta-t0 no-gate",
-      "mr1ta-r1-t0 no-gate",
-      "mr1tb-t0 gate-before-done",
-    ]);
-    expect(calls(e).length).toBe(13);
-    const log = read(join(e.results, "supervise/supervise.log"));
-    expect(log).toMatch(
-      /USAGE_LIMIT_PAUSE mr1ta-t0: sleeping 1s until the reset, then rerunning this trial only/,
-    );
-    expect(read(join(e.results, "supervise/ledger.tsv"))).toMatch(
-      /^mr1ta-t0\tUSAGE_LIMIT\tt0\tno-gate\t/m,
-    );
-    // Nothing skipped: every pair has exactly one counted record.
-    expect(recordedPairs(e).sort()).toEqual(ALL_PAIRS);
-    expect(read(join(e.results, "supervise/progress.txt"))).toMatch(/done 12\/12 .*USAGE_LIMIT=1/);
+    touch(e, "turnerr-always");
+    expect(await start(e, { MYCO_R1_SUPERVISE_MAX_RERUNS: "2" }).exited).toBe(7);
+    expect(calls(e)).toEqual(["mr1ta-t0 no-gate", "mr1ta-r1-t0 no-gate", "mr1ta-r2-t0 no-gate"]);
+    expect(progressLine(e)).toMatch(/state=STOPPED_RERUN_CAP done 0\/12/);
+    // The cap is read from the ledger: a restart stops again without a launch.
+    expect(await start(e, { MYCO_R1_SUPERVISE_MAX_RERUNS: "2" }).exited).toBe(7);
+    expect(calls(e).length).toBe(3);
   });
+
+  it("a transient 429 on a trial that completed is RECORDED, not a limit", SLOW, async () => {
+    const e = setup();
+    touch(e, "rate429-once");
+    expect(await start(e).exited).toBe(0);
+    expect(calls(e).length).toBe(12);
+    expect(progressLine(e)).toMatch(/causes: RECORDED=12$/m);
+  });
+
+  it(
+    "a pre-launch driver refusal (exit 2) stops with exit 9 and is retried only after a restart",
+    SLOW,
+    async () => {
+      const e = setup();
+      touch(e, "refuse2-always");
+      expect(await start(e).exited).toBe(9);
+      expect(calls(e)).toEqual(["mr1ta-t0 no-gate"]);
+      expect(records(e)).toEqual([]);
+      expect(progressLine(e)).toMatch(/state=STOPPED_PRELAUNCH_REFUSED done 0\/12/);
+      rmSync(join(e.stub, "refuse2-always"));
+      expect(await start(e).exited).toBe(0);
+      expect(calls(e)[1]).toBe("mr1ta-r1-t0 no-gate");
+      expect(recordedPairs(e).sort()).toEqual(ALL_PAIRS);
+    },
+  );
+
+  it(
+    "refuses to start without the runner environment (exit 2, nothing launched)",
+    SLOW,
+    async () => {
+      const e = setup();
+      expect(await start(e, { MYCO_R1_RUNNER_IMAGE: undefined }).exited).toBe(2);
+      expect(await start(e, { MYCO_R1_CLAUDE_CONFIG_DIR: undefined }).exited).toBe(2);
+      expect(await start(e, { MYCO_R1_CLAUDE_CONFIG_DIR: join(dir, "missing") }).exited).toBe(2);
+      expect(await start(e, { MYCO_R1_CLAUDE_CONFIG_DIR: "relative/dir" }).exited).toBe(2);
+      expect(calls(e)).toEqual([]);
+    },
+  );
 
   it(
     "retries a held lock under the next suffixed run prefix and keeps the refused log",
     SLOW,
     async () => {
       const e = setup();
-      writeFileSync(join(e.stub, "refuse-once"), "");
-      const { exited } = start(e);
-      expect(await exited).toBe(0);
+      touch(e, "refuse10-once");
+      expect(await start(e).exited).toBe(0);
       expect(calls(e).slice(0, 2)).toEqual(["mr1ta-t0 no-gate", "mr1ta-r1-t0 no-gate"]);
-      const logs = readdirSync(join(e.results, "drive-logs"));
-      expect(logs).toContain("mr1ta-t0.watchdog.log");
+      expect(readdirSync(join(e.results, "drive-logs"))).toContain("mr1ta-t0.watchdog.log");
       expect(read(join(e.results, "drive-logs/mr1ta-t0.watchdog.log"))).toMatch(/driver_exit=10/);
       expect(recordedPairs(e).sort()).toEqual(ALL_PAIRS);
     },
   );
 
   it(
-    "stops before launching when colima is down (exit 6) or disk is at the floor (exit 3)",
+    "retries a DISK_FLOOR refusal (exit 3) under the next run id (mutant: exit 3 final)",
     SLOW,
     async () => {
       const e = setup();
-      writeFileSync(join(e.stub, "colima-down"), "");
+      touch(e, "disk3-once");
+      expect(await start(e).exited).toBe(0);
+      expect(calls(e).slice(0, 2)).toEqual(["mr1ta-t0 no-gate", "mr1ta-r1-t0 no-gate"]);
+      expect(recordedPairs(e).sort()).toEqual(ALL_PAIRS);
+    },
+  );
+
+  it(
+    "stops on exit 3 RUN_DIR_EXISTS (exit 4) and on three disk refusals in a row (exit 3)",
+    SLOW,
+    async () => {
+      const e = setup();
+      touch(e, "exists3-once");
+      expect(await start(e).exited).toBe(4);
+      expect(progressLine(e)).toMatch(/state=STOPPED_OUTPUT_EXISTS/);
+      rmSync(join(e.results, "supervise/supervise.pid"));
+      const f = setup();
+      touch(f, "disk3-always");
+      expect(await start(f).exited).toBe(3);
+      expect(calls(f)).toEqual(["mr1ta-t0 no-gate", "mr1ta-r1-t0 no-gate", "mr1ta-r2-t0 no-gate"]);
+      expect(progressLine(f)).toMatch(/state=STOPPED_DISK done 0\/12 .*DISK_REFUSED=3/);
+    },
+  );
+
+  it("a stamp refusal (exit 20-33, no RECORD line) is final and never rerun", SLOW, async () => {
+    const e = setup();
+    touch(e, "stamp30-once");
+    expect(await start(e).exited).toBe(0);
+    expect(calls(e).length).toBe(12);
+    expect(records(e).length).toBe(11);
+    expect(progressLine(e)).toMatch(/done 12\/12 .*STAMP_REFUSED_30=1/);
+    expect(await start(e).exited).toBe(0);
+    expect(calls(e).length).toBe(12);
+  });
+
+  it(
+    "stops before launching when colima is down (6), disk is at the floor (3) or df fails (3)",
+    SLOW,
+    async () => {
+      const e = setup();
+      touch(e, "colima-down");
       expect(await start(e).exited).toBe(6);
-      expect(calls(e)).toEqual([]);
       expect(read(join(e.stub, "colima-calls"))).toMatch(/status -p myco-r1/);
       rmSync(join(e.stub, "colima-down"));
-      writeFileSync(join(e.stub, "df-free"), "10485760");
+      touch(e, "df-free", "10485760");
+      expect(await start(e).exited).toBe(3);
+      expect(progressLine(e)).toMatch(/state=STOPPED_DISK done 0\/12/);
+      rmSync(join(e.stub, "df-free"));
+      touch(e, "df-broken");
       expect(await start(e).exited).toBe(3);
       expect(calls(e)).toEqual([]);
-      expect(read(join(e.results, "supervise/progress.txt"))).toMatch(
-        /state=STOPPED_DISK done 0\/12/,
-      );
     },
   );
 
   it("waits while the 1-minute load is 10 or more", SLOW, async () => {
     const e = setup();
-    writeFileSync(join(e.stub, "load"), "10.00");
+    touch(e, "load", "10.00");
     const { exited } = start(e);
-    await until(() => read(join(e.results, "supervise/supervise.log")).includes("LOAD_WAIT"));
+    await until(() => supLog(e).includes("LOAD_WAIT"));
     expect(calls(e)).toEqual([]);
-    writeFileSync(join(e.stub, "load"), "9.99");
+    touch(e, "load", "9.99");
     expect(await exited).toBe(0);
     expect(calls(e).length).toBe(12);
   });
 
   it("allows one supervisor per results root (exit 11)", SLOW, async () => {
     const e = setup();
-    writeFileSync(join(e.stub, "sleep"), "3");
+    touch(e, "sleep", "3");
     const first = start(e);
     await until(() => calls(e).length === 1);
     expect(await start(e).exited).toBe(11);

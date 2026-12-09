@@ -3,50 +3,71 @@
 # every pre-registered trial once, one at a time, each through scripts/r1-evidence-watchdog.sh
 # (which starts scripts/r1-evidence-drive.sh; the driver takes and frees the VM lock per trial).
 #
+#   MYCO_R1_RUNNER_IMAGE=<runner image@sha256:...> MYCO_R1_CLAUDE_CONFIG_DIR=<abs dir> \
 #   nohup bash scripts/r1-supervise.sh MYCO_CHECKOUT PREREG TASKS_FILE FLEET_IMAGE RESULTS_ROOT \
 #     RUN_PREFIX GATE_CMD < /dev/null > /dev/null 2>&1 &
 #
-# MYCO_R1_RUNNER_IMAGE and MYCO_R1_CLAUDE_CONFIG_DIR (paths and digests only) pass through to the
-# watchdog and driver unchanged.
+# MYCO_CHECKOUT is the checkout whose watchdog and driver run the trials (the frozen run
+# checkout); the classifier (scripts/r1-supervise-classify.ts) runs from this script's own
+# checkout. The supervisor launches in Linux runner mode only: it refuses to start (exit 2)
+# unless MYCO_R1_RUNNER_IMAGE is a digest reference and MYCO_R1_CLAUDE_CONFIG_DIR is an absolute
+# path to an existing directory (checked with test -d only; never read or listed).
 #
-# - Order: TASKS_FILE holds one task id per line in the registered task order (for v7,
-#   evaluation_examples/test_all.json at the pin: libreoffice_calc, libreoffice_writer,
-#   libreoffice_impress, each in file order). It must hold exactly the tasks of PREREG's
-#   armBSplit groups, each once. Arms are PREREG's `arms` in order (a, b, c); task index i runs
-#   them rotated by i % 3: abc, bca, cab, abc, ... Total trials: 3 x tasks.
+# - Order: TASKS_FILE holds one task id per line in the registered task order. For v7 that is
+#   evaluation_examples/test_all.json at the pin taken domain by domain as libreoffice_calc,
+#   libreoffice_writer, libreoffice_impress, each in file order (the JSON's own key order is
+#   calc, impress, writer; the R1 order is not). The script checks the SET: exactly the tasks of
+#   PREREG's armBSplit groups, each once; the order is the operator's file. Arms are PREREG's
+#   `arms` in order (a, b, c); task index i runs them rotated by i % 3: abc, bca, cab, ...
 # - Run ids: arm letter l's first run id is RUN_PREFIX + l + "-" + task (mr1v7a-<task>); a retry
-#   uses the next suffix, RUN_PREFIX + l + "-r<k>". A run id is never reused and no log is ever
-#   deleted or moved.
+#   uses RUN_PREFIX + l + "-r<k>-" + task. A run id is never reused; no log is deleted or moved.
+# - Takeover guard: before the first launch, every RECORD.md line naming a planned (task, arm)
+#   must carry one of that pair's own run ids (RUN_PREFIX + its letter, optional -r<k>, task);
+#   any other line, or any line naming an arm letter that does not match its arm, refuses the
+#   start (exit 2). So the run-id checkpoint below cannot run a recorded pair again.
 # - Checkpoint: the results root is the state. Before each trial every run id of that trial is
-#   classified from disk, in suffix order:
-#     * a ledger entry (supervise/ledger.tsv) is final;
-#     * a RECORD.md line for the run id: RECORDED, unless its run directory shows a Claude usage
-#       limit (then USAGE_LIMIT, a harness cause: the trial is rerun under the next suffix);
-#     * else a watchdog END line: driver_exit 10 is LOCK_HELD and 3 is DISK_REFUSED (both
-#       retried under the next suffix); any other code is final (STAMP_REFUSED_<n> for 20-33,
-#       else DRIVER_EXIT_<n>, ineligible), unless the run shows a usage limit;
-#     * a watchdog log without END: the supervisor waits while that watchdog lives; if it is gone
-#       with no END, the run is LOST_NO_END (final, ineligible; never rerun);
+#   classified from disk, in suffix order, and the cause is appended to supervise/ledger.tsv:
+#     * RECORD.md has a line for exactly that run id (matched as the whole id): RECORDED, unless
+#       the classifier names a subscription fault (below);
+#     * else the watchdog END line: driver exit 10 is LOCK_HELD (retry under the next suffix);
+#       3 with REFUSED: DISK_FLOOR is DISK_REFUSED (retry); 3 with any other code
+#       (RUN_DIR_EXISTS, OUTPUT_EXISTS) is OUTPUT_EXISTS (stop, exit 4); 2 is PRELAUNCH_REFUSED
+#       (nothing was launched: stop, exit 9; a restart retries under the next suffix); 20-33 is
+#       STAMP_REFUSED_<n> (final, counted, never rerun); any other code is DRIVER_EXIT_<n>
+#       (final, ineligible), unless the classifier names a subscription fault;
+#     * a watchdog log without END: wait while that watchdog lives; gone with no END is
+#       LOST_NO_END (final, ineligible, never rerun);
 #     * no log: the next run id to launch.
-#   The trial is done once a final cause exists; a restart continues at the first trial without
-#   one, so no trial is run twice and none is dropped.
-# - Usage limit: the trial is marked USAGE_LIMIT in the ledger, the supervisor sleeps until the
-#   reset (the epoch after "limit reached|" when the message carries one, else
-#   MYCO_R1_SUPERVISE_LIMIT_SLEEP_S, default 3600 s), then reruns only that trial.
+# - Subscription faults (scripts/r1-supervise-classify.ts, the repo's own text vocabulary from
+#   src/pilot/claude-cli.ts on claude.stderr, plus the route's episode.jsonl fault records):
+#     * USAGE_LIMIT (stderr names the quota) and POSSIBLE_USAGE_LIMIT (a Claude turn error or
+#       Claude process fault with no classifiable text; the frozen route keeps no result text,
+#       so a quota reported in the result stream looks exactly like this): a harness cause; sleep
+#       until the reset (the epoch after "limit reached|" when stderr carries one, else
+#       MYCO_R1_SUPERVISE_LIMIT_SLEEP_S, default 3600 s), then rerun only that trial;
+#     * TRANSIENT_RATE_LIMIT (a Claude fault whose stderr names only 429/529/overloaded): back
+#       off MYCO_R1_SUPERVISE_RATE_BACKOFF_S (default 300 s), then rerun only that trial. A 429
+#       line on a trial that completed is not a fault (Claude Code retried): RECORDED;
+#     * AUTH / BILLING (and a classifier that fails, CLASSIFIER_FAILED): stop at once (exit 8);
+#       these do not clear by waiting. After the operator restarts, that trial goes on under the
+#       next run id (as after PRELAUNCH_REFUSED).
+#   Reruns of one trial are capped at MYCO_R1_SUPERVISE_MAX_RERUNS (default 3); the next one
+#   stops the supervisor (exit 7) for the operator instead of looping.
 # - Before each launch: free disk on the results root (stop, exit 3, at or below
-#   MYCO_R1_SUPERVISE_DISK_FLOOR_KIB, default 10 GiB; three DISK_REFUSED retries in a row also
-#   stop), the load gate (wait while the 1-minute load average from `uptime`, read between
-#   trials so none of ours runs, is at or above MYCO_R1_SUPERVISE_MAX_LOAD, default 10), and
-#   `colima status -p MYCO_R1_COLIMA_PROFILE` (default myco-r1): down stops with exit 6. It never
-#   starts or restarts anything.
+#   MYCO_R1_SUPERVISE_DISK_FLOOR_KIB, default 10 GiB, or when df cannot be read; three
+#   DISK_REFUSED in a row also stop), the load gate (wait while the 1-minute load average from
+#   `uptime`, read between trials so none of ours runs, is at or above
+#   MYCO_R1_SUPERVISE_MAX_LOAD, default 10), and `colima status -p MYCO_R1_COLIMA_PROFILE`
+#   (default myco-r1): down stops with exit 6. It never starts or restarts anything.
 # - One supervisor per results root: supervise/supervise.lock (flock); a second one exits 11.
 # - Progress: supervise/progress.txt, rewritten after every step: state, done/total, the last
 #   run id and its cause, and counts by cause. supervise/supervise.log has every event.
 # - SIGTERM/SIGINT/SIGHUP stop it after logging; a running trial is left to its watchdog, and the
 #   next start waits for it.
 #
-# Exit: 0 all trials have a final cause; 2 usage or plan refusal; 3 disk; 4 watchdog refused to
-# start a fresh run id; 6 colima down; 11 another supervisor holds the lock; 143 on a signal.
+# Exit: 0 every trial has a final cause; 2 usage, environment, plan or takeover refusal; 3 disk;
+# 4 output exists or the watchdog refused a fresh run id; 6 colima down; 7 rerun cap; 8 auth,
+# billing or a classifier failure; 9 pre-launch driver refusal; 11 another supervisor holds the lock; 143 on a signal.
 set -u
 
 usage() {
@@ -61,18 +82,31 @@ FLEET=$4
 ROOT=$5
 PREFIX=$6
 GATE=$7
+HERE=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
+CLASSIFY=$HERE/scripts/r1-supervise-classify.ts
+TSX=$HERE/node_modules/.bin/tsx
 [[ $PREFIX =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || { echo "RUN_PREFIX_INVALID" >&2; exit 2; }
 WATCHDOG=$MYCO/scripts/r1-evidence-watchdog.sh
 [ -f "$WATCHDOG" ] || { echo "WATCHDOG_MISSING" >&2; exit 2; }
 [ -d "$ROOT" ] || { echo "RESULTS_ROOT_MISSING" >&2; exit 2; }
+[ -f "$CLASSIFY" ] && [ -x "$TSX" ] || { echo "CLASSIFIER_MISSING" >&2; exit 2; }
+# Runner mode only: the supervisor passes "-" for the host OSWorld, Python and claude paths.
+[[ ${MYCO_R1_RUNNER_IMAGE:-} =~ ^[a-z0-9][a-z0-9._/:-]*@sha256:[0-9a-f]{64}$ ]] ||
+  { echo "RUNNER_IMAGE_MISSING" >&2; exit 2; }
+case ${MYCO_R1_CLAUDE_CONFIG_DIR:-} in
+  /?*) ;;
+  *) echo "CLAUDE_CONFIG_DIR_MISSING" >&2; exit 2 ;;
+esac
+[ -d "$MYCO_R1_CLAUDE_CONFIG_DIR" ] || { echo "CLAUDE_CONFIG_DIR_NOT_A_DIRECTORY" >&2; exit 2; }
 DISK_FLOOR_KIB=${MYCO_R1_SUPERVISE_DISK_FLOOR_KIB:-10485760}
 MAX_LOAD=${MYCO_R1_SUPERVISE_MAX_LOAD:-10}
 LOAD_POLL_S=${MYCO_R1_SUPERVISE_LOAD_POLL_S:-60}
 LIMIT_SLEEP_S=${MYCO_R1_SUPERVISE_LIMIT_SLEEP_S:-3600}
+RATE_BACKOFF_S=${MYCO_R1_SUPERVISE_RATE_BACKOFF_S:-300}
+MAX_RERUNS=${MYCO_R1_SUPERVISE_MAX_RERUNS:-3}
 LOCK_RETRY_S=${MYCO_R1_SUPERVISE_LOCK_RETRY_S:-60}
 POLL_S=${MYCO_R1_SUPERVISE_POLL_S:-10}
 PROFILE=${MYCO_R1_COLIMA_PROFILE:-myco-r1}
-LIMIT_RE='usage limit|hit your limit|limit reached|rate[ _-]?limit|out of extra usage'
 
 SUP=$ROOT/supervise
 mkdir -p "$SUP" "$ROOT/drive-logs"
@@ -83,7 +117,7 @@ touch "$LEDGER"
 
 log() { printf '%s %s\n' "$(date -u +%FT%TZ)" "$*" >> "$LOG"; }
 
-# One supervisor: an flock on FD 8, inherited by nothing we start (closed for the watchdog).
+# One supervisor: an flock on FD 8, inherited by nothing long-lived we start.
 exec 8>> "$SUP/supervise.lock" || exit 2
 if ! python3 -I -c '
 import fcntl, sys
@@ -97,12 +131,11 @@ except BlockingIOError:
 fi
 echo "$$" > "$SUP/supervise.pid"
 
-# The plan: "index task letter arm" per trial, in order; refused unless the tasks are exactly
-# PREREG's groups, each once, and PREREG has three arms.
+# The plan ("index task letter arm" per trial, in order) and the takeover guard.
 PLAN=$SUP/plan.tsv
-if ! python3 -I - "$PREREG" "$TASKS" "$PLAN" << 'PY'; then
-import json, sys
-prereg, tasks_path, out = sys.argv[1:]
+if ! python3 -I - "$PREREG" "$TASKS" "$PLAN" "$ROOT/RECORD.md" "$PREFIX" << 'PY'; then
+import json, os, re, sys
+prereg, tasks_path, out, record, prefix = sys.argv[1:]
 d = json.load(open(prereg))
 arms = [a["id"] for a in d["arms"]]
 if len(arms) != 3:
@@ -115,25 +148,48 @@ tasks = [l.strip() for l in open(tasks_path) if l.strip()]
 if len(tasks) != len(set(tasks)) or set(tasks) != groups:
     sys.exit("PLAN_REFUSED: tasks file is not exactly the prereg's registered tasks, each once")
 letters = "abc"
+letter_of = dict(zip(arms, letters))
+if os.path.exists(record):
+    line_re = re.compile(r"^- run (\S+), task (\S+), arm (\S+):")
+    for line in open(record):
+        m = line_re.match(line)
+        if not m:
+            continue
+        run, task, arm = m.groups()
+        if task not in groups or arm not in letter_of:
+            continue
+        own = re.compile(re.escape(prefix + letter_of[arm]) + r"(?:-r[1-9][0-9]*)?-" + re.escape(task))
+        if not own.fullmatch(run):
+            sys.exit(f"TAKEOVER_REFUSED: RECORD.md line for ({task}, {arm}) has run id {run}, "
+                     f"not one of this plan's ids for that pair")
 with open(out, "w") as f:
     for i, t in enumerate(tasks):
         k = i % 3
         for j in list(range(k, 3)) + list(range(0, k)):
             f.write(f"{i}\t{t}\t{letters[j]}\t{arms[j]}\n")
 PY
-  log "PLAN_REFUSED"
+  log "PLAN_OR_TAKEOVER_REFUSED"
   exit 2
 fi
 TOTAL=$(grep -c . "$PLAN")
 
 state=STARTING
 last="-"
+# shellcheck disable=SC2016 # an awk program, expanded by awk
+FINAL_FILTER='$2 != "USAGE_LIMIT" && $2 != "POSSIBLE_USAGE_LIMIT" && $2 != "TRANSIENT_RATE_LIMIT" && $2 != "LOCK_HELD" && $2 != "DISK_REFUSED" && $2 != "PRELAUNCH_REFUSED"'
+done_count() { awk -F'\t' "$FINAL_FILTER {print \$3 \"\t\" \$4}" "$LEDGER" | sort -u | grep -c .; }
 progress() {
   local counts
   counts=$(cut -f2 "$LEDGER" | sort | uniq -c | awk '{printf "%s%s=%s", (NR>1?" ":""), $2, $1}')
   printf '%s state=%s done %s/%s last=%s causes: %s\n' "$(date -u +%FT%TZ)" "$state" \
     "$(done_count)" "$TOTAL" "$last" "${counts:-none}" > "$PROGRESS.tmp"
   mv "$PROGRESS.tmp" "$PROGRESS"
+}
+stop() { # exit-code state message
+  log "STOP $3"
+  state=$2
+  progress
+  exit "$1"
 }
 # shellcheck disable=SC2329 # invoked by the traps below
 on_signal() {
@@ -146,45 +202,54 @@ trap 'on_signal TERM' TERM
 trap 'on_signal INT' INT
 trap 'on_signal HUP' HUP
 
-ledger_cause() { awk -F'\t' -v r="$1" '$1 == r {c = $2} END {print c}' "$LEDGER"; }
-ledger_add() { printf '%s\t%s\t%s\t%s\t%s\n' "$1" "$2" "$3" "$4" "$(date -u +%FT%TZ)" >> "$LEDGER"; }
-done_count() {
-  awk -F'\t' '$2 != "USAGE_LIMIT" && $2 != "LOCK_HELD" && $2 != "DISK_REFUSED" {print $3 "\t" $4}' \
-    "$LEDGER" | sort -u | grep -c .
-}
-run_id_for() { # letter task k
-  if [ "$3" -eq 0 ]; then echo "$PREFIX$1-$2"; else echo "$PREFIX$1-r$3-$2"; fi
-}
-prefix_for() { if [ "$2" -eq 0 ]; then echo "$PREFIX$1"; else echo "$PREFIX$1-r$2"; fi; }
-# Only the route's own logs (<run>/claude-code/) are scanned, never the grader's output.
-limit_hit() {
-  [ -d "$ROOT/$1/claude-code" ] && grep -r -I -q -i -E "$LIMIT_RE" "$ROOT/$1/claude-code" 2> /dev/null
-}
 # An interruptible sleep (a trap runs at once) that does not inherit the supervisor lock.
 nap() {
   sleep "$1" 8>&- &
   wait $!
 }
-end_line() { grep 'WATCHDOG.*END driver_exit=' "$ROOT/drive-logs/$1.watchdog.log" 2> /dev/null | tail -1; }
+ledger_cause() { awk -F'\t' -v r="$1" '$1 == r {c = $2} END {print c}' "$LEDGER"; }
+ledger_add() { printf '%s\t%s\t%s\t%s\t%s\n' "$1" "$2" "$3" "$4" "$(date -u +%FT%TZ)" >> "$LEDGER"; }
+run_id_for() { if [ "$3" -eq 0 ]; then echo "$PREFIX$1-$2"; else echo "$PREFIX$1-r$3-$2"; fi; }
+prefix_for() { if [ "$2" -eq 0 ]; then echo "$PREFIX$1"; else echo "$PREFIX$1-r$2"; fi; }
+recorded() { # whole run id, on the driver's RECORD.md line form
+  awk -v r="$1" 'index($0, "- run " r ", ") == 1 {f = 1} END {exit !f}' "$ROOT/RECORD.md" 2> /dev/null
+}
+wlog_of() { echo "$ROOT/drive-logs/$1.watchdog.log"; }
+end_line() { grep 'WATCHDOG.*END driver_exit=' "$(wlog_of "$1")" 2> /dev/null | tail -1; }
+refusal_code() { grep -o 'REFUSED: [A-Z_]*' "$(wlog_of "$1")" 2> /dev/null | tail -1 | cut -d' ' -f2; }
 watchdog_alive() { pgrep -f "r1-evidence-watchdog.sh .* $2 $3 $4 " > /dev/null 2>&1; } # run task arm prefix
+subscription_class() { "$TSX" "$CLASSIFY" "$ROOT/$1" 8>&- 2> /dev/null || echo CLASSIFIER_FAILED; }
 
 # Classify one run id from disk (no ledger entry yet). Prints a cause, or WAIT / FRESH.
 classify() { # run_id task arm prefix
-  local run=$1 end code
-  if grep -q -F -- "- run $run, " "$ROOT/RECORD.md" 2> /dev/null; then
-    if limit_hit "$run"; then echo USAGE_LIMIT; else echo RECORDED; fi
-    return
-  fi
+  local run=$1 end code sub
   end=$(end_line "$run")
+  if recorded "$run" || { [ -n "$end" ] && ! [[ $end =~ driver_exit=(2|3|10)\  ]]; }; then
+    sub=$(subscription_class "$run")
+    case $sub in
+      CLEAN) ;;
+      USAGE_LIMIT | POSSIBLE_USAGE_LIMIT | TRANSIENT_RATE_LIMIT | AUTH | BILLING)
+        echo "$sub"
+        return
+        ;;
+      *)
+        echo CLASSIFIER_FAILED
+        return
+        ;;
+    esac
+    if recorded "$run"; then
+      echo RECORDED
+      return
+    fi
+  fi
   if [ -n "$end" ]; then
     code=$(printf '%s' "$end" | sed -E 's/.*driver_exit=([^ ]+).*/\1/')
     case $code in
       10) echo LOCK_HELD ;;
-      3) echo DISK_REFUSED ;;
+      2) echo PRELAUNCH_REFUSED ;;
+      3) if [ "$(refusal_code "$run")" = DISK_FLOOR ]; then echo DISK_REFUSED; else echo OUTPUT_EXISTS; fi ;;
       *)
-        if limit_hit "$run"; then
-          echo USAGE_LIMIT
-        elif [[ $code =~ ^[0-9]+$ ]] && [ "$code" -ge 20 ] && [ "$code" -le 33 ]; then
+        if [[ $code =~ ^[0-9]+$ ]] && [ "$code" -ge 20 ] && [ "$code" -le 33 ]; then
           echo "STAMP_REFUSED_$code"
         else
           echo "DRIVER_EXIT_$code"
@@ -193,7 +258,7 @@ classify() { # run_id task arm prefix
     esac
     return
   fi
-  if [ -f "$ROOT/drive-logs/$run.watchdog.log" ]; then
+  if [ -f "$(wlog_of "$run")" ]; then
     if watchdog_alive "$run" "$2" "$3" "$4"; then echo WAIT; else echo LOST_NO_END; fi
     return
   fi
@@ -207,6 +272,8 @@ root, default = sys.argv[1], int(sys.argv[2])
 best = None
 for d, _, files in os.walk(root):
     for f in files:
+        if f != "claude.stderr":
+            continue
         try:
             text = open(os.path.join(d, f), errors="ignore").read()
         except OSError:
@@ -220,19 +287,11 @@ PY
 preflight() {
   local free load
   while :; do
-    free=$(df -Pk "$ROOT" | awk 'NR == 2 {print $4}')
-    if [ -n "$free" ] && [ "$free" -le "$DISK_FLOOR_KIB" ]; then
-      log "STOP disk free ${free}KiB <= floor ${DISK_FLOOR_KIB}KiB"
-      state=STOPPED_DISK
-      progress
-      exit 3
-    fi
-    if ! colima status -p "$PROFILE" > /dev/null 2>&1; then
-      log "STOP colima profile $PROFILE is not running (nothing restarted)"
-      state=STOPPED_COLIMA
-      progress
-      exit 6
-    fi
+    free=$(df -Pk "$ROOT" 2> /dev/null | awk 'NR == 2 {print $4}')
+    [[ $free =~ ^[0-9]+$ ]] || stop 3 STOPPED_DISK "free disk on $ROOT could not be read"
+    [ "$free" -le "$DISK_FLOOR_KIB" ] && stop 3 STOPPED_DISK "disk free ${free}KiB <= floor ${DISK_FLOOR_KIB}KiB"
+    colima status -p "$PROFILE" > /dev/null 2>&1 8>&- ||
+      stop 6 STOPPED_COLIMA "colima profile $PROFILE is not running (nothing restarted)"
     load=$(uptime | sed -E 's/.*load averages?: *([0-9.]+).*/\1/')
     if awk -v l="$load" -v m="$MAX_LOAD" 'BEGIN {exit !(l + 0 >= m + 0)}'; then
       log "LOAD_WAIT 1-minute load $load >= $MAX_LOAD"
@@ -258,7 +317,10 @@ while IFS=$'\t' read -r idx task letter arm; do
     run=$(run_id_for "$letter" "$task" "$k")
     pfx=$(prefix_for "$letter" "$k")
     cause=$(ledger_cause "$run")
+    # fresh: the cause was found in this pass (not read back from the ledger after a restart).
+    fresh=0
     if [ -z "$cause" ]; then
+      fresh=1
       cause=$(classify "$run" "$task" "$arm" "$pfx")
       while [ "$cause" = WAIT ]; do
         state="WAITING_ON_RUNNING_TRIAL $run"
@@ -284,19 +346,9 @@ while IFS=$'\t' read -r idx task letter arm; do
       wpid=$!
       wait "$wpid"
       wrc=$?
-      # A signal interrupts wait; the watchdog keeps the trial. Wait for it unless stopping.
-      while kill -0 "$wpid" 2> /dev/null; do nap "$POLL_S"; done
-      if [ ! -f "$ROOT/drive-logs/$run.watchdog.log" ]; then
-        log "STOP watchdog exit $wrc wrote no log for fresh run id $run"
-        state=STOPPED_WATCHDOG
-        progress
-        exit 4
-      fi
+      [ -f "$(wlog_of "$run")" ] || stop 4 STOPPED_WATCHDOG "watchdog exit $wrc wrote no log for fresh run id $run"
       if [ -z "$(end_line "$run")" ] && [ "$wrc" -ne 0 ]; then
-        log "STOP watchdog exit $wrc refused fresh run id $run"
-        state=STOPPED_WATCHDOG
-        progress
-        exit 4
+        stop 4 STOPPED_WATCHDOG "watchdog exit $wrc refused fresh run id $run"
       fi
       cause=$(classify "$run" "$task" "$arm" "$pfx")
       ledger_add "$run" "$cause" "$task" "$arm"
@@ -312,23 +364,33 @@ while IFS=$'\t' read -r idx task letter arm; do
         ;;
       DISK_REFUSED)
         disk_refusals=$((disk_refusals + 1))
-        if [ "$disk_refusals" -ge 3 ]; then
-          log "STOP three disk refusals in a row (last $run)"
-          state=STOPPED_DISK
-          progress
-          exit 3
-        fi
+        [ "$disk_refusals" -ge 3 ] && stop 3 STOPPED_DISK "three disk refusals in a row (last $run)"
         ;;
-      USAGE_LIMIT)
+      PRELAUNCH_REFUSED | AUTH | BILLING | CLASSIFIER_FAILED)
+        # Stops when found; after the operator restarts, the trial goes on under the next run id.
+        [ "$fresh" -eq 0 ] && { k=$((k + 1)); continue; }
+        [ "$cause" = PRELAUNCH_REFUSED ] || stop 8 "STOPPED_$cause" "$run: $cause (does not clear by waiting; operator)"
+        stop 9 STOPPED_PRELAUNCH_REFUSED "driver refused $run before launching ($(refusal_code "$run")); fix and restart: it retries under the next run id"
+        ;;
+      OUTPUT_EXISTS)
+        stop 4 STOPPED_OUTPUT_EXISTS "driver refused $run: $(refusal_code "$run") (a run made outside the supervisor?)"
+        ;;
+      USAGE_LIMIT | POSSIBLE_USAGE_LIMIT | TRANSIENT_RATE_LIMIT)
         disk_refusals=0
-        s=$(limit_reset_sleep "$run")
-        log "USAGE_LIMIT_PAUSE $run: sleeping ${s}s until the reset, then rerunning this trial only"
-        state="PAUSED_USAGE_LIMIT until $(date -u -r $(($(date +%s) + s)) +%FT%TZ 2> /dev/null || date -u -d "@$(($(date +%s) + s))" +%FT%TZ)"
+        # Counted from the ledger, so a restart does not reset the cap.
+        reruns=$(awk -F'\t' -v t="$task" -v a="$arm" '$3 == t && $4 == a &&
+          ($2 == "USAGE_LIMIT" || $2 == "POSSIBLE_USAGE_LIMIT" || $2 == "TRANSIENT_RATE_LIMIT")' "$LEDGER" | grep -c .)
+        [ "$reruns" -gt "$MAX_RERUNS" ] &&
+          stop 7 STOPPED_RERUN_CAP "$run: $cause after $MAX_RERUNS reruns of ($task, $arm); operator"
+        if [ "$cause" = TRANSIENT_RATE_LIMIT ]; then s=$RATE_BACKOFF_S; else s=$(limit_reset_sleep "$run"); fi
+        log "USAGE_LIMIT_PAUSE $run: $cause; sleeping ${s}s, then rerunning this trial only (rerun $reruns/$MAX_RERUNS)"
+        state="PAUSED_$cause until $(date -u -r $(($(date +%s) + s)) +%FT%TZ 2> /dev/null || date -u -d "@$(($(date +%s) + s))" +%FT%TZ)"
         progress
         nap "$s"
         ;;
       *)
         disk_refusals=0
+        state=RUNNING
         progress
         break
         ;;
