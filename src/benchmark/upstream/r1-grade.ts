@@ -39,6 +39,14 @@
  *    not `RESULT_MISSING` (pre-registration v4, #1148);
  *  - reads the last action upstream logged to `traj.jsonl`, for the record.
  *
+ * Repeated attempts (outer-loop ruling 2026-12-09 05:43Z, N8 option a; #1235, #1236): when one
+ * (task, arm) has several RECORD lines in the measured-R1 results root (`<results root>/RECORD.md`,
+ * written by `scripts/r1-evidence-drive.sh`), grade the last attempt that was not a usage-limit
+ * pause, and exclude limit-hit attempts. This is a grading rule, not a pre-registration change:
+ * the frozen v7 file is untouched and there is no v8. PENDING IMPLEMENTATION: this module grades
+ * one run directory per call (`gradeR1Run`) and does not read RECORD.md or choose among
+ * attempts; whatever selects the run directories to grade must apply this rule.
+ *
  * It never runs a getter, a postconfig step or a metric itself, never imports the MOCK metric
  * runner (`./evaluate.ts`), and launches no process (test/benchmark/upstream-r1-grade.test.ts).
  * Independence: it imports nothing from src/gate or src/gate-hooks; neither imports it

@@ -86,7 +86,7 @@ of four modes (`affected` is for draft PRs only; see
 | --- | --- | --- | --- |
 | `full` | Pushes to `main`; any Tier 2 signal (below); any changed path in a Tier 2 or tooling class; **any change under `src/` or `viewer/src/`**; TypeScript outside `test/` and `viewer/test/`; a test file a script can reach or a source names outside an import (below); any other file kind (yaml, json, py, sh, html, css, fixtures); a doc that a non-test source names; a diff it cannot compute, or over 300 files; no readable test sources | typecheck, lint, `pnpm test`, build: exactly what it ran before the planner existed | run |
 | `targeted` | Only `.md` docs and TypeScript under `test/` or `viewer/test/` | typecheck, lint, `vitest run --changed <PR base>` (the changed test files and every test importing them), the forked s0 launcher test, the core smoke set, **every directory-scanning test**, the doc tests, `pnpm schema-validate`, build | steps skipped, job green |
-| `docs` | Only `.md` docs, none of them named by a non-test source | the forked s0 launcher test, the core smoke set, **every directory-scanning test**, and the test files that name a changed doc | steps skipped, job green |
+| `docs` | Only `.md` docs, none of them named by a non-test source (and `check` confirms the diff itself; below) | the forked s0 launcher test, the core smoke set, **every directory-scanning test**, and the test files that name a changed doc | steps skipped, job green |
 | `affected` | A **draft** PR, any tier, unless it changes a tooling path (below), carries `full-ci`, or its diff is unknown or over 300 files | `check` is skipped; `check affected (ubuntu-latest)` runs typecheck, lint, `vitest run --changed <PR base>`, the related tests, the forked s0 launcher test, the core smoke set, the direct directory-scanning tests, `pnpm schema-validate`, build; past 150 related test files, `pnpm test` instead | run in full |
 
 Every narrow mode also runs the **safety set** (below): the gate-integrity, oracle-mutation
@@ -153,6 +153,40 @@ garbage and multi-line modes), evaluates every step's `if:` and the side jobs' j
 `if:`, and fails if a required name changes, a required job gains a job-level condition
 (beyond `check`'s `affected` skip, evaluated for every plan result and mode), a fallback
 does not reach full, or a mode runs the wrong steps.
+
+**The plan job is pinned, and `check` re-checks docs mode itself (#837).** Docs mode skips
+typecheck, lint, the test suite and build in both `check` jobs, so a plan that names `docs`
+for a code change would turn them green without running anything. Two guards:
+
+- *The plan job is pinned verbatim.* `PLAN_JOB` in `test/ci-hygiene/test_ci_plan.py`
+  holds every key of the `ci plan (path classes)` job: its outputs, its checkout, the
+  `Plan` step's `env` and its `run` text. An added `if:`, `env`, `defaults`, `shell`,
+  `container` or extra step fails the pin too, and a test shows that a step forced to print
+  `mode=docs` fails it. The step runs `python3 -I scripts/ci-plan.py`. Isolated mode keeps
+  `scripts/` off `sys.path`, so a committed `scripts/json.py` (or any file named like a
+  standard module) cannot run inside the planner and print its own mode. It also ignores
+  every `PYTHON*` variable. The planner imports the standard library only. The class-hunt
+  test runs the step both ways on a code change with such a file: with `-I` the mode is
+  `full`, without it `docs`.
+- *`check` refuses a docs mode the diff does not support.* In docs mode, the step
+  `Docs mode only for a docs-only diff` runs right after checkout, which then fetches full
+  history. It runs in `check` and on each macOS shard. It reads no plan output and no file
+  from the repo: it runs `git diff --name-only --no-renames <PR base> HEAD` itself. Docs
+  mode stands only when every changed path is a `.md` file outside `.github/`,
+  `.githooks/`, `src/`, `viewer/src/`, `scripts/`, `schemas/`, `agent/` and `runtime/`.
+  Any other path switches every later step to full mode, with a warning. So do a deleted
+  or moved code file (`--no-renames` lists the old path), a path git quotes (a newline,
+  quote or non-ASCII byte), an empty diff, a base that is not a bare hex SHA, and a diff
+  git cannot compute. The honest planner never names docs mode for any path the step
+  refuses, so the step changes nothing unless the plan is wrong. The tests execute it
+  against real git repos.
+
+Not covered: Tier 2 and tooling `.md` files outside the eight code roots (scorecards,
+`docs/research/`, `foundry/`, `benchmark/`, `test/gate/`, `test/setup/`,
+`test/ci-hygiene/`) and docs named by a non-test source are not refused by the shell guard;
+a plan forced to `targeted` for a source change still narrows `check` to
+`vitest run --changed`; and a plan that names a narrow mode still skips the agent and
+runtime jobs' steps. Only the pin and review guard those.
 
 **Tier 2 always gets the full suite before merge.** Outside a draft, any one of these forces
 `full` (in a draft, only tooling paths and `full-ci` do, and the draft's `affected` run cannot
@@ -402,7 +436,7 @@ the one that counts.
 
 ## Job timeouts
 
-`check (ubuntu-latest)` has `timeout-minutes: 25`, each macOS check shard has 25,
+`check (ubuntu-latest)` has `timeout-minutes: 25`, each macOS check shard has 35,
 `check (macos-latest)` (which only reads the shards' result) has 5, and
 `myco-agent tests` has 10. By 2026-11-27 the unsharded macOS `check` took 11-14 min on
 plain `main` and was cancelled at the 15-min limit (once on `main`, twice on #711); #747 step 1 (#758) raised it to 25
@@ -415,6 +449,11 @@ This covers shard run time only: no test is retried or skipped.
 The same day #1029 raised `check (ubuntu-latest)` from 15 to 25 (lead ruling, option 1):
 the pc-v1 R5 shards (#881) push it past 15, and they stay under this required check, so a
 shard failure still blocks the merge. Its name and branch protection are unchanged.
+On 2026-12-09 the macOS shards were unbalanced: on `main` shard 1 ran 13-15 min and
+shard 2 22-25 min, and shard 2 timed out at 25 (as did docs-only PRs). #1238 part 1
+raised each shard to 35 until part 2 rebalances them by measured duration. Part 2 (the
+duration split under "macOS check shards" below) keeps 35 as headroom; lowering it is a
+separate decision, once main's shards have shown their new times.
 
 From 2026-11-23 to 11-25, macOS `myco-agent tests` took at most 0.9 min. A hang ends
 as "timed out" in the step that hung, not as an unexplained cancel. `viewer-perf` keeps
@@ -430,10 +469,9 @@ macOS. No test leaves macOS.
 
 **How.** `check-macos-shard` (`check shard 1/2 (macos-latest)`, `check shard 2/2
 (macos-latest)`) runs every step of `check`, unchanged, except the full-suite `Test`: there
-`vitest run --shard k/2` gives each shard half of the same test files (a partition: each
+`vitest run --shard k/2` gives each shard part of the same test files (a partition: each
 file runs in exactly one shard), and shard 1 also runs the rest of `pnpm test` (the forked
-s0 launcher test and `pnpm schema-validate`), because vitest's split gives shard 2 the
-heavier files. Narrow modes run their small sets in
+s0 launcher test and `pnpm schema-validate`, under half a minute together). Narrow modes run their small sets in
 full on both shards. `check-macos` reports the required `check (macos-latest)` on an ubuntu
 runner: it passes only when `needs.check-macos-shard.result` is exactly `success`, which
 GitHub sets only when every shard succeeded, so a failed, cancelled, timed-out or skipped
@@ -441,12 +479,28 @@ shard fails it. It is a matrix job with the same condition as `check`, so in a d
 `affected` run it is skipped under the unexpanded name and the required name stays
 unreported.
 
+**Which files each shard runs (#1238).** vitest's own `--shard` cuts the files by path hash
+into equal counts, which on `main` gave shard 2 2407 s of test time and shard 1 1256 s
+(medians of 4 runs each, 2026-12-09), so shard 2 ran 22-25 min against shard 1's 13-16.
+`vitest.config.ts` therefore sets `test/setup/duration-sequencer.ts`, which replaces only
+the split (`shard()`; run order is vitest's own and nothing changes without `--shard`):
+files listed in `test/setup/macos-shard-timings.json` (median macOS time per file from
+main's shard logs) go longest first to the shard with the least time so far, and files
+not listed there (new since the timings were taken) are split among themselves by
+vitest's hash rule. With no readable timings file it is vitest's split, file for file.
+With the committed timings each shard has about 1823 s. `test/ci-shard-partition.test.ts`
+asks vitest for the file list the shards' command sees and checks that the configured
+sequencer's shards are exactly that list with no overlap, for 2 shards and others, plus
+both fallbacks and the balance. Refresh the timings when the shards drift apart: save
+both shards' logs of a few full runs on `main` with `gh run view --job <id> --log` and
+run `python3 scripts/macos-shard-timings.py <logs>`.
+
 **Pinned by** `test/ci-check-timeout.test.ts` (names, matrices, timeouts, the shard count)
 and `test/ci-hygiene/test_ci_plan.py` (the shards' steps equal `check`'s; the `Test` step,
 run with a stub `pnpm` for each shard, adds up to exactly `pnpm test`; the report fails on
 every result but `success`). Both jobs, the shards' `Test` step and the report step have
-an exact key set. Every key and every `run` text of `check`, of the shards and of the
-report is pinned verbatim, so a pipe, `|| true` or a new `if:` on any of their steps fails
+an exact key set. Every key and every `run` text of `check`, of the shards, of the
+report and of the plan job they read (#837) is pinned verbatim, so a pipe, `|| true` or a new `if:` on any of their steps fails
 the hygiene tests. Each executed step runs under the shell the runner would use: with no
 `shell:` declared that is `bash -e {0}`, which has no `pipefail` (`cmd | tee log` passes
 when `cmd` fails); only an explicit `shell: bash` adds it. Every `run` step of `check` and

@@ -30,6 +30,9 @@ jobs:
   # changed paths, labels and stated tier. Required jobs never skip at the job level:
   # they always start, report under their unchanged names, and run everything when this
   # job fails or is skipped (fail safe). Path classes: scripts/ci-plan.py, docs/ci.md.
+  # #837: every key and step of this job is pinned verbatim in test/ci-hygiene/test_ci_plan.py
+  # (PLAN_JOB). `python3 -I` keeps scripts/ off sys.path, so a file there named like a
+  # standard module (scripts/json.py) cannot run inside the planner and print `mode=docs`.
   plan:
     name: ci plan (path classes)
     runs-on: ubuntu-latest
@@ -59,7 +62,7 @@ jobs:
           PR_TITLE: ${{ github.event.pull_request.title }}
           PR_BODY: ${{ github.event.pull_request.body }}
           PR_DRAFT: ${{ github.event.pull_request.draft }}
-        run: python3 scripts/ci-plan.py
+        run: python3 -I scripts/ci-plan.py
 
   # TIF-206: a key must never reach the repo. Scans only the commits this PR or push
   # adds (older history predates the scanner), with findings REDACTED in the log.
@@ -179,9 +182,44 @@ jobs:
           echo "mode: $mode, launcher: $launcher"
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
-          # targeted mode diffs against the PR base (`vitest run --changed`).
-          fetch-depth: ${{ env.MODE == 'targeted' && '0' || '1' }}
+          # targeted mode diffs against the PR base (`vitest run --changed`), and docs mode
+          # checks the diff itself in the next step (#837).
+          fetch-depth: ${{ (env.MODE == 'targeted' || env.MODE == 'docs') && '0' || '1' }}
           persist-credentials: false
+      # #837, defence in depth: docs mode skips typecheck, lint, the test suite and build, so
+      # this job reads the diff itself, without the plan's outputs or any repo file. Docs
+      # mode stands only when every changed path is a `.md` file outside the code roots;
+      # anything else, an empty diff, or a diff it cannot read runs the full suite.
+      - name: Docs mode only for a docs-only diff
+        if: env.MODE == 'docs'
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          # The base must be a bare hex SHA before git sees it (no option, no second line).
+          # Line output, not -z: git quotes a path holding a newline, a quote or a non-ASCII
+          # byte, so such a path ends in `"` and never passes as `.md`. --no-renames lists
+          # both sides of a move, so `src/x.ts` -> `docs/x.md` shows `src/x.ts`.
+          mode=docs
+          changed=""
+          if ! [[ "$BASE_SHA" =~ ^[0-9a-f]{7,40}$ ]]; then
+            mode=full
+          elif ! changed=$(git diff --name-only --no-renames "$BASE_SHA" HEAD); then
+            mode=full
+          fi
+          if [ "$mode" = docs ]; then
+            while IFS= read -r path; do
+              case "$path" in
+                .github/* | .githooks/* | src/* | viewer/src/* | scripts/* | schemas/* | agent/* | runtime/*) mode=full ;;
+                *.md) ;;
+                *) mode=full ;;
+              esac
+            done <<< "$changed"
+          fi
+          if [ "$mode" != docs ]; then
+            echo "::warning::plan mode 'docs', but the diff is not docs only or cannot be read: running the full suite (fail safe)"
+            echo "MODE=full" >> "$GITHUB_ENV"
+          fi
+          echo "docs-only diff check: $mode"
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 24
@@ -255,13 +293,16 @@ jobs:
   # on main (run 46108755963: `pnpm test` 12.5 min, 2 vitest workers on 3 CPUs) and up
   # to 17 min.
   # Each shard runs every step of `check` above, unchanged, except the full-suite `Test`:
-  # there vitest's `--shard N/2` gives each shard half of the same test files (a
+  # there vitest's `--shard N/2` gives each shard part of the same test files (a
   # partition: every file runs in exactly one shard), and shard 1 also runs the rest of
-  # `pnpm test` (the forked s0 launcher test and schema validation): vitest's split gave
-  # shard 2 the heavier files (728 s of test time vs 565 s, run 46200205061). Narrow modes
-  # run their small sets in full on both shards. No test leaves macOS. Not required by
-  # name: `check-macos` below reports `check (macos-latest)` from these results.
-  # Pinned by test/ci-check-timeout.test.ts and test/ci-hygiene/test_ci_plan.py.
+  # `pnpm test` (the forked s0 launcher test and schema validation). #1238: the split is
+  # by measured macOS duration per file (test/setup/duration-sequencer.ts, set in
+  # vitest.config.ts), not vitest's path hash, which gave shard 2 2407 s of test time vs
+  # 1256 s on main; docs/ci.md says how to refresh the timings. Narrow modes run their
+  # small sets in full on both shards. No test leaves macOS. Not required by name:
+  # `check-macos` below reports `check (macos-latest)` from these results. Pinned by
+  # test/ci-check-timeout.test.ts, test/ci-hygiene/test_ci_plan.py and (the partition)
+  # test/ci-shard-partition.test.ts.
   check-macos-shard:
     name: check shard ${{ matrix.shard }}/2 (macos-latest)
     needs: plan
@@ -272,14 +313,15 @@ jobs:
       matrix:
         shard: [1, 2]
     runs-on: macos-latest
-    # 25, as #747 step 1 set for the unsharded job (#1000): under macOS runner contention
-    # both shards of #972 ran about 15 min and were cancelled at the limit, which failed the
-    # required `check (macos-latest)` on verified PRs. Only shard run time; no retries.
-    timeout-minutes: 25
+    # 35 (#1238 part 1): shard 2 on main ran 22-25 min and timed out at the old 25, the
+    # value #747 step 1 set for the unsharded job and #1000 gave each shard after both
+    # shards of #972 were cancelled at 15 under macOS runner contention. Kept as headroom
+    # after the #1238 part 2 rebalance. Only shard run time; no retries.
+    timeout-minutes: 35
     env:
       SHARD: ${{ matrix.shard }}
       SHARDS: 2
-      # #715: as in `check`. Every shard installs Chromium: vitest's `--shard` picks which one
+      # #715: as in `check`. Every shard installs Chromium: the `--shard` split picks which one
       # runs test/watch/scrubber-e2e.test.ts, and the narrow modes run it on both.
       PLAYWRIGHT_BROWSERS_PATH: ${{ github.workspace }}/.playwright-browsers
     steps:
@@ -317,9 +359,44 @@ jobs:
           echo "mode: $mode, launcher: $launcher"
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
-          # targeted mode diffs against the PR base (`vitest run --changed`).
-          fetch-depth: ${{ env.MODE == 'targeted' && '0' || '1' }}
+          # targeted mode diffs against the PR base (`vitest run --changed`), and docs mode
+          # checks the diff itself in the next step (#837).
+          fetch-depth: ${{ (env.MODE == 'targeted' || env.MODE == 'docs') && '0' || '1' }}
           persist-credentials: false
+      # #837, defence in depth: docs mode skips typecheck, lint, the test suite and build, so
+      # this job reads the diff itself, without the plan's outputs or any repo file. Docs
+      # mode stands only when every changed path is a `.md` file outside the code roots;
+      # anything else, an empty diff, or a diff it cannot read runs the full suite.
+      - name: Docs mode only for a docs-only diff
+        if: env.MODE == 'docs'
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          # The base must be a bare hex SHA before git sees it (no option, no second line).
+          # Line output, not -z: git quotes a path holding a newline, a quote or a non-ASCII
+          # byte, so such a path ends in `"` and never passes as `.md`. --no-renames lists
+          # both sides of a move, so `src/x.ts` -> `docs/x.md` shows `src/x.ts`.
+          mode=docs
+          changed=""
+          if ! [[ "$BASE_SHA" =~ ^[0-9a-f]{7,40}$ ]]; then
+            mode=full
+          elif ! changed=$(git diff --name-only --no-renames "$BASE_SHA" HEAD); then
+            mode=full
+          fi
+          if [ "$mode" = docs ]; then
+            while IFS= read -r path; do
+              case "$path" in
+                .github/* | .githooks/* | src/* | viewer/src/* | scripts/* | schemas/* | agent/* | runtime/*) mode=full ;;
+                *.md) ;;
+                *) mode=full ;;
+              esac
+            done <<< "$changed"
+          fi
+          if [ "$mode" != docs ]; then
+            echo "::warning::plan mode 'docs', but the diff is not docs only or cannot be read: running the full suite (fail safe)"
+            echo "MODE=full" >> "$GITHUB_ENV"
+          fi
+          echo "docs-only diff check: $mode"
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 24

@@ -32,8 +32,7 @@
  *    episode (harness fault); wrap_agent and DoneGate refuse an episode without a recorder.
  */
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { readdirSync, readFileSync, rmSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { OSWORLD_HARNESS } from "../../src/benchmark/upstream/pins.ts";
@@ -62,20 +61,22 @@ import {
   SHIM_TOOLS,
 } from "../../src/integrity/osworld-shim.ts";
 import { GATE_CHECK_SCHEMA as PILOT_GATE_CHECK_SCHEMA } from "../../src/pilot/plumbing.ts";
+import { socketTempDir, tempDir } from "../helpers/tmp.ts";
 
 const ROOT = resolve(import.meta.dirname, "..", "..");
 const ADAPTER = join(ROOT, "src/osworld-route");
 const HOOK = join(ROOT, "src/gate-hooks/osworld");
-const work = mkdtempSync(join(tmpdir(), "myco-claude-code-"));
+let work = "";
 // The driver's private temp directory (#1119): it asserts that no `myco-shim-*` relay directory
 // is left in its temp directory. Other test files run the real route in parallel (the plumbing
 // seam, the R1 launch end to end), and their live relay directories in the shared system temp
-// directory failed that assertion under CI's `affected` run. A short name keeps the relay
-// socket path under the macOS limit.
-const driverTmp = mkdtempSync(join(tmpdir(), "mcc-"));
+// directory failed that assertion under CI's `affected` run. socketTempDir keeps nested relay
+// socket paths under the 104-byte AF_UNIX limit whatever TMPDIR is, and it is made in beforeAll
+// so a run that skips every test here makes none (#1202).
+let driverTmp: string | undefined;
 afterAll(() => {
-  rmSync(work, { recursive: true, force: true });
-  rmSync(driverTmp, { recursive: true, force: true });
+  if (work !== "") rmSync(work, { recursive: true, force: true });
+  if (driverTmp !== undefined) rmSync(driverTmp, { recursive: true, force: true });
 });
 
 type Action = { action_type?: string; command?: string; name?: string; raw_response?: string };
@@ -118,6 +119,8 @@ type ArmRun = {
 let R: any;
 
 beforeAll(() => {
+  work = tempDir("myco-claude-code-");
+  driverTmp = socketTempDir("mcc-");
   const done = spawnSync(
     "python3",
     ["-I", join(ROOT, "test/benchmark/osworld_claude_code_check.py"), ADAPTER, HOOK, work],
