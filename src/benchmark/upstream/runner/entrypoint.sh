@@ -10,7 +10,7 @@
 #                        fixed to this image's own (do not pass them), and ARGS for the rest
 #                        (--results-root, --run-prefix, --task, --arm, --provider myco-fleet,
 #                        --model, --max-steps, --image, --task-timeout, --turn-timeout,
-#                        [--gate-cmd]).
+#                        --runner-image-digest sha256:<64 hex> (required), [--gate-cmd]).
 #
 # Nothing here reads a secret. `claude` finds its login in CLAUDE_CONFIG_DIR, a directory the
 # operator mounts; the route passes that variable's name through, never a value from here.
@@ -40,6 +40,8 @@ case "$cmd" in
     exec "$PYTHON" -I "$MYCO/scripts/r1-sandbox-preflight.py" "$@"
     ;;
   launch)
+    digest_flags=0
+    prev=
     for a in "$@"; do
       case "$a" in
         --osworld | --python | --claude)
@@ -47,7 +49,22 @@ case "$cmd" in
           exit 2
           ;;
       esac
+      if [ "$prev" = --runner-image-digest ]; then
+        [[ $a =~ ^sha256:[0-9a-f]{64}$ ]] || {
+          echo 'REFUSED: RUNNER_IMAGE_DIGEST_REQUIRED' >&2
+          exit 2
+        }
+      fi
+      if [ "$a" = --runner-image-digest ]; then digest_flags=$((digest_flags + 1)); fi
+      prev=$a
     done
+    # #1186 round 3 (B3): a trial in this image always records the runner digest it ran in; a
+    # launch without exactly one --runner-image-digest sha256:<64 hex> is refused, so the
+    # launcher never writes null here.
+    if [ "$digest_flags" != 1 ] || [ "$prev" = --runner-image-digest ]; then
+      echo 'REFUSED: RUNNER_IMAGE_DIGEST_REQUIRED' >&2
+      exit 2
+    fi
     # The docker CLI talks to the mounted socket; a context name from the operator's host does
     # not exist here.
     unset DOCKER_CONTEXT
