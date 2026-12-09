@@ -1,4 +1,4 @@
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import {
   chmodSync,
   existsSync,
@@ -38,6 +38,7 @@ import {
   protectedDirs,
   recordOutsideDir,
   SANDBOX_PREFIX,
+  setRemovalHookForTests,
   startLeakGuard,
 } from "./helpers/tmp-leak-guard.ts";
 
@@ -551,8 +552,12 @@ describe("openFileSandbox", () => {
       const priv = join(base, "private");
       mkdirSync(priv);
       const dirs = protectedDirs(priv, defaultSharedTempRoots());
-      for (const root of ["/tmp", "/private/tmp", "/var/tmp"]) {
-        expect(cleanupRefusal(root, dirs)).toMatch(/a shared temp dir/);
+      // /tmp everywhere; /var/tmp where it exists; /private/tmp only on macOS (no /private on Linux).
+      const realRoots = ["/tmp"];
+      if (existsSync("/var/tmp")) realRoots.push("/var/tmp");
+      if (process.platform === "darwin") realRoots.push("/private/tmp");
+      for (const root of realRoots) {
+        expect(cleanupRefusal(root, dirs), root).toMatch(/a shared temp dir/);
       }
       if (process.platform === "darwin") {
         const res = spawnSync("/usr/bin/getconf", ["DARWIN_USER_TEMP_DIR"], { encoding: "utf8" });
@@ -572,8 +577,197 @@ describe("openFileSandbox", () => {
           if (!sameDir(spelling, perUser) && !sameDir(spelling, "/tmp")) continue; // not on this volume
           expect(cleanupRefusal(spelling, dirs), spelling).toMatch(/a shared temp dir/);
         }
+        // The /private/var/folders/*/*/T pattern alone, with nothing else protected.
+        const nothing = protectedDirs(join(base, "no-such-base"), []);
+        expect(cleanupRefusal(realpathSync(perUser), nothing)).toMatch(/a shared temp dir/);
+        expect(cleanupRefusal(priv, nothing)).toBeUndefined();
       }
     });
+
+    test("a shared root's own ancestors are protected, apart from the base's", () => {
+      const runBase = join(base, "b", "run-base");
+      const shared = join(base, "s", "shared-root");
+      for (const d of [runBase, shared]) mkdirSync(d, { recursive: true });
+      const dirs = protectedDirs(runBase, [shared]);
+      expect(cleanupRefusal(join(base, "s"), dirs)).toMatch(
+        /an ancestor of the run's base temp dir or of a shared/,
+      );
+      expect(cleanupRefusal(join(base, "b", "other"), dirs)).toMatch(/cannot be stat'd/);
+      mkdirSync(join(base, "b", "other"));
+      expect(cleanupRefusal(join(base, "b", "other"), dirs)).toBeUndefined();
+    });
+
+    test("replaced target behind a symlink: the link stays, its target dir is replaced; nothing is deleted, and the run fails", async () => {
+      const env: NodeJS.ProcessEnv = {};
+      const guard = startLeakGuard({ env, base });
+      const host = { env: { ...env } };
+      const sandbox = openFileSandbox(host.env, host);
+      const target = join(base, "target");
+      mkdirSync(target);
+      writeFileSync(join(target, "keep.txt"), "x");
+      const link = join(base, "link-to-target");
+      symlinkSync(target, link);
+      const previous = host.env.TMPDIR;
+      host.env.TMPDIR = link;
+      renameSync(target, `${target}.moved`);
+      mkdirSync(target);
+      writeFileSync(join(target, "not-the-tests.txt"), "x");
+      host.env.TMPDIR = previous;
+      await expect(sandbox.close("test/swap.test.ts")).rejects.toThrow(
+        // The re-check at close catches it (the remover's own check would too).
+        /\[not-the-tests\.txt\] \(not removed: it is no longer the directory that was listed \(replaced, renamed, or now a symlink\)\)/,
+      );
+      expect(readdirSync(target)).toEqual(["not-the-tests.txt"]);
+      expect(() => guard.finish()).toThrow(/no longer the directory/);
+    });
+
+    test("replaced with nothing new by name: a look-alike at the path fails the run, deleting nothing", async () => {
+      const env: NodeJS.ProcessEnv = {};
+      const guard = startLeakGuard({ env, base });
+      const host = { env: { ...env } };
+      const sandbox = openFileSandbox(host.env, host);
+      const listed = join(base, "listed");
+      mkdirSync(listed);
+      writeFileSync(join(listed, "keep.txt"), "x");
+      const previous = host.env.TMPDIR;
+      host.env.TMPDIR = listed;
+      writeFileSync(join(listed, "the-leak.txt"), "x");
+      renameSync(listed, `${listed}.moved`);
+      mkdirSync(listed);
+      writeFileSync(join(listed, "keep.txt"), "x");
+      host.env.TMPDIR = previous;
+      await expect(sandbox.close("test/lookalike.test.ts")).rejects.toThrow(
+        /outside its sandbox, and it is no longer the directory that was listed .*refusing to report no leaks there/,
+      );
+      expect(readdirSync(`${listed}.moved`).sort()).toEqual(["keep.txt", "the-leak.txt"]);
+      expect(() => guard.finish()).toThrow(/no longer the directory/);
+    });
+
+    // Round 3 (#1234 verifier round 2, B1): a swap between close's last check and the removal.
+    function swapSetup() {
+      const env: NodeJS.ProcessEnv = {};
+      const guard = startLeakGuard({ env, base });
+      const host = { env: { ...env } };
+      const sandbox = openFileSandbox(host.env, host);
+      const outers = join(base, `outers-${Math.random().toString(36).slice(2, 8)}`);
+      const precious = join(outers, "precious");
+      mkdirSync(precious, { recursive: true });
+      writeFileSync(join(precious, "report.txt"), "not the test's: here before the run");
+      const listed = join(outers, "private");
+      mkdirSync(listed);
+      writeFileSync(join(listed, "keep.txt"), "x");
+      return { guard, host, sandbox, precious, listed };
+    }
+
+    test("swap in the gap (hook): the dir swapped for a symlink after the last check and before removal; nothing is deleted anywhere", async () => {
+      const { guard, host, sandbox, precious, listed } = swapSetup();
+      const previous = host.env.TMPDIR;
+      host.env.TMPDIR = listed;
+      mkdirSync(join(listed, "a-leak"));
+      writeFileSync(join(listed, "report.txt"), "the test's leak");
+      host.env.TMPDIR = previous;
+      setRemovalHookForTests((dir) => {
+        renameSync(dir, `${dir}.moved`);
+        symlinkSync(precious, dir);
+      });
+      try {
+        await expect(sandbox.close("test/gap.test.ts")).rejects.toThrow(
+          /\[a-leak, report\.txt\] \(not removed: it is no longer the directory that was listed \(checked from inside it\)\)/,
+        );
+      } finally {
+        setRemovalHookForTests(undefined);
+      }
+      expect(readFileSync(join(precious, "report.txt"), "utf8")).toBe(
+        "not the test's: here before the run",
+      );
+      expect(readdirSync(`${listed}.moved`).sort()).toEqual(["a-leak", "keep.txt", "report.txt"]);
+      expect(() => guard.finish()).toThrow(/checked from inside it/);
+    });
+
+    test("swap race in-process (20 runs): work left running swaps the dir once removal starts; the other dir's file survives and the report is accurate", async () => {
+      for (let run = 0; run < 20; run += 1) {
+        const { guard, host, sandbox, precious, listed } = swapSetup();
+        const previous = host.env.TMPDIR;
+        host.env.TMPDIR = listed;
+        mkdirSync(join(listed, "a-leak"));
+        for (let i = 0; i < 50; i += 1) writeFileSync(join(listed, "a-leak", `f${i}`), "x");
+        writeFileSync(join(listed, "report.txt"), "the test's leak");
+        host.env.TMPDIR = previous;
+        let swapped = false;
+        const started = Date.now();
+        const tick = () => {
+          if (Date.now() - started > 5_000) return;
+          if (existsSync(join(listed, "a-leak"))) {
+            setImmediate(tick);
+            return;
+          }
+          renameSync(listed, `${listed}.moved`);
+          symlinkSync(precious, listed);
+          swapped = true;
+        };
+        setImmediate(tick);
+        await expect(sandbox.close("test/race.test.ts")).rejects.toThrow(
+          /\[a-leak, report\.txt\] \(removed\)/,
+        );
+        await new Promise((r) => setTimeout(r, 20));
+        expect(readdirSync(precious), `run ${run}`).toEqual(["report.txt"]);
+        // The test's own leaks are gone from the dir that was listed, wherever it is now.
+        const original = swapped ? `${listed}.moved` : listed;
+        expect(readdirSync(original), `run ${run}`).toEqual(["keep.txt"]);
+        expect(() => guard.finish()).toThrow(/\(removed\)/);
+      }
+    }, 120_000);
+
+    test("swap race from another process (20 runs): the dir is swapped while a large leak is removed; the other dir's file survives and the report is accurate", async () => {
+      const watcher = `
+        const fs = require("node:fs");
+        const [d, p, armed] = process.argv.slice(1);
+        const started = Date.now();
+        fs.writeFileSync(armed, "armed");
+        const t = setInterval(() => {
+          if (Date.now() - started > 20000) { clearInterval(t); return; }
+          if (fs.existsSync(d + "/a-leak")) return;
+          clearInterval(t);
+          try { fs.renameSync(d, d + ".moved"); fs.symlinkSync(p, d); fs.writeFileSync(armed, "swapped"); } catch {}
+        }, 1);
+      `;
+      let swaps = 0;
+      for (let run = 0; run < 20; run += 1) {
+        const { guard, host, sandbox, precious, listed } = swapSetup();
+        const previous = host.env.TMPDIR;
+        host.env.TMPDIR = listed;
+        mkdirSync(join(listed, "a-leak"));
+        writeFileSync(join(listed, "a-leak", "f0"), "x");
+        mkdirSync(join(listed, "b-leak"));
+        for (let i = 0; i < 1500; i += 1) writeFileSync(join(listed, "b-leak", `f${i}`), "x");
+        writeFileSync(join(listed, "report.txt"), "the test's leak");
+        host.env.TMPDIR = previous;
+        const armed = join(dirname(listed), "armed");
+        const child = spawn(process.execPath, ["-e", watcher, listed, precious, armed], {
+          stdio: "ignore",
+        });
+        const exited = new Promise((r) => child.on("exit", r));
+        for (let i = 0; i < 500 && !existsSync(armed); i += 1) {
+          await new Promise((r) => setTimeout(r, 10));
+        }
+        expect(existsSync(armed)).toBe(true);
+        await expect(sandbox.close("test/race.test.ts")).rejects.toThrow(
+          /\[a-leak, b-leak, report\.txt\] \(removed\)/,
+        );
+        await exited;
+        const swapped = readFileSync(armed, "utf8") === "swapped";
+        if (swapped) swaps += 1;
+        expect(readdirSync(precious), `run ${run}`).toEqual(["report.txt"]);
+        expect(readFileSync(join(precious, "report.txt"), "utf8"), `run ${run}`).toBe(
+          "not the test's: here before the run",
+        );
+        const original = swapped ? `${listed}.moved` : listed;
+        expect(readdirSync(original), `run ${run}`).toEqual(["keep.txt"]);
+        expect(() => guard.finish()).toThrow(/\(removed\)/);
+      }
+      // The race must actually have been exercised.
+      expect(swaps).toBeGreaterThan(0);
+    }, 300_000);
 
     // Round 2 (#1234 verifier round 1): identify dirs by (dev, ino), not by path.
     function sameDir(p: string, q: string): boolean {

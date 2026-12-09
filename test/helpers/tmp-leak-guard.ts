@@ -1,4 +1,4 @@
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import {
   accessSync,
@@ -671,6 +671,9 @@ export function openFileSandbox(
           ? undefined
           : "/tmp";
     if (target === undefined || excursions.has(target) || isInside(dir, target)) return;
+    // The identity is taken before and after the listing; if they differ the
+    // listing is not tied to one directory and counts as failed.
+    const identity = identityOf(target);
     let before: Set<string> | null = null;
     try {
       before = new Set(readdirSync(target));
@@ -679,7 +682,16 @@ export function openFileSandbox(
       // close can be told apart from what was already there, so close reports
       // it all and removes nothing.
     }
-    excursions.set(target, { dir: target, before, identity: identityOf(target) });
+    const after = identityOf(target);
+    if (
+      identity === null ||
+      after === null ||
+      identity.link !== after.link ||
+      identity.target !== after.target
+    ) {
+      before = null;
+    }
+    excursions.set(target, { dir: target, before, identity });
   };
   const watched = host?.env;
   if (host !== undefined && watched !== undefined) {
@@ -782,31 +794,186 @@ async function settleExcursion(
     );
   }
   const before = excursion.before;
+  // A dir that is no longer the one listed fails the run even with nothing new
+  // by name: the leak may have moved away with the old dir.
+  const replaced = before === null ? undefined : replacedRefusal(excursion);
   const added = now.filter((name) => before === null || !before.has(name)).sort();
-  if (added.length === 0) return undefined;
-  const refusal =
+  if (added.length === 0) {
+    if (replaced === undefined) return undefined;
+    return (
+      `tmp-leak-guard: ${rel} pointed TMPDIR at ${excursion.dir} outside its sandbox, and ${replaced}; ` +
+      "refusing to report no leaks there"
+    );
+  }
+  let refusal =
     before === null
       ? "it could not be listed when TMPDIR first pointed there, so these may not be new"
-      : (replacedRefusal(excursion) ??
+      : (replaced ??
         cleanupRefusal(excursion.dir, guarded) ??
         protectedEntryRefusal(excursion.dir, added, guarded));
-  if (refusal === undefined) {
-    for (const name of added) {
-      const path = join(excursion.dir, name);
-      try {
-        await rm(path, { recursive: true, force: true, maxRetries: 5 });
-      } catch {
-        makeTreeWritable(path);
-        await rm(path, { recursive: true, force: true, maxRetries: 5 }).catch(() => undefined);
-      }
+  let removed: readonly string[] = [];
+  const entries = refusal === undefined ? recordEntries(excursion.dir, added) : undefined;
+  if (typeof entries === "string") refusal = entries;
+  if (refusal === undefined && Array.isArray(entries) && excursion.identity !== null) {
+    removalHook?.(excursion.dir);
+    const result = removeEntriesInDir(excursion.dir, excursion.identity.target, entries);
+    removed = result.removed;
+    refusal = result.refusal;
+  }
+  return describeExcursion(rel, excursion.dir, added, removed, refusal);
+}
+
+/** The leak line: `(removed)` only when every new entry was actually removed. */
+function describeExcursion(
+  rel: string,
+  dir: string,
+  added: readonly string[],
+  removed: readonly string[],
+  refusal: string | undefined,
+): string {
+  const list = (names: readonly string[]) =>
+    names.slice(0, 5).join(", ") + (names.length > 5 ? ", ..." : "");
+  const head =
+    `tmp-leak-guard: ${rel} pointed TMPDIR at ${dir} outside its sandbox and left ` +
+    `${added.length} entr${added.length === 1 ? "y" : "ies"} there: [${list(added)}] `;
+  if (refusal === undefined && removed.length === added.length) return `${head}(removed)`;
+  const gone = new Set(removed);
+  const kept = added.filter((name) => !gone.has(name));
+  const reason = refusal ?? "they were not removed";
+  if (removed.length === 0) return `${head}(not removed: ${reason})`;
+  return `${head}(removed: [${list(removed)}]; not removed: [${list(kept)}]: ${reason})`;
+}
+
+let removalHook: ((dir: string) => void) | undefined;
+
+/**
+ * Test seam: run `hook` after close's last check of an excursion dir and just
+ * before its new entries are removed, so a test can swap the dir in that gap.
+ */
+export function setRemovalHookForTests(hook: ((dir: string) => void) | undefined): void {
+  removalHook = hook;
+}
+
+/** What one entry was when close decided to remove it. */
+interface EntryRecord {
+  readonly name: string;
+  readonly id: string;
+  readonly kind: string;
+}
+
+function entryKind(st: { isSymbolicLink(): boolean; isDirectory(): boolean; isFile(): boolean }) {
+  if (st.isSymbolicLink()) return "symlink";
+  if (st.isDirectory()) return "dir";
+  if (st.isFile()) return "file";
+  return "other";
+}
+
+/**
+ * The remover, run with its working directory set to the listed dir. Reads
+ * `{ dir, entries }` as JSON on stdin. It refuses unless `stat(".")` is `dir`
+ * (the `(dev, ino)` recorded at the first listing). It then checks every entry
+ * by relative name with `lstat` (same `(dev, ino)` and kind) and removes
+ * nothing if one differs. Last, it removes them one at a time by relative
+ * name, re-checking each just before, never following a symlink. Every
+ * removal is written as it happens ("R\t<json name>"); a refusal is
+ * "X\t<json reason>"; the end is "D". Since its working directory is a handle
+ * on the checked dir, a swap of the path after its check cannot redirect it.
+ */
+const REMOVER_SOURCE = String.raw`
+const fs = require("node:fs");
+const path = require("node:path");
+const say = (line) => fs.writeSync(1, line + "\n");
+const key = (st) => st.dev + ":" + st.ino;
+const kind = (st) =>
+  st.isSymbolicLink() ? "symlink" : st.isDirectory() ? "dir" : st.isFile() ? "file" : "other";
+const refuse = (reason) => { say("X\t" + JSON.stringify(reason)); say("D"); process.exit(0); };
+const input = JSON.parse(fs.readFileSync(0, "utf8"));
+const here = () => key(fs.statSync(".", { bigint: true }));
+if (here() !== input.dir) refuse("it is no longer the directory that was listed (checked from inside it)");
+const matches = (e) => {
+  if (e.name.includes("/") || e.name === "." || e.name === "..") return false;
+  let st;
+  try { st = fs.lstatSync(e.name, { bigint: true }); } catch { return false; }
+  return key(st) === e.id && kind(st) === e.kind;
+};
+for (const e of input.entries) {
+  if (!matches(e)) refuse("entry " + e.name + " changed before removal");
+}
+const writable = (p) => {
+  let st;
+  try { st = fs.lstatSync(p); } catch { return; }
+  if (!st.isDirectory() || st.isSymbolicLink()) return;
+  try { fs.chmodSync(p, 0o700); } catch { return; }
+  let names = [];
+  try { names = fs.readdirSync(p); } catch { return; }
+  for (const n of names) writable(path.join(p, n));
+};
+for (const e of input.entries) {
+  if (here() !== input.dir) refuse("it is no longer the directory that was listed (checked from inside it)");
+  if (!matches(e)) refuse("entry " + e.name + " changed before removal");
+  try {
+    if (e.kind === "dir") {
+      try { fs.rmSync(e.name, { recursive: true, force: true, maxRetries: 5 }); }
+      catch { writable(e.name); fs.rmSync(e.name, { recursive: true, force: true, maxRetries: 5 }); }
+    } else {
+      fs.unlinkSync(e.name);
+    }
+  } catch (error) {
+    refuse("entry " + e.name + " could not be removed: " + String(error));
+  }
+  say("R\t" + JSON.stringify(e.name));
+}
+say("D");
+`;
+
+/** Each new entry's `(dev, ino)` and kind, taken with close's last check; a string if one cannot be stat'd. */
+function recordEntries(dir: string, names: readonly string[]): EntryRecord[] | string {
+  const entries: EntryRecord[] = [];
+  for (const name of names) {
+    try {
+      const st = lstatSync(join(dir, name), { bigint: true });
+      entries.push({ name, id: `${st.dev}:${st.ino}`, kind: entryKind(st) });
+    } catch (error) {
+      return `entry ${name} cannot be stat'd: ${String(error)}`;
     }
   }
-  const shown = added.slice(0, 5).join(", ") + (added.length > 5 ? ", ..." : "");
-  return (
-    `tmp-leak-guard: ${rel} pointed TMPDIR at ${excursion.dir} outside its sandbox and left ` +
-    `${added.length} entr${added.length === 1 ? "y" : "ies"} there: [${shown}] ` +
-    (refusal !== undefined ? `(not removed: ${refusal})` : "(removed)")
-  );
+  return entries;
+}
+
+/**
+ * Remove `entries` from `dir`, which must still be the directory with
+ * "dev:ino" `dirId`, without ever acting on a path that might name another
+ * directory: the removal runs in a child process whose working directory is
+ * `dir` (see `REMOVER_SOURCE`). Returns the names actually removed and, if it
+ * stopped or refused, why.
+ */
+function removeEntriesInDir(
+  dir: string,
+  dirId: string,
+  entries: readonly EntryRecord[],
+): { removed: string[]; refusal: string | undefined } {
+  const res = spawnSync(process.execPath, ["-e", REMOVER_SOURCE], {
+    cwd: dir,
+    env: {},
+    input: JSON.stringify({ dir: dirId, entries }),
+    encoding: "utf8",
+    maxBuffer: 256 * 1024 * 1024,
+    timeout: 300_000,
+  });
+  const removed: string[] = [];
+  let refusal: string | undefined;
+  let done = false;
+  for (const line of (res.stdout ?? "").split("\n")) {
+    if (line.startsWith("R\t")) removed.push(JSON.parse(line.slice(2)) as string);
+    else if (line.startsWith("X\t")) refusal = JSON.parse(line.slice(2)) as string;
+    else if (line === "D") done = true;
+  }
+  if (!done && refusal === undefined) {
+    const why =
+      res.error !== undefined ? String(res.error) : `exit ${res.status}, ${res.stderr ?? ""}`;
+    refusal = `the remover did not finish: ${why.trim()}`;
+  }
+  return { removed, refusal };
 }
 
 /** Why the excursion's path is no longer the directory that was listed, or undefined. */
