@@ -35,20 +35,25 @@
 #       (nothing was launched: stop, exit 9; a restart retries under the next suffix); 20-33 is
 #       STAMP_REFUSED_<n> (final, counted, never rerun); any other code is DRIVER_EXIT_<n>
 #       (final, ineligible), unless the classifier names a subscription fault;
-#     * a watchdog log without END: wait while that watchdog lives; gone with no END is
-#       LOST_NO_END (final, ineligible, never rerun);
+#     * a watchdog log without END: wait while that run's watchdog or driver lives; with both
+#       gone, no END and no RECORD line it is LOST_NO_END: the run left nothing to count, and
+#       the trial is relaunched under the next run id;
 #     * no log: the next run id to launch.
-# - Subscription faults (scripts/r1-supervise-classify.ts, the repo's own text vocabulary from
-#   src/pilot/claude-cli.ts on claude.stderr, plus the route's episode.jsonl fault records):
-#     * USAGE_LIMIT (stderr names the quota) and POSSIBLE_USAGE_LIMIT (a Claude turn error or
-#       Claude process fault with no classifiable text; the frozen route keeps no result text,
-#       so a quota reported in the result stream looks exactly like this): a harness cause; sleep
-#       until the reset (the epoch after "limit reached|" when stderr carries one, else
+# - Subscription faults (scripts/r1-supervise-classify.ts: the repo's own vocabularies from
+#   src/pilot/claude-cli.ts, classOfText on claude.stderr and classOfClaimlessCleanResult on a
+#   claimless DONE/WAIT `response` in each example's traj.jsonl, plus the route's episode.jsonl
+#   fault records):
+#     * USAGE_LIMIT (stderr or a claimless clean result names the quota) and
+#       POSSIBLE_USAGE_LIMIT (a Claude turn error or Claude process fault with no classifiable
+#       text): a harness cause; sleep
+#       until the reset (the epoch after "limit reached|" in stderr or traj.jsonl, else
 #       MYCO_R1_SUPERVISE_LIMIT_SLEEP_S, default 3600 s), then rerun only that trial;
 #     * TRANSIENT_RATE_LIMIT (a Claude fault whose stderr names only 429/529/overloaded): back
 #       off MYCO_R1_SUPERVISE_RATE_BACKOFF_S (default 300 s), then rerun only that trial. A 429
 #       line on a trial that completed is not a fault (Claude Code retried): RECORDED;
-#     * AUTH / BILLING (and a classifier that fails, CLASSIFIER_FAILED): stop at once (exit 8);
+#     * AUTH / BILLING, UNREADABLE (fail closed: no route folder, or a traj.jsonl that is
+#       missing, empty, not JSON objects, or has a non-string claim response) and a classifier
+#       that fails (CLASSIFIER_FAILED): stop at once (exit 8);
 #       these do not clear by waiting. After the operator restarts, that trial goes on under the
 #       next run id (as after PRELAUNCH_REFUSED).
 #   Reruns of one trial are capped at MYCO_R1_SUPERVISE_MAX_RERUNS (default 3); the next one
@@ -67,7 +72,7 @@
 #
 # Exit: 0 every trial has a final cause; 2 usage, environment, plan or takeover refusal; 3 disk;
 # 4 output exists or the watchdog refused a fresh run id; 6 colima down; 7 rerun cap; 8 auth,
-# billing or a classifier failure; 9 pre-launch driver refusal; 11 another supervisor holds the lock; 143 on a signal.
+# billing, an unreadable trial (fail closed) or a classifier failure; 9 pre-launch driver refusal; 11 another supervisor holds the lock; 143 on a signal.
 set -u
 
 usage() {
@@ -176,7 +181,8 @@ TOTAL=$(grep -c . "$PLAN")
 state=STARTING
 last="-"
 # shellcheck disable=SC2016 # an awk program, expanded by awk
-FINAL_FILTER='$2 != "USAGE_LIMIT" && $2 != "POSSIBLE_USAGE_LIMIT" && $2 != "TRANSIENT_RATE_LIMIT" && $2 != "LOCK_HELD" && $2 != "DISK_REFUSED" && $2 != "PRELAUNCH_REFUSED"'
+# Causes after which the trial still needs a run id that ends in a final cause.
+FINAL_FILTER='$2 !~ /^(USAGE_LIMIT|POSSIBLE_USAGE_LIMIT|TRANSIENT_RATE_LIMIT|LOCK_HELD|DISK_REFUSED|PRELAUNCH_REFUSED|AUTH|BILLING|CLASSIFIER_FAILED|UNREADABLE|OUTPUT_EXISTS|LOST_NO_END)$/'
 done_count() { awk -F'\t' "$FINAL_FILTER {print \$3 \"\t\" \$4}" "$LEDGER" | sort -u | grep -c .; }
 progress() {
   local counts
@@ -217,7 +223,8 @@ recorded() { # whole run id, on the driver's RECORD.md line form
 wlog_of() { echo "$ROOT/drive-logs/$1.watchdog.log"; }
 end_line() { grep 'WATCHDOG.*END driver_exit=' "$(wlog_of "$1")" 2> /dev/null | tail -1; }
 refusal_code() { grep -o 'REFUSED: [A-Z_]*' "$(wlog_of "$1")" 2> /dev/null | tail -1 | cut -d' ' -f2; }
-watchdog_alive() { pgrep -f "r1-evidence-watchdog.sh .* $2 $3 $4 " > /dev/null 2>&1; } # run task arm prefix
+# A live watchdog or driver for this run (argv: ... TASK ARM PREFIX RESULTS_ROOT ...).
+trial_alive() { pgrep -f "r1-evidence-(watchdog|drive)\.sh .* $2 $3 $4 " > /dev/null 2>&1; } # run task arm prefix
 subscription_class() { "$TSX" "$CLASSIFY" "$ROOT/$1" 8>&- 2> /dev/null || echo CLASSIFIER_FAILED; }
 
 # Classify one run id from disk (no ledger entry yet). Prints a cause, or WAIT / FRESH.
@@ -228,7 +235,7 @@ classify() { # run_id task arm prefix
     sub=$(subscription_class "$run")
     case $sub in
       CLEAN) ;;
-      USAGE_LIMIT | POSSIBLE_USAGE_LIMIT | TRANSIENT_RATE_LIMIT | AUTH | BILLING)
+      USAGE_LIMIT | POSSIBLE_USAGE_LIMIT | TRANSIENT_RATE_LIMIT | AUTH | BILLING | UNREADABLE)
         echo "$sub"
         return
         ;;
@@ -259,20 +266,22 @@ classify() { # run_id task arm prefix
     return
   fi
   if [ -f "$(wlog_of "$run")" ]; then
-    if watchdog_alive "$run" "$2" "$3" "$4"; then echo WAIT; else echo LOST_NO_END; fi
+    if trial_alive "$run" "$2" "$3" "$4"; then echo WAIT; else echo LOST_NO_END; fi
     return
   fi
   echo FRESH
 }
 
 limit_reset_sleep() { # run_id: seconds to sleep until the reset
-  python3 -I - "$ROOT/$1/claude-code" "$LIMIT_SLEEP_S" << 'PY'
+  # The reset epoch from claude.stderr or an example's traj.jsonl (a clean-result quota).
+  python3 -I - "$ROOT/$1" "$LIMIT_SLEEP_S" << 'PY'
 import os, re, sys, time
 root, default = sys.argv[1], int(sys.argv[2])
 best = None
-for d, _, files in os.walk(root):
+for d, dirs, files in os.walk(root):
+    dirs[:] = [x for x in dirs if x not in ("myco-pycache", "myco-modules")]
     for f in files:
-        if f != "claude.stderr":
+        if f not in ("claude.stderr", "traj.jsonl"):
             continue
         try:
             text = open(os.path.join(d, f), errors="ignore").read()
@@ -366,7 +375,12 @@ while IFS=$'\t' read -r idx task letter arm; do
         disk_refusals=$((disk_refusals + 1))
         [ "$disk_refusals" -ge 3 ] && stop 3 STOPPED_DISK "three disk refusals in a row (last $run)"
         ;;
-      PRELAUNCH_REFUSED | AUTH | BILLING | CLASSIFIER_FAILED)
+      LOST_NO_END)
+        # No RECORD line, no END line, and neither its watchdog nor its driver lives: the run
+        # left nothing to count, so the trial goes on under the next run id (N4).
+        log "RELAUNCH $run: LOST_NO_END; relaunching ($task, $arm) under the next run id"
+        ;;
+      PRELAUNCH_REFUSED | AUTH | BILLING | CLASSIFIER_FAILED | UNREADABLE)
         # Stops when found; after the operator restarts, the trial goes on under the next run id.
         [ "$fresh" -eq 0 ] && { k=$((k + 1)); continue; }
         [ "$cause" = PRELAUNCH_REFUSED ] || stop 8 "STOPPED_$cause" "$run: $cause (does not clear by waiting; operator)"

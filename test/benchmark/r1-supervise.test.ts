@@ -19,7 +19,7 @@ import {
 import { tmpdir } from "node:os";
 import { delimiter, join, resolve } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { classifyTrial } from "../../scripts/r1-supervise-classify.ts";
+import { classifyTraj, classifyTrial } from "../../scripts/r1-supervise-classify.ts";
 
 const ROOT = resolve(import.meta.dirname, "../..");
 const SUPERVISE = join(ROOT, "scripts/r1-supervise.sh");
@@ -42,13 +42,20 @@ const RATE_429_STDERR = "API Error (429 rate_limit_error) - Retrying in 1 second
  * (DISK_FLOOR), exists3-once (RUN_DIR_EXISTS), stamp30-once (exit 30, no RECORD line),
  * limit-once (usage-limit text on stderr), turnerr-once / turnerr-always (the route's turn-error
  * records with an empty stderr), rate429-once (a 429 retry line on a trial that completed),
- * sleep (seconds the trial runs).
+ * cleanlimit-once / cleanlimit-epoch-once / cleanlimit-wait-once (a quota reported as a clean
+ * result: the claimless result text as the DONE step's `response` in traj.jsonl, as upstream
+ * lib_run_single writes it; the epoch variant is round 2's exact repro, `|<now+3600>`; the WAIT
+ * variant is the gate arm's replaced DONE), traj-missing-once / traj-empty-once /
+ * traj-malformed-once / traj-array-once (broken traj.jsonl), sleep (seconds the trial runs).
+ * Every other trial writes a traj.jsonl with a tool step and a DONE step whose response ends in
+ * the claim line, as a real trial does. The stub writes its pid to $STUB_DIR/wpid.
  */
 const STUB_WATCHDOG = `#!/bin/bash
 task=$5 arm=$6 prefix=$7 root=$8
 run=$prefix-$task
 log=$root/drive-logs/$run.watchdog.log
 [ -e "$log" ] && exit 3
+echo $$ > "$STUB_DIR/wpid"
 mkdir -p "$root/drive-logs"
 echo "x WATCHDOG DRIVER_START" >> "$log"
 echo "$run $arm $(date +%s)" >> "$STUB_DIR/calls"
@@ -67,6 +74,28 @@ printf '%s\\n' '${CLEAN_EPISODE.trim()}' > "$rd/episode.jsonl"
 if take limit-once; then printf '%s' '${LIMIT_STDERR}' > "$rd/claude.stderr"; fi
 if take turnerr-once || [ -f "$STUB_DIR/turnerr-always" ]; then printf '%s' '${TURN_ERROR_EPISODE}' > "$rd/episode.jsonl"; fi
 if take rate429-once; then printf '%s' '${RATE_429_STDERR}' > "$rd/claude.stderr"; fi
+td=$root/$run/pyautogui/screenshot/claude-code/libreoffice_calc/$task
+mkdir -p "$td"
+tool='{"step_num": 1, "action": {"action_type": "tool_use", "name": "computer"}, "response": "Opening the file.", "reward": 0, "done": false}'
+done_step() { printf '{"step_num": 2, "action": {"action_type": "%s", "raw_response": "%s"}, "response": "%s", "reward": 0, "done": true}' "$1" "$2" "$2"; }
+if take cleanlimit-epoch-once; then
+  msg="Claude AI usage limit reached|$(( $(date +%s) + 3600 ))"
+  printf '{"step_num": 1, "action": {"action_type": "DONE", "raw_response": "%s"}, "response": "%s", "reward": 0, "done": true}\\n' "$msg" "$msg" > "$td/traj.jsonl"
+elif take cleanlimit-once; then
+  printf '%s\\n%s\\n' "$tool" "$(done_step DONE 'Claude AI usage limit reached')" > "$td/traj.jsonl"
+elif take cleanlimit-wait-once; then
+  printf '%s\\n%s\\n' "$tool" "$(done_step WAIT 'Claude AI usage limit reached')" > "$td/traj.jsonl"
+elif take traj-missing-once; then
+  :
+elif take traj-empty-once; then
+  : > "$td/traj.jsonl"
+elif take traj-malformed-once; then
+  printf '%s\\n{"step_num": 2, "action": \\n' "$tool" > "$td/traj.jsonl"
+elif take traj-array-once; then
+  printf '%s\\n{"step_num": 2, "action": {"action_type": "DONE"}, "response": ["Claude AI usage limit reached"], "reward": 0, "done": true}\\n' "$tool" > "$td/traj.jsonl"
+else
+  printf '%s\\n%s\\n' "$tool" "$(done_step DONE 'Saved the sheet.\\nDONE')" > "$td/traj.jsonl"
+fi
 if take stamp30-once; then refuse IMAGE_DIGEST_NOT_REGISTERED 30; fi
 echo "- run $run, task $task, arm $arm: launch exit 0" >> "$root/RECORD.md"
 echo "x WATCHDOG END driver_exit=0 reason=DRIVER_EXIT elapsed=1s" >> "$log"
@@ -179,7 +208,9 @@ function recordedPairs(e: Env) {
   const harness = new Set(
     lines(join(e.results, "supervise/ledger.tsv"))
       .map((l) => l.split("\t"))
-      .filter((f) => /USAGE_LIMIT|RATE_LIMIT/.test(f[1] ?? ""))
+      .filter((f) =>
+        /USAGE_LIMIT|RATE_LIMIT|UNREADABLE|AUTH|BILLING|CLASSIFIER_FAILED/.test(f[1] ?? ""),
+      )
       .map((f) => f[0]),
   );
   return records(e)
@@ -218,7 +249,117 @@ describe("r1-supervise-classify.ts (the repo's own vocabulary, src/pilot/claude-
   });
 });
 
+describe("r1-supervise-classify.ts classifyTraj (claimless clean result in traj.jsonl)", () => {
+  const step = (type: string, response: unknown) =>
+    JSON.stringify({ step_num: 2, action: { action_type: type }, response, reward: 0, done: true });
+  const tool = JSON.stringify({ step_num: 1, action: { action_type: "tool_use" }, response: "ok" });
+  it("names the quota in a claimless DONE or WAIT response (classOfClaimlessCleanResult)", () => {
+    expect(
+      classifyTraj(`${tool}\n${step("DONE", "Claude AI usage limit reached|1765000000")}\n`),
+    ).toBe("USAGE_LIMIT");
+    expect(classifyTraj(`${step("WAIT", "You've hit your limit · resets 3am")}\n`)).toBe(
+      "USAGE_LIMIT",
+    );
+  });
+  it("never reclassifies a real claim, and reads only claim steps", () => {
+    expect(classifyTraj(`${step("DONE", "I hit the usage limit earlier.\nDONE")}\n`)).toBe("CLEAN");
+    expect(classifyTraj(`${step("WAIT", "Checked.\nNOT DONE")}\n`)).toBe("CLEAN");
+    expect(
+      classifyTraj(
+        `${JSON.stringify({ action: { action_type: "tool_use" }, response: "usage limit reached" })}\n`,
+      ),
+    ).toBe("CLEAN");
+  });
+  it("fails closed: empty, malformed, non-object or array-wrapped response is UNREADABLE", () => {
+    expect(classifyTraj("")).toBe("UNREADABLE");
+    expect(classifyTraj("\n\n")).toBe("UNREADABLE");
+    expect(classifyTraj(`${tool}\n{"step_num": 2, "action": \n`)).toBe("UNREADABLE");
+    expect(classifyTraj(`${tool}\n[1, 2]\n`)).toBe("UNREADABLE");
+    expect(classifyTraj(`${tool}\n"DONE"\n`)).toBe("UNREADABLE");
+    expect(classifyTraj(`${step("DONE", ["Claude AI usage limit reached"])}\n`)).toBe("UNREADABLE");
+    expect(classifyTraj(`${step("DONE", null)}\n`)).toBe("UNREADABLE");
+  });
+});
+
 describe("r1-supervise.sh", () => {
+  it(
+    "a quota reported as a clean result (round 2's exact traj.jsonl repro) pauses instead of RECORDED",
+    SLOW,
+    async () => {
+      const e = setup();
+      touch(e, "cleanlimit-epoch-once");
+      const s = start(e);
+      await until(() => supLog(e).includes("USAGE_LIMIT_PAUSE"));
+      expect(read(join(e.results, "supervise/ledger.tsv"))).toMatch(
+        /^mr1ta-t0\tUSAGE_LIMIT\tt0\tno-gate\t/m,
+      );
+      expect(progressLine(e)).toMatch(/state=PAUSED_USAGE_LIMIT until .* done 0\/12/);
+      // The reset epoch (now + 3600) sets the sleep: no further launch while it lasts.
+      expect(supLog(e)).toMatch(/USAGE_LIMIT_PAUSE mr1ta-t0: USAGE_LIMIT; sleeping 36[0-3]\ds/);
+      await new Promise((r) => setTimeout(r, 2000));
+      expect(calls(e)).toEqual(["mr1ta-t0 no-gate"]);
+      s.child.kill("SIGKILL");
+    },
+  );
+
+  it(
+    "a clean-result quota in a DONE or WAIT response reruns only that trial, then the run completes",
+    SLOW,
+    async () => {
+      for (const control of ["cleanlimit-once", "cleanlimit-wait-once"]) {
+        const e = setup();
+        touch(e, control);
+        expect(await start(e).exited).toBe(0);
+        expect(calls(e).slice(0, 2)).toEqual(["mr1ta-t0 no-gate", "mr1ta-r1-t0 no-gate"]);
+        expect(recordedPairs(e).sort()).toEqual(ALL_PAIRS);
+        expect(progressLine(e)).toMatch(/done 12\/12 .*USAGE_LIMIT=1/);
+      }
+    },
+  );
+
+  it(
+    "fails closed on a missing, empty, malformed or array-wrapped traj.jsonl (exit 8), then continues after a restart",
+    SLOW,
+    async () => {
+      for (const control of [
+        "traj-missing-once",
+        "traj-empty-once",
+        "traj-malformed-once",
+        "traj-array-once",
+      ]) {
+        const e = setup();
+        touch(e, control);
+        expect(await start(e).exited).toBe(8);
+        expect(calls(e)).toEqual(["mr1ta-t0 no-gate"]);
+        expect(progressLine(e)).toMatch(/state=STOPPED_UNREADABLE done 0\/12/);
+        expect(await start(e).exited).toBe(0);
+        expect(calls(e)[1]).toBe("mr1ta-r1-t0 no-gate");
+        expect(recordedPairs(e).sort()).toEqual(ALL_PAIRS);
+      }
+    },
+  );
+
+  it(
+    "relaunches a trial whose supervisor and watchdog both died with no RECORD or END (N4)",
+    SLOW,
+    async () => {
+      const e = setup();
+      touch(e, "sleep", "30");
+      const first = start(e);
+      await until(() => calls(e).length === 1);
+      process.kill(Number(read(join(e.stub, "wpid")).trim()), "SIGKILL");
+      first.child.kill("SIGKILL");
+      await first.exited;
+      touch(e, "sleep", "0");
+      expect(await start(e).exited).toBe(0);
+      expect(supLog(e)).toMatch(/RELAUNCH mr1ta-t0: LOST_NO_END/);
+      expect(calls(e).slice(0, 2)).toEqual(["mr1ta-t0 no-gate", "mr1ta-r1-t0 no-gate"]);
+      const recordIds = records(e).map((l) => l.split(" ")[2]);
+      expect(new Set(recordIds).size).toBe(12);
+      expect(recordedPairs(e).sort()).toEqual(ALL_PAIRS);
+    },
+  );
+
   it(
     "runs every trial once, task by task, with the arm order rotating (abc, bca, cab)",
     SLOW,
