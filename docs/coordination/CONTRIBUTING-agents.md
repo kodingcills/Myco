@@ -6,44 +6,16 @@
 
 Settings on `main`:
 
-- Pull request required before merging; **0 approving reviews** required (agents self-merge after an independent verifier PASS).
-- Required status checks (exact names, restored 2026-11-25, TIF-245): `check (macos-latest)`, `check (ubuntu-latest)`, `myco-agent tests (ubuntu-latest)`, `runtime guest agent tests (ubuntu-latest)`, `secret scan (gitleaks)`.
+- Pull request required before merging; **0 approving reviews** required. Only the coordinator merges (`CLAUDE.md` §9).
+- Required status checks: `scripts/ci-required-checks.json`.
 - Branch must be up to date with `main` before merging: merge `origin/main` into the branch (or `gh pr update-branch`), then push normally.
 - Force pushes and deletions of `main` blocked. **Agents never force push any Myco branch, PR branches included (TIF-262; lead rule 2026-11-25 15:15Z).**
 
 The historical exception ("coordinator may push docs/coordination state-log commits directly to main") is **revoked**. It was the mechanism behind merge-rule breaches #24/#25/#27/#28 (a `git push origin HEAD:main` from a worktree sitting on a feature branch carried code to main). The protection makes it impossible anyway; do not try.
 
-## Lightest flow for docs/coordination updates
+## Review and merge flow
 
-Docs-only changes (e.g. `docs/coordination/*-state.md` log entries) still go through a PR, but with the lightest possible path:
-
-```bash
-git switch -c docs/coord-$(date -u +%Y%m%d-%H%M) origin/main
-# edit docs/coordination/*.md
-git commit -am "docs(coordination): <what>"
-git push -u origin HEAD
-gh pr create --fill --base main
-gh pr merge --squash --auto   # merges itself once CI is green and branch is current
-```
-
-- No verifier needed for docs-only diffs, but the PR diff must contain **only** `docs/**` — if it touches anything else, the full code rules (verifier PASS + CI at the exact head) apply.
-- `--auto` lets GitHub merge when the required checks pass; if the branch falls behind, sync it without rewriting it: `gh pr update-branch <PR>`, or `git fetch origin && git merge origin/main && git push` (a normal push). **Never `--force` or `--force-with-lease`, on any branch (TIF-262).**
-- Never check out a feature branch in a worktree and then push `HEAD:main` — that path is now closed and was the source of past breaches.
-
-## Code changes (unchanged)
-
-1. PR from a feature branch.
-2. Merge ONLY when BOTH hold at the same head SHA: independent verifier PASS **and** all 4 CI checks green.
-3. Reviewers/verifiers state the head SHA they verified.
-
-## Model policy (standing, outer loop 2026-11-21)
-
-- **Verifiers, reviewers, and any judgment subagent: `cheaperinference/deepseek-v4.1-flash`.**
-- **Builders: `cheaperinference/glm-5.3`.**
-- **No new `cheaperinference/kimi-k3` threads** — too expensive. A kimi-k3 verifier already running may finish; nothing new starts on it.
-- The coordinator itself runs on kimi-k3 as the parent session; that is a platform fact, not a policy exception.
-
-Rationale: verification is the highest-frequency role (every PR needs one, most need a re-check after fixes), so it carries the largest cost exposure. deepseek-v4.1-flash has proven adequate for the mechanical checks that matter (diff scope, command-by-command verification against the repo, stub tests, running the gates) when the brief is specific about what to attack.
+`CLAUDE.md` §9 is the merge flow: Tier 0 docs PRs merge on green required checks, Tier 1 and 2 PRs also need a verifier PASS at the exact head, and the coordinator does every merge. Never check out a feature branch in a worktree and then push `HEAD:main`; that path is closed and was the source of past breaches.
 
 ## Sub-thread delegation (standing, outer loop 2026-11-21)
 
@@ -192,13 +164,13 @@ We were over-verifying. Classify each PR before merging and **state the tier in 
 | Tier | Scope | Requirement |
 |---|---|---|
 | **0** | Docs, prose, comments, state files. No executable code. | **Green CI. NO verifier.** Do not launch a verifier for a docs-only PR. |
-| **1** | Small, low-risk code: tests, tooling, viewer/UI-only, refactors with tests, <~100 lines, touching none of the tier-2 paths. | **One** verifier round. Nits become **follow-up TIF issues, never another round.** |
+| **1** | Small, low-risk code: tests, tooling, viewer/UI-only, refactors with tests, <~100 lines, touching none of the tier-2 paths. | **One** verifier round. Nits become **follow-up issues, never another round.** |
 | **2** | Scoring/verdicts, trial cleanup/recovery, VM/guest control, locks, spend caps, secrets, schemas, M1 evidence numbers. | Verifier PASS **at the exact head** + green CI. **Max 3 rounds.** |
 
 **There is no "one more round" past 3.** If a PR is still finding **real bugs** after round 3, **SPLIT it**:
 
 - Ship, or narrow the PR to, the parts that passed.
-- Put the remaining fixes in a **new, smaller PR** with its **own TIF issue** and a **fresh round 1**.
+- Put the remaining fixes in a **new, smaller PR** with its **own follow-up issue** and a **fresh round 1**.
 
 That applies even when the failing round is the last authorized one.
 
@@ -227,6 +199,8 @@ A second Windows VM is **not** approved until M1 lands; do not create one. Measu
 Any run longer than a few minutes is launched **detached** — `nohup … & disown`, logging to a file, writing a pid file — with a **watchdog** that auto-resumes or reports. It is never tied to an agent turn: a run that dies when a turn ends produces a partial artifact nobody can distinguish from a failure.
 
 **`setsid` does not exist on macOS.** Use `nohup` + `disown`, and redirect the child's stdout/stderr to a file: a detached process that inherits the caller's pipe keeps that pipe open, so the invoking shell (or agent cell) blocks until the run ends — which defeats the purpose. Verified the hard way; see `docs/coordination/m1-016-brief.md` for the working form.
+
+`nohup` does not shield a run from a hangup sent to its whole process group; only a new session does (`scripts/r1-evidence-drive.sh:66-67`). R1 evidence drivers therefore start through `scripts/r1-evidence-watchdog.sh`, which calls python3's `os.setsid` (`scripts/r1-evidence-watchdog.sh:24-28`).
 
 A **pid alone is not a completion signal.** macOS reuses pids, so a recycled pid reads as "still running" forever. Wait on a marker the run writes as its last act, or on both.
 
@@ -284,7 +258,7 @@ hypothesis. Then **escalate or split**. Do not keep looping.
 
 ### 5. No drift
 
-An unrelated bug found along the way gets a **follow-up TIF issue**, and you return
+An unrelated bug found along the way gets a **follow-up issue** (`CLAUDE.md` §8), and you return
 to the goal. Fixing it now is how a one-line fix becomes an unreviewable PR.
 
 ### 6. Ask at every checkpoint
