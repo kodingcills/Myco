@@ -8,7 +8,6 @@ import {
   existsSync,
   linkSync,
   mkdirSync,
-  mkdtempSync,
   readFileSync,
   realpathSync,
   renameSync,
@@ -35,6 +34,7 @@ import {
 } from "../../src/archive/drive-archive.ts";
 import { parseUtmctlList } from "../../src/archive/macos-probe.ts";
 import { acquireVmLock } from "../../src/integration/vm-lock.ts";
+import { trackedMkdtempSync } from "../helpers/tmp.ts";
 
 // A fake Drive account name, built at run time so no account-like literal sits in the source.
 const ACCOUNT = ["qzq", "owner", "x7"].join("");
@@ -52,7 +52,7 @@ interface Fixture {
 }
 
 function fixture(): Fixture {
-  const home = realpathSync(mkdtempSync(join(tmpdir(), "myco-archive-")));
+  const home = realpathSync(trackedMkdtempSync(join(tmpdir(), "myco-archive-")));
   const myDrive = join(home, "Library", "CloudStorage", `GoogleDrive-${ACCOUNT}`, "My Drive");
   mkdirSync(myDrive, { recursive: true });
   const archive = join(myDrive, "Myco Archive");
