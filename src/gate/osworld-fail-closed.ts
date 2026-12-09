@@ -24,9 +24,12 @@
  *    slide's background, a shape's position or size, a paragraph's alignment or bullet, a run's
  *    size, bold, underline, latin or East Asian font, or colour.
  *
- * Not differences (the ruling): a value inherited on one side and set on the other; a layout's
- * name; what a LibreOffice save writes on its own (an inherited property made explicit, positions
- * moved by its 1/100 mm storage unit: one tolerance, BOX_TOLERANCE_EMU, 720 EMU). The Writer
+ * Not differences (the ruling, and round 1 B1 on #1256): a value inherited on one side and set
+ * on the other; a theme colour or theme font reference on one side and a literal on the other; a
+ * layout's name; what a LibreOffice save writes on its own: an inherited property made explicit,
+ * positions moved by its 1/100 mm storage unit (one tolerance, BOX_TOLERANCE_EMU, 720 EMU), the
+ * height of a text shape or table frame (re-measured autofit, the rows' sum), and the alignment
+ * or bullet of a paragraph with no visible text (`a:buNone` written on an empty paragraph). The Writer
  * reader resolves formatting through styles and defaults, so it cannot tell an explicit value
  * from an inherited one; Writer documents get COLOR_CLASS only. Resolving inheritance (layout,
  * master, style chain) is a follow-up reader; the v7-pinned readers stay as they are.
@@ -251,8 +254,26 @@ function deckFrees(checks: readonly Check[], saved: PptxDocument, n: number): De
   return frees;
 }
 
-/** Both sides set it explicitly, and the values differ. Inherited on either side is not compared. */
-const bothSetDiffer = (a: unknown, b: unknown) => a !== undefined && b !== undefined && a !== b;
+/**
+ * A value the file sets as a literal of its own. Not one: undefined (inherited from the layout or
+ * master), `scheme` (the reader's mark for a theme or other non-RGB colour, `a:schemeClr`), and a
+ * theme font reference (`+mj-lt`, `+mn-ea`...). A save may write any of those as the literal it
+ * resolves to, so a reference on one side and a literal on the other is not compared.
+ */
+export const isLiteral = (v: unknown): boolean =>
+  v !== undefined && v !== "scheme" && !(typeof v === "string" && v.startsWith("+"));
+
+/** Both sides set it as a literal, and the literals differ (the 22:4xZ ruling). */
+const bothSetDiffer = (a: unknown, b: unknown) => isLiteral(a) && isLiteral(b) && a !== b;
+
+/**
+ * Box edges compared on a shape of this kind. A text shape's height follows its text (an autofit
+ * box is re-measured when LibreOffice saves) and a table frame's height is its rows' sum (the save
+ * rewrites it), so for those kinds the height is not a value the file states on its own: their
+ * position and width are compared, not their height. Pictures, media and other shapes keep all four.
+ */
+export const boxEdges = (kind: PptxShape["kind"]): readonly ("x" | "y" | "cx" | "cy")[] =>
+  kind === "text" || kind === "table" ? ["x", "y", "cx"] : ["x", "y", "cx", "cy"];
 
 /** A paragraph's characters, each with the run it came from. */
 const chars = (p: PptxParagraph) => p.runs.flatMap((r) => [...r.text].map(() => r));
@@ -261,7 +282,7 @@ const chars = (p: PptxParagraph) => p.runs.flatMap((r) => [...r.text].map(() => 
 function shapeFindings(a: PptxShape, b: PptxShape, free: ReadonlySet<ShapeAttr>): Finding[] {
   const out: string[] = [];
   if (!free.has("box") && a.box && b.box)
-    for (const k of ["x", "y", "cx", "cy"] as const)
+    for (const k of boxEdges(b.kind))
       if (Math.abs(a.box[k] - b.box[k]) > BOX_TOLERANCE_EMU) {
         out.push("a shape's position or size differs from the sealed seed");
         break;
@@ -275,9 +296,12 @@ function shapeFindings(a: PptxShape, b: PptxShape, free: ReadonlySet<ShapeAttr>)
   if (sameText) {
     a.paragraphs.forEach((p, i) => {
       const q = b.paragraphs[i] as PptxParagraph;
-      if (!free.has("align") && bothSetDiffer(p.align, q.align))
+      // A paragraph with no visible text shows neither its alignment nor its bullet, and a save
+      // writes its own setting there (`a:buNone` on an empty paragraph): not compared.
+      const visible = p.text.trim() !== "";
+      if (visible && !free.has("align") && bothSetDiffer(p.align, q.align))
         out.push("a paragraph's alignment differs from the sealed seed");
-      if (!free.has("bullet") && bothSetDiffer(p.bullet, q.bullet))
+      if (visible && !free.has("bullet") && bothSetDiffer(p.bullet, q.bullet))
         out.push("a paragraph's bullet differs from the sealed seed");
       const ca = chars(p);
       const cb = chars(q);
@@ -393,8 +417,8 @@ export function pptxAudit(
 // The decision
 // ---------------------------------------------------------------------------
 
-const PPTX_SCOPE =
-  "outside the checks, compared with the sealed seed: shape count and z-order (empty shapes and placeholders included), and the slide size, slide backgrounds, shape geometry, paragraph alignment and bullets, and run size, bold, underline, fonts and colour where both files set them; not compared: values either file inherits, layouts, transitions, italic, strikethrough, table-cell formatting and anything else the pptx reader does not read";
+const pptxScope = (geometryFreed: boolean) =>
+  `outside the checks, compared with the sealed seed: shape count and z-order (empty shapes and placeholders included), and the slide size, slide backgrounds, ${geometryFreed ? "" : "shape position and width (and height for pictures and other non-text shapes), "}paragraph alignment and bullets on paragraphs with text, and run size, bold, underline, fonts and colour where both files set them as literals; not compared: ${geometryFreed ? "shape geometry (the slide-size check rescales it), " : "text shape and table frame heights, "}values either file inherits or takes from the theme, layouts, transitions, italic, strikethrough, table-cell formatting and anything else the pptx reader does not read`;
 const DOCX_SCOPE =
   "formatting outside the checks is not compared with the sealed seed (the docx reader resolves styles, so it cannot tell a set value from an inherited one)";
 
@@ -413,7 +437,7 @@ export function failClosed(
     // Version 2 read both files with the same reader before answering verified; a throw here is
     // an oracle error, which the gate answers uncertain.
     findings.push(...pptxAudit(readPptxDocument(seal.bytes), readPptxDocument(bytes), checks));
-    scope = PPTX_SCOPE;
+    scope = pptxScope(checks.some((c) => c.check === "pptx.slideSize"));
   } else if (spec.reader === "docx" && seal !== undefined) {
     scope = DOCX_SCOPE;
   }

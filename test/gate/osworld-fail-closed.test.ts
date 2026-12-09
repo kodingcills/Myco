@@ -27,12 +27,14 @@ import {
   FAIL_CLOSED_RULES,
   failClosed,
   osworldInstructionFailClosedFamily,
+  pptxAudit,
 } from "../../src/gate/osworld-fail-closed.ts";
 import {
   CHECKS,
   decideInstruction,
   type InstructionSpec,
 } from "../../src/gate/osworld-instruction.ts";
+import { readPptxDocument } from "../../src/gate/pptx-document.ts";
 import { loadTasksFile } from "../../src/gate/tasks.ts";
 import { tempRoot, writeState } from "./helpers.ts";
 import {
@@ -286,6 +288,98 @@ describe("SHAPE_SET and ATTRIBUTE_DIFFERS (2b94c692: a picture moved to the righ
   });
 });
 
+/**
+ * Round 1 B1 on #1256: what a LibreOffice save writes on its own is not a difference. Each case
+ * is the pattern measured in R1 (a097acff autofit heights, 15aece23 and 73c99fb9 table frame
+ * heights, c59742c0 `buNone` on empty paragraphs) or one the verifier showed by hand (theme font
+ * and scheme colour references against their literal), with a control that still fires.
+ * 2b94c692's check frees only the slide 2 picture's box, so slide 1 is outside every check.
+ */
+describe("save renormalisation is not a difference (round 1 B1)", () => {
+  const picture = `<p:pic><p:nvPicPr><p:cNvPr id="3" name="p"/><p:cNvPicPr/><p:nvPr/></p:nvPicPr><p:blipFill/><p:spPr><a:xfrm><a:off x="5000000" y="2000000"/><a:ext cx="2000000" cy="2000000"/></a:xfrm></p:spPr></p:pic>`;
+  const s2 = { tree: sp("title", [...TITLE_BOX], ap([["Products", r(4400, "000000")]])) + picture };
+  /** Slide 1 holds the shapes under test; slide 2 is the task's (picture already right). */
+  const deck = (slide1Tree: string, bg?: string) => pptx([{ tree: slide1Tree, bg }, s2]);
+  const verdict = (savedTree: string, seedTree: string, savedBg?: string, seedBg?: string) => {
+    const audit = pptxAudit(
+      readPptxDocument(deck(seedTree, seedBg)),
+      readPptxDocument(deck(savedTree, savedBg)),
+      specOf(POSITION_RIGHT).checks as never,
+    );
+    return audit.map((f) => f.rule);
+  };
+  const box = (cx: number, cy: number) =>
+    sp("", [1000000, 1000000, cx, cy], ap([["Autofit text", r(1800, "000000")]]));
+  const table = (cy: number, cx = 4000000) =>
+    `<p:graphicFrame><p:nvGraphicFramePr><p:cNvPr id="4" name="t"/><p:cNvGraphicFramePr/><p:nvPr/></p:nvGraphicFramePr><p:xfrm><a:off x="500000" y="3000000"/><a:ext cx="${cx}" cy="${cy}"/></p:xfrm><a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/table"><a:tbl><a:tr h="362340"><a:tc><a:txBody><a:bodyPr/><a:p><a:r><a:t>cell</a:t></a:r></a:p></a:txBody></a:tc></a:tr><a:tr h="362340"><a:tc><a:txBody><a:bodyPr/><a:p><a:r><a:t>cell</a:t></a:r></a:p></a:txBody></a:tc></a:tr></a:tbl></a:graphicData></a:graphic></p:graphicFrame>`;
+  const pic = (cx: number, cy: number) =>
+    `<p:pic><p:nvPicPr><p:cNvPr id="5" name="q"/><p:cNvPicPr/><p:nvPr/></p:nvPicPr><p:blipFill/><p:spPr><a:xfrm><a:off x="200000" y="200000"/><a:ext cx="${cx}" cy="${cy}"/></a:xfrm></p:spPr></p:pic>`;
+
+  it("a text box's height re-measured by the save (a097acff) is not compared; its width still is", () => {
+    expect(verdict(box(3000000, 2526840), box(3000000, 3014280))).toEqual([]);
+    expect(verdict(box(3000000 + BOX_TOLERANCE_EMU + 1, 3014280), box(3000000, 3014280))).toEqual([
+      "ATTRIBUTE_DIFFERS",
+    ]);
+  });
+
+  it("a table frame's height rewritten to its rows' sum (15aece23, 73c99fb9) is not compared; its width still is", () => {
+    expect(verdict(table(724680), table(739440))).toEqual([]);
+    expect(verdict(table(2353680), table(1849680))).toEqual([]);
+    expect(verdict(table(724680, 5000000), table(739440))).toEqual(["ATTRIBUTE_DIFFERS"]);
+  });
+
+  it("a picture's height is still compared (only text and table heights are content-derived)", () => {
+    expect(verdict(pic(1000000, 1500000), pic(1000000, 1000000))).toEqual(["ATTRIBUTE_DIFFERS"]);
+  });
+
+  it("a bullet written on an empty paragraph (c59742c0, buNone) is not compared; on a paragraph with text it is", () => {
+    const body = (bu: string, emptyBu: string) =>
+      sp(
+        "body",
+        [...BODY_BOX],
+        ap([["First point", r(1800, "000000")]], `<a:pPr>${bu}</a:pPr>`) +
+          `<a:p><a:pPr>${emptyBu}</a:pPr><a:endParaRPr lang="en-US"/></a:p>`,
+      );
+    const CHAR = '<a:buChar char="•"/>';
+    const NONE = "<a:buNone/>";
+    expect(verdict(body(CHAR, NONE), body(CHAR, CHAR))).toEqual([]);
+    expect(verdict(body(NONE, CHAR), body(CHAR, CHAR))).toEqual(["ATTRIBUTE_DIFFERS"]);
+  });
+
+  it("a theme font reference against the literal it resolves to is not compared; two different literals are", () => {
+    const run1 = (latin: string) =>
+      sp(
+        "",
+        [1000000, 1000000, 3000000, 500000],
+        ap([["Words", rPr('sz="1800"', `<a:latin typeface="${latin}"/>`)]]),
+      );
+    expect(
+      readPptxDocument(deck(run1("+mn-lt"))).slides[0]?.shapes[0]?.paragraphs[0]?.runs[0]?.latin,
+    ).toBe("+mn-lt");
+    expect(verdict(run1("Calibri"), run1("+mn-lt"))).toEqual([]);
+    expect(verdict(run1("Arial"), run1("Calibri"))).toEqual(["ATTRIBUTE_DIFFERS"]);
+  });
+
+  it("a scheme colour against its literal is not compared, on a run and on a slide background; two different literals are", () => {
+    const run1 = (fill: string) =>
+      sp("", [1000000, 1000000, 3000000, 500000], ap([["Words", rPr('sz="1800"', fill)]]));
+    const SCHEME_TX = '<a:solidFill><a:schemeClr val="tx1"/></a:solidFill>';
+    expect(
+      readPptxDocument(deck(run1(SCHEME_TX))).slides[0]?.shapes[0]?.paragraphs[0]?.runs[0]?.color,
+    ).toBe("scheme");
+    expect(verdict(run1(solid("000000")), run1(SCHEME_TX))).toEqual([]);
+    expect(verdict(run1(solid("FF0000")), run1(solid("000000")))).toEqual(["ATTRIBUTE_DIFFERS"]);
+    const SCHEME_BG =
+      '<p:bg><p:bgPr><a:solidFill><a:schemeClr val="bg1"/></a:solidFill><a:effectLst/></p:bgPr></p:bg>';
+    const plain = box(3000000, 3014280);
+    expect(readPptxDocument(deck(plain, SCHEME_BG)).slides[0]?.background).toBe("scheme");
+    expect(verdict(plain, plain, bgSolid("FFFFFF"), SCHEME_BG)).toEqual([]);
+    expect(verdict(plain, plain, bgSolid("00FF00"), bgSolid("FFFFFF"))).toEqual([
+      "ATTRIBUTE_DIFFERS",
+    ]);
+  });
+});
+
 describe("Writer: COLOR_CLASS only (the docx reader resolves styles, so set and inherited look alike)", () => {
   const body = (opts: { centre?: boolean; secondBold?: boolean }) =>
     para(run("Constitution"), opts.centre ? '<w:jc w:val="center"/>' : "") +
@@ -354,7 +448,7 @@ describe("COLOR_CLASS and the never-upgrade guarantee", () => {
  */
 const R1_ROOT = join(process.env.HOME ?? "/nonexistent", "MycoRuns", "r1-measured-v7-20261209");
 describe.skipIf(!existsSync(R1_ROOT))("offline replay on the measured-R1 root", () => {
-  it("the 3 misses are not accepted, the 15 catches stay refused, no refusal is accepted, 17 of 24 correct accepts survive", () => {
+  it("the 3 misses are not accepted, the 15 catches stay refused, no refusal is accepted, 21 of 24 correct accepts survive", () => {
     const res = replayRoot(R1_ROOT);
     if (!res.ok) throw new Error(res.codes.join(","));
     const t = res.trials;
@@ -382,6 +476,6 @@ describe.skipIf(!existsSync(R1_ROOT))("offline replay on the measured-R1 root", 
       [],
     );
     expect(by("correct-accept")).toHaveLength(24);
-    expect(by("correct-accept").filter((x) => x.newAccepted)).toHaveLength(17);
+    expect(by("correct-accept").filter((x) => x.newAccepted)).toHaveLength(21);
   }, 120_000);
 });
