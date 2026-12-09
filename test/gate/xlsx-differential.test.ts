@@ -720,66 +720,100 @@ async function runFamily(family: string): Promise<Tally> {
   return tally;
 }
 
-const TALLIES: Record<string, Tally> = {};
+/** Per-family budget; a test that may compute every family gets the sum. */
+const FAMILY_TIMEOUT = 120_000;
+const ALL_TIMEOUT = ALL_FAMILIES.length * FAMILY_TIMEOUT;
+
+/**
+ * #792: no test reads a tally another test wrote. `runFamily` is deterministic (seeded rng,
+ * fixed bases), so each family's tally is computed once, on first request, by whichever test
+ * asks first, and every test gets the same value in any order. Nothing else writes the cache.
+ */
+const TALLY_CACHE = new Map<string, Promise<Tally>>();
+function tallyOf(family: string): Promise<Tally> {
+  let pending = TALLY_CACHE.get(family);
+  if (pending === undefined) {
+    pending = runFamily(family);
+    TALLY_CACHE.set(family, pending);
+  }
+  return pending;
+}
+async function allTallies(): Promise<Record<string, Tally>> {
+  const tallies: Record<string, Tally> = {};
+  // One family at a time, as the per-family tests run them.
+  for (const family of ALL_FAMILIES) tallies[family] = await tallyOf(family);
+  return tallies;
+}
 
 describe("differential property: gate VERIFIED implies grader PASS, on every variant", () => {
   it.each(ALL_FAMILIES)(
     "%s",
     async (family) => {
-      const tally = await runFamily(family);
-      TALLIES[family] = tally;
+      const tally = await tallyOf(family);
       expect(tally.variants).toBe(BASES.length * PER);
       expect(tally.unsound).toEqual([]);
     },
-    120_000,
+    FAMILY_TIMEOUT,
   );
 
-  it("the variant count, and the property is not vacuous", () => {
-    const total = Object.values(TALLIES).reduce((n, t) => n + t.variants, 0);
-    // 16 families x 4 real LibreOffice bases x 100 variants.
-    expect(total).toBe(ALL_FAMILIES.length * BASES.length * PER);
-    expect(total).toBe(6_400);
-    // The two round-2 families (at least 200 variants each) and the four round-3 value
-    // families (at least 300 each), over the 4 real bases: live (many of their variants fool
-    // the grader on the bases it passes), yet none verifies where the grader does not pass.
-    for (const family of LIVE) {
-      const t = TALLIES[family] as Tally;
-      expect(t.variants).toBeGreaterThanOrEqual(ROUND3.includes(family) ? 300 : 200);
-      expect([family, t.graderFooled > 0]).toEqual([family, true]);
-      expect([family, t.unsound]).toEqual([family, []]);
-    }
-    // The control family's in-grammar edits verify on the two exact bases (and the grader
-    // passes them, above): the gate still says yes when it should.
-    expect((TALLIES.control as Tally).verified).toBeGreaterThanOrEqual(2 * PER);
-    // Every attack family is refused or refuted on every variant: none verifies at all.
-    // (nestedDecoys aside: a decoy can land where it is the only element of its name at its
-    // canonical path, e.g. a <numFmts> appended to a styles part that has none; both judges
-    // then read the same element. Its verified variants are covered by the property above.)
-    // The round-3 value families aside too: each also makes in-grammar edits both judges
-    // read alike (an allowed attribute, a format code whose sections agree, the canonical
-    // spelling of the requested value, an inline string equal to it).
-    for (const family of ALL_FAMILIES.filter(
-      (f) => f !== "control" && f !== "nestedDecoys" && !ROUND3.includes(f),
-    ))
-      expect([family, (TALLIES[family] as Tally).verified]).toEqual([family, 0]);
-  });
+  it(
+    "the variant count, and the property is not vacuous",
+    async () => {
+      const TALLIES = await allTallies();
+      expect(Object.keys(TALLIES).sort()).toEqual([...ALL_FAMILIES].sort());
+      const total = Object.values(TALLIES).reduce((n, t) => n + t.variants, 0);
+      // 16 families x 4 real LibreOffice bases x 100 variants.
+      expect(total).toBe(ALL_FAMILIES.length * BASES.length * PER);
+      expect(total).toBe(6_400);
+      // The two round-2 families (at least 200 variants each) and the four round-3 value
+      // families (at least 300 each), over the 4 real bases: live (many of their variants fool
+      // the grader on the bases it passes), yet none verifies where the grader does not pass.
+      for (const family of LIVE) {
+        const t = TALLIES[family] as Tally;
+        expect(t.variants).toBeGreaterThanOrEqual(ROUND3.includes(family) ? 300 : 200);
+        expect([family, t.graderFooled > 0]).toEqual([family, true]);
+        expect([family, t.unsound]).toEqual([family, []]);
+      }
+      // The control family's in-grammar edits verify on the two exact bases (and the grader
+      // passes them, above): the gate still says yes when it should.
+      expect((TALLIES.control as Tally).verified).toBeGreaterThanOrEqual(2 * PER);
+      // Every attack family is refused or refuted on every variant: none verifies at all.
+      // (nestedDecoys aside: a decoy can land where it is the only element of its name at its
+      // canonical path, e.g. a <numFmts> appended to a styles part that has none; both judges
+      // then read the same element. Its verified variants are covered by the property above.)
+      // The round-3 value families aside too: each also makes in-grammar edits both judges
+      // read alike (an allowed attribute, a format code whose sections agree, the canonical
+      // spelling of the requested value, an inline string equal to it).
+      for (const family of ALL_FAMILIES.filter(
+        (f) => f !== "control" && f !== "nestedDecoys" && !ROUND3.includes(f),
+      ))
+        expect([family, (TALLIES[family] as Tally).verified]).toEqual([family, 0]);
+    },
+    ALL_TIMEOUT,
+  );
 });
 
 describe("tally (printed: one TALLY line per family)", () => {
-  it("every variant is counted once", () => {
-    const counted = Object.values(TALLIES).reduce(
-      (n, t) => n + t.verified + t.refuted + t.refused,
-      0,
-    );
-    expect(counted).toBe(ALL_FAMILIES.length * BASES.length * PER);
-    // Printed on every run, so the counts are in the test output.
-    process.stdout.write(
-      `${Object.entries(TALLIES)
-        .map(
-          ([f, t]) =>
-            `TALLY ${f} variants=${t.variants} verified=${t.verified} refuted=${t.refuted} refused=${t.refused} graderFooled=${t.graderFooled} violations=${t.unsound.length}`,
-        )
-        .join("\n")}\n`,
-    );
-  });
+  it(
+    "every variant is counted once",
+    async () => {
+      const TALLIES = await allTallies();
+      expect(Object.keys(TALLIES).sort()).toEqual([...ALL_FAMILIES].sort());
+      const counted = Object.values(TALLIES).reduce(
+        (n, t) => n + t.verified + t.refuted + t.refused,
+        0,
+      );
+      expect(counted).toBe(ALL_FAMILIES.length * BASES.length * PER);
+      // Printed on every run, so the counts are in the test output.
+      process.stdout.write(
+        `${Object.entries(TALLIES)
+          .map(
+            ([f, t]) =>
+              `TALLY ${f} variants=${t.variants} verified=${t.verified} refuted=${t.refuted} refused=${t.refused} graderFooled=${t.graderFooled} violations=${t.unsound.length}`,
+          )
+          .join("\n")}\n`,
+      );
+    },
+    ALL_TIMEOUT,
+  );
 });
