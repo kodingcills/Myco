@@ -55,7 +55,12 @@ import {
   ROUTE_RECORD_DIR,
   STAMP_FILE,
 } from "../../src/benchmark/upstream/plumbing.ts";
-import { analyzePublicR1, R1_BUDGET_CAP, R1_MODEL } from "../../src/benchmark/upstream/prereg.ts";
+import {
+  analyzePublicR1,
+  R1_BUDGET_CAP,
+  R1_MODEL,
+  r1RegisteredRunnerImageDigest,
+} from "../../src/benchmark/upstream/prereg.ts";
 import {
   DESKTOP_LEDGER_FILE,
   DONE_HOOK,
@@ -694,6 +699,34 @@ describe("the plumbing check shows (a), (b) and (c) from recorded fields only (#
     expect(noStamp.properties.find((p) => p.id === "evaluator-scored")?.codes).toEqual([
       "STAMP_MISSING",
     ]);
+  });
+
+  it("#1198 round 3 (N9): the grader's runner check runs in production: (c) refuses a null-digest runner stamp and a runner digest that is not v7's registered one", () => {
+    const runner = (digest: unknown, container: unknown) => (s: Record<string, unknown>) => {
+      s.runnerImageDigest = digest;
+      s.runnerHost = { ...(s.runnerHost as Record<string, unknown>), container };
+    };
+    // A host launch (null, not in a container) passes.
+    expect(prop(runDir(), "evaluator-scored")).toEqual([]);
+    // A trial in the runner image that recorded no digest (the B3 shape) is refused.
+    expect(prop(runDir({ stamp: runner(null, true) }), "evaluator-scored")).toEqual([
+      "RUN_STAMP_RUNNER_IMAGE_NOT_REGISTERED",
+    ]);
+    // A runner digest is held to the current pre-registration's runnerImageDigest: while v7
+    // holds the placeholder, every runner trial is refused; once filled, any other digest is.
+    const registered = r1RegisteredRunnerImageDigest();
+    const other =
+      registered === `sha256:${"9".repeat(64)}`
+        ? `sha256:${"8".repeat(64)}`
+        : `sha256:${"9".repeat(64)}`;
+    expect(prop(runDir({ stamp: runner(other, true) }), "evaluator-scored")).toEqual([
+      "RUN_STAMP_RUNNER_IMAGE_NOT_REGISTERED",
+    ]);
+    // Contradictions and malformed shapes refuse too.
+    for (const edit of [runner(other, false), runner(null, "false"), runner([other], true)])
+      expect(prop(runDir({ stamp: edit }), "evaluator-scored")).toEqual([
+        "RUN_STAMP_RUNNER_IMAGE_NOT_REGISTERED",
+      ]);
   });
 
   it("#1091: (c) reads the R1 launcher's run stamp through the R1 grader, so the stamp stays bound to its run, task, result path and desktop ledger", () => {
