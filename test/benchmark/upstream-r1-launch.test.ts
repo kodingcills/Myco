@@ -16,6 +16,7 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   rmSync,
   symlinkSync,
@@ -272,9 +273,14 @@ describe("#1187: the run stamp records where the runner ran (OS, kernel, user-na
     const osw = fakeCheckout();
     const results = tmp("r1-launch-host-");
     const up = fakeUpstream("1.0\n", [REGISTERED]);
-    const out = launchR1Trial(launchOpts(osw, results, { runnerHost: () => LINUX_HOST }), up.run, {
-      PATH: "/usr/bin",
-    });
+    const out = launchR1Trial(
+      launchOpts(osw, results, {
+        runnerHost: () => LINUX_HOST,
+        runnerImageDigest: `sha256:${"7".repeat(64)}`,
+      }),
+      up.run,
+      { PATH: "/usr/bin" },
+    );
     expect(out.stamp.runnerHost).toEqual(LINUX_HOST);
     expect(out.stamp.sha256).toBe(runStampSha256(out.stamp));
     const onDisk = JSON.parse(readFileSync(join(out.runDir, RUN_STAMP_FILE), "utf8")) as RunStamp;
@@ -289,6 +295,75 @@ describe("#1187: the run stamp records where the runner ran (OS, kernel, user-na
     const g = gradeR1Run(out.runDir, expectFor({ runId: out.runId, taskId: "task-1" }));
     expect(g.status).toBe("ungradable");
     expect(g.codes).toContain("RUN_STAMP_DIGEST_MISMATCH");
+  });
+
+  it("#1198 round 2: writes the resolved runner image digest into the stamp (null without one) and refuses any other shape", () => {
+    const osw = fakeCheckout();
+    const digest = `sha256:${"7".repeat(64)}`;
+    const up = fakeUpstream("1.0\n", [REGISTERED]);
+    const host = launchR1Trial(launchOpts(osw, tmp("r1-launch-runner-null-")), up.run, {
+      PATH: "/usr/bin",
+    });
+    expect(host.stamp.runnerImageDigest).toBeNull();
+    expect(Object.hasOwn(host.stamp, "runnerImageDigest")).toBe(true);
+    const inRunner = launchR1Trial(
+      launchOpts(osw, tmp("r1-launch-runner-digest-"), { runnerImageDigest: digest }),
+      fakeUpstream("1.0\n", [REGISTERED]).run,
+      { PATH: "/usr/bin" },
+    );
+    expect(inRunner.stamp.runnerImageDigest).toBe(digest);
+    expect(inRunner.stamp.sha256).toBe(runStampSha256(inRunner.stamp));
+    const onDisk = JSON.parse(
+      readFileSync(join(inRunner.runDir, RUN_STAMP_FILE), "utf8"),
+    ) as RunStamp;
+    expect(onDisk.runnerImageDigest).toBe(digest);
+    for (const bad of [
+      `127.0.0.1:55097/myco-r1-runner@${digest}`,
+      `sha256:${"A".repeat(64)}`,
+      "PENDING_REBUILD_FROM_MAIN",
+      "",
+    ]) {
+      const results = tmp("r1-launch-runner-bad-");
+      const bup = fakeUpstream("1.0\n", [REGISTERED]);
+      expect(
+        () => launchR1Trial(launchOpts(osw, results, { runnerImageDigest: bad }), bup.run, {}),
+        bad,
+      ).toThrow(new LaunchError("RUNNER_IMAGE_DIGEST_INVALID"));
+      expect(bup.seen, bad).toHaveLength(0);
+    }
+  });
+
+  it("#1198 round 3 (B3): a launch in a container without --runner-image-digest is refused before anything starts, so a runner trial never records null", () => {
+    const osw = fakeCheckout();
+    const inContainer = { ...LINUX_HOST, container: true };
+    for (const runnerImageDigest of [undefined, null]) {
+      const results = tmp("r1-launch-container-null-");
+      const up = fakeUpstream("1.0\n", [REGISTERED]);
+      expect(
+        () =>
+          launchR1Trial(
+            launchOpts(osw, results, {
+              runnerHost: () => inContainer,
+              ...(runnerImageDigest === undefined ? {} : { runnerImageDigest }),
+            }),
+            up.run,
+            {},
+          ),
+        String(runnerImageDigest),
+      ).toThrow(new LaunchError("RUNNER_IMAGE_DIGEST_REQUIRED"));
+      expect(up.seen).toHaveLength(0);
+      expect(readdirSync(results)).toEqual([]);
+    }
+    // On the host (no container) a launch without one still runs and records null.
+    const onHost = launchR1Trial(
+      launchOpts(osw, tmp("r1-launch-host-null-"), {
+        runnerHost: () => ({ ...LINUX_HOST, container: false }),
+      }),
+      fakeUpstream("1.0\n", [REGISTERED]).run,
+      { PATH: "/usr/bin" },
+    );
+    expect(onHost.stamp.runnerImageDigest).toBeNull();
+    expect(onHost.stamp.runnerHost?.container).toBe(false);
   });
 
   it("probeRunnerHost reads the three user-namespace sysctls from /proc/sys, null where a file is missing (macOS), and the container marker", () => {
@@ -628,6 +703,20 @@ function pinnedRun(
     routeSha256: sha256Hex(route),
     // #1177 (v6): the launcher writes the recording updater mode.
     recordingUpdate: "off",
+    // #1198 round 3 (B3): a host launch records it ran outside a container, with no runner
+    // image digest.
+    runnerHost: {
+      os: "darwin",
+      kernel: "25.0.0",
+      arch: "arm64",
+      container: false,
+      userns: {
+        apparmorRestrictUnprivilegedUserns: null,
+        unprivilegedUsernsClone: null,
+        maxUserNamespaces: null,
+      },
+    },
+    runnerImageDigest: null,
   } as unknown as Omit<RunStamp, "sha256">;
   const stamp: RunStamp = { ...unsigned, sha256: runStampSha256(unsigned) };
   writeFileSync(join(runDir, RUN_STAMP_FILE), JSON.stringify(stamp));

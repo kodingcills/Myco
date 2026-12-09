@@ -101,12 +101,24 @@
 #   is not a whole number of seconds from 1 to 100 (27), without recordingUpdate "off" (29), or
 #   whose desktop ledger names an image digest other than the pre-registered one (30), or an
 #   arm (c) (self-check) stamp whose runnerHost is not Linux (31) or shows blocked user
-#   namespaces (32), is refused with that exit code and no RECORD.md line; 28 when the check
-#   itself could not run.
+#   namespaces (32), or whose runner image digest is missing or not pre-registration v7's
+#   harness.runner.runnerImageDigest (33, RUNNER_IMAGE_DIGEST_NOT_REGISTERED; while v7 holds
+#   the placeholder every runner trial is refused), is refused with that exit code and no
+#   RECORD.md line; 28 when the check itself could not run.
+# - Runner mode (#1186 round 2): after taking the lock and before the launch, the driver reads
+#   the runner image's RepoDigests with `docker image inspect` and passes the digest docker
+#   resolved for the requested repository to the launcher as --runner-image-digest, which seals
+#   it in the stamp's runnerImageDigest. An image docker cannot resolve that way is refused
+#   (RUNNER_IMAGE_NOT_RESOLVED, exit 2).
+# - The driver binds its own result (#1186 round 3, B3): it passes the stamp check what it did,
+#   the digest it resolved in runner mode or `host` for a host launch, and the check refuses a
+#   stamp that differs (33): a runner launch whose stamp says null or another digest, or a host
+#   launch whose stamp carries a digest. A null digest passes only for a host launch the stamp
+#   proves (runnerHost.container false) of arm (a) or (b).
 #
 # Exit: the launch's exit code (0 ran, 1 runner failed, 2 launcher refusal, 124 stopped at the
 # wall cap) when the stamp is accepted; 2 usage; 3 run directory, output or disk refusal; 10
-# lock held; 20 to 32 stamp refusals; 125 a trial process or container survived SIGKILL (the lock
+# lock held; 20 to 33 stamp refusals; 125 a trial process or container survived SIGKILL (the lock
 # is kept until it exits); 129, 130, 131, 143 on SIGHUP, SIGINT, SIGQUIT, SIGTERM.
 #
 # For the driver's own tests only: MYCO_R1_DRIVE_WALL_CAP_S lowers the wall cap (1 to 1800 s)
@@ -450,6 +462,37 @@ fi
 export DOCKER_CONTEXT=colima-myco-r1
 cd "$myco"
 
+# #1186 round 2 (pre-registration v7, harness.runner.runnerImageDigest): the runner image digest
+# the launcher seals in the run stamp is the one docker resolved, never only the requested
+# string. `docker image inspect` lists the image's RepoDigests; the entries for the requested
+# repository give it: the requested digest when docker lists it there, else the one other digest
+# docker lists for that repository. None, more than one other, or a failed inspect is refused
+# before the launch (RUNNER_IMAGE_NOT_RESOLVED). The stamp check then holds the sealed digest to
+# the registered one (exit 33).
+runner_digest=
+if [ -n "$runner_image" ]; then
+  runner_repo=${runner_image%@sha256:*}
+  requested_digest=${runner_image##*@}
+  repo_digests=$(docker_bounded image inspect --format '{{json .RepoDigests}}' "$runner_image" 2>/dev/null) ||
+    refuse RUNNER_IMAGE_NOT_RESOLVED 2
+  repo_digest_re='"([^"]+)@(sha256:[0-9a-f]{64})"'
+  listed=()
+  rest=$repo_digests
+  while [[ $rest =~ $repo_digest_re ]]; do
+    if [ "${BASH_REMATCH[1]}" = "$runner_repo" ]; then listed+=("${BASH_REMATCH[2]}"); fi
+    rest=${rest#*"${BASH_REMATCH[0]}"}
+  done
+  for d in ${listed[@]+"${listed[@]}"}; do
+    if [ "$d" = "$requested_digest" ]; then runner_digest=$d; fi
+  done
+  if [ -z "$runner_digest" ]; then
+    others=$(printf '%s\n' ${listed[@]+"${listed[@]}"} | sort -u | grep -c . || true)
+    [ "$others" = 1 ] || refuse RUNNER_IMAGE_NOT_RESOLVED 2
+    runner_digest=${listed[0]}
+  fi
+  note "RUNNER_IMAGE_RESOLVED requested $requested_digest resolved $runner_digest"
+fi
+
 launch_args=(
   --results-root "$results_root"
   --run-prefix "$prefix"
@@ -464,6 +507,7 @@ launch_args=(
 )
 if [ -n "$runner_image" ]; then
   runner_container="myco-r1-runner-$run_id"
+  launch_args+=(--runner-image-digest "$runner_digest")
   export MYCO_R1_RUNNER_CONTAINER_NAME=$runner_container
   launch=(
     bash "$myco/scripts/r1-runner-docker.sh"
@@ -509,8 +553,12 @@ note "TRIAL_PROCESSES_GONE"
 
 # Check the stamp the launcher wrote, as the grader does. Every value on the RECORD.md line
 # except the exit code comes from it, never from this driver's own options.
+# #1186 round 3 (B3): the check is told what this driver actually did, the digest it resolved
+# and passed in runner mode or `host` for a host launch, and refuses a stamp that differs (33).
+launched_as=host
+if [ -n "$runner_image" ]; then launched_as=$runner_digest; fi
 stamp_status=0
-stamp=$("$tsx" "$myco/scripts/r1-stamp-check.ts" "$run_dir" "$run_id" "$task" "$arm" 2>/dev/null) ||
+stamp=$("$tsx" "$myco/scripts/r1-stamp-check.ts" "$run_dir" "$run_id" "$task" "$arm" "$launched_as" 2>/dev/null) ||
   stamp_status=$?
 case "$stamp_status" in
   0) ;;
@@ -526,6 +574,7 @@ case "$stamp_status" in
   30) refuse IMAGE_DIGEST_NOT_REGISTERED 30 ;;
   31) refuse RUNNER_HOST_NOT_LINUX 31 ;;
   32) refuse RUNNER_USERNS_BLOCKED 32 ;;
+  33) refuse RUNNER_IMAGE_DIGEST_NOT_REGISTERED 33 ;;
   *) refuse STAMP_CHECK_FAILED 28 ;;
 esac
 IFS=$'\t' read -r seconds source sha <<< "$stamp"

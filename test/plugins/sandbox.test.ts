@@ -411,7 +411,9 @@ describe("plugin sandbox: no access outside the captured bytes", () => {
 describe("plugin sandbox: caps and malformed plugins fail closed", () => {
   const verify = (source: string, caps: Record<string, number> = {}) => {
     const p = makePlugin(source, {
-      caps: { timeoutMs: 1500, memoryMb: 32, maxInputBytes: 65536, maxOutputBytes: 4096, ...caps },
+      // #1182: cold-starting sandbox-exec + node --permission can exceed 1500 ms on a loaded
+      // macOS CI runner (run 47870748308); the timeout-cap case overrides timeoutMs to 500.
+      caps: { timeoutMs: 8000, memoryMb: 32, maxInputBytes: 65536, maxOutputBytes: 4096, ...caps },
     });
     return runInSandbox(p.target, {
       spec: PLUGIN_SPEC,
@@ -492,7 +494,7 @@ describe("plugin sandbox: caps and malformed plugins fail closed", () => {
   const read = (source: string, maxOutputBytes: number) => {
     const p = makePlugin(source, {
       kinds: ["reader"],
-      caps: { timeoutMs: 1500, memoryMb: 32, maxInputBytes: 65536, maxOutputBytes },
+      caps: { timeoutMs: 8000, memoryMb: 32, maxInputBytes: 65536, maxOutputBytes },
     });
     return runInSandbox(p.target, {
       spec: PLUGIN_SPEC,
