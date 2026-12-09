@@ -1,10 +1,10 @@
-import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { HandoffBroker } from "../../src/handoff/broker.ts";
 import { memoryHandoffEventSink } from "../../src/handoff/events.ts";
 import { type PolicyGuard, type ScreenSensor, startPolicy } from "../../src/policy/guard.ts";
 import { FakeClock } from "../handoff/helpers.ts";
+import { tempDir } from "../helpers/tmp.ts";
 
 /**
  * What a policed trial's agent is granted in these tests: observe, the gate and nothing that
@@ -30,7 +30,7 @@ export interface Fixture {
 }
 
 export function fixture(): Fixture {
-  const root = mkdtempSync(join(tmpdir(), "myco-policy-"));
+  const root = tempDir("myco-policy-");
   const host = join(root, "host");
   const docDir = join(root, "trial", "doc");
   mkdirSync(host, { recursive: true });

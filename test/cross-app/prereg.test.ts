@@ -12,7 +12,7 @@
  *   covers the whole analysis.
  */
 import { spawnSync } from "node:child_process";
-import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { copyFileSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { describe, expect, it } from "vitest";
@@ -42,6 +42,7 @@ import {
 } from "../../src/benchmark/cross-app-prereg.ts";
 import { CAPABILITY_ANALYSIS_GUARD_PATH } from "../../src/capability/analysis-guard.ts";
 import { XA_V2, xaTaskIds } from "../../src/tasks/cross-app-taskset.ts";
+import { trackedMkdtempSync } from "../helpers/tmp.ts";
 
 const ROOT = resolve(import.meta.dirname, "..", "..");
 const loaded = loadPPrereg(ROOT);
@@ -98,7 +99,7 @@ describe("p-v1 is frozen and consistent", () => {
 
   /** A temp repo with the files the prereg pins; `mutate` tampers with one. */
   function tamper(mutate: (root: string) => void): readonly string[] {
-    const root = mkdtempSync(join(tmpdir(), "p-v1-"));
+    const root = trackedMkdtempSync(join(tmpdir(), "p-v1-"));
     for (const rel of [
       P_PREREG_PATH,
       P_PREREG_HASH_PATH,
@@ -860,7 +861,7 @@ describe("the CLI", () => {
     const ok = cli("check");
     expect(ok.status, ok.stderr).toBe(0);
     expect(ok.stdout).toContain(hash);
-    const dir = mkdtempSync(join(tmpdir(), "p-pack-"));
+    const dir = trackedMkdtempSync(join(tmpdir(), "p-pack-"));
     const file = join(dir, "pack.json");
     const sim = pack({ pOnly: 8, bOnly: 0, edit: (t) => ({ ...t, plannerModelId: "scripted" }) });
     writeFileSync(file, JSON.stringify({ ...sim, preregSha256: hash }));
@@ -890,7 +891,7 @@ describe("the CLI", () => {
   it("analyze refuses to run under an inconsistent prereg", { timeout: 60_000 }, () => {
     // A temp copy of the pinned files with the hash file tampered; the copied script loads the
     // copied prereg (its root is the copy).
-    const root = mkdtempSync(join(tmpdir(), "p-v1-cli-"));
+    const root = trackedMkdtempSync(join(tmpdir(), "p-v1-cli-"));
     for (const rel of [
       P_PREREG_PATH,
       P_PREREG_HASH_PATH,
