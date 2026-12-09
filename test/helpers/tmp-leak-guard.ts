@@ -12,6 +12,7 @@ import {
   readFileSync,
   realpathSync,
   rmSync,
+  statSync,
   writeFileSync,
 } from "node:fs";
 import { rm } from "node:fs/promises";
@@ -52,8 +53,10 @@ import { dirname, isAbsolute, join, relative, resolve } from "node:path";
  * - Wherever a test points `TMPDIR` during a file. The per-file sandbox lists
  *   that dir when `TMPDIR` first points there and again at the end of the
  *   file; anything new fails the run, whether or not `TMPDIR` was put back.
- *   It is removed only if that first listing succeeded and the dir is not the
- *   run's base temp dir or a shared temp root; otherwise it is only reported.
+ *   It is removed only if that first listing succeeded, the path is still the
+ *   same directory by `(dev, ino)`, and neither it nor the entry is the run's
+ *   base temp dir, a shared temp root, or an ancestor of either; otherwise it
+ *   is only reported.
  */
 
 export const GUARD_PREFIX = "m-";
@@ -481,6 +484,84 @@ interface Excursion {
   readonly dir: string;
   /** Its entries when `TMPDIR` first pointed there; null if it was unreadable or missing. */
   readonly before: ReadonlySet<string> | null;
+  /** The path's own and its target's `(dev, ino)` then; null if it could not be stat'd. */
+  readonly identity: DirIdentity | null;
+}
+
+/** `lstat` and `stat` identities of a path, as "dev:ino" keys. */
+interface DirIdentity {
+  readonly link: string;
+  readonly target: string;
+}
+
+/** A path's "dev:ino" key, following symlinks unless `follow` is false. Throws if it cannot be stat'd. */
+function fileId(path: string, follow = true): string {
+  const st = follow ? statSync(path, { bigint: true }) : lstatSync(path, { bigint: true });
+  return `${st.dev}:${st.ino}`;
+}
+
+function identityOf(path: string): DirIdentity | null {
+  try {
+    return { link: fileId(path, false), target: fileId(path) };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * The directories whose entries the cleanup must never remove, by `(dev, ino)`
+ * so that no spelling of a path (a symlink, `/private`, another case on a
+ * case-insensitive volume, `/System/Volumes/Data/...`) can slip past.
+ */
+export interface ProtectedDirs {
+  /** The run's base temp dir. */
+  readonly base: ReadonlySet<string>;
+  /** Shared temp roots, the guard root among them. */
+  readonly shared: ReadonlySet<string>;
+  /** Every ancestor of the base or of a shared root, up to `/`. */
+  readonly ancestors: ReadonlySet<string>;
+}
+
+/**
+ * Record the `(dev, ino)` of the run's base, of each shared root, and of every
+ * ancestor of either. Roots that do not exist are skipped. Called once when a
+ * file's sandbox opens, before any test in it runs.
+ */
+export function protectedDirs(runBase: string, sharedRoots: readonly string[]): ProtectedDirs {
+  const base = new Set<string>();
+  const shared = new Set<string>();
+  const ancestors = new Set<string>();
+  const addAncestors = (path: string) => {
+    let dir: string;
+    try {
+      dir = realpathSync(path);
+    } catch {
+      return;
+    }
+    for (let up = dirname(dir); ; up = dirname(up)) {
+      try {
+        ancestors.add(fileId(up));
+      } catch {
+        // An unreadable ancestor cannot be an excursion target that lists.
+      }
+      if (dirname(up) === up) break;
+    }
+  };
+  try {
+    base.add(fileId(runBase));
+    addAncestors(runBase);
+  } catch {
+    // A missing base: nothing to protect under that name.
+  }
+  for (const root of sharedRoots) {
+    try {
+      shared.add(fileId(root));
+      addAncestors(root);
+    } catch {
+      // Skip a root that does not exist.
+    }
+  }
+  return { base, shared, ancestors };
 }
 
 let perUserTempDir: string | null | undefined;
@@ -503,52 +584,54 @@ function darwinUserTempDir(): string | null {
   return perUserTempDir;
 }
 
-/** Shared temp roots: other processes write there all the time. */
-export function defaultSharedTempRoots(): string[] {
+/**
+ * Shared temp roots: other processes write there all the time. The guard root
+ * (where every file's sandbox lives) is named explicitly when given, so its
+ * protection does not depend on `os.tmpdir()` matching it.
+ */
+export function defaultSharedTempRoots(guardRoot?: string): string[] {
   const roots = ["/tmp", "/private/tmp", "/var/tmp", "/private/var/tmp", tmpdir()];
   const perUser = darwinUserTempDir();
   if (perUser !== null) roots.push(perUser);
+  if (guardRoot !== undefined) roots.push(guardRoot);
   return roots;
 }
 
 // Any user's macOS per-user temp dir, after realpath: /private/var/folders/xx/yyyy/T.
-const DARWIN_PER_USER_TEMP = /^\/private\/var\/folders\/[^/]+\/[^/]+\/T$/;
+const DARWIN_PER_USER_TEMP = /^\/private\/var\/folders\/[^/]+\/[^/]+\/T$/i;
+
+/** Why the dir with this "dev:ino" key is protected, or undefined. */
+function protection(id: string, dirs: ProtectedDirs): string | undefined {
+  if (dirs.base.has(id)) return "the run's base temp dir, other processes write there too";
+  if (dirs.shared.has(id)) return "a shared temp dir, other processes write there too";
+  if (dirs.ancestors.has(id)) {
+    return "an ancestor of the run's base temp dir or of a shared temp dir, other processes write there too";
+  }
+  return undefined;
+}
 
 /**
  * Why new entries in `dir` must not be removed, or undefined if they may be.
- * They must not be when `dir` is the run's base temp dir or a shared temp root
- * (other processes write there too, so new entries may not be this file's), or
- * when `dir` cannot be resolved. Every path is compared after `realpath`, so
- * an alias (`/var/folders/...` and `/private/var/folders/...`, or a symlink)
- * cannot slip past.
+ * They must not be when `dir` is the run's base temp dir, a shared temp root,
+ * or an ancestor of either (other processes write there too, so new entries
+ * may not be this file's), or when `dir` cannot be stat'd. The comparison is
+ * by `(dev, ino)`, so no spelling of the path can slip past.
  */
-export function cleanupRefusal(
-  dir: string,
-  runBase: string,
-  sharedRoots: readonly string[] = defaultSharedTempRoots(),
-): string | undefined {
-  let real: string;
+export function cleanupRefusal(dir: string, dirs: ProtectedDirs): string | undefined {
+  let id: string;
   try {
-    real = realpathSync(dir);
+    id = fileId(dir);
+  } catch (error) {
+    return `it cannot be stat'd: ${String(error)}`;
+  }
+  const reason = protection(id, dirs);
+  if (reason !== undefined) return reason;
+  try {
+    if (process.platform === "darwin" && DARWIN_PER_USER_TEMP.test(realpathSync(dir))) {
+      return "a shared temp dir, other processes write there too";
+    }
   } catch (error) {
     return `its real path cannot be resolved: ${String(error)}`;
-  }
-  try {
-    if (realpathSync(runBase) === real) {
-      return "the run's base temp dir, other processes write there too";
-    }
-  } catch (error) {
-    return `the run's base temp dir ${runBase} cannot be resolved: ${String(error)}`;
-  }
-  const shared = sharedRoots.some((s) => {
-    try {
-      return realpathSync(s) === real;
-    } catch {
-      return false;
-    }
-  });
-  if (shared || (process.platform === "darwin" && DARWIN_PER_USER_TEMP.test(real))) {
-    return "a shared temp dir, other processes write there too";
   }
   return undefined;
 }
@@ -574,6 +657,7 @@ export function openFileSandbox(
   const dir = mkShortDir(parent, SANDBOX_PREFIX, SANDBOX_RANDOM_CHARS);
   // The run's base temp dir: the guard root's parent, or the sandbox's parent without a guard.
   const runBase = guardRoot !== undefined ? dirname(guardRoot) : parent;
+  const guarded = protectedDirs(runBase, defaultSharedTempRoots(guardRoot));
   const previous = env.TMPDIR;
   env.TMPDIR = dir;
 
@@ -595,7 +679,7 @@ export function openFileSandbox(
       // close can be told apart from what was already there, so close reports
       // it all and removes nothing.
     }
-    excursions.set(target, { dir: target, before });
+    excursions.set(target, { dir: target, before, identity: identityOf(target) });
   };
   const watched = host?.env;
   if (host !== undefined && watched !== undefined) {
@@ -644,7 +728,7 @@ export function openFileSandbox(
         );
       }
       for (const excursion of excursions.values()) {
-        const problem = await settleExcursion(excursion, rel, runBase);
+        const problem = await settleExcursion(excursion, rel, guarded);
         if (problem !== undefined) problems.push(problem);
       }
       try {
@@ -675,14 +759,15 @@ export function openFileSandbox(
 /**
  * Compare a directory `TMPDIR` pointed at during a file with its listing at
  * that time. New entries are a leak, described, and removed only when that
- * time's listing succeeded and the dir is neither the run's base temp dir nor
- * a shared temp root (see `cleanupRefusal`). Returns undefined when nothing is
- * new.
+ * time's listing succeeded, the path is still the same directory (same
+ * `(dev, ino)`, for the path itself and for its target), the dir is not
+ * protected (see `cleanupRefusal`), and no new entry is itself a protected
+ * dir. Returns undefined when nothing is new.
  */
 async function settleExcursion(
   excursion: Excursion,
   rel: string,
-  runBase: string,
+  guarded: ProtectedDirs,
 ): Promise<string | undefined> {
   let now: string[];
   try {
@@ -702,7 +787,9 @@ async function settleExcursion(
   const refusal =
     before === null
       ? "it could not be listed when TMPDIR first pointed there, so these may not be new"
-      : cleanupRefusal(excursion.dir, runBase);
+      : (replacedRefusal(excursion) ??
+        cleanupRefusal(excursion.dir, guarded) ??
+        protectedEntryRefusal(excursion.dir, added, guarded));
   if (refusal === undefined) {
     for (const name of added) {
       const path = join(excursion.dir, name);
@@ -720,6 +807,40 @@ async function settleExcursion(
     `${added.length} entr${added.length === 1 ? "y" : "ies"} there: [${shown}] ` +
     (refusal !== undefined ? `(not removed: ${refusal})` : "(removed)")
   );
+}
+
+/** Why the excursion's path is no longer the directory that was listed, or undefined. */
+function replacedRefusal(excursion: Excursion): string | undefined {
+  const then = excursion.identity;
+  if (then === null) return "it could not be stat'd when TMPDIR first pointed there";
+  const now = identityOf(excursion.dir);
+  if (now === null) return "it can no longer be stat'd";
+  if (now.link !== then.link || now.target !== then.target) {
+    return "it is no longer the directory that was listed (replaced, renamed, or now a symlink)";
+  }
+  return undefined;
+}
+
+/** Why one of the new entries must not be removed (it is a protected dir itself), or undefined. */
+function protectedEntryRefusal(
+  dir: string,
+  added: readonly string[],
+  guarded: ProtectedDirs,
+): string | undefined {
+  for (const name of added) {
+    const path = join(dir, name);
+    for (const follow of [false, true]) {
+      let id: string;
+      try {
+        id = fileId(path, follow);
+      } catch {
+        continue;
+      }
+      const reason = protection(id, guarded);
+      if (reason !== undefined) return `entry ${name} is ${reason}`;
+    }
+  }
+  return undefined;
 }
 
 /** The files whose sandboxes removed the most, for the end-of-run note. */
