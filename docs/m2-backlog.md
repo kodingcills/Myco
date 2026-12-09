@@ -14,3 +14,7 @@ Purpose: these are approved additions, gated on measured R1, recorded here rathe
 Also gated on measured R1: [#669](https://github.com/kodingcills/Myco/issues/669) (verify-before-done plugin) and [#1192](https://github.com/kodingcills/Myco/issues/1192) (gate reader widening).
 
 `docs/m2-scorecard.md` is the status of record, and nothing here is a scorecard row.
+
+## R1 grading rule for repeated attempts (pending implementation)
+
+Outer-loop ruling 2026-12-09 05:43Z (N8, option a): when one (task, arm) has several RECORD lines in the measured-R1 results root, grade the last attempt that wasn't a usage-limit pause, and exclude limit-hit attempts. This is a grading rule, not a pre-registration change: no v8, and the frozen v7 file is untouched. [#1235](https://github.com/kodingcills/Myco/issues/1235) is the supervisor that can produce repeated attempts; context is in [#1236](https://github.com/kodingcills/Myco/issues/1236).
