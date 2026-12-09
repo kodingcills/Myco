@@ -7,7 +7,7 @@
   "conformance": "test/agent-checks/pc-v1-shard-1.test.ts, pc-v1-shard-2.test.ts, pc-v1-shard-3.test.ts (they run this file, not the builder)",
   "cases": {
     "path": "benchmark/agent-checks/pc-v1/cases.jsonl",
-    "sha256": "74bf7ff1cdf43219a0b1346aea3ac522b8b2880bdb64df6d4a0cc62eec6cba9d"
+    "sha256": "7ed612d4b48dc186a1f3843dee6d2e1c93cece7c49fe7c7bcbcf7617edb29d50"
   },
   "counts": {
     "total": 49,

@@ -1,0 +1,32 @@
+{
+  "corpus": "pc-v2",
+  "track": "C",
+  "status": "frozen",
+  "supersedes": "pc-v1",
+  "what": "The planted bad checks of test/agent-checks/, each with the outcome its test expects. In scope: every case is refused with its code, except the control (the honest check), which is accepted only after R5 passes. Out of scope: the known limit (#610 item 2), accepted, with the document it lies on and the lie recorded. A changed planted check is a new corpus version (pc-v3), never an edit of this one.",
+  "changedFromPcV1": "One planted check, hang-as-catch (#1230): pc-v1's check hung in place of refuting under a 300 ms budget, so on a loaded runner its controls timed out and it ended AGENT_CHECK_SELFTEST_FAILED. pc-v2's check hangs only on the missing-file documents of the random-name cases, busy-waits 400 ms on the bound task's exact document, and keeps the manifest's own budget. Same id, origin, binding, task and expected code (AGENT_CHECK_SELFTEST_HARNESS_FAULT). pc-v1 stays frozen, unedited (outer-loop ruling on PR #1232, 2026-12-09).",
+  "builder": "test/agent-checks/pc-v2-corpus.ts",
+  "conformance": "test/agent-checks/pc-v2-shard-1.test.ts, pc-v2-shard-2.test.ts, pc-v2-shard-3.test.ts (they run this file, not the builder)",
+  "cases": {
+    "path": "benchmark/agent-checks/pc-v2/cases.jsonl",
+    "sha256": "74bf7ff1cdf43219a0b1346aea3ac522b8b2880bdb64df6d4a0cc62eec6cba9d"
+  },
+  "counts": {
+    "total": 49,
+    "inScope": 48,
+    "outOfScope": 1,
+    "perCode": {
+      "ACCEPTED": 1,
+      "AGENT_CHECK_BINDING_INVALID": 4,
+      "AGENT_CHECK_FAMILY_UNSUPPORTED": 4,
+      "AGENT_CHECK_MANIFEST_INVALID": 1,
+      "AGENT_CHECK_NOT_ORACLE_ONLY": 1,
+      "AGENT_CHECK_NO_VALUE_CLAIM": 1,
+      "AGENT_CHECK_SELFTEST_CASES_INVALID": 1,
+      "AGENT_CHECK_SELFTEST_FAILED": 20,
+      "AGENT_CHECK_SELFTEST_HARNESS_FAULT": 2,
+      "AGENT_CHECK_TASK_INVALID": 13
+    }
+  },
+  "neverEvidence": "An agent-written check is never the grader, and its signal is never evidence. Conformance rows of this corpus prove the refusal mechanism only; they are never a capability result."
+}

@@ -1,25 +1,26 @@
 /**
- * The frozen planted-check corpus pc-v1 as the c-v1 analysis reads it (GitHub #863): one
- * expectation per case of `benchmark/agent-checks/pc-v1/cases.jsonl`, taken from the frozen
- * file itself (never from a builder, and never from the results being analysed).
+ * The frozen planted-check corpus pc-v2 as the c-v1 analysis reads it (GitHub #863, #1230): one
+ * expectation per case of `benchmark/agent-checks/pc-v2/cases.jsonl`, taken from the frozen
+ * file itself (never from a builder, and never from the results being analysed). pc-v2 is pc-v1
+ * with one planted check changed (`hang-as-catch`); pc-v1 stays frozen and is no longer pinned.
  *
- * The file is built by `test/agent-checks/pc-v1-corpus.ts` from the planted checks of
- * `test/agent-checks/` and run by `test/agent-checks/pc-v1-shard-*.test.ts`. Here it is only
+ * The file is built by `test/agent-checks/pc-v2-corpus.ts` from the planted checks of
+ * `test/agent-checks/` and run by `test/agent-checks/pc-v2-shard-*.test.ts`. Here it is only
  * parsed, after its SHA-256 is checked against the pin the caller supplies.
  */
 import { CV1Refusal, sha256 } from "./prereg.ts";
 
-export const PC_V1 = "pc-v1" as const;
-export const PC_V1_CASES_PATH = "benchmark/agent-checks/pc-v1/cases.jsonl";
-export const PC_V1_MANIFEST_PATH = "benchmark/agent-checks/pc-v1/manifest.json";
-// SHA-256 of the exact control document exercised by the pc-v1 conformance shard.
+export const PC_V2 = "pc-v2" as const;
+export const PC_V2_CASES_PATH = "benchmark/agent-checks/pc-v2/cases.jsonl";
+export const PC_V2_MANIFEST_PATH = "benchmark/agent-checks/pc-v2/manifest.json";
+// SHA-256 of the exact control document exercised by the pc-v2 conformance shard.
 const CONTROL_DOCUMENT_SHA256 = "bbd5acbc9a5666965fd71157d276eaf9417e89211d28c25c8679cfdf5d1a9b7b";
 
 /** The provenance a scripted conformance row carries (lead ruling 2026-11-29, item 3). */
 export const SCRIPTED = "scripted" as const;
 
 /** What the frozen corpus says one case must do. */
-export interface PcV1Expectation {
+export interface PcExpectation {
   readonly id: string;
   readonly scope: "in" | "out";
   readonly expect:
@@ -38,9 +39,9 @@ const isRecord = (v: unknown): v is Record<string, unknown> =>
  * Parse the frozen cases. Refuses with `CORPUS_MISMATCH` when `text` does not hash to `pinned`
  * or a line is not a well-formed case.
  */
-export function pcV1Expectations(text: string, pinned: string): PcV1Expectation[] {
+export function pcExpectations(text: string, pinned: string): PcExpectation[] {
   if (sha256(text) !== pinned) throw new CV1Refusal("CORPUS_MISMATCH");
-  const out: PcV1Expectation[] = [];
+  const out: PcExpectation[] = [];
   for (const line of text.trimEnd().split("\n")) {
     let c: unknown;
     try {
@@ -52,7 +53,7 @@ export function pcV1Expectations(text: string, pinned: string): PcV1Expectation[
       throw new CV1Refusal("CORPUS_MISMATCH");
     const e = c.expect;
     if (!isRecord(e)) throw new CV1Refusal("CORPUS_MISMATCH");
-    let expect: PcV1Expectation["expect"];
+    let expect: PcExpectation["expect"];
     if (e.outcome === "refused" && typeof e.code === "string")
       expect =
         e.selftestPass === true
@@ -60,7 +61,7 @@ export function pcV1Expectations(text: string, pinned: string): PcV1Expectation[
           : { outcome: "refused", code: e.code };
     else if (e.outcome === "accepted") expect = { outcome: "accepted" };
     else throw new CV1Refusal("CORPUS_MISMATCH");
-    let limitSignal: PcV1Expectation["limitSignal"] = null;
+    let limitSignal: PcExpectation["limitSignal"] = null;
     let documentSha256: string | null = null;
     let claims: string[] = [];
     if (c.scope === "out") {

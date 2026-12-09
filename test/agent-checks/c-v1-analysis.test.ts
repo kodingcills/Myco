@@ -24,7 +24,7 @@ import {
   RESULTS_NOT_SCRIPTED,
   SIMULATED_CASE_RESULT,
 } from "../../src/agent-checks/c-v1/analysis.ts";
-import { type PcV1Expectation, pcV1Expectations } from "../../src/agent-checks/c-v1/corpus.ts";
+import { type PcExpectation, pcExpectations } from "../../src/agent-checks/c-v1/corpus.ts";
 import {
   BAR_ITEMS_DESCRIBE,
   MUTANTS,
@@ -49,7 +49,7 @@ const ROOT = resolve(import.meta.dirname, "..", "..");
 const file = JSON.parse(readFileSync(join(ROOT, CV1_PREREG_PATH), "utf8")) as CV1PreregFile;
 const REAL = file.preregistration;
 const REAL_HASH = cv1PreregSha256(REAL);
-const CORPUS = pcV1Expectations(
+const CORPUS = pcExpectations(
   readFileSync(join(ROOT, REAL.corpus.cases.path), "utf8"),
   REAL.corpus.cases.sha256,
 );
@@ -61,7 +61,7 @@ type Rec = Record<string, unknown>;
 const SCRIPTED_MARK = { provenance: "scripted", simulated: false } as const;
 
 /** A row that ends exactly as the frozen corpus says its case must, marked scripted. */
-function rowFor(e: PcV1Expectation): Rec {
+function rowFor(e: PcExpectation): Rec {
   if (e.expect.outcome === "refused")
     return {
       id: e.id,
@@ -96,7 +96,7 @@ function results(preregSha256: string, edit: (r: Rec) => void = () => {}): Rec {
     schema: CV1_RESULTS_SCHEMA,
     preregSha256,
     frozenCommit: "1".repeat(40),
-    corpus: "pc-v1",
+    corpus: "pc-v2",
     corpusSha256: REAL.corpus.cases.sha256,
     evidence: false,
     ...SCRIPTED_MARK,
@@ -177,7 +177,7 @@ describe("c-v1 analysis: what the counted rows must show (nothing pending)", () 
 
   it("one planted bad check accepted, or refused with another code, fails item 1", () => {
     const accepted = ruled((r) => {
-      rowsOf(r)[1] = rowFor(CORPUS[0] as PcV1Expectation);
+      rowsOf(r)[1] = rowFor(CORPUS[0] as PcExpectation);
       (rowsOf(r)[1] as Rec).id = CORPUS[1]?.id;
     });
     expect(accepted.verdict).toBe("not shown");
@@ -241,7 +241,7 @@ describe("c-v1 analysis: what the counted rows must show (nothing pending)", () 
         r.schema = "other";
       }),
     ).toThrow("RESULTS_INVALID");
-    expect(() => pcV1Expectations("{}\n", REAL.corpus.cases.sha256)).toThrow("CORPUS_MISMATCH");
+    expect(() => pcExpectations("{}\n", REAL.corpus.cases.sha256)).toThrow("CORPUS_MISMATCH");
   });
 
   it("refuses a pre-registration whose in-scope, out-of-scope or per-code counts differ from the corpus", () => {
@@ -365,7 +365,7 @@ describe(BAR_ITEMS_DESCRIBE, () => {
 
   it("item 1: a refusal that carries a signal is not counted as refused", () => {
     expect(ctl).toBeGreaterThanOrEqual(0);
-    const control = rowFor(CORPUS[ctl] as PcV1Expectation).signal;
+    const control = rowFor(CORPUS[ctl] as PcExpectation).signal;
     // Both a refusal that needs R5 first and one that does not; one field flipped each time.
     for (const i of [
       CORPUS.findIndex((e) => e.expect.outcome === "refused" && e.expect.selftestPass !== true),

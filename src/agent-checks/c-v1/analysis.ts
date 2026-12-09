@@ -1,6 +1,6 @@
 /**
  * The c-v1 analysis: the property bar of capability track C, agent-written checks, over a
- * scripted conformance run of the frozen planted-check corpus pc-v1 (GitHub #863). Draft.
+ * scripted conformance run of the frozen planted-check corpus pc-v2 (GitHub #863, #1230). Draft.
  *
  * It goes through the shared capability-analysis guard (`src/capability/analysis-guard.ts`,
  * #652/#716): the pack must record this pre-registration's hash, and the pre-registration
@@ -36,7 +36,7 @@
  */
 import { guardCapabilityAnalysis, guardedVerdict } from "../../capability/analysis-guard.ts";
 import { AGENT_CHECK_EVIDENCE_CLASS } from "../label.ts";
-import { PC_V1, type PcV1Expectation, SCRIPTED } from "./corpus.ts";
+import { PC_V2, type PcExpectation, SCRIPTED } from "./corpus.ts";
 import { MUTANTS } from "./mutation-table.ts";
 import { type CV1Counts, type CV1Preregistration, CV1Refusal } from "./prereg.ts";
 
@@ -159,7 +159,7 @@ function advisorySignal(s: unknown, status: string, code: string | null): boolea
 }
 
 /** Whether one counted row ended the way the frozen corpus says its case must. */
-export function endedAsExpected(e: PcV1Expectation, row: Record<string, unknown>): boolean {
+export function endedAsExpected(e: PcExpectation, row: Record<string, unknown>): boolean {
   if (e.expect.outcome === "refused")
     return (
       row.outcome === "refused" &&
@@ -202,7 +202,7 @@ export function endedAsExpected(e: PcV1Expectation, row: Record<string, unknown>
  * Whether the parsed corpus has exactly the pre-registered counts: in and out of scope, and
  * per code over the in-scope cases (an accepted one under `ACCEPTED`).
  */
-function countsMatch(corpus: readonly PcV1Expectation[], counts: CV1Counts): boolean {
+function countsMatch(corpus: readonly PcExpectation[], counts: CV1Counts): boolean {
   const inScope = corpus.filter((e) => e.scope === "in");
   if (inScope.length !== counts.inScope) return false;
   if (corpus.length - inScope.length !== counts.outOfScope) return false;
@@ -248,14 +248,14 @@ function partition(
 
 /**
  * Analyse `results` under the loaded c-v1 pre-registration and the frozen corpus (parsed by
- * `pcV1Expectations` from the pinned file). `committedHash` is the hash of the
+ * `pcExpectations` from the pinned file). `committedHash` is the hash of the
  * pre-registration committed at the pack's commit (the CLI reads it with `git show`), or
  * null. Throws `CV1Refusal` when the input cannot be analysed. Takes no options.
  */
 export function analyzeCV1(
   prereg: CV1Preregistration,
   preregHash: string,
-  corpus: readonly PcV1Expectation[],
+  corpus: readonly PcExpectation[],
   results: unknown,
   committedHash: string | null,
 ): CV1Report {
@@ -266,7 +266,7 @@ export function analyzeCV1(
       throw new CV1Refusal("RESULTS_INVALID");
   resultsFrozenCommit(results);
   if (results.evidence !== false) throw new CV1Refusal("RESULTS_CLAIM_EVIDENCE");
-  if (results.corpus !== PC_V1 || results.corpusSha256 !== prereg.corpus.cases.sha256)
+  if (results.corpus !== PC_V2 || results.corpusSha256 !== prereg.corpus.cases.sha256)
     throw new CV1Refusal("CORPUS_MISMATCH");
   if (corpus.length !== prereg.corpus.counts.total) throw new CV1Refusal("CORPUS_MISMATCH");
   if (!countsMatch(corpus, prereg.corpus.counts)) throw new CV1Refusal("CORPUS_MISMATCH");

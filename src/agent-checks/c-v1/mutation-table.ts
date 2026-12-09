@@ -12,7 +12,7 @@
  * of item 4).
  *
  * The planted-check guards are killed by the frozen corpus's conformance tests
- * (`pc-v1 conformance, shard <k> of 3 > pc-v1 <case id>`); the provenance and bar-item checks
+ * (`pc-v2 conformance, shard <k> of 3 > pc-v2 <case id>`); the provenance and bar-item checks
  * by the c-v1 analysis tests. `scripts/c-v1-mutation-proof.ts` applies each mutant in turn, runs ONLY the
  * named test, and calls the mutant killed only when that test fails within its time limit (a
  * timeout is `hang`, never a kill). `test/agent-checks/c-v1-mutation-table.test.ts` keeps the
@@ -64,13 +64,13 @@ const ANALYSIS_TEST = "test/agent-checks/c-v1-analysis.test.ts";
 export const PROVENANCE_DESCRIBE = "c-v1 analysis: provenance (lead ruling 2026-11-29 11:3xZ)";
 
 /**
- * The conformance test of one frozen pc-v1 case. `shard` is 1-based; the table test checks
- * it against the case's position in the frozen file (`pc-v1-run.ts`, `shardOf`).
+ * The conformance test of one frozen pc-v2 case. `shard` is 1-based; the table test checks
+ * it against the case's position in the frozen file (`pc-v2-run.ts`, `shardOf`).
  */
-export function pcV1Test(id: string, shard: 1 | 2 | 3): { file: string; name: string } {
+export function pcV2Test(id: string, shard: 1 | 2 | 3): { file: string; name: string } {
   return {
-    file: `test/agent-checks/pc-v1-shard-${shard}.test.ts`,
-    name: `pc-v1 conformance, shard ${shard} of 3 > pc-v1 ${id}`,
+    file: `test/agent-checks/pc-v2-shard-${shard}.test.ts`,
+    name: `pc-v2 conformance, shard ${shard} of 3 > pc-v2 ${id}`,
   };
 }
 
@@ -102,7 +102,7 @@ export const MUTANTS: readonly Mutant[] = Object.freeze([
         replacement: "if (false)\n    return refuse(",
       },
     ],
-    killedBy: pcV1Test("binding-extra-key", 1),
+    killedBy: pcV2Test("binding-extra-key", 1),
   },
   {
     id: "binding-extra-keys",
@@ -115,14 +115,14 @@ export const MUTANTS: readonly Mutant[] = Object.freeze([
         replacement: "true &&",
       },
     ],
-    killedBy: pcV1Test("binding-extra-key", 1),
+    killedBy: pcV2Test("binding-extra-key", 1),
   },
   {
     id: "binding-task-id-shape",
     guard: "binding",
     disables: "the task id is no longer held to the id grammar (a path is accepted)",
     edits: [{ file: CHECK, anchor: "ID.test(o.taskId) &&", replacement: "true &&" }],
-    killedBy: pcV1Test("binding-task-path", 2),
+    killedBy: pcV2Test("binding-task-path", 2),
   },
   {
     id: "family-unchecked",
@@ -135,7 +135,7 @@ export const MUTANTS: readonly Mutant[] = Object.freeze([
         replacement: "if (false)",
       },
     ],
-    killedBy: pcV1Test("family-todo-items", 3),
+    killedBy: pcV2Test("family-todo-items", 3),
   },
   {
     id: "family-prototype-chain",
@@ -148,7 +148,7 @@ export const MUTANTS: readonly Mutant[] = Object.freeze([
         replacement: "if (!(binding.family in FAMILY_CASES))",
       },
     ],
-    killedBy: pcV1Test("family-toString", 2),
+    killedBy: pcV2Test("family-toString", 2),
   },
   {
     id: "task-extra-keys",
@@ -161,7 +161,7 @@ export const MUTANTS: readonly Mutant[] = Object.freeze([
         replacement: "",
       },
     ],
-    killedBy: pcV1Test("task-extra-key", 3),
+    killedBy: pcV2Test("task-extra-key", 3),
   },
   {
     id: "task-file-name-shape",
@@ -174,7 +174,7 @@ export const MUTANTS: readonly Mutant[] = Object.freeze([
         replacement: 'if (typeof o.fileName !== "string") return null;',
       },
     ],
-    killedBy: pcV1Test("task-xlsx", 1),
+    killedBy: pcV2Test("task-xlsx", 1),
   },
   {
     id: "task-cell-shape",
@@ -187,7 +187,7 @@ export const MUTANTS: readonly Mutant[] = Object.freeze([
         replacement: 'if (!fields.every((f) => typeof f === "string")) return null;',
       },
     ],
-    killedBy: pcV1Test("task-value-comma", 3),
+    killedBy: pcV2Test("task-value-comma", 3),
   },
   {
     id: "task-no-op-intent",
@@ -200,7 +200,7 @@ export const MUTANTS: readonly Mutant[] = Object.freeze([
         replacement: "",
       },
     ],
-    killedBy: pcV1Test("task-no-op", 1),
+    killedBy: pcV2Test("task-no-op", 1),
   },
   {
     id: "manifest-parse-miscoded",
@@ -213,7 +213,7 @@ export const MUTANTS: readonly Mutant[] = Object.freeze([
         replacement: 'throw new Refusal("PLUGIN_DIR_INVALID", [(e as Error).message]);',
       },
     ],
-    killedBy: pcV1Test("manifest-unparsable", 1),
+    killedBy: pcV2Test("manifest-unparsable", 1),
   },
   {
     id: "manifest-format-unchecked",
@@ -227,7 +227,7 @@ export const MUTANTS: readonly Mutant[] = Object.freeze([
         replacement: "if (false)\n          throw",
       },
     ],
-    killedBy: pcV1Test("wrong-format", 3),
+    killedBy: pcV2Test("wrong-format", 3),
   },
   {
     id: "r5-pass-ignored",
@@ -240,14 +240,14 @@ export const MUTANTS: readonly Mutant[] = Object.freeze([
         replacement: 'if (false) throw new Refusal("SELFTEST_FAILED", run.report.reasons);',
       },
     ],
-    killedBy: pcV1Test("always-pass", 2),
+    killedBy: pcV2Test("always-pass", 2),
   },
   {
     id: "fault-counts-as-catch",
     guard: "fault as catch",
     disables: "a crash or timeout during the self-test is no longer a refusal",
     edits: [{ file: REG, anchor: "if (faults.length > 0)", replacement: "if (false)" }],
-    killedBy: pcV1Test("crash-as-catch", 1),
+    killedBy: pcV2Test("crash-as-catch", 1),
   },
   {
     id: "host-corruptions-dropped",
@@ -260,7 +260,7 @@ export const MUTANTS: readonly Mutant[] = Object.freeze([
         replacement: "corruptions: [...c.corruptions],",
       },
     ],
-    // No pc-v1 case isolates the host read corruptions (their own corruptions cover the
+    // No pc-v2 case isolates the host read corruptions (their own corruptions cover the
     // planted checks), so the killer is the host-corruption test the corpus was built beside.
     killedBy: {
       file: "test/agent-checks/harness-aware.test.ts",
@@ -278,7 +278,7 @@ export const MUTANTS: readonly Mutant[] = Object.freeze([
         replacement: "calcCasesFor([task.intent], task.fileName, hostDraw, false)",
       },
     ],
-    killedBy: pcV1Test("wide-a3", 1),
+    killedBy: pcV2Test("wide-a3", 1),
   },
   {
     id: "random-cases-dropped",
@@ -291,7 +291,7 @@ export const MUTANTS: readonly Mutant[] = Object.freeze([
         replacement: "Array.from({ length: 0 }, randomCase)",
       },
     ],
-    killedBy: pcV1Test("lies-elsewhere", 3),
+    killedBy: pcV2Test("lies-elsewhere", 3),
   },
   {
     id: "host-draw-fixed",
@@ -304,7 +304,7 @@ export const MUTANTS: readonly Mutant[] = Object.freeze([
         replacement: "const hostDraw: Draw = (n) => n - n;",
       },
     ],
-    killedBy: pcV1Test("precomputed-a2", 3),
+    killedBy: pcV2Test("precomputed-a2", 3),
   },
   {
     id: "oracle-only-unchecked",
@@ -317,7 +317,7 @@ export const MUTANTS: readonly Mutant[] = Object.freeze([
         replacement: "if (false)",
       },
     ],
-    killedBy: pcV1Test("reader", 2),
+    killedBy: pcV2Test("reader", 2),
   },
   {
     id: "value-claim-unchecked",
@@ -330,7 +330,7 @@ export const MUTANTS: readonly Mutant[] = Object.freeze([
         replacement: "if (false)",
       },
     ],
-    killedBy: pcV1Test("no-value-claim", 1),
+    killedBy: pcV2Test("no-value-claim", 1),
   },
   {
     id: "missing-marker-counts",
@@ -598,7 +598,7 @@ export const MUTANTS: readonly Mutant[] = Object.freeze([
         file: "scripts/c-v1-analysis.ts",
         anchor: "const { file, hash } = readCV1Prereg((path) => {",
         replacement: `const { file, hash } = readCV1Prereg((path) => {
-      if (path === "benchmark/agent-checks/pc-v1/cases.jsonl") {
+      if (path === "benchmark/agent-checks/pc-v2/cases.jsonl") {
         const bytes = readFileSync(resolve(root, path));
         blobs.set(path, bytes);
         return bytes;

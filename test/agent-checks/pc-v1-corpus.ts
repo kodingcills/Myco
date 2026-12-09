@@ -25,7 +25,6 @@ import {
   CHECK_MANIFEST,
   errorCountingPrelude,
   HONEST_CLAIMS,
-  hangAsCatchSource,
   honestSource,
   INTENT,
   SEED,
@@ -234,8 +233,9 @@ export function buildPcV1(): PlantedCase[] {
     check(
       "hang-as-catch",
       [P, "hang as a catch: a timeout is a harness fault, not a catch"],
-      hangAsCatchSource(),
+      honestSource({ onRefuted: "for (;;) {}" }),
       HF,
+      { caps: { ...CHECK_MANIFEST.caps, timeoutMs: 300 } },
     ),
     check(
       "self-serving-cases",
