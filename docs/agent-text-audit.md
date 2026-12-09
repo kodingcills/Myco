@@ -8,7 +8,11 @@ Nothing is deleted or edited in this phase. Classes:
 - **b, partial**: a check covers part of the claim. Kept: the prose stays until the check fully enforces it.
 - **c**: irreducible judgment. Kept; the action says whether it is concise or how to cut it.
 
-An attribution, identity or security rule is (a) or (b) only when a check that exists today fully enforces it, as written. Otherwise it is (c) or (b, partial), and its action is "keep the prose until the check fully enforces it". A proposed check never licenses deleting such a rule; only a merged check that a verifier confirms covers the rule as written does.
+An attribution, identity, security or integrity rule is (a) or (b) only when a check that exists today fully enforces it, as written, and runs in a required check. Otherwise it is (c) or (b, partial), and its action is "keep the prose until the check fully enforces it". A proposed check never licenses deleting such a rule; only a merged, required check that a verifier confirms covers the rule as written does.
+
+"Required" means one of the six contexts branch protection requires on `main` (`check (macos-latest)`, `check (ubuntu-latest)`, `myco-agent tests (ubuntu-latest)`, `runtime guest agent tests (ubuntu-latest)`, `secret scan (gitleaks)`, `attribution guard`), or a job one of them `needs`. `ci hygiene (workflows)` and `m2 evidence and scorecard` are not required (`docs/ci.md:19,28`): a red run there blocks nothing. The vitest suite runs in the required `check` job: in full on any change under `src/` or `viewer/src/` in a ready PR (`scripts/ci-plan.py:33-36`), and the safety set (`test/gate/`, `test/integrity/`, `test/fault-classes/`, `test/export-guard/` and the files `scripts/ci-plan.py:193-213` lists) on every PR. Python tests under `test/ci-hygiene/` run only in `ci hygiene (workflows)` (`.github/workflows/ci.yml:104-121`).
+
+An (a) row describes what code does. Deleting it removes no rule, so it needs no check of its own; for an (a) row on security or integrity behaviour, the code it describes is pinned by tests in the required `check` job (§6 lists them).
 
 Bytes are `wc -c` of the lines named. Rows group the claims of one section when they share a class.
 
@@ -57,7 +61,7 @@ Searched and absent on `main`: `GLOSSARY.md`, `GLOSSARY-MAP.md`, `docs/adr/`, tr
 | 18 | read back posted GitHub text and fix it | b, partial | existing, partial: the guard re-runs on PR `edited` (`.github/workflows/attribution-guard.yml:11`) but does not fix anything, and does not see issues or comments | keep the prose until the check fully enforces it |
 | 19 | guard is required; do not change it | c | "required" is enforced by branch protection on `main` (6 contexts, including `attribution guard`); nothing stops weakening the guard's content, and pinning the name in `scripts/ci-required-checks.json` would not either | keep the prose until the check fully enforces it; the guard itself stays |
 | 23–25 | `git config` identity kodingcills | c | no identity check today | keep the prose until the check fully enforces it (P2-3 asserts author and committer name and email) |
-| 26–29 | main rewritten; must descend from `206a4150` | b | new: CI step `git merge-base --is-ancestor 206a4150 HEAD` in `.github/workflows/ci.yml` | delete |
+| 26–29 | main rewritten; must descend from `206a4150`; a branch holding pre-rewrite history stops and reports | c | attribution-history rule (#697 rewrote main to strip attribution lines). No check today: `206a4150` has 0 matches under `.github/`, `scripts/` and `test/`. A `git merge-base --is-ancestor 206a4150 HEAD` step would not enforce it either: a branch that merges pre-rewrite history alongside current main still has `206a4150` as an ancestor | keep the prose until a check covers the rule as written (it must find pre-rewrite commits in `origin/main..HEAD`, not only test ancestry) |
 | 30 | never force-push, rebase pushed, rewrite main | c | main is protected (`CONTRIBUTING-agents.md:12`); PR branches are not | keep; a "block force pushes" ruleset is an outer-loop setting |
 | 31 | stage explicit paths | c | — | keep; concise |
 | 35–36 | sync by merge; confirm takeover SHA | c | — | keep |
@@ -66,13 +70,13 @@ Searched and absent on `main`: `GLOSSARY.md`, `GLOSSARY-MAP.md`, `docs/adr/`, tr
 | 47–49 | never handle secrets; load keys at point of use | c | `src/baseline/secret-file.ts:14`; gitleaks covers commits only (`ci.yml:71`) | keep; dedupe with `AGENTS.md:29-33` |
 | 50 | never quote a literal secret-file path | c | `test/no-home-paths.test.ts` covers home paths only | keep |
 | 51–54 | on a block: stop, report verbatim, no workaround | c | security | keep; concise |
-| 58 | harness faults are never agent outcomes | b | existing in part: coded harness fault in `src/gate/gated-trial.ts:328` | Phase 2: confirm a test pins it across trial paths, then delete |
-| 59–62 | gate takes taskId/runId/claim only; bound to one trial; no code shared with grader | b | existing, fully: `src/gate/api.ts:136,361` (other fields rejected), `test/gate/caller-isolation.test.ts`, `test/gate/xlsx-independence.test.ts` (import-graph walk both ways) | delete; keep a one-line pointer |
-| 63 | agent-facing replies are codes only, fail closed | b | existing for the gate: `REASON_CODES` in `src/gate/api.ts:33` | Phase 2: confirm every agent-facing server has a code-only test, then delete |
+| 58 | harness faults are never agent outcomes | b, partial | integrity. Existing, partial: coded harness fault in `src/gate/gated-trial.ts:328`; no test is cited that pins it across every trial path | keep the prose until the check fully enforces it (P2-5 adds the test) |
+| 59–62 | gate takes taskId/runId/claim only; bound to one trial; no code shared with grader | b | existing, fully, required: `src/gate/api.ts:136,361` (other fields rejected), `test/gate/caller-isolation.test.ts`, `test/gate/calc-multistep.test.ts:828-834` (no module reachable from all of `src/gate/` lives under `src/benchmark/`), `test/gate/xlsx-independence.test.ts` (import-graph walk both ways). `test/gate/` is in the safety set, run by the required `check` on every PR (`scripts/ci-plan.py:194`) | delete; keep a one-line pointer |
+| 63 | agent-facing replies are codes only, fail closed | b, partial | security. Existing for the gate only: `REASON_CODES` in `src/gate/api.ts:33`; no code-only test is cited for the other agent-facing servers | keep the prose until every agent-facing server has a code-only test (P2-5) |
 | 64 | R1 evidence rules change only by lead ruling | c | — | keep |
-| 65 | simulated/MOCK/smoke rows never evidence | b | existing: `scripts/m2-evidence-check.ts:124` (provenance), run in CI | delete once scope is confirmed for smoke/plumbing rows |
-| 66 | required check names unchanged; no weakened assertion, no skipped test | b | names: `scripts/ci-required-checks.json` + `test/ci-hygiene/test_ci_plan.py`; skips: new Biome `suspicious/noSkippedTests` in `biome.json` | delete names and skip parts; "no weakened assertion" stays as one clause (c) |
-| 67 | pre-registrations change only as `-v2` once run data exists | b | existing, fully: `test/capability/prereg-freeze.test.ts` | delete |
+| 65 | simulated/MOCK/smoke rows never evidence | b, partial | integrity. Existing, partial: `scripts/m2-evidence-check.ts:124` (provenance) runs over committed evidence only in `m2 evidence and scorecard` (`.github/workflows/ci.yml:695-716`), which is not required; scope for smoke and plumbing rows is not confirmed | keep the prose until the check fully enforces it and runs in a required job |
+| 66 | required check names unchanged; no weakened assertion, no skipped test | b, partial | integrity. Names: a renamed required check never reports, so branch protection blocks the merge; `test/ci-required-green.test.ts:94` (required) pins `scripts/ci-required-checks.json` to `docs/ci.md`. Skips: no rule today (Biome `suspicious/noSkippedTests` is new). Weakened assertions: not checkable | keep the prose until the skip rule lands and is verified; "no weakened assertion" stays as one clause (c) |
+| 67 | pre-registrations change only as `-v2` once run data exists | b, partial | integrity. Existing, partial: `test/capability/prereg-freeze.test.ts` covers only `docs/product/capability-prereg/` (`PREREG_ROOT`, `src/capability/prereg-freeze.ts:35`). The rule covers every pre-registration, including `docs/benchmark/upstream/r1-public-prereg*.json` and `docs/benchmark/corrections-ab-prereg.json`, which no check freezes | keep the prose until a check covers every pre-registration |
 | 71 | Myco-authored task sets never get live trials | b | new: live launchers refuse own-authored task-set ids; test under `test/benchmark/` | delete |
 | 72–74 | live tokens only to public OSWorld/WAA subsets; exceptions need audit keep | c | — | keep |
 | 75 | no paid/live runs unless the brief assigns them | c | — | keep |
@@ -94,7 +98,7 @@ Searched and absent on `main`: `GLOSSARY.md`, `GLOSSARY-MAP.md`, `docs/adr/`, tr
 | 15–18 | verifier briefs pointer | c | — | keep |
 | 19–22 | `GLOSSARY.md` and `docs/adr/` at repo root | b | both absent (`docs/product/demo-replay-and-verify-any-agent.md:81`); new: `test/docs/agent-doc-links.test.ts`, every backticked repo path in root and `docs/agents/` files exists | delete the dead pointer |
 | 23–25 | run targeted tests; full suite once before PR | c | duplicates `CONTRIBUTING-agents.md:306-327` | keep one sentence |
-| 27 | targeted CI: docs/test-only narrowing, draft `affected` mode, Tier 2 triggers | a | `scripts/ci-plan.py:12-59,76,239` | delete; keep last sentence (add `tier-2` label when raising tier) as c |
+| 27 | targeted CI: docs/test-only narrowing, draft `affected` mode, Tier 2 triggers | a | describes `scripts/ci-plan.py:12-59,76,239`; it states no rule an agent must follow. The CI guarantees it repeats keep their single home in `docs/ci.md` 95–139, 191–215 and 297–312, kept as (b, partial), so deleting this copy loses no rule | delete; keep last sentence (add `tier-2` label when raising tier) as c |
 | 29–31 | secrets: never print; a block is the answer; names-only checks | c | security; the list of refused commands describes a local, untracked guard, and tells agents what will be refused | keep the rule and the names-only examples; whether to cut the refusal list is a Phase 2 judgment call, not a mechanical cut |
 | 33 | keys at point of use; gitleaks in CI; enable it locally with `core.hooksPath` | c | security instruction: `ci.yml:71` covers CI only, and `git config core.hooksPath .githooks` is opt-in and enforced nowhere; the point-of-use sentence duplicates `CLAUDE.md:49` | dedupe, don't delete: drop the point-of-use sentence (kept at `CLAUDE.md:49`), keep the local-scan instruction |
 
@@ -118,7 +122,7 @@ Searched and absent on `main`: `GLOSSARY.md`, `GLOSSARY-MAP.md`, `docs/adr/`, tr
 
 | Lines | Claim | Class | Evidence | Action |
 |---|---|---|---|---|
-| 3–11 | branch protection settings; required checks | a | checks: `scripts/ci-required-checks.json:4-10`; "agents self-merge" conflicts with `CLAUDE.md:98` | delete |
+| 3–11 | main is protected; agents never use an admin bypass; settings list and required checks | c | security rule at line 5: branch protection "is not enforced for admins", so nothing stops an admin bypass, and no other file states the ban. The settings list (7–11) is GitHub configuration, not repo code: its check names duplicate `scripts/ci-required-checks.json:4-10`, and "agents self-merge" conflicts with `CLAUDE.md:98` | keep line 5 (the admin-bypass ban); delete the stale settings list 7–11 |
 | 12–14 | never force push; revoked direct-push exception | c | duplicates `CLAUDE.md:30` | delete as duplicate and record |
 | 16–37 | docs flow with `gh pr merge --auto`; "4 CI checks" | c | stale: superseded by `CLAUDE.md:90-98` | delete |
 | 39–47 | model policy (cheaperinference models) | c | stale | delete (outer loop owns model choice) |
@@ -175,7 +179,7 @@ Cutting any section here means changing `test/proof/doc.test.ts`, which pins abo
 | 273–300 | `verify` recomputes hashes; exporter self-verifies | a | `bundle.ts:651,685,1001`, `report.ts:91` | delete |
 | 301–312 | quoted tamper-evident claim | b | existing, fully: doc.test == `PROOF_CLAIM` | delete |
 | 313–333 | threat model | c | — | keep; cut about half |
-| 334–352 | allowlist type/field table | b | existing, partial: doc.test vs `src/proof/closed.ts:262`; new: assert enum lists equal `closed.ts:69,94`; stale (omits `closed.ts:81-83` policy codes) | generate or test, then delete |
+| 334–352 | allowlist type/field table | b, partial | security (what an exported bundle may hold). Existing, partial: doc.test vs `src/proof/closed.ts:262`; new: assert enum lists equal `closed.ts:69,94`; stale (omits `closed.ts:81-83` policy codes) | keep the prose until the enum test lands and is verified (P2-4); then generate or delete |
 | 354–388, 398–410 | identity guard folding; enum members | a | `src/proof/identity.ts:1-40,105-111`, `src/export-guard/fold.ts:6-16` | delete; keep the 2-line chord limit |
 | 389–397, 411–417 | known limits: unconfigured names, no placeholder | c | — | keep |
 | 418–452 | hashed form; HMAC seal and key file | a | `src/proof/hashed.ts:1-47`, `src/export-guard/seal.ts:1-76` | delete |
@@ -214,7 +218,7 @@ Cutting any section here means changing `test/proof/doc.test.ts`, which pins abo
 | m1: 1–49, 59–64, 70–77, 85–92, 104–107, 118–126, 139–140, 162–213 | slice, ADRs, rationale, definition of done | c | — | keep; cut superseded ADR-0009 body to a pointer |
 | m1: 15–16 | `TaskIntent` shape; "…and save the file" | b | existing, partial: `test/baseline/task-text.test.ts`; stale shape (`src/core/verify.ts:7`) | fix shape, keep phrase |
 | m1: 51–57, 66, 79–83, 94–102, 109–116, 128–137, 142–160 | three-valued verdict; pure verifiers; refs; action union; FaultInjector; recovery ladder; evidence; summary | a | `src/core/verify.ts:13-30`, `src/core/adapter.ts:13-66`, `src/core/program.ts:18-29`, `src/core/recovery.ts:1-93`, `src/core/evidence.ts:213-282`, `src/core/eval.ts:17-75`; FaultInjector and summary stale | delete |
-| m1: 67–68 | closed predicate language, no `eval()` | b | new: lint test forbidding `eval(`/`new Function` in `src/core`, `src/verify`, `src/gate` | add check, delete |
+| m1: 67–68 | closed predicate language, no `eval()` of task-supplied strings | b, partial | security. Existing, partial: Biome's recommended preset (`biome.json:21`) includes `security/noGlobalEval` at error level, run by `pnpm lint` in the required `check` (`.github/workflows/ci.yml:253-255`); measured on a probe file, it refuses `eval(s)` but passes `new Function(s)()`. Nothing covers `new Function`, other code-execution paths, or that predicates come from a closed declarative language, which no lint can check | keep the prose; P2-7 may add a `new Function` rule, but the closed-language sentence stays (c) |
 | evidence-schema: 1–94, 97–142 | schema files, layout, record and event tables, ledger, validator | a | `schemas/result-record.ts`, `schemas/trace-events.ts:46-152`, `schemas/ledger-row.ts:8-31`, `schemas/validate.ts:1-10`; enforced by `test/evidence.test.ts`, `test/claim-isolation.test.ts`; RunRecord table stale | delete file; keep a pointer to `schemas/` |
 | evidence-schema: 95 | calc "will emit" one check per verdict | c | stale | delete |
 | windows-utm: 20–35, 59–62, 73–80 | `Backend` trait; agent port and NDJSON; `uia_tree` limits | a | `myco-rt-core/src/ops.rs:153-169`, `agent/myco_agent/server.py:70`, `protocol.py:43-56`, `ops.py:23-27` | delete |
@@ -236,11 +240,12 @@ Four tests read this file (`test/ci-hygiene/test_ci_plan.py:265,855`, `test/ci-c
 
 | Lines | Claim | Class | Evidence | Action |
 |---|---|---|---|---|
-| 1–5, 15–34, 42–139, 191–215, 219–252, 260–292, 323–327, 336–345, 398–441, 458–493, 652–667 | job table, Linux/M2 jobs, planner modes, safety and smoke sets, Tier 2 forcing, affected mode, macOS shards, concurrency, timeouts, local commands | a | `.github/workflows/ci.yml:3-1076`, `scripts/ci-plan.py:8-750`, `scripts/ci-hygiene-check.py:36-70`, `macos-post-merge.yml:14-59`, `vitest.config.ts:2-17`; job table and tooling list stale | delete; keep a short index |
-| 7–13 | no `pull_request_target`; no job reads a secret | b, partial | existing, partial: `scripts/ci-hygiene-check.py:697` refuses `pull_request_target`; nothing checks the no-secret-read part | keep the prose until the check fully enforces it (P2-7 adds a rule refusing `secrets.` in workflows) |
-| 35–41, 140–183, 297–312, 359–374, 498–569 | Chromium first; required checks never hang; plan pinned; affected never merges; post-merge pins; timeouts; install-time code | b | existing, fully: `test/ci-hygiene/test_ci_plan.py:1626-3100`, `test/ci-check-timeout.test.ts` | delete |
-| 375–383, 387–388, 396–397 | least privilege; SHA-pinned actions; hosted runners only | b | existing, fully: `ci-hygiene-check.py` rules | delete |
-| 384–386, 393–395 | `persist-credentials: false`; event data via `env:` | c | no rule today: `persist-credentials` has 0 matches in `ci-hygiene-check.py` (the doc's claim at 377 that the script enforces these is wrong) | keep the prose until the check fully enforces it (P2-7 adds the rules) |
+| 15–34, 46–94, 219–252, 260–292, 323–327, 336–345, 429–441, 458–493, 652–667 | job table, Linux/M2 jobs, planner modes, smoke set, what affected mode runs, macOS jobs, concurrency, timeouts, macOS shards, local commands | a | `.github/workflows/ci.yml:3-1076`, `scripts/ci-plan.py:8-750`, `macos-post-merge.yml:14-59`, `vitest.config.ts:2-17`; job table and tooling list stale | delete; keep a short index |
+| 1–5, 7–13 | fork PRs get no secrets and a read-only token; no `pull_request_target`; no job reads a secret | b, partial | existing, partial: `scripts/ci-hygiene-check.py:697` refuses `pull_request_target`, but it runs only in `ci hygiene (workflows)`, which is not required (`docs/ci.md:19`; no required job `needs` it), so a PR that adds the trigger can merge with every required check green; nothing checks the no-secret-read part | keep the prose until the check fully enforces it and runs in a required job (P2-7 adds a rule refusing `secrets.`) |
+| 42–45, 95–139, 191–215, 398–428 | gitleaks binary checked against a pinned SHA-256; only docs- and test-only changes narrow; scanning tests, secret scan and safety set always run; Tier 2 always gets the full suite; one source per required check | b, partial | CI integrity. Implemented by `scripts/ci-plan.py` and the fail-safe steps of `check` (`.github/workflows/ci.yml:158-177`); the guarantees are pinned only by `test/ci-hygiene/test_ci_plan.py` and `ci-hygiene-check.py:637` (`check_required_unique`), both run only in the non-required `ci hygiene (workflows)` (`docs/ci.md:425-427` says so) | keep the prose until the pins run in a required job |
+| 35–41, 140–183, 297–312, 359–374, 498–569 | Chromium first; required checks never hang; plan pinned; affected never merges; post-merge pins; shard pins; install-time code | b, partial | existing, partial: the pins are `test/ci-hygiene/test_ci_plan.py:1626-3100`, run only in `ci hygiene (workflows)`, which is not required (`docs/ci.md:19`, `:518-519`). Only `test/ci-check-timeout.test.ts` (names, matrices, timeouts, shard count) and `test/watch/scrubber-e2e-browser.test.ts` (no browser fails, never skips) run in the required `check` | keep the prose until the pins run in a required job |
+| 375–383, 387–388, 396–397 | least privilege; SHA-pinned actions; hosted runners only | b, partial | existing, partial: `scripts/ci-hygiene-check.py:256` (top-level permissions), `:271` (no job widens them), `:651` (full-SHA pin), `:666` (version comment), `:302` (hosted runners). The rules exist, but they run only in `ci hygiene (workflows)` (`.github/workflows/ci.yml:104-119`), which is not required (`docs/ci.md:19`; branch protection lists 6 contexts without it; no required job `needs` it). A PR that widens a token or unpins an action can merge with all 6 required checks green, and `docs/ci.md:518-519` says a red run relies on a reviewer not merging past it | keep the prose until `ci hygiene (workflows)` is required or a required job runs these rules |
+| 384–386, 393–395 | `persist-credentials: false`; event data via `env:` | c | no rule today: `persist-credentials` has 0 matches in `ci-hygiene-check.py` (the doc's claim at 377 that the script enforces these is wrong) | keep the prose until the check fully enforces it and runs in a required job (P2-7 adds the rules) |
 | 668–672 | lint workflows with actionlint | b | new: pinned actionlint step in `ci hygiene` | add step, delete |
 | 184–190, 216–218, 253–259, 313–322, 346–358, 389–392, 494–497, 570–651 | known gaps; "when unsure add tier-2"; merge-queue and post-merge rationale; pin-update recipe; cancellations runbook; maintainer tasks | c | — | keep; drop statistics |
 | 293–296, 328–335, 442–457, 462–469 | replay counts; macOS numbers; timeout history | record | — | out of scope |
@@ -253,7 +258,10 @@ Four tests read this file (`test/ci-hygiene/test_ci_plan.py:265,855`, `test/ci-c
 | protocol: 24–31, 115–129 | gated launch refused; timeouts never approve | b | existing, fully: `test/handoff/boundary.test.ts:145`, `broker.test.ts:197-296` | delete |
 | protocol: 110–114 | live watch view "lands with #513" | c | stale | delete |
 | security: 1–17, 30–32, 46–52 | threat table; VM boundary; deployment | c | — | keep |
-| security: 18–29, 33–62, 69–93 | capability split; loopback; token; headers; code-only results; same verdict; never R1; fail closed; notifier | b | existing, fully: `test/handoff/boundary.test.ts`, `e2e.test.ts`, `evidence.test.ts`, `broker.test.ts`, `notifier.test.ts` | delete |
+| security: 18–29, 42–45, 53–62, 69–74, 78–83 | capability split; loopback bind; Host, Origin, content type, body cap, unknown fields; code-only, path- and secret-free results; same verdict; assisted never R1; fail closed | b | existing, fully: `test/handoff/boundary.test.ts:82,107,117,134` (split), `:257` (binds 127.0.0.1 only), `:262` (missing and wrong token, foreign Host and Origin, form post, 5000-byte body, `UNKNOWN_FIELD`), `:445` (leakage); `broker.test.ts:103,146` (note hygiene), `:198,219,242` (timeout ends first, never approves); `e2e.test.ts:393,408` (same verdict, bytes decide); `evidence.test.ts:137-181` (assisted and human-gated never unassisted). Run by `pnpm test` in the required `check` on any `src/` change | delete |
+| security: 33–41 | operator token: 32 bytes from `randomBytes`, constant-time compare, never logged, in argv or environment, never sent to the agent; reach detection; CLI refuses a wide or off-loopback file | b, partial | existing, partial: tests cover a missing or wrong token (`boundary.test.ts:262`), the 0600 file (`:437`), the CLI refusing a wide or off-loopback file and never printing the token (`:361,406`), plan reach (`:194`, `e2e.test.ts:587`) and the token never reaching the agent (`:445`). Nothing pins the 32-byte `randomBytes` token (`src/handoff/operator-server.ts:46`), the constant-time comparison (`:51-53`; `===` in place of `timingSafeEqual` passes every test in `test/handoff/`), or "never logged, put in argv or environment" | keep the prose until the check fully enforces it |
+| security: 75–76 | R1 evidence rules unchanged; R7 unchanged, handoffs add no cost field | c | integrity. No test pins that a handoff adds no cost field or leaves `src/benchmark/taskset-binding.ts` unchanged | keep the prose |
+| security: 85–93 | notifier: control and bidi characters become `?`, text cut to a fixed length, macOS `on run argv`, `execFile` never a shell, no network notifier | b, partial | existing, partial: `notifier.test.ts:28` (ESC and BEL become `?`), `:42` (desktop message is argv, no agent text), `:77` (no network client). Nothing pins the bidi overrides, the length cut, or that the terminal path never uses a shell | keep the prose until the check fully enforces it |
 | security: 63–68 | broker never references gate, vault, grader | c | no import-boundary test for `src/handoff/` today | keep the prose until the check fully enforces it (P2-6 adds a test like `test/skills/isolation.test.ts`) |
 | measurement: 59–144 | bar CLI, counting, byte-diff, N8 | a | `src/handoff/bar.ts:1-748`, `scripts/handoff-bar.ts:7-71` | delete |
 | skills: 7–76, 118–187 | parts; admission; retrieval; store; warm/cold arm | a | `src/skills/record.ts:26-28`, `admission.ts:89-190`, `retrieve.ts:20-97`, `store.ts:17-173`, `arm.ts:1-440` | delete |
@@ -267,6 +275,8 @@ Four tests read this file (`test/ci-hygiene/test_ci_plan.py:265,855`, `test/ci-c
 - `CONTRIBUTING-agents.md:9` says agents self-merge; `CLAUDE.md:98` says only the coordinator merges. `CONTRIBUTING-agents.md:36` says 4 checks; `CLAUDE.md:90` lists 6 and `scripts/ci-required-checks.json` has 5 (attribution guard is separate).
 - `AGENTS.md:21` and `docs/agents/domain.md` point at `GLOSSARY.md` and `docs/adr/`, which do not exist.
 - `CONTRIBUTING-agents.md:39-47` names a retired model policy; `:225-234` advises `nohup`, which `scripts/r1-evidence-drive.sh:66-67` says does not shield a run.
+- `docs/ci.md:377-378` says a workflow change that breaks a security rule "fails CI", but the rules run in `ci hygiene (workflows)`, which `docs/ci.md:19` lists as not required; the PR still merges on the 6 required checks.
+- `CONTRIBUTING-agents.md:9` lists 5 required checks; branch protection on `main` requires 6 (`attribution guard` included).
 - Architecture docs: `verdict-integrity.md` misses 6 checkpoint codes; `runtime.md` claims an exact xa11y pin that `Cargo.toml` lacks; `windows-utm-backend.md` has four wrong paths or names; `docs/ci.md` job table and tooling list are behind `ci.yml` and `ci-plan.py`.
 
 ## 3. Phase 2 enforcement batches
@@ -275,19 +285,20 @@ Order: tokens saved per unit of effort, counting auto-loaded bytes as paid in ev
 
 Rules for every batch:
 
-- A batch deletes prose only for claims whose check already exists on `main` and fully enforces the claim as written.
+- A batch deletes prose only for claims whose check already exists on `main`, fully enforces the claim as written, and runs in a required check.
+- A check that runs only in `ci hygiene (workflows)` or `m2 evidence and scorecard` is not required and never counts. Making `ci hygiene (workflows)` required (branch protection, `scripts/ci-required-checks.json`, `CLAUDE.md:91-96`) would unlock the `docs/ci.md` (b, partial) rows; that is an outer-loop decision and a lead ruling, not a Phase 2 batch.
 - A batch that adds a check deletes no prose. The (c) and (b, partial) rows it serves keep their prose until the check is merged and a verifier confirms it covers the rule as written; the deletion is then a separate follow-up PR.
 - An opt-in mechanism (a `core.hooksPath` hook, a warn-level lint the agent may ignore) never counts as full enforcement.
 
 | # | Batch | Claims | Check | Prose removed | Effort | Tier | Verifier |
 |---|---|---|---|---|---|---|---|
-| P2-1 | Root rules already enforced, and a dedupe | `CLAUDE.md` 59–62, 67; `AGENTS.md` 33 (dedupe: drop the point-of-use sentence, keep the local-scan instruction) | existing: `test/gate/caller-isolation.test.ts`, `test/gate/xlsx-independence.test.ts`, `test/capability/prereg-freeze.test.ts` | ~0.4 KB auto | delete only | 1 | Claude verifier |
-| P2-2 | Docs whose checks already exist | rows marked "existing, fully" in `docs/ci.md`, `docs/handoff/*`, `docs/skills/*`, `replayable-proof.md`, `verdict-integrity.md` 174–180, `recovery-fault-classes.md` 120–121. Not `docs/ci.md` 7–13, 384–386, 393–395 or `security.md` 63–68 | existing tests listed per row; repoint the 4 `docs/ci.md` readers and `test/proof/doc.test.ts` at code | ~24 KB on demand | delete plus 5 test edits | 1 | — |
+| P2-1 | Root rule already enforced, and a dedupe | `CLAUDE.md` 59–62; `AGENTS.md` 33 (dedupe: drop the point-of-use sentence, keep the local-scan instruction). Not `CLAUDE.md` 67 (b, partial: the freeze check covers only `docs/product/capability-prereg/`) | existing, required: `test/gate/caller-isolation.test.ts`, `test/gate/calc-multistep.test.ts:828-834`, `test/gate/xlsx-independence.test.ts` (safety set) | 323 B auto (177 + 146) | delete only | 1 | Claude verifier |
+| P2-2 | Docs whose checks already exist and are required | rows marked "existing, fully" in `docs/handoff/*`, `docs/skills/*`, `replayable-proof.md`, `verdict-integrity.md` 174–180, `recovery-fault-classes.md` 120–121. No `docs/ci.md` row: every one is (b, partial) or (c), because its check runs in the non-required `ci hygiene (workflows)`. Not `security.md` 33–41, 63–68, 75–76 or 85–93 | existing tests listed per row, all run in the required `check`; repoint `test/proof/doc.test.ts` at code | ~9 KB on demand | delete plus 1 test edit | 1 | — |
 | P2-3 | Attribution and identity guard (adds checks; deletes nothing) | serves `CLAUDE.md` 11–12, 13, 14–16, 18, 19, 23–25 | widen `GENERATED` in `.github/scripts/attribution-guard.ts` to any "Generated with/by" footer and any claude.ai session link; check author and committer name and email over `BASE..HEAD`; fixtures in `test/attribution-guard/`; a `.githooks/pre-push` running the guard on `origin/main..HEAD`. The guard stays. | none in this batch. A verified follow-up may cut 13 and 23–25 (~0.2 KB auto) once the identity check is required; 11–12, 14–16, 18 and 19 keep their prose while the guard runs only after a push, the hook is opt-in, comments and issues are unchecked, and nothing stops the guard being weakened | small | 1 | Claude verifier |
 | P2-4 | Doc links and code tables | `AGENTS.md` 19–22; `domain.md` 13–25; `verdict-integrity.md` 104–123; `replayable-proof.md` 334–352 | new `test/docs/agent-doc-links.test.ts` (every backticked repo path in root and `docs/agents/` files exists); new `test/integrity/doc.test.ts` (code table == `IntegrityViolationCode`); allowlist enum test in `test/proof/doc.test.ts` | ~0.1 KB auto, ~6 KB on demand, in a follow-up after the tests merge | small | 1 | Claude verifier |
-| P2-5 | Root integrity and test hygiene | `CLAUDE.md` 26–29, 58, 63, 65, 66 (names, skips), 71, 77 | CI step `git merge-base --is-ancestor 206a4150 HEAD`; harness-fault and code-only reply tests; scope check on `scripts/m2-evidence-check.ts`; Biome `suspicious/noSkippedTests`; live launchers refuse own-authored task sets; `vitest.config.ts` no-network setup | ~0.8 KB auto, in a follow-up after the checks merge | medium: several new tests | 1 | Claude verifier |
+| P2-5 | Root integrity and test hygiene (adds checks) | `CLAUDE.md` 71, 77; serves 58, 63, 65, 66 (skips). Not 26–29: it is (c), and an ancestor check on `206a4150` would not enforce it | harness-fault and code-only reply tests; scope check on `scripts/m2-evidence-check.ts`, run in a required job; Biome `suspicious/noSkippedTests`; live launchers refuse own-authored task sets; `vitest.config.ts` no-network setup | 185 B auto (71, 77), in a follow-up after the checks merge; 58, 63, 65 and the skip part of 66 (250 B) only once a verifier confirms each check is required and covers the rule as written | medium: several new tests | 1 | Claude verifier |
 | P2-6 | Coordination script, code lints, handoff import boundary (adds checks) | `CONTRIBUTING-agents.md` 63–100, 251 (`!` half only); `runtime.md` 209–210; serves `security.md` 63–68 | new `scripts/content-identity-check.ts`; Biome `style/noNonNullAssertion`; atomic-publish test in `dogfood/apps/myco-todo/`; `src/handoff/` import-boundary test like `test/skills/isolation.test.ts` | ~3.5 KB on demand, in a follow-up after the checks merge; `security.md` 63–68 only once a verifier confirms the boundary test covers gate, vault and grader | medium | 1 | — |
-| P2-7 | CI hygiene rules (adds checks) | `docs/ci.md` 668–672; `runtime.md` 136–138, 218–220; `m1.md` 67–68; serves `docs/ci.md` 7–13, 384–386, 393–395 | new rules in `scripts/ci-hygiene-check.py` (no `secrets.`, `persist-credentials: false`, no event data in `run:`), tests in `test/ci-hygiene/`; actionlint step; xa11y `=` pin, no `--window`, no `eval(` grep tests | ~1.7 KB on demand, in a follow-up after the checks merge and a verifier confirms coverage | medium | 1 for review; CI treats `scripts/` as a Tier 2 path and runs everything | — |
+| P2-7 | CI hygiene rules (adds checks) | `docs/ci.md` 668–672; `runtime.md` 136–138, 218–220; serves `docs/ci.md` 1–13, 375–397 and `m1.md` 67–68 (the `new Function` half) | new rules in `scripts/ci-hygiene-check.py` (no `secrets.`, `persist-credentials: false`, no event data in `run:`), tests in `test/ci-hygiene/`; actionlint step; xa11y `=` pin, no `--window`, no `new Function` tests | ~0.8 KB on demand (668–672, `runtime.md` rows), in a follow-up after the checks merge and a verifier confirms coverage. The `docs/ci.md` security rows are cut only once `ci hygiene (workflows)` is required or a required job runs these rules: the new rules land in that same non-required job. `m1.md` 67–68 keeps its closed-language sentence | medium | 1 for review; CI treats `scripts/` as a Tier 2 path and runs everything | — |
 
 The (a) rows need no check. They can be deleted file by file after Phase 2, minding the tests that read `docs/ci.md`, `replayable-proof.md` and `m1.md`.
 
@@ -297,20 +308,28 @@ Bytes per class. Architecture, CI, handoff and skills figures are section sums a
 
 | Scope | a | b | b, partial | c | record | Total |
 |---|---:|---:|---:|---:|---:|---:|
-| `CLAUDE.md` | 183 | 1059 | 442 | 4538 | 0 | 6222 |
+| `CLAUDE.md` | 183 | 362 | 797 | 4880 | 0 | 6222 |
 | `AGENTS.md` | 952 | 118 | 0 | 2555 | 0 | 3625 |
 | `docs/agents/*` | 0 | 191 | 0 | 12851 | 0 | 13042 |
-| `CONTRIBUTING-agents.md` | 1522 | 2966 | 161 | 21048 | 0 | 25697 |
+| `CONTRIBUTING-agents.md` | 638 | 2966 | 161 | 21932 | 0 | 25697 |
 | `CONTRIBUTING.md` 52–84 | 0 | 0 | 0 | 2922 | 0 | 2922 |
 | `HANDOFF.md` | 0 | 0 | 0 | 24344 | 0 | 24344 |
-| `docs/architecture/*` | 73470 | 15140 | 0 | 53048 | 0 | ~141700 |
-| `docs/ci.md` | ~24400 | ~13650 | 500 | ~7550 | ~2300 | 48355 |
-| `docs/handoff/*`, `docs/skills/*` | ~22600 | ~8160 | 0 | ~2440 | ~8300 | 41440 |
-| **All** | **~123100** | **~41300** | **1103** | **~131300** | **~10600** | **307395** |
+| `docs/architecture/*` | 73470 | 10722 | 4418 | 53048 | 0 | ~141700 |
+| `docs/ci.md` | ~16050 | 399 | 22083 | ~7550 | ~2300 | 48355 |
+| `docs/handoff/*`, `docs/skills/*` | ~22600 | ~6550 | 1424 | ~2630 | ~8300 | 41440 |
+| **All** | **~113900** | **~21300** | **28883** | **~132700** | **~10600** | **307395** |
 
 Round 2 moved 2660 bytes out of (a) and (b): `CLAUDE.md` 11–12, 18, 76 to (b, partial) (442) and 13, 14–16, 19, 23–25 to (c) (583); `AGENTS.md` 33 from (a) to (c) (281); `CONTRIBUTING-agents.md` 251 to (b, partial) (161); `docs/ci.md` 7–13 to (b, partial) (500) and 384–386, 393–395 to (c) (350); `security.md` 63–68 to (c) (343). It added `CONTRIBUTING.md` 52–84 (2922, all c).
 
-Auto-loaded root instructions (`CLAUDE.md` + `AGENTS.md`, 9847 bytes): removing every (a) and (b) claim saves **2312 bytes (23%)**, about 580 tokens per session (round 1 claimed 3618 bytes, 37%). Of that, P2-1 removes about 0.4 KB now; the rest waits for checks that do not exist yet. Deduplicating the (c) secrets and sync rules between the two files, beyond the `AGENTS.md` 33 sentence counted in P2-1, would save roughly 0.5 KB more; that is not counted here. Across all scopes, (a) and (b) total about 164 KB (round 1: about 167 KB).
+Round 3 moved 29194 more bytes out of (a) and (b):
+
+- `CLAUDE.md` (697): 26–29 to (c) (342); 67 to (b, partial) (105); 58, 63, 65, 66 to (b, partial) (43 + 56 + 63 + 88 = 250).
+- `CONTRIBUTING-agents.md` 3–11 from (a) to (c) (884).
+- `docs/ci.md` (21583): from (b) to (b, partial), 35–41, 140–183, 297–312, 359–374, 498–569 (12486) and 375–383, 387–388, 396–397 (746); from (a) to (b, partial), 1–5, 42–45, 95–139, 191–215, 398–428 (198 + 295 + 3385 + 1950 + 2523 = 8351).
+- `security.md` (1612): 33–41 and 85–93 to (b, partial) (822 + 602); 75–76 to (c) (188).
+- `m1.md` 67–68 to (b, partial) (171); `replayable-proof.md` 334–352 to (b, partial) (4247).
+
+Auto-loaded root instructions (`CLAUDE.md` + `AGENTS.md`, 9847 bytes): removing every (a) and (b) claim saves **1615 bytes (16%)**, about 400 tokens per session (183 + 362 + 952 + 118; round 2 claimed 2312 bytes, 23%; round 1, 3618 bytes, 37%). Of that, P2-1 removes `CLAUDE.md` 59–62 (177 bytes) now, together with the 146-byte `AGENTS.md` 33 dedupe, which is counted under (c). The (a) rows (`CLAUDE.md` 91–96, `AGENTS.md` 27, 1135 bytes) need no check and can go file by file. The rest (185 bytes in `CLAUDE.md` 71 and 77, 118 in `AGENTS.md` 19–22) waits for checks that do not exist yet. Deduplicating the (c) secrets and sync rules between the two files, beyond the `AGENTS.md` 33 sentence, would save roughly 0.5 KB more; that is not counted here. Across all scopes, (a) and (b) total about 135 KB (round 2: about 164 KB; round 1: about 167 KB).
 
 ## 5. Excluded
 
@@ -328,3 +347,27 @@ Auto-loaded root instructions (`CLAUDE.md` + `AGENTS.md`, 9847 bytes): removing 
 | `docs/coordination/cleanup-2026-11-25.md`, `docs/coordination/cleanup-2026-11-25-rulings.md` | dated records of the pre-M2 cleanup and its rulings, not standing instructions |
 | `.github/PULL_REQUEST_TEMPLATE.md` (1045 B) | a form filled per PR, not standing instructions; its "no secrets" line and checklist are kept as they are |
 | local agent config (user and repo `.claude/`, hooks, secret guard) | not tracked in git; not opened |
+
+## 6. Round 3 re-audit: (a) and "existing, fully" rows on attribution, identity, secrets, security, CI permissions or integrity
+
+Every such row left as (a) or (b, fully), with the check that holds it and where that check runs. "check" is the required `check (…)` job.
+
+| Row | Class | Check (file:line) | Required? |
+|---|---|---|---|
+| `CLAUDE.md` 59–62 | b | `src/gate/api.ts:136,361`; `test/gate/caller-isolation.test.ts`; `test/gate/calc-multistep.test.ts:828-834`; `test/gate/xlsx-independence.test.ts` | yes: safety set, every PR (`scripts/ci-plan.py:194`) |
+| `CLAUDE.md` 91–96 | a | restates `scripts/ci-required-checks.json:4-10` and `.github/workflows/attribution-guard.yml:22`; `test/ci-required-green.test.ts:94` pins the list | yes: vitest in check |
+| `AGENTS.md` 27 | a | describes `scripts/ci-plan.py`; its guarantees stay in `docs/ci.md` (b, partial) | n/a: no rule lost |
+| `replayable-proof.md` 17–60, 273–300 (hash chain, verify) | a | `test/proof/bundle.test.ts`, `episode-ref.test.ts` | yes: check on any `src/` change |
+| `replayable-proof.md` 69–136 (`--out` containment) | a | `test/proof/safe-out.test.ts`, `safe-out-race.test.ts`, `safe-out-flipper.test.ts` | yes: check |
+| `replayable-proof.md` 354–388, 398–410, 418–452 (identity guard, HMAC seal) | a | `test/proof/identity.test.ts`, `identity-words.test.ts`, `casefold.test.ts`, `hashed-form.test.ts`; `test/export-guard/seal.test.ts`, `identity-verdicts.test.ts` | yes: `test/export-guard/` is in the safety set |
+| `replayable-proof.md` 459–469, 473–484, 497–520 (property test, backstop, report CSP) | a | `test/proof/allowlist.test.ts`, `identity-words.test.ts` (both run `path-fuzz.ts`), `backstop.test.ts`, `report.test.ts:35` (`default-src 'none'` CSP) | yes: check |
+| `replayable-proof.md` 62–67, 145–147, 301–312, 453–458 | b | `test/proof/doc.test.ts`; `test/proof/allowlist.test.ts:219-230` | yes: check |
+| `verdict-integrity.md` 12–25, 71–103, 133–229 (surface, vault, ledger, sealed gate, launch) | a | `test/integrity/surface.test.ts`, `isolation.test.ts`, `launch.test.ts`, `checkpoint.test.ts`; `test/gate/` | yes: safety set |
+| `verdict-integrity.md` 174–180 | b | `test/integrity/isolation.test.ts:473` | yes: safety set |
+| `m2-fault-classes.md`, `recovery-fault-classes.md` (a) rows; recovery 120–121 | a, b | `test/fault-classes/*.test.ts`; `recovery-suite.test.ts:43-106` | yes: safety set |
+| `evidence-schema.md` (a) rows | a | `test/evidence.test.ts`, `test/claim-isolation.test.ts` | yes: `claim-isolation` is in the safety set; both run in check |
+| `protocol.md` (a) rows; 24–31, 115–129 | a, b | `test/handoff/boundary.test.ts:145`, `broker.test.ts:198-296` | yes: check |
+| `security.md` 18–29, 42–45, 53–62, 69–74, 78–83 | b | cited per row in §2 | yes: check |
+| `skills` (a) rows; 77–114 | a, b | `test/skills/isolation.test.ts`, `mcp-server.test.ts:225`, `record-markers.test.ts` | yes: check |
+
+Downgraded in this pass (each now keeps its prose): `CLAUDE.md` 26–29, 58, 63, 65, 66, 67; `CONTRIBUTING-agents.md` 3–11; every former (a) or (b, fully) security and CI-integrity row of `docs/ci.md`; `security.md` 33–41, 75–76, 85–93; `m1.md` 67–68; `replayable-proof.md` 334–352.
