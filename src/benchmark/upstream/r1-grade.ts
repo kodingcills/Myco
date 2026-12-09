@@ -43,9 +43,15 @@
  * (task, arm) has several RECORD lines in the measured-R1 results root (`<results root>/RECORD.md`,
  * written by `scripts/r1-evidence-drive.sh`), grade the last attempt that was not a usage-limit
  * pause, and exclude limit-hit attempts. This is a grading rule, not a pre-registration change:
- * the frozen v7 file is untouched and there is no v8. PENDING IMPLEMENTATION: this module grades
- * one run directory per call (`gradeR1Run`) and does not read RECORD.md or choose among
- * attempts; whatever selects the run directories to grade must apply this rule.
+ * the frozen v7 file is untouched and there is no v8. Enforced in `./r1-attempts.ts`
+ * (`gradeMeasuredR1Root`, the entry point for the measured-R1 root): it joins each RECORD line
+ * with the supervisor's `supervise/ledger.tsv` by run id for its cause, refusing the root on any
+ * line that does not parse or join; excludes `USAGE_LIMIT`, `POSSIBLE_USAGE_LIMIT` and
+ * `TRANSIENT_RATE_LIMIT` attempts (a completed trial that saw a 429 is `RECORDED` and graded);
+ * grades the last remaining attempt by RECORD.md append order, noting any disagreement with
+ * run-id suffix order; and reports a pair whose every attempt is limit-hit as ungraded
+ * (`ALL_ATTEMPTS_LIMIT_HIT`), never graded from a limit-hit attempt. This module still grades
+ * one run directory per call (`gradeR1Run`); `r1-attempts.ts` chooses which.
  *
  * It never runs a getter, a postconfig step or a metric itself, never imports the MOCK metric
  * runner (`./evaluate.ts`), and launches no process (test/benchmark/upstream-r1-grade.test.ts).
