@@ -280,6 +280,12 @@ describe("#1097: the plumbing trial's command line", () => {
     });
     const noPlumbing = argv(t).filter((a) => a !== "--plumbing");
     expect(parseR1LaunchArgs(noPlumbing)?.plumbing).toBe(false);
+    // #1198 round 2: the runner digest the driver resolved goes to the launcher unchanged.
+    const digest = `sha256:${"7".repeat(64)}`;
+    expect(parseR1LaunchArgs(argv(t, { "--runner-image-digest": digest }))?.runnerImageDigest).toBe(
+      digest,
+    );
+    expect(parseR1LaunchArgs(argv(t))).not.toHaveProperty("runnerImageDigest");
   });
 });
 
