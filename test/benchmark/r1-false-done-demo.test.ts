@@ -19,7 +19,12 @@ import {
 } from "../../src/benchmark/upstream/r1-false-done-demo.ts";
 import {
   missSentence,
+  partialScoreSentence,
+  refusedButPassedSentence,
+  refusedThenAcceptedSentence,
   renderFalseDoneStoryboard,
+  scopeSentence,
+  uncertainCatchesSentence,
 } from "../../src/benchmark/upstream/r1-false-done-page.ts";
 import { OSWORLD_EVALUATE_GRADER, type R1RunGrade } from "../../src/benchmark/upstream/r1-grade.ts";
 import { tempDir } from "../helpers/tmp.ts";
@@ -42,6 +47,8 @@ interface Trial {
   /** Hook records; omitted = no decision file. */
   decisions?: Dec[];
   status: R1RunGrade["status"];
+  /** Evaluator score; default 1 for pass, 0 for fail, null otherwise. */
+  score?: number;
   lastAction?: string;
 }
 
@@ -112,7 +119,7 @@ function fakeGrader(trials: Trial[], seen: string[] = []) {
       arm: t.arm,
       imageDigest: REG,
       status: t.status,
-      upstreamScore: t.status === "pass" ? 1 : t.status === "fail" ? 0 : null,
+      upstreamScore: t.score ?? (t.status === "pass" ? 1 : t.status === "fail" ? 0 : null),
       lastAction: t.lastAction ?? (t.decisions?.at(-1)?.accepted ? "DONE" : "WAIT"),
       codes: t.status === "ungradable" ? ["RESULT_MISSING"] : [],
     };
@@ -216,7 +223,38 @@ describe("false-done demo: selection", () => {
       gateArmAcceptedPassed: 2,
       gateArmRefusedThenAcceptedPassed: 1,
       gateArmRefusedButPassed: 1,
+      gateArmRefusedButPassedUncertainOnly: 0,
+      catchesUncertainOnly: 0,
+      catchesPartialScore: 0,
+      registeredTasks: 11,
     });
+  });
+
+  it("counts catches refused only as uncertain, and catches with a partial score, as computed", () => {
+    const trials = scenario().map((t) =>
+      t.arm !== GATE_ARM
+        ? t
+        : t.task === "c1000000"
+          ? { ...t, decisions: [UNCERTAIN, UNCERTAIN], score: 0.99774 }
+          : t.task === "r1000000"
+            ? { ...t, decisions: [UNCERTAIN] }
+            : t,
+    );
+    const d = demoOf(trials);
+    expect(d.counts).toMatchObject({
+      catches: 2,
+      catchesUncertainOnly: 1,
+      catchesPartialScore: 1,
+      gateArmRefusedButPassedUncertainOnly: 1,
+    });
+    expect(uncertainCatchesSentence(d)).toBe(
+      '1 of the 2 catches were refused only as "uncertain" (the gate could not confirm the claim), not as "refuted"; 1 had at least one "refuted" verdict.',
+    );
+    // Truncated, never rounded up toward a pass.
+    expect(partialScoreSentence(d)).toBe(
+      "1 catch scored above 0 but below a pass, a near-pass: c1000000 (0.9977). OSWorld passes only a score of exactly 1, so it counts as fail.",
+    );
+    expect(partialScoreSentence(demoOf(scenario()))).toBeNull();
   });
 
   it("never lists another arm's trials in either list", () => {
@@ -386,5 +424,75 @@ describe("false-done storyboard page", () => {
     expect(demo.counts.misses).toBe(3);
     expect(html).toContain("the gate missed 3 false DONEs");
     for (const re of FORBIDDEN) expect(html, String(re)).not.toMatch(re);
+  });
+
+  it("states the refused-but-passed and refused-then-accepted counts in the strip and in words, above the lists", () => {
+    const d = demoOf(scenario());
+    const html = renderFalseDoneStoryboard(d);
+    const strip = html.indexOf('<ul class="counts">');
+    const lists = html.indexOf('<div class="cols">');
+    for (const s of [
+      "<li>gate refused each DONE, OSWorld passed: 1</li>",
+      "<li>gate refused, then accepted, passed: 1</li>",
+      refusedButPassedSentence(d).replaceAll('"', "&quot;"),
+      refusedThenAcceptedSentence(d),
+    ]) {
+      expect(html, s).toContain(s);
+      expect(html.indexOf(s), s).toBeGreaterThan(strip);
+      expect(html.indexOf(s), s).toBeLessThan(lists);
+    }
+    expect(refusedButPassedSentence(d)).toMatch(
+      /^The gate also refuses work that OSWorld passes: /,
+    );
+  });
+
+  it("scopes the counts in the lede: a gate false-accept measurement, not an OSWorld score", () => {
+    const d = demoOf(scenario());
+    const html = renderFalseDoneStoryboard(d);
+    expect(scopeSentence(d)).toBe(
+      "These counts measure gate false accepts on 11 LibreOffice tasks from OSWorld, with one agent, one budget and one environment. They are not an OSWorld score.",
+    );
+    expect(html.indexOf(scopeSentence(d))).toBeGreaterThan(html.indexOf('<p class="lede">'));
+    expect(html.indexOf(scopeSentence(d))).toBeLessThan(html.indexOf('<p class="bar">'));
+  });
+
+  it("the committed page states the 62 refused-but-passed and 20 refused-then-accepted trials above the lists", () => {
+    const html = readFileSync(
+      join(REPO, "docs/product/demo-false-done-r1/storyboard.html"),
+      "utf8",
+    );
+    const lists = html.indexOf('<div class="cols">');
+    for (const s of [
+      "<li>gate refused each DONE, OSWorld passed: 62</li>",
+      "<li>gate refused, then accepted, passed: 20</li>",
+      "The gate also refuses work that OSWorld passes: in 62 gate-arm trials the gate refused each DONE claim, yet the OSWorld evaluator passed the end state",
+      "In 20 more gate-arm trials the gate refused a DONE, the agent kept working, and a later DONE was accepted and passed.",
+    ]) {
+      expect(html, s).toContain(s);
+      expect(html.indexOf(s), s).toBeLessThan(lists);
+    }
+  });
+
+  it("the committed page scopes its counts to 117 LibreOffice tasks and says they are not an OSWorld score", () => {
+    const html = readFileSync(
+      join(REPO, "docs/product/demo-false-done-r1/storyboard.html"),
+      "utf8",
+    );
+    expect(html).toContain(
+      "These counts measure gate false accepts on 117 LibreOffice tasks from OSWorld, with one agent, one budget and one environment. They are not an OSWorld score.",
+    );
+  });
+
+  it("the committed page says how the 15 catches were refused and names the two near-passes", () => {
+    const html = readFileSync(
+      join(REPO, "docs/product/demo-false-done-r1/storyboard.html"),
+      "utf8",
+    );
+    expect(html).toContain(
+      "11 of the 15 catches were refused only as &quot;uncertain&quot; (the gate could not confirm the claim), not as &quot;refuted&quot;; 4 had at least one &quot;refuted&quot; verdict.",
+    );
+    expect(html).toContain(
+      "2 catches scored above 0 but below a pass, near-passes: 4bcb1253 (0.9977) and 455d3c66 (0.9588).",
+    );
   });
 });

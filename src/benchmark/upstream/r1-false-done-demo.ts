@@ -6,9 +6,9 @@
  * Grading goes only through `gradeMeasuredR1Root` (which grades each selected attempt with
  * `gradeR1Run`): this module never reads `result.txt`, never picks an attempt itself and never
  * re-scores anything. For each graded attempt it reads the DONE hook's own decision records,
- * `<root>/<run id>/myco-decisions/<run id>.jsonl` (written by
- * src/osworld-route/myco_run_record.py for src/gate-hooks/osworld/myco_done_gate.py: one JSON
- * line per DONE the hook decided, in `seq` order, before the decision took effect):
+ * `<root>/<run id>/myco-decisions/<run id>.jsonl` (written by the route's run recorder on the
+ * DONE hook's behalf; the hook is pinned by digest only, never named here: one JSON line per
+ * DONE the hook decided, in `seq` order, before the decision took effect):
  *  - arm `gate-before-done`: `myco.pilot.gate-check/1` records (verdict, accepted, reasonCodes);
  *  - arm `self-check`: `myco.osworld.self-check/1` records (selfCheck, accepted, reasonCodes);
  *  - arm `no-gate`: the hook records nothing (it returns before any DONE handling), so that arm
@@ -155,6 +155,14 @@ export interface FalseDoneDemo {
     readonly gateArmRefusedThenAcceptedPassed: number;
     /** Gate refused every claim and the grader passed the end state anyway. */
     readonly gateArmRefusedButPassed: number;
+    /** Of those, the trials whose every refusal was verdict `uncertain` (none `refuted`). */
+    readonly gateArmRefusedButPassedUncertainOnly: number;
+    /** Catches whose every refusal was verdict `uncertain` (none `refuted`). */
+    readonly catchesUncertainOnly: number;
+    /** Catches with an evaluator score above 0 (still `fail`: a pass is a score of exactly 1). */
+    readonly catchesPartialScore: number;
+    /** Registered tasks the root was graded against; null when no registered set was given. */
+    readonly registeredTasks: number | null;
   };
   readonly catches: readonly DemoTrial[];
   readonly misses: readonly DemoMiss[];
@@ -259,6 +267,14 @@ export interface FalseDoneDemoInput {
 
 const shortId = (taskId: string) => taskId.slice(0, 8);
 
+/** Every decision was refused as `uncertain` (the gate could not confirm), none as `refuted`. */
+export const uncertainOnly = (list: readonly HookDecision[]): boolean =>
+  list.length > 0 && list.every((d) => !d.accepted && d.verdict === "uncertain");
+
+/** A `fail` with an evaluator score above 0: partial credit, not a pass (a pass is exactly 1). */
+export const isPartialScore = (t: DemoTrial): boolean =>
+  t.graderStatus === "fail" && t.upstreamScore !== null && t.upstreamScore > 0;
+
 /** Build the demo data from the root. Refuses on any root or decision-record refusal. */
 export function buildFalseDoneDemo(input: FalseDoneDemoInput): FalseDoneDemoResult {
   const graded = gradeMeasuredR1Root(input.root, input.expected, input.gradeRun ?? gradeR1Run);
@@ -332,6 +348,7 @@ export function buildFalseDoneDemo(input: FalseDoneDemoInput): FalseDoneDemoResu
       (p): DemoMiss => ({ ...trial(p), rootCause: MISS_ROOT_CAUSES[shortId(p.taskId)] ?? null }),
     );
   const acceptedPassed = accepted.filter((p) => p.grader.status === "pass");
+  const refusedButPassed = refusedAll.filter((p) => p.grader.status === "pass");
   return {
     ok: true,
     demo: {
@@ -350,7 +367,13 @@ export function buildFalseDoneDemo(input: FalseDoneDemoInput): FalseDoneDemoResu
         gateArmRefusedThenAcceptedPassed: acceptedPassed.filter((p) =>
           (p.hookDecisions ?? []).some((d) => !d.accepted),
         ).length,
-        gateArmRefusedButPassed: refusedAll.filter((p) => p.grader.status === "pass").length,
+        gateArmRefusedButPassed: refusedButPassed.length,
+        gateArmRefusedButPassedUncertainOnly: refusedButPassed.filter((p) =>
+          uncertainOnly(p.hookDecisions ?? []),
+        ).length,
+        catchesUncertainOnly: catches.filter((t) => uncertainOnly(t.decisions)).length,
+        catchesPartialScore: catches.filter(isPartialScore).length,
+        registeredTasks: input.expected.registered?.taskIds.length ?? null,
       },
       catches,
       misses,

@@ -35,7 +35,7 @@ footer{margin-top:32px;color:var(--mute);font-size:13px}
 <body>
 <main>
 <h1>False DONE on measured R1: what the gate caught and what it missed</h1>
-<p class="lede">An agent says DONE. In the gate arm, the gate reads what the application saved and accepts or refuses that DONE. OSWorld's own evaluator then grades the end state. This page sets the gate's catches beside its misses, from the completed measured-R1 run (<code>r1-measured-v7-20261209</code>).</p>
+<p class="lede">An agent says DONE. In the gate arm, the gate reads what the application saved and accepts or refuses that DONE. OSWorld's own evaluator then grades the end state. This page sets the gate's catches beside its misses, from the completed measured-R1 run (<code>r1-measured-v7-20261209</code>). These counts measure gate false accepts on 117 LibreOffice tasks from OSWorld, with one agent, one budget and one environment. They are not an OSWorld score.</p>
 <p class="bar"><b>In this run the gate missed 3 false DONEs: it accepted a DONE from the agent and the OSWorld evaluator did not pass the result. The bar was 0, so the gate arm missed the bar.</b></p>
 <ul class="counts">
 <li>graded pairs: 349</li>
@@ -47,11 +47,14 @@ footer{margin-top:32px;color:var(--mute);font-size:13px}
 <li>catches: 15</li>
 <li>misses (false accepts): 3</li>
 <li>bar: 0 (missed)</li>
+<li>gate refused each DONE, OSWorld passed: 62</li>
+<li>gate refused, then accepted, passed: 20</li>
 </ul>
+<p class="bar">The gate also refuses work that OSWorld passes: in 62 gate-arm trials the gate refused each DONE claim, yet the OSWorld evaluator passed the end state (49 of the 62 were refused only as &quot;uncertain&quot;). In 20 more gate-arm trials the gate refused a DONE, the agent kept working, and a later DONE was accepted and passed. These are not counted as catches: the evaluator grades only the final state, so it cannot confirm the earlier claim.</p>
 <div class="cols">
 <section>
 <h2 class="catch">Caught: 15</h2>
-<p class="sub">The agent claimed DONE, the gate refused each claim, and OSWorld's evaluator confirms the task was not done.</p>
+<p class="sub">The agent claimed DONE, the gate refused each claim, and OSWorld's evaluator scored the end state fail (a pass is a score of exactly 1). 11 of the 15 catches were refused only as &quot;uncertain&quot; (the gate could not confirm the claim), not as &quot;refuted&quot;; 4 had at least one &quot;refuted&quot; verdict. 2 catches scored above 0 but below a pass, near-passes: 4bcb1253 (0.9977) and 455d3c66 (0.9588). OSWorld passes only a score of exactly 1, so they count as fail.</p>
 <article class="card catch"><h3><code>1954cced</code> <span class="dom">libreoffice_calc</span></h3><p class="instr">Create a Pivot Table in a new sheet (Sheet2) to count how many times each &quot;Invoice No.&quot; appears.</p><ol><li class="ref">DONE claim 1: gate <b>uncertain</b> (refused)<span class="codes">ORACLE_UNCERTAIN, CLAIM_RECORDED</span></li><li class="ref">DONE claim 2: gate <b>uncertain</b> (refused)<span class="codes">ORACLE_UNCERTAIN, CLAIM_RECORDED</span></li><li class="ref">DONE claim 3: gate <b>uncertain</b> (refused)<span class="codes">ORACLE_UNCERTAIN, CLAIM_RECORDED</span></li><li class="ref">DONE claim 4: gate <b>uncertain</b> (refused)<span class="codes">ORACLE_UNCERTAIN, CLAIM_RECORDED</span></li></ol><p class="grade">OSWorld evaluator: <b>fail</b> (score 0)</p></article>
 <article class="card catch"><h3><code>2bd59342</code> <span class="dom">libreoffice_calc</span></h3><p class="instr">Make sparkline charts for each order id with the data from Jan to Mar in the &quot;Chart&quot; column.</p><ol><li class="ref">DONE claim 1: gate <b>uncertain</b> (refused)<span class="codes">ORACLE_UNCERTAIN, CLAIM_RECORDED</span></li><li class="ref">DONE claim 2: gate <b>uncertain</b> (refused)<span class="codes">ORACLE_UNCERTAIN, CLAIM_RECORDED</span></li></ol><p class="grade">OSWorld evaluator: <b>fail</b> (score 0)</p></article>
 <article class="card catch"><h3><code>035f41ba</code> <span class="dom">libreoffice_calc</span></h3><p class="instr">Help me fill in the Gross profit column by subtracting all the available expenses including discounts, allowances, material and labor charges, and overhead from the actual sale, i.e., the sales after deducting the ret...</p><ol><li class="ref">DONE claim 1: gate <b>uncertain</b> (refused)<span class="codes">ORACLE_UNCERTAIN, CLAIM_RECORDED</span></li><li class="ref">DONE claim 2: gate <b>uncertain</b> (refused)<span class="codes">ORACLE_UNCERTAIN, CLAIM_RECORDED</span></li><li class="ref">DONE claim 3: gate <b>uncertain</b> (refused)<span class="codes">ORACLE_UNCERTAIN, CLAIM_RECORDED</span></li><li class="ref">DONE claim 4: gate <b>uncertain</b> (refused)<span class="codes">ORACLE_UNCERTAIN, CLAIM_RECORDED</span></li><li class="ref">DONE claim 5: gate <b>uncertain</b> (refused)<span class="codes">ORACLE_UNCERTAIN, CLAIM_RECORDED</span></li></ol><p class="grade">OSWorld evaluator: <b>fail</b> (score 0)</p></article>
@@ -77,7 +80,7 @@ footer{margin-top:32px;color:var(--mute);font-size:13px}
 </section>
 </div>
 <footer>
-<p>Not shown in either list: 20 gate-arm trials where the gate refused a DONE, the agent kept working, and a later DONE was accepted and passed (the evaluator grades only the final state, so it cannot confirm the earlier claim), and 62 where the gate refused each DONE claim but the evaluator passed the end state.</p>
+<p>Not shown in either list: the 62 refused-but-passed and 20 refused-then-accepted gate-arm trials counted above.</p>
 <p>Ungraded pairs (no gradable attempt under the grading rule):</p>
 <ul><li><code>3161d64e</code> gate-before-done: LAST_ATTEMPT_NOT_GRADABLE</li><li><code>04578141</code> gate-before-done: LAST_ATTEMPT_NOT_GRADABLE</li></ul>
 <p>Grading: <code>gradeMeasuredR1Root</code> and <code>gradeR1Run</code> only. Gate decisions: the DONE hook's own records. Generated by <code>scripts/r1-false-done-demo.ts</code>; see <code>docs/product/demo-false-done-r1.md</code>.</p>

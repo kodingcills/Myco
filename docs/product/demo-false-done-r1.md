@@ -5,6 +5,12 @@ The gate arm's catches beside its misses, from the completed measured-R1 run und
 3 false DONEs against a bar of 0. The page says so in a plain sentence. Neither the page nor this
 doc claims the gate catches all false DONEs.
 
+Scope: these counts measure gate false accepts on 117 LibreOffice tasks from OSWorld, with one
+agent, one budget and one environment. They are not an OSWorld score
+([fidelity audit](https://github.com/kodingcills/Myco/issues/1186#issuecomment-7565830203)). The
+gate also refuses work that OSWorld passes (62 trials below), and the page says so in its counts
+strip, not only in a footnote.
+
 - Data: [`demo-false-done-r1/demo.json`](demo-false-done-r1/demo.json)
 - Page: [`demo-false-done-r1/storyboard.html`](demo-false-done-r1/storyboard.html) (one static
   file: no script, no network, no host paths)
@@ -43,7 +49,9 @@ the three runs the outer loop accepted, or if a miss has no root-cause verdict.
 | catches | 15 |
 | misses (false accepts) | 3 |
 | refused, then accepted and passed | 20 |
-| refused each claim, evaluator passed | 62 |
+| refused each claim, evaluator passed | 62 (49 refused only as `uncertain`) |
+| catches refused only as `uncertain` (none `refuted`) | 11 of 15 |
+| catches with a partial evaluator score (still `fail`) | 2: `4bcb1253` 0.9977, `455d3c66` 0.9588 |
 
 The misses and their root-cause verdicts
 ([#1186 comment](https://github.com/kodingcills/Myco/issues/1186#issuecomment-7564053119)). In

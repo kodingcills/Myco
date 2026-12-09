@@ -12,7 +12,11 @@
     "catches": 15,
     "misses": 3,
     "gateArmRefusedThenAcceptedPassed": 20,
-    "gateArmRefusedButPassed": 62
+    "gateArmRefusedButPassed": 62,
+    "gateArmRefusedButPassedUncertainOnly": 49,
+    "catchesUncertainOnly": 11,
+    "catchesPartialScore": 2,
+    "registeredTasks": 117
   },
   "catches": [
     {

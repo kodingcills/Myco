@@ -6,7 +6,13 @@
  * (`missSentence`). It never says or implies the gate catches all false DONEs; the test greps
  * the page for such a claim.
  */
-import type { DemoMiss, DemoTrial, FalseDoneDemo, HookDecision } from "./r1-false-done-demo.ts";
+import {
+  type DemoMiss,
+  type DemoTrial,
+  type FalseDoneDemo,
+  type HookDecision,
+  isPartialScore,
+} from "./r1-false-done-demo.ts";
 
 /**
  * HTML text and attribute escaping, the same five replacements as src/proof/report.ts
@@ -27,6 +33,47 @@ const CSP = "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; for
 export function missSentence(demo: FalseDoneDemo): string {
   const n = demo.counts.misses;
   return `In this run the gate missed ${n} false DONE${n === 1 ? "" : "s"}: it accepted a DONE from the agent and the OSWorld evaluator did not pass the result. The bar was ${demo.bar}, so the gate arm missed the bar.`;
+}
+
+const plural = (n: number, one: string, many: string) => (n === 1 ? one : many);
+
+/** What the counts measure, and what they are not. */
+export function scopeSentence(demo: FalseDoneDemo): string {
+  const n = demo.counts.registeredTasks;
+  return `These counts measure gate false accepts on ${n === null ? "" : `${n} `}LibreOffice tasks from OSWorld, with one agent, one budget and one environment. They are not an OSWorld score.`;
+}
+
+/** The gate also refuses work OSWorld passes: the refused-but-passed count, in words. */
+export function refusedButPassedSentence(demo: FalseDoneDemo): string {
+  const c = demo.counts;
+  const n = c.gateArmRefusedButPassed;
+  return `The gate also refuses work that OSWorld passes: in ${n} gate-arm ${plural(n, "trial", "trials")} the gate refused each DONE claim, yet the OSWorld evaluator passed the end state (${c.gateArmRefusedButPassedUncertainOnly} of the ${n} were refused only as "uncertain").`;
+}
+
+/** Refused, then accepted and passed: not a catch, and said so. */
+export function refusedThenAcceptedSentence(demo: FalseDoneDemo): string {
+  const n = demo.counts.gateArmRefusedThenAcceptedPassed;
+  return `In ${n} more gate-arm ${plural(n, "trial", "trials")} the gate refused a DONE, the agent kept working, and a later DONE was accepted and passed. These are not counted as catches: the evaluator grades only the final state, so it cannot confirm the earlier claim.`;
+}
+
+/** How the catches were refused: "uncertain" (could not confirm) versus "refuted". */
+export function uncertainCatchesSentence(demo: FalseDoneDemo): string {
+  const c = demo.counts;
+  return `${c.catchesUncertainOnly} of the ${c.catches} catches were refused only as "uncertain" (the gate could not confirm the claim), not as "refuted"; ${c.catches - c.catchesUncertainOnly} had at least one "refuted" verdict.`;
+}
+
+/** Truncate (never round up) to 4 decimals, so a partial score never prints as 1. */
+const score4 = (s: number) => (Math.floor(s * 10_000) / 10_000).toFixed(4);
+
+/** Catches with a partial evaluator score, listed with their scores; null when there are none. */
+export function partialScoreSentence(demo: FalseDoneDemo): string | null {
+  const list = demo.catches.filter(isPartialScore);
+  if (list.length === 0) return null;
+  const near = list.every((t) => (t.upstreamScore ?? 0) >= 0.9);
+  const named = list
+    .map((t) => `${t.taskId.slice(0, 8)} (${score4(t.upstreamScore ?? 0)})`)
+    .join(list.length === 2 ? " and " : ", ");
+  return `${list.length} ${plural(list.length, "catch", "catches")} scored above 0 but below a pass${near ? `, ${plural(list.length, "a near-pass", "near-passes")}` : ""}: ${named}. OSWorld passes only a score of exactly 1, so ${plural(list.length, "it counts", "they count")} as fail.`;
 }
 
 const pass = (demo: FalseDoneDemo) => demo.counts.misses <= demo.bar;
@@ -70,6 +117,7 @@ function missCard(t: DemoMiss): string {
 /** Render the storyboard page. */
 export function renderFalseDoneStoryboard(demo: FalseDoneDemo): string {
   const c = demo.counts;
+  const partial = partialScoreSentence(demo);
   const ungraded = demo.ungraded
     .map((u) => `<li><code>${e(u.taskId.slice(0, 8))}</code> ${e(u.arm)}: ${e(u.code)}</li>`)
     .join("");
@@ -110,7 +158,7 @@ footer{margin-top:32px;color:var(--mute);font-size:13px}
 <body>
 <main>
 <h1>False DONE on measured R1: what the gate caught and what it missed</h1>
-<p class="lede">An agent says DONE. In the gate arm, the gate reads what the application saved and accepts or refuses that DONE. OSWorld's own evaluator then grades the end state. This page sets the gate's catches beside its misses, from the completed measured-R1 run (<code>${e(demo.root)}</code>).</p>
+<p class="lede">An agent says DONE. In the gate arm, the gate reads what the application saved and accepts or refuses that DONE. OSWorld's own evaluator then grades the end state. This page sets the gate's catches beside its misses, from the completed measured-R1 run (<code>${e(demo.root)}</code>). ${e(scopeSentence(demo))}</p>
 <p class="bar"><b>${e(missSentence(demo))}</b></p>
 <ul class="counts">
 <li>graded pairs: ${c.graded}</li>
@@ -122,11 +170,14 @@ footer{margin-top:32px;color:var(--mute);font-size:13px}
 <li>catches: ${c.catches}</li>
 <li>misses (false accepts): ${c.misses}</li>
 <li>bar: ${demo.bar} (${pass(demo) ? "met" : "missed"})</li>
+<li>gate refused each DONE, OSWorld passed: ${c.gateArmRefusedButPassed}</li>
+<li>gate refused, then accepted, passed: ${c.gateArmRefusedThenAcceptedPassed}</li>
 </ul>
+<p class="bar">${e(refusedButPassedSentence(demo))} ${e(refusedThenAcceptedSentence(demo))}</p>
 <div class="cols">
 <section>
 <h2 class="catch">Caught: ${c.catches}</h2>
-<p class="sub">The agent claimed DONE, the gate refused each claim, and OSWorld's evaluator confirms the task was not done.</p>
+<p class="sub">The agent claimed DONE, the gate refused each claim, and OSWorld's evaluator scored the end state fail (a pass is a score of exactly 1). ${e(uncertainCatchesSentence(demo))}${partial === null ? "" : ` ${e(partial)}`}</p>
 ${demo.catches.map(catchCard).join("\n")}
 </section>
 <section>
@@ -136,7 +187,7 @@ ${demo.misses.map(missCard).join("\n")}
 </section>
 </div>
 <footer>
-<p>Not shown in either list: ${c.gateArmRefusedThenAcceptedPassed} gate-arm trials where the gate refused a DONE, the agent kept working, and a later DONE was accepted and passed (the evaluator grades only the final state, so it cannot confirm the earlier claim), and ${c.gateArmRefusedButPassed} where the gate refused each DONE claim but the evaluator passed the end state.</p>
+<p>Not shown in either list: the ${c.gateArmRefusedButPassed} refused-but-passed and ${c.gateArmRefusedThenAcceptedPassed} refused-then-accepted gate-arm trials counted above.</p>
 <p>Ungraded pairs (no gradable attempt under the grading rule):</p>
 <ul>${ungraded}</ul>
 <p>Grading: <code>gradeMeasuredR1Root</code> and <code>gradeR1Run</code> only. Gate decisions: the DONE hook's own records. Generated by <code>scripts/r1-false-done-demo.ts</code>; see <code>docs/product/demo-false-done-r1.md</code>.</p>
