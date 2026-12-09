@@ -152,7 +152,7 @@ vm_lock_acquire vm-session.sh || exit "$?"
 # "holding" is printed only once signals are blocked.
 shopt -s execfail
 exec python3 -c '
-import os, signal, subprocess, sys, time
+import errno, os, signal, subprocess, sys, time
 
 CANDIDATES = (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)
 # Ignored at entry (nohup, a background job of a script) means ignored for the
@@ -254,7 +254,22 @@ if pid == 0:
     try:
         if not shared:
             # Its own process group, so the whole command can be signalled.
-            os.setpgid(0, 0)
+            # The parent calls setpgid(pid, pid) as well, and on macOS (XNU)
+            # the two calls race: this one can raise EPERM after the parent
+            # call has landed (the child already leads its group) or before
+            # it has (the child leads it a moment later). On EPERM, wait up to
+            # 200 ms for getpgrp() == getpid(). A timeout, any other errno or
+            # an error from getpgrp() still fails closed with 127.
+            try:
+                os.setpgid(0, 0)
+            except OSError as error:
+                if error.errno != errno.EPERM:
+                    raise
+                deadline = time.monotonic() + 0.2
+                while os.getpgrp() != os.getpid():
+                    if time.monotonic() >= deadline:
+                        raise
+                    time.sleep(0.001)
         # Python ignores SIGPIPE and SIGXFSZ; an ignored disposition survives
         # exec, so restore those and everything this process touched, except
         # what was ignored at entry.
