@@ -41,7 +41,7 @@ import { buildXaTaskSet } from "../../src/tasks/cross-app-taskset.ts";
 import { verifyMain } from "../../src/verify-run/cli.ts";
 import { type VerifyResult, verifyRun } from "../../src/verify-run/verify.ts";
 import { CALC_SPEC, calcCsv, tempRoot, writeState } from "../gate/helpers.ts";
-import { bgSolid, pptx } from "../gate/ooxml-fixtures.ts";
+import { bgSolid, pptx, SLIDE_H, SLIDE_W } from "../gate/ooxml-fixtures.ts";
 import { capture, mockDemo, verifyOutputProblems } from "./helpers.ts";
 
 const ROOT = resolve(import.meta.dirname, "..", "..");
@@ -166,23 +166,26 @@ function loProfileFixtures(): Fixture[] {
   }));
 }
 
-/** #1184: an instruction-spec task (green background on slide 1) over saved decks. */
+/**
+ * #1184: an instruction-spec task (portrait slides, ce88f674) over saved decks. Post-R1 (#1186)
+ * the live family is version 3, which never verifies a colour class, so the fixture uses a task
+ * whose check is exact.
+ */
 function instructionFixtures(): Fixture[] {
   const root = tempRoot();
   const entries = loadTasksFile(join(ROOT, "src", "gate", "osworld-tasks.json"));
-  const taskId = "9cf05d24-6bd9-4dae-8967-f67d88f5d38a";
+  const taskId = "ce88f674-ab7a-43da-9201-468d38539e4a";
   const entry = entries.find((e) => e.id === taskId);
   if (!entry) throw new Error(`no spec for ${taskId}`);
   const stateFile = entry.stateFile;
   // #1191: the spec compares the saved deck with its sealed seed, written where the capture
-  // seals it; the seed is the deck before the change (no background of its own).
+  // seals it; the seed is the landscape deck before the change.
   const seed = (entry.spec as { seed: string }).seed;
-  const deck = (hex: string) => pptx([{ tree: "", bg: bgSolid(hex) }]);
-  for (const runId of ["deck-green", "deck-red"])
-    writeState(root, runId, seed, pptx([{ tree: "" }]));
-  writeState(root, "deck-green", stateFile, deck("00A933"));
-  writeState(root, "deck-red", stateFile, deck("FF0000"));
-  return ["deck-green", "deck-red", "deck-missing"].map((runId) => ({
+  const landscape = pptx([{ tree: "" }], [SLIDE_W, SLIDE_H]);
+  for (const runId of ["deck-portrait", "deck-landscape"]) writeState(root, runId, seed, landscape);
+  writeState(root, "deck-portrait", stateFile, pptx([{ tree: "" }], [SLIDE_H, SLIDE_W]));
+  writeState(root, "deck-landscape", stateFile, pptx([{ tree: "", bg: bgSolid("FF0000") }]));
+  return ["deck-portrait", "deck-landscape", "deck-missing"].map((runId) => ({
     family: "osworld-instruction",
     entries,
     builtin: false,
