@@ -334,7 +334,7 @@ Post-round-3 correction (outer-loop ruling 2026-12-09 22:2xZ, from the round-3 v
 
 Auto-loaded root instructions (`CLAUDE.md` + `AGENTS.md`, 9847 bytes): removing every (a) and (b) claim saves **1615 bytes (16%)**, about 400 tokens per session (183 + 362 + 952 + 118; round 2 claimed 2312 bytes, 23%; round 1, 3618 bytes, 37%). Of that, P2-1 removes `CLAUDE.md` 59–62 (177 bytes) now, together with the 146-byte `AGENTS.md` 33 dedupe, which is counted under (c). The (a) rows (`CLAUDE.md` 91–96, `AGENTS.md` 27, 1135 bytes) need no check and can go file by file. The rest (185 bytes in `CLAUDE.md` 71 and 77, 118 in `AGENTS.md` 19–22) waits for checks that do not exist yet. Deduplicating the (c) secrets and sync rules between the two files, beyond the `AGENTS.md` 33 sentence, would save roughly 0.5 KB more; that is not counted here. Across all scopes, (a) and (b) total about 135 KB (round 2: about 164 KB; round 1: about 167 KB).
 
-Phase 2 Tier 1 checks PR (P2-1, P2-4): auto-loaded bytes 9847 → 9534, 313 saved (`CLAUDE.md` 59–62 cut to a one-line pointer, 119; `AGENTS.md` 33 point-of-use sentence, 146; `AGENTS.md` 21 dead pointer, 48). The per-class table above is the Phase 1 baseline and is not recomputed.
+Phase 2 Tier 1 checks PR (P2-1, P2-4): auto-loaded bytes on `main` at `fcc089ec` 10109 → 9796, 313 saved (`CLAUDE.md` 59–62 cut to a one-line pointer, 119; `AGENTS.md` 33 point-of-use sentence, 146; `AGENTS.md` 21 dead pointer, 48). The per-class table above is the Phase 1 baseline and is not recomputed.
 
 ## 5. Excluded
 
