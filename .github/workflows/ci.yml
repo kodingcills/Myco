@@ -140,9 +140,11 @@ jobs:
     # not cover queue time: a job no runner picks up is cancelled by GitHub; re-run it by
     # hand (docs/ci.md, TIF-256). This job and the macOS shards below had 15 (#747, #757);
     # #1029 raised it to 25 so the pc-v1 R5 shards fit under this required check (lead
-    # ruling 11-30), and #1000 raised the shards to 25 for runner contention.
+    # ruling 11-30), and #1000 raised the shards to 25 for runner contention. #1268 raised
+    # it to 35: on main it ran 1169-1481 s against the 1500 s limit (2026-12-10), and PRs
+    # whose tests all passed were cancelled at 25. Sharding this job is a later follow-up.
     # Pinned by test/ci-check-timeout.test.ts.
-    timeout-minutes: 25
+    timeout-minutes: 35
     # #715 (RS-04): the replay page check runs Chromium under vitest. Browsers live where the
     # `viewer verdict budget` job keeps them (gitignored), under the same cache key.
     env:
