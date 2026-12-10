@@ -63,6 +63,13 @@ it("new Socket().connect(options) with an empty path", () =>
   socketSettles(new net.Socket().connect({ host: "198.51.100.72", port: 9, path: "" })));
 it("tls.connect(options) with an empty path", () =>
   socketSettles(tls.connect({ host: "198.51.100.80", port: 443, path: "" })));
+// Only net.connect's own normalised array is unwrapped by Node; any other array is the options.
+it("new Socket().connect(array carrying host and port)", () =>
+  socketSettles(
+    new net.Socket().connect(
+      Object.assign([{}], { host: "198.51.100.81", port: 9 }) as unknown as net.TcpNetConnectOpts,
+    ),
+  ));
 // Node reads a first-argument string as a port whenever Number(s) >= 0, not only for digits.
 // ("" is read as a port too, but Node then throws on it before any connect.)
 for (const [port, host] of [

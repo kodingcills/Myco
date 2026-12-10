@@ -69,6 +69,22 @@ function record(what: string): NodeJS.ErrnoException {
 }
 
 /**
+ * Node's private `normalizedArgsSymbol`, read off an array its own `net._normalizeArgs`
+ * returns (lib/net.js exports it; Node's tls.js uses it). Without it (a Node that stops
+ * exporting it), every array is taken as normalised, as before.
+ */
+const NORMALIZED: symbol | undefined = (() => {
+  const normalize = (net as { _normalizeArgs?: (a: unknown[]) => object })._normalizeArgs;
+  return typeof normalize === "function"
+    ? Object.getOwnPropertySymbols(normalize([]))[0]
+    : undefined;
+})();
+
+function isNormalized(a: unknown[]): boolean {
+  return NORMALIZED === undefined || Reflect.get(a, NORMALIZED) === true;
+}
+
+/**
  * Where a `Socket#connect` call is going: a host, or an IPC path. Decided as Node's
  * lib/net.js decides it, so no call Node sends over TCP is taken for IPC:
  * - `normalizeArgs`: an object first argument is the options; a string is a pipe path only
@@ -76,11 +92,12 @@ function record(what: string): NodeJS.ErrnoException {
  *   `args[1]` as the host when it is a string.
  * - `Socket.prototype.connect`: `const pipe = !!path`, so only a truthy `path` is IPC.
  * - `lookupAndConnect`: an empty or missing host is `localhost`.
+ * - `Socket.prototype.connect` unwraps an array only when it carries `normalizedArgsSymbol`
+ *   (net.connect's own `[options, cb]`); any other array is itself the options object.
  */
 function connectTarget(args: unknown[]): { host: string; port: string } | { path: unknown } {
   let first = args[0];
-  // net.connect() passes its already-normalised [options, callback] array.
-  if (Array.isArray(first)) first = first[0];
+  if (Array.isArray(first) && isNormalized(first)) first = first[0];
   if (first !== null && typeof first === "object") {
     const o = first as { host?: unknown; port?: unknown; path?: unknown };
     if (o.path) return { path: o.path };
