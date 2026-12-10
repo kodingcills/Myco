@@ -468,7 +468,7 @@ separate decision, once main's shards have shown their new times.
 On 2026-12-10 `check (ubuntu-latest)` on `main` ran 1169-1481 s against its 1500 s
 (25 min) limit, and PRs whose tests all passed (#1261, #1262) were cancelled at 25.
 #1268 raised it to 35 (outer-loop ruling). Its name and branch protection are unchanged;
-no test is retried or skipped. Sharding the ubuntu suite, as #1240 did for macOS, is a
+no test is retried or skipped. Sharding the ubuntu suite, as #757 did for macOS, is a
 later follow-up.
 
 From 2026-11-23 to 11-25, macOS `myco-agent tests` took at most 0.9 min. A hang ends
