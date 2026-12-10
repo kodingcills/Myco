@@ -33,6 +33,42 @@ Each stage stops the command before the next one starts.
    `fileEvidenceReader(<evidence-root>)`, through `planGate`, with every result required to
    be about this step and this run. The agent is told only each step's id and instruction.
 
+## Done-check kinds
+
+A step's `doneCheck` names a gate oracle family, the saved file the gate reads, and that
+family's spec. `PLANNER_DONE_CHECK_KINDS` (`src/planner/plan.ts`) is the one allowlist. Parsing,
+approval, the registry and the prompt's list of kinds all read it. Whether a done-check is
+decidable is answered only by the gate's own `buildRegistry`. A spec it refuses is
+`DONE_CHECK_UNDECIDABLE` (exit 7) before any gate call.
+
+| Kind | What the gate reads | Since |
+|---|---|---|
+| `todo-items` | the todo store | slice 1 |
+| `calc-record-edit` | one saved Calc document (CSV or xlsx) | slice 1 |
+| `calc-multi-step` | one saved Calc document (CSV) | slice 1 |
+| `osworld-instruction` | the saved office document (xlsx, docx, pptx) or the LibreOffice profile, and its sealed seed | slice 4 |
+| `cross-app-steps` | each step's snapshot of the sheet and the report, the end state, and the sealed source notice | slice 4 |
+
+`osworld-instruction` is decided by the gate's live decision, version 3, which fails closed
+(#1256). The planner adds no rule of its own:
+
+- `stateFile` must be under `osworld/home/user/` (or be the captured LibreOffice profile) and
+  must name a file the spec's reader reads.
+- A spec with checks on a document names its `seed` under `osworld/seed/home/user/`. The task
+  setup seals the seed in the run's evidence before the agent acts.
+- A check that names a colour class ("purple") instead of an exact value makes the gate answer
+  `uncertain`, even when every check holds. So do the deck audit's `SHAPE_SET` and
+  `ATTRIBUTE_DIFFERS` rules. The step is not verified, the run ends `STEP_UNCERTAIN` (exit 2),
+  and its dependents never run.
+- A spec marked `uncertain` is accepted, because the gate registers it. The gate always answers
+  it `uncertain`, so its step can never unlock a dependent.
+
+`cross-app-steps` reads fixed paths in the run (`step-<k>/`, `end/`, `source.pdf`), and its
+`stateFile` must be `end/sheet.csv`. Every `cross-app-steps` step in one run reads the same
+snapshots, so a plan should have at most one.
+
+`libreoffice-profile` is not allowed yet.
+
 ## Exit codes
 
 Each outcome has its own code.
