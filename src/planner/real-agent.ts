@@ -11,9 +11,11 @@
  *
  * What differs is where the agent's work lands. The desktop does not write the run's evidence
  * itself: after each action it reports the files that action saved (`DesktopEffect.writes`),
- * and the ADAPTER writes them under `<evidenceRoot>/<runId>/`, through the same write guard as
- * the scripted agent (`agentWriteProblem`, `seal.ts`). Every write of one action is checked
- * before any of them is made, and one refusal makes the step throw, so the run ends
+ * and the ADAPTER writes them under `<evidenceRoot>/<runId>/`, through the same landing as
+ * the scripted agent (`landWrites`, `agents.ts`): the text guard (`agentWriteProblem`,
+ * `seal.ts`) and a disk check that refuses any symbolic link under the run directory
+ * (`runPathProblem`). Every write of one action is checked before any of them is made, and
+ * one refusal makes the step throw, so the run ends
  * AGENT_FAILED, the step never reaches the gate and no dependent runs. The adapter never seals
  * and never decides anything: its claim is passed to the gate as the request's claim, which
  * the oracle never reads.
@@ -41,7 +43,7 @@
  * carries neither and must be the step's last (the agent's turn loop stops there). `to` and
  * `from` are as in the agent script (`agents.ts`).
  */
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import type { CuaOutcome, Screenshot } from "../baseline/c1.ts";
 import { pixelAction, record } from "../baseline/c1.ts";
@@ -50,7 +52,7 @@ import { outcomeEndsTrial } from "../baseline/hcu-shell/loop-policy.ts";
 import type { Action, Claim } from "../baseline/index.ts";
 import type { Planner } from "../baseline/planner.ts";
 import { isSafeId } from "../gate/api.ts";
-import { isSafeRelative } from "./agents.ts";
+import { isSafeRelative, landWrites } from "./agents.ts";
 import { duplicateKeyIn } from "./plan.ts";
 import type { AgentReport, AgentStep, StepAgent } from "./run.ts";
 
@@ -165,19 +167,9 @@ export function realAgent(
 ): RealAgent {
   if (!isSafeId(runId)) throw new RealAgentRefused("the run id is not a safe id");
   const calls: string[] = [];
-  const land = (stepId: string, writes: readonly DesktopWrite[]) => {
-    for (const write of writes) {
-      if (!isSafeRelative(write.to))
-        throw new RealAgentRefused("the desktop saved a file outside the run");
-      const problem = options.guard?.(stepId, write.to);
-      if (problem !== undefined) throw new RealAgentRefused(problem);
-    }
-    for (const write of writes) {
-      const target = join(evidenceRoot, runId, ...write.to.split("/"));
-      mkdirSync(dirname(target), { recursive: true });
-      writeFileSync(target, write.bytes);
-    }
-  };
+  const runDir = join(evidenceRoot, runId);
+  const land = (stepId: string, writes: readonly DesktopWrite[]) =>
+    landWrites(runDir, stepId, writes, options.guard, (detail) => new RealAgentRefused(detail));
   return {
     calls,
     async performStep(step: AgentStep): Promise<AgentReport> {
@@ -190,9 +182,10 @@ export function realAgent(
         if (isClaim(decision)) return { claim: decision };
         spent += 1;
         const effect = await desktop.execute(decision);
-        land(step.id, effect.writes);
+        // A refused action ends the step before its writes are landed: nothing of it lands.
         if (outcomeEndsTrial(effect.outcome))
           throw new RealAgentRefused("the desktop refused an action; the step ended");
+        land(step.id, effect.writes);
       }
       throw new RealAgentRefused("the step spent its turn budget without a claim");
     },

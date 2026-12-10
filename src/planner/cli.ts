@@ -25,7 +25,8 @@
  *     `--approvals` the command refuses before reading anything. The agent script and the
  *     approvals file are loaded here, so a bad one is refused before any step runs.
  *  2. The plan: slice 1's `parsePlan` and `validatePlan` (exit 7), or the proposer's
- *     refusal (exit 10). No gate is built and the agent is never called.
+ *     refusal (exit 10). No gate is built and the agent is never called. With `--agent real`,
+ *     a trace that names a step the plan does not have is then refused (exit 3, no trace).
  *  3. Operator approval: slice 2's `approvePlan` (exit 6 on a rejection). Nothing is
  *     registered and nothing runs.
  *  4. The run: slice 2's `runPlan` against the real gate (`createGate` over
@@ -536,6 +537,19 @@ export async function planRunMain(
       detail: loaded.detail,
     });
   const plan: Plan = loaded.plan;
+
+  // A real-agent trace recorded for another plan is a bad invocation (exit 3, no trace
+  // written, nothing registered or run), as a bad trace file is at stage 1. A plan step the
+  // trace lacks is not refused here: it ends the run AGENT_FAILED only if that step runs.
+  if (inv.agent.kind === "real") {
+    const stepIds = new Set(plan.steps.map((step) => step.id));
+    if ([...inv.agent.trace.steps.keys()].some((id) => !stepIds.has(id))) {
+      io.err(
+        `myco plan run: the agent trace names a step this plan does not have\n${PLAN_RUN_USAGE}`,
+      );
+      return PLAN_RUN_EXIT.USAGE;
+    }
+  }
 
   // Stage 3: operator approval. A rejection registers nothing and runs nothing.
   if (inv.approval.kind === "approvals-file") {

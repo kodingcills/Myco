@@ -80,7 +80,15 @@ They only ever withhold `verified`, never grant it:
   task registers under `osworld/seed/`. `myco plan run` builds the scripted agent with a write
   guard from the approved registry. The agent may not write anything under `osworld/seed/`,
   a file registered for another step, or a task's sealed fixture. Paths are compared without
-  letter case. A refused write throws before any byte of that step is written, and the run
+  letter case. That guard reads the path's text, so the landing (`landWrites`, shared by both
+  adapters) also checks the disk (`runPathProblem`): a write is refused when any component of
+  its path under the run directory is a symbolic link (an intermediate directory, the final
+  file, or a dangling link), whatever the link points at, or when a component is not the kind
+  of file the path needs. Refusing every link, rather than resolving it and comparing the
+  target with the guarded files, needs no knowledge of the target, so a retargeted link or a
+  target in other letter case cannot slip through. Each file is written to a fresh entry and
+  renamed over its target, so a target hard-linked to another file is replaced, never written
+  through. A refused write throws before any byte of that step is written, and the run
   ends `AGENT_FAILED` (exit 8). The command also takes each reference file's sha256 once the
   registry is built and before the agent acts, and ties it to the run directory's first seal
   (`sealReferences`, next rule). After every gate check,
@@ -326,7 +334,8 @@ a wrong type or a missing fixture is a usage error (exit 3), so nothing runs:
 
 The run ends `AGENT_FAILED` (exit 8), and the step never reaches the gate, when:
 
-- the trace has no entry for the step;
+- the trace has no entry for the step (a trace that names a step the plan does not have is
+  refused before approval instead: exit 3, nothing registered, no run trace);
 - the step's instruction differs from the recorded one;
 - a reply decodes to no decision;
 - the trace runs out of turns before a claim;
@@ -335,21 +344,27 @@ The run ends `AGENT_FAILED` (exit 8), and the step never reaches the gate, when:
 
 The same plan, trace and starting state give a byte-identical run trace. With `--agent real`,
 the run trace also holds `"agent": {"adapter": "real", "kind", "model", "mode": "replay"}`.
-A scripted run's trace has no `agent` field and is unchanged.
+A scripted run's trace has no `agent` field and is unchanged: a test pins the trace bytes of
+four scripted runs against hashes recorded with origin/main's command.
 
 #### Trust boundaries
 
 - **Writes.** The desktop never writes the evidence. It reports the files each action saved,
-  and the adapter writes them under `<evidence-root>/<runId>/`, through the same write guard as
-  the scripted adapter (`agentWriteProblem`). It may not write under `osworld/seed/`, a file
-  registered for another step, or a sealed fixture. Paths are compared without letter case.
-  Every write of one action is checked before any is made. One refusal ends the run
-  `AGENT_FAILED`: nothing of that action lands, the step is not verified, and no dependent
-  runs.
+  and the adapter writes them under `<evidence-root>/<runId>/`, through the same landing as
+  the scripted adapter (`landWrites`): the write guard (`agentWriteProblem`) and the disk
+  check (`runPathProblem`). It may not write under `osworld/seed/`, a file registered for
+  another step, or a sealed fixture, and may not write through a symbolic link anywhere under
+  the run directory. Paths are compared without letter case. Every write of one action is
+  checked before any is made. One refusal ends the run `AGENT_FAILED`: nothing of that action
+  lands, the step is not verified, and no dependent runs. A `routing-refused` action ends the
+  step before its writes are landed, so none of them land either. An I/O failure while the
+  files are staged removes what was staged; a failure in the final renames can leave the
+  earlier renames of that action in place.
 - **Sealing.** The adapter never seals. The command seals the reference files before the
   agent's first turn, and only `--first-run` writes the first seal, as for the scripted
   adapter. A write the guard does not see (another process, a helper the agent left
-  running, a symlink) is caught after every gate check. The gate's own digest of the bytes it
+  running, a link swapped in between the check and the write) is caught after every gate
+  check. The gate's own digest of the bytes it
   decided on, and a fresh read, must both match the first seal.
 - **The claim.** The agent's `done` or `failure` is passed to the gate as the request's claim,
   which the oracle never reads. A `done` without the edit is refuted. A `failure` with the edit

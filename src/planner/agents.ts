@@ -19,7 +19,7 @@
  * before any step runs. The agent is told only a step's id and instruction (slice 2's split);
  * asked for a step the script does not have, it throws, and the run ends AGENT_FAILED.
  */
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { lstatSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { isSafeId } from "../gate/api.ts";
 import { duplicateKeyIn } from "./plan.ts";
@@ -121,10 +121,105 @@ export type AgentScript = ReadonlyMap<string, ScriptedStep>;
 export interface ScriptedAgentOptions {
   /**
    * Why the worker performing `stepId` may not write `to`, or undefined. Every write of a step
-   * is checked before any of them is made; one refusal makes the step throw with nothing
-   * written. `myco plan run` builds it from the approved registry (`agentWriteProblem`).
+   * is checked before any of them is made, by this text guard and by `runPathProblem` on the
+   * disk (always, guard or not); one refusal makes the step throw with nothing written.
+   * `myco plan run` builds it from the approved registry (`agentWriteProblem`).
    */
   readonly guard?: (stepId: string, to: string) => string | undefined;
+}
+
+// ---------------------------------------------------------------------------
+// Landing a worker's writes (shared by every adapter)
+// ---------------------------------------------------------------------------
+
+/** One file a worker saves: `to` relative to the run directory, and its bytes. */
+export interface WorkerWrite {
+  readonly to: string;
+  readonly bytes: Uint8Array;
+}
+
+/**
+ * Why writing `to` (already a safe relative path) under `runDir` could land anywhere other than
+ * the directory entry the path names, or undefined. The text guard (`agentWriteProblem`)
+ * decides on the path's TEXT; this decides on the disk, so a link cannot make an allowed text
+ * reach a guarded file.
+ *
+ * Refused: any component under the run directory that is a symbolic link, wherever it points
+ * (an intermediate directory, the final file, a dangling link); an intermediate component that
+ * is not a directory; a final component that exists and is not a regular file; and any
+ * component that cannot be inspected. A component that does not exist yet is fine: the landing
+ * creates real directories and a regular file there.
+ *
+ * Why refuse every link rather than resolve it and compare the target with the protected set:
+ * a refusal needs no knowledge of where a link points, so a link retargeted later, a target
+ * spelled in other letter case on a case-insensitive disk, or a target outside every protected
+ * path list can never slip through. The run directory itself may be a link; only components
+ * under it are inspected.
+ */
+export function runPathProblem(runDir: string, to: string): string | undefined {
+  const segments = to.split("/");
+  let at = runDir;
+  for (const [i, segment] of segments.entries()) {
+    at = join(at, segment);
+    let stat: ReturnType<typeof lstatSync>;
+    try {
+      stat = lstatSync(at);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+      return "a path under the run directory could not be inspected";
+    }
+    if (stat.isSymbolicLink())
+      return "the worker may not write through a symbolic link in the run directory";
+    const last = i === segments.length - 1;
+    if (!last && !stat.isDirectory())
+      return "a write's parent under the run directory is not a directory";
+    if (last && !stat.isFile()) return "a write's target exists and is not a regular file";
+  }
+  return undefined;
+}
+
+let staged = 0;
+
+/**
+ * Land one action's (or one scripted step's) writes under `runDir`, all or nothing on a
+ * refusal: every write is checked first (a safe relative path, `guard`, `runPathProblem`, and
+ * no write inside another write of the same batch), and one problem throws `refuse(problem)`
+ * with nothing written. Each file is then written to a fresh temporary entry beside its target
+ * and renamed over it, so a target hard-linked to another file (a seed, say) is replaced, never
+ * written through. A write that fails removes the temporaries already made, so an I/O failure
+ * before the renames lands nothing either.
+ */
+export function landWrites(
+  runDir: string,
+  stepId: string,
+  writes: readonly WorkerWrite[],
+  guard: ((stepId: string, to: string) => string | undefined) | undefined,
+  refuse: (detail: string) => Error,
+): void {
+  for (const write of writes) {
+    if (!isSafeRelative(write.to)) throw refuse("a write's target is not a safe relative path");
+    const problem = guard?.(stepId, write.to) ?? runPathProblem(runDir, write.to);
+    if (problem !== undefined) throw refuse(problem);
+  }
+  const folded = writes.map((write) => write.to.toLowerCase());
+  for (const a of folded)
+    if (folded.some((b) => b.startsWith(`${a}/`)))
+      throw refuse("one write's target is inside another write's target");
+  const temps: [temp: string, target: string][] = [];
+  try {
+    for (const write of writes) {
+      const target = join(runDir, ...write.to.split("/"));
+      mkdirSync(dirname(target), { recursive: true });
+      staged += 1;
+      const temp = join(dirname(target), `.myco-landing-${process.pid}-${staged}`);
+      writeFileSync(temp, write.bytes, { flag: "wx" });
+      temps.push([temp, target]);
+    }
+  } catch (error) {
+    for (const [temp] of temps) rmSync(temp, { force: true });
+    throw error;
+  }
+  for (const [temp, target] of temps) renameSync(temp, target);
 }
 
 /** A `StepAgent` that performs a parsed script against `<evidenceRoot>/<runId>/`. */
@@ -142,15 +237,13 @@ export function scriptedAgent(
       calls.push(step.id);
       const entry = steps.get(step.id);
       if (entry === undefined) throw new AgentScriptRefused("the agent script has no such step");
-      for (const write of entry.writes) {
-        const problem = options.guard?.(step.id, write.to);
-        if (problem !== undefined) throw new AgentScriptRefused(problem);
-      }
-      for (const write of entry.writes) {
-        const target = join(evidenceRoot, runId, ...write.to.split("/"));
-        mkdirSync(dirname(target), { recursive: true });
-        writeFileSync(target, write.bytes);
-      }
+      landWrites(
+        join(evidenceRoot, runId),
+        step.id,
+        entry.writes,
+        options.guard,
+        (detail) => new AgentScriptRefused(detail),
+      );
       return { claim: entry.claim };
     },
   };

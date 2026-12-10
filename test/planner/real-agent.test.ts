@@ -6,13 +6,33 @@
  * as the scripted-agent office tests do. No model call, no network, no key.
  */
 import { createHash } from "node:crypto";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, linkSync, mkdtempSync, readFileSync, rmSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { join } from "node:path";
 import { afterAll, afterEach, describe, expect, it, vi } from "vitest";
 import { PLAN_RUN_EXIT, type PlanRunHooks, planRunMain } from "../../src/planner/cli.ts";
-import { PLAN_SCHEMA } from "../../src/planner/plan.ts";
-import { ap, pptx, rPr, type SlideParts, solid, sp } from "../gate/ooxml-fixtures.ts";
+import {
+  parseAgentTrace,
+  REAL_AGENT_STEP_BUDGET,
+  RealAgentRefused,
+  realAgent,
+  replayBackend,
+} from "../../src/planner/real-agent.ts";
+import {
+  DONE,
+  FILE,
+  INSTRUCTION,
+  LOG_INSTRUCTION,
+  PLAN,
+  put,
+  putFixtures,
+  RUN_ID,
+  SCRIPTED_SCENARIOS,
+  SEED,
+  SEED_FILE,
+  scriptedRunTrace,
+  seedEvidence,
+} from "./office-plan.ts";
 
 // ---------------------------------------------------------------------------
 // No live call: any network request from this file's runs is recorded and refused.
@@ -24,17 +44,18 @@ const network = vi.fn(() => {
 vi.stubGlobal("fetch", network);
 for (const name of ["ANTHROPIC_API_KEY", "MYCO_ANTHROPIC_KEY_FILE"]) delete process.env[name];
 
+const SEAL_STORE = mkdtempSync(join(tmpdir(), "myco-plan-real-seals-"));
+process.env.MYCO_PLANNER_SEAL_STORE = SEAL_STORE;
+
 afterAll(() => {
+  rmSync(SEAL_STORE, { recursive: true, force: true });
   // Every replayed run in this file, passing or failing, made no request.
   expect(network).not.toHaveBeenCalled();
   vi.unstubAllGlobals();
 });
 
-const RUN_ID = "real-run";
 const KIND = "computer-use";
 const MODEL = "claude-sonnet-5-5";
-
-process.env.MYCO_PLANNER_SEAL_STORE = mkdtempSync(join(tmpdir(), "myco-plan-real-seals-"));
 
 const dirs: string[] = [];
 afterEach(() => {
@@ -47,67 +68,9 @@ function tempDir(prefix: string): string {
   return dir;
 }
 
-function put(root: string, rel: string, content: string | Uint8Array): void {
-  const path = join(root, rel);
-  mkdirSync(dirname(path), { recursive: true });
-  writeFileSync(path, content);
-}
+const sha256 = (bytes: string | Uint8Array) => createHash("sha256").update(bytes).digest("hex");
 
-const sha256 = (text: string) => createHash("sha256").update(text).digest("hex");
-
-// ---------------------------------------------------------------------------
-// The office task: title slide 2 "Note", right aligned (the slice 4 office fixtures)
-// ---------------------------------------------------------------------------
-
-const TITLE_BOX = [457200, 274638, 8229600, 1143000] as const;
-const BODY_BOX = [457200, 1600200, 8229600, 4525963] as const;
-const black = rPr('sz="4400"', solid("000000"));
-const cover: SlideParts = { tree: sp("title", [...TITLE_BOX], ap([["Cover", black]])) };
-const emptyTitle = sp("title", [...TITLE_BOX], "<a:p/>");
-const emptyBody = sp("obj", [...BODY_BOX], "<a:p/>");
-const noteTitle = sp("title", [...TITLE_BOX], ap([["Note", ""]], '<a:pPr algn="r"/>'));
-const SEED = pptx([cover, { tree: emptyTitle + emptyBody }]);
-const DONE = pptx([cover, { tree: noteTitle + emptyBody }]);
-
-const INSTRUCTION =
-  'On slide 2 of Desktop/plan.pptx, set the title to "Note", right aligned, and save in place.';
-const LOG_INSTRUCTION = "Add the item 'deck updated' to the todo store.";
-const FILE = "osworld/home/user/Desktop/plan.pptx";
-const SEED_FILE = "osworld/seed/home/user/Desktop/plan.pptx";
-
-const PLAN = {
-  schema: PLAN_SCHEMA,
-  steps: [
-    {
-      id: "title-note",
-      instruction: INSTRUCTION,
-      dependsOn: [],
-      doneCheck: {
-        family: "osworld-instruction",
-        stateFile: FILE,
-        spec: {
-          reader: "pptx",
-          instructionSha256: sha256(INSTRUCTION),
-          checks: [
-            { check: "pptx.text", slides: 2, shape: "title", equals: "Note" },
-            { check: "pptx.align", slides: 2, shape: "title", align: "r" },
-          ],
-          seed: SEED_FILE,
-        },
-      },
-    },
-    {
-      id: "log-done",
-      instruction: LOG_INSTRUCTION,
-      dependsOn: ["title-note"],
-      doneCheck: {
-        family: "todo-items",
-        stateFile: "store.json",
-        spec: { items: ["deck updated"] },
-      },
-    },
-  ],
-};
+// The office plan (title slide 2 "Note", then log it) lives in `office-plan.ts`.
 
 // ---------------------------------------------------------------------------
 // Recorded turns, as a computer-use agent's model replied and the desktop answered
@@ -143,6 +106,8 @@ const LOG_TURNS: Turn[] = [
 interface Workspace {
   readonly planFile: string;
   readonly traceFile: string;
+  /** The agent script, when `workspace` was given one. */
+  readonly scriptFile: string;
   readonly evidenceRoot: string;
   readonly out: string;
 }
@@ -150,12 +115,20 @@ interface Workspace {
 /** A recorded agent trace for the plan, with its fixtures, and a fresh evidence root. */
 function workspace(
   titleTurns: readonly Turn[],
-  over: { agent?: unknown; titleInstruction?: string; raw?: string } = {},
+  over: {
+    agent?: unknown;
+    titleInstruction?: string;
+    raw?: string;
+    /** Replaces the trace's whole `steps` object. */
+    steps?: unknown;
+    /** Writes `agent.json`, a valid agent script with these writes per step. */
+    script?: Record<string, { to: string; from: string }[]>;
+  } = {},
 ): Workspace {
   const work = tempDir("myco-plan-real-");
   put(work, "plan.json", JSON.stringify(PLAN));
-  put(work, "fixtures/done.pptx", DONE);
-  put(work, "fixtures/store.done.json", JSON.stringify({ items: ["deck updated"] }));
+  putFixtures(work);
+  put(work, "fixtures/seed.pptx", SEED);
   put(
     work,
     "trace.json",
@@ -163,19 +136,29 @@ function workspace(
       JSON.stringify({
         schema: "myco.planner.agent-trace/1",
         agent: over.agent ?? { kind: KIND, model: MODEL },
-        steps: {
+        steps: over.steps ?? {
           "title-note": { instruction: over.titleInstruction ?? INSTRUCTION, turns: titleTurns },
           "log-done": { instruction: LOG_INSTRUCTION, turns: LOG_TURNS },
         },
       }),
   );
+  if (over.script !== undefined)
+    put(
+      work,
+      "agent.json",
+      JSON.stringify({
+        schema: "myco.planner.agent-script/1",
+        steps: Object.fromEntries(
+          Object.entries(over.script).map(([id, writes]) => [id, { claim: "done", writes }]),
+        ),
+      }),
+    );
   const evidenceRoot = tempDir("myco-plan-real-evidence-");
-  put(evidenceRoot, join(RUN_ID, FILE), SEED);
-  put(evidenceRoot, join(RUN_ID, SEED_FILE), SEED);
-  put(evidenceRoot, join(RUN_ID, "store.json"), JSON.stringify({ items: [] }));
+  seedEvidence(evidenceRoot);
   return {
     planFile: join(work, "plan.json"),
     traceFile: join(work, "trace.json"),
+    scriptFile: join(work, "agent.json"),
     evidenceRoot,
     out: tempDir("myco-plan-real-out-"),
   };
@@ -200,10 +183,11 @@ async function replay(
     ],
   }: { firstRun?: boolean; agentArgs?: readonly string[] } = {},
 ) {
-  const seen = { agent: [] as string[], gate: [] as string[] };
+  const seen = { agent: [] as string[], gate: [] as string[], registered: [] as string[] };
   const hooks: PlanRunHooks = {
     onAgentStep: (id) => seen.agent.push(id),
     onGateCheck: (id) => seen.gate.push(id),
+    onRegister: (ids) => seen.registered.push(...ids),
   };
   traces += 1;
   const traceFile = join(ws.out, `trace-${traces}.json`);
@@ -430,4 +414,353 @@ describe("--agent real is explicit, and its trace is checked before anything run
       expect(r.seen.agent).toEqual([]);
     },
   );
+
+  // Round 2, blocker 4: every level of the trace is strict.
+  const withField = (level: "top" | "agent" | "step" | "turn" | "write") => {
+    const write: Record<string, unknown> = { to: FILE, from: "fixtures/done.pptx" };
+    const turn: Record<string, unknown> = {
+      ...act("press_key", { x: 1, y: 1, key: "ctrl+s" }),
+      writes: [write],
+    };
+    const step: Record<string, unknown> = {
+      instruction: INSTRUCTION,
+      turns: [turn, claim("done")],
+    };
+    const agent: Record<string, unknown> = { kind: KIND, model: MODEL };
+    const top: Record<string, unknown> = {
+      schema: "myco.planner.agent-trace/1",
+      agent,
+      steps: { "title-note": step, "log-done": { instruction: LOG_INSTRUCTION, turns: LOG_TURNS } },
+    };
+    ({ top, agent, step, turn, write })[level].extra = 1;
+    return JSON.stringify(top);
+  };
+
+  it.each(["top", "agent", "step", "turn", "write"] as const)(
+    "a trace with an unknown field at the %s level is refused at load: USAGE, nothing performed",
+    async (level) => {
+      // The same trace without the field replays to ALL_VERIFIED, so the field is the only reason.
+      const control = workspace([], { raw: withField(level).replace(',"extra":1', "") });
+      expect((await replay(control)).code).toBe(PLAN_RUN_EXIT.ALL_VERIFIED);
+      const ws = workspace([], { raw: withField(level) });
+      const r = await replay(ws);
+      expect(r.code).toBe(PLAN_RUN_EXIT.USAGE);
+      expect(r.trace).toBeNull();
+      expect(r.seen.agent).toEqual([]);
+      expect(onDisk(ws, FILE)).toEqual(SEED);
+    },
+  );
+
+  // Round 2, blocker 2: the stray real flags beside a VALID script, so the flag is the only reason.
+  it.each([
+    ["--replay", (ws: Workspace) => ["--replay", ws.traceFile]],
+    ["--model", () => ["--model", MODEL]],
+    ["--agent-kind", () => ["--agent-kind", KIND]],
+  ] as const)(
+    "%s beside a valid scripted agent is USAGE (3): nothing performed, no trace",
+    async (_flag, stray) => {
+      const ws = workspace([], { script: SCRIPTED_SCENARIOS.verified });
+      const scripted = ["--agent", `scripted:${ws.scriptFile}`];
+      const r = await replay(ws, { agentArgs: [...scripted, ...stray(ws)] });
+      expect(r.code).toBe(PLAN_RUN_EXIT.USAGE);
+      expect(r.trace).toBeNull();
+      expect(r.seen.agent).toEqual([]);
+      expect(onDisk(ws, FILE)).toEqual(SEED);
+      // Control: the same script without the stray flag runs and verifies.
+      const ok = await replay(ws, { agentArgs: scripted });
+      expect(ok.code).toBe(PLAN_RUN_EXIT.ALL_VERIFIED);
+      expect(ok.trace.agent).toBeUndefined();
+    },
+  );
+
+  // Round 2, blocker 7: a trace recorded for another plan.
+  it("a trace that names a step the plan does not have is USAGE (3): nothing registered or performed, no trace", async () => {
+    const steps = {
+      "title-note": { instruction: INSTRUCTION, turns: [...EDIT_TURNS, claim("done")] },
+      "log-done": { instruction: LOG_INSTRUCTION, turns: LOG_TURNS },
+      "not-in-plan": { instruction: "Something else.", turns: [claim("done")] },
+    };
+    const ws = workspace([], { steps });
+    const r = await replay(ws);
+    expect(r.code).toBe(PLAN_RUN_EXIT.USAGE);
+    expect(r.trace).toBeNull();
+    expect(existsSync(r.traceFile)).toBe(false);
+    expect(r.seen.agent).toEqual([]);
+    expect(r.seen.gate).toEqual([]);
+    expect(r.seen.registered).toEqual([]);
+    expect(onDisk(ws, FILE)).toEqual(SEED);
+    // Control: the same trace without the extra step verifies.
+    const { "not-in-plan": _extra, ...planSteps } = steps;
+    expect((await replay(workspace([], { steps: planSteps }))).code).toBe(
+      PLAN_RUN_EXIT.ALL_VERIFIED,
+    );
+  });
+
+  it("array-wrapped or empty trace steps fail closed", async () => {
+    // An array is refused at load; an empty object holds no plan step, so the first step fails.
+    const arrayed = await replay(workspace([], { steps: [] }));
+    expect(arrayed.code).toBe(PLAN_RUN_EXIT.USAGE);
+    const empty = await replay(workspace([], { steps: {} }));
+    expect(empty.code).toBe(PLAN_RUN_EXIT.AGENT_FAILED);
+    expect(empty.seen.gate).toEqual([]);
+  });
 });
+
+// ---------------------------------------------------------------------------
+// Round 2
+// ---------------------------------------------------------------------------
+
+describe("the trace has no entry for the step (blocker 5)", () => {
+  it("no entry for the first step: AGENT_FAILED at it, no gate call, nothing written", async () => {
+    const ws = workspace([], {
+      steps: { "log-done": { instruction: LOG_INSTRUCTION, turns: LOG_TURNS } },
+    });
+    const { code, trace, seen } = await replay(ws);
+    expect(code).toBe(PLAN_RUN_EXIT.AGENT_FAILED);
+    expect(trace.outcome).toEqual({ kind: "AGENT_FAILED", stepId: "title-note" });
+    expect(seen.agent).toEqual(["title-note"]);
+    expect(seen.gate).toEqual([]);
+    expect(onDisk(ws, FILE)).toEqual(SEED);
+  });
+
+  it("no entry for the dependent step: the first verifies, then AGENT_FAILED at the dependent before the gate", async () => {
+    const ws = workspace([], {
+      steps: { "title-note": { instruction: INSTRUCTION, turns: [...EDIT_TURNS, claim("done")] } },
+    });
+    const { code, trace, seen } = await replay(ws);
+    expect(code).toBe(PLAN_RUN_EXIT.AGENT_FAILED);
+    expect(trace.outcome).toEqual({ kind: "AGENT_FAILED", stepId: "log-done" });
+    expect(trace.verified).toEqual(["title-note"]);
+    expect(seen.gate).toEqual(["title-note"]);
+  });
+});
+
+describe(`the turn budget is exactly ${REAL_AGENT_STEP_BUDGET} turns (blocker 3)`, () => {
+  /** `actions` acting turns, the last of which saves the edited deck, then a claim. */
+  const turns = (actions: number): Turn[] => [
+    ...Array.from({ length: actions - 1 }, () => act("click", { x: 480, y: 120 })),
+    act("press_key", { x: 480, y: 120, key: "ctrl+s" }, [{ to: FILE, from: "fixtures/done.pptx" }]),
+    claim("done"),
+  ];
+
+  it("the budget is the C1 budget, 30", () => {
+    expect(REAL_AGENT_STEP_BUDGET).toBe(30);
+  });
+
+  it("29 actions then a claim (30 turns) reaches the gate and verifies", async () => {
+    const { code, seen } = await replay(workspace(turns(29)));
+    expect(code).toBe(PLAN_RUN_EXIT.ALL_VERIFIED);
+    expect(seen.gate).toEqual(["title-note", "log-done"]);
+  });
+
+  it("30 actions then a claim (31 turns) is AGENT_FAILED at the budget: the claim is never read, no gate call", async () => {
+    const { code, trace, seen } = await replay(workspace(turns(30)));
+    expect(code).toBe(PLAN_RUN_EXIT.AGENT_FAILED);
+    expect(trace.outcome).toEqual({ kind: "AGENT_FAILED", stepId: "title-note" });
+    expect(seen.gate).toEqual([]);
+  });
+
+  it("the reason is the turn budget, not a trace that ran out", async () => {
+    const trace = parseAgentTrace(
+      JSON.stringify({
+        schema: "myco.planner.agent-trace/1",
+        agent: { kind: KIND, model: MODEL },
+        steps: { "title-note": { instruction: INSTRUCTION, turns: turns(30) } },
+      }),
+      () => DONE,
+    );
+    const evidenceRoot = tempDir("myco-plan-real-budget-");
+    const agent = realAgent(replayBackend(trace), evidenceRoot, RUN_ID);
+    const run = Promise.resolve(agent.performStep({ id: "title-note", instruction: INSTRUCTION }));
+    await expect(run).rejects.toThrow(RealAgentRefused);
+    await expect(run).rejects.toThrow("the step spent its turn budget without a claim");
+  });
+});
+
+describe("a scripted run's trace is unchanged from main (blocker 6)", () => {
+  const pinned: {
+    scenarios: Record<string, { exit: number; bytes: number; sha256: string; stderr: string }>;
+  } = JSON.parse(
+    readFileSync(join(import.meta.dirname, "fixtures", "scripted-run-trace.json"), "utf8"),
+  );
+
+  it("the pinned scenarios are the scenarios this file runs", () => {
+    expect(Object.keys(pinned.scenarios).sort()).toEqual(Object.keys(SCRIPTED_SCENARIOS).sort());
+  });
+
+  it.each(Object.keys(SCRIPTED_SCENARIOS))(
+    "%s: exit code, trace bytes and stderr equal the run recorded from origin/main",
+    async (name) => {
+      const want = pinned.scenarios[name];
+      const got = await scriptedRunTrace(planRunMain, name);
+      expect(got.code).toBe(want?.exit);
+      expect(got.trace.length).toBe(want?.bytes);
+      expect(sha256(got.trace)).toBe(want?.sha256);
+      expect(got.out).toBe(got.trace.toString("utf8"));
+      expect(got.err).toBe(want?.stderr);
+      expect(JSON.parse(got.out).agent).toBeUndefined();
+    },
+  );
+});
+
+// ---------------------------------------------------------------------------
+// Blocker 1: a write through a symbolic link in the run directory
+// ---------------------------------------------------------------------------
+
+type StepWrites = Record<string, { to: string; from: string }[]>;
+type AgentName = "real" | "scripted";
+
+/**
+ * A workspace whose recorded real agent and agent script both perform `writes` (one save per
+ * step, then `done`), after `setup` has altered the run directory; then a run with `agent`.
+ */
+async function runWith(agent: AgentName, writes: StepWrites, setup: (runDir: string) => void) {
+  const trace = Object.fromEntries(
+    Object.entries(writes).map(([id, w]) => [
+      id,
+      {
+        instruction: id === "title-note" ? INSTRUCTION : LOG_INSTRUCTION,
+        turns: [act("press_key", { x: 480, y: 120, key: "ctrl+s" }, w), claim("done")],
+      },
+    ]),
+  );
+  const ws = workspace([], { steps: trace, script: writes });
+  setup(join(ws.evidenceRoot, RUN_ID));
+  const agentArgs =
+    agent === "scripted"
+      ? ["--agent", `scripted:${ws.scriptFile}`]
+      : ["--agent", "real", "--agent-kind", KIND, "--model", MODEL, "--replay", ws.traceFile];
+  return { ws, ...(await replay(ws, { agentArgs })) };
+}
+
+const DECK_SAVE = { to: FILE, from: "fixtures/done.pptx" };
+const STORE_SAVE = { to: "store.json", from: "fixtures/store.done.json" };
+const aliasRun = (runDir: string) => symlinkSync(".", join(runDir, "alias"));
+const storeOnDisk = (ws: Workspace) =>
+  JSON.parse(readFileSync(join(ws.evidenceRoot, RUN_ID, "store.json"), "utf8"));
+
+describe.each(["real", "scripted"] as const)(
+  "the %s agent may not write through a symbolic link in the run directory",
+  (agent) => {
+    it("the verifier's case 1: log-done saves store.json and alias/<the deck> with seed bytes: refused, the verified deck stays, nothing of that save lands", async () => {
+      const { ws, code, trace, seen } = await runWith(
+        agent,
+        {
+          "title-note": [DECK_SAVE],
+          "log-done": [STORE_SAVE, { to: `alias/${FILE}`, from: "fixtures/seed.pptx" }],
+        },
+        aliasRun,
+      );
+      expect(code).toBe(PLAN_RUN_EXIT.AGENT_FAILED);
+      expect(trace.outcome).toEqual({ kind: "AGENT_FAILED", stepId: "log-done" });
+      expect(trace.verified).toEqual(["title-note"]);
+      expect(seen.gate).toEqual(["title-note"]);
+      expect(onDisk(ws, FILE)).toEqual(DONE);
+      expect(storeOnDisk(ws)).toEqual({ items: [] });
+    });
+
+    it("the verifier's case 2: title-note saves the deck and alias/store.json (another step's file): refused, nothing lands", async () => {
+      const { ws, code, trace, seen } = await runWith(
+        agent,
+        {
+          "title-note": [DECK_SAVE, { to: "alias/store.json", from: "fixtures/store.done.json" }],
+          "log-done": [],
+        },
+        aliasRun,
+      );
+      expect(code).toBe(PLAN_RUN_EXIT.AGENT_FAILED);
+      expect(trace.outcome).toEqual({ kind: "AGENT_FAILED", stepId: "title-note" });
+      expect(seen.gate).toEqual([]);
+      expect(onDisk(ws, FILE)).toEqual(SEED);
+      expect(storeOnDisk(ws)).toEqual({ items: [] });
+    });
+
+    it("the verifier's case 3: title-note saves the deck and alias/<the seed>: refused, the sealed seed is untouched, nothing lands", async () => {
+      const { ws, code, trace, seen } = await runWith(
+        agent,
+        {
+          "title-note": [DECK_SAVE, { to: `alias/${SEED_FILE}`, from: "fixtures/done.pptx" }],
+          "log-done": [STORE_SAVE],
+        },
+        aliasRun,
+      );
+      expect(code).toBe(PLAN_RUN_EXIT.AGENT_FAILED);
+      expect(trace.outcome).toEqual({ kind: "AGENT_FAILED", stepId: "title-note" });
+      expect(seen.gate).toEqual([]);
+      expect(onDisk(ws, SEED_FILE)).toEqual(SEED);
+      expect(onDisk(ws, FILE)).toEqual(SEED);
+    });
+
+    it("a symlinked intermediate directory (desk -> the seed's folder): refused, the seed is untouched", async () => {
+      const { ws, code, seen } = await runWith(
+        agent,
+        { "title-note": [DECK_SAVE, { to: "desk/plan.pptx", from: "fixtures/done.pptx" }] },
+        (runDir) =>
+          symlinkSync(join("osworld", "seed", "home", "user", "Desktop"), join(runDir, "desk")),
+      );
+      expect(code).toBe(PLAN_RUN_EXIT.AGENT_FAILED);
+      expect(seen.gate).toEqual([]);
+      expect(onDisk(ws, SEED_FILE)).toEqual(SEED);
+      expect(onDisk(ws, FILE)).toEqual(SEED);
+    });
+
+    it("the step's own file is itself a link to the seed: an honest save is refused, the seed is untouched", async () => {
+      const { ws, code, seen } = await runWith(agent, { "title-note": [DECK_SAVE] }, (runDir) => {
+        rmSync(join(runDir, FILE));
+        symlinkSync(join(runDir, SEED_FILE), join(runDir, FILE));
+      });
+      expect(code).toBe(PLAN_RUN_EXIT.AGENT_FAILED);
+      expect(seen.gate).toEqual([]);
+      expect(onDisk(ws, SEED_FILE)).toEqual(SEED);
+    });
+
+    it("a dangling link pointing outside the run: refused, nothing is created outside", async () => {
+      const outside = join(tempDir("myco-plan-real-outside-"), "planted.txt");
+      const { code, seen } = await runWith(
+        agent,
+        { "title-note": [DECK_SAVE, { to: "notes.txt", from: "fixtures/done.pptx" }] },
+        (runDir) => symlinkSync(outside, join(runDir, "notes.txt")),
+      );
+      expect(code).toBe(PLAN_RUN_EXIT.AGENT_FAILED);
+      expect(seen.gate).toEqual([]);
+      expect(existsSync(outside)).toBe(false);
+    });
+
+    it("another step's file hard-linked to the deck: each save replaces its own entry, so log-done's save does not revert the verified deck", async () => {
+      const { ws, code } = await runWith(
+        agent,
+        { "title-note": [DECK_SAVE], "log-done": [STORE_SAVE] },
+        (runDir) => {
+          rmSync(join(runDir, "store.json"));
+          linkSync(join(runDir, FILE), join(runDir, "store.json"));
+        },
+      );
+      expect(code).toBe(PLAN_RUN_EXIT.ALL_VERIFIED);
+      expect(onDisk(ws, FILE)).toEqual(DONE);
+      expect(storeOnDisk(ws)).toEqual({ items: ["deck updated"] });
+    });
+
+    it("the step file hard-linked to the seed: the seal refuses the run (uncertain), and the save never writes through to the seed", async () => {
+      const { ws, code } = await runWith(
+        agent,
+        { "title-note": [DECK_SAVE], "log-done": [STORE_SAVE] },
+        (runDir) => {
+          rmSync(join(runDir, FILE));
+          linkSync(join(runDir, SEED_FILE), join(runDir, FILE));
+        },
+      );
+      expect(code).toBe(PLAN_RUN_EXIT.STEP_UNCERTAIN);
+      expect(onDisk(ws, FILE)).toEqual(DONE);
+      expect(onDisk(ws, SEED_FILE)).toEqual(SEED);
+    });
+
+    it("without any link, the same saves verify (control)", async () => {
+      const { code } = await runWith(
+        agent,
+        { "title-note": [DECK_SAVE], "log-done": [STORE_SAVE] },
+        () => {},
+      );
+      expect(code).toBe(PLAN_RUN_EXIT.ALL_VERIFIED);
+    });
+  },
+);
