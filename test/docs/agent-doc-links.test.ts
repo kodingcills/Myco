@@ -4,9 +4,10 @@
  * `docs/agents/`, at any depth. A pointer to a missing file sends every session looking for
  * it (`AGENTS.md` once named a `GLOSSARY.md` and a `docs/adr/` that were never created).
  *
- * A reference is any whitespace-separated word, in backticks (including each word of a
- * backticked command) or in plain text, that names a repo path; and any relative Markdown
- * link target. A `:line` suffix must not point past the end of the file.
+ * A reference is any word (split on whitespace, `|` and `=`), in backticks (including each
+ * word of a backticked command) or in plain text, that names a repo path, with a leading `@`
+ * import marker or `./` dropped; and any relative Markdown link target, with or without a
+ * title. A `:line` suffix must not point past the end of the file.
  */
 
 import {
@@ -55,13 +56,18 @@ interface Ref {
 
 /**
  * The repo path a single word names, or null. A word names a repo path when, after
- * surrounding punctuation and any `:line` suffix are dropped, it has no glob, placeholder,
+ * surrounding punctuation, a leading `@` (an import) or `./`, and any `:line` suffix are
+ * dropped, it has no glob, placeholder,
  * variable or home marker, is not absolute, a URL or a flag, and either starts with a
  * top-level entry of the repo (`src/...`, `docs/...`, `.github/...`) or is a root doc name
  * (`GLOSSARY.md`).
  */
 function wordRef(word: string, topLevel: ReadonlySet<string>): Ref | null {
-  let w = word.replace(/^[("'[]+/, "").replace(/[.,;:)\]"'!?]+$/, "");
+  let w = word
+    .replace(/^[("'[]+/, "")
+    .replace(/[.,;:)\]"'!?]+$/, "")
+    .replace(/^@/, "")
+    .replace(/^(?:\.\/)+/, "");
   let lines: number[] = [];
   const suffix = /:(\d+(?:[-,]\d+)*)$/.exec(w);
   if (suffix) {
@@ -83,8 +89,10 @@ function refs(text: string, from: string, topLevel: ReadonlySet<string>): Ref[] 
     words.push(...code.split(/\s+/));
     return " ";
   });
-  // Relative Markdown links resolve against the linking file's directory.
-  const unlinked = plain.replace(/\]\(([^)\s]+)\)/g, (_, target: string) => {
+  // Relative Markdown links, with or without a title, resolve against the linking file's
+  // directory.
+  const link = /\]\(([^)\s]+)(?:\s+(?:"[^"\n]*"|'[^'\n]*'))?\)/g;
+  const unlinked = plain.replace(link, (_, target: string) => {
     const bare = target.replace(/#.*$/, "");
     if (bare !== "" && !/^[a-z][a-z0-9+.-]*:/i.test(bare) && !bare.startsWith("/")) {
       const path = relative(ROOT, normalize(join(ROOT, dirname(from), bare)))
@@ -96,7 +104,12 @@ function refs(text: string, from: string, topLevel: ReadonlySet<string>): Ref[] 
   });
   // Plain text, fenced blocks included.
   words.push(...unlinked.split(/\s+/));
-  for (const word of words) {
+  // A table cell (`|docs/x.md|`) and a flag value (`--config=docs/x.md`) are words of their
+  // own; a URL stays whole so its query string is not read as a path.
+  const pieces = words
+    .flatMap((w) => w.split("|"))
+    .flatMap((w) => (w.includes("://") ? [w] : w.split("=")));
+  for (const word of pieces) {
     const ref = wordRef(word, topLevel);
     if (ref) out.push(ref);
   }
@@ -182,6 +195,29 @@ describe("the dead-path check, on violating fixtures", () => {
       "`myco.gate/v1` `kodingcills/Myco` `credentials.txt` `PATH=/usr/bin` and/or https://x.y/src/z",
     ].join("\n");
     expect(dead(text)).toEqual([]);
+  });
+
+  // Fixture files under test/docs/fixtures/agent-doc-links/, read as if they sat in
+  // docs/agents/: each violating file names exactly these missing paths.
+  const FIXTURES = join(import.meta.dirname, "fixtures", "agent-doc-links");
+  const fixture = (name: string) => dead(readFileSync(join(FIXTURES, name), "utf8"));
+  const violating: Readonly<Record<string, readonly string[]>> = {
+    "at-import.md": ["AGENTZ.md", "docs/agents/no-such.md"],
+    "dot-slash.md": ["scripts/no-such.sh"],
+    "flag-equals.md": ["scripts/no-such.json"],
+    "link-title.md": ["docs/agents/no-such.md", "docs/agents/no-such-either.md"],
+    "table-cell.md": ["docs/agents/no-such.md"],
+  };
+  for (const [name, missing] of Object.entries(violating)) {
+    it(`fixture ${name}: reports each missing path`, () => {
+      const found = fixture(name);
+      expect(found).toHaveLength(missing.length);
+      for (const path of missing) expect(found.join("\n")).toContain(path);
+    });
+  }
+
+  it("fixture clean.md: the same shapes naming existing paths report nothing", () => {
+    expect(fixture("clean.md")).toEqual([]);
   });
 
   it("the walk finds Markdown files nested under docs/agents/", () => {
