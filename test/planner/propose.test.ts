@@ -31,6 +31,9 @@ const RUN_ID = "run-1";
 const DIAMOND_ORDER = ["root", "m-right", "z-left", "sink"];
 const GOAL = JSON.parse(readFileSync(join(FIX, "recorded-valid.json"), "utf8")).goal as string;
 
+/** This file's seal store, outside every evidence root (the per-file temp sandbox removes it). */
+process.env.MYCO_PLANNER_SEAL_STORE = mkdtempSync(join(tmpdir(), "myco-plan-propose-seals-"));
+
 const dirs: string[] = [];
 afterEach(() => {
   for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
@@ -216,6 +219,7 @@ describe("no live model call anywhere", () => {
       "src/planner/prompt.ts",
       "src/planner/propose.ts",
       "src/planner/run.ts",
+      "src/planner/seal.ts",
     ]);
     const network =
       /\bfetch\s*\(|node:https?\b|node:net\b|node:tls\b|["']https?["']|undici|WebSocket|@anthropic-ai|anthropic|openai|child_process/;
