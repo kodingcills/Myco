@@ -13,7 +13,12 @@ import { afterEach, describe, expect, it } from "vitest";
 import { GATE_API_VERSION } from "../../src/gate/api.ts";
 import { crossAppTaskEntry } from "../../src/gate/cross-app-demo.ts";
 import { FAMILIES } from "../../src/gate/families.ts";
-import { buildRegistry, createGate, fileEvidenceReader } from "../../src/gate/gate.ts";
+import {
+  buildRegistry,
+  createGate,
+  type EvidenceReader,
+  fileEvidenceReader,
+} from "../../src/gate/gate.ts";
 import { decideInstruction, type InstructionSpec } from "../../src/gate/osworld-instruction.ts";
 import { PLAN_RUN_EXIT, type PlanRunHooks, planRunMain } from "../../src/planner/cli.ts";
 import {
@@ -614,7 +619,7 @@ describe("B2: the agent cannot overwrite the sealed seed to turn uncertain into 
     expect(seen.gate).toEqual([]);
   });
 
-  it("a seed whose bytes change after registration, by any route, is uncertain", async () => {
+  it("a seed overwritten on disk after registration and left changed (no adapter sees the write) is uncertain", async () => {
     const parsed = parsePlan(JSON.stringify(TITLE_PLAN));
     if (!parsed.ok) throw new Error(`expected ok, got ${parsed.code}: ${parsed.detail}`);
     const tasks = buildRegistry(planTaskEntries(parsed.plan));
@@ -683,5 +688,78 @@ describe("B2: the agent cannot overwrite the sealed seed to turn uncertain into 
       "done",
     );
     expect(result.verdict).toBe("verified");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Round 3 (verifier round 2, B2-R2): the seed is forged for the gate's read and put back
+// right after it, so any later read of the seed matches the seal. The decision must rest on
+// the bytes the gate decided on.
+// ---------------------------------------------------------------------------
+
+describe("B2-R2: a seed forged for the gate's read and restored right after it is never verified", () => {
+  /**
+   * The run's files, the registry and the seal, plus a reader that stands in for a helper
+   * process the worker left behind: once armed, it puts the original seed back on disk right
+   * after the next read of the seed returns (as an inotify watch on close would), so the
+   * swap-and-restore is deterministic rather than timing-based.
+   */
+  async function swapAndRestore(forge: boolean) {
+    const parsed = parsePlan(JSON.stringify(TITLE_PLAN));
+    if (!parsed.ok) throw new Error(`expected ok, got ${parsed.code}: ${parsed.detail}`);
+    const tasks = buildRegistry(planTaskEntries(parsed.plan));
+    const root = tempDir("myco-plan-office-toctou-");
+    put(root, join(RUN_ID, TITLE_FILE), TITLE_SEED);
+    put(root, join(RUN_ID, TITLE_SEED_FILE), TITLE_SEED);
+    put(root, join(RUN_ID, "store.json"), JSON.stringify({ items: [] }));
+    const inner = fileEvidenceReader(root);
+    let armed = false;
+    let restores = 0;
+    const reader: EvidenceReader = {
+      describe: inner.describe,
+      async read(runId, file) {
+        const got = await inner.read(runId, file);
+        if (armed && file === TITLE_SEED_FILE) {
+          armed = false;
+          restores += 1;
+          put(root, join(RUN_ID, TITLE_SEED_FILE), TITLE_SEED);
+        }
+        return got;
+      },
+    };
+    const references = await sealReferences(tasks, reader, RUN_ID);
+    const asked: string[] = [];
+    const agent = {
+      performStep: (step: { id: string }) => {
+        asked.push(step.id);
+        if (step.id === "title-note") {
+          put(root, join(RUN_ID, TITLE_FILE), forge ? RED_DONE : TITLE_DONE);
+          if (forge) put(root, join(RUN_ID, TITLE_SEED_FILE), RED_SEED);
+          armed = true;
+        } else put(root, join(RUN_ID, "store.json"), JSON.stringify({ items: ["deck updated"] }));
+        return { claim: "done" };
+      },
+    };
+    const gate = planGate({ tasks, reader, runId: RUN_ID, references });
+    const result = await runPlan(parsed.plan, { agent, gate, maxRounds: 3, runId: RUN_ID });
+    const seedNow = new Uint8Array(readFileSync(join(root, RUN_ID, TITLE_SEED_FILE)));
+    return { result, asked, restores, seedNow };
+  }
+
+  it("the forged seed is put back after the gate's read: not verified, and the dependent never runs", async () => {
+    const { result, asked, restores, seedNow } = await swapAndRestore(true);
+    // The helper did run, and the seed on disk is the original again.
+    expect(restores).toBe(1);
+    expect(seedNow).toEqual(new Uint8Array(TITLE_SEED));
+    expect(result.outcome).toEqual({ kind: "STEP_UNCERTAIN", stepId: "title-note" });
+    expect(result.verified).toEqual([]);
+    expect(asked).toEqual(["title-note"]);
+  });
+
+  it("control: the same helper with a correct edit and the seed untouched is still verified", async () => {
+    const { result, asked } = await swapAndRestore(false);
+    expect(result.outcome).toEqual({ kind: "ALL_VERIFIED" });
+    expect(result.verified).toEqual(["title-note", "log-done"]);
+    expect(asked).toEqual(["title-note", "log-done"]);
   });
 });

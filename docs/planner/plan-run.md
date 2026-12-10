@@ -73,11 +73,15 @@ They only ever withhold `verified`, never grant it:
   letter case. A refused write throws before any byte of that step is written, and the run
   ends `AGENT_FAILED` (exit 8). The command also records each reference file's sha256 once
   the registry is built and before the agent acts (`sealReferences`). After every gate check,
-  `planGate` reads the file again. A changed file (`FIXTURE_MISMATCH`), or one it cannot read
-  (`FIXTURE_UNREADABLE`), makes the step `uncertain`. That covers routes the guard does not
-  see, such as a symlink, another process, or a caller that built the agent without the
-  guard. A `planGate` built without `references` answers `uncertain` for any step that reads
-  a reference file.
+  `planGate` takes the sha256 of the bytes the gate decided on from the gate's own result
+  (its `persisted-state` evidence entry for each reference file) and compares it with the
+  seal. It then reads the file again and compares that too. A digest that differs
+  (`FIXTURE_MISMATCH`), a reference file the gate's result does not show it read, or one that
+  cannot be read (`FIXTURE_UNREADABLE`), makes the step `uncertain`. That covers routes the
+  guard does not see: a file forged before the gate's read and left changed, a file forged
+  for the gate's read and restored right after it, another process, or a caller that built
+  the agent without the guard. A `planGate` built without `references` answers `uncertain`
+  for any step that reads a reference file.
 - A check that names a colour class ("purple") instead of an exact value makes the gate answer
   `uncertain`, even when every check holds. So do the deck audit's `SHAPE_SET` and
   `ATTRIBUTE_DIFFERS` rules. The step is not verified, the run ends `STEP_UNCERTAIN` (exit 2),

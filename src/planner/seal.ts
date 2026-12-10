@@ -18,10 +18,14 @@
  *    digest in the spec. The worker may not write one, nor a file registered for another step,
  *    nor a task's sealed fixture (`agentWriteProblem`). And because a write can come by routes no
  *    adapter sees (a symlink, another process, a caller without the guard), each reference
- *    file's digest is recorded at registration (`sealReferences`) and checked after every gate
- *    call (`referenceProblem`): a change, or a file that could not be read, is `uncertain`.
+ *    file's digest is recorded at registration (`sealReferences`). After every gate call the
+ *    digest of the bytes the gate itself decided on, from its own result, must match the seal
+ *    (`gateReadProblem`), so a file forged for the gate's read and restored afterwards is
+ *    caught; a fresh read must match too (`referenceProblem`). A change, a missing record, or a
+ *    file that could not be read is `uncertain`.
  */
 import { createHash } from "node:crypto";
+import type { GateResult } from "../gate/api.ts";
 import { FAMILIES } from "../gate/families.ts";
 import type { EvidenceReader, GateTask, TaskRegistry } from "../gate/gate.ts";
 import { SEED_PREFIX } from "../gate/osworld-instruction.ts";
@@ -133,27 +137,71 @@ export type ReferenceProblem = {
   readonly detail: string;
 };
 
-/** Whether `task`'s reference files still hold the bytes sealed at registration. */
+/** Each of `task`'s reference files with its sealed digest, or why there is none to compare. */
+function sealedDigests(
+  task: GateTask,
+  seal: ReferenceSeal | undefined,
+  runId: string,
+): ReferenceProblem | Array<readonly [file: string, digest: string]> {
+  const files = referenceFiles(task);
+  if (files.length === 0) return [];
+  if (seal === undefined || seal.runId !== runId)
+    return {
+      code: "FIXTURE_UNREADABLE",
+      detail: "the step reads reference evidence that was not sealed at registration",
+    };
+  const pairs: Array<readonly [string, string]> = [];
+  for (const file of files) {
+    const sealed = seal.digests.get(file);
+    if (sealed === undefined || sealed === null)
+      return { code: "FIXTURE_UNREADABLE", detail: `${file} could not be read when it was sealed` };
+    pairs.push([file, sealed]);
+  }
+  return pairs;
+}
+
+/**
+ * Whether the bytes the gate decided on are the sealed ones: for each of `task`'s reference
+ * files, every `persisted-state` entry the gate's `result` records for it must carry the sealed
+ * digest, and there must be one. This closes the gap between the gate's read and any later
+ * check, so a file forged for the gate's read and restored afterwards is caught.
+ */
+export function gateReadProblem(
+  task: GateTask,
+  seal: ReferenceSeal | undefined,
+  result: GateResult,
+  runId: string,
+): ReferenceProblem | undefined {
+  const pairs = sealedDigests(task, seal, runId);
+  if (!Array.isArray(pairs)) return pairs;
+  for (const [file, sealed] of pairs) {
+    const read = result.evidenceRefs.filter(
+      (ref) => ref.kind === "persisted-state" && ref.runId === runId && ref.path === file,
+    );
+    if (read.length === 0)
+      return {
+        code: "FIXTURE_UNREADABLE",
+        detail: `the gate's result does not show it read ${file}`,
+      };
+    if (read.some((ref) => ref.sha256 !== sealed))
+      return {
+        code: "FIXTURE_MISMATCH",
+        detail: `${file} as the gate read it differs from the bytes sealed at registration`,
+      };
+  }
+  return undefined;
+}
+
+/** Whether `task`'s reference files still hold the bytes sealed at registration (a fresh read). */
 export async function referenceProblem(
   task: GateTask,
   seal: ReferenceSeal | undefined,
   reader: EvidenceReader,
   runId: string,
 ): Promise<ReferenceProblem | undefined> {
-  const files = referenceFiles(task);
-  if (files.length === 0) return undefined;
-  if (seal === undefined || seal.runId !== runId)
-    return {
-      code: "FIXTURE_UNREADABLE",
-      detail: "the step reads reference evidence that was not sealed at registration",
-    };
-  for (const file of files) {
-    const sealed = seal.digests.get(file);
-    if (sealed === undefined || sealed === null)
-      return {
-        code: "FIXTURE_UNREADABLE",
-        detail: `${file} could not be read when it was sealed`,
-      };
+  const pairs = sealedDigests(task, seal, runId);
+  if (!Array.isArray(pairs)) return pairs;
+  for (const [file, sealed] of pairs) {
     const now = await digestOf(reader, runId, file);
     if (now !== sealed)
       return {

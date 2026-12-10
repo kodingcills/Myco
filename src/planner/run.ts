@@ -44,7 +44,12 @@ import {
   validatePlan,
   verifiedSteps,
 } from "./plan.ts";
-import { missingSeedProblem, type ReferenceSeal, referenceProblem } from "./seal.ts";
+import {
+  gateReadProblem,
+  missingSeedProblem,
+  type ReferenceSeal,
+  referenceProblem,
+} from "./seal.ts";
 
 // ---------------------------------------------------------------------------
 // Seams
@@ -300,6 +305,9 @@ export function planGate(config: PlanGateConfig): StepGate {
       if (task === undefined) return result;
       const unsealed = missingSeedProblem(task.family.id, task.spec);
       if (unsealed !== undefined) return withheld(result, "FIXTURE_UNREADABLE", unsealed);
+      // The decision rests on the bytes the gate read; the fresh read after is a second line.
+      const forged = gateReadProblem(task, config.references, result, config.runId);
+      if (forged !== undefined) return withheld(result, forged.code, forged.detail);
       const changed = await referenceProblem(task, config.references, config.reader, config.runId);
       if (changed !== undefined) return withheld(result, changed.code, changed.detail);
       return result;
