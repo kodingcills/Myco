@@ -266,6 +266,7 @@ test("bundles only the two offline fonts of the older screens; General Sans is n
 });
 
 test("measure GUI spec §8 on real and generated runs", async ({ browser, context }) => {
+  // biome-ignore lint/suspicious/noSkippedTests: opt-in benchmark; runs only when MYCO_VIEWER_PERF_DIR is set
   test.skip(!perfDir, "Set MYCO_VIEWER_PERF_DIR to enable benchmarking");
   test.setTimeout(240_000);
   const cases = [

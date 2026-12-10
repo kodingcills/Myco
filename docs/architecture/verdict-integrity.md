@@ -113,12 +113,7 @@ and a re-signed seal (leaked key) then fails `receipt-mismatch`.
 
 API, including the offline-audit opt-out `AUDIT_WITHOUT_RECEIPT`: see `src/integrity/index.ts`, `src/integrity/gate.ts` and `src/integrity/vault.ts`.
 
-**The gate resolves the run id to the calling agent's own trial and passes that trial's
-receipt; any other run id is `uncertain`.** The receipt is never looked up by the run id the
-agent sends: without this rule an agent whose run-1 is wrong could name an earlier honest
-run-0 and get its `verified` (verifier round 1, V5; now
-`test/integrity/isolation.test.ts`, "the gate binds the agent's run id to its own trial").
-The binding (TIF-265) identifies the trial; the vault checks that trial's receipt.
+Any run id other than the gate's bound trial is `uncertain`: `test/integrity/isolation.test.ts`.
 
 Contract for the gate:
 1. The agent-facing tool takes a **run id only**, and the gate checks it against its bound trial.
