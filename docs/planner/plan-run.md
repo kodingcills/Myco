@@ -326,7 +326,9 @@ a wrong type or a missing fixture is a usage error (exit 3), so nothing runs:
 - A turn whose reply decodes to an action must carry `outcome` (`delivered`,
   `delivered-stalled`, `save-failed` or `routing-refused`) and `writes`. A write is a file
   that action saved, recorded from the run. `to` is relative to `<evidence-root>/<runId>/`.
-  `from` is relative to the trace file's directory.
+  `from` is relative to the trace file's directory. Both must be relative paths of safe
+  segments, so `from` can never name a file above the trace file's directory (no `..`
+  segment) or an absolute path.
 - Any other turn (a claim, or a reply that decodes to nothing) carries neither, and must be
   the step's last turn.
 - Screenshots are not recorded. A replayed desktop shows the model a fixed 1x1 image, which
@@ -362,10 +364,11 @@ four scripted runs against hashes recorded with origin/main's command.
   earlier renames of that action in place.
 - **Sealing.** The adapter never seals. The command seals the reference files before the
   agent's first turn, and only `--first-run` writes the first seal, as for the scripted
-  adapter. A write the guard does not see (another process, a helper the agent left
-  running, a link swapped in between the check and the write) is caught after every gate
-  check. The gate's own digest of the bytes it
-  decided on, and a fresh read, must both match the first seal.
+  adapter. A write to a sealed reference file that the guard does not see (another process,
+  a helper the agent left running, a link swapped in between the check and the write) is
+  caught after every gate check. The gate's own digest of the bytes it decided on, and a
+  fresh read, must both match the first seal. This covers the sealed reference files only.
+  An unseen write to another step's file is not caught by the seal.
 - **The claim.** The agent's `done` or `failure` is passed to the gate as the request's claim,
   which the oracle never reads. A `done` without the edit is refuted. A `failure` with the edit
   made is verified.

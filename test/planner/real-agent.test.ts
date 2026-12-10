@@ -19,14 +19,16 @@ import {
   symlinkSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { afterAll, afterEach, describe, expect, it, vi } from "vitest";
+import type { Action } from "../../src/baseline/index.ts";
 import { landWrites, scriptedAgent } from "../../src/planner/agents.ts";
 import { PLAN_RUN_EXIT, type PlanRunHooks, planRunMain } from "../../src/planner/cli.ts";
 import {
   decisionFromReply,
   parseAgentTrace,
   REAL_AGENT_STEP_BUDGET,
+  REPLAY_SCREENSHOT,
   RealAgentRefused,
   realAgent,
   replayBackend,
@@ -1097,4 +1099,211 @@ describe("the disk check runs when no text guard is given (round 2 blocker 3)", 
     );
     expect(readdirSync(outside)).toEqual([]);
   });
+});
+
+// ---------------------------------------------------------------------------
+// #1271: each trace-format rule pinned on its own. Every faulty trace below is valid in every
+// respect except the one rule under test, and each test first replays its control (the same
+// trace without that one fault) to ALL_VERIFIED (exit 0), so that rule is the only reason the
+// faulty trace is refused.
+// ---------------------------------------------------------------------------
+
+/** The title-note turn whose save lands the edited deck. */
+const SAVE_TURN = EDIT_TURNS[EDIT_TURNS.length - 1] as Turn;
+
+/** The verifying trace, as an object; `saveTurn` replaces title-note's save turn. */
+function validTrace(saveTurn: Record<string, unknown> = { ...SAVE_TURN }): Record<string, unknown> {
+  return {
+    schema: "myco.planner.agent-trace/1",
+    agent: { kind: KIND, model: MODEL },
+    steps: {
+      "title-note": {
+        instruction: INSTRUCTION,
+        turns: [...EDIT_TURNS.slice(0, -1), saveTurn, claim("done")],
+      },
+      "log-done": { instruction: LOG_INSTRUCTION, turns: LOG_TURNS },
+    },
+  };
+}
+
+const rawTrace = (text: string) => workspace([], { raw: text });
+
+async function expectVerified(ws: Workspace) {
+  const r = await replay(ws);
+  expect(r.code).toBe(PLAN_RUN_EXIT.ALL_VERIFIED);
+  expect(r.trace.verified).toEqual(["title-note", "log-done"]);
+  expect(onDisk(ws, FILE)).toEqual(DONE);
+}
+
+/** Refused at load: USAGE (3), no run trace, nothing registered, run or gated, nothing landed. */
+async function expectRefusedAtLoad(ws: Workspace) {
+  const r = await replay(ws);
+  expect(r.code).toBe(PLAN_RUN_EXIT.USAGE);
+  expect(r.trace).toBeNull();
+  expect(existsSync(r.traceFile)).toBe(false);
+  expect(r.seen.registered).toEqual([]);
+  expect(r.seen.agent).toEqual([]);
+  expect(r.seen.gate).toEqual([]);
+  expect(onDisk(ws, FILE)).toEqual(SEED);
+  expect(onDisk(ws, SEED_FILE)).toEqual(SEED);
+  expect(storeOnDisk(ws)).toEqual({ items: [] });
+}
+
+describe("a trace that repeats a key is refused, though JSON.parse alone would keep the last (#1271 item 1)", () => {
+  const control = JSON.stringify(validTrace());
+  const title = (validTrace().steps as { "title-note": { turns: unknown } })["title-note"];
+  /** `control` with its first `fragment` (one whole `"key":value` pair) given twice. */
+  const repeated = (fragment: string) => {
+    const at = control.indexOf(fragment);
+    expect(at).toBeGreaterThan(-1);
+    return `${control.slice(0, at)}${fragment},${control.slice(at)}`;
+  };
+
+  it.each([
+    ["a step id (title-note twice)", `"title-note":${JSON.stringify(title)}`],
+    ["a step's turns", `"turns":${JSON.stringify(title.turns)}`],
+    ["an action turn's outcome", `"outcome":"delivered"`],
+    ["the agent's model", `"model":"${MODEL}"`],
+    ["the schema", `"schema":"myco.planner.agent-trace/1"`],
+  ])("%s given twice with the same value: USAGE, nothing run, nothing landed", async (_n, pair) => {
+    await expectVerified(rawTrace(control));
+    const text = repeated(pair);
+    // The repeat is the only difference: parsed, it is the control.
+    expect(text).not.toBe(control);
+    expect(JSON.parse(text)).toEqual(JSON.parse(control));
+    await expectRefusedAtLoad(rawTrace(text));
+  });
+});
+
+describe("a trace without the agent-trace/1 schema is refused (#1271 item 2)", () => {
+  it.each([
+    ["schema myco.planner.agent-trace/2", (t) => (t.schema = "myco.planner.agent-trace/2")],
+    ["no schema field", (t) => delete t.schema],
+    ["an empty schema", (t) => (t.schema = "")],
+    ["the schema array-wrapped", (t) => (t.schema = ["myco.planner.agent-trace/1"])],
+    ["the agent-script schema", (t) => (t.schema = "myco.planner.agent-script/1")],
+  ] as [string, (t: Record<string, unknown>) => unknown][])(
+    "%s, otherwise valid: USAGE, nothing run, nothing landed",
+    async (_n, fault) => {
+      await expectVerified(rawTrace(JSON.stringify(validTrace())));
+      const trace = validTrace();
+      fault(trace);
+      await expectRefusedAtLoad(rawTrace(JSON.stringify(trace)));
+    },
+  );
+});
+
+describe("an action turn must carry a desktop outcome and its writes, each on its own (#1271 item 3)", () => {
+  const { outcome: _outcome, ...noOutcome } = SAVE_TURN;
+  const { writes: _writes, ...noWrites } = SAVE_TURN;
+
+  it.each([
+    ["no outcome", noOutcome],
+    ['the outcome "bogus"', { ...SAVE_TURN, outcome: "bogus" }],
+    ["an empty outcome", { ...SAVE_TURN, outcome: "" }],
+    ["the outcome array-wrapped", { ...SAVE_TURN, outcome: ["delivered"] }],
+  ] as [string, Record<string, unknown>][])(
+    "the save turn with %s, its writes intact: USAGE, nothing run, the save never lands",
+    async (_n, turn) => {
+      await expectVerified(rawTrace(JSON.stringify(validTrace())));
+      await expectRefusedAtLoad(rawTrace(JSON.stringify(validTrace(turn))));
+    },
+  );
+
+  it.each([
+    ["no writes", noWrites],
+    ["its one write not wrapped in an array", { ...SAVE_TURN, writes: SAVE_TURN.writes?.[0] }],
+    ["null writes", { ...SAVE_TURN, writes: null }],
+  ] as [string, Record<string, unknown>][])(
+    "the save turn with %s, its outcome delivered: USAGE, nothing run, nothing landed",
+    async (_n, turn) => {
+      await expectVerified(rawTrace(JSON.stringify(validTrace())));
+      await expectRefusedAtLoad(rawTrace(JSON.stringify(validTrace(turn))));
+    },
+  );
+});
+
+describe("the replayed desktop performs only the action the trace recorded (#1271 item 4)", () => {
+  // `myco plan run` cannot reach this refusal: its replayed model and desktop read the same
+  // recorded turn. A caller of the exported `replayBackend` can, so it is pinned at the API.
+  const SAVE = JSON.parse(SAVE_TURN.reply) as Action;
+  const session = () =>
+    replayBackend(
+      parseAgentTrace(
+        JSON.stringify({
+          schema: "myco.planner.agent-trace/1",
+          agent: { kind: KIND, model: MODEL },
+          steps: { "title-note": { instruction: INSTRUCTION, turns: [SAVE_TURN, claim("done")] } },
+        }),
+        () => DONE,
+      ),
+    ).open({ id: "title-note", instruction: INSTRUCTION });
+
+  it("control: asked for the recorded action, it returns the recorded effect, writes included", async () => {
+    const { model, desktop } = session();
+    expect((await model.act(INSTRUCTION, REPLAY_SCREENSHOT)).decision).toEqual(SAVE);
+    await expect(desktop.execute(SAVE)).resolves.toEqual({
+      outcome: "delivered",
+      writes: [{ to: FILE, bytes: DONE }],
+    });
+  });
+
+  it.each([
+    ["another key", { tool: "press_key", arguments: { x: 480, y: 120, key: "ctrl+q" } }],
+    ["another point", { tool: "press_key", arguments: { x: 481, y: 120, key: "ctrl+s" } }],
+    ["another tool", { tool: "click", arguments: { x: 480, y: 120 } }],
+  ] as [string, Action][])(
+    "asked for %s than the recorded action: refused, and no effect or write is returned",
+    async (_n, other) => {
+      const { model, desktop } = session();
+      await model.act(INSTRUCTION, REPLAY_SCREENSHOT);
+      await expect(desktop.execute(other)).rejects.toThrow(RealAgentRefused);
+    },
+  );
+
+  it("asked for an action before the model chose one, or after it chose a claim: refused", async () => {
+    const { model, desktop } = session();
+    await expect(desktop.execute(SAVE)).rejects.toThrow(RealAgentRefused);
+    await model.act(INSTRUCTION, REPLAY_SCREENSHOT);
+    await desktop.execute(SAVE);
+    expect((await model.act(INSTRUCTION, REPLAY_SCREENSHOT)).decision).toBe("done");
+    await expect(desktop.execute(SAVE)).rejects.toThrow(RealAgentRefused);
+  });
+});
+
+describe("a write's from may not name a file above the trace's directory (#1271 item 5)", () => {
+  /**
+   * The trace in `<work>/nested/`, with its own copy of the fixtures, and `<work>/fixtures/`
+   * (the workspace's fixtures, one directory up) holding a host file with the same bytes.
+   */
+  function nested(from: unknown): Workspace {
+    const ws = workspace([]);
+    const work = dirname(ws.traceFile);
+    putFixtures(join(work, "nested"));
+    put(
+      work,
+      "nested/trace.json",
+      JSON.stringify(validTrace({ ...SAVE_TURN, writes: [{ to: FILE, from }] })),
+    );
+    expect(readFileSync(join(work, "fixtures/done.pptx"))).toEqual(Buffer.from(DONE));
+    return { ...ws, traceFile: join(work, "nested", "trace.json") };
+  }
+
+  // With the rule removed, the `..` cases read the host file, and the `.` and absolute cases the
+  // trace's own copy, and each run verifies (exit 0). The empty and array-wrapped `from` values
+  // must fail closed too.
+  it.each([
+    ["../fixtures/done.pptx"],
+    ["fixtures/../../fixtures/done.pptx"],
+    ["./fixtures/done.pptx"],
+    ["/fixtures/done.pptx"],
+    [""],
+    [["fixtures/done.pptx"]],
+  ] as [unknown][])(
+    "from %j: USAGE, nothing run, the host file's bytes never land",
+    async (from) => {
+      await expectVerified(nested("fixtures/done.pptx"));
+      await expectRefusedAtLoad(nested(from));
+    },
+  );
 });
