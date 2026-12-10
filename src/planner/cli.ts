@@ -6,6 +6,12 @@
  *   myco plan run (--plan <file> | --recorded <file> --goal <text>)
  *                 --evidence-root <dir> --run <runId> --agent scripted:<file>
  *                 (--approve-all | --approvals <file>) --trace <file> [--max-rounds <n>]
+ *                 [--first-run]
+ *
+ * `--first-run` is the operator's statement that the run directory is as the task set-up left
+ * it and was never run: only such a run writes the run directory's first seal (see
+ * `sealReferences`). Without it, a plan that reads reference evidence verifies only against a
+ * first seal already in the seal store.
  *
  * Order, each stage stopping the command before the next:
  *  1. Arguments (exit 3). Approval is never implicit: without `--approve-all` or
@@ -74,8 +80,10 @@ export const PLAN_RUN_USAGE = `usage:
   myco plan run (--plan <file> | --recorded <file> --goal <text>)
                 --evidence-root <dir> --run <runId> --agent scripted:<file>
                 (--approve-all | --approvals <file>) --trace <file> [--max-rounds <n>]
+                [--first-run]
 
 Runs a plan through operator approval, then the real gate. Approval is never implicit.
+--first-run: the run directory is fresh from set-up; seal its reference files now.
 exit: 0 all verified, 1 step refuted, 2 step uncertain, 3 usage, 4 no progress,
       5 round limit, 6 approval rejected, 7 invalid plan, 8 agent failed, 9 failed,
       10 proposal refused
@@ -108,7 +116,7 @@ const VALUE_FLAGS = [
   "--trace",
   "--max-rounds",
 ];
-const BOOL_FLAGS = ["--approve-all"];
+const BOOL_FLAGS = ["--approve-all", "--first-run"];
 
 type Source =
   | { readonly kind: "plan-file"; readonly file: string }
@@ -135,6 +143,8 @@ interface Invocation {
   readonly approval: ApprovalMode;
   readonly traceFile: string;
   readonly maxRounds: number | undefined;
+  /** `--first-run`: the operator asks for the run directory's first seal. */
+  readonly firstRun: boolean;
 }
 
 class Usage extends Error {}
@@ -291,7 +301,16 @@ function parseArgs(argv: readonly string[]): Invocation {
     source = { kind: "recorded-proposer", proposer, goal: goal as string };
   }
 
-  return { source, evidenceRoot, runId, agentScript, approval, traceFile, maxRounds };
+  return {
+    source,
+    evidenceRoot,
+    runId,
+    agentScript,
+    approval,
+    traceFile,
+    maxRounds,
+    firstRun: flags.has("--first-run"),
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -472,8 +491,10 @@ export async function planRunMain(
   const reader = fileEvidenceReader(inv.evidenceRoot);
   // Tied to the run directory's first seal in the seal store, outside the evidence root, so a
   // retry on the same run directory never takes a seed an earlier worker changed (B2-R3).
+  // Only `--first-run` writes that first seal; a run without it never falls through to one.
   const references = await sealReferences(tasks, reader, inv.runId, {
     evidenceRoot: inv.evidenceRoot,
+    firstRun: inv.firstRun,
   });
   const agent = scriptedAgent(inv.agentScript, inv.evidenceRoot, inv.runId, {
     guard: (stepId, to) => agentWriteProblem(tasks, stepId, to),

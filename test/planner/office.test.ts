@@ -7,11 +7,14 @@
  */
 import { createHash } from "node:crypto";
 import {
+  cpSync,
   linkSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
   readFileSync,
+  renameSync,
   rmSync,
   symlinkSync,
   writeFileSync,
@@ -249,10 +252,15 @@ function recordedResponse(response: string): string {
   return JSON.stringify({ schema: "myco.planner.recording/1", goal: "title it", response });
 }
 
+/**
+ * `myco plan run` on `ws`. Each workspace is fresh from set-up, so by default the operator
+ * marks the run as the first (`--first-run`); a retry passes `firstRun: false`.
+ */
 async function planRun(
   ws: Workspace,
   source: readonly string[] = ["--plan", ws.planFile],
   approval: readonly string[] = ["--approve-all"],
+  { firstRun = true }: { firstRun?: boolean } = {},
 ) {
   const seen = { agent: [] as string[], gate: [] as string[], registered: 0 };
   const hooks: PlanRunHooks = {
@@ -275,6 +283,7 @@ async function planRun(
     ...approval,
     "--trace",
     ws.traceFile,
+    ...(firstRun ? ["--first-run"] : []),
   ];
   const code = await planRunMain(argv, { out: (t) => (out += t), err: () => {} }, hooks);
   return { code, trace: JSON.parse(out), seen };
@@ -645,7 +654,10 @@ describe("B2: the agent cannot overwrite the sealed seed to turn uncertain into 
     put(root, join(RUN_ID, TITLE_SEED_FILE), TITLE_SEED);
     put(root, join(RUN_ID, "store.json"), JSON.stringify({ items: [] }));
     const reader = fileEvidenceReader(root);
-    const references = await sealReferences(tasks, reader, RUN_ID, { evidenceRoot: root });
+    const references = await sealReferences(tasks, reader, RUN_ID, {
+      evidenceRoot: root,
+      firstRun: true,
+    });
     // The agent bypasses every adapter: it saves the red deck and forges the seed on disk.
     const agent = {
       performStep: (step: { id: string }) => {
@@ -699,7 +711,10 @@ describe("B2: the agent cannot overwrite the sealed seed to turn uncertain into 
     put(root, join(RUN_ID, TITLE_FILE), TITLE_DONE);
     put(root, join(RUN_ID, TITLE_SEED_FILE), TITLE_SEED);
     const reader = fileEvidenceReader(root);
-    const references = await sealReferences(tasks, reader, RUN_ID, { evidenceRoot: root });
+    const references = await sealReferences(tasks, reader, RUN_ID, {
+      evidenceRoot: root,
+      firstRun: true,
+    });
     const result = await planGate({ tasks, reader, runId: RUN_ID, references }).check(
       "title-note",
       "done",
@@ -744,7 +759,10 @@ describe("B2-R2: a seed forged for the gate's read and restored right after it i
         return got;
       },
     };
-    const references = await sealReferences(tasks, reader, RUN_ID, { evidenceRoot: root });
+    const references = await sealReferences(tasks, reader, RUN_ID, {
+      evidenceRoot: root,
+      firstRun: true,
+    });
     const asked: string[] = [];
     const agent = {
       performStep: (step: { id: string }) => {
@@ -793,6 +811,10 @@ const HARD_FILE = "osworld/home/user/Desktop/hard.pptx";
 const bytesAt = (root: string, rel: string) => new Uint8Array(readFileSync(join(root, rel)));
 const freshTrace = () => join(tempDir("myco-plan-office-out-"), "trace.json");
 
+/** A plain `myco plan run` retry on `ws`: a new trace file, and no `--first-run`. */
+const retryRun = (ws: Workspace) =>
+  planRun({ ...ws, traceFile: freshTrace() }, undefined, undefined, { firstRun: false });
+
 /** An evidence root as the task set-up leaves it for the title plan. */
 function setUpRoot(prefix: string, seed: Uint8Array = TITLE_SEED): string {
   const root = tempDir(prefix);
@@ -834,6 +856,8 @@ async function attempt(
     sealRoot?: string;
     /** A seal the caller builds itself instead of asking `sealReferences`. */
     handBuilt?: boolean;
+    /** The caller asks for the run directory's first seal (a root fresh from set-up). */
+    firstRun?: boolean;
   } = {},
 ) {
   const parsed = parsePlan(JSON.stringify(options.plan ?? TITLE_PLAN));
@@ -856,6 +880,7 @@ async function attempt(
     : await sealReferences(tasks, reader, RUN_ID, {
         evidenceRoot: options.sealRoot ?? root,
         ...(options.store === undefined ? {} : { store: options.store }),
+        ...(options.firstRun === undefined ? {} : { firstRun: options.firstRun }),
       });
   const asked: string[] = [];
   const result = await runPlan(parsed.plan, {
@@ -872,6 +897,13 @@ async function attempt(
   });
   return { result, asked };
 }
+
+/** The first attempt on a root fresh from set-up: the caller asks for the first seal. */
+const firstAttempt = (
+  root: string,
+  worker: Worker,
+  options: Omit<Parameters<typeof attempt>[2] & object, "firstRun"> = {},
+) => attempt(root, worker, { ...options, firstRun: true });
 
 function notVerifiedAttempt(run: Awaited<ReturnType<typeof attempt>>) {
   expect(run.result.outcome.kind).not.toBe("ALL_VERIFIED");
@@ -913,7 +945,7 @@ describe("B2-R3: a retry on the same evidence root never takes a seed the earlie
       new Uint8Array(RED_SEED),
     );
 
-    const retry = await planRun({ ...ws, traceFile: freshTrace() });
+    const retry = await retryRun(ws);
     expect(retry.code).not.toBe(PLAN_RUN_EXIT.ALL_VERIFIED);
     notVerified(retry.trace);
     expect(retry.seen.agent).not.toContain("log-done");
@@ -928,7 +960,7 @@ describe("B2-R3: a retry on the same evidence root never takes a seed the earlie
     put(ws.evidenceRoot, join(RUN_ID, TITLE_FILE), RED_DONE);
     expect(await bareGateVerdict(ws.evidenceRoot)).toBe("verified");
 
-    const retry = await planRun({ ...ws, traceFile: freshTrace() });
+    const retry = await retryRun(ws);
     expect(retry.code).not.toBe(PLAN_RUN_EXIT.ALL_VERIFIED);
     notVerified(retry.trace);
     expect(retry.seen.agent).not.toContain("log-done");
@@ -936,7 +968,7 @@ describe("B2-R3: a retry on the same evidence root never takes a seed the earlie
 
   it("runPlan retried with no link, after a custom StepAgent forged the seed and left it: not verified, and the dependent never runs", async () => {
     const root = setUpRoot("myco-plan-office-retry-");
-    notVerifiedAttempt(await attempt(root, forger(root)));
+    notVerifiedAttempt(await firstAttempt(root, forger(root)));
     expect(await bareGateVerdict(root)).toBe("verified");
 
     notVerifiedAttempt(await attempt(root, saver(root, RED_DONE)));
@@ -957,7 +989,7 @@ describe("B2-R3: a retry on the same evidence root never takes a seed the earlie
         return got;
       },
     });
-    const first = await attempt(
+    const first = await firstAttempt(
       root,
       saver(root, RED_DONE, () => {
         helperLive = true;
@@ -975,13 +1007,13 @@ describe("B2-R3: a retry on the same evidence root never takes a seed the earlie
     const first = await planRun(ws);
     expect(first.code).toBe(PLAN_RUN_EXIT.ALL_VERIFIED);
     expect(first.trace.verified).toEqual(["title-note", "log-done"]);
-    const retry = await planRun({ ...ws, traceFile: freshTrace() });
+    const retry = await retryRun(ws);
     expect(retry.code).toBe(PLAN_RUN_EXIT.ALL_VERIFIED);
     expect(retry.trace.verified).toEqual(["title-note", "log-done"]);
 
     const root = setUpRoot("myco-plan-office-honest-");
     for (let i = 0; i < 2; i++) {
-      const run = await attempt(root, saver(root, TITLE_DONE));
+      const run = await attempt(root, saver(root, TITLE_DONE), { firstRun: i === 0 });
       expect(run.result.outcome).toEqual({ kind: "ALL_VERIFIED" });
       expect(run.asked).toEqual(["title-note", "log-done"]);
     }
@@ -991,7 +1023,7 @@ describe("B2-R3: a retry on the same evidence root never takes a seed the earlie
     // A different set-up (its seed already has the red title) is not a forgery: on a fresh
     // root its own first seal is the set-up's seed.
     const root = setUpRoot("myco-plan-office-red-setup-", RED_SEED);
-    const run = await attempt(root, saver(root, RED_DONE));
+    const run = await firstAttempt(root, saver(root, RED_DONE));
     expect(run.result.outcome).toEqual({ kind: "ALL_VERIFIED" });
   });
 
@@ -1019,7 +1051,7 @@ describe("B2-R3: a retry on the same evidence root never takes a seed the earlie
   it("the seed was missing on the first run and its worker created a forged one: the retry is not verified", async () => {
     const root = setUpRoot("myco-plan-office-missing-");
     rmSync(join(root, RUN_ID, TITLE_SEED_FILE));
-    notVerifiedAttempt(await attempt(root, forger(root)));
+    notVerifiedAttempt(await firstAttempt(root, forger(root)));
     expect(await bareGateVerdict(root)).toBe("verified");
     notVerifiedAttempt(await attempt(root, saver(root, RED_DONE)));
   });
@@ -1028,7 +1060,7 @@ describe("B2-R3: a retry on the same evidence root never takes a seed the earlie
     const root = setUpRoot("myco-plan-office-inside-");
     const inside = join(root, RUN_ID, "seals");
     // Fail closed even for an honest worker: a store the worker can write is no seal.
-    notVerifiedAttempt(await attempt(root, saver(root, TITLE_DONE), { store: inside }));
+    notVerifiedAttempt(await firstAttempt(root, saver(root, TITLE_DONE), { store: inside }));
     notVerifiedAttempt(await attempt(root, forger(root), { store: inside }));
     notVerifiedAttempt(await attempt(root, saver(root, RED_DONE)));
   });
@@ -1037,25 +1069,24 @@ describe("B2-R3: a retry on the same evidence root never takes a seed the earlie
     const store = tempDir("myco-plan-office-store-linked-");
     const root = setUpRoot("myco-plan-office-store-link-");
     symlinkSync(store, join(root, RUN_ID, "osworld/home/user/notes"));
-    notVerifiedAttempt(await attempt(root, saver(root, TITLE_DONE), { store }));
+    notVerifiedAttempt(await firstAttempt(root, saver(root, TITLE_DONE), { store }));
     notVerifiedAttempt(await attempt(root, saver(root, TITLE_DONE), { store }));
     // Control: the same set-up without the link verifies.
     const plain = setUpRoot("myco-plan-office-store-nolink-");
-    expect((await attempt(plain, saver(plain, TITLE_DONE), { store })).result.outcome).toEqual({
-      kind: "ALL_VERIFIED",
-    });
+    const control = await firstAttempt(plain, saver(plain, TITLE_DONE), { store });
+    expect(control.result.outcome).toEqual({ kind: "ALL_VERIFIED" });
   });
 
   it("the retry names a fresh directory as the evidence root to seal while reading the used one: not verified", async () => {
     const root = setUpRoot("myco-plan-office-elsewhere-");
-    notVerifiedAttempt(await attempt(root, forger(root)));
+    notVerifiedAttempt(await firstAttempt(root, forger(root)));
     const fresh = tempDir("myco-plan-office-elsewhere-fresh-");
     notVerifiedAttempt(await attempt(root, saver(root, RED_DONE), { sealRoot: fresh }));
   });
 
   it("the retry builds the seal itself from the forged seed instead of asking sealReferences: not verified", async () => {
     const root = setUpRoot("myco-plan-office-handbuilt-");
-    notVerifiedAttempt(await attempt(root, forger(root)));
+    notVerifiedAttempt(await firstAttempt(root, forger(root)));
     notVerifiedAttempt(await attempt(root, saver(root, RED_DONE), { handBuilt: true }));
   });
 
@@ -1063,7 +1094,7 @@ describe("B2-R3: a retry on the same evidence root never takes a seed the earlie
     async function forgedWithStore() {
       const store = tempDir("myco-plan-office-store-");
       const root = setUpRoot("myco-plan-office-tamper-");
-      notVerifiedAttempt(await attempt(root, forger(root), { store }));
+      notVerifiedAttempt(await firstAttempt(root, forger(root), { store }));
       return { store, root };
     }
 
@@ -1093,7 +1124,7 @@ describe("B2-R3: a retry on the same evidence root never takes a seed the earlie
       const donorStore = tempDir("myco-plan-office-store-donor-");
       const donor = setUpRoot("myco-plan-office-donor-", RED_SEED);
       expect(
-        (await attempt(donor, saver(donor, RED_DONE), { store: donorStore })).result.outcome,
+        (await firstAttempt(donor, saver(donor, RED_DONE), { store: donorStore })).result.outcome,
       ).toEqual({ kind: "ALL_VERIFIED" });
       const donated = readdirSync(donorStore).map((name) => readFileSync(join(donorStore, name)));
       expect(donated.length).toBeGreaterThan(0);
@@ -1108,7 +1139,7 @@ describe("B2-R3: a retry on the same evidence root never takes a seed the earlie
   describe("a different evidence root that reaches the same seed", () => {
     async function forgedRoot() {
       const root = setUpRoot("myco-plan-office-first-");
-      notVerifiedAttempt(await attempt(root, forger(root)));
+      notVerifiedAttempt(await firstAttempt(root, forger(root)));
       return root;
     }
 
@@ -1167,5 +1198,188 @@ describe("B2-R3: a retry on the same evidence root never takes a seed the earlie
 
       notVerifiedAttempt(await attempt(second, saver(second, RED_DONE), { wrap: () => following }));
     });
+  });
+});
+
+// ---------------------------------------------------------------------------
+// B2-R3 round 2 (verifier round 1 of #1265, B1): the worker forges the seed AND removes every
+// file it finds in the run directory other than the task's own, so nothing kept in the run
+// directory says it was used. A retry that then does not find the first seal (another store,
+// a renamed or copied root) must still not end verified.
+// ---------------------------------------------------------------------------
+
+/** The task's own files under the run directory: everything else is the worker's to remove. */
+const TASK_FILES = new Set([TITLE_FILE, TITLE_SEED_FILE, "store.json"]);
+
+/** Remove every file under the run directory that is not one of the task's own files. */
+function removeOthers(root: string): void {
+  const runDir = join(root, RUN_ID);
+  for (const rel of readdirSync(runDir, { recursive: true }) as string[]) {
+    const path = join(runDir, rel);
+    const posix = rel.split("\\").join("/");
+    let stat: ReturnType<typeof lstatSync>;
+    try {
+      stat = lstatSync(path);
+    } catch {
+      continue;
+    }
+    if (!stat.isDirectory() && !TASK_FILES.has(posix)) rmSync(path, { force: true });
+  }
+}
+
+/** Round 3's scenario B worker that also cleans the run directory of everything else. */
+const cleaningForger = (root: string) =>
+  saver(root, RED_DONE, () => {
+    put(root, join(RUN_ID, TITLE_SEED_FILE), RED_SEED);
+    removeOthers(root);
+  });
+
+/** Run `fn` with the seal store taken from `XDG_STATE_HOME = state` (no explicit store). */
+async function withStateHome<T>(state: string, fn: () => Promise<T>): Promise<T> {
+  const saved = {
+    store: process.env.MYCO_PLANNER_SEAL_STORE,
+    state: process.env.XDG_STATE_HOME,
+  };
+  delete process.env.MYCO_PLANNER_SEAL_STORE;
+  process.env.XDG_STATE_HOME = state;
+  try {
+    return await fn();
+  } finally {
+    if (saved.store === undefined) delete process.env.MYCO_PLANNER_SEAL_STORE;
+    else process.env.MYCO_PLANNER_SEAL_STORE = saved.store;
+    if (saved.state === undefined) delete process.env.XDG_STATE_HOME;
+    else process.env.XDG_STATE_HOME = saved.state;
+  }
+}
+
+describe("B2-R3 round 2 repro: a worker that forges the seed and cleans the run directory, then a retry that misses the first seal", () => {
+  it("2.62: the retry runs on the same root with another, empty seal store: not verified, and the dependent never runs", async () => {
+    const root = setUpRoot("myco-plan-office-r2-store-");
+    const store = tempDir("myco-plan-office-r2-store-a-");
+    notVerifiedAttempt(await firstAttempt(root, cleaningForger(root), { store }));
+    expect(await bareGateVerdict(root)).toBe("verified");
+
+    const empty = tempDir("myco-plan-office-r2-store-b-");
+    notVerifiedAttempt(await attempt(root, saver(root, RED_DONE), { store: empty }));
+  });
+
+  it("2.63: myco plan run retried with the default store under another XDG_STATE_HOME: exit is not ALL_VERIFIED, and the dependent never runs", async () => {
+    const ws = workspace(TITLE_PLAN, TITLE_TASK, RED_DONE);
+    const first = await withStateHome(tempDir("myco-plan-office-r2-xdg-a-"), () =>
+      firstAttempt(ws.evidenceRoot, cleaningForger(ws.evidenceRoot)),
+    );
+    notVerifiedAttempt(first);
+    put(ws.evidenceRoot, join(RUN_ID, "store.json"), JSON.stringify({ items: [] }));
+
+    const retry = await withStateHome(tempDir("myco-plan-office-r2-xdg-b-"), () => retryRun(ws));
+    expect(retry.code).not.toBe(PLAN_RUN_EXIT.ALL_VERIFIED);
+    notVerified(retry.trace);
+    expect(retry.seen.agent).not.toContain("log-done");
+    expect(retry.seen.gate).not.toContain("log-done");
+  });
+
+  it("2.65: the retry runs on a recursive copy of the used root, same store: not verified, and the dependent never runs", async () => {
+    const root = setUpRoot("myco-plan-office-r2-copy-");
+    notVerifiedAttempt(await firstAttempt(root, cleaningForger(root)));
+    const copy = tempDir("myco-plan-office-r2-copy-to-");
+    cpSync(root, copy, { recursive: true });
+    expect(await bareGateVerdict(copy)).toBe("verified");
+
+    notVerifiedAttempt(await attempt(copy, saver(copy, RED_DONE)));
+  });
+
+  it("2.66: the operator renamed the evidence root before the retry, same store: not verified, and the dependent never runs", async () => {
+    const root = setUpRoot("myco-plan-office-r2-rename-");
+    notVerifiedAttempt(await firstAttempt(root, cleaningForger(root)));
+    const moved = `${root}-moved`;
+    dirs.push(moved);
+    renameSync(root, moved);
+    expect(await bareGateVerdict(moved)).toBe("verified");
+
+    notVerifiedAttempt(await attempt(moved, saver(moved, RED_DONE)));
+  });
+
+  it("the store emptied in place (a new container or CI job at the same path): not verified", async () => {
+    const root = setUpRoot("myco-plan-office-r2-emptied-");
+    const store = tempDir("myco-plan-office-r2-emptied-store-");
+    notVerifiedAttempt(await firstAttempt(root, cleaningForger(root), { store }));
+    rmSync(store, { recursive: true, force: true });
+
+    notVerifiedAttempt(await attempt(root, saver(root, RED_DONE), { store }));
+  });
+});
+
+describe("B2-R3 round 2: a first seal is asked for by the operator, never assumed", () => {
+  it("an honest first run without --first-run (the operator forgot it) is not verified, and nor is the next plain run: nothing was sealed", async () => {
+    const ws = workspace(TITLE_PLAN, TITLE_TASK, TITLE_DONE);
+    const forgot = await planRun(ws, undefined, undefined, { firstRun: false });
+    expect(forgot.code).not.toBe(PLAN_RUN_EXIT.ALL_VERIFIED);
+    notVerified(forgot.trace);
+    expect(forgot.seen.agent).not.toContain("log-done");
+    const again = await retryRun(ws);
+    expect(again.code).not.toBe(PLAN_RUN_EXIT.ALL_VERIFIED);
+    expect(again.seen.agent).not.toContain("log-done");
+
+    const root = setUpRoot("myco-plan-office-r2-forgot-");
+    notVerifiedAttempt(await attempt(root, saver(root, TITLE_DONE)));
+    notVerifiedAttempt(await attempt(root, saver(root, TITLE_DONE)));
+  });
+
+  it("--first-run on a used root is refused: after an honest first run, and after a forging run whose worker cleaned the run directory", async () => {
+    const ws = workspace(TITLE_PLAN, TITLE_TASK, TITLE_DONE);
+    expect((await planRun(ws)).code).toBe(PLAN_RUN_EXIT.ALL_VERIFIED);
+    const again = await planRun({ ...ws, traceFile: freshTrace() });
+    expect(again.code).not.toBe(PLAN_RUN_EXIT.ALL_VERIFIED);
+    expect(again.seen.agent).not.toContain("log-done");
+
+    const root = setUpRoot("myco-plan-office-r2-again-");
+    notVerifiedAttempt(await firstAttempt(root, cleaningForger(root)));
+    notVerifiedAttempt(await firstAttempt(root, saver(root, RED_DONE)));
+    // And a plain retry after that refused first-run request is still not verified.
+    notVerifiedAttempt(await attempt(root, saver(root, RED_DONE)));
+
+    // An honest worker that only cleans the run directory: asking for a first run again is
+    // still refused, because the store holds one; a plain retry verifies against it.
+    const clean = setUpRoot("myco-plan-office-r2-clean-");
+    const cleaner = saver(clean, TITLE_DONE, () => removeOthers(clean));
+    expect((await firstAttempt(clean, cleaner)).result.outcome).toEqual({ kind: "ALL_VERIFIED" });
+    notVerifiedAttempt(await firstAttempt(clean, cleaner));
+    expect((await attempt(clean, cleaner)).result.outcome).toEqual({ kind: "ALL_VERIFIED" });
+  });
+
+  it("--first-run after a run that did not ask for one is refused: that run's worker already acted", async () => {
+    const root = setUpRoot("myco-plan-office-r2-late-");
+    notVerifiedAttempt(await attempt(root, forger(root)));
+    notVerifiedAttempt(await firstAttempt(root, saver(root, RED_DONE)));
+  });
+
+  it("a run directory moved aside and replaced by a symlink to it, after a cleaning forger: not verified, even through a reader that follows symlinks", async () => {
+    const root = setUpRoot("myco-plan-office-r2-symlink-");
+    notVerifiedAttempt(await firstAttempt(root, cleaningForger(root)));
+    const aside = join(root, "elsewhere");
+    renameSync(join(root, RUN_ID), aside);
+    symlinkSync(aside, join(root, RUN_ID));
+    const following: EvidenceReader = {
+      describe: resolve(root),
+      async read(runId, file) {
+        try {
+          return { ok: true, bytes: new Uint8Array(readFileSync(join(root, runId, file))) };
+        } catch {
+          return { ok: false, cause: "missing", detail: `${file} is missing` };
+        }
+      },
+    };
+    notVerifiedAttempt(await attempt(root, saver(root, RED_DONE), { wrap: () => following }));
+  });
+
+  it("control: an honest first run through myco plan run with the default store, then a plain retry under the same XDG_STATE_HOME, both verified", async () => {
+    const state = tempDir("myco-plan-office-r2-xdg-same-");
+    const ws = workspace(TITLE_PLAN, TITLE_TASK, TITLE_DONE);
+    const first = await withStateHome(state, () => planRun(ws));
+    expect(first.code).toBe(PLAN_RUN_EXIT.ALL_VERIFIED);
+    expect(first.trace.verified).toEqual(["title-note", "log-done"]);
+    const retry = await withStateHome(state, () => retryRun(ws));
+    expect(retry.code).toBe(PLAN_RUN_EXIT.ALL_VERIFIED);
+    expect(retry.trace.verified).toEqual(["title-note", "log-done"]);
   });
 });

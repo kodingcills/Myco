@@ -8,7 +8,12 @@ the plan step by step against the real gate. It makes no model call and measures
 myco plan run (--plan <file> | --recorded <file> --goal <text>)
               --evidence-root <dir> --run <runId> --agent scripted:<file>
               (--approve-all | --approvals <file>) --trace <file> [--max-rounds <n>]
+              [--first-run]
 ```
+
+`--first-run` says the run directory is exactly as the task set-up left it and has never been
+run. Pass it on the first run of a freshly set-up run directory, and never on a retry. See
+[The first seal](#the-first-seal).
 
 The code is `src/planner/cli.ts`. The entry script is `scripts/myco-plan.ts` (also
 `pnpm myco-plan`).
@@ -107,9 +112,15 @@ snapshots, so a plan should have at most one.
 `sealReferences` (`src/planner/seal.ts`) runs once the registry is built and before the agent
 acts, in `myco plan run` and for any caller of `runPlan` with `planGate`.
 
+- **A first seal is asked for, never assumed.** Nothing kept in the run directory can prove
+  it was never used, because the worker writes there and can delete anything it finds. So
+  only a run the operator marks as the first writes the first seal: `myco plan run
+  --first-run`, or `sealReferences(..., { firstRun: true })` for an API caller. That flag is
+  the operator's set-up statement: "this run directory is as the set-up left it". A run
+  without it never writes a first seal. If its plan reads a reference file and the store has
+  no first seal for its run directory, it is refused.
 - **The same run.** Two runs are the same run when `<evidence-root>/<run>` resolves to the
-  same real path (symlinks followed). Moving or copying a used run directory keeps its marker
-  (below), so the copy is refused, not treated as fresh.
+  same real path (symlinks followed). The first seal is found by that path only.
 - **Where the first seal is kept.** In the seal store: `$MYCO_PLANNER_SEAL_STORE` when set,
   else `$XDG_STATE_HOME/myco/planner-seals`, else `~/.local/state/myco/planner-seals`. The
   store must not overlap the evidence root. One file per run directory, named from the
@@ -118,9 +129,23 @@ acts, in `myco plan run` and for any caller of `runPlan` with `planGate`.
   (exclusive create, read-only mode) and never overwritten. The store is per operator
   account, not beside `--trace`: `--trace` must be a new file on every run, so a retry could
   name another directory and would not find a seal kept beside the last trace.
-- **How a run finds it.** From the real path of its run directory. The first run on a run
-  directory first leaves a marker file, `.myco-plan-sealed`, in the run directory, then writes
-  the first seal. Later runs read the first seal.
+- **How a retry finds it.** From the real path of its run directory, in the store the retry
+  resolves. A retry finds it only when both are the same as on the first run. In every other
+  case the retry finds no first seal and is **refused**; it is never sealed afresh:
+  - the store did not persist or is another one: a new container, CI job or cloud session, a
+    wiped state directory, another account, or another `XDG_STATE_HOME` or
+    `MYCO_PLANNER_SEAL_STORE`;
+  - the evidence root was renamed, moved or remounted at another path;
+  - the retry runs on a copy of the root;
+  - the run directory was replaced by a symlink to a directory elsewhere.
+
+  To retry in one of those cases, set the run up afresh from the task set-up and run it with
+  `--first-run`.
+- **The marker.** Every run that seals leaves a marker file, `.myco-plan-sealed`, in the run
+  directory. It is written before any check can refuse. A `--first-run` on a run directory
+  that has the marker is refused. The marker only catches an operator's mistake (a
+  `--first-run` on a used run directory). The worker can delete it, so its absence proves
+  nothing, and no run is ever sealed because the marker is missing.
 
 A run verifies nothing (every step `uncertain`, exit 2) when any of these holds:
 
@@ -128,8 +153,11 @@ A run verifies nothing (every step `uncertain`, exit 2) when any of these holds:
   read then and can be now;
 - a reference file is not in the first seal (the first run's plan did not read it). A plan
   that reads other reference files needs a fresh run directory (a new `--run`);
-- the marker is there and the first seal is not (a wiped store, another store, or a copied
-  run directory);
+- the run is not a `--first-run` and the store has no first seal for its run directory
+  (above);
+- the run is a `--first-run`, and the store already has a first seal for its run directory,
+  or the run directory has the marker. This includes a first run that loses a race with
+  another first run on the same run directory;
 - the first seal is not well formed, or is for another run directory;
 - a reference file has another hard link, or its real path leaves the run directory, so a
   write route outside the run reaches it;
@@ -137,20 +165,27 @@ A run verifies nothing (every step `uncertain`, exit 2) when any of these holds:
   (or at a directory that holds it), the reader does not read the evidence root, or the store
   cannot be read or written.
 
-The marker is written before any of these checks, so even a run refused for one of them
-leaves its run directory marked: a retry never treats it as fresh.
+A plan that reads no reference file is not tied to a first seal. Without `--first-run` it runs
+as before.
 
-An honest first run on a freshly set-up run directory verifies as before, and an honest retry
-on it verifies again (its reference files still match the first seal). To start again after
-a refusal, set the run up afresh under a new `--run`, or remove the run directory and set it
-up again from the task set-up.
+An honest `--first-run` on a freshly set-up run directory verifies as before. A plain retry on
+it (no `--first-run`, same store, same path) verifies again, because its reference files still
+match the first seal. If you forget `--first-run`, the run is refused and its worker has
+already acted, so the run directory is used. To start again after any refusal, set the run up
+afresh under a new `--run`, and run it with `--first-run`.
 
-What it does not cover: a process that can write the operator's seal store (it could write a
-first seal that names forged digests, or remove both the first seal and the marker). Only the
-operator's own account writes there. The scripted agent writes only under
-`<evidence-root>/<run>/`, the store must not overlap the evidence root, and a run directory
-with a symlink into the store is refused. A chain of links through directories outside the
-evidence root that the set-up also controls is set-up trust, like the rest of the set-up.
+What it does not cover:
+
+- **An operator who passes `--first-run` on a run directory that is not fresh from set-up.**
+  The flag is the operator's own set-up statement. When the store holds no first seal for the
+  run directory and the worker has removed the marker, nothing can tell a used run directory
+  from a fresh one. This is the set-up trust the ruling leaves to the operator.
+- **A process that can write the operator's seal store.** It could write a first seal that
+  names forged digests, or remove a first seal. Only the operator's own account writes there.   The scripted agent writes only under `<evidence-root>/<run>/`, the store must not overlap
+  the evidence root, and a run directory with a symlink into the store is refused.
+- **A chain of links through directories outside the evidence root that the set-up also
+  controls.** That is set-up trust, like the rest of the set-up.
+
 A `ReferenceSeal` that `sealReferences` did not return is treated as no seal, and `planGate`
 then verifies nothing.
 
