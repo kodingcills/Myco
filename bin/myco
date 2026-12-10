@@ -29,6 +29,9 @@ elif [ "$1" = "clip" ]; then
 elif [ "$1" = "verify" ]; then
   shift
   exec npx tsx "$ROOT/scripts/myco-verify.ts" "$@"
+elif [ "$1" = "plan" ]; then
+  shift
+  exec npx tsx "$ROOT/scripts/myco-plan.ts" "$@"
 elif [ "$1" = "init" ]; then
   shift
   if [ ! -x "$ROOT/node_modules/.bin/tsx" ]; then
@@ -44,6 +47,8 @@ elif [ "$1" = "--help" ] || [ "$1" = "-h" ] || [ -z "$1" ]; then
   echo "       myco watch --run <runId> ... | --demo todo-items|calc-multi-step"
   echo "       myco clip export ... | verify ..."
   echo "       myco verify <runId> --task <taskId> --mock-evidence <dir> [--decision-log <file>]"
+  echo "       myco plan run --plan <file> --evidence-root <dir> --run <runId> --agent scripted:<file>"
+  echo "                     (--approve-all | --approvals <file>) --trace <file>"
   echo ""
   echo "Commands:"
   echo "  test <file>   Execute a verified GUI task package and output evidence"
@@ -52,6 +57,7 @@ elif [ "$1" = "--help" ] || [ "$1" = "-h" ] || [ -z "$1" ]; then
   echo "  watch         Read-only local view of a run: desktop frames + gate decisions (docs/gate/watch.md)"
   echo "  clip          Export a MOCK-watermarked preview GIF of a recorded run (docs/gate/replay.md)"
   echo "  verify        Re-verify a recorded run with the gate's own code, read-only (docs/gate/verify-run.md)"
+  echo "  plan run      Run a plan through operator approval, then the real gate (docs/planner/plan-run.md)"
   echo ""
   echo "Exit codes (test):"
   echo "  0: Verified (state changes confirmed)"

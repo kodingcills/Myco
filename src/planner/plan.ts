@@ -131,14 +131,39 @@ function rejectUnknown(value: Record<string, unknown>, allowed: Set<string>, at:
     throw new Refused("PLAN_UNKNOWN_FIELD", at, `unknown field(s): ${extra.join(", ")}`);
 }
 
+/** One open container while scanning for duplicate keys. */
+interface KeyFrame {
+  /** The keys seen so far in an object; null for an array. */
+  readonly keys: Set<string> | null;
+  /** Where the container is, in `at` notation (`steps[1].doneCheck`); empty for the top level. */
+  readonly path: string;
+  /** Arrays: the index of the current element. */
+  index: number;
+  /** Objects: the last key read, whose value comes next. */
+  key: string | undefined;
+}
+
+function joinPath(path: string, key: string): string {
+  return path === "" ? key : `${path}.${key}`;
+}
+
 /**
- * Throw PLAN_DUPLICATE_KEY if any object in `text` (already known to be valid JSON) repeats a
- * key. Keys are compared after JSON string decoding, so `"a"` and `"a"` collide.
+ * The first repeated key in `text` (which must already be valid JSON), with where it is in
+ * `at` notation (`steps[0].dependsOn`), or undefined when no object repeats a key. Keys are
+ * compared after JSON string decoding, so `"a"` and `"a"` collide. `JSON.parse` would
+ * silently keep the last copy, which is a coercion; every strict reader here refuses instead.
  */
-function rejectDuplicateKeys(text: string): void {
-  // One key set per open container; arrays hold null.
-  const stack: (Set<string> | null)[] = [];
+export function duplicateKeyIn(
+  text: string,
+): { readonly at: string; readonly key: string } | undefined {
+  const stack: KeyFrame[] = [];
   let expectKey = false;
+  const childPath = (): string => {
+    const top = stack[stack.length - 1];
+    if (top === undefined) return "";
+    if (top.keys === null) return `${top.path}[${top.index}]`;
+    return joinPath(top.path, top.key ?? "");
+  };
   let i = 0;
   while (i < text.length) {
     const ch = text[i];
@@ -146,32 +171,49 @@ function rejectDuplicateKeys(text: string): void {
       let j = i + 1;
       while (text[j] !== '"') j += text[j] === "\\" ? 2 : 1;
       const top = stack[stack.length - 1];
-      if (expectKey && top) {
+      if (expectKey && top?.keys) {
         const key = JSON.parse(text.slice(i, j + 1)) as string;
-        if (top.has(key))
-          throw new Refused("PLAN_DUPLICATE_KEY", "", `key ${JSON.stringify(key)} appears twice`);
-        top.add(key);
+        if (top.keys.has(key)) return { at: joinPath(top.path, key), key };
+        top.keys.add(key);
+        top.key = key;
       }
       expectKey = false;
       i = j + 1;
       continue;
     }
     if (ch === "{") {
-      stack.push(new Set());
+      stack.push({ keys: new Set(), path: childPath(), index: 0, key: undefined });
       expectKey = true;
     } else if (ch === "[") {
-      stack.push(null);
+      stack.push({ keys: null, path: childPath(), index: 0, key: undefined });
     } else if (ch === "}" || ch === "]") {
       stack.pop();
     } else if (ch === ",") {
-      expectKey = stack[stack.length - 1] instanceof Set;
+      const top = stack[stack.length - 1];
+      if (top?.keys) expectKey = true;
+      else if (top) top.index += 1;
     }
     i += 1;
   }
+  return undefined;
 }
 
-/** The gate families the planner may use: the allowed kinds, looked up in the gate's map. */
-function plannerFamilies(): ReadonlyMap<string, OracleFamily> {
+/** Throw PLAN_DUPLICATE_KEY, naming where, if any object in `text` repeats a key. */
+function rejectDuplicateKeys(text: string): void {
+  const duplicate = duplicateKeyIn(text);
+  if (duplicate !== undefined)
+    throw new Refused(
+      "PLAN_DUPLICATE_KEY",
+      duplicate.at,
+      `key ${JSON.stringify(duplicate.key)} appears twice`,
+    );
+}
+
+/**
+ * The gate families the planner may use: the allowed kinds, looked up in the gate's map. The
+ * one copy, shared by parsing (decidability) and approval (the operator's registry).
+ */
+export function plannerFamilies(): ReadonlyMap<string, OracleFamily> {
   const out = new Map<string, OracleFamily>();
   for (const kind of PLANNER_DONE_CHECK_KINDS) {
     const family = FAMILIES.get(kind);

@@ -182,6 +182,33 @@ describe("parsePlan", () => {
     expect(parsePlan(JSON.stringify(VALID_THREE_STEP)).ok).toBe(true);
   });
 
+  it("names where the duplicate key is (slice 3, #1246 note 1)", () => {
+    const at = (text: string) => {
+      const result = parsePlan(text);
+      if (result.ok) throw new Error("expected a refusal");
+      expect(result.code).toBe("PLAN_DUPLICATE_KEY");
+      return result.at;
+    };
+    const check = JSON.stringify(SAMPLE_DONE_CHECKS["todo-items"]);
+    const step = (id: string, extra = "") =>
+      `{"id":"${id}","instruction":"x","dependsOn":[]${extra},"doneCheck":${check}}`;
+    expect(at(`{"schema":"${PLAN_SCHEMA}","\\u0073chema":"${PLAN_SCHEMA}","steps":[]}`)).toBe(
+      "schema",
+    );
+    expect(at(`{"schema":"${PLAN_SCHEMA}","steps":[${step("a", ',"dependsOn":["z"]')}]}`)).toBe(
+      "steps[0].dependsOn",
+    );
+    expect(at(`{"schema":"${PLAN_SCHEMA}","steps":[${step("a")},${step("b", ',"id":"c"')}]}`)).toBe(
+      "steps[1].id",
+    );
+    const nested = `{"family":"todo-items","stateFile":"s.json","spec":{"items":["a"],"items":["b"]}}`;
+    expect(
+      at(
+        `{"schema":"${PLAN_SCHEMA}","steps":[${step("a")},{"id":"b","instruction":"x","dependsOn":["a"],"doneCheck":${nested}}]}`,
+      ),
+    ).toBe("steps[1].doneCheck.spec.items");
+  });
+
   it("refuses wrong shapes and types without coercing", () => {
     expect(refusalCode("[]")).toBe("PLAN_SHAPE_INVALID");
     expect(refusalCode(JSON.stringify({ schema: PLAN_SCHEMA, steps: {} }))).toBe(
