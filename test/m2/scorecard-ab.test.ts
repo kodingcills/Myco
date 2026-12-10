@@ -13,9 +13,10 @@ import { beforeAll, describe, expect, it } from "vitest";
 import { PREREG_MD } from "../../src/pilot/ab-prereg.ts";
 import { AB_TASKS, abArm, stage1Arms, writeAbPack } from "./ab-fixture.ts";
 import { manifest, r1Trials, writePack } from "./pack-fixture.ts";
+import { scorecardSkeleton } from "./scorecard-skeleton.ts";
 
 const CHECK = "scripts/m2-scorecard-check.py";
-const DOC = readFileSync("docs/m2-scorecard.md", "utf8");
+const DOC = scorecardSkeleton();
 const PLAN = readFileSync("docs/product/m2-plan-draft.md", "utf8");
 const REPO = resolve(import.meta.dirname, "..", "..");
 const T = 120_000;
