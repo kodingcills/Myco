@@ -21,13 +21,8 @@ Source: `src/handoff/`. Operator CLI: `pnpm myco-handoff`. Security model:
 | Event sink: `queued` / `requested` / `resolved` / `attempt-ended` lines | the run directory (later #518's attempt ledger) | `events.ts` |
 | Evidence guard: assisted and human-gated trials never count as unassisted R1 | the benchmark check | `evidence.ts` |
 
-`myco.gate/v1` is unchanged: its one tool still takes only `taskId`, `runId` and `claim`. The
-handoff is a separate MCP server with its own tools, classified for the launch audit
-(`HANDOFF_SERVER_CLASS`, reach `agent-local`). `runGatedTrial` refuses a launch plan that starts
-it unless the operator passes the trial's broker as `handoff: { broker, operatorConnection }`.
-With it, `runGatedTrial` refuses a plan that reaches the operator connection
-(`assertNoOperatorReach`), closes the broker once the agent stopped, and returns the broker's
-log on the `decided` outcome as `handoffs`: the run record's field comes from there.
+Gate unchanged, and how `runGatedTrial` admits the handoff server: `test/handoff/boundary.test.ts`
+and `test/handoff/e2e.test.ts`.
 
 ## Agent side: the `myco-handoff` MCP server
 
@@ -115,17 +110,7 @@ The watch view's loopback server mounts it at `/handoff/v1`, passes its own orig
 ## Timeouts (fail closed)
 
 Every handoff has a deadline: `timeoutMs`, 15 minutes by default, configurable from 1 s to
-24 h. When it passes:
-
-1. The broker ends the attempt (`attemptEnd: "handoff-timeout"`) before anything else runs.
-2. The handoff is recorded `resolution: "timeout"`, `resolvedBy: "host:timeout"`.
-3. The agent's waiting call returns `ended` / `HANDOFF_TIMEOUT`. Every later request, await,
-   policy pause, and pause-gate check returns `ended`. A late human resolve gets
-   `ALREADY_RESOLVED`.
-4. `onAttemptEnd("handoff-timeout")` tells the harness to stop the agent.
-
-A timeout never approves. When the trial ends with a handoff still open (the agent stopped),
-`broker.close()` records it `cancelled` by `host:harness`.
+24 h. What happens when it passes, and on `broker.close()`: `test/handoff/broker.test.ts`.
 
 ## What is recorded
 

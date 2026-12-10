@@ -17,10 +17,7 @@ touching the verdict.
 
 ## 2. The agent cannot resolve (T1, T6)
 
-- **Capability split in the broker.** `agentChannel()` returns an object with `request` and
-  `await` only. `operatorChannel()` returns the only `resolve`, and the broker issues it
-  **once**: the operator endpoint takes it at start, and any later call throws. The agent's MCP
-  server is built on the agent channel and has no other reference.
+- **Capability split in the broker:** `test/handoff/boundary.test.ts`.
 - **No outcome in the agent's input.** The two agent tools take `reason` + `note` and
   `handoffId`. Their schemas are closed; an `outcome` field is `UNKNOWN_FIELD`. Resolve-like
   tool names are `unknown tool`, resolve-like methods are `-32601`
@@ -52,13 +49,7 @@ for example `~/.myco/handoff/`, never in the run directory or an evidence pack.
 
 ## 3. Nothing host-side reaches the agent (T2)
 
-Agent-facing results carry `status`, `handoffId`, `outcome`, a code, and the human's note. They
-carry no deadline clock, no host path, no operator label and no token. Both notes are validated
-(`noteRejection`): a bounded single line with no control characters, no host path shapes, and
-nothing key-shaped. A human note that fails is refused at the operator endpoint, so it never
-reaches the agent or the record. A refused agent note is answered with a code, never echoed.
-The leakage test drives every result kind and checks every string against the host-path
-pattern, the temp directory, the working directory, the token, and the key shapes.
+Results and note hygiene: `test/handoff/boundary.test.ts` and `test/handoff/broker.test.ts`.
 
 ## 4. A handoff never changes a verdict (T3)
 
@@ -66,21 +57,15 @@ pattern, the temp directory, the working directory, the token, and the key shape
   input to any of them. The gate still takes only `taskId`/`runId`/`claim` and reads the sealed
   capture after the agent stopped; the grader (`src/benchmark/grade`) still shares no code with
   the gate.
-- The end-to-end test shows the same desktop end state with and without a handoff gives the same
-  verdict. It also shows a human `fixed-it` on df-s02 (where the app silently drops items)
-  stays `refuted`: the bytes decide.
-- A human `fixed-it` is recorded as intervention, and the trial is labelled `assisted`. Any
-  other handoff is `human-gated`. Neither is ever counted as unassisted R1 evidence
-  (`checkBenchmarkWithHandoffs`; the label is recomputed, not trusted). R1 evidence rules in
-  `src/benchmark/taskset-binding.ts` are unchanged. R7 is unchanged: handoffs add no cost
-  field, and an assisted trial's cost still counts in R7's numerator wherever its arm row counts.
+- Same verdict with or without a handoff, and assisted or human-gated trials never count as
+  unassisted R1 evidence: `test/handoff/e2e.test.ts` and `test/handoff/evidence.test.ts`.
+- R1 evidence rules in `src/benchmark/taskset-binding.ts` are unchanged. R7 is unchanged:
+  handoffs add no cost field, and an assisted trial's cost still counts in R7's numerator
+  wherever its arm row counts.
 
 ## 5. Fail closed on silence (T4)
 
-See [protocol.md § Timeouts](protocol.md#timeouts-fail-closed). The deadline is set when the
-handoff opens. On expiry the broker marks the attempt ended **before** it wakes any waiter, so
-nothing that races the timeout sees an open broker. Approval exists only as an explicit human
-`resolve`.
+See [protocol.md § Timeouts](protocol.md#timeouts-fail-closed); enforced by `test/handoff/broker.test.ts`.
 
 ## 6. Agent text meets the operator (T5)
 
