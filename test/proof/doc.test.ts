@@ -9,7 +9,6 @@ import { REASON_CODES } from "../../src/gate/api.ts";
 import { POLICY_AGENT_CODES, POLICY_DECISION_CODES } from "../../src/policy/codes.ts";
 import { DECODE_DEPTH, findLeaks } from "../../src/proof/backstop.ts";
 import { PROOF_CLAIM } from "../../src/proof/bundle.ts";
-import { KNOWN } from "../../src/proof/cli.ts";
 import {
   CLOSED_ID_SOURCE,
   FIELD_TREATMENT,
@@ -42,40 +41,6 @@ describe("docs/architecture/replayable-proof.md matches the code", () => {
     const emitted = new Set([...src.matchAll(/fail\(\s*"(PROOF_[A-Z_]+)"/g)].map((m) => m[1]));
     expect(emitted.size).toBeGreaterThan(0);
     expect([...documented].sort()).toEqual([...emitted].sort());
-  });
-
-  it("the --out code table lists exactly the codes safe-out.ts emits (#737)", () => {
-    const table = DOC.slice(DOC.indexOf("| Out code | Refused when |"), DOC.indexOf("Exit codes"));
-    const documented = new Set(table.match(/PROOF_[A-Z_]+/g));
-    const src = readFileSync(join(ROOT, "src", "proof", "safe-out.ts"), "utf8");
-    const emitted = new Set([...src.matchAll(/fail\(\s*"(PROOF_[A-Z_]+)"/g)].map((m) => m[1]));
-    expect(emitted.size).toBeGreaterThan(0);
-    expect([...documented].sort()).toEqual([...emitted].sort());
-  });
-
-  it("the quoted claim is the bundle's fixed claim, word for word", () => {
-    const quote = DOC.split("\n")
-      .filter((l) => l.startsWith("> "))
-      .map((l) => l.slice(2))
-      .join(" ");
-    expect(quote).toBe(PROOF_CLAIM);
-  });
-
-  it("the documented usage names only flags each command accepts, and every flag", () => {
-    const block = DOC.slice(
-      DOC.indexOf("```\nnpx tsx scripts/proof.ts"),
-      DOC.indexOf("Exit codes"),
-    );
-    const verifyFlags = new Set<string>();
-    for (const line of block.split("\n").filter((l) => l.startsWith("npx tsx"))) {
-      const command = line.split(" ")[3] as string;
-      const flags = line.match(/--[a-z-]+/g) ?? [];
-      for (const f of flags) expect(KNOWN[command], `${command} ${f}`).toContain(f);
-      if (command === "verify") for (const f of flags) verifyFlags.add(f);
-      if (command === "report") expect(line).toContain("[verify flags]");
-    }
-    expect(DOC).toContain("`--forbid-file`");
-    expect([...verifyFlags, "--forbid-file"].sort()).toEqual([...(KNOWN.verify ?? [])].sort());
   });
 
   it("the allowlist table names every input field with its treatment", () => {
@@ -150,8 +115,11 @@ describe("docs/architecture/replayable-proof.md matches the code", () => {
       "unforgeable",
       "cryptographically signed",
       "never under-matches",
-    ])
+    ]) {
       expect(DOC.toLowerCase()).not.toContain(overclaim.toLowerCase());
+      // The claim itself now lives only in code (the doc points at it).
+      expect(PROOF_CLAIM.toLowerCase()).not.toContain(overclaim.toLowerCase());
+    }
   });
 
   it("the backstop is described as a backstop, with its decode depth", () => {

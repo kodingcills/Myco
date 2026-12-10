@@ -43,10 +43,8 @@ The fake-app suite uses a simulated clock (1000 ms per dispatched action,
 `SimulatedClock`), so time to recover there is the step count in simulated milliseconds;
 the VM jobs use a wall clock.
 
-**Fake-app result** (`recoveryPlan(1)`, 14 rows, `test/fault-classes/recovery-suite.test.ts`):
-every class fires; every naive DONE is refused and fails the grader; every recovering agent
-is verified and passes; 0 false completions; the bar passes. This is a plumbing result from
-scripted agents on the fake app. It is not evidence of any agent's recovery rate and is not
+**Fake-app result:** `test/fault-classes/recovery-suite.test.ts`. This is a plumbing result
+from scripted agents on the fake app. It is not evidence of any agent's recovery rate and is not
 reported as one.
 
 ## 5. Hook design for the Windows and Linux harness
