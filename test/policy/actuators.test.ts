@@ -122,6 +122,8 @@ const REVIEWED_NON_ACTUATORS: Record<string, string> = {
     "deadline fence around HcuShellPlanner.act (refuses calls after the trial deadline); actuates nothing",
   "src/baseline/hcu-shell-live/simulated.ts":
     "simulated HcuShellPlanner.act for the dry run; actuates nothing",
+  "src/planner/real-agent.ts":
+    "replayed Planner.act returns a recorded decision for myco plan run (#1224); actuates nothing",
   "src/foundry/baseline/executor.ts":
     "Foundry baseline-arm harness (TIF-58): external baseline arms, audited by the Foundry scorer; not O's B / B+O agent (follow-up)",
   "src/foundry/baseline/recorder.ts": "records a delivered action; actuates nothing",
