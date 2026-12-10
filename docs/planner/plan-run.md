@@ -364,11 +364,15 @@ four scripted runs against hashes recorded with origin/main's command.
   earlier renames of that action in place.
 - **Sealing.** The adapter never seals. The command seals the reference files before the
   agent's first turn, and only `--first-run` writes the first seal, as for the scripted
-  adapter. A write to a sealed reference file that the guard does not see (another process,
-  a helper the agent left running, a link swapped in between the check and the write) is
-  caught after every gate check. The gate's own digest of the bytes it decided on, and a
-  fresh read, must both match the first seal. This covers the sealed reference files only.
-  An unseen write to another step's file is not caught by the seal.
+  adapter. After each step's gate check, only that step's own reference files are compared:
+  the gate's digest of the bytes it decided on, and a fresh read, must both match the first
+  seal. So a write the guard does not see (another process, a helper the agent left running,
+  a link swapped in between the check and the write) is caught only when a later gate check
+  compares that file, that is, when the file is a reference file of a step checked after
+  the write. A write to a sealed file after the last step that lists it was checked is not
+  caught. That step was already decided on the sealed bytes, so its verdict stands, but the
+  changed file stays on disk. An unseen write to
+  another step's file is not caught by the seal either.
 - **The claim.** The agent's `done` or `failure` is passed to the gate as the request's claim,
   which the oracle never reads. A `done` without the edit is refuted. A `failure` with the edit
   made is verified.
