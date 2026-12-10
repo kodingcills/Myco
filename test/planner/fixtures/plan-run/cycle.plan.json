@@ -1,0 +1,25 @@
+{
+  "schema": "myco.planner.plan/1",
+  "steps": [
+    {
+      "id": "a",
+      "instruction": "add item-a to the list",
+      "dependsOn": ["b"],
+      "doneCheck": {
+        "family": "todo-items",
+        "stateFile": "a.json",
+        "spec": { "items": ["item-a"] }
+      }
+    },
+    {
+      "id": "b",
+      "instruction": "add item-b to the list",
+      "dependsOn": ["a"],
+      "doneCheck": {
+        "family": "todo-items",
+        "stateFile": "b.json",
+        "spec": { "items": ["item-b"] }
+      }
+    }
+  ]
+}

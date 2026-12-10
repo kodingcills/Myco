@@ -1,0 +1,15 @@
+{
+  "schema": "myco.planner.agent-script/1",
+  "steps": {
+    "root": { "claim": "done", "writes": [{ "to": "root.json", "from": "state/root.done.json" }] },
+    "m-right": {
+      "claim": "done",
+      "writes": [{ "to": "m-right.json", "from": "state/m-right.done.json" }]
+    },
+    "z-left": {
+      "claim": "done",
+      "writes": [{ "to": "z-left.json", "from": "state/z-left.done.json" }]
+    },
+    "sink": { "claim": "done", "writes": [{ "to": "sink.json", "from": "state/sink.done.json" }] }
+  }
+}

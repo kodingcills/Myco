@@ -1,0 +1,5 @@
+{
+  "schema": "myco.planner.recording/1",
+  "goal": "Add one item per step to the todo lists: root first, then left and right, then sink.",
+  "response": "Here is the plan:\n{\"schema\":\"myco.planner.plan/1\",\"steps\":[{\"id\":\"root\",\"instruction\":\"add item-root\",\"dependsOn\":[]"
+}
