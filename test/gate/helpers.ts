@@ -3,9 +3,22 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import type { GateResult } from "../../src/gate/api.ts";
+import { FAMILIES, type OracleFamily } from "../../src/gate/families.ts";
 import { createGate, type Gate, type GateConfig } from "../../src/gate/gate.ts";
+import { osworldInstructionFamily } from "../../src/gate/osworld-instruction.ts";
 import { agentReasons } from "../../src/gate/reasons.ts";
 import { generateFixture } from "../../src/tasks/fixture.ts";
+
+/**
+ * The gate's families with `osworld-instruction` at version 2, the decision rule pre-registration
+ * v7 pins for R1 (#1195). The live registry runs version 3 (`osworld-fail-closed.ts`, post-R1
+ * #1186); the version 2 regression suites build their registry from this map so they keep
+ * pinning the rule R1 ran.
+ */
+export const V2_FAMILIES: ReadonlyMap<string, OracleFamily> = new Map([
+  ...FAMILIES,
+  [osworldInstructionFamily.id, osworldInstructionFamily],
+]);
 
 /**
  * The agent's copy of a result must be the operator's copy with code-keyed reasons

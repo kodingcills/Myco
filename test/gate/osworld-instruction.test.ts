@@ -18,6 +18,7 @@ import {
 import type { GateResult } from "../../src/gate/api.ts";
 import { FAMILIES } from "../../src/gate/families.ts";
 import { buildRegistry, createGate, fileEvidenceReader } from "../../src/gate/gate.ts";
+import { osworldInstructionFailClosedFamily } from "../../src/gate/osworld-fail-closed.ts";
 import {
   decideInstruction,
   type InstructionSpec,
@@ -26,7 +27,7 @@ import {
   UNCERTAIN_REASONS,
 } from "../../src/gate/osworld-instruction.ts";
 import { loadTasksFile } from "../../src/gate/tasks.ts";
-import { tempRoot, writeState } from "./helpers.ts";
+import { tempRoot, V2_FAMILIES, writeState } from "./helpers.ts";
 import {
   ap,
   bgSolid,
@@ -73,7 +74,9 @@ const unsealed = entries.map((e) => {
   const { seed: _seed, ...spec } = e.spec as InstructionSpec;
   return { ...e, spec };
 });
-const registry = buildRegistry(unsealed);
+// Version 2, the rule v7 pins for R1 (#1195); version 3's audit has its own suite
+// (test/gate/osworld-fail-closed.test.ts).
+const registry = buildRegistry(unsealed, V2_FAMILIES);
 const instructionEntries = entries.filter((e) => e.family === "osworld-instruction");
 const specOf = (id: string) => {
   const e = instructionEntries.find((x) => x.id === id);
@@ -123,7 +126,9 @@ describe("coverage (#1184): one spec per HF-dependent task, bound to its instruc
   });
 
   it("every spec validates, names its reader, and is either checks or uncertain-with-reason", () => {
-    expect(FAMILIES.get("osworld-instruction")).toBe(osworldInstructionFamily);
+    // The live gate runs version 3 (post-R1, #1186), built on version 2's spec rules.
+    expect(FAMILIES.get("osworld-instruction")).toBe(osworldInstructionFailClosedFamily);
+    expect(osworldInstructionFailClosedFamily.checkSpec).toBe(osworldInstructionFamily.checkSpec);
     for (const e of instructionEntries) {
       expect(registry.get(e.id)?.family, e.id).toBe(osworldInstructionFamily);
       const spec = e.spec as InstructionSpec;

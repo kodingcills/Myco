@@ -31,7 +31,10 @@
  *  - `osworld-instruction`: the 115 Hugging Face-dependent OSWorld office tasks of the R1
  *                          public path (#1184): per-task specs written from the instruction
  *                          alone, judged over the saved document (`xlsx-document`, `docx`,
- *                          `pptx`) or the profile (`osworld-instruction.ts`).
+ *                          `pptx`) or the profile (`osworld-instruction.ts`). Registered at
+ *                          version 3 (post-R1, #1186, `osworld-fail-closed.ts`): version 2's
+ *                          decision, then a `verified` answer that cannot be confirmed exactly
+ *                          outside the checks becomes `uncertain`.
  * M2-08 (Writer) adds a family here.
  */
 
@@ -60,7 +63,7 @@ import {
 } from "./calc-document.ts";
 import { crossAppFamily } from "./cross-app.ts";
 import { loProfileFamily } from "./lo-profile.ts";
-import { osworldInstructionFamily } from "./osworld-instruction.ts";
+import { osworldInstructionFailClosedFamily } from "./osworld-fail-closed.ts";
 import { errorCode } from "./reasons.ts";
 import { StateCorruptError } from "./state-corrupt.ts";
 
@@ -463,6 +466,8 @@ export const FAMILIES: ReadonlyMap<string, OracleFamily> = new Map(
     calcMultiStepFamily,
     crossAppFamily,
     loProfileFamily,
-    osworldInstructionFamily,
+    // Post-R1 (#1186): version 3, version 2's decision with the fail-closed audit. Version 2
+    // (`osworldInstructionFamily`) stays as pre-registration v7 pinned it, for R1 replays.
+    osworldInstructionFailClosedFamily,
   ].map((family) => [family.id, family]),
 );
