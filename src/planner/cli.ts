@@ -470,7 +470,11 @@ export async function planRunMain(
   const tasks: TaskRegistry = approval.tasks;
   hooks.onRegister?.([...tasks.keys()].sort());
   const reader = fileEvidenceReader(inv.evidenceRoot);
-  const references = await sealReferences(tasks, reader, inv.runId);
+  // Tied to the run directory's first seal in the seal store, outside the evidence root, so a
+  // retry on the same run directory never takes a seed an earlier worker changed (B2-R3).
+  const references = await sealReferences(tasks, reader, inv.runId, {
+    evidenceRoot: inv.evidenceRoot,
+  });
   const agent = scriptedAgent(inv.agentScript, inv.evidenceRoot, inv.runId, {
     guard: (stepId, to) => agentWriteProblem(tasks, stepId, to),
   });

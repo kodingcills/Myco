@@ -31,6 +31,9 @@ const RUN_ID = "run-1";
 const DIAMOND_ORDER = ["root", "m-right", "z-left", "sink"];
 const GOAL = JSON.parse(readFileSync(join(FIX, "recorded-valid.json"), "utf8")).goal as string;
 
+/** This file's seal store, outside every evidence root (the per-file temp sandbox removes it). */
+process.env.MYCO_PLANNER_SEAL_STORE = mkdtempSync(join(tmpdir(), "myco-plan-propose-seals-"));
+
 const dirs: string[] = [];
 afterEach(() => {
   for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });

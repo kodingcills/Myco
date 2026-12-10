@@ -71,8 +71,9 @@ They only ever withhold `verified`, never grant it:
   guard from the approved registry. The agent may not write anything under `osworld/seed/`,
   a file registered for another step, or a task's sealed fixture. Paths are compared without
   letter case. A refused write throws before any byte of that step is written, and the run
-  ends `AGENT_FAILED` (exit 8). The command also records each reference file's sha256 once
-  the registry is built and before the agent acts (`sealReferences`). After every gate check,
+  ends `AGENT_FAILED` (exit 8). The command also takes each reference file's sha256 once the
+  registry is built and before the agent acts, and ties it to the run directory's first seal
+  (`sealReferences`, next rule). After every gate check,
   `planGate` takes the sha256 of the bytes the gate decided on from the gate's own result
   (its `persisted-state` evidence entry for each reference file) and compares it with the
   seal. It then reads the file again and compares that too. A digest that differs
@@ -82,6 +83,12 @@ They only ever withhold `verified`, never grant it:
   for the gate's read and restored right after it, another process, or a caller that built
   the agent without the guard. A `planGate` built without `references` answers `uncertain`
   for any step that reads a reference file.
+- **The seal is the run directory's first seal** (B2-R3, #1263). The evidence root as a run
+  finds it is not set-up trust: an earlier run's worker may have changed a reference file and
+  left it. So the seal a run checks against is the first one ever taken of its run directory,
+  as described in [The first seal](#the-first-seal). A run whose reference files differ from
+  it verifies nothing: every step is `uncertain`, the run ends `STEP_UNCERTAIN` (exit 2), and
+  no dependent runs.
 - A check that names a colour class ("purple") instead of an exact value makes the gate answer
   `uncertain`, even when every check holds. So do the deck audit's `SHAPE_SET` and
   `ATTRIBUTE_DIFFERS` rules. The step is not verified, the run ends `STEP_UNCERTAIN` (exit 2),
@@ -94,6 +101,58 @@ They only ever withhold `verified`, never grant it:
 snapshots, so a plan should have at most one.
 
 `libreoffice-profile` is not allowed yet.
+
+## The first seal
+
+`sealReferences` (`src/planner/seal.ts`) runs once the registry is built and before the agent
+acts, in `myco plan run` and for any caller of `runPlan` with `planGate`.
+
+- **The same run.** Two runs are the same run when `<evidence-root>/<run>` resolves to the
+  same real path (symlinks followed). Moving or copying a used run directory keeps its marker
+  (below), so the copy is refused, not treated as fresh.
+- **Where the first seal is kept.** In the seal store: `$MYCO_PLANNER_SEAL_STORE` when set,
+  else `$XDG_STATE_HOME/myco/planner-seals`, else `~/.local/state/myco/planner-seals`. The
+  store must not overlap the evidence root. One file per run directory, named from the
+  sha256 of its real path, holds `myco.planner.first-seal/1`: the real path and each
+  reference file's sha256 (or `null` when it could not be read). It is written once
+  (exclusive create, read-only mode) and never overwritten. The store is per operator
+  account, not beside `--trace`: `--trace` must be a new file on every run, so a retry could
+  name another directory and would not find a seal kept beside the last trace.
+- **How a run finds it.** From the real path of its run directory. The first run on a run
+  directory first leaves a marker file, `.myco-plan-sealed`, in the run directory, then writes
+  the first seal. Later runs read the first seal.
+
+A run verifies nothing (every step `uncertain`, exit 2) when any of these holds:
+
+- a reference file's sha256 differs from the first seal, including a file that could not be
+  read then and can be now;
+- a reference file is not in the first seal (the first run's plan did not read it). A plan
+  that reads other reference files needs a fresh run directory (a new `--run`);
+- the marker is there and the first seal is not (a wiped store, another store, or a copied
+  run directory);
+- the first seal is not well formed, or is for another run directory;
+- a reference file has another hard link, or its real path leaves the run directory, so a
+  write route outside the run reaches it;
+- the store overlaps the evidence root, a symlink in the run directory points into the store
+  (or at a directory that holds it), the reader does not read the evidence root, or the store
+  cannot be read or written.
+
+The marker is written before any of these checks, so even a run refused for one of them
+leaves its run directory marked: a retry never treats it as fresh.
+
+An honest first run on a freshly set-up run directory verifies as before, and an honest retry
+on it verifies again (its reference files still match the first seal). To start again after
+a refusal, set the run up afresh under a new `--run`, or remove the run directory and set it
+up again from the task set-up.
+
+What it does not cover: a process that can write the operator's seal store (it could write a
+first seal that names forged digests, or remove both the first seal and the marker). Only the
+operator's own account writes there. The scripted agent writes only under
+`<evidence-root>/<run>/`, the store must not overlap the evidence root, and a run directory
+with a symlink into the store is refused. A chain of links through directories outside the
+evidence root that the set-up also controls is set-up trust, like the rest of the set-up.
+A `ReferenceSeal` that `sealReferences` did not return is treated as no seal, and `planGate`
+then verifies nothing.
 
 ## Exit codes
 

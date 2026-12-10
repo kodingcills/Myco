@@ -49,6 +49,7 @@ import {
   missingSeedProblem,
   type ReferenceSeal,
   referenceProblem,
+  sealRefusal,
 } from "./seal.ts";
 
 // ---------------------------------------------------------------------------
@@ -268,7 +269,8 @@ export interface PlanGateConfig {
   readonly onDecision?: GateConfig["onDecision"];
   /**
    * The reference files' digests, from `sealReferences` right after registration and before
-   * the worker acts. Without it, a step that reads a reference file is `uncertain`.
+   * the worker acts. Without it, a step that reads a reference file is `uncertain`. A seal
+   * `sealReferences` refused (or one it did not make) makes every step `uncertain`.
    */
   readonly references?: ReferenceSeal;
 }
@@ -301,6 +303,10 @@ export function planGate(config: PlanGateConfig): StepGate {
         ...(config.onDecision === undefined ? {} : { onDecision: config.onDecision }),
       });
       const result = await gate.check({ taskId: stepId, runId: config.runId, claim });
+      // A run whose reference files differ from the run directory's first seal (or whose
+      // first seal cannot be trusted) verifies nothing, whichever step is asked (B2-R3).
+      const refusal = sealRefusal(config.references);
+      if (refusal !== undefined) return withheld(result, refusal.code, refusal.detail);
       const task = config.tasks.get(stepId);
       if (task === undefined) return result;
       const unsealed = missingSeedProblem(task.family.id, task.spec);

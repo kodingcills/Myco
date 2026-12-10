@@ -23,9 +23,27 @@
  *    (`gateReadProblem`), so a file forged for the gate's read and restored afterwards is
  *    caught; a fresh read must match too (`referenceProblem`). A change, a missing record, or a
  *    file that could not be read is `uncertain`.
+ *
+ * 3. The seal is the run directory's FIRST seal, not whatever is on disk when a later run
+ *    starts (B2-R3, #1263; outer-loop ruling 2026-12-10 07:00Z: the evidence root at run start
+ *    is not set-up trust). `sealReferences` keeps the first seal of `<evidenceRoot>/<runId>`
+ *    (by its real path) in a seal store outside every evidence root, written once, and leaves
+ *    a marker in the run directory. A later run whose reference files differ from that first
+ *    seal, or whose first seal is missing, unreadable or cannot be kept, verifies nothing.
  */
 import { createHash } from "node:crypto";
-import type { GateResult } from "../gate/api.ts";
+import {
+  lstatSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  readlinkSync,
+  realpathSync,
+  writeFileSync,
+} from "node:fs";
+import { homedir } from "node:os";
+import { isAbsolute, join, resolve, sep } from "node:path";
+import { type GateResult, isSafeId } from "../gate/api.ts";
 import { FAMILIES } from "../gate/families.ts";
 import type { EvidenceReader, GateTask, TaskRegistry } from "../gate/gate.ts";
 import { SEED_PREFIX } from "../gate/osworld-instruction.ts";
@@ -96,10 +114,302 @@ export function agentWriteProblem(
   return undefined;
 }
 
-/** Each reference file's sha256 at registration; null when it could not be read then. */
+/**
+ * Each reference file's sha256 as the run's first seal holds it; null when it could not be
+ * read then. Only a seal `sealReferences` returned counts: any other object is treated as no
+ * seal at all.
+ */
 export interface ReferenceSeal {
   readonly runId: string;
   readonly digests: ReadonlyMap<string, string | null>;
+  /**
+   * Set when nothing in this run may end verified: the reference files differ from the run
+   * directory's first seal, or that seal cannot be found, kept or trusted.
+   */
+  readonly refused?: ReferenceProblem;
+}
+
+/** The seals `sealReferences` returned; a hand-built `ReferenceSeal` is not one. */
+const ISSUED = new WeakSet<ReferenceSeal>();
+
+function issued(seal: ReferenceSeal | undefined): ReferenceSeal | undefined {
+  return seal !== undefined && ISSUED.has(seal) ? seal : undefined;
+}
+
+/** Why nothing in this run may end verified (`ReferenceSeal.refused`), or undefined. */
+export function sealRefusal(seal: ReferenceSeal | undefined): ReferenceProblem | undefined {
+  const ours = issued(seal);
+  if (seal !== undefined && ours === undefined)
+    return {
+      code: "FIXTURE_UNREADABLE",
+      detail: "the reference seal was not made by sealReferences",
+    };
+  return ours?.refused;
+}
+
+// ---------------------------------------------------------------------------
+// The first seal (B2-R3, #1263)
+// ---------------------------------------------------------------------------
+
+/** The environment variable that names the seal store; see `defaultSealStore`. */
+export const SEAL_STORE_ENV = "MYCO_PLANNER_SEAL_STORE";
+
+export const FIRST_SEAL_SCHEMA = "myco.planner.first-seal/1";
+
+/**
+ * The file a first seal leaves in the run directory. Its presence says the run directory was
+ * sealed before, so a later run whose first seal is missing from the store is refused.
+ */
+export const SEALED_MARKER = ".myco-plan-sealed";
+
+/**
+ * Where first seals are kept: `$MYCO_PLANNER_SEAL_STORE` when set, else
+ * `$XDG_STATE_HOME/myco/planner-seals`, else `~/.local/state/myco/planner-seals`. One store
+ * per operator account, outside every evidence root, so every later run finds the first seal
+ * whatever its trace path.
+ */
+export function defaultSealStore(env: NodeJS.ProcessEnv = process.env): string {
+  const set = env[SEAL_STORE_ENV];
+  if (set !== undefined && set !== "") return resolve(set);
+  const state = env.XDG_STATE_HOME;
+  const base =
+    state !== undefined && isAbsolute(state) ? state : join(homedir(), ".local", "state");
+  return join(base, "myco", "planner-seals");
+}
+
+export interface SealOptions {
+  /** The evidence root on disk: the directory `reader` reads (`fileEvidenceReader(root)`). */
+  readonly evidenceRoot: string;
+  /** The seal store; defaults to `defaultSealStore()`. */
+  readonly store?: string;
+}
+
+/** `inner` is `outer` or inside it (both real, absolute paths). */
+function within(inner: string, outer: string): boolean {
+  return inner === outer || inner.startsWith(outer.endsWith(sep) ? outer : outer + sep);
+}
+
+const HEX64 = /^[0-9a-f]{64}$/;
+
+/** A first-seal file's digests when it is well formed and for `runDir`; else undefined. */
+function parseFirstSeal(text: string, runDir: string): Map<string, string | null> | undefined {
+  let raw: unknown;
+  try {
+    raw = JSON.parse(text);
+  } catch {
+    return undefined;
+  }
+  if (!isPlainObject(raw) || Object.keys(raw).sort().join(",") !== "digests,runDir,schema")
+    return undefined;
+  if (raw.schema !== FIRST_SEAL_SCHEMA || raw.runDir !== runDir || !isPlainObject(raw.digests))
+    return undefined;
+  const digests = new Map<string, string | null>();
+  for (const [file, digest] of Object.entries(raw.digests)) {
+    if (digest !== null && !(typeof digest === "string" && HEX64.test(digest))) return undefined;
+    digests.set(file, digest);
+  }
+  return digests;
+}
+
+class SealRefused extends Error {
+  constructor(
+    readonly problem: ReferenceProblem,
+    /** The first seal's digests, when one was read: the refused seal carries those. */
+    readonly first?: ReadonlyMap<string, string | null>,
+  ) {
+    super(problem.detail);
+  }
+}
+
+const unreadable = (detail: string) => new SealRefused({ code: "FIXTURE_UNREADABLE", detail });
+
+/**
+ * Whether a symlink under `dir` (not followed) points at the store, inside it, or at a
+ * directory that holds it, by its link text or by its real path. A worker writes only under
+ * the run directory, so such a link is the one way its writes could reach the store.
+ */
+function linksIntoStore(dir: string, store: string): boolean {
+  for (const name of readdirSync(dir)) {
+    const path = join(dir, name);
+    const stat = lstatSync(path);
+    if (stat.isSymbolicLink()) {
+      const targets = [resolve(dir, readlinkSync(path))];
+      try {
+        targets.push(realpathSync(path));
+      } catch {
+        // A dangling link: its text is still checked.
+      }
+      if (targets.some((target) => within(target, store) || within(store, target))) return true;
+    } else if (stat.isDirectory() && linksIntoStore(path, store)) return true;
+  }
+  return false;
+}
+
+/**
+ * Refuse a reference file that a write route outside this run directory can reach: one with
+ * another hard link, or whose real path leaves the run directory. A missing file or one that
+ * is not a regular file is left to the reader (its digest is then null).
+ */
+function checkReachable(runDir: string, realRunDir: string, file: string): void {
+  const path = join(runDir, ...file.split("/"));
+  let stat: ReturnType<typeof lstatSync>;
+  try {
+    stat = lstatSync(path);
+  } catch {
+    return;
+  }
+  if (!stat.isFile()) return;
+  if (stat.nlink !== 1)
+    throw unreadable(`${file} has another hard link, so a write elsewhere reaches it`);
+  if (!within(realpathSync(path), realRunDir))
+    throw unreadable(`${file} resolves outside the run directory`);
+}
+
+/**
+ * The run directory's first seal: written once, never overwritten. A later run's digests must
+ * match it file for file. Throws `SealRefused` when they do not, or when it cannot be kept.
+ */
+function firstSeal(
+  root: string,
+  runId: string,
+  store: string,
+  now: ReadonlyMap<string, string | null>,
+): void {
+  const runDir = join(root, runId);
+  mkdirSync(runDir, { recursive: true });
+  const realRunDir = realpathSync(runDir);
+  // The marker goes first, before anything here can refuse: a run refused for any reason
+  // below still lets its worker act, so a later run must never take this one as fresh.
+  const marker = join(realRunDir, SEALED_MARKER);
+  let markedBefore = true;
+  try {
+    lstatSync(marker);
+  } catch {
+    markedBefore = false;
+  }
+  if (!markedBefore)
+    writeFileSync(marker, "sealed by myco plan run; see docs/planner/plan-run.md\n", {
+      flag: "wx",
+    });
+
+  mkdirSync(store, { recursive: true, mode: 0o700 });
+  const realRoot = realpathSync(root);
+  const realStore = realpathSync(store);
+  for (const [a, b] of [
+    [realStore, realRoot],
+    [realRoot, realStore],
+    [realStore, realRunDir],
+    [realRunDir, realStore],
+  ] as const)
+    if (within(a, b)) throw unreadable("the seal store and the evidence root overlap");
+  if (linksIntoStore(realRunDir, realStore))
+    throw unreadable("a symlink in the run directory reaches the seal store");
+
+  const record = join(realStore, `${createHash("sha256").update(realRunDir).digest("hex")}.json`);
+  const compare = (text: string) => {
+    const first = parseFirstSeal(text, realRunDir);
+    if (first === undefined) throw unreadable("the run directory's first seal is not readable");
+    for (const [file, digest] of now) {
+      if (!first.has(file))
+        throw unreadable(`${file} was not sealed by the run directory's first run`);
+      if (first.get(file) !== digest)
+        throw new SealRefused(
+          {
+            code: "FIXTURE_MISMATCH",
+            detail: `${file} differs from the run directory's first seal`,
+          },
+          first,
+        );
+    }
+  };
+  let text: string | undefined;
+  try {
+    text = readFileSync(record, "utf8");
+  } catch (error) {
+    if ((error as { code?: unknown }).code !== "ENOENT")
+      throw unreadable("the run directory's first seal could not be read");
+  }
+  if (text !== undefined) compare(text);
+  else {
+    if (markedBefore)
+      throw unreadable("the run directory was sealed before and its first seal is missing");
+    writeOnce(record, realRunDir, now, compare);
+  }
+  // Last, so the first seal above is kept even for a run refused here.
+  for (const file of now.keys()) checkReachable(runDir, realRunDir, file);
+}
+
+/** Write the first seal; if another run wrote it first, compare with that one instead. */
+function writeOnce(
+  record: string,
+  realRunDir: string,
+  now: ReadonlyMap<string, string | null>,
+  compare: (text: string) => void,
+): void {
+  const sealText = `${JSON.stringify({
+    schema: FIRST_SEAL_SCHEMA,
+    runDir: realRunDir,
+    digests: Object.fromEntries([...now].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))),
+  })}\n`;
+  try {
+    writeFileSync(record, sealText, { flag: "wx", mode: 0o444 });
+  } catch (error) {
+    // Another run sealed it first: compare with that one.
+    if ((error as { code?: unknown }).code !== "EEXIST")
+      throw unreadable("the run directory's first seal could not be written");
+    compare(readFileSync(record, "utf8"));
+  }
+}
+
+/**
+ * Seal the run's reference files. Call it once the registry is built and before the worker
+ * acts on any step. It reads every registered reference file's digest, then ties them to the
+ * run directory's first seal in the seal store (`SealOptions.store`):
+ *
+ * - The first run on a run directory writes its first seal (once, never overwritten) and
+ *   leaves `SEALED_MARKER` in the run directory.
+ * - A later run on the same run directory (the same real path of `<evidenceRoot>/<runId>`)
+ *   must find every reference file in that first seal with the same digest.
+ *
+ * Anything else makes the returned seal `refused`, and `planGate` then lets nothing in the
+ * run end verified: a digest that differs from the first seal; a reference file the first
+ * seal does not hold; a first seal that is missing while the marker is present, or that is
+ * not well formed or is for another run directory; a reference file with another hard link,
+ * or whose real path leaves the run directory; a store that overlaps the evidence root; a
+ * reader that does not read `evidenceRoot`; or any failure to read or write the store.
+ */
+export async function sealReferences(
+  tasks: TaskRegistry,
+  reader: EvidenceReader,
+  runId: string,
+  options: SealOptions,
+): Promise<ReferenceSeal> {
+  const digests = new Map<string, string | null>();
+  for (const task of tasks.values())
+    for (const file of referenceFiles(task))
+      if (!digests.has(file)) digests.set(file, await digestOf(reader, runId, file));
+  let refused: ReferenceProblem | undefined;
+  let sealed: ReadonlyMap<string, string | null> = digests;
+  try {
+    const root = resolve(options.evidenceRoot);
+    if (!isSafeId(runId)) throw unreadable("the run id is not a safe id");
+    if (reader.describe !== root) throw unreadable("the reader does not read the evidence root");
+    firstSeal(root, runId, resolve(options.store ?? defaultSealStore()), digests);
+  } catch (error) {
+    refused =
+      error instanceof SealRefused
+        ? error.problem
+        : {
+            code: "FIXTURE_UNREADABLE",
+            detail: "the run directory's first seal could not be kept",
+          };
+    if (error instanceof SealRefused && error.first !== undefined)
+      sealed = new Map([...digests.keys()].map((file) => [file, error.first?.get(file) ?? null]));
+  }
+  const seal: ReferenceSeal =
+    refused === undefined ? { runId, digests: sealed } : { runId, digests: sealed, refused };
+  ISSUED.add(seal);
+  return seal;
 }
 
 async function digestOf(
@@ -113,22 +423,6 @@ async function digestOf(
   } catch {
     return null;
   }
-}
-
-/**
- * Record every registered reference file's digest. Call it once the registry is built and
- * before the worker acts on any step.
- */
-export async function sealReferences(
-  tasks: TaskRegistry,
-  reader: EvidenceReader,
-  runId: string,
-): Promise<ReferenceSeal> {
-  const digests = new Map<string, string | null>();
-  for (const task of tasks.values())
-    for (const file of referenceFiles(task))
-      if (!digests.has(file)) digests.set(file, await digestOf(reader, runId, file));
-  return { runId, digests };
 }
 
 export type ReferenceProblem = {
@@ -145,14 +439,15 @@ function sealedDigests(
 ): ReferenceProblem | Array<readonly [file: string, digest: string]> {
   const files = referenceFiles(task);
   if (files.length === 0) return [];
-  if (seal === undefined || seal.runId !== runId)
+  const ours = issued(seal);
+  if (ours === undefined || ours.runId !== runId)
     return {
       code: "FIXTURE_UNREADABLE",
       detail: "the step reads reference evidence that was not sealed at registration",
     };
   const pairs: Array<readonly [string, string]> = [];
   for (const file of files) {
-    const sealed = seal.digests.get(file);
+    const sealed = ours.digests.get(file);
     if (sealed === undefined || sealed === null)
       return { code: "FIXTURE_UNREADABLE", detail: `${file} could not be read when it was sealed` };
     pairs.push([file, sealed]);
