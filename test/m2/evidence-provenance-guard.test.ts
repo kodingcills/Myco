@@ -1,5 +1,15 @@
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import {
+  closeSync,
+  mkdirSync,
+  mkdtempSync,
+  openSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { afterAll, beforeAll, describe, expect, test } from "vitest";
@@ -32,14 +42,34 @@ interface PackResult {
 function check(root?: string): { status: number | null; out: string; packs: PackResult[] } {
   const args = [join(repo, "scripts", "m2-evidence-check.ts"), "--all"];
   if (root !== undefined) args.push("--root", root);
-  const res = spawnSync(tsx, args, { cwd: repo, encoding: "utf8", timeout: 120_000 });
+  // The JSON report goes to a file, not a pipe: the checker writes it and then calls
+  // process.exit(), and on macOS a pipe write is asynchronous, so a report larger than the
+  // pipe buffer (a dozen fixture packs is about 90 KB) would be cut off. File writes are
+  // synchronous on every platform.
+  const outDir = mkdtempSync(join(tmpdir(), "evidence-guard-out-"));
+  const outFile = join(outDir, "report.json");
+  const fd = openSync(outFile, "w");
+  let res: ReturnType<typeof spawnSync>;
+  try {
+    res = spawnSync(tsx, args, {
+      cwd: repo,
+      encoding: "utf8",
+      timeout: 120_000,
+      stdio: ["ignore", fd, "pipe"],
+    });
+  } finally {
+    closeSync(fd);
+  }
+  const stdout = readFileSync(outFile, "utf8");
+  rmSync(outDir, { recursive: true, force: true });
   let packs: PackResult[] = [];
   try {
-    packs = (JSON.parse(res.stdout) as { packs: PackResult[] }).packs;
+    packs = (JSON.parse(stdout) as { packs: PackResult[] }).packs;
   } catch {
     // Left empty: the assertions below then fail with the output attached.
   }
-  return { status: res.status, out: `${res.stdout}\n${res.stderr}`, packs };
+  const spawnError = res.error === undefined ? "" : `\nspawn error: ${res.error.message}`;
+  return { status: res.status, out: `${stdout}\n${String(res.stderr)}${spawnError}`, packs };
 }
 
 describe("committed evidence packs pass the evidence checker", () => {
