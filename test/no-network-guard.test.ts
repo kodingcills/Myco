@@ -1,11 +1,13 @@
 import { spawnSync } from "node:child_process";
+import dns from "node:dns";
 import { join, resolve } from "node:path";
 import { describe, expect, test } from "vitest";
 import { isLocalHost } from "./setup/no-network.ts";
 
 // CLAUDE.md §7: tests use fakes, no network. vitest.config.ts loads
 // test/setup/no-network.ts into every test file. These tests run fixture files
-// under that setup in a child vitest and check what fails and what passes.
+// under that setup in a child vitest and check what fails and what passes, and
+// run one probe file under the repo's own config to show the guard is loaded there.
 
 const repo = resolve(import.meta.dirname, "..");
 const vitest = join(repo, "node_modules", ".bin", "vitest");
@@ -20,12 +22,12 @@ interface FixtureRun {
   readonly tests: readonly string[];
 }
 
-function runFixture(fixture: string): FixtureRun {
-  const res = spawnSync(vitest, ["run", "--config", config, "--reporter=json"], {
+function runVitest(args: string[], env: Record<string, string>): FixtureRun {
+  const res = spawnSync(vitest, ["run", ...args, "--reporter=json"], {
     cwd: repo,
     encoding: "utf8",
     timeout: 120_000,
-    env: { ...process.env, NO_NETWORK_FIXTURE: fixture, CI: "1", NO_COLOR: "1" },
+    env: { ...process.env, ...env, CI: "1", NO_COLOR: "1" },
   });
   const out = `${res.stdout}\n${res.stderr}`;
   const report = JSON.parse(res.stdout.slice(res.stdout.indexOf("{"))) as {
@@ -39,6 +41,12 @@ function runFixture(fixture: string): FixtureRun {
     tests: (file?.assertionResults ?? []).map((a) => a.status),
   };
 }
+
+const runFixture = (fixture: string): FixtureRun =>
+  runVitest(["--config", config], { NO_NETWORK_FIXTURE: fixture });
+
+/** `resolveTlsa` exists from Node 22.15; the fixture skips it where this Node lacks it. */
+const hasTlsa = typeof (dns as { resolveTlsa?: unknown }).resolveTlsa === "function";
 
 describe("no network in tests", () => {
   test("a file that reaches another host fails, even when it swallows every error", () => {
@@ -63,10 +71,19 @@ describe("no network in tests", () => {
       "lookup.invalid",
       "resolve4.invalid",
       "esm.invalid",
+      "esm-dns.invalid",
       "resolver.invalid",
       "198.51.100.4",
       "198.51.100.5",
       "websocket.invalid",
+      ...(hasTlsa
+        ? [
+            "tlsa-cb.invalid",
+            "tlsa-promises.invalid",
+            "tlsa-resolver.invalid",
+            "tlsa-presolver.invalid",
+          ]
+        : []),
     ])
       expect(fileMessage, target).toContain(target);
   });
@@ -81,12 +98,16 @@ describe("no network in tests", () => {
     ).toBe(true);
   });
 
-  test("the suite's own config loads the guard into every test file", async () => {
-    const { default: cfg } = await import("../vitest.config.ts");
-    const setup = (cfg.test?.setupFiles ?? []) as string[];
-    expect(setup.map((p) => resolve(repo, p))).toContain(
-      join(repo, "test", "setup", "no-network.ts"),
-    );
+  test("under the suite's own config, a test file that reaches another host fails", () => {
+    // However vitest.config.ts is written, a swallowed request in an ordinary test file must
+    // fail that file; without the request (the normal suite) the same file passes.
+    const probe = join("test", "fixtures", "no-network", "root-config-probe.test.ts");
+    const withRequest = runVitest([probe], { NO_NETWORK_ROOT_PROBE: "1" });
+    expect(withRequest.status, withRequest.out).not.toBe(0);
+    expect(withRequest.tests, withRequest.out).toEqual(["passed"]);
+    expect(withRequest.fileMessage, withRequest.out).toContain("root-config-probe.invalid");
+    const without = runVitest([probe], { NO_NETWORK_ROOT_PROBE: "0" });
+    expect(without.status, without.out).toBe(0);
   });
 
   test("what counts as this machine", () => {

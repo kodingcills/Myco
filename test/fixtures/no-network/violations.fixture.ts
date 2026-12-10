@@ -1,5 +1,5 @@
 import dgram from "node:dgram";
-import dns from "node:dns";
+import dns, { resolveMx } from "node:dns";
 import { resolveTxt } from "node:dns/promises";
 import http from "node:http";
 import https from "node:https";
@@ -59,8 +59,25 @@ it("tls.connect", () => socketSettles(tls.connect(443, "tls.invalid")));
 it("dns.lookup", () => settle(() => new Promise((r) => dns.lookup("lookup.invalid", r))));
 it("dns.promises.resolve4", () => settle(() => dns.promises.resolve4("resolve4.invalid")));
 it("named import from node:dns/promises", () => settle(() => resolveTxt("esm.invalid")));
+it("named import from node:dns", () =>
+  settle(() => new Promise((r) => resolveMx("esm-dns.invalid", r))));
 it("dns.Resolver", () =>
   settle(() => new Promise((r) => new dns.Resolver().resolve4("resolver.invalid", r))));
+// resolveTlsa (Node 22.15+) on each of the four DNS entry points; skipped where absent.
+type Tlsa = (host: string, ...rest: unknown[]) => unknown;
+const tlsa = (o: object): Tlsa | undefined => (o as { resolveTlsa?: Tlsa }).resolveTlsa;
+it("dns.resolveTlsa (callback, promises, both Resolvers)", async () => {
+  const cb = tlsa(dns);
+  if (cb) await settle(() => new Promise((r) => cb.call(dns, "tlsa-cb.invalid", r)));
+  const pr = tlsa(dns.promises);
+  if (pr) await settle(() => pr.call(dns.promises, "tlsa-promises.invalid"));
+  const res = new dns.Resolver();
+  const rcb = tlsa(res);
+  if (rcb) await settle(() => new Promise((r) => rcb.call(res, "tlsa-resolver.invalid", r)));
+  const pres = new dns.promises.Resolver();
+  const rpr = tlsa(pres);
+  if (rpr) await settle(() => rpr.call(pres, "tlsa-presolver.invalid"));
+});
 it("udp send", () =>
   settle(() => {
     const s = dgram.createSocket("udp4");

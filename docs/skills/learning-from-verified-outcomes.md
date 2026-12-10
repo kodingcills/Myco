@@ -96,7 +96,8 @@ harness side, through the same `callRetrieve` code the server runs, and hands th
 advice as text. The agent's task instruction is unchanged.
 
 **What a record never holds:** `test/skills/record-markers.test.ts` (content rules, refused
-outright, never redacted) and `test/skills/store.test.ts` (digest-only provenance).
+outright, never redacted), `test/skills/record-rules-behaviour.test.ts` (task-value matching,
+seal and receipt, digest-only provenance) and `test/skills/store.test.ts` (checked on load).
 
 The rules are deliberately strict. A false positive costs one skill that is not stored; a false
 negative could leak an expected value into a later run's advice.

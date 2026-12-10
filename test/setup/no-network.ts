@@ -12,10 +12,12 @@ import { afterAll } from "vitest";
  * that is not this machine is refused with `ERR_MYCO_NO_NETWORK`, and the test
  * file that made it fails, even when its code catches the error. Loopback names
  * and addresses, this machine's own interface addresses and Unix sockets are
- * allowed, so local servers keep working.
+ * allowed, so local servers keep working. This machine's host name is not on
+ * that list: a connection to it by name is refused.
  *
  * Not covered: processes a test spawns (their own runtime is not patched),
- * worker threads, and native code that opens sockets itself.
+ * worker threads, native code that opens sockets itself, vitest `globalSetup`
+ * files (they run before this setup) and the Playwright e2e files (not vitest).
  */
 
 const NO_NETWORK = "ERR_MYCO_NO_NETWORK";
@@ -80,29 +82,25 @@ function lastFunction(args: unknown[]): ((...a: unknown[]) => void) | undefined 
   return typeof f === "function" ? (f as (...a: unknown[]) => void) : undefined;
 }
 
-const DNS_METHODS = [
-  "lookup",
-  "lookupService",
-  "resolve",
-  "resolve4",
-  "resolve6",
-  "resolveAny",
-  "resolveCaa",
-  "resolveCname",
-  "resolveMx",
-  "resolveNaptr",
-  "resolveNs",
-  "resolvePtr",
-  "resolveSoa",
-  "resolveSrv",
-  "resolveTxt",
-  "reverse",
-] as const;
+/**
+ * Every query method `target` has, own or inherited: `lookup*`, `resolve*` and `reverse`.
+ * Found at run time, so a method this Node version adds (`resolveTlsa`, ...) is wrapped
+ * too, with no list to keep up to date.
+ */
+function dnsMethods(target: object): string[] {
+  const names = new Set<string>();
+  for (let o: object | null = target; o !== null && o !== Object.prototype; ) {
+    for (const n of Object.getOwnPropertyNames(o))
+      if (/^(lookup|resolve|reverse)/.test(n)) names.add(n);
+    o = Object.getPrototypeOf(o) as object | null;
+  }
+  return [...names];
+}
 
 type AnyFn = (this: unknown, ...args: unknown[]) => unknown;
 
 function wrapDns(target: Record<string, unknown>, promises: boolean): void {
-  for (const name of DNS_METHODS) {
+  for (const name of dnsMethods(target)) {
     const original = target[name];
     if (typeof original !== "function") continue;
     const wrapped = function (this: unknown, ...args: unknown[]): unknown {
