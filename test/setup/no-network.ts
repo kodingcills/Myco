@@ -21,8 +21,11 @@ import { afterAll } from "vitest";
  * Not covered: processes a test spawns (their own runtime is not patched),
  * worker threads, code that opens a socket without `net.Socket#connect`,
  * `dgram` or `dns` (native code, a `process.binding` handle), vitest
- * `globalSetup` files (they run before this setup) and the Playwright e2e files
- * (not vitest).
+ * `globalSetup` files (they run before this setup), the Playwright e2e files
+ * (not vitest), DNS `resolve*` and `reverse` calls on local names (they always
+ * query the configured name server, which is normally another host; only
+ * `lookup*` reads the hosts file), and a connect whose caller-supplied `lookup`
+ * option returns a remote address (the guard decides from `options.host`).
  */
 
 const NO_NETWORK = "ERR_MYCO_NO_NETWORK";
