@@ -56,7 +56,7 @@ Read AGENTS.md too; it is imported here:
 ## 6. Integrity rules that no change may weaken
 
 - Harness faults are never agent outcomes.
-- Gate and grader independence: enforced by `test/gate/`.
+- Gate and grader independence: enforced by `test/gate/` and `test/benchmark/independence.test.ts`.
 - Agent-facing replies are codes only, and fail closed.
 - R1 evidence rules change only by a lead ruling.
 - Simulated, MOCK, smoke and plumbing rows are never evidence.
