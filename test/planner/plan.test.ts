@@ -6,6 +6,7 @@ import { rmSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import type { GateResult } from "../../src/gate/api.ts";
 import { documentCsv } from "../../src/gate/calc-document.ts";
+import { crossAppTaskEntry } from "../../src/gate/cross-app-demo.ts";
 import { FAMILIES } from "../../src/gate/families.ts";
 import { buildRegistry, createGate, fileEvidenceReader } from "../../src/gate/gate.ts";
 import { MS_SPEC } from "../../src/gate/multistep-demo.ts";
@@ -24,6 +25,7 @@ import {
   validatePlan,
   verifiedSteps,
 } from "../../src/planner/plan.ts";
+import { crossAppSpecFor } from "../../src/tasks/cross-app.ts";
 import { tempRoot, writeState } from "../gate/helpers.ts";
 
 const CALC_SPEC = {
@@ -38,6 +40,21 @@ const SAMPLE_DONE_CHECKS: Record<DoneCheckKind, DoneCheck> = {
   "todo-items": { family: "todo-items", stateFile: "store.json", spec: { items: ["a", "b"] } },
   "calc-record-edit": { family: "calc-record-edit", stateFile: "sheet.csv", spec: CALC_SPEC },
   "calc-multi-step": { family: "calc-multi-step", stateFile: "sheet.csv", spec: MS_SPEC },
+  "osworld-instruction": {
+    family: "osworld-instruction",
+    stateFile: "osworld/home/user/Desktop/notes.docx",
+    spec: {
+      reader: "docx",
+      instructionSha256: "0".repeat(64),
+      checks: [{ check: "docx.containsText", text: "Done" }],
+      seed: "osworld/seed/home/user/Desktop/notes.docx",
+    },
+  },
+  "cross-app-steps": {
+    family: "cross-app-steps",
+    stateFile: crossAppTaskEntry("xa", crossAppSpecFor("probe-seed")).stateFile,
+    spec: crossAppSpecFor("probe-seed"),
+  },
 };
 
 function rawStep(id: string, dependsOn: string[], extra: Record<string, unknown> = {}) {

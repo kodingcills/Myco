@@ -8,7 +8,12 @@ the plan step by step against the real gate. It makes no model call and measures
 myco plan run (--plan <file> | --recorded <file> --goal <text>)
               --evidence-root <dir> --run <runId> --agent scripted:<file>
               (--approve-all | --approvals <file>) --trace <file> [--max-rounds <n>]
+              [--first-run]
 ```
+
+`--first-run` says the run directory is exactly as the task set-up left it and has never been
+run. Pass it on the first run of a freshly set-up run directory, and never on a retry. See
+[The first seal](#the-first-seal).
 
 The code is `src/planner/cli.ts`. The entry script is `scripts/myco-plan.ts` (also
 `pnpm myco-plan`).
@@ -32,6 +37,157 @@ Each stage stops the command before the next one starts.
 4. **The run.** Slice 2's `runPlan` runs against the real gate: `createGate` over
    `fileEvidenceReader(<evidence-root>)`, through `planGate`, with every result required to
    be about this step and this run. The agent is told only each step's id and instruction.
+
+## Done-check kinds
+
+A step's `doneCheck` names a gate oracle family, the saved file the gate reads, and that
+family's spec. `PLANNER_DONE_CHECK_KINDS` (`src/planner/plan.ts`) is the one allowlist. Parsing,
+approval, the registry and the prompt's list of kinds all read it. Whether a done-check is
+decidable is answered only by the gate's own `buildRegistry`. A spec it refuses is
+`DONE_CHECK_UNDECIDABLE` (exit 7) before any gate call.
+
+| Kind | What the gate reads | Since |
+|---|---|---|
+| `todo-items` | the todo store | slice 1 |
+| `calc-record-edit` | one saved Calc document (CSV or xlsx) | slice 1 |
+| `calc-multi-step` | one saved Calc document (CSV) | slice 1 |
+| `osworld-instruction` | the saved office document (xlsx, docx, pptx) or the LibreOffice profile, and its sealed seed | slice 4 |
+| `cross-app-steps` | each step's snapshot of the sheet and the report, the end state, and the sealed source notice | slice 4 |
+
+`osworld-instruction` is decided by the gate's live decision, version 3, which fails closed
+(#1256). The gate's rules:
+
+- `stateFile` must be under `osworld/home/user/` (or be the captured LibreOffice profile) and
+  must name a file the spec's reader reads.
+- A spec with checks on a document may name its `seed` under `osworld/seed/home/user/`. The
+  task setup puts the seed in the run's evidence before the agent acts.
+
+The planner adds two fail-closed rules (`src/planner/seal.ts`, outer-loop ruling 2026-12-10).
+They only ever withhold `verified`, never grant it:
+
+- **A done-check that could name a seed must name one.** If the gate would accept the same
+  spec with a `seed` and would then read it, a spec without one is refused. `parsePlan`
+  refuses it (`DONE_CHECK_UNDECIDABLE`, exit 7), so `--plan`, `--recorded` and `--approvals`
+  all stop before anything is registered. `approvePlan` refuses a hand-built plan that skipped
+  parsing (`PLAN_INVALID`). `runPlan` and `planGate` answer such a step `uncertain` whatever the
+  gate says. Without a seed the gate skips its seed comparison and the deck audit's seed rules.
+- **Reference evidence belongs to the set-up, not the worker.** A reference file is one a
+  task registers under `osworld/seed/`. `myco plan run` builds the scripted agent with a write
+  guard from the approved registry. The agent may not write anything under `osworld/seed/`,
+  a file registered for another step, or a task's sealed fixture. Paths are compared without
+  letter case. A refused write throws before any byte of that step is written, and the run
+  ends `AGENT_FAILED` (exit 8). The command also takes each reference file's sha256 once the
+  registry is built and before the agent acts, and ties it to the run directory's first seal
+  (`sealReferences`, next rule). After every gate check,
+  `planGate` takes the sha256 of the bytes the gate decided on from the gate's own result
+  (its `persisted-state` evidence entry for each reference file) and compares it with the
+  seal. It then reads the file again and compares that too. A digest that differs
+  (`FIXTURE_MISMATCH`), a reference file the gate's result does not show it read, or one that
+  cannot be read (`FIXTURE_UNREADABLE`), makes the step `uncertain`. That covers routes the
+  guard does not see: a file forged before the gate's read and left changed, a file forged
+  for the gate's read and restored right after it, another process, or a caller that built
+  the agent without the guard. A `planGate` built without `references` answers `uncertain`
+  for any step that reads a reference file.
+- **The seal is the run directory's first seal** (B2-R3, #1263). The evidence root as a run
+  finds it is not set-up trust: an earlier run's worker may have changed a reference file and
+  left it. So the seal a run checks against is the first one ever taken of its run directory,
+  as described in [The first seal](#the-first-seal). A run whose reference files differ from
+  it verifies nothing: every step is `uncertain`, the run ends `STEP_UNCERTAIN` (exit 2), and
+  no dependent runs.
+- A check that names a colour class ("purple") instead of an exact value makes the gate answer
+  `uncertain`, even when every check holds. So do the deck audit's `SHAPE_SET` and
+  `ATTRIBUTE_DIFFERS` rules. The step is not verified, the run ends `STEP_UNCERTAIN` (exit 2),
+  and its dependents never run.
+- A spec marked `uncertain` is accepted, because the gate registers it. The gate always answers
+  it `uncertain`, so its step can never unlock a dependent.
+
+`cross-app-steps` reads fixed paths in the run (`step-<k>/`, `end/`, `source.pdf`), and its
+`stateFile` must be `end/sheet.csv`. Every `cross-app-steps` step in one run reads the same
+snapshots, so a plan should have at most one.
+
+`libreoffice-profile` is not allowed yet.
+
+## The first seal
+
+`sealReferences` (`src/planner/seal.ts`) runs once the registry is built and before the agent
+acts, in `myco plan run` and for any caller of `runPlan` with `planGate`.
+
+- **A first seal is asked for, never assumed.** Nothing kept in the run directory can prove
+  it was never used, because the worker writes there and can delete anything it finds. So
+  only a run the operator marks as the first writes the first seal: `myco plan run
+  --first-run`, or `sealReferences(..., { firstRun: true })` for an API caller. That flag is
+  the operator's set-up statement: "this run directory is as the set-up left it". A run
+  without it never writes a first seal. If its plan reads a reference file and the store has
+  no first seal for its run directory, it is refused.
+- **The same run.** Two runs are the same run when `<evidence-root>/<run>` resolves to the
+  same real path (symlinks followed). The first seal is found by that path only.
+- **Where the first seal is kept.** In the seal store: `$MYCO_PLANNER_SEAL_STORE` when set,
+  else `$XDG_STATE_HOME/myco/planner-seals`, else `~/.local/state/myco/planner-seals`. The
+  store must not overlap the evidence root. One file per run directory, named from the
+  sha256 of its real path, holds `myco.planner.first-seal/1`: the real path and each
+  reference file's sha256 (or `null` when it could not be read). It is written once
+  (exclusive create, read-only mode) and never overwritten. The store is per operator
+  account, not beside `--trace`: `--trace` must be a new file on every run, so a retry could
+  name another directory and would not find a seal kept beside the last trace.
+- **How a retry finds it.** From the real path of its run directory, in the store the retry
+  resolves. A retry finds it only when both are the same as on the first run. In every other
+  case the retry finds no first seal and is **refused**; it is never sealed afresh:
+  - the store did not persist or is another one: a new container, CI job or cloud session, a
+    wiped state directory, another account, or another `XDG_STATE_HOME` or
+    `MYCO_PLANNER_SEAL_STORE`;
+  - the evidence root was renamed, moved or remounted at another path;
+  - the retry runs on a copy of the root;
+  - the run directory was replaced by a symlink to a directory elsewhere.
+
+  To retry in one of those cases, set the run up afresh from the task set-up and run it with
+  `--first-run`.
+- **The marker.** Every run that seals leaves a marker file, `.myco-plan-sealed`, in the run
+  directory. It is written before any check can refuse. A `--first-run` on a run directory
+  that has the marker is refused. The marker only catches an operator's mistake (a
+  `--first-run` on a used run directory). The worker can delete it, so its absence proves
+  nothing, and no run is ever sealed because the marker is missing.
+
+A run verifies nothing (every step `uncertain`, exit 2) when any of these holds:
+
+- a reference file's sha256 differs from the first seal, including a file that could not be
+  read then and can be now;
+- a reference file is not in the first seal (the first run's plan did not read it). A plan
+  that reads other reference files needs a fresh run directory (a new `--run`);
+- the run is not a `--first-run` and the store has no first seal for its run directory
+  (above);
+- the run is a `--first-run`, and the store already has a first seal for its run directory,
+  or the run directory has the marker. This includes a first run that loses a race with
+  another first run on the same run directory;
+- the first seal is not well formed, or is for another run directory;
+- a reference file has another hard link, or its real path leaves the run directory, so a
+  write route outside the run reaches it;
+- the store overlaps the evidence root, a symlink in the run directory points into the store
+  (or at a directory that holds it), the reader does not read the evidence root, or the store
+  cannot be read or written.
+
+A plan that reads no reference file is not tied to a first seal. Without `--first-run` it runs
+as before.
+
+An honest `--first-run` on a freshly set-up run directory verifies as before. A plain retry on
+it (no `--first-run`, same store, same path) verifies again, because its reference files still
+match the first seal. If you forget `--first-run`, the run is refused and its worker has
+already acted, so the run directory is used. To start again after any refusal, set the run up
+afresh under a new `--run`, and run it with `--first-run`.
+
+What it does not cover:
+
+- **An operator who passes `--first-run` on a run directory that is not fresh from set-up.**
+  The flag is the operator's own set-up statement. When the store holds no first seal for the
+  run directory and the worker has removed the marker, nothing can tell a used run directory
+  from a fresh one. This is the set-up trust the ruling leaves to the operator.
+- **A process that can write the operator's seal store.** It could write a first seal that
+  names forged digests, or remove a first seal. Only the operator's own account writes there.   The scripted agent writes only under `<evidence-root>/<run>/`, the store must not overlap
+  the evidence root, and a run directory with a symlink into the store is refused.
+- **A chain of links through directories outside the evidence root that the set-up also
+  controls.** That is set-up trust, like the rest of the set-up.
+
+A `ReferenceSeal` that `sealReferences` did not return is treated as no seal, and `planGate`
+then verifies nothing.
 
 ## Exit codes
 

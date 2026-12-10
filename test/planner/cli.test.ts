@@ -31,6 +31,9 @@ const FIX = join(import.meta.dirname, "fixtures", "plan-run");
 const RUN_ID = "run-1";
 const DIAMOND_ORDER = ["root", "m-right", "z-left", "sink"];
 
+/** This file's seal store, outside every evidence root (the per-file temp sandbox removes it). */
+process.env.MYCO_PLANNER_SEAL_STORE = mkdtempSync(join(tmpdir(), "myco-plan-run-seals-"));
+
 const dirs: string[] = [];
 afterEach(() => {
   for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });

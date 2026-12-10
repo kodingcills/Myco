@@ -23,6 +23,7 @@ import type { GateResult } from "../gate/api.ts";
 import { isSafeId } from "../gate/api.ts";
 import { FAMILIES, type OracleFamily } from "../gate/families.ts";
 import { buildRegistry, type TaskEntry } from "../gate/gate.ts";
+import { missingSeedProblem } from "./seal.ts";
 
 /** The schema id a plan must carry, exactly. */
 export const PLAN_SCHEMA = "myco.planner.plan/1";
@@ -31,16 +32,21 @@ export const PLAN_SCHEMA = "myco.planner.plan/1";
 export const MAX_PLAN_STEPS = 64;
 
 /**
- * The done-check kinds (gate oracle families) a plan may use in this slice. Every entry must
- * be a family the gate registers (`FAMILIES`); `test/planner/plan.test.ts` enumerates both
- * sets so a kind added here without a gate family fails. Kept to the single-document Calc and
- * store families for slice 1 (orch-v1's part family is `calc-record-edit`); widening it is a
- * deliberate change, never implicit when the gate gains a family.
+ * The done-check kinds (gate oracle families) a plan may use. Every entry must be a family the
+ * gate registers (`FAMILIES`); `test/planner/plan.test.ts` enumerates both sets so a kind added
+ * here without a gate family fails. Slice 1 allowed the store and single-document Calc
+ * families (orch-v1's part family is `calc-record-edit`). Slice 4 adds the gate families that
+ * decide office work from saved files alone, with no VM: `osworld-instruction` (the live
+ * fail-closed decision, version 3, so a step it answers `uncertain` unlocks nothing) and
+ * `cross-app-steps` (its step snapshots and sealed notice). `libreoffice-profile` stays out.
+ * Widening this list is a deliberate change, never implicit when the gate gains a family.
  */
 export const PLANNER_DONE_CHECK_KINDS = [
   "todo-items",
   "calc-record-edit",
   "calc-multi-step",
+  "osworld-instruction",
+  "cross-app-steps",
 ] as const;
 
 export type DoneCheckKind = (typeof PLANNER_DONE_CHECK_KINDS)[number];
@@ -248,6 +254,9 @@ function parseDoneCheck(raw: unknown, stepId: string, at: string): DoneCheck {
     const message = error instanceof Error ? error.message : String(error);
     throw new Refused("DONE_CHECK_UNDECIDABLE", at, message);
   }
+  // The one planner-side rule (outer-loop ruling, slice 4 round 2): see `seal.ts`.
+  const unsealed = missingSeedProblem(family, spec);
+  if (unsealed !== undefined) throw new Refused("DONE_CHECK_UNDECIDABLE", `${at}.spec`, unsealed);
   return { family, stateFile, spec: structuredClone(spec) };
 }
 
