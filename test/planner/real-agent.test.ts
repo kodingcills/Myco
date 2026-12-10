@@ -10,17 +10,21 @@ import {
   chmodSync,
   existsSync,
   linkSync,
+  lstatSync,
   mkdtempSync,
   readdirSync,
   readFileSync,
+  readlinkSync,
   rmSync,
   symlinkSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, afterEach, describe, expect, it, vi } from "vitest";
+import { landWrites, scriptedAgent } from "../../src/planner/agents.ts";
 import { PLAN_RUN_EXIT, type PlanRunHooks, planRunMain } from "../../src/planner/cli.ts";
 import {
+  decisionFromReply,
   parseAgentTrace,
   REAL_AGENT_STEP_BUDGET,
   RealAgentRefused,
@@ -854,4 +858,243 @@ it("a routing-refused action ends the step before its writes land", async () => 
   expect(code).toBe(PLAN_RUN_EXIT.AGENT_FAILED);
   expect(seen.gate).toEqual([]);
   expect(onDisk(ws, FILE)).toEqual(SEED);
+});
+
+// ---------------------------------------------------------------------------
+// Round 2 blockers: each check in `landWrites` that is stated as a guarantee is pinned
+// ---------------------------------------------------------------------------
+
+/** The staging entries (`.myco-landing-<pid>-<n>`) left in each folder `rels` under the run. */
+const stagingLeft = (runDir: string, rels: readonly string[]) =>
+  rels.flatMap((rel) =>
+    existsSync(join(runDir, rel))
+      ? readdirSync(join(runDir, rel)).filter((name) => name.startsWith(".myco-landing-"))
+      : [],
+  );
+
+/**
+ * The staging name is `.myco-landing-<pid>-<n>`, `n` counted from 1 in each process. This
+ * plants an entry at every name up to `STAGING_NAMES`, so whatever `n` this file's earlier
+ * landings have reached (about 60 when written), the next landing in `dir` meets a planted
+ * entry. If `n` ever passed
+ * the range, the save would land and the test would fail on its refusal: it fails closed.
+ */
+const STAGING_NAMES = 1024;
+function plantAtStagingNames(dir: string, plant: (path: string) => void): string[] {
+  const paths: string[] = [];
+  for (let n = 1; n <= STAGING_NAMES; n += 1) {
+    const path = join(dir, `.myco-landing-${process.pid}-${n}`);
+    plant(path);
+    paths.push(path);
+  }
+  return paths;
+}
+
+const DESKTOP = "osworld/home/user/Desktop";
+
+describe.each(["real", "scripted"] as const)(
+  "the %s agent stages each write in a fresh entry: a planted staging name is a refusal, never a write through it (round 2 blocker 1, agents.ts `wx`)",
+  (agent) => {
+    it("links at the staging names beside the deck, pointing at the sealed seed: title-note's save is refused, the seed and the deck keep their bytes", async () => {
+      let planted: string[] = [];
+      const { ws, code, trace, seen } = await runWith(
+        agent,
+        { "title-note": [DECK_SAVE], "log-done": [STORE_SAVE] },
+        (runDir) => {
+          planted = plantAtStagingNames(join(runDir, DESKTOP), (path) =>
+            symlinkSync(join(runDir, SEED_FILE), path),
+          );
+        },
+      );
+      expect(code).toBe(PLAN_RUN_EXIT.AGENT_FAILED);
+      expect(trace.outcome).toEqual({ kind: "AGENT_FAILED", stepId: "title-note" });
+      expect(seen.gate).toEqual([]);
+      expect(onDisk(ws, SEED_FILE)).toEqual(SEED);
+      expect(onDisk(ws, FILE)).toEqual(SEED);
+      expect(lstatSync(join(ws.evidenceRoot, RUN_ID, FILE)).isFile()).toBe(true);
+      const runDir = join(ws.evidenceRoot, RUN_ID);
+      for (const path of planted) expect(readlinkSync(path)).toBe(join(runDir, SEED_FILE));
+    });
+
+    it("links at the staging names in the run root, pointing at the deck: log-done's save is refused, step 1's verified deck keeps its bytes", async () => {
+      const { ws, code, trace, seen } = await runWith(
+        agent,
+        { "title-note": [DECK_SAVE], "log-done": [STORE_SAVE] },
+        (runDir) => {
+          plantAtStagingNames(runDir, (path) => symlinkSync(join(runDir, FILE), path));
+        },
+      );
+      expect(code).toBe(PLAN_RUN_EXIT.AGENT_FAILED);
+      expect(trace.outcome).toEqual({ kind: "AGENT_FAILED", stepId: "log-done" });
+      expect(trace.verified).toEqual(["title-note"]);
+      expect(seen.gate).toEqual(["title-note"]);
+      expect(onDisk(ws, FILE)).toEqual(DONE);
+      expect(lstatSync(join(ws.evidenceRoot, RUN_ID, FILE)).isFile()).toBe(true);
+      expect(storeOnDisk(ws)).toEqual({ items: [] });
+    });
+
+    it("regular files at the staging names beside the deck: title-note's save is refused, the deck and the planted files keep their bytes", async () => {
+      let planted: string[] = [];
+      const { ws, code, seen } = await runWith(
+        agent,
+        { "title-note": [DECK_SAVE], "log-done": [STORE_SAVE] },
+        (runDir) => {
+          planted = plantAtStagingNames(join(runDir, DESKTOP), (path) => put(path, "", "planted"));
+        },
+      );
+      expect(code).toBe(PLAN_RUN_EXIT.AGENT_FAILED);
+      expect(seen.gate).toEqual([]);
+      expect(onDisk(ws, FILE)).toEqual(SEED);
+      for (const path of planted) expect(readFileSync(path, "utf8")).toBe("planted");
+    });
+  },
+);
+
+describe.each(["real", "scripted"] as const)(
+  "the %s agent's nested-write check ignores letter case (round 2 blocker 4)",
+  (agent) => {
+    it.each([
+      ["NOTES/x, the deck, notes", ["NOTES/x", FILE, "notes"]],
+      ["notes, the deck, NOTES/x", ["notes", FILE, "NOTES/x"]],
+    ])("%s, nothing planted: refused whole, none of the three writes lands", async (_, tos) => {
+      const { ws, code, trace, seen } = await runWith(
+        agent,
+        { "title-note": tos.map((to) => ({ to, from: "fixtures/done.pptx" })) },
+        () => {},
+      );
+      expect(code).toBe(PLAN_RUN_EXIT.AGENT_FAILED);
+      expect(trace.outcome).toEqual({ kind: "AGENT_FAILED", stepId: "title-note" });
+      expect(seen.gate).toEqual([]);
+      expect(onDisk(ws, FILE)).toEqual(SEED);
+      const runDir = join(ws.evidenceRoot, RUN_ID);
+      expect(existsSync(join(runDir, "notes"))).toBe(false);
+      expect(existsSync(join(runDir, "NOTES"))).toBe(false);
+      expect(stagingLeft(runDir, [".", DESKTOP])).toEqual([]);
+    });
+  },
+);
+
+/** A run directory holding only the deck, under a fresh temp folder. */
+function bareRun(): { evidenceRoot: string; runDir: string } {
+  const evidenceRoot = tempDir("myco-plan-real-api-");
+  seedEvidence(evidenceRoot);
+  return { evidenceRoot, runDir: join(evidenceRoot, RUN_ID) };
+}
+
+const refuse = (detail: string) => new Error(`refused: ${detail}`);
+const BYTES = new TextEncoder().encode("escaped");
+const CLICK = decisionFromReply(JSON.stringify({ tool: "click", arguments: { x: 1, y: 1 } }));
+
+/** A backend that is not the replay: its desktop reports `writes` for its one action. */
+function reportingBackend(writes: { to: string; bytes: Uint8Array }[]) {
+  return {
+    kind: KIND,
+    model: MODEL,
+    open() {
+      let acted = false;
+      return {
+        model: {
+          async act() {
+            const decision = acted ? "done" : CLICK;
+            acted = true;
+            return { calls: [], decision };
+          },
+        },
+        desktop: {
+          async screenshot() {
+            return { mimeType: "image/png", data: "" };
+          },
+          async execute() {
+            return { outcome: "delivered" as const, writes };
+          },
+        },
+      };
+    },
+  } as Parameters<typeof realAgent>[0];
+}
+
+const STEP = { id: "title-note", instruction: INSTRUCTION };
+
+describe("the landing's own safe-path check: no reported path lands outside the run (round 2 blocker 2)", () => {
+  it.each(["../escaped.txt", "a/../../escaped.txt"])(
+    "landWrites refuses %s, with no guard: nothing lands beside the run directory",
+    (to) => {
+      const { evidenceRoot, runDir } = bareRun();
+      expect(() =>
+        landWrites(runDir, "title-note", [{ to, bytes: BYTES }], undefined, refuse),
+      ).toThrow("refused: a write's target is not a safe relative path");
+      expect(readdirSync(evidenceRoot)).toEqual([RUN_ID]);
+    },
+  );
+
+  it("landWrites refuses an absolute path, with no guard: nothing lands there or under the run", () => {
+    const { runDir } = bareRun();
+    const outside = tempDir("myco-plan-real-outside-");
+    const before = readdirSync(runDir, { recursive: true });
+    expect(() =>
+      landWrites(
+        runDir,
+        "title-note",
+        [{ to: join(outside, "abs.txt"), bytes: BYTES }],
+        undefined,
+        refuse,
+      ),
+    ).toThrow("refused: a write's target is not a safe relative path");
+    expect(readdirSync(outside)).toEqual([]);
+    expect(readdirSync(runDir, { recursive: true })).toEqual(before);
+  });
+
+  it("a backend other than the replay reporting ../escaped.txt: the real agent refuses the step, nothing lands outside", async () => {
+    const { evidenceRoot } = bareRun();
+    const agent = realAgent(
+      reportingBackend([{ to: "../escaped.txt", bytes: BYTES }]),
+      evidenceRoot,
+      RUN_ID,
+    );
+    await expect(agent.performStep(STEP)).rejects.toThrow(RealAgentRefused);
+    expect(readdirSync(evidenceRoot)).toEqual([RUN_ID]);
+  });
+});
+
+describe("the disk check runs when no text guard is given (round 2 blocker 3)", () => {
+  /** A run directory with `alias` linked to an empty folder outside it. */
+  function linkedRun() {
+    const run = bareRun();
+    const outside = tempDir("myco-plan-real-outside-");
+    symlinkSync(outside, join(run.runDir, "alias"));
+    return { ...run, outside };
+  }
+
+  it("landWrites with no guard: a write through a link is refused, nothing lands outside", () => {
+    const { runDir, outside } = linkedRun();
+    expect(() =>
+      landWrites(runDir, "title-note", [{ to: "alias/x.txt", bytes: BYTES }], undefined, refuse),
+    ).toThrow("refused: the worker may not write through a symbolic link in the run directory");
+    expect(readdirSync(outside)).toEqual([]);
+  });
+
+  it("scriptedAgent built with no guard: the step throws, nothing lands outside", () => {
+    const { evidenceRoot, outside } = linkedRun();
+    const steps = new Map([
+      ["title-note", { claim: "done", writes: [{ to: "alias/x.txt", bytes: BYTES }] }],
+    ]);
+    const agent = scriptedAgent(steps, evidenceRoot, RUN_ID);
+    expect(() => agent.performStep(STEP)).toThrow(
+      "the worker may not write through a symbolic link in the run directory",
+    );
+    expect(readdirSync(outside)).toEqual([]);
+  });
+
+  it("realAgent built with no guard: the step is refused, nothing lands outside", async () => {
+    const { evidenceRoot, outside } = linkedRun();
+    const agent = realAgent(
+      reportingBackend([{ to: "alias/x.txt", bytes: BYTES }]),
+      evidenceRoot,
+      RUN_ID,
+    );
+    await expect(agent.performStep(STEP)).rejects.toThrow(
+      "the worker may not write through a symbolic link in the run directory",
+    );
+    expect(readdirSync(outside)).toEqual([]);
+  });
 });
