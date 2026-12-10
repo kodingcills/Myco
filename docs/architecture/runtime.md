@@ -37,9 +37,8 @@ same path. Container density is a real loss; it is accepted for v0 and revisited
 fleet Linux desktops become the dominant use.
 
 **RAM discipline.** Budget: Win11 VM 8 GB (M1, may be running) + one runtime VM at
-2 GB + host ≈ 14 GB of 24 GB. The runtime MUST enforce a configurable cap on
-concurrent desktops (default 1) and MUST shut down idle VMs (configurable idle
-timeout, default off while developing). Two concurrent runtime desktops at 2 GB each
+2 GB + host ≈ 14 GB of 24 GB. Concurrency cap and idle shutdown: see
+`runtime/crates/myco-rt-backend-qemu/src/lib.rs` and `runtime/guest/idle-watchdog.sh`. Two concurrent runtime desktops at 2 GB each
 stay within budget; 4 GB guests require the Win11 VM to be down.
 
 **Rejected.** Docker-in-Docker container desktop (weaker isolation, wrong shape for
@@ -69,26 +68,16 @@ today: the thing under it.
 same `Backend`/`AppAdapter` seam it uses for the fake app and the Windows guest agent:
 - `create`/`reset`/`destroy` replace M1's `vm.sh`/`reset.sh` shell-outs for
   Rust-provisioned hosts (the Windows VM path is untouched; M1 keeps owning it).
-- `observe`/`act` map onto the adapter interface (opaque refs, `StaleRefError`,
-  three-way action outcome — ADR-0003's shapes, which the Rust runtime adopts
-  verbatim so both layers speak one vocabulary). `act` is a transport/actuation
+- `observe`/`act` map onto the adapter interface (ADR-0003's shapes; see
+  `runtime/crates/myco-rt-core/src/ops.rs`). `act` is a transport/actuation
   primitive only: it reports whether the action landed, never whether the task
   succeeded. Policy, guarded programs, and verification stay host-side in M1's TS
   engine (ADR-0001).
 - Verification stays in M1: M1's verifiers read through `observe` (or their own
   channels, e.g. UNO) exactly as today. The Rust runtime never emits verdicts.
 
-**Evidence.** The Rust runtime's `evidence` op emits M1's evidence schema as-is
-(`schemas/`, `docs/architecture/evidence-schema.md`, M1-012): session-level events are
-`trace.jsonl` lines in the M1 trace vocabulary, and the per-session summary is a
-`result.json` RunRecord including its weighted partial_scores shape. The runtime layer
-never assigns verdicts — verdicts are M1's alone — so runtime-produced records carry
-no task-success claims. Resolution (M1 coordinator, 2026-11-19, ADR review accepted):
-a schema PR against `schemas/` adds a `recordKind` discriminator to `result.json` —
-`"run"` (verdict required, current behavior) vs `"session"` (verdict forbidden, checks
-optional) — keeping M1's "no verdict without verification" invariant machine-enforced.
-Until that PR lands, the runtime does not emit verdict-less records under the current
-schema (RT-009 blocked on it; the schema PR is RT work, reviewed by M1 as normal).
+**Evidence.** The Rust runtime's `evidence` op emits M1's evidence schema; see
+`SessionRecord` in `schemas/result-record.ts` and `runtime/crates/myco-rt-evidence/src/`.
 Any further schema need follows the same path: PR against `schemas/`, flagged to the
 M1 coordinator; never a fork, never a parallel format.
 
@@ -133,9 +122,9 @@ questions; stdio MCP + CLI covers v0's consumers).
 
 - **ADOPT `xa11y` 0.16.1** (`xa11y` + `xa11y-core` + `xa11y-linux`, MIT, crates.io,
   aarch64-linux CI) as the in-guest accessibility + input layer, behind our own
-  `Backend` trait so no xa11y type leaks into the six-op API. Semver churn risk
-  (pre-1.0, single maintainer) is managed by pinning the exact `=` version triplet
-  the xa11y workspace itself enforces.
+  `Backend` trait so no xa11y type leaks into the six-op API. Semver churn risk:
+  pre-1.0, single maintainer. `runtime/crates/myco-rt-agent/Cargo.toml` declares
+  `xa11y = "0.16.1"`, a caret requirement, not an exact `=` pin.
 - **X11 session, not Wayland, for v0.** xa11y's Wayland screenshot path goes through
   the xdg portal with an interactive consent prompt — a hard blocker for unattended
   agents. X11 gives prompt-free `GetImage` screenshots and XTest input. The guest
@@ -168,13 +157,10 @@ Python in the guest contradicts the thin-guest posture).
 ## ADR-0015 — Control channel: persistent SSH + NDJSON + per-session token
 
 **Decision.** The host↔guest op channel is a persistent SSH connection spawning the
-in-guest `myco-rt-agent` (thin Rust binary, statically cross-compiled
-`aarch64-unknown-linux-musl` with `rust-lld` + `link-self-contained`, so the guest
-needs no toolchain). Framing is NDJSON (one JSON request/response per line), matching
-M1's guest-agent habit. The first line is an auth handshake carrying a per-session
-token (constant-time comparison; wrong/missing token = one error line + clean exit).
-The agent implements `ping`/`shutdown` at RT-004; `observe`/`act` ops land at
-RT-007/008.
+in-guest `myco-rt-agent`. Framing is NDJSON, matching M1's guest-agent habit, behind a
+per-session token handshake. Handshake, ops and build: see
+`runtime/crates/myco-rt-agent/src/main.rs`, `runtime/crates/myco-rt-transport/src/lib.rs`
+and `runtime/guest/build-agent-in-guest.sh`.
 
 **Why SSH, not virtio-serial.** No extra device configuration, key auth already
 exists from provisioning, and reboot survival is trivially true (agent binary on the
@@ -198,23 +184,13 @@ AT-SPI tree. This is per-app instrumentation, NOT an arbitrary-Tk-app claim; a g
 Tk ATK bridge is out of scope for both workstreams (Dogfood owner, 2026-11-19, option
 B accepted — the verified fixture and its seeded bug stay unchanged).
 
-**Contract.**
-- Opt-in via environment: the app publishes only when its state-file env var is set
-  (Dogfood's myco-todo: `$MYCO_TODO_STATE_FILE`; off by default, behavior identical
-  when unset).
-- Shape (exactly the shape proven at RT-003): `{"listbox_rows": [string],
-  "listbox_selection": [string], "status_text": string, "entry_text": string}`.
-  Dogfood's publisher conforms to this; new instrumented apps reuse the same keys
-  where applicable and extend by app-specific namespaced keys.
+**Contract.** Opt-in env var, record shape, read retry and the `observe` field: see
+`dogfood/apps/myco-todo/myco_todo.py` (`publish_state`),
+`runtime/crates/myco-rt-agent/src/processes.rs` and `runtime/crates/myco-rt-agent/src/observe.rs`.
+- New instrumented apps reuse the same keys where applicable and extend by
+  app-specific namespaced keys.
 - **Atomic publication REQUIRED**: write-tmp-then-rename, so `observe` never reads
   torn JSON mid-mutation (Dogfood implements publisher-side; requested by RT).
-- Runtime-side defense: on JSON parse failure the runtime retries the read once
-  after a short delay, then reports the introspection channel as unavailable for
-  that observation — never fabricates or partially applies widget state.
-- `observe` output carries the introspection record under a per-app key alongside
-  the AT-SPI tree; absence of the channel is reported explicitly (`unknown` is a
-  positive statement, per agent-desktop's role-vocabulary lesson), not as an empty
-  tree.
 - Actuation for AT-SPI-invisible apps uses global XTEST with real focus
   (windowactivate + click + type). `send_event`-style synthetic keys
   (`xdotool type --window`) are PROHIBITED — proven not to land in Tk (RT-003).
