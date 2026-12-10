@@ -6,10 +6,15 @@ the plan step by step against the real gate. It makes no model call and measures
 
 ```
 myco plan run (--plan <file> | --recorded <file> --goal <text>)
-              --evidence-root <dir> --run <runId> --agent scripted:<file>
+              --evidence-root <dir> --run <runId>
+              (--agent scripted:<file>
+               | --agent real --agent-kind <kind> --model <id> --replay <trace>)
               (--approve-all | --approvals <file>) --trace <file> [--max-rounds <n>]
               [--first-run]
 ```
+
+`--agent real` replays a recorded real-agent trace through the real-agent adapter. It is never
+the default. See [The real-agent adapter](#the-real-agent-adapter).
 
 `--first-run` says the run directory is exactly as the task set-up left it and has never been
 run. Pass it on the first run of a freshly set-up run directory, and never on a retry. See
@@ -75,7 +80,15 @@ They only ever withhold `verified`, never grant it:
   task registers under `osworld/seed/`. `myco plan run` builds the scripted agent with a write
   guard from the approved registry. The agent may not write anything under `osworld/seed/`,
   a file registered for another step, or a task's sealed fixture. Paths are compared without
-  letter case. A refused write throws before any byte of that step is written, and the run
+  letter case. That guard reads the path's text, so the landing (`landWrites`, shared by both
+  adapters) also checks the disk (`runPathProblem`): a write is refused when any component of
+  its path under the run directory is a symbolic link (an intermediate directory, the final
+  file, or a dangling link), whatever the link points at, or when a component is not the kind
+  of file the path needs. Refusing every link, rather than resolving it and comparing the
+  target with the guarded files, needs no knowledge of the target, so a retargeted link or a
+  target in other letter case cannot slip through. Each file is written to a fresh entry and
+  renamed over its target, so a target hard-linked to another file is replaced, never written
+  through. A refused write throws before any byte of that step is written, and the run
   ends `AGENT_FAILED` (exit 8). The command also takes each reference file's sha256 once the
   registry is built and before the agent acts, and ties it to the run directory's first seal
   (`sealReferences`, next rule). After every gate check,
@@ -234,9 +247,13 @@ Each outcome has its own code.
 
   An unknown field, a repeated key or a wrong type makes the file a usage error.
 
-## The agent adapter
+## The agent adapters
 
-The only adapter is `scripted:<file>` (`src/planner/agents.ts`). It reads a strict
+There are two adapters. `--agent` picks one, and neither is implied.
+
+### The scripted adapter
+
+`scripted:<file>` (`src/planner/agents.ts`) reads a strict
 `myco.planner.agent-script/1` file that says, per step, which fixture files to copy into the
 run's saved state and what to claim:
 
@@ -257,6 +274,106 @@ The claim is recorded and decides nothing: the gate reads the state the script l
 the script does not have ends the run as `AGENT_FAILED`. This adapter lets an operator
 rehearse a plan end to end against fixture state. The fixtures under
 `test/planner/fixtures/plan-run/` are a working example.
+
+### The real-agent adapter
+
+`--agent real --agent-kind <kind> --model <id> --replay <trace>` (`src/planner/real-agent.ts`,
+#1224) runs each step as a computer-use agent's turn loop. It uses the C1 computer-use arm's
+machinery from `src/baseline/`:
+
+- the model seam is the baseline `Planner` (`act(instruction, screenshot)`);
+- a reply is decoded the way `createPlanner` decodes one: `{"claim":"done"}` or
+  `{"claim":"failure"}`, else one pixel action (`click`, `type_text`, `press_key`) that
+  `pixelAction` accepts;
+- the turn budget is the C1 `STEP_BUDGET` (30 acting turns);
+- a `routing-refused` outcome ends the step (`outcomeEndsTrial`).
+
+The only kind is `computer-use`. All three flags are required with `--agent real`. Each of them
+given with any other `--agent` is a usage error (exit 3). The kind and model must be the ones
+the trace records. They are named on the command line so that an operator states which agent
+they are replaying.
+
+`myco plan run` drives this adapter only from a recorded trace. It makes no model call and
+reads no key. A live run (the baseline `createPlanner` plus a desktop channel, behind the same
+`RealAgentBackend` seam) is not wired into this command. No test or CI job makes one.
+
+#### The trace format
+
+`--replay` reads a strict `myco.planner.agent-trace/1` file. An unknown field, a repeated key,
+a wrong type or a missing fixture is a usage error (exit 3), so nothing runs:
+
+```json
+{
+  "schema": "myco.planner.agent-trace/1",
+  "agent": { "kind": "computer-use", "model": "claude-sonnet-5-5" },
+  "steps": {
+    "title-note": {
+      "instruction": "On slide 2 of Desktop/plan.pptx, set the title to \"Note\", ...",
+      "turns": [
+        { "reply": "{\"tool\":\"click\",\"arguments\":{\"x\":480,\"y\":120}}",
+          "outcome": "delivered", "writes": [] },
+        { "reply": "{\"tool\":\"press_key\",\"arguments\":{\"x\":480,\"y\":120,\"key\":\"ctrl+s\"}}",
+          "outcome": "delivered",
+          "writes": [{ "to": "osworld/home/user/Desktop/plan.pptx", "from": "fixtures/done.pptx" }] },
+        { "reply": "{\"claim\":\"done\"}" }
+      ]
+    }
+  }
+}
+```
+
+- `reply` is the model's raw reply text. Replay decodes it exactly as a live reply is decoded.
+- A turn whose reply decodes to an action must carry `outcome` (`delivered`,
+  `delivered-stalled`, `save-failed` or `routing-refused`) and `writes`. A write is a file
+  that action saved, recorded from the run. `to` is relative to `<evidence-root>/<runId>/`.
+  `from` is relative to the trace file's directory.
+- Any other turn (a claim, or a reply that decodes to nothing) carries neither, and must be
+  the step's last turn.
+- Screenshots are not recorded. A replayed desktop shows the model a fixed 1x1 image, which
+  the replayed model ignores.
+
+The run ends `AGENT_FAILED` (exit 8), and the step never reaches the gate, when:
+
+- the trace has no entry for the step (a trace that names a step the plan does not have is
+  refused before approval instead: exit 3, nothing registered, no run trace);
+- the step's instruction differs from the recorded one;
+- a reply decodes to no decision;
+- the trace runs out of turns before a claim;
+- an action is `routing-refused`;
+- 30 acting turns pass without a claim.
+
+The same plan, trace and starting state give a byte-identical run trace. With `--agent real`,
+the run trace also holds `"agent": {"adapter": "real", "kind", "model", "mode": "replay"}`.
+A scripted run's trace has no `agent` field and is unchanged: a test pins the trace bytes of
+four scripted runs against hashes recorded with origin/main's command.
+
+#### Trust boundaries
+
+- **Writes.** The desktop never writes the evidence. It reports the files each action saved,
+  and the adapter writes them under `<evidence-root>/<runId>/`, through the same landing as
+  the scripted adapter (`landWrites`): the write guard (`agentWriteProblem`) and the disk
+  check (`runPathProblem`). It may not write under `osworld/seed/`, a file registered for
+  another step, or a sealed fixture, and may not write through a symbolic link anywhere under
+  the run directory. Paths are compared without letter case. Every write of one action is
+  checked before any is made. One refusal ends the run `AGENT_FAILED`: nothing of that action
+  lands, the step is not verified, and no dependent runs. A `routing-refused` action ends the
+  step before its writes are landed, so none of them land either. An I/O failure while the
+  files are staged removes what was staged; a failure in the final renames can leave the
+  earlier renames of that action in place.
+- **Sealing.** The adapter never seals. The command seals the reference files before the
+  agent's first turn, and only `--first-run` writes the first seal, as for the scripted
+  adapter. A write the guard does not see (another process, a helper the agent left
+  running, a link swapped in between the check and the write) is caught after every gate
+  check. The gate's own digest of the bytes it
+  decided on, and a fresh read, must both match the first seal.
+- **The claim.** The agent's `done` or `failure` is passed to the gate as the request's claim,
+  which the oracle never reads. A `done` without the edit is refuted. A `failure` with the edit
+  made is verified.
+- **Retries.** The adapter never retries a turn or a step. A reply that decodes to nothing ends
+  the step. Running the command again on the same run directory is a retry under
+  [The first seal](#the-first-seal): it verifies only if the reference files still match.
+- **No live call.** In replay, no model client is built and no key is read. The tests replay
+  traces with `fetch` stubbed to throw and check that it was never called.
 
 ## The recorded-proposer seam
 
