@@ -19,20 +19,7 @@ The objective of **RT-012** is to anticipate and specify the interface seam for 
 
 ## 2. Architecture & The `Backend` Seam
 
-In `myco-rt-core` (`runtime/crates/myco-rt-core/src/ops.rs`), the host backend seam is defined by the `Backend` trait:
-
-```rust
-pub trait Backend: Send {
-    type Err: std::error::Error + Send + Sync + 'static;
-
-    fn provision(&mut self) -> Result<(), Self::Err>;
-    fn observe(&mut self) -> Result<Observation, Self::Err>;
-    fn act(&mut self, action: &Action) -> Result<ActionOutcome, Self::Err>;
-    fn evidence(&mut self) -> Result<EvidenceArtifacts, Self::Err>;
-    fn reset(&mut self) -> Result<(), Self::Err>;
-    fn destroy(&mut self) -> Result<(), Self::Err>;
-}
-```
+The seam is the `Backend` trait in `runtime/crates/myco-rt-core/src/ops.rs`.
 
 `UtmWindowsBackend` implements `Backend` by bridging between the Rust runtime session and M1's existing guest-agent protocol:
 
@@ -47,7 +34,7 @@ pub trait Backend: Send {
         │  Backend trait
         ▼
 [UtmWindowsBackend]
-   ├── Host VM Supervisor (wraps osascript / scripts/vm.sh / scripts/reset.sh)
+   ├── Host VM Supervisor (wraps osascript / docs/env/vm-toolchain/vm.sh / docs/env/vm-toolchain/reset.sh)
    └── Guest Agent Client (TCP 127.0.0.1:8765, NDJSON, token auth)
               │
               ▼ (Loopback TCP / SSH tunnel)
@@ -58,7 +45,7 @@ pub trait Backend: Send {
 
 ## 3. Detailed Operation Mapping to `myco-agent`
 
-M1's Windows guest agent (`agent/myco_agent/server.py`) listens on loopback TCP port `8765` inside the interactive desktop session (`WinSta0\Default`). Every request is NDJSON containing an `id`, `token`, `op`, and `params`.
+Guest agent listener and request envelope: see `agent/myco_agent/server.py` and `agent/myco_agent/protocol.py`.
 
 ### 3.1 `provision(&mut self)`
 - **Host VM Check:** Verifies VM state against the shared lock `/tmp/myco-win11.vm.lock` via `scripts/vm-lock.sh`. Fails immediately if the VM is locked by another runner.
@@ -70,14 +57,10 @@ M1's Windows guest agent (`agent/myco_agent/server.py`) listens on loopback TCP 
 - **Readiness:** Returns `Ok(())` once the interactive desktop is responsive.
 
 ### 3.2 `observe(&mut self) -> Result<Observation, Self::Err>`
-- **Accessibility Tree (`uia_tree`):**
-  - Sends `{"id": n, "token": token, "op": "uia_tree", "params": {"pid": null, "depth": 8}}`.
-  - The guest agent queries `IUIAutomation2` with configured connection and transaction timeouts (`MYCO_UIA_CONNECT_TIMEOUT_MS`, default 5000ms).
+- **Accessibility Tree (`uia_tree`):** op parameters and UIA timeouts: see `agent/myco_agent/ops.py` and `agent/myco_agent/windows_backend.py`.
   - Translates Windows UI Automation nodes (Name, ControlType, AutomationId, RuntimeId, BoundingRectangle) into the runtime's JSON accessibility tree.
   - Generates opaque, stable element references (`wN` for windows, `aN` for controls).
-- **Screenshot (`screenshot`):**
-  - Sends `{"id": n, "token": token, "op": "screenshot", "params": {}}`.
-  - Receives base64-encoded PNG `png_b64`.
+- **Screenshot (`screenshot`):** op reply shape: see `agent/myco_agent/windows_backend.py`.
   - Decodes bytes and writes artifact to `runs/<session_id>/screenshot-<state_version>.png`.
 - **Process and Window Lists:**
   - Extracts active window titles and PIDs from the root UIA tree.
@@ -88,7 +71,7 @@ Every action adheres to the mandatory read-back verification discipline (ADR-000
 
 - **`Action::Launch { command, args }`:**
   - Sends `{"id": n, "token": token, "op": "launch", "params": {"argv": [command, ...args], "cwd": null}}`.
-  - Guest agent uses `C:\myco\bin\run-interactive.ps1` via Scheduled Task to guarantee launch in `WinSta0`.
+  - Guest agent spawns the process with `subprocess.Popen` (`agent/myco_agent/windows_backend.py`); it lands in `WinSta0` because the agent itself runs there, started through `C:\myco\bin\run-interactive.ps1` (`agent/bootstrap/guest-deploy.ps1`).
   - Verifies process alive via returned PID -> `DeliveredVerified`.
 - **`Action::Click { target }`:**
   - Validates `target.issued_at == current_state_version`; otherwise returns `RuntimeError::StaleRef`.
@@ -103,12 +86,12 @@ Every action adheres to the mandatory read-back verification discipline (ADR-000
 ### 3.4 `evidence(&mut self) -> Result<EvidenceArtifacts, Self::Err>`
 - Emits session trace events into `runs/<session_id>/trace.jsonl`.
 - Emits `runs/<session_id>/result.json` with `recordKind: "session"` (verdict omitted, fully adhering to ADR-0012).
-- Validates artifacts against `schemas/result.json` before returning paths.
+- Validates artifacts against `schemas/result-record.ts` before returning paths.
 
 ### 3.5 `reset(&mut self) -> Result<(), Self::Err>`
 - **Live Snapshot Restore:**
   - Closes the active TCP client stream.
-  - Invokes `scripts/reset.sh live` (or `clean-base-live` snapshot restore via osascript).
+  - Invokes `docs/env/vm-toolchain/reset.sh live` (or `clean-base-live` snapshot restore via osascript).
   - Measured reset duration: **8.3–8.6 seconds** (Windows live-snapshot restores RAM + disk state, maintaining logged-in desktop).
 - **Channel Recovery:**
   - Waits for guest resume.
@@ -119,7 +102,7 @@ Every action adheres to the mandatory read-back verification discipline (ADR-000
 - Sends `kill` op to terminate any launched applications.
 - Closes guest agent connection.
 - Releases `/tmp/myco-win11.vm.lock`.
-- If configured for dedicated session lifecycle, stops VM via `scripts/vm.sh stop`.
+- If configured for dedicated session lifecycle, stops VM via `docs/env/vm-toolchain/vm.sh stop`.
 
 ---
 
@@ -144,5 +127,5 @@ Every action adheres to the mandatory read-back verification discipline (ADR-000
 
 1. **Strict Seam Boundary (ADR-0012):** `UtmWindowsBackend` remains strictly within the lifecycle and session domain. It does not compute verdicts, execute TypeScript guarded programs, or evaluate UNO spreadsheets.
 2. **Locking Discipline:** Must acquire `/tmp/myco-win11.vm.lock` via `scripts/vm-lock.sh` prior to touching the guest channel.
-3. **Bounded Timeouts:** All socket calls enforce connect and read deadlines. Stalled UIA transactions are intercepted by `IUIAutomation2` transaction timeouts (`MYCO_UIA_CONNECT_TIMEOUT_MS`) rather than freezing the host runtime.
+3. **Bounded Timeouts:** All socket calls enforce connect and read deadlines. Stalled UIA transactions are intercepted by `IUIAutomation2` transaction timeouts (`MYCO_UIA_TRANSACTION_TIMEOUT_MS`) rather than freezing the host runtime.
 4. **No Code Touching UTM:** This document completes the design anticipation requirement without executing or altering the Windows VM environment.

@@ -10,18 +10,9 @@ How the engineering skills should consume this repo's domain documentation when 
 
 If any of these files don't exist, **proceed silently**. Don't flag their absence; don't suggest creating them upfront. The `/domain-modeling` skill (reached via `/grill-with-docs` and `/improve-codebase-architecture`) creates them lazily when terms or decisions actually get resolved.
 
-## File structure
+## Where they are today
 
-Single-context repo (this repo):
-
-```
-/
-├── GLOSSARY.md
-├── docs/adr/
-│   ├── 0001-<decision>.md
-│   └── 0002-<decision>.md
-└── src/
-```
+Single-context repo. Neither `GLOSSARY.md` nor `docs/adr/` exists yet. ADR-0001 to ADR-0010 are sections of `docs/architecture/m1.md`, and ADR-0011 to ADR-0016 are sections of `docs/architecture/runtime.md`.
 
 ## Use the glossary's vocabulary
 
