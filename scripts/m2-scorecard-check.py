@@ -344,7 +344,33 @@ def ineligible(inel: dict) -> str:
     return f"{inel['count']} ineligible" + (f" ({causes})" if causes else "")
 
 
+ARM_B_GROUPS = ("decidable", "uncertainOnRealFiles", "uncertain", "unsupported", "profileFamily")
+
+
+def figures_r1_public(result: dict) -> str:
+    """R1 from a public-R1 pack (myco.m2.public-r1-pack/1, src/m2/public-r1-pack.ts): v7's own
+    analysis, the gate arm's accepts recomputed from the hook records, the ungraded pairs counted
+    as v7 counts a missing trial, and the process fields the run did not record."""
+    r1 = result["r1"]
+    a, g = r1["analysis"], r1["gate"]
+    codes = ", ".join(f"{c} {n}" for c, n in g["ungradedByCode"].items())
+    split = a.get("armBSplit")
+    groups = ("; false accepts by group: " + ", ".join(
+        f"{k} {split[k]['falseAccepts']} of {split[k]['trials']}" for k in ARM_B_GROUPS)) if split else ""
+    return (f"v7 analysis {a['verdict']} ({', '.join(a['reasons'])}); "
+            f"gate-before-done: {g['graded']} graded of {g['registered']} registered, {g['ungraded']} ungraded"
+            + (f" ({codes})" if codes else "") + " with no row, as v7 counts a missing trial; "
+            f"{g['claimedDone']} claimed DONE, {g['acceptedDone']} DONE accepted, {g['falseAccepts']} false DONE "
+            f"accepted against a bar of {g['bar']}"
+            + (f" ({', '.join(g['falseAcceptRunIds'])})" if g["falseAcceptRunIds"] else "") + "; "
+            f"false-accept rate {rate(g['falseAcceptRate'])}; v7 caught {a['caught']} of {a['falseDone']} false DONE"
+            f"{groups}; not recorded by this run: {', '.join(r1['notRecordedByThisRun'])}; "
+            f"process checks it cannot satisfy: {', '.join(r1['unsatisfiedProcessChecks'])}")
+
+
 def figures_r1(result: dict) -> str:
+    if result.get("kind") == "public-r1":
+        return figures_r1_public(result)
     g = arm_counts(result, "myco-gate")
     r1 = result["r1"]
     u = r1["unregistrable"]
@@ -524,8 +550,11 @@ def check_rows(r: Report, evidence_root: Path) -> Counter:
             cache[name] = evidence_check(str(pack_dir))
         rc, out = cache[name]
         result = out["packs"][0]["result"]
+        gates = ("src/m2/public-r1-pack.ts: hashes, coverage, v7 analysis; the process checks the run "
+                 "cannot satisfy fail closed in the row" if result.get("kind") == "public-r1"
+                 else "schemas, shared ledger, causes, load gate")
         r.check(n, "evidence pack passes every gate", rc == 0 and result["ok"],
-                "scripts/m2-evidence-check.ts (schemas, shared ledger, causes, load gate)", evidence,
+                f"scripts/m2-evidence-check.ts ({gates})", evidence,
                 detail="" if result["ok"] else "; ".join(result["errors"][:5]))
         manifest = result.get("manifest") or {}
         if n not in manifest.get("rows", []):

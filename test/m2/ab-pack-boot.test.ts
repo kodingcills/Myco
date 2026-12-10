@@ -6,15 +6,16 @@
  * The runner's own packs (`src/pilot/ab.ts`) are covered in test/pilot/ab-boot-halt.test.ts.
  */
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { beforeAll, describe, expect, it } from "vitest";
 import { checkAbPack, readAbPack } from "../../src/m2/ab-pack.ts";
 import { type AbArmFiles, stage0Arms, writeAbPack } from "./ab-fixture.ts";
+import { scorecardSkeleton } from "./scorecard-skeleton.ts";
 
 const T = 120_000;
-const DOC = readFileSync("docs/m2-scorecard.md", "utf8");
+const DOC = scorecardSkeleton();
 const S0_FIG =
   "Stage 0 plumbing: 30 pairs; effect claim null (not claimed); experiment-only, never R1 evidence";
 
