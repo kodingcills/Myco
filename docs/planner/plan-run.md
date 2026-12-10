@@ -50,12 +50,34 @@ decidable is answered only by the gate's own `buildRegistry`. A spec it refuses 
 | `cross-app-steps` | each step's snapshot of the sheet and the report, the end state, and the sealed source notice | slice 4 |
 
 `osworld-instruction` is decided by the gate's live decision, version 3, which fails closed
-(#1256). The planner adds no rule of its own:
+(#1256). The gate's rules:
 
 - `stateFile` must be under `osworld/home/user/` (or be the captured LibreOffice profile) and
   must name a file the spec's reader reads.
-- A spec with checks on a document names its `seed` under `osworld/seed/home/user/`. The task
-  setup seals the seed in the run's evidence before the agent acts.
+- A spec with checks on a document may name its `seed` under `osworld/seed/home/user/`. The
+  task setup puts the seed in the run's evidence before the agent acts.
+
+The planner adds two fail-closed rules (`src/planner/seal.ts`, outer-loop ruling 2026-12-10).
+They only ever withhold `verified`, never grant it:
+
+- **A done-check that could name a seed must name one.** If the gate would accept the same
+  spec with a `seed` and would then read it, a spec without one is refused. `parsePlan`
+  refuses it (`DONE_CHECK_UNDECIDABLE`, exit 7), so `--plan`, `--recorded` and `--approvals`
+  all stop before anything is registered. `approvePlan` refuses a hand-built plan that skipped
+  parsing (`PLAN_INVALID`). `runPlan` and `planGate` answer such a step `uncertain` whatever the
+  gate says. Without a seed the gate skips its seed comparison and the deck audit's seed rules.
+- **Reference evidence belongs to the set-up, not the worker.** A reference file is one a
+  task registers under `osworld/seed/`. `myco plan run` builds the scripted agent with a write
+  guard from the approved registry. The agent may not write anything under `osworld/seed/`,
+  a file registered for another step, or a task's sealed fixture. Paths are compared without
+  letter case. A refused write throws before any byte of that step is written, and the run
+  ends `AGENT_FAILED` (exit 8). The command also records each reference file's sha256 once
+  the registry is built and before the agent acts (`sealReferences`). After every gate check,
+  `planGate` reads the file again. A changed file (`FIXTURE_MISMATCH`), or one it cannot read
+  (`FIXTURE_UNREADABLE`), makes the step `uncertain`. That covers routes the guard does not
+  see, such as a symlink, another process, or a caller that built the agent without the
+  guard. A `planGate` built without `references` answers `uncertain` for any step that reads
+  a reference file.
 - A check that names a colour class ("purple") instead of an exact value makes the gate answer
   `uncertain`, even when every check holds. So do the deck audit's `SHAPE_SET` and
   `ATTRIBUTE_DIFFERS` rules. The step is not verified, the run ends `STEP_UNCERTAIN` (exit 2),

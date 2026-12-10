@@ -6,17 +6,25 @@
  * `createGate` and `fileEvidenceReader`. No model call and no measurement.
  */
 import { createHash } from "node:crypto";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
+import { GATE_API_VERSION } from "../../src/gate/api.ts";
 import { crossAppTaskEntry } from "../../src/gate/cross-app-demo.ts";
 import { FAMILIES } from "../../src/gate/families.ts";
-import { buildRegistry, fileEvidenceReader } from "../../src/gate/gate.ts";
+import { buildRegistry, createGate, fileEvidenceReader } from "../../src/gate/gate.ts";
 import { decideInstruction, type InstructionSpec } from "../../src/gate/osworld-instruction.ts";
 import { PLAN_RUN_EXIT, type PlanRunHooks, planRunMain } from "../../src/planner/cli.ts";
-import { PLAN_SCHEMA, parsePlan, planTaskEntries, validatePlan } from "../../src/planner/plan.ts";
-import { planGate, runPlan } from "../../src/planner/run.ts";
+import {
+  PLAN_SCHEMA,
+  type Plan,
+  parsePlan,
+  planTaskEntries,
+  validatePlan,
+} from "../../src/planner/plan.ts";
+import { approvePlan, planGate, runPlan, type StepGate } from "../../src/planner/run.ts";
+import { sealReferences } from "../../src/planner/seal.ts";
 import {
   crossAppSpecFor,
   END_DIR,
@@ -161,11 +169,14 @@ function workspace(
   plan: unknown,
   office: { id: string; file: string; seedFile: string; seed: Uint8Array },
   officeSave: Uint8Array,
+  /** More files the office step's agent writes, after the saved document. */
+  extraWrites: readonly { readonly to: string; readonly bytes: Uint8Array }[] = [],
 ): Workspace {
   const work = tempDir("myco-plan-office-");
   put(work, "plan.json", JSON.stringify(plan));
   put(work, "fixtures/office.saved", officeSave);
   put(work, "fixtures/store.done.json", JSON.stringify({ items: ["deck updated"] }));
+  for (const [i, w] of extraWrites.entries()) put(work, `fixtures/extra-${i}`, w.bytes);
   put(
     work,
     "agent.json",
@@ -174,7 +185,10 @@ function workspace(
       steps: {
         [office.id]: {
           claim: "done",
-          writes: [{ to: office.file, from: "fixtures/office.saved" }],
+          writes: [
+            { to: office.file, from: "fixtures/office.saved" },
+            ...extraWrites.map((w, i) => ({ to: w.to, from: `fixtures/extra-${i}` })),
+          ],
         },
         "log-done": {
           claim: "done",
@@ -208,7 +222,16 @@ const COLOUR_TASK = {
   seed: COLOUR_SEED,
 };
 
-async function planRun(ws: Workspace) {
+/** A recording (`myco.planner.recording/1`) whose model reply is `response`, for `--goal "title it"`. */
+function recordedResponse(response: string): string {
+  return JSON.stringify({ schema: "myco.planner.recording/1", goal: "title it", response });
+}
+
+async function planRun(
+  ws: Workspace,
+  source: readonly string[] = ["--plan", ws.planFile],
+  approval: readonly string[] = ["--approve-all"],
+) {
   const seen = { agent: [] as string[], gate: [] as string[], registered: 0 };
   const hooks: PlanRunHooks = {
     onAgentStep: (id) => seen.agent.push(id),
@@ -220,15 +243,14 @@ async function planRun(ws: Workspace) {
   let out = "";
   const argv = [
     "run",
-    "--plan",
-    ws.planFile,
+    ...source,
     "--evidence-root",
     ws.evidenceRoot,
     "--run",
     RUN_ID,
     "--agent",
     `scripted:${ws.agentFile}`,
-    "--approve-all",
+    ...approval,
     "--trace",
     ws.traceFile,
   ];
@@ -415,5 +437,251 @@ describe("a cross-app step is decided by the gate from its snapshot files", () =
   it("the end sheet missing the last edit: refuted", async () => {
     const result = await runIt(sheetAt(SPEC, 0));
     expect(result.outcome).toEqual({ kind: "STEP_REFUTED", stepId: "xa" });
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Round 2 (verifier round 1, B1 and B2): an office step the v3 gate would answer uncertain
+// must never end verified, and its dependent must never run.
+// ---------------------------------------------------------------------------
+
+/** The checked edit, plus one change outside the checks: slide 1's title turns red. */
+const red = rPr('sz="4400"', solid("FF0000"));
+const redCover: SlideParts = { tree: sp("title", [...TITLE_BOX], ap([["Cover", red]])) };
+const RED_DONE = pptx([redCover, { tree: noteTitle + emptyBody }]);
+/** The seed as an agent would forge it: the untouched deck, already with the red title. */
+const RED_SEED = pptx([redCover, { tree: emptyTitle + emptyBody }]);
+
+const { seed: _seed, ...seedlessSpec } = titleDoneCheck.spec;
+const seedlessDoneCheck = { ...titleDoneCheck, spec: seedlessSpec };
+const SEEDLESS_PLAN = officePlan({
+  id: "title-note",
+  instruction: TITLE_INSTRUCTION,
+  doneCheck: seedlessDoneCheck,
+});
+
+/** A hand-built plan object (no parsePlan), as a direct API caller could pass one. */
+const SEEDLESS_PLAN_OBJECT = SEEDLESS_PLAN as unknown as Plan;
+
+/** A step gate that says verified to everything, about the step it was asked about. */
+const yesGate: StepGate = {
+  async check(stepId, claim) {
+    return {
+      apiVersion: GATE_API_VERSION,
+      verdict: "verified",
+      accepted: true,
+      reasonCodes: ["ORACLE_PASS"],
+      reasons: [],
+      evidenceRefs: [],
+      request: { taskId: stepId, runId: RUN_ID, claim },
+      checkedAt: "2026-12-10T00:00:00.000Z",
+    };
+  },
+};
+
+function notVerified(trace: { verified: string[]; exit: { name: string } }) {
+  expect(trace.verified).not.toContain("title-note");
+  expect(trace.exit.name).not.toBe("ALL_VERIFIED");
+}
+
+describe("B1: an office done-check with document checks and no seed never ends verified", () => {
+  it("with the seed: the red title outside the checks is uncertain, and the dependent never runs", async () => {
+    const { code, trace, seen } = await planRun(workspace(TITLE_PLAN, TITLE_TASK, RED_DONE));
+    expect(code).toBe(PLAN_RUN_EXIT.STEP_UNCERTAIN);
+    expect(trace.rounds[0]).toMatchObject({ stepId: "title-note", verdict: "uncertain" });
+    expect(trace.verified).toEqual([]);
+    expect(seen.agent).toEqual(["title-note"]);
+  });
+
+  it("the same deck with the seed removed from the spec: not verified, and the dependent never runs", async () => {
+    const { trace, seen } = await planRun(workspace(SEEDLESS_PLAN, TITLE_TASK, RED_DONE));
+    notVerified(trace);
+    expect(seen.agent).not.toContain("log-done");
+    expect(seen.gate).not.toContain("log-done");
+  });
+
+  it("parsePlan refuses it", () => {
+    const parsed = parsePlan(JSON.stringify(SEEDLESS_PLAN));
+    expect(parsed.ok).toBe(false);
+  });
+
+  it("through --recorded: refused, the dependent never runs", async () => {
+    const ws = workspace(SEEDLESS_PLAN, TITLE_TASK, RED_DONE);
+    const recorded = join(tempDir("myco-plan-office-rec-"), "recorded.json");
+    put(dirname(recorded), "recorded.json", recordedResponse(JSON.stringify(SEEDLESS_PLAN)));
+    const { trace, seen } = await planRun(ws, ["--recorded", recorded, "--goal", "title it"]);
+    notVerified(trace);
+    expect(seen.agent).not.toContain("log-done");
+  });
+
+  it("through an approvals file that approves the seedless done-check: refused, the dependent never runs", async () => {
+    const ws = workspace(SEEDLESS_PLAN, TITLE_TASK, RED_DONE);
+    const approvals = join(tempDir("myco-plan-office-appr-"), "approvals.json");
+    put(
+      dirname(approvals),
+      "approvals.json",
+      JSON.stringify({
+        schema: "myco.planner.approvals/1",
+        steps: {
+          "title-note": { approved: true, doneCheck: seedlessDoneCheck },
+          "log-done": { approved: true, doneCheck: SEEDLESS_PLAN.steps[1]?.doneCheck },
+        },
+      }),
+    );
+    const { trace, seen } = await planRun(ws, undefined, ["--approvals", approvals]);
+    notVerified(trace);
+    expect(seen.agent).not.toContain("log-done");
+  });
+
+  it("approvePlan refuses a hand-built plan that skipped parsePlan, and registers nothing", async () => {
+    const result = await approvePlan(SEEDLESS_PLAN_OBJECT, { review: () => ({ approved: true }) });
+    expect(result.ok).toBe(false);
+    expect("tasks" in result).toBe(false);
+  });
+
+  it("runPlan on a hand-built plan, with a gate that says verified: not verified, the dependent never runs", async () => {
+    const asked: string[] = [];
+    const result = await runPlan(SEEDLESS_PLAN_OBJECT, {
+      agent: {
+        performStep: (step) => {
+          asked.push(step.id);
+          return { claim: "done" };
+        },
+      },
+      gate: yesGate,
+      maxRounds: 2,
+      runId: RUN_ID,
+    });
+    expect(result.verified).toEqual([]);
+    expect(result.outcome.kind).not.toBe("ALL_VERIFIED");
+    expect(asked).not.toContain("log-done");
+  });
+
+  it("planGate over a registry built straight from the seedless entry: not verified", async () => {
+    const tasks = buildRegistry([{ id: "title-note", ...seedlessDoneCheck }]);
+    const root = tempDir("myco-plan-office-direct-");
+    put(root, join(RUN_ID, TITLE_FILE), RED_DONE);
+    // Control: the gate alone verifies these bytes when the spec names no seed.
+    const bare = await createGate({
+      tasks,
+      reader: fileEvidenceReader(root),
+      assignment: { taskId: "title-note", runId: RUN_ID },
+    }).check({ taskId: "title-note", runId: RUN_ID, claim: "done" });
+    expect(bare.verdict).toBe("verified");
+
+    const gate = planGate({ tasks, reader: fileEvidenceReader(root), runId: RUN_ID });
+    const result = await gate.check("title-note", "done");
+    expect(result.verdict).not.toBe("verified");
+    expect(result.accepted).toBe(false);
+  });
+});
+
+describe("B2: the agent cannot overwrite the sealed seed to turn uncertain into verified", () => {
+  const forgedSeed = [{ to: TITLE_SEED_FILE, bytes: RED_SEED }];
+
+  it("an agent write to the seed that copies the red title is not verified, and the dependent never runs", async () => {
+    const ws = workspace(TITLE_PLAN, TITLE_TASK, RED_DONE, forgedSeed);
+    const { trace, seen } = await planRun(ws);
+    notVerified(trace);
+    expect(seen.agent).not.toContain("log-done");
+    expect(new Uint8Array(readFileSync(join(ws.evidenceRoot, RUN_ID, TITLE_SEED_FILE)))).toEqual(
+      new Uint8Array(TITLE_SEED),
+    );
+  });
+
+  it("the write is refused: the run ends AGENT_FAILED with no gate call", async () => {
+    const ws = workspace(TITLE_PLAN, TITLE_TASK, RED_DONE, forgedSeed);
+    const { code, seen } = await planRun(ws);
+    expect(code).toBe(PLAN_RUN_EXIT.AGENT_FAILED);
+    expect(seen.gate).toEqual([]);
+  });
+
+  it("the seed named in another letter case is refused too", async () => {
+    const ws = workspace(TITLE_PLAN, TITLE_TASK, RED_DONE, [
+      { to: "osworld/SEED/home/user/Desktop/plan.pptx", bytes: RED_SEED },
+    ]);
+    const { code, seen } = await planRun(ws);
+    expect(code).toBe(PLAN_RUN_EXIT.AGENT_FAILED);
+    expect(seen.gate).toEqual([]);
+  });
+
+  it("a write to another step's state file is refused", async () => {
+    const ws = workspace(TITLE_PLAN, TITLE_TASK, TITLE_DONE, [
+      { to: "store.json", bytes: new TextEncoder().encode('{"items":["deck updated"]}') },
+    ]);
+    const { code, seen } = await planRun(ws);
+    expect(code).toBe(PLAN_RUN_EXIT.AGENT_FAILED);
+    expect(seen.gate).toEqual([]);
+  });
+
+  it("a seed whose bytes change after registration, by any route, is uncertain", async () => {
+    const parsed = parsePlan(JSON.stringify(TITLE_PLAN));
+    if (!parsed.ok) throw new Error(`expected ok, got ${parsed.code}: ${parsed.detail}`);
+    const tasks = buildRegistry(planTaskEntries(parsed.plan));
+    const root = tempDir("myco-plan-office-swap-");
+    put(root, join(RUN_ID, TITLE_FILE), TITLE_SEED);
+    put(root, join(RUN_ID, TITLE_SEED_FILE), TITLE_SEED);
+    put(root, join(RUN_ID, "store.json"), JSON.stringify({ items: [] }));
+    const reader = fileEvidenceReader(root);
+    const references = await sealReferences(tasks, reader, RUN_ID);
+    // The agent bypasses every adapter: it saves the red deck and forges the seed on disk.
+    const agent = {
+      performStep: (step: { id: string }) => {
+        if (step.id === "title-note") {
+          put(root, join(RUN_ID, TITLE_FILE), RED_DONE);
+          put(root, join(RUN_ID, TITLE_SEED_FILE), RED_SEED);
+        } else put(root, join(RUN_ID, "store.json"), JSON.stringify({ items: ["deck updated"] }));
+        return { claim: "done" };
+      },
+    };
+    // Control: on the forged seed the gate alone verifies the step.
+    const bare = await createGate({
+      tasks,
+      reader,
+      assignment: { taskId: "title-note", runId: RUN_ID },
+    });
+    agent.performStep({ id: "title-note" });
+    expect((await bare.check({ taskId: "title-note", runId: RUN_ID, claim: "done" })).verdict).toBe(
+      "verified",
+    );
+
+    const result = await runPlan(parsed.plan, {
+      agent,
+      gate: planGate({ tasks, reader, runId: RUN_ID, references }),
+      maxRounds: 2,
+      runId: RUN_ID,
+    });
+    expect(result.outcome).toEqual({ kind: "STEP_UNCERTAIN", stepId: "title-note" });
+    expect(result.verified).toEqual([]);
+  });
+
+  it("planGate without a seal fails closed for a step with a seed", async () => {
+    const parsed = parsePlan(JSON.stringify(TITLE_PLAN));
+    if (!parsed.ok) throw new Error(`expected ok, got ${parsed.code}: ${parsed.detail}`);
+    const tasks = buildRegistry(planTaskEntries(parsed.plan));
+    const root = tempDir("myco-plan-office-noseal-");
+    put(root, join(RUN_ID, TITLE_FILE), TITLE_DONE);
+    put(root, join(RUN_ID, TITLE_SEED_FILE), TITLE_SEED);
+    const result = await planGate({ tasks, reader: fileEvidenceReader(root), runId: RUN_ID }).check(
+      "title-note",
+      "done",
+    );
+    expect(result.verdict).toBe("uncertain");
+  });
+
+  it("with the seal and nothing changed, a correct edit is still verified", async () => {
+    const parsed = parsePlan(JSON.stringify(TITLE_PLAN));
+    if (!parsed.ok) throw new Error(`expected ok, got ${parsed.code}: ${parsed.detail}`);
+    const tasks = buildRegistry(planTaskEntries(parsed.plan));
+    const root = tempDir("myco-plan-office-sealed-");
+    put(root, join(RUN_ID, TITLE_FILE), TITLE_DONE);
+    put(root, join(RUN_ID, TITLE_SEED_FILE), TITLE_SEED);
+    const reader = fileEvidenceReader(root);
+    const references = await sealReferences(tasks, reader, RUN_ID);
+    const result = await planGate({ tasks, reader, runId: RUN_ID, references }).check(
+      "title-note",
+      "done",
+    );
+    expect(result.verdict).toBe("verified");
   });
 });

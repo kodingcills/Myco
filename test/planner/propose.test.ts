@@ -216,6 +216,7 @@ describe("no live model call anywhere", () => {
       "src/planner/prompt.ts",
       "src/planner/propose.ts",
       "src/planner/run.ts",
+      "src/planner/seal.ts",
     ]);
     const network =
       /\bfetch\s*\(|node:https?\b|node:net\b|node:tls\b|["']https?["']|undici|WebSocket|@anthropic-ai|anthropic|openai|child_process/;

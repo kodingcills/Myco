@@ -26,7 +26,7 @@
 import { existsSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { isSafeId } from "../gate/api.ts";
 import { fileEvidenceReader, type TaskRegistry } from "../gate/gate.ts";
-import { AgentScriptRefused, type RecordingAgent, scriptedAgentFromFile } from "./agents.ts";
+import { type AgentScript, AgentScriptRefused, loadAgentScript, scriptedAgent } from "./agents.ts";
 import { type DoneCheck, duplicateKeyIn, type Plan, parsePlan, validatePlan } from "./plan.ts";
 import {
   ProposalRefused,
@@ -45,6 +45,7 @@ import {
   type StepAgent,
   type StepGate,
 } from "./run.ts";
+import { agentWriteProblem, sealReferences } from "./seal.ts";
 
 /** One exit code per outcome; each is distinct. Documented in docs/planner/plan-run.md. */
 export const PLAN_RUN_EXIT = {
@@ -129,7 +130,8 @@ interface Invocation {
   readonly source: Source;
   readonly evidenceRoot: string;
   readonly runId: string;
-  readonly agent: RecordingAgent;
+  /** The scripted agent's steps; the agent is built once the registry exists (its write guard). */
+  readonly agentScript: AgentScript;
   readonly approval: ApprovalMode;
   readonly traceFile: string;
   readonly maxRounds: number | undefined;
@@ -260,9 +262,9 @@ function parseArgs(argv: readonly string[]): Invocation {
   const colon = agentSpec.indexOf(":");
   if (colon < 0 || agentSpec.slice(0, colon) !== "scripted")
     throw new Usage("--agent must be scripted:<file>; it is the only adapter");
-  let agent: RecordingAgent;
+  let agentScript: AgentScript;
   try {
-    agent = scriptedAgentFromFile(agentSpec.slice(colon + 1), evidenceRoot, runId);
+    agentScript = loadAgentScript(agentSpec.slice(colon + 1));
   } catch (error) {
     if (error instanceof AgentScriptRefused) throw new Usage(error.message);
     throw error;
@@ -289,7 +291,7 @@ function parseArgs(argv: readonly string[]): Invocation {
     source = { kind: "recorded-proposer", proposer, goal: goal as string };
   }
 
-  return { source, evidenceRoot, runId, agent, approval, traceFile, maxRounds };
+  return { source, evidenceRoot, runId, agentScript, approval, traceFile, maxRounds };
 }
 
 // ---------------------------------------------------------------------------
@@ -463,12 +465,18 @@ export async function planRunMain(
       detail: approval.detail,
     });
 
-  // Stage 4: the run, against the real gate over the evidence root.
+  // Stage 4: the run, against the real gate over the evidence root. The reference files are
+  // sealed before the agent acts, and the agent may not write them or another step's files.
   const tasks: TaskRegistry = approval.tasks;
   hooks.onRegister?.([...tasks.keys()].sort());
-  const gate = planGate({ tasks, reader: fileEvidenceReader(inv.evidenceRoot), runId: inv.runId });
+  const reader = fileEvidenceReader(inv.evidenceRoot);
+  const references = await sealReferences(tasks, reader, inv.runId);
+  const agent = scriptedAgent(inv.agentScript, inv.evidenceRoot, inv.runId, {
+    guard: (stepId, to) => agentWriteProblem(tasks, stepId, to),
+  });
+  const gate = planGate({ tasks, reader, runId: inv.runId, references });
   const run = await runPlan(approval.plan, {
-    agent: observedAgent(inv.agent, hooks),
+    agent: observedAgent(agent, hooks),
     gate: observedGate(gate, hooks),
     maxRounds: inv.maxRounds ?? approval.plan.steps.length,
     runId: inv.runId,

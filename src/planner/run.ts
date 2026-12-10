@@ -27,7 +27,7 @@
  * model-proposed plan reach the gate's registry only through `approvePlan`, after an injected
  * operator approver has accepted every one of them.
  */
-import type { GateResult, GateVerdict } from "../gate/api.ts";
+import type { GateResult, GateVerdict, ReasonCode } from "../gate/api.ts";
 import {
   buildRegistry,
   createGate,
@@ -44,6 +44,7 @@ import {
   validatePlan,
   verifiedSteps,
 } from "./plan.ts";
+import { missingSeedProblem, type ReferenceSeal, referenceProblem } from "./seal.ts";
 
 // ---------------------------------------------------------------------------
 // Seams
@@ -143,6 +144,9 @@ export const GATE_RESULT_WRONG_STEP = "GATE_RESULT_WRONG_STEP";
 /** The code recorded when `RunDeps.runId` is set and the result is about some other run. */
 export const GATE_RESULT_WRONG_RUN = "GATE_RESULT_WRONG_RUN";
 
+/** The code recorded when a step's done-check omits the sealed seed it must name (`seal.ts`). */
+export const DONE_CHECK_UNSEALED = "DONE_CHECK_UNSEALED";
+
 // ---------------------------------------------------------------------------
 // runPlan
 // ---------------------------------------------------------------------------
@@ -218,7 +222,13 @@ export async function runPlan(plan: Plan, deps: RunDeps): Promise<RunResult> {
       return finish({ kind: "AGENT_FAILED", stepId: step.id });
     }
     const claim = typeof report?.claim === "string" ? report.claim : "";
-    const result = await decide(deps.gate, step.id, claim, deps.runId);
+    const decided = await decide(deps.gate, step.id, claim, deps.runId);
+    // A hand-built plan can skip parsePlan: a done-check that omits its sealed seed never
+    // unlocks, whatever the gate adapter says (`seal.ts`).
+    const result: Decision =
+      missingSeedProblem(step.doneCheck.family, step.doneCheck.spec) === undefined
+        ? decided
+        : { verdict: "uncertain", accepted: false, reasonCodes: [DONE_CHECK_UNSEALED] };
     results.set(step.id, result);
     const unlocked = verifiedSteps(results).has(step.id);
     if (unlocked) order.push(step.id);
@@ -251,22 +261,48 @@ export interface PlanGateConfig {
   /** The run whose persisted state every step's done-check reads. */
   readonly runId: string;
   readonly onDecision?: GateConfig["onDecision"];
+  /**
+   * The reference files' digests, from `sealReferences` right after registration and before
+   * the worker acts. Without it, a step that reads a reference file is `uncertain`.
+   */
+  readonly references?: ReferenceSeal;
+}
+
+/** A result that unlocked turned into `uncertain`; a result that did not is passed on. */
+function withheld(result: GateResult, code: ReasonCode, reason: string): GateResult {
+  if (result.verdict !== "verified" && result.accepted !== true) return result;
+  return {
+    ...result,
+    verdict: "uncertain",
+    accepted: false,
+    reasonCodes: [code],
+    reasons: [reason],
+  };
 }
 
 /**
  * A `StepGate` over the real gate: one `createGate` per check, assigned to that step's task
  * and the plan's run, so a step can never be decided against another step's done-check.
+ * Then the planner's fail-closed rules (`seal.ts`): a done-check that omits its sealed seed,
+ * or whose reference files changed since `references` was sealed, is never `verified`.
  */
 export function planGate(config: PlanGateConfig): StepGate {
   return {
-    check(stepId, claim) {
+    async check(stepId, claim) {
       const gate = createGate({
         tasks: config.tasks,
         reader: config.reader,
         assignment: { taskId: stepId, runId: config.runId },
         ...(config.onDecision === undefined ? {} : { onDecision: config.onDecision }),
       });
-      return gate.check({ taskId: stepId, runId: config.runId, claim });
+      const result = await gate.check({ taskId: stepId, runId: config.runId, claim });
+      const task = config.tasks.get(stepId);
+      if (task === undefined) return result;
+      const unsealed = missingSeedProblem(task.family.id, task.spec);
+      if (unsealed !== undefined) return withheld(result, "FIXTURE_UNREADABLE", unsealed);
+      const changed = await referenceProblem(task, config.references, config.reader, config.runId);
+      if (changed !== undefined) return withheld(result, changed.code, changed.detail);
+      return result;
     },
   };
 }
@@ -329,6 +365,16 @@ export async function approvePlan(
   const valid = validatePlan(reviewed);
   if (!valid.ok)
     return { ok: false, code: "PLAN_INVALID", detail: `${valid.code}: ${valid.detail}` };
+  // A hand-built plan can skip parsePlan: refuse a done-check that omits its sealed seed.
+  for (const step of reviewed.steps) {
+    const unsealed = missingSeedProblem(step.doneCheck?.family, step.doneCheck?.spec);
+    if (unsealed !== undefined)
+      return {
+        ok: false,
+        code: "PLAN_INVALID",
+        detail: `step ${JSON.stringify(step.id)}: ${unsealed}`,
+      };
+  }
   const byId = new Map(reviewed.steps.map((step) => [step.id, step]));
   for (const id of valid.order) {
     const step = byId.get(id);

@@ -115,11 +115,24 @@ export interface RecordingAgent extends StepAgent {
   readonly calls: readonly string[];
 }
 
+/** A parsed agent script: per step id, what to write and what to claim. */
+export type AgentScript = ReadonlyMap<string, ScriptedStep>;
+
+export interface ScriptedAgentOptions {
+  /**
+   * Why the worker performing `stepId` may not write `to`, or undefined. Every write of a step
+   * is checked before any of them is made; one refusal makes the step throw with nothing
+   * written. `myco plan run` builds it from the approved registry (`agentWriteProblem`).
+   */
+  readonly guard?: (stepId: string, to: string) => string | undefined;
+}
+
 /** A `StepAgent` that performs a parsed script against `<evidenceRoot>/<runId>/`. */
 export function scriptedAgent(
-  steps: ReadonlyMap<string, ScriptedStep>,
+  steps: AgentScript,
   evidenceRoot: string,
   runId: string,
+  options: ScriptedAgentOptions = {},
 ): RecordingAgent {
   if (!isSafeId(runId)) throw new AgentScriptRefused("the run id is not a safe id");
   const calls: string[] = [];
@@ -129,6 +142,10 @@ export function scriptedAgent(
       calls.push(step.id);
       const entry = steps.get(step.id);
       if (entry === undefined) throw new AgentScriptRefused("the agent script has no such step");
+      for (const write of entry.writes) {
+        const problem = options.guard?.(step.id, write.to);
+        if (problem !== undefined) throw new AgentScriptRefused(problem);
+      }
       for (const write of entry.writes) {
         const target = join(evidenceRoot, runId, ...write.to.split("/"));
         mkdirSync(dirname(target), { recursive: true });
@@ -140,11 +157,7 @@ export function scriptedAgent(
 }
 
 /** Load a script file; fixture paths resolve against the script file's directory. */
-export function scriptedAgentFromFile(
-  scriptFile: string,
-  evidenceRoot: string,
-  runId: string,
-): RecordingAgent {
+export function loadAgentScript(scriptFile: string): AgentScript {
   let text: string;
   try {
     text = readFileSync(scriptFile, "utf8");
@@ -152,6 +165,15 @@ export function scriptedAgentFromFile(
     throw new AgentScriptRefused("the agent script could not be read");
   }
   const base = dirname(scriptFile);
-  const steps = parseAgentScript(text, (from) => readFileSync(join(base, ...from.split("/"))));
-  return scriptedAgent(steps, evidenceRoot, runId);
+  return parseAgentScript(text, (from) => readFileSync(join(base, ...from.split("/"))));
+}
+
+/** `loadAgentScript`, then `scriptedAgent`. */
+export function scriptedAgentFromFile(
+  scriptFile: string,
+  evidenceRoot: string,
+  runId: string,
+  options: ScriptedAgentOptions = {},
+): RecordingAgent {
+  return scriptedAgent(loadAgentScript(scriptFile), evidenceRoot, runId, options);
 }

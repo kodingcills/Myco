@@ -23,6 +23,7 @@ import type { GateResult } from "../gate/api.ts";
 import { isSafeId } from "../gate/api.ts";
 import { FAMILIES, type OracleFamily } from "../gate/families.ts";
 import { buildRegistry, type TaskEntry } from "../gate/gate.ts";
+import { missingSeedProblem } from "./seal.ts";
 
 /** The schema id a plan must carry, exactly. */
 export const PLAN_SCHEMA = "myco.planner.plan/1";
@@ -253,6 +254,9 @@ function parseDoneCheck(raw: unknown, stepId: string, at: string): DoneCheck {
     const message = error instanceof Error ? error.message : String(error);
     throw new Refused("DONE_CHECK_UNDECIDABLE", at, message);
   }
+  // The one planner-side rule (outer-loop ruling, slice 4 round 2): see `seal.ts`.
+  const unsealed = missingSeedProblem(family, spec);
+  if (unsealed !== undefined) throw new Refused("DONE_CHECK_UNDECIDABLE", `${at}.spec`, unsealed);
   return { family, stateFile, spec: structuredClone(spec) };
 }
 
