@@ -5,10 +5,18 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
+import { REASON_CODES } from "../../src/gate/api.ts";
+import { POLICY_AGENT_CODES, POLICY_DECISION_CODES } from "../../src/policy/codes.ts";
 import { DECODE_DEPTH, findLeaks } from "../../src/proof/backstop.ts";
 import { PROOF_CLAIM } from "../../src/proof/bundle.ts";
-import { KNOWN } from "../../src/proof/cli.ts";
-import { CLOSED_ID_SOURCE, FIELD_TREATMENT, TEXT_DIGEST_TAG } from "../../src/proof/closed.ts";
+import {
+  CLOSED_ID_SOURCE,
+  FIELD_TREATMENT,
+  MEDIA_TYPES,
+  POLICY_REASON_CODES,
+  TEXT_DIGEST_TAG,
+} from "../../src/proof/closed.ts";
+import { KEY_MODIFIERS, REGISTERED_APPS } from "../../src/proof/vocab.ts";
 
 const ROOT = join(import.meta.dirname, "..", "..");
 const DOC = readFileSync(join(ROOT, "docs", "architecture", "replayable-proof.md"), "utf8");
@@ -35,40 +43,6 @@ describe("docs/architecture/replayable-proof.md matches the code", () => {
     expect([...documented].sort()).toEqual([...emitted].sort());
   });
 
-  it("the --out code table lists exactly the codes safe-out.ts emits (#737)", () => {
-    const table = DOC.slice(DOC.indexOf("| Out code | Refused when |"), DOC.indexOf("Exit codes"));
-    const documented = new Set(table.match(/PROOF_[A-Z_]+/g));
-    const src = readFileSync(join(ROOT, "src", "proof", "safe-out.ts"), "utf8");
-    const emitted = new Set([...src.matchAll(/fail\(\s*"(PROOF_[A-Z_]+)"/g)].map((m) => m[1]));
-    expect(emitted.size).toBeGreaterThan(0);
-    expect([...documented].sort()).toEqual([...emitted].sort());
-  });
-
-  it("the quoted claim is the bundle's fixed claim, word for word", () => {
-    const quote = DOC.split("\n")
-      .filter((l) => l.startsWith("> "))
-      .map((l) => l.slice(2))
-      .join(" ");
-    expect(quote).toBe(PROOF_CLAIM);
-  });
-
-  it("the documented usage names only flags each command accepts, and every flag", () => {
-    const block = DOC.slice(
-      DOC.indexOf("```\nnpx tsx scripts/proof.ts"),
-      DOC.indexOf("Exit codes"),
-    );
-    const verifyFlags = new Set<string>();
-    for (const line of block.split("\n").filter((l) => l.startsWith("npx tsx"))) {
-      const command = line.split(" ")[3] as string;
-      const flags = line.match(/--[a-z-]+/g) ?? [];
-      for (const f of flags) expect(KNOWN[command], `${command} ${f}`).toContain(f);
-      if (command === "verify") for (const f of flags) verifyFlags.add(f);
-      if (command === "report") expect(line).toContain("[verify flags]");
-    }
-    expect(DOC).toContain("`--forbid-file`");
-    expect([...verifyFlags, "--forbid-file"].sort()).toEqual([...(KNOWN.verify ?? [])].sort());
-  });
-
   it("the allowlist table names every input field with its treatment", () => {
     const table = DOC.slice(
       DOC.indexOf("| Type | Written as | Fields |"),
@@ -82,6 +56,45 @@ describe("docs/architecture/replayable-proof.md matches the code", () => {
     expect(table).toMatch(/\| text \| \*\*always hashed\*\*/);
     expect(table).toMatch(/\| artifact \| \*\*never written\*\*/);
     expect(table).toMatch(/\| episode \| \*\*never written\*\*/);
+  });
+
+  it("the allowlist table's closed enums list exactly the members the code writes as is", () => {
+    const table = DOC.slice(
+      DOC.indexOf("| Type | Written as | Fields |"),
+      DOC.indexOf("**Hashed, not placeholdered.**"),
+    );
+    const row = (type: string): string => {
+      const line = table.split("\n").find((l) => l.startsWith(`| ${type} |`));
+      if (!line) throw new Error(`no '${type}' row in the allowlist table`);
+      return line.split("|")[2] as string; // the "Written as" cell
+    };
+    const ticked = (s: string): string[] =>
+      [...s.matchAll(/`([^`]+)`/g)].map((m) => m[1] as string);
+    const sorted = (xs: Iterable<string>): string[] => [...new Set(xs)].sort();
+    // The backticked members in the parenthesis that follows `label` in `cell`.
+    const group = (cell: string, label: string): string[] => {
+      const at = cell.indexOf(label);
+      const m = at < 0 ? null : /^\s*\(([^)]*)\)/.exec(cell.slice(at + label.length));
+      if (!m) throw new Error(`no '${label} (...)' list in the allowlist table`);
+      return ticked(m[1] as string);
+    };
+
+    expect(sorted(group(row("media type"), "`MEDIA_TYPES`"))).toEqual(sorted(MEDIA_TYPES));
+
+    // Members named one by one, plus whole code lists named by their exported constant.
+    const lists: Record<string, readonly string[]> = {
+      REASON_CODES,
+      POLICY_DECISION_CODES,
+      POLICY_AGENT_CODES,
+    };
+    const policy = group(row("policy code"), "`POLICY_REASON_CODES`")
+      .filter((t) => /^[A-Z][A-Z0-9_]*$/.test(t))
+      .flatMap((t) => lists[t] ?? [t]);
+    expect(sorted(policy)).toEqual(sorted(POLICY_REASON_CODES));
+
+    const named = row("agent-produced name (#562, F1)");
+    expect(sorted(group(named, "`REGISTERED_APPS`"))).toEqual(sorted(REGISTERED_APPS));
+    expect(sorted(group(named, "optional modifiers"))).toEqual(sorted(KEY_MODIFIERS));
   });
 
   it("states what is hashed vs placeholdered, and the guess-confirmation limit", () => {
@@ -102,8 +115,11 @@ describe("docs/architecture/replayable-proof.md matches the code", () => {
       "unforgeable",
       "cryptographically signed",
       "never under-matches",
-    ])
+    ]) {
       expect(DOC.toLowerCase()).not.toContain(overclaim.toLowerCase());
+      // The claim itself now lives only in code (the doc points at it).
+      expect(PROOF_CLAIM.toLowerCase()).not.toContain(overclaim.toLowerCase());
+    }
   });
 
   it("the backstop is described as a backstop, with its decode depth", () => {

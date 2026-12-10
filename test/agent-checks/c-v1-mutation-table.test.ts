@@ -14,7 +14,7 @@ import {
   MUTANTS,
   PROVENANCE_DESCRIBE,
 } from "../../src/agent-checks/c-v1/mutation-table.ts";
-import { frozenCases, SHARDS, shardOf } from "./pc-v1-run.ts";
+import { frozenCases, SHARDS, shardOf } from "./pc-v2-run.ts";
 
 const ROOT = resolve(import.meta.dirname, "..", "..");
 const read = (rel: string) => readFileSync(join(ROOT, rel), "utf8");
@@ -35,17 +35,23 @@ describe("c-v1 mutation table", () => {
     expect([...new Set(MUTANTS.map((m) => m.guard))].sort()).toEqual([...CV1_GUARDS].sort());
   });
 
-  it("names, for each planted-check guard, a frozen pc-v1 case in the shard that runs it", () => {
+  it("names, for each planted-check guard, a frozen pc-v2 case in the shard that runs it", () => {
     const cases = frozenCases();
-    for (const m of MUTANTS.filter((x) => x.killedBy.file.includes("pc-v1-shard-"))) {
-      const match = /^pc-v1 conformance, shard (\d) of (\d) > pc-v1 (.+)$/.exec(m.killedBy.name);
+    const planted = MUTANTS.filter((x) => x.killedBy.file.includes("pc-v2-shard-"));
+    // No mutant may still name a pc-v1 shard: c-v1 pins pc-v2, and pc-v1 is no longer run.
+    expect(MUTANTS.filter((x) => /pc-v1/.test(`${x.killedBy.file} ${x.killedBy.name}`))).toEqual(
+      [],
+    );
+    expect(planted.length).toBeGreaterThan(0);
+    for (const m of planted) {
+      const match = /^pc-v2 conformance, shard (\d) of (\d) > pc-v2 (.+)$/.exec(m.killedBy.name);
       expect(match, m.id).not.toBeNull();
       const [, shard, of, id] = match as RegExpExecArray;
       expect(Number(of)).toBe(SHARDS);
       const index = cases.findIndex((c) => c.id === id);
       expect(index, `${m.id}: ${id}`).toBeGreaterThanOrEqual(0);
       expect(Number(shard), m.id).toBe(shardOf(index) + 1);
-      expect(m.killedBy.file).toBe(`test/agent-checks/pc-v1-shard-${shard}.test.ts`);
+      expect(m.killedBy.file).toBe(`test/agent-checks/pc-v2-shard-${shard}.test.ts`);
       expect(read(m.killedBy.file)).toContain(`conformanceShard(${shardOf(index)})`);
     }
   });
@@ -93,7 +99,7 @@ describe("c-v1 mutation table", () => {
   it("names, for every other guard, a describe and test that exist in the named file", () => {
     const others = MUTANTS.filter(
       (m) =>
-        !m.killedBy.file.includes("pc-v1-shard-") &&
+        !m.killedBy.file.includes("pc-v2-shard-") &&
         m.guard !== "provenance" &&
         m.guard !== "bar-item checks",
     );

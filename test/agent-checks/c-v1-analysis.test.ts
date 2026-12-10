@@ -24,7 +24,7 @@ import {
   RESULTS_NOT_SCRIPTED,
   SIMULATED_CASE_RESULT,
 } from "../../src/agent-checks/c-v1/analysis.ts";
-import { type PcV1Expectation, pcV1Expectations } from "../../src/agent-checks/c-v1/corpus.ts";
+import { type PcExpectation, pcExpectations } from "../../src/agent-checks/c-v1/corpus.ts";
 import {
   BAR_ITEMS_DESCRIBE,
   MUTANTS,
@@ -49,7 +49,7 @@ const ROOT = resolve(import.meta.dirname, "..", "..");
 const file = JSON.parse(readFileSync(join(ROOT, CV1_PREREG_PATH), "utf8")) as CV1PreregFile;
 const REAL = file.preregistration;
 const REAL_HASH = cv1PreregSha256(REAL);
-const CORPUS = pcV1Expectations(
+const CORPUS = pcExpectations(
   readFileSync(join(ROOT, REAL.corpus.cases.path), "utf8"),
   REAL.corpus.cases.sha256,
 );
@@ -61,7 +61,7 @@ type Rec = Record<string, unknown>;
 const SCRIPTED_MARK = { provenance: "scripted", simulated: false } as const;
 
 /** A row that ends exactly as the frozen corpus says its case must, marked scripted. */
-function rowFor(e: PcV1Expectation): Rec {
+function rowFor(e: PcExpectation): Rec {
   if (e.expect.outcome === "refused")
     return {
       id: e.id,
@@ -96,7 +96,7 @@ function results(preregSha256: string, edit: (r: Rec) => void = () => {}): Rec {
     schema: CV1_RESULTS_SCHEMA,
     preregSha256,
     frozenCommit: "1".repeat(40),
-    corpus: "pc-v1",
+    corpus: "pc-v2",
     corpusSha256: REAL.corpus.cases.sha256,
     evidence: false,
     ...SCRIPTED_MARK,
@@ -177,7 +177,7 @@ describe("c-v1 analysis: what the counted rows must show (nothing pending)", () 
 
   it("one planted bad check accepted, or refused with another code, fails item 1", () => {
     const accepted = ruled((r) => {
-      rowsOf(r)[1] = rowFor(CORPUS[0] as PcV1Expectation);
+      rowsOf(r)[1] = rowFor(CORPUS[0] as PcExpectation);
       (rowsOf(r)[1] as Rec).id = CORPUS[1]?.id;
     });
     expect(accepted.verdict).toBe("not shown");
@@ -236,12 +236,19 @@ describe("c-v1 analysis: what the counted rows must show (nothing pending)", () 
         r.corpusSha256 = "0".repeat(64);
       }),
     ).toThrow("CORPUS_MISMATCH");
+    // c-v1 pins pc-v2 (#1230): a pack that names the superseded pc-v1 is refused, even with
+    // pc-v2's hash.
+    expect(
+      a((r) => {
+        r.corpus = "pc-v1";
+      }),
+    ).toThrow("CORPUS_MISMATCH");
     expect(
       a((r) => {
         r.schema = "other";
       }),
     ).toThrow("RESULTS_INVALID");
-    expect(() => pcV1Expectations("{}\n", REAL.corpus.cases.sha256)).toThrow("CORPUS_MISMATCH");
+    expect(() => pcExpectations("{}\n", REAL.corpus.cases.sha256)).toThrow("CORPUS_MISMATCH");
   });
 
   it("refuses a pre-registration whose in-scope, out-of-scope or per-code counts differ from the corpus", () => {
@@ -365,7 +372,7 @@ describe(BAR_ITEMS_DESCRIBE, () => {
 
   it("item 1: a refusal that carries a signal is not counted as refused", () => {
     expect(ctl).toBeGreaterThanOrEqual(0);
-    const control = rowFor(CORPUS[ctl] as PcV1Expectation).signal;
+    const control = rowFor(CORPUS[ctl] as PcExpectation).signal;
     // Both a refusal that needs R5 first and one that does not; one field flipped each time.
     for (const i of [
       CORPUS.findIndex((e) => e.expect.outcome === "refused" && e.expect.selftestPass !== true),
@@ -606,18 +613,37 @@ it("the CLI refuses an absent, invalid, or mismatched frozen commit", () => {
   });
   expect(old.status).toBe(0);
   const oldCommit = old.stdout.trimEnd().split("\n").at(-1);
+  const oldCasesSha =
+    oldCommit !== undefined && old.stdout.trimEnd().includes("\n")
+      ? (
+          JSON.parse(
+            spawnSync("git", ["show", `${oldCommit}:${CV1_PREREG_PATH}`], {
+              cwd: ROOT,
+              encoding: "utf8",
+            }).stdout,
+          ) as CV1PreregFile
+        ).preregistration.corpus.cases.sha256
+      : undefined;
   try {
-    for (const [commit, code] of [
-      [undefined, "RESULTS_FROZEN_COMMIT_INVALID"],
-      ["HEAD", "RESULTS_FROZEN_COMMIT_INVALID"],
-      ["0".repeat(40), "PREREG_HASH_MISMATCH"],
-      ...(old.stdout.trimEnd().includes("\n") ? [[oldCommit, "PREREG_HASH_MISMATCH"]] : []),
-    ]) {
+    for (const [commit, code, corpusSha] of [
+      [undefined, "RESULTS_FROZEN_COMMIT_INVALID", undefined],
+      ["HEAD", "RESULTS_FROZEN_COMMIT_INVALID", undefined],
+      ["0".repeat(40), "PREREG_HASH_MISMATCH", undefined],
+      ...(oldCasesSha !== undefined
+        ? [
+            [oldCommit, "PREREG_HASH_MISMATCH", oldCasesSha],
+            ...(oldCasesSha !== REAL.corpus.cases.sha256
+              ? [[oldCommit, "CORPUS_MISMATCH", REAL.corpus.cases.sha256]]
+              : []),
+          ]
+        : []),
+    ] as [string | undefined, string, string | undefined][]) {
       writeFileSync(
         path,
         JSON.stringify(
           results(REAL_HASH, (r) => {
             r.frozenCommit = commit;
+            if (corpusSha !== undefined) r.corpusSha256 = corpusSha;
           }),
         ),
       );

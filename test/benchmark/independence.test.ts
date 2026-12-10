@@ -853,6 +853,8 @@ describe("#1184: the instruction specs and their builder never read the evaluato
       // #1191 part B: the sealed-seed comparison and its workbook model.
       "osworld-seed-diff.ts",
       "xlsx-structure.ts",
+      // Post-R1 (#1186): the fail-closed decision (version 3).
+      "osworld-fail-closed.ts",
     ].map((f) => join(ROOT, "src", "gate", f)),
   ];
   const GATE_DIR = join(ROOT, "src", "gate");

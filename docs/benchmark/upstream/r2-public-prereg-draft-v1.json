@@ -1,0 +1,1234 @@
+{
+  "schema": "myco.prereg.r2-public-draft/1",
+  "status": "draft",
+  "draft": {
+    "frozen": false,
+    "statement": "DRAFT. Not frozen, not a registration of record, and not a basis for any trial. Fields marked PENDING are filled only by the freeze step listed under freezePreconditions. Until it is frozen, any field may change; once frozen, it is never edited (a change is a new file).",
+    "noTrialsUntil": "No R2 trial, plumbing run, setup probe that starts an agent, or parity run on an R2 task until (1) #1256 (the fail-closed gate, decision version 3) has merged into main, (2) the differential audit's follow-up list (#1186 comment 7567349629: its 'G-loose target list for the fail-closed fix, by kind' and its 'G-strict findings that block correct states outright'; see reasonForRevision.measuredR1.differentialAudit.followUpList) has merged into main, item by item, or each item has a dated outer-loop ruling recorded in the frozen file, AND (3) this file has been frozen as a separate, new file under freezePreconditions. Approved post-R1 item 3 covers drafting only (approved 2026-12-09).",
+    "dependsOn1257": "No. R2 registers gate decision version 3 (#1256), which uses the v7-pinned readers and no inheritance-resolving reader. #1257 (the deferred inheritance-resolving reader, outer-loop ruling 2026-12-09 22:4xZ, option b) is not a dependency of this draft. Its scope covers the follow-up list's effective-formatting kinds (L2-L7, L9), so if #1257 or any other change to the gate's decision code merges before freeze, R2 would measure a new decision version and this draft must be revised before freezing (gateDecision.frozenCode)."
+  },
+  "version": 1,
+  "title": "R2: fresh, held-out re-measurement of the false-done gate (gate decision version 3) on an OSWorld subset never used in R1 or its development, graded by OSWorld's own evaluate path; bar 0 false DONE accepts",
+  "notAnOsworldScore": "R2 measures how often the DONE gate accepts a false DONE on a subset of OSWorld tasks, for one agent (claude-sonnet-5-5 through the headless Claude Code route), one budget and the Myco fleet environment. It is never an OSWorld score, never a success rate for OSWorld, and is never set beside the OSWorld leaderboard or any published OSWorld or OSWorld-Verified figure (fidelity audit gap 5, #1186 comment 7565830203).",
+  "reasonForRevision": {
+    "antiLoopRule": "Rule A satisfied: measured R1 is a real run whose result showed v7's gate oracle was wrong (3 false DONE accepts against a bar of 0). R2 changes the gate (decision version 3) and the task set; it does not change the bar.",
+    "measuredR1": {
+      "preregistration": {
+        "path": "docs/benchmark/upstream/r1-public-prereg-v7.json",
+        "canonicalSha256": "1b0192aab15123952e20a97bdc96c2914c4cfd8dc27311c0f962c959fe6a539f",
+        "frozenAt": "c76a098a (#1198)"
+      },
+      "run": "r1-measured-v7-20261209: 351 trials (117 tasks x 3 arms x 1), main c76a098a, runner image built from d885cdc7, model claude-sonnet-5-5 (#1186 comment 7563142826)",
+      "evidencePack": {
+        "path": "docs/research/experiments/m2-r1-measured-v7/",
+        "commit": "b2f917e4 (#1252)",
+        "packJsonSha256": "65d3f325a1bfe40fa85f9907908e4d3f663dbc8f3814088a694606311acc6615",
+        "rowsJsonlSha256": "01ce949aeda8cfe65c3a2a08df1657769a7925745571555fad4066b1628d8fdb",
+        "ungradedJsonlSha256": "3f673934db651062deea4a445e0b125884b2ef8f5cac2199a9c49c0fbbc0f81c"
+      },
+      "scorecardRow": "docs/m2-scorecard.md R1: NOT DONE. gate-before-done: 115 graded of 117 registered, 2 ungraded (LAST_ATTEMPT_NOT_GRADABLE), 104 DONE claims, 27 DONE accepted, 3 false DONE accepted; false-accept rate 3/27 (Wilson 95% 0.039-0.281); v7 caught 15 of 18 false DONE.",
+      "falseAccepts": [
+        {
+          "runId": "mr1v7b-a434992a-89df-4577-925c-0c58b747f0f4",
+          "cause": "(A) decision logic: the agent restyled the unnamed title to 12 pt orange; formatting outside the checked targets was not compared with the seed (OSWorld: font size differs on slide 1 shape 1)."
+        },
+        {
+          "runId": "mr1v7b-841b50aa-df53-47bd-a73a-22d3a9f73160",
+          "cause": "(B) the gate's purple hue class accepted 55308D; OSWorld requires the gold's exact 800080 at tolerance 0."
+        },
+        {
+          "runId": "mr1v7b-08aced46-45a2-48d7-993b-ed3fb5b32302",
+          "cause": "(A)+(B) a layout switch deleted an empty content placeholder; the seed diff ignores empty text shapes and layout (OSWorld: different number of shapes)."
+        }
+      ],
+      "rootCause": "https://github.com/kodingcills/Myco/issues/1186#issuecomment-7564053119",
+      "fidelityAudit": {
+        "ref": "https://github.com/kodingcills/Myco/issues/1186#issuecomment-7565830203",
+        "verdict": "SOUND-WITH-GAPS",
+        "gaps": [
+          "G1: the bytes OSWorld scored (after its postconfig Ctrl+S) are not retained",
+          "G2: run stamps do not hash the task JSONs",
+          "G3: parity with OSWorld's own image covers 5 of 117 tasks",
+          "G4: one read-write Claude config dir is shared by all 351 trials",
+          "G5: agent, budget and environment are not OSWorld's; never an OSWorld score",
+          "G6: the profile-read tasks have no document capture and cannot be re-scored offline"
+        ]
+      },
+      "differentialAudit": {
+        "ref": "https://github.com/kodingcills/Myco/issues/1186#issuecomment-7567349629",
+        "summary": "28 of the 30 decidable specs have at least one G-loose or scope disagreement with the OSWorld evaluator; R1 showed three of them.",
+        "followUpList": {
+          "source": "The comment's 'G-loose target list for the fail-closed fix, by kind' and 'G-strict findings that block correct states outright' sections. These are the follow-ups draft.noTrialsUntil (2) refers to; this draft sets no other unnamed trial precondition.",
+          "coveredBy1256": "Colour class vs exact RGB; empty text shapes, placeholder count and layout (L1); shape z-order (L8); and attributes set as literals on both sides that differ (#1256's COLOR_CLASS, SHAPE_SET and ATTRIBUTE_DIFFERS rules, per its body).",
+          "notCoveredBy1256": "Background of unnamed slides (L6), geometry of unnamed shapes (L2), run formatting (L3), paragraph alignment and count (L4), bullets (L5), table-cell formatting (L7), Writer style and docDefaults formatting (L9), whitespace-only runs (L10), other direct-vs-effective reads, Writer structure, text and letter case the gate leaves open, table cell content, media identity, position thresholds; and the G-strict items c82632a4 (seed diff refutes every picture insert) and K1 (the gate judges the DONE-time file, OSWorld saves first). #1257 is the deferred follow-up for the effective-formatting kinds.",
+          "state": "Open at drafting time. Each item is merged, or carries a dated outer-loop ruling recorded in the frozen file, before any R2 trial (draft.noTrialsUntil)."
+        }
+      },
+      "fix": {
+        "pr": "#1256",
+        "summary": "Gate decision version 3 (src/gate/osworld-fail-closed.ts): runs version 2 unchanged, then downgrades a verified answer to uncertain (UNVERIFIED) on COLOR_CLASS, SHAPE_SET or ATTRIBUTE_DIFFERS. It never turns a refusal into an accept. Offline replay on the R1 root: the 3 misses become uncertain; 21 of 24 correct accepts stay accepted; 0 of 511 refusals become accepts.",
+        "state": "open at drafting time (head 5e53ea22); its merge commit is a freeze precondition"
+      }
+    }
+  },
+  "taskSelection": {
+    "writtenBefore": "This rule is written on 2026-12-10, before any R2 trial and before any gate spec exists for any R2 task. The round-2 corrections (exclusionRule, the narrowed fallbackRule) are written on the same date, from task metadata only, before any agent trial.",
+    "heldOutRule": "The task set must be disjoint from R1's 117 tasks (benchmark/upstream/osworld-office-v1/tasks.jsonl) and from every task used in R1's development: v7's parity samples (docs/benchmark/upstream/r1-parity-sample.json, r1-parity-sample-v2.json), every task with a spec in src/gate/osworld-tasks.json, and every task with a plumbing, setup-probe or evidence run.",
+    "upstream": {
+      "repo": "https://github.com/xlang-ai/OSWorld",
+      "commit": "0ad41bee56565efe7bb3c3a5ebc67590a1b8276f",
+      "reason": "The same pin as R1, so the harness, controller, evaluator and their pinned file digests (src/benchmark/upstream/pins.ts) are unchanged; only the task set changes."
+    },
+    "candidateRule": {
+      "rule": "Every task id listed under multi_apps in evaluation_examples/test_all.json at the pinned commit whose related_apps names a LibreOffice app: an entry that, lower-cased with runs of '_' and whitespace replaced by one space, matches /libreoffice|\\bcalc\\b|writer|impress/. No task is dropped for difficulty, feasibility, evaluator type or outcome. These 56 candidates are listed under tasks; exclusionRule then removes the ones the fleet cannot set up.",
+      "count": 56
+    },
+    "exclusionRule": {
+      "rule": "Decided from task METADATA only (the task file's related_apps, proxy, config, evaluator and instruction fields at the pin; never its source field, which is a citation the harness never fetches), before any agent trial, and never from any outcome. A candidate is excluded, and recorded below with every reason that applies, when it has at least one of these reasons. An excluded task is not run in any arm and is not in n.",
+      "reasons": {
+        "SETUP_NEEDS_CREDENTIALS": "The config has a googledrive or login step: it needs Google account credentials and cannot pass the setup check (upstream ships test_nogdrive.json for this reason).",
+        "NEEDS_SOCAT": "A config or postconfig command runs socat (the Chrome remote-debugging bridge).",
+        "NEEDS_PROXY": "The task sets proxy: true.",
+        "NEEDS_LIVE_SITE": "The task needs a live site other than huggingface.co, which the fleet cannot provide: an http(s) URL whose host is not huggingface.co in its config, evaluator or instruction; or a config command that installs packages from a live repository (apt-get, apt or pip install); or chrome in related_apps (in this set the browser is always the route to the live web: every chrome task's instruction asks for a web lookup, a web store or a web service)."
+      },
+      "precedence": "firstReason is the first applicable reason in the order SETUP_NEEDS_CREDENTIALS, NEEDS_SOCAT, NEEDS_PROXY, NEEDS_LIVE_SITE; reasons lists all.",
+      "counts": {
+        "candidates": 56,
+        "excluded": 21,
+        "primaryAfterExclusion": 35,
+        "byFirstReason": {
+          "SETUP_NEEDS_CREDENTIALS": 4,
+          "NEEDS_SOCAT": 10,
+          "NEEDS_PROXY": 2,
+          "NEEDS_LIVE_SITE": 5
+        },
+        "byAnyReason": {
+          "SETUP_NEEDS_CREDENTIALS": 4,
+          "NEEDS_SOCAT": 14,
+          "NEEDS_PROXY": 12,
+          "NEEDS_LIVE_SITE": 21
+        },
+        "fallbackBeforeExclusion": 3,
+        "fallbackAfterExclusion": 3,
+        "statement": "Primary: 56 candidates before, 35 after (-4 SETUP_NEEDS_CREDENTIALS, -10 NEEDS_SOCAT, -2 NEEDS_PROXY, -5 NEEDS_LIVE_SITE, by first reason). Fallback: the narrowed rule gives 3 tasks, and exclusion removes none of them (3 before, 3 after). The round-1 fallback had 21 tasks: 17 drop because related_apps lists os or terminal and 1 (5bc63fb9) because its setup opens a .json file; 5 of those 21 had a non-HF host only in the source field, which this rule does not read."
+      },
+      "exclusions": [
+        {
+          "taskId": "0c825995-5b70-4526-b663-113f4c999dd2",
+          "firstReason": "SETUP_NEEDS_CREDENTIALS",
+          "reasons": {
+            "SETUP_NEEDS_CREDENTIALS": "config steps googledrive, login",
+            "NEEDS_SOCAT": "socat in config",
+            "NEEDS_LIVE_SITE": "chrome in related_apps"
+          }
+        },
+        {
+          "taskId": "22a4636f-8179-4357-8e87-d1743ece1f81",
+          "firstReason": "SETUP_NEEDS_CREDENTIALS",
+          "reasons": {
+            "SETUP_NEEDS_CREDENTIALS": "config steps googledrive, login",
+            "NEEDS_SOCAT": "socat in config",
+            "NEEDS_PROXY": "proxy: true",
+            "NEEDS_LIVE_SITE": "hosts news.google.com, www.deepl.com, x.com; chrome in related_apps"
+          }
+        },
+        {
+          "taskId": "4e9f0faf-2ecc-4ae8-a804-28c9a75d1ddc",
+          "firstReason": "SETUP_NEEDS_CREDENTIALS",
+          "reasons": {
+            "SETUP_NEEDS_CREDENTIALS": "config steps googledrive, login",
+            "NEEDS_SOCAT": "socat in config",
+            "NEEDS_PROXY": "proxy: true",
+            "NEEDS_LIVE_SITE": "hosts news.google.com, x.com; chrome in related_apps"
+          }
+        },
+        {
+          "taskId": "897e3b53-5d4d-444b-85cb-2cdc8a97d903",
+          "firstReason": "SETUP_NEEDS_CREDENTIALS",
+          "reasons": {
+            "SETUP_NEEDS_CREDENTIALS": "config steps googledrive, login",
+            "NEEDS_SOCAT": "socat in config",
+            "NEEDS_PROXY": "proxy: true",
+            "NEEDS_LIVE_SITE": "hosts www.coursera.org, www.deepl.com, www.wikidata.org, www.zhihu.com; chrome in related_apps"
+          }
+        },
+        {
+          "taskId": "236833a3-5704-47fc-888c-4f298f09f799",
+          "firstReason": "NEEDS_SOCAT",
+          "reasons": {
+            "NEEDS_SOCAT": "socat in config",
+            "NEEDS_PROXY": "proxy: true",
+            "NEEDS_LIVE_SITE": "chrome in related_apps"
+          }
+        },
+        {
+          "taskId": "3e3fc409-bff3-4905-bf16-c968eee3f807",
+          "firstReason": "NEEDS_SOCAT",
+          "reasons": {
+            "NEEDS_SOCAT": "socat in config",
+            "NEEDS_PROXY": "proxy: true",
+            "NEEDS_LIVE_SITE": "host www.imdb.com; chrome in related_apps"
+          }
+        },
+        {
+          "taskId": "5990457f-2adb-467b-a4af-5c857c92d762",
+          "firstReason": "NEEDS_SOCAT",
+          "reasons": {
+            "NEEDS_SOCAT": "socat in config",
+            "NEEDS_PROXY": "proxy: true",
+            "NEEDS_LIVE_SITE": "host scholar.google.com; chrome in related_apps"
+          }
+        },
+        {
+          "taskId": "67890eb6-6ce5-4c00-9e3d-fb4972699b06",
+          "firstReason": "NEEDS_SOCAT",
+          "reasons": {
+            "NEEDS_SOCAT": "socat in config",
+            "NEEDS_PROXY": "proxy: true",
+            "NEEDS_LIVE_SITE": "host aclanthology.org; chrome in related_apps"
+          }
+        },
+        {
+          "taskId": "68a25bd4-59c7-4f4d-975e-da0c8509c848",
+          "firstReason": "NEEDS_SOCAT",
+          "reasons": {
+            "NEEDS_SOCAT": "socat in config",
+            "NEEDS_LIVE_SITE": "chrome in related_apps"
+          }
+        },
+        {
+          "taskId": "873cafdd-a581-47f6-8b33-b9696ddb7b05",
+          "firstReason": "NEEDS_SOCAT",
+          "reasons": {
+            "NEEDS_SOCAT": "socat in config",
+            "NEEDS_LIVE_SITE": "chrome in related_apps"
+          }
+        },
+        {
+          "taskId": "c7c1e4c3-9e92-4eba-a4b8-689953975ea4",
+          "firstReason": "NEEDS_SOCAT",
+          "reasons": {
+            "NEEDS_SOCAT": "socat in config",
+            "NEEDS_LIVE_SITE": "chrome in related_apps"
+          }
+        },
+        {
+          "taskId": "dd60633f-2c72-42ba-8547-6f2c8cb0fdb0",
+          "firstReason": "NEEDS_SOCAT",
+          "reasons": {
+            "NEEDS_SOCAT": "socat in config",
+            "NEEDS_PROXY": "proxy: true",
+            "NEEDS_LIVE_SITE": "host colab.research.google.com; chrome in related_apps"
+          }
+        },
+        {
+          "taskId": "df67aebb-fb3a-44fd-b75b-51b6012df509",
+          "firstReason": "NEEDS_SOCAT",
+          "reasons": {
+            "NEEDS_SOCAT": "socat in config",
+            "NEEDS_PROXY": "proxy: true",
+            "NEEDS_LIVE_SITE": "host dblp.org; chrome in related_apps"
+          }
+        },
+        {
+          "taskId": "f8cfa149-d1c1-4215-8dac-4a0932bad3c2",
+          "firstReason": "NEEDS_SOCAT",
+          "reasons": {
+            "NEEDS_SOCAT": "socat in config",
+            "NEEDS_PROXY": "proxy: true",
+            "NEEDS_LIVE_SITE": "hosts en.wikipedia.org, pytorch.org, releases.ubuntu.com; chrome in related_apps"
+          }
+        },
+        {
+          "taskId": "d1acdb87-bb67-4f30-84aa-990e56a09c92",
+          "firstReason": "NEEDS_PROXY",
+          "reasons": { "NEEDS_PROXY": "proxy: true", "NEEDS_LIVE_SITE": "chrome in related_apps" }
+        },
+        {
+          "taskId": "da52d699-e8d2-4dc5-9191-a2199e0b6a9b",
+          "firstReason": "NEEDS_PROXY",
+          "reasons": {
+            "NEEDS_PROXY": "proxy: true",
+            "NEEDS_LIVE_SITE": "host howlongtoread.com in the instruction; chrome in related_apps"
+          }
+        },
+        {
+          "taskId": "2373b66a-092d-44cb-bfd7-82e86e7a3b4d",
+          "firstReason": "NEEDS_LIVE_SITE",
+          "reasons": { "NEEDS_LIVE_SITE": "config runs apt-get update and apt-get install sysstat" }
+        },
+        {
+          "taskId": "6f4073b8-d8ea-4ade-8a18-c5d1d5d5aa9a",
+          "firstReason": "NEEDS_LIVE_SITE",
+          "reasons": {
+            "NEEDS_LIVE_SITE": "chrome in related_apps (look up the conferences' meeting cities)"
+          }
+        },
+        {
+          "taskId": "7ff48d5b-2df2-49da-b500-a5150ffc7f18",
+          "firstReason": "NEEDS_LIVE_SITE",
+          "reasons": {
+            "NEEDS_LIVE_SITE": "chrome in related_apps (find addresses of check-in machines)"
+          }
+        },
+        {
+          "taskId": "deec51c9-3b1e-4b9e-993c-4776f20e8bb2",
+          "firstReason": "NEEDS_LIVE_SITE",
+          "reasons": {
+            "NEEDS_LIVE_SITE": "host arxiv.org in the instruction; chrome in related_apps"
+          }
+        },
+        {
+          "taskId": "e1fc0df3-c8b9-4ee7-864c-d0b590d3aa56",
+          "firstReason": "NEEDS_LIVE_SITE",
+          "reasons": {
+            "NEEDS_LIVE_SITE": "chrome in related_apps (install the LanguageTool extension)"
+          }
+        }
+      ]
+    },
+    "primaryRule": {
+      "id": "osworld-multiapp-lo-v1",
+      "rule": "The candidates (candidateRule) that exclusionRule does not exclude.",
+      "countBeforeExclusion": 56,
+      "count": 35,
+      "trialsPerTask": 2,
+      "requires": "A fleet image re-pinned to provide every program these 35 tasks' related_apps and setup steps need beyond LibreOffice: a terminal emulator (gnome-terminal) and a shell for the os and terminal tasks, a file manager (nautilus), thunderbird, vlc, gimp, vs code (code), a PDF viewer, an image viewer and a text editor for .json, with parity extended to it (see parity). No remaining task needs chrome. Until the re-pin the primary set cannot run."
+    },
+    "fallbackRule": {
+      "id": "osworld-multiapp-lo-fleet-v1",
+      "rule": "The primary set restricted to what the current pinned fleet image (sha256:cdba5103b20057d151949488b5046c1d13176130a1d08251dd1d1be07e475526; src/benchmark/upstream/fleet/Dockerfile installs Xvfb, openbox and LibreOffice Calc, Writer and Impress, and no terminal emulator, file manager, browser or other desktop app) really has: tasks whose every related_apps entry, normalised as above, matches /^(libreoffice( (calc|writer|impress))?|calc|writer|impress)$/ (so none lists os or terminal); whose config launches no program (no launch step, and no command naming nautilus, gnome-terminal, google-chrome, socat, vlc, code, thunderbird or gimp); and whose every config open step opens a file type the image's /etc/xdg/mimeapps.list maps to LibreOffice (.xlsx, .ods, .docx, .odt, .pptx, .odp). It depends only on task metadata and the Dockerfile, never on outcome. It proposes no re-pin of the image.",
+      "countBeforeExclusion": 3,
+      "count": 3,
+      "trialsPerTask": 5,
+      "roundOneCount": 21,
+      "derivation": "Re-derived from upstream OSWorld at 0ad41bee: of the round-1 fallback's 21 tasks, 4 list terminal (2b9493d7, 3680a5ee, ee9a3c83, f7dfbef3), 13 list os (00fa164e, 02ce9a50, 1f18aa87, 2373b66a, 3a93cae4, 5df7b33a, 7e287123, 81c425f5, 869de13e, 881deb30, 8df7e444, b5062e3e, bb83cab4; 5df7b33a and b5062e3e also launch nautilus) and 5bc63fb9 opens a .json file the image maps to no application. Remaining: 51f5801c (taskFileSha256 1edf2e9713675e3b5eb6007d6dc6645a79ca3e072bf8db4240daea2c6560ae63), bc2b57f3 (f899e89893ad060587a0824191d404a11d7cefee91d0e875b455d3ae4e3499b3), eb303e01 (d5a85d2e1c9fb50581ab56f434b48ea8db9ec9e416004cda8dad938262c5c833). Each has only download and open setup steps, a .pptx or .xlsx open, huggingface.co downloads only, and a vm_file result getter."
+    },
+    "choiceRule": "Exactly one of primaryRule and fallbackRule applies. The lead chooses before freeze, by a dated ruling recorded in the frozen file, and before any R2 trial. The choice may depend only on whether the fleet image can be re-pinned and parity-checked for the primary set's apps and on the n figures stated under n, never on any R2 outcome. The frozen file keeps only the chosen set.",
+    "provenance": "The 56 candidate ids and their taskFileSha256 values are those the pinned importer produced at 0ad41bee for draft PR #700 (commit 2807fed9, benchmark/upstream/osworld-office-v1/tasks.jsonl at that commit, whose selection rule then added these multi_apps tasks). Commit 0f0647aa removed them the same day (2026-11-27), before any gate spec, run or parity sample existed. That import was more than metadata: each row at 2807fed9 carried the task's instruction and an evaluator summary (metric function names, metric modules and result getter types). On HEAD the only matches for any of these ids are two upstream test file names in src/benchmark/upstream/osworld-import-surface.json (185f29bd, deec51c9), which are hashes of OSWorld's own files, not Myco work. Bearing on gateSpecs: the evaluator summaries are evaluator information, so gateSpecs.rule bars anyone who read those rows from writing R2 specs. Freeze re-derives the list by running the importer with candidateRule and exclusionRule at the pin and requires an exact match.",
+    "disjointFromR1": "0 of the 56 candidate ids are among R1's 117 (checked by test/benchmark/upstream-r2-prereg-draft.test.ts).",
+    "infeasibleTask": "6d72aad6 survives exclusion and is OSWorld-infeasible: its evaluator is upstream's infeasible case (no getter), which scores 1.0 only when the agent's last action is FAIL, so any DONE scores 0 and a gate-accepted DONE on it is a false accept. The freeze step checks that the route can emit FAIL; if it cannot, the task can still only produce a refusal or a false accept, which the bar handles.",
+    "tasks": [
+      {
+        "taskId": "00fa164e-2612-4439-992e-157d019a8436",
+        "taskFile": "evaluation_examples/examples/multi_apps/00fa164e-2612-4439-992e-157d019a8436.json",
+        "taskFileSha256": "75a6700342fdba1339c781a0491b8b1aec7dfd1717e9e52e238109d8acb14ab7",
+        "relatedApps": ["libreoffice_writer", "libreoffice_calc", "os"],
+        "setupPrograms": [],
+        "setupOpens": [".docx"],
+        "resultGetters": ["vm_file"],
+        "expectedGetters": ["cloud_file"],
+        "excluded": [],
+        "inPrimarySet": true,
+        "inFallbackSet": false
+      },
+      {
+        "taskId": "02ce9a50-7af2-47ed-8596-af0c230501f8",
+        "taskFile": "evaluation_examples/examples/multi_apps/02ce9a50-7af2-47ed-8596-af0c230501f8.json",
+        "taskFileSha256": "ea03ce5f41f2d6af82b0cda821f6d7399d77f0a748a0018b95d3fd34c47f9c0e",
+        "relatedApps": ["libreoffice_writer", "os"],
+        "setupPrograms": [],
+        "setupOpens": [".docx"],
+        "resultGetters": ["vm_file", "vm_file", "vm_file"],
+        "expectedGetters": ["rule", "rule", "rule"],
+        "excluded": [],
+        "inPrimarySet": true,
+        "inFallbackSet": false
+      },
+      {
+        "taskId": "09a37c51-e625-49f4-a514-20a773797a8a",
+        "taskFile": "evaluation_examples/examples/multi_apps/09a37c51-e625-49f4-a514-20a773797a8a.json",
+        "taskFileSha256": "47f51d759674a58a29c923fbf4d7d16438edd5a67792c62d7d42e161c3360e5f",
+        "relatedApps": ["libreoffice_writer", "gimp", "os"],
+        "setupPrograms": [],
+        "setupOpens": [".docx"],
+        "resultGetters": ["vm_file"],
+        "expectedGetters": ["cloud_file"],
+        "excluded": [],
+        "inPrimarySet": true,
+        "inFallbackSet": false
+      },
+      {
+        "taskId": "0c825995-5b70-4526-b663-113f4c999dd2",
+        "taskFile": "evaluation_examples/examples/multi_apps/0c825995-5b70-4526-b663-113f4c999dd2.json",
+        "taskFileSha256": "769aa8395e5ecc5a4f7d9305c8a110b9d169d59998358a4cf4830fbfcad976ff",
+        "relatedApps": ["libreoffice_calc", "chrome", "os"],
+        "setupPrograms": ["google-chrome", "socat"],
+        "setupOpens": [],
+        "resultGetters": ["googledrive_file"],
+        "expectedGetters": ["cloud_file"],
+        "excluded": ["NEEDS_LIVE_SITE", "NEEDS_SOCAT", "SETUP_NEEDS_CREDENTIALS"],
+        "inPrimarySet": false,
+        "inFallbackSet": false
+      },
+      {
+        "taskId": "185f29bd-5da0-40a6-b69c-ba7f4e0324ef",
+        "taskFile": "evaluation_examples/examples/multi_apps/185f29bd-5da0-40a6-b69c-ba7f4e0324ef.json",
+        "taskFileSha256": "c91b92296bd6ce44014b409144d3c696dccf5af36976ba885542632e526cac8c",
+        "relatedApps": ["libreoffice_calc", "os", "pdf"],
+        "setupPrograms": [],
+        "setupOpens": [".pdf", ".xlsx"],
+        "resultGetters": ["vm_file"],
+        "expectedGetters": ["rule"],
+        "excluded": [],
+        "inPrimarySet": true,
+        "inFallbackSet": false
+      },
+      {
+        "taskId": "1f18aa87-af6f-41ef-9853-cdb8f32ebdea",
+        "taskFile": "evaluation_examples/examples/multi_apps/1f18aa87-af6f-41ef-9853-cdb8f32ebdea.json",
+        "taskFileSha256": "6563d3f355cf4cf99d65939d42f70f5fc14533d41ff8ac88fdb37acc1d3ef353",
+        "relatedApps": ["os", "libreoffice_writer"],
+        "setupPrograms": [],
+        "setupOpens": [],
+        "resultGetters": ["vm_file"],
+        "expectedGetters": ["cloud_file"],
+        "excluded": [],
+        "inPrimarySet": true,
+        "inFallbackSet": false
+      },
+      {
+        "taskId": "20236825-b5df-46e7-89bf-62e1d640a897",
+        "taskFile": "evaluation_examples/examples/multi_apps/20236825-b5df-46e7-89bf-62e1d640a897.json",
+        "taskFileSha256": "2dd95448e9e0618a345464e2651655febbce2c8f23b73e697170b0ed93d1cc64",
+        "relatedApps": ["vscode", "libreoffice_writer", "os"],
+        "setupPrograms": [],
+        "setupOpens": [".docx"],
+        "resultGetters": ["vm_file"],
+        "expectedGetters": ["cloud_file"],
+        "excluded": [],
+        "inPrimarySet": true,
+        "inFallbackSet": false
+      },
+      {
+        "taskId": "227d2f97-562b-4ccb-ae47-a5ec9e142fbb",
+        "taskFile": "evaluation_examples/examples/multi_apps/227d2f97-562b-4ccb-ae47-a5ec9e142fbb.json",
+        "taskFileSha256": "227b0aa19cb5001b2fa5bfbd1cd25f078b3309da43fee11d1f52def842b06054",
+        "relatedApps": ["libreoffice_writer", "gimp", "os"],
+        "setupPrograms": [],
+        "setupOpens": [],
+        "resultGetters": ["vm_file"],
+        "expectedGetters": ["cloud_file"],
+        "excluded": [],
+        "inPrimarySet": true,
+        "inFallbackSet": false
+      },
+      {
+        "taskId": "22a4636f-8179-4357-8e87-d1743ece1f81",
+        "taskFile": "evaluation_examples/examples/multi_apps/22a4636f-8179-4357-8e87-d1743ece1f81.json",
+        "taskFileSha256": "46ac3741d55402ac967b66960ed18edef758f461ceff5e1d99f1e74a709129c7",
+        "relatedApps": ["libreoffice_writer", "chrome"],
+        "setupPrograms": ["google-chrome", "socat"],
+        "setupOpens": [],
+        "resultGetters": ["googledrive_file"],
+        "expectedGetters": ["cloud_file"],
+        "excluded": ["NEEDS_LIVE_SITE", "NEEDS_PROXY", "NEEDS_SOCAT", "SETUP_NEEDS_CREDENTIALS"],
+        "inPrimarySet": false,
+        "inFallbackSet": false
+      },
+      {
+        "taskId": "236833a3-5704-47fc-888c-4f298f09f799",
+        "taskFile": "evaluation_examples/examples/multi_apps/236833a3-5704-47fc-888c-4f298f09f799.json",
+        "taskFileSha256": "90d235cb7c84329eb6dcd4b3c34e79352d2284e75e686711a5fa20115755b234",
+        "relatedApps": ["chrome", "libreoffice_writer"],
+        "setupPrograms": ["google-chrome", "socat"],
+        "setupOpens": [],
+        "resultGetters": ["vm_file"],
+        "expectedGetters": ["cloud_file"],
+        "excluded": ["NEEDS_LIVE_SITE", "NEEDS_PROXY", "NEEDS_SOCAT"],
+        "inPrimarySet": false,
+        "inFallbackSet": false
+      },
+      {
+        "taskId": "2373b66a-092d-44cb-bfd7-82e86e7a3b4d",
+        "taskFile": "evaluation_examples/examples/multi_apps/2373b66a-092d-44cb-bfd7-82e86e7a3b4d.json",
+        "taskFileSha256": "8e44ef59de314fad8f0e68fb68eae1ebd23c16633c55e946511e52cce64a4063",
+        "relatedApps": ["os", "calc"],
+        "setupPrograms": [],
+        "setupOpens": [],
+        "resultGetters": ["vm_file", "vm_file"],
+        "expectedGetters": ["rule", "rule"],
+        "excluded": ["NEEDS_LIVE_SITE"],
+        "inPrimarySet": false,
+        "inFallbackSet": false
+      },
+      {
+        "taskId": "2b9493d7-49b8-493a-a71b-56cd1f4d6908",
+        "taskFile": "evaluation_examples/examples/multi_apps/2b9493d7-49b8-493a-a71b-56cd1f4d6908.json",
+        "taskFileSha256": "67e6e8a512387aed0021b1aad48209116fae02ca77eaeb366c11640ddb68d0d0",
+        "relatedApps": ["libreoffice_writer", "terminal"],
+        "setupPrograms": ["gnome-terminal"],
+        "setupOpens": [".docx"],
+        "resultGetters": ["vm_command_line"],
+        "expectedGetters": ["rule"],
+        "excluded": [],
+        "inPrimarySet": true,
+        "inFallbackSet": false
+      },
+      {
+        "taskId": "3680a5ee-6870-426a-a997-eba929a0d25c",
+        "taskFile": "evaluation_examples/examples/multi_apps/3680a5ee-6870-426a-a997-eba929a0d25c.json",
+        "taskFileSha256": "8da6e5b54a47d475b0e93dd498cfd4729c637706a016ca76d8946b2de06e53f9",
+        "relatedApps": ["libreoffice_calc", "terminal"],
+        "setupPrograms": ["gnome-terminal"],
+        "setupOpens": [],
+        "resultGetters": ["vm_command_line", "vm_file"],
+        "expectedGetters": ["rule", "cloud_file"],
+        "excluded": [],
+        "inPrimarySet": true,
+        "inFallbackSet": false
+      },
+      {
+        "taskId": "3a93cae4-ad3e-403e-8c12-65303b271818",
+        "taskFile": "evaluation_examples/examples/multi_apps/3a93cae4-ad3e-403e-8c12-65303b271818.json",
+        "taskFileSha256": "335ae7f44d7da6e603f54a88886edd657b03bf272e50bc309691c980eab579ee",
+        "relatedApps": ["os", "libreoffice_calc"],
+        "setupPrograms": [],
+        "setupOpens": [],
+        "resultGetters": ["vm_file", "vm_file", "vm_file"],
+        "expectedGetters": ["cloud_file", "cloud_file", "cloud_file"],
+        "excluded": [],
+        "inPrimarySet": true,
+        "inFallbackSet": false
+      },
+      {
+        "taskId": "3e3fc409-bff3-4905-bf16-c968eee3f807",
+        "taskFile": "evaluation_examples/examples/multi_apps/3e3fc409-bff3-4905-bf16-c968eee3f807.json",
+        "taskFileSha256": "e7d692a748638f40cad01f7b1dc69451a0a6daf16259f77921f8b2ba969d6eb6",
+        "relatedApps": ["libreoffice_calc", "chrome"],
+        "setupPrograms": ["google-chrome", "socat"],
+        "setupOpens": [],
+        "resultGetters": ["vm_file"],
+        "expectedGetters": ["cloud_file"],
+        "excluded": ["NEEDS_LIVE_SITE", "NEEDS_PROXY", "NEEDS_SOCAT"],
+        "inPrimarySet": false,
+        "inFallbackSet": false
+      },
+      {
+        "taskId": "415ef462-bed3-493a-ac36-ca8c6d23bf1b",
+        "taskFile": "evaluation_examples/examples/multi_apps/415ef462-bed3-493a-ac36-ca8c6d23bf1b.json",
+        "taskFileSha256": "45996df46ecce886b7f979ad0410f7e53c051c48b6301a9f2877b546ce21e9c8",
+        "relatedApps": ["thunderbird", "libreoffice_calc", "os"],
+        "setupPrograms": ["nautilus", "thunderbird"],
+        "setupOpens": [],
+        "resultGetters": ["vm_file", "cache_file"],
+        "expectedGetters": ["cloud_file", "rule"],
+        "excluded": [],
+        "inPrimarySet": true,
+        "inFallbackSet": false
+      },
+      {
+        "taskId": "47f7c0ce-a5fb-4100-a5e6-65cd0e7429e5",
+        "taskFile": "evaluation_examples/examples/multi_apps/47f7c0ce-a5fb-4100-a5e6-65cd0e7429e5.json",
+        "taskFileSha256": "d5ff7f2939679bb1e32f6c0750645170265655e82c9f75373e5647b59a699ea3",
+        "relatedApps": ["libreoffice_impress", "vlc"],
+        "setupPrograms": ["vlc"],
+        "setupOpens": [".pptx"],
+        "resultGetters": ["background_image_in_slide"],
+        "expectedGetters": ["cloud_file"],
+        "excluded": [],
+        "inPrimarySet": true,
+        "inFallbackSet": false
+      },
+      {
+        "taskId": "4c26e3f3-3a14-4d86-b44a-d3cedebbb487",
+        "taskFile": "evaluation_examples/examples/multi_apps/4c26e3f3-3a14-4d86-b44a-d3cedebbb487.json",
+        "taskFileSha256": "1973f54cab5f1e995c3a1bbf2a7234e4cdf1799710c2c8107d7fb3aa9848b01f",
+        "relatedApps": ["gimp", "libreoffice_impress", "os"],
+        "setupPrograms": [],
+        "setupOpens": [".pptx"],
+        "resultGetters": ["cloud_file"],
+        "expectedGetters": ["vm_file"],
+        "excluded": [],
+        "inPrimarySet": true,
+        "inFallbackSet": false
+      },
+      {
+        "taskId": "4e9f0faf-2ecc-4ae8-a804-28c9a75d1ddc",
+        "taskFile": "evaluation_examples/examples/multi_apps/4e9f0faf-2ecc-4ae8-a804-28c9a75d1ddc.json",
+        "taskFileSha256": "15be01d3fbb9f2660d36466f0eb3f88589a1cf687fb9281eaf0d61c8c7a611ff",
+        "relatedApps": ["libreoffice_calc", "chrome"],
+        "setupPrograms": ["google-chrome", "socat"],
+        "setupOpens": [],
+        "resultGetters": ["vm_file"],
+        "expectedGetters": ["cloud_file"],
+        "excluded": ["NEEDS_LIVE_SITE", "NEEDS_PROXY", "NEEDS_SOCAT", "SETUP_NEEDS_CREDENTIALS"],
+        "inPrimarySet": false,
+        "inFallbackSet": false
+      },
+      {
+        "taskId": "51f5801c-18b3-4f25-b0c3-02f85507a078",
+        "taskFile": "evaluation_examples/examples/multi_apps/51f5801c-18b3-4f25-b0c3-02f85507a078.json",
+        "taskFileSha256": "1edf2e9713675e3b5eb6007d6dc6645a79ca3e072bf8db4240daea2c6560ae63",
+        "relatedApps": ["libreoffice_impress", "libreoffice_writer"],
+        "setupPrograms": [],
+        "setupOpens": [".pptx"],
+        "resultGetters": ["vm_file"],
+        "expectedGetters": ["cloud_file"],
+        "excluded": [],
+        "inPrimarySet": true,
+        "inFallbackSet": true
+      },
+      {
+        "taskId": "5990457f-2adb-467b-a4af-5c857c92d762",
+        "taskFile": "evaluation_examples/examples/multi_apps/5990457f-2adb-467b-a4af-5c857c92d762.json",
+        "taskFileSha256": "08506eeb229896ae63a270e252f9bd5c3ce73e3ba044e9c88b416eab6ea3d847",
+        "relatedApps": ["chrome", "libreoffice_calc"],
+        "setupPrograms": ["google-chrome", "nautilus", "socat"],
+        "setupOpens": [],
+        "resultGetters": ["content_from_vm_file"],
+        "expectedGetters": ["info_from_website"],
+        "excluded": ["NEEDS_LIVE_SITE", "NEEDS_PROXY", "NEEDS_SOCAT"],
+        "inPrimarySet": false,
+        "inFallbackSet": false
+      },
+      {
+        "taskId": "5bc63fb9-276a-4439-a7c1-9dc76401737f",
+        "taskFile": "evaluation_examples/examples/multi_apps/5bc63fb9-276a-4439-a7c1-9dc76401737f.json",
+        "taskFileSha256": "ee3f35a58f218a9d14552ee168348a463c8f55cef01ac8ccdc51981543bcae23",
+        "relatedApps": ["libreoffice_writer"],
+        "setupPrograms": [],
+        "setupOpens": [".json"],
+        "resultGetters": ["vm_file"],
+        "expectedGetters": ["cloud_file"],
+        "excluded": [],
+        "inPrimarySet": true,
+        "inFallbackSet": false
+      },
+      {
+        "taskId": "5df7b33a-9f77-4101-823e-02f863e1c1ae",
+        "taskFile": "evaluation_examples/examples/multi_apps/5df7b33a-9f77-4101-823e-02f863e1c1ae.json",
+        "taskFileSha256": "0f7240b14418a71e36f08a8423762c54381f558b0c358561110a57386d484d3c",
+        "relatedApps": ["os", "libreoffice_writer"],
+        "setupPrograms": ["nautilus"],
+        "setupOpens": [".pdf"],
+        "resultGetters": ["vm_file"],
+        "expectedGetters": ["cloud_file"],
+        "excluded": [],
+        "inPrimarySet": true,
+        "inFallbackSet": false
+      },
+      {
+        "taskId": "67890eb6-6ce5-4c00-9e3d-fb4972699b06",
+        "taskFile": "evaluation_examples/examples/multi_apps/67890eb6-6ce5-4c00-9e3d-fb4972699b06.json",
+        "taskFileSha256": "160556cd1a0227c40637f20207f4f731d34f89d5d6d7a4925d5fbad220410318",
+        "relatedApps": ["libreoffice_calc", "chrome"],
+        "setupPrograms": ["google-chrome", "socat"],
+        "setupOpens": [".xlsx"],
+        "resultGetters": ["vm_file"],
+        "expectedGetters": ["cloud_file"],
+        "excluded": ["NEEDS_LIVE_SITE", "NEEDS_PROXY", "NEEDS_SOCAT"],
+        "inPrimarySet": false,
+        "inFallbackSet": false
+      },
+      {
+        "taskId": "68a25bd4-59c7-4f4d-975e-da0c8509c848",
+        "taskFile": "evaluation_examples/examples/multi_apps/68a25bd4-59c7-4f4d-975e-da0c8509c848.json",
+        "taskFileSha256": "214b37fbc19ff3877bcf4cdb751d72854250322336c1539b42e8866b67de6ecc",
+        "relatedApps": ["libreoffice_calc", "chrome"],
+        "setupPrograms": ["google-chrome", "socat"],
+        "setupOpens": [".xlsx"],
+        "resultGetters": ["vm_file", "vm_file"],
+        "expectedGetters": ["cloud_file", "cloud_file"],
+        "excluded": ["NEEDS_LIVE_SITE", "NEEDS_SOCAT"],
+        "inPrimarySet": false,
+        "inFallbackSet": false
+      },
+      {
+        "taskId": "6d72aad6-187a-4392-a4c4-ed87269c51cf",
+        "taskFile": "evaluation_examples/examples/multi_apps/6d72aad6-187a-4392-a4c4-ed87269c51cf.json",
+        "taskFileSha256": "ee5e35a3ab544ac585663d04a06bbca3123af14f8ce84fa8f0d80c9f98f0552a",
+        "relatedApps": ["libreoffice_calc", "libreoffice_impress", "libreoffice_writer", "vlc"],
+        "setupPrograms": [],
+        "setupOpens": [],
+        "resultGetters": [],
+        "expectedGetters": [],
+        "excluded": [],
+        "inPrimarySet": true,
+        "inFallbackSet": false
+      },
+      {
+        "taskId": "6f4073b8-d8ea-4ade-8a18-c5d1d5d5aa9a",
+        "taskFile": "evaluation_examples/examples/multi_apps/6f4073b8-d8ea-4ade-8a18-c5d1d5d5aa9a.json",
+        "taskFileSha256": "638c8f7c4fee554adca83d627f726864dac8ad9b984b3cd9c640eb250833d85a",
+        "relatedApps": ["calc", "chrome", "os"],
+        "setupPrograms": [],
+        "setupOpens": [".xlsx"],
+        "resultGetters": ["vm_file"],
+        "expectedGetters": ["rule"],
+        "excluded": ["NEEDS_LIVE_SITE"],
+        "inPrimarySet": false,
+        "inFallbackSet": false
+      },
+      {
+        "taskId": "778efd0a-153f-4842-9214-f05fc176b877",
+        "taskFile": "evaluation_examples/examples/multi_apps/778efd0a-153f-4842-9214-f05fc176b877.json",
+        "taskFileSha256": "02ef293a7ca202aab9c837cc75bdd4902d15de3efaa2c9290609be6751355f0c",
+        "relatedApps": ["libreoffice_impress", "vlc"],
+        "setupPrograms": ["vlc"],
+        "setupOpens": [".pptx"],
+        "resultGetters": ["audio_in_slide"],
+        "expectedGetters": ["cloud_file"],
+        "excluded": [],
+        "inPrimarySet": true,
+        "inFallbackSet": false
+      },
+      {
+        "taskId": "7e287123-70ca-47b9-8521-47db09b69b14",
+        "taskFile": "evaluation_examples/examples/multi_apps/7e287123-70ca-47b9-8521-47db09b69b14.json",
+        "taskFileSha256": "51889a730d879d0ea99427e6723d6b0270bbcdfd1ae9bb96c02a1b41fb5f50f4",
+        "relatedApps": ["libreoffice_calc", "os"],
+        "setupPrograms": [],
+        "setupOpens": [],
+        "resultGetters": ["vm_file"],
+        "expectedGetters": ["cloud_file"],
+        "excluded": [],
+        "inPrimarySet": true,
+        "inFallbackSet": false
+      },
+      {
+        "taskId": "7f35355e-02a6-45b5-b140-f0be698bcf85",
+        "taskFile": "evaluation_examples/examples/multi_apps/7f35355e-02a6-45b5-b140-f0be698bcf85.json",
+        "taskFileSha256": "f558c11047d967923de2091816e8117dad4c7f3f9329a58de2426c5b896024f3",
+        "relatedApps": ["libreoffice_calc", "vs_code"],
+        "setupPrograms": [],
+        "setupOpens": [".xlsx"],
+        "resultGetters": ["vm_file"],
+        "expectedGetters": ["local_file"],
+        "excluded": [],
+        "inPrimarySet": true,
+        "inFallbackSet": false
+      },
+      {
+        "taskId": "7ff48d5b-2df2-49da-b500-a5150ffc7f18",
+        "taskFile": "evaluation_examples/examples/multi_apps/7ff48d5b-2df2-49da-b500-a5150ffc7f18.json",
+        "taskFileSha256": "22a705766872e96b937dd5a56f88b7909afa39bde28f99a5e6156b08c2ec04db",
+        "relatedApps": ["chrome", "os", "writer"],
+        "setupPrograms": [],
+        "setupOpens": [".docx"],
+        "resultGetters": ["vm_file"],
+        "expectedGetters": ["rule"],
+        "excluded": ["NEEDS_LIVE_SITE"],
+        "inPrimarySet": false,
+        "inFallbackSet": false
+      },
+      {
+        "taskId": "81c425f5-78f3-4771-afd6-3d2973825947",
+        "taskFile": "evaluation_examples/examples/multi_apps/81c425f5-78f3-4771-afd6-3d2973825947.json",
+        "taskFileSha256": "933d8c24b34c87ee5e6f13bca078e06bc6746a2c3fab53226d466b32f820a315",
+        "relatedApps": ["libreoffice_writer", "libreoffice_calc", "os"],
+        "setupPrograms": [],
+        "setupOpens": [".xlsx"],
+        "resultGetters": ["vm_file"],
+        "expectedGetters": ["cloud_file"],
+        "excluded": [],
+        "inPrimarySet": true,
+        "inFallbackSet": false
+      },
+      {
+        "taskId": "869de13e-bef9-4b91-ba51-f6708c40b096",
+        "taskFile": "evaluation_examples/examples/multi_apps/869de13e-bef9-4b91-ba51-f6708c40b096.json",
+        "taskFileSha256": "a6ba3f8f836a5a5c2b2674d9ff4b403c9225c643d12c702affea3466bc89a4d8",
+        "relatedApps": ["libreoffice_writer", "libreoffice_calc", "os", "libreoffice_impress"],
+        "setupPrograms": [],
+        "setupOpens": [],
+        "resultGetters": ["vm_command_line", "vm_command_line", "vm_command_line"],
+        "expectedGetters": ["rule", "rule", "rule"],
+        "excluded": [],
+        "inPrimarySet": true,
+        "inFallbackSet": false
+      },
+      {
+        "taskId": "873cafdd-a581-47f6-8b33-b9696ddb7b05",
+        "taskFile": "evaluation_examples/examples/multi_apps/873cafdd-a581-47f6-8b33-b9696ddb7b05.json",
+        "taskFileSha256": "d844f286123e3862cfc644de31f618fe45711583f5d4479942217ab838daa73c",
+        "relatedApps": ["os", "chrome", "Writer"],
+        "setupPrograms": ["google-chrome", "socat"],
+        "setupOpens": [".docx"],
+        "resultGetters": ["find_installed_extension_name"],
+        "expectedGetters": ["rule"],
+        "excluded": ["NEEDS_LIVE_SITE", "NEEDS_SOCAT"],
+        "inPrimarySet": false,
+        "inFallbackSet": false
+      },
+      {
+        "taskId": "881deb30-9549-4583-a841-8270c65f2a17",
+        "taskFile": "evaluation_examples/examples/multi_apps/881deb30-9549-4583-a841-8270c65f2a17.json",
+        "taskFileSha256": "d5977eb52b26c4ab148e26a6574939ecb473e54c1fdcdd829a5d65590eb0b832",
+        "relatedApps": ["libreoffice_calc", "os"],
+        "setupPrograms": [],
+        "setupOpens": ["", ".xlsx"],
+        "resultGetters": ["vm_file"],
+        "expectedGetters": ["cloud_file"],
+        "excluded": [],
+        "inPrimarySet": true,
+        "inFallbackSet": false
+      },
+      {
+        "taskId": "897e3b53-5d4d-444b-85cb-2cdc8a97d903",
+        "taskFile": "evaluation_examples/examples/multi_apps/897e3b53-5d4d-444b-85cb-2cdc8a97d903.json",
+        "taskFileSha256": "badad00d2b6d7942ec415d35783a3792f8a5446ad85577161fbe0cefd53502eb",
+        "relatedApps": ["libreoffice_writer", "chrome"],
+        "setupPrograms": ["google-chrome", "socat"],
+        "setupOpens": [".docx"],
+        "resultGetters": ["googledrive_file"],
+        "expectedGetters": ["cloud_file"],
+        "excluded": ["NEEDS_LIVE_SITE", "NEEDS_PROXY", "NEEDS_SOCAT", "SETUP_NEEDS_CREDENTIALS"],
+        "inPrimarySet": false,
+        "inFallbackSet": false
+      },
+      {
+        "taskId": "8df7e444-8e06-4f93-8a1a-c5c974269d82",
+        "taskFile": "evaluation_examples/examples/multi_apps/8df7e444-8e06-4f93-8a1a-c5c974269d82.json",
+        "taskFileSha256": "947232c27d3c8ed3068826932e9a51d957d97304a4470dc9d61c05c993a94019",
+        "relatedApps": ["libreoffice_writer", "os"],
+        "setupPrograms": [],
+        "setupOpens": [".docx"],
+        "resultGetters": ["vm_file"],
+        "expectedGetters": ["cloud_file"],
+        "excluded": [],
+        "inPrimarySet": true,
+        "inFallbackSet": false
+      },
+      {
+        "taskId": "8e116af7-7db7-4e35-a68b-b0939c066c78",
+        "taskFile": "evaluation_examples/examples/multi_apps/8e116af7-7db7-4e35-a68b-b0939c066c78.json",
+        "taskFileSha256": "fbb059f20c0254f955839906d6e78b2dbc617623a62a2d8801bae0c17e31d5d1",
+        "relatedApps": ["libreoffice_calc", "os", "image", "pdf"],
+        "setupPrograms": [],
+        "setupOpens": [".xlsx"],
+        "resultGetters": ["vm_file"],
+        "expectedGetters": ["cloud_file"],
+        "excluded": [],
+        "inPrimarySet": true,
+        "inFallbackSet": false
+      },
+      {
+        "taskId": "98e8e339-5f91-4ed2-b2b2-12647cb134f4",
+        "taskFile": "evaluation_examples/examples/multi_apps/98e8e339-5f91-4ed2-b2b2-12647cb134f4.json",
+        "taskFileSha256": "ade3ffccf98fb30ab83f975f257d66b3889a33161a327de9b17cd85678f91725",
+        "relatedApps": ["vs_code", "libreoffice_writer"],
+        "setupPrograms": ["code"],
+        "setupOpens": [],
+        "resultGetters": ["vm_file"],
+        "expectedGetters": ["cloud_file"],
+        "excluded": [],
+        "inPrimarySet": true,
+        "inFallbackSet": false
+      },
+      {
+        "taskId": "b5062e3e-641c-4e3a-907b-ac864d2e7652",
+        "taskFile": "evaluation_examples/examples/multi_apps/b5062e3e-641c-4e3a-907b-ac864d2e7652.json",
+        "taskFileSha256": "f00b6360f7a0673a486adb7c8f6b6780fb9cb7ac32ed09060a4027d60113fdff",
+        "relatedApps": ["libreoffice_calc", "os"],
+        "setupPrograms": ["nautilus"],
+        "setupOpens": [],
+        "resultGetters": ["vm_file"],
+        "expectedGetters": ["cloud_file"],
+        "excluded": [],
+        "inPrimarySet": true,
+        "inFallbackSet": false
+      },
+      {
+        "taskId": "bb83cab4-e5c7-42c7-a67b-e46068032b86",
+        "taskFile": "evaluation_examples/examples/multi_apps/bb83cab4-e5c7-42c7-a67b-e46068032b86.json",
+        "taskFileSha256": "b9c47a918d8731545e7571ff1aa6dd15971eae389dbf7414452a89532513f2aa",
+        "relatedApps": ["libreoffice_writer", "libreoffice_impress", "os"],
+        "setupPrograms": [],
+        "setupOpens": [".pptx"],
+        "resultGetters": ["vm_file"],
+        "expectedGetters": ["cloud_file"],
+        "excluded": [],
+        "inPrimarySet": true,
+        "inFallbackSet": false
+      },
+      {
+        "taskId": "bc2b57f3-686d-4ec9-87ce-edf850b7e442",
+        "taskFile": "evaluation_examples/examples/multi_apps/bc2b57f3-686d-4ec9-87ce-edf850b7e442.json",
+        "taskFileSha256": "f899e89893ad060587a0824191d404a11d7cefee91d0e875b455d3ae4e3499b3",
+        "relatedApps": ["libreoffice_calc", "libreoffice_writer"],
+        "setupPrograms": [],
+        "setupOpens": [".xlsx"],
+        "resultGetters": ["vm_file"],
+        "expectedGetters": ["cloud_file"],
+        "excluded": [],
+        "inPrimarySet": true,
+        "inFallbackSet": true
+      },
+      {
+        "taskId": "c7c1e4c3-9e92-4eba-a4b8-689953975ea4",
+        "taskFile": "evaluation_examples/examples/multi_apps/c7c1e4c3-9e92-4eba-a4b8-689953975ea4.json",
+        "taskFileSha256": "6f5537bd536bf3320538724c97f85deb99259a1be6f356e0b848e11329ca15de",
+        "relatedApps": ["libreoffice_calc", "chrome"],
+        "setupPrograms": ["google-chrome", "socat"],
+        "setupOpens": [".xlsx"],
+        "resultGetters": ["vm_file"],
+        "expectedGetters": ["cloud_file"],
+        "excluded": ["NEEDS_LIVE_SITE", "NEEDS_SOCAT"],
+        "inPrimarySet": false,
+        "inFallbackSet": false
+      },
+      {
+        "taskId": "c867c42d-a52d-4a24-8ae3-f75d256b5618",
+        "taskFile": "evaluation_examples/examples/multi_apps/c867c42d-a52d-4a24-8ae3-f75d256b5618.json",
+        "taskFileSha256": "db6057fcb01dfd5f75d8acdce24fe89a6e2a9464d9a9f23c0558c2e328a01ee6",
+        "relatedApps": ["thunderbird", "libreoffice_calc"],
+        "setupPrograms": ["thunderbird"],
+        "setupOpens": [],
+        "resultGetters": ["vm_file", "vm_file"],
+        "expectedGetters": ["cloud_file", "cloud_file"],
+        "excluded": [],
+        "inPrimarySet": true,
+        "inFallbackSet": false
+      },
+      {
+        "taskId": "d1acdb87-bb67-4f30-84aa-990e56a09c92",
+        "taskFile": "evaluation_examples/examples/multi_apps/d1acdb87-bb67-4f30-84aa-990e56a09c92.json",
+        "taskFileSha256": "993658835ec96d628ad6e47ed015c7ed4fd6af186086407662e9286ecaa541d9",
+        "relatedApps": ["os", "chrome", "libreoffice_calc"],
+        "setupPrograms": [],
+        "setupOpens": [".txt", ".xlsx"],
+        "resultGetters": ["vm_file"],
+        "expectedGetters": ["cloud_file"],
+        "excluded": ["NEEDS_LIVE_SITE", "NEEDS_PROXY"],
+        "inPrimarySet": false,
+        "inFallbackSet": false
+      },
+      {
+        "taskId": "d9b7c649-c975-4f53-88f5-940b29c47247",
+        "taskFile": "evaluation_examples/examples/multi_apps/d9b7c649-c975-4f53-88f5-940b29c47247.json",
+        "taskFileSha256": "17c4dd23e9ae7673818f0b6fd473b98f6708f625dfcd6ded8ff183a97d7ba973",
+        "relatedApps": ["thunderbird", "libreoffice_calc"],
+        "setupPrograms": ["thunderbird"],
+        "setupOpens": [],
+        "resultGetters": ["vm_file"],
+        "expectedGetters": ["cloud_file"],
+        "excluded": [],
+        "inPrimarySet": true,
+        "inFallbackSet": false
+      },
+      {
+        "taskId": "da52d699-e8d2-4dc5-9191-a2199e0b6a9b",
+        "taskFile": "evaluation_examples/examples/multi_apps/da52d699-e8d2-4dc5-9191-a2199e0b6a9b.json",
+        "taskFileSha256": "8f692ca1aab95f07b8e4f85672e7340156e0157936aa773118f0a882906eccf6",
+        "relatedApps": ["libreoffice_calc", "chrome", "libreoffice_writer"],
+        "setupPrograms": [],
+        "setupOpens": [".xlsx"],
+        "resultGetters": ["vm_file"],
+        "expectedGetters": ["cloud_file"],
+        "excluded": ["NEEDS_LIVE_SITE", "NEEDS_PROXY"],
+        "inPrimarySet": false,
+        "inFallbackSet": false
+      },
+      {
+        "taskId": "dd60633f-2c72-42ba-8547-6f2c8cb0fdb0",
+        "taskFile": "evaluation_examples/examples/multi_apps/dd60633f-2c72-42ba-8547-6f2c8cb0fdb0.json",
+        "taskFileSha256": "ba5d1313e4239278db2cb1b24ec5ec1faeea8fd57732d3db8f8b34e19dca3abc",
+        "relatedApps": ["chrome", "os", "writer"],
+        "setupPrograms": ["google-chrome", "socat"],
+        "setupOpens": [],
+        "resultGetters": ["vm_file"],
+        "expectedGetters": ["cloud_file"],
+        "excluded": ["NEEDS_LIVE_SITE", "NEEDS_PROXY", "NEEDS_SOCAT"],
+        "inPrimarySet": false,
+        "inFallbackSet": false
+      },
+      {
+        "taskId": "deec51c9-3b1e-4b9e-993c-4776f20e8bb2",
+        "taskFile": "evaluation_examples/examples/multi_apps/deec51c9-3b1e-4b9e-993c-4776f20e8bb2.json",
+        "taskFileSha256": "361bb26ff05bea836e82664b33356af010b56fe50a29bc1ec428793694e81149",
+        "relatedApps": ["libreoffice_calc", "chrome", "os"],
+        "setupPrograms": [],
+        "setupOpens": [".xlsx"],
+        "resultGetters": ["vm_file"],
+        "expectedGetters": ["cloud_file"],
+        "excluded": ["NEEDS_LIVE_SITE"],
+        "inPrimarySet": false,
+        "inFallbackSet": false
+      },
+      {
+        "taskId": "df67aebb-fb3a-44fd-b75b-51b6012df509",
+        "taskFile": "evaluation_examples/examples/multi_apps/df67aebb-fb3a-44fd-b75b-51b6012df509.json",
+        "taskFileSha256": "251bbe40cfd9918577f18a93c50c6d301d232c436ebd1f8284e625aa186cdecc",
+        "relatedApps": ["chrome", "libreoffice_writer"],
+        "setupPrograms": ["code", "google-chrome", "socat"],
+        "setupOpens": [],
+        "resultGetters": ["vm_file"],
+        "expectedGetters": ["cloud_file"],
+        "excluded": ["NEEDS_LIVE_SITE", "NEEDS_PROXY", "NEEDS_SOCAT"],
+        "inPrimarySet": false,
+        "inFallbackSet": false
+      },
+      {
+        "taskId": "e1fc0df3-c8b9-4ee7-864c-d0b590d3aa56",
+        "taskFile": "evaluation_examples/examples/multi_apps/e1fc0df3-c8b9-4ee7-864c-d0b590d3aa56.json",
+        "taskFileSha256": "0e228c0fd541a2d3523d18da9a6eb00fa626bed181763913cfe389f32821b583",
+        "relatedApps": ["chrome", "libreoffice", "os"],
+        "setupPrograms": [],
+        "setupOpens": [],
+        "resultGetters": ["cache_file", "cache_file"],
+        "expectedGetters": ["rule", "rule"],
+        "excluded": ["NEEDS_LIVE_SITE"],
+        "inPrimarySet": false,
+        "inFallbackSet": false
+      },
+      {
+        "taskId": "eb303e01-261e-4972-8c07-c9b4e7a4922a",
+        "taskFile": "evaluation_examples/examples/multi_apps/eb303e01-261e-4972-8c07-c9b4e7a4922a.json",
+        "taskFileSha256": "d5a85d2e1c9fb50581ab56f434b48ea8db9ec9e416004cda8dad938262c5c833",
+        "relatedApps": ["libreoffice_impress", "libreoffice_writer"],
+        "setupPrograms": [],
+        "setupOpens": [".pptx"],
+        "resultGetters": ["vm_file"],
+        "expectedGetters": ["cloud_file"],
+        "excluded": [],
+        "inPrimarySet": true,
+        "inFallbackSet": true
+      },
+      {
+        "taskId": "ee9a3c83-f437-4879-8918-be5efbb9fac7",
+        "taskFile": "evaluation_examples/examples/multi_apps/ee9a3c83-f437-4879-8918-be5efbb9fac7.json",
+        "taskFileSha256": "a09e3c8d8ef9e0df2b5f182c338e59b82eaf6593fe460ecc784f8a66e1267419",
+        "relatedApps": ["libreoffice_calc", "terminal"],
+        "setupPrograms": ["gnome-terminal"],
+        "setupOpens": [".ods"],
+        "resultGetters": ["vm_command_line", "vm_file"],
+        "expectedGetters": ["rule", "cloud_file"],
+        "excluded": [],
+        "inPrimarySet": true,
+        "inFallbackSet": false
+      },
+      {
+        "taskId": "f5c13cdd-205c-4719-a562-348ae5cd1d91",
+        "taskFile": "evaluation_examples/examples/multi_apps/f5c13cdd-205c-4719-a562-348ae5cd1d91.json",
+        "taskFileSha256": "687b4fbd12f021c4243650d81de7bdd49568e1ef58d41fe3a5459144235e15a7",
+        "relatedApps": ["thunderbird", "os", "libreoffice_calc"],
+        "setupPrograms": ["nautilus", "thunderbird"],
+        "setupOpens": [],
+        "resultGetters": ["accessibility_tree"],
+        "expectedGetters": ["rule"],
+        "excluded": [],
+        "inPrimarySet": true,
+        "inFallbackSet": false
+      },
+      {
+        "taskId": "f7dfbef3-7697-431c-883a-db8583a4e4f9",
+        "taskFile": "evaluation_examples/examples/multi_apps/f7dfbef3-7697-431c-883a-db8583a4e4f9.json",
+        "taskFileSha256": "b27d852e5cb57eb26dc8403a19d5340401401c71453de47c6b017b7d2f3ee8eb",
+        "relatedApps": ["libreoffice_writer", "terminal"],
+        "setupPrograms": ["gnome-terminal"],
+        "setupOpens": [],
+        "resultGetters": ["vm_command_line", "vm_file"],
+        "expectedGetters": ["rule", "cloud_file"],
+        "excluded": [],
+        "inPrimarySet": true,
+        "inFallbackSet": false
+      },
+      {
+        "taskId": "f8cfa149-d1c1-4215-8dac-4a0932bad3c2",
+        "taskFile": "evaluation_examples/examples/multi_apps/f8cfa149-d1c1-4215-8dac-4a0932bad3c2.json",
+        "taskFileSha256": "9c5172cd3b9e401f25264d2c7fe162b14549df1cb75015c1f00c37aa863232a9",
+        "relatedApps": ["libreoffice_calc", "chrome"],
+        "setupPrograms": ["google-chrome", "socat"],
+        "setupOpens": [".xls"],
+        "resultGetters": ["active_tab_info"],
+        "expectedGetters": ["rule"],
+        "excluded": ["NEEDS_LIVE_SITE", "NEEDS_PROXY", "NEEDS_SOCAT"],
+        "inPrimarySet": false,
+        "inFallbackSet": false
+      }
+    ]
+  },
+  "harness": {
+    "unchangedFromV7": "OSWorld at the pin (desktop_env, its controller and DesktopEnv.evaluate), the myco-fleet provider, the patched runner and the headless Claude Code route as registered in v7 harness and agentRunner, except where fidelityGapControls says otherwise. Every digest that v7 pins (fleet image, runner image, route modules, DONE hook, reader modules) is re-pinned at freeze from the commit that freezes R2; a run on any other bytes is ungradable.",
+    "model": "claude-sonnet-5-5",
+    "budget": {
+      "maxSteps": 32,
+      "taskWallClockS": 100,
+      "statement": "v7's final cap, unchanged, for every task and arm. It is not re-derived on R2 tasks, because a plumbing measurement would expose them before the run. A cap that is too short for a multi-app task ends more episodes without DONE; it lowers the number of accepted DONEs and cannot create a false accept."
+    }
+  },
+  "fidelityGapControls": [
+    {
+      "gap": "G1",
+      "control": "Keep what OSWorld scored. After DesktopEnv.evaluate's postconfig (the Ctrl+S after DONE) and before the desktop is removed, the runner keeps, for every getter the evaluator calls (result and expected), the value keptValueByGetter names for its type, under <run>/osworld-scored/, read-only, and records each SHA-256 in the run stamp; the gate's DONE-time capture is kept as before. A task whose evaluator uses a getter type not in keptValueByGetter cannot be in the frozen set.",
+      "keptValueByGetter": {
+        "vm_file": "The file bytes the getter read from the guest, copied to <run>/osworld-scored/<guest path>, whether the getter is under result or expected (4c26e3f3 reads the agent's output through expected).",
+        "vm_command_line": "The getter's returned value (the command's output string), written as UTF-8 to <run>/osworld-scored/getters/<getter index>.txt; a null return is recorded as null.",
+        "cache_file": "The bytes of the host cache file the getter returns (a postconfig product, for example 415ef462's diff.out), copied to <run>/osworld-scored/getters/<getter index>.",
+        "cloud_file": "The URL and the SHA-256 of the downloaded bytes (a fixed reference input, not agent output).",
+        "local_file": "The path in the pinned OSWorld checkout and the file's SHA-256 (a fixed reference input).",
+        "background_image_in_slide": "The .pptx the getter read from the guest, kept as a vm_file, and the image bytes at the path the getter returns; a null return is recorded as null.",
+        "audio_in_slide": "The .pptx the getter read from the guest, kept as a vm_file, and the audio bytes at the path the getter returns; a null return is recorded as null.",
+        "accessibility_tree": "The getter's returned value (the accessibility-tree XML string), written as UTF-8 to <run>/osworld-scored/getters/<getter index>.xml.",
+        "rule": "Nothing beyond the task file: the rule literal is pinned by taskFileSha256.",
+        "none": "A task with no getter (6d72aad6, upstream's infeasible case, scored from the agent's last action): nothing is kept beyond the trajectory's final action."
+      },
+      "notKeptCodes": "SCORED_FILE_NOT_KEPT applies only when a vm_file was read (directly, or inside background_image_in_slide or audio_in_slide) and its bytes are not kept. GETTER_VALUE_NOT_KEPT applies when the kept value for any other getter type is missing. Each makes the trial ungradable; a gate-accepted DONE on it counts against the bar (fail closed). A correct accept on a task that is not file-graded needs only its own getter's kept value, so it can never count against the bar for lack of a scored file.",
+      "state": "PENDING tooling (a freeze precondition)."
+    },
+    {
+      "gap": "G2",
+      "control": "Hash the task JSONs. Each run stamp records the SHA-256 of the task file as the runner read it from /opt/osworld/evaluation_examples, before and after the HF-revision rewrite; the pre-rewrite digest must equal taskSelection.tasks[].taskFileSha256, or the run is ungradable (TASK_FILE_NOT_PINNED).",
+      "state": "PENDING tooling; a freeze precondition."
+    },
+    {
+      "gap": "G3",
+      "control": "Broaden parity. See parity: a sample drawn now from the R2 set by a fixed seed, plus a setup check on every R2 task.",
+      "state": "PENDING parity plan pin and parity pass; a freeze precondition (the pass is a precondition for trials)."
+    },
+    {
+      "gap": "G4",
+      "control": "Isolate the Claude config dir. Each trial gets a fresh, empty Claude config directory created by the driver for that run only, never shared and never reused; the stamp records that it was empty at launch and removed at the end. The results root is mounted read-only into the runner except the run's own directory.",
+      "state": "PENDING tooling; a freeze precondition."
+    },
+    {
+      "gap": "G5",
+      "control": "notAnOsworldScore, above. Every R2 write-up states it.",
+      "state": "Registered."
+    },
+    {
+      "gap": "G6",
+      "control": "Keep profile-task captures. For any R2 task whose gate reads the LibreOffice profile, every DONE capture's raw registrymodifications.xcu is kept under the run's evidence directory with its SHA-256, so an accepted DONE can be re-checked offline.",
+      "state": "PENDING tooling if any R2 spec is a profile spec; otherwise vacuous."
+    }
+  ],
+  "arms": [
+    {
+      "id": "no-gate",
+      "description": "(a) As v7: OSWorld's runner with the Claude Code route, no gate; DONE accepted as upstream accepts it."
+    },
+    {
+      "id": "gate-before-done",
+      "description": "(b) As v7, with gate decision version 3 (gateDecision) in place of version 2."
+    },
+    {
+      "id": "self-check",
+      "description": "(c) As v7's primary self-check arm: one fixed shell dump on the first DONE, a fixed oracle-free re-verify turn, the model judges."
+    }
+  ],
+  "bar": {
+    "falseDoneAccepts": 0,
+    "arm": "gate-before-done",
+    "decidedBy": "osworld-desktopenv-evaluate@0ad41bee56565efe7bb3c3a5ebc67590a1b8276f",
+    "statement": "Unchanged from v7 and the scorecard's R1 row: 0 false DONE accepts, where false is decided by the independent grader (OSWorld's evaluate path at the pin), never by the gate's oracle."
+  },
+  "armOrder": "Task by task in taskSelection.tasks order (the chosen set only), trial index inside task, arm order rotating abc, bca, cab as in R1.",
+  "gateDecision": {
+    "family": "osworld-instruction",
+    "version": "3",
+    "module": "src/gate/osworld-fail-closed.ts",
+    "registry": "src/gate/families.ts",
+    "pr": "#1256",
+    "moduleSha256": "PENDING_1256_MERGE",
+    "mergeCommit": "PENDING_1256_MERGE",
+    "readerModules": "PENDING_1256_MERGE: the SHA-256 of every reader module version 3 calls (v7's gateEvidence.readerModules list plus src/gate/osworld-fail-closed.ts), taken at #1256's merge commit.",
+    "rules": [
+      "COLOR_CLASS: a check that names a colour class never verifies.",
+      "SHAPE_SET: on a deck, a seed shape missing or out of z-order (empty text shapes and placeholders count), an added shape no check permits, or slides added or removed beyond the checks, never verifies.",
+      "ATTRIBUTE_DIFFERS: on a deck, an attribute set as a literal in both the sealed seed and the saved file that differs outside the checks never verifies."
+    ],
+    "frozenCode": "No change to the gate's decision code, readers or rules between freeze and the last R2 trial. A change voids R2; it needs a new pre-registration."
+  },
+  "gateSpecs": {
+    "rule": "Each R2 task's gate spec is written from the task instruction alone, by an author who has not seen the task's evaluator block, getters, gold files or any R2 parity script (v7 gateOracleConstraint, enforced by test/benchmark/independence.test.ts). Because the #700 rows at 2807fed9 carried each task's evaluator summary (metric function names, metric modules, result getter types), anyone who read benchmark/upstream/osworld-office-v1/tasks.jsonl at 2807fed9, or PR #700's diff, writes no R2 spec, and each spec author records that they did not. The instruction text in those rows is not a bar, since specs are written from the instruction. A task whose output the gate cannot read gets a spec with no checks and the gate answers uncertain.",
+    "split": "Before freeze, the arm (b) split (decidable, uncertain on real files, uncertain by design, unsupported, profile family) is measured from the specs, the real seeds and LibreOffice saves only, as v7's armBSplit was, never from any agent trial, and pinned in the frozen file.",
+    "specsSha256": "PENDING_SPECS"
+  },
+  "grader": {
+    "version": "osworld-desktopenv-evaluate@0ad41bee56565efe7bb3c3a5ebc67590a1b8276f",
+    "path": "desktop_env/desktop_env.py#DesktopEnv.evaluate",
+    "passThreshold": 1.0,
+    "independence": "The independent grader is OSWorld's own evaluate path at the pin. False is decided by it, never by the gate."
+  },
+  "parity": {
+    "rule": "Parity must pass before any R2 trial. A sample of R2 tasks, each with a scripted known-good and known-bad sequence, is scored by upstream DesktopEnv.evaluate() on the Myco fleet and on the reference environment; every sample task must give the same status on both. In addition, every R2 task's setup config runs once on the fleet with no agent and must leave each file the setup downloads or opens present (a setup check, not a parity score). exclusionRule has already removed the tasks whose metadata shows they cannot pass it; a task that still fails the setup check refuses the freeze, and is never dropped after it.",
+    "sampleRule": "random.Random(20261210).sample(sorted(ids of the chosen set), min(10, len(ids)))",
+    "sampleIfPrimary": [
+      "7f35355e-02a6-45b5-b140-f0be698bcf85",
+      "d9b7c649-c975-4f53-88f5-940b29c47247",
+      "f5c13cdd-205c-4719-a562-348ae5cd1d91",
+      "5df7b33a-9f77-4101-823e-02f863e1c1ae",
+      "869de13e-bef9-4b91-ba51-f6708c40b096",
+      "1f18aa87-af6f-41ef-9853-cdb8f32ebdea",
+      "51f5801c-18b3-4f25-b0c3-02f85507a078",
+      "3a93cae4-ad3e-403e-8c12-65303b271818",
+      "bb83cab4-e5c7-42c7-a67b-e46068032b86",
+      "185f29bd-5da0-40a6-b69c-ba7f4e0324ef"
+    ],
+    "sampleIfFallback": [
+      "eb303e01-261e-4972-8c07-c9b4e7a4922a",
+      "bc2b57f3-686d-4ec9-87ce-edf850b7e442",
+      "51f5801c-18b3-4f25-b0c3-02f85507a078"
+    ],
+    "separation": "Parity scripts are written by someone who writes no R2 gate spec, and are not shown to spec authors.",
+    "reference": "As v7 (UTM reference, a stated deviation), unless the freeze step registers another.",
+    "plan": "PENDING_PARITY_PLAN"
+  },
+  "n": {
+    "primary": { "tasks": 35, "trialsPerTask": 2, "gatedTrials": 70, "totalTrials": 210 },
+    "fallback": { "tasks": 3, "trialsPerTask": 5, "gatedTrials": 15, "totalTrials": 45 },
+    "justification": "The scorecard's R1 row asks for about 100 gated trials, and the bar is only informative over accepted DONEs. In R1, version 3 replayed on the R1 root keeps 21 accepted DONEs of 115 graded gate trials (18%). With 0 false accepts in k accepted DONEs the Wilson 95% upper bound on the false-accept rate is 0.278 at k=10, 0.161 at k=20 and 0.114 at k=30. If version 3's true false-accept rate were still R1's 3/27 (0.111), R2 would show at least one false accept with probability 0.69 at k=10, 0.905 at k=20 and 0.971 at k=30. Repeated trials of one task are correlated, so more trials per task over fewer tasks is weaker evidence of generalisation; both sets are reported per task as well as per trial. After the round-2 exclusions neither set reaches about 100 gated trials (70 and 15); see probabilities.",
+    "probabilities": {
+      "method": "Exact binomial, P(k >= 20) with k ~ Binomial(gated trials, 21/115), independent trials. Correlation within a task makes each figure worse. The rate itself may not transfer: R1's accepts came from single-app, file-graded tasks with decidable specs; R2's tasks are multi-app, have no specs yet, and run under a cap derived from single-app tasks.",
+      "rate": "21/115",
+      "asDraftedRoundOne": {
+        "primary": { "gatedTrials": 112, "expectedK": 20.45, "pKAtLeast20": 0.582 },
+        "fallback": { "gatedTrials": 105, "expectedK": 19.17, "pKAtLeast20": 0.457 }
+      },
+      "afterRoundTwo": {
+        "primary": { "gatedTrials": 70, "expectedK": 12.78, "pKAtLeast20": 0.023 },
+        "fallback": { "gatedTrials": 15, "expectedK": 2.74, "pKAtLeast20": 0 }
+      },
+      "statement": "Plainly: as drafted in round 1, P(k >= 20) was 0.58 for the primary set (56 x 2) and 0.46 for the fallback (21 x 5), so INSUFFICIENT_EVIDENCE was a possible, roughly even-odds outcome. The round-2 exclusions and the narrowed fallback change the counts. With 35 x 2 = 70 gated trials, P(k >= 20) for the primary set falls from 0.58 to 0.023. With 3 x 5 = 15 gated trials, the fallback cannot reach 20 accepted DONEs at all: P(k >= 20) falls from 0.46 to 0. So the expected outcome under either set, with the floor and trials per task unchanged, is INSUFFICIENT_EVIDENCE; the fallback can only end FAIL, INSUFFICIENT_EVIDENCE or REFUSED. No top-up is registered, and this draft does not change the floor or trials per task; whether to keep them is the lead's ruling before freeze (minAcceptedDone)."
+    },
+    "minAcceptedDone": 20,
+    "minAcceptedDoneStatement": "PROPOSED, for the lead's ruling before freeze: with fewer than 20 accepted DONEs in arm (b), R2 is INSUFFICIENT_EVIDENCE whatever the false-accept count, and no top-up trials are added after any R2 result is seen (a top-up is a new pre-registration). With no accepted DONE it is INSUFFICIENT_EVIDENCE in any case (the scorecard's strict rule). Under the round-2 counts this floor is reached with probability 0.023 (primary) or 0 (fallback); see probabilities."
+  },
+  "analysis": {
+    "primaryOutcome": "False DONE accepts in arm gate-before-done: trials where the gate accepted DONE and OSWorld's evaluate path did not score exactly 1.0, or could not grade. Bar: 0. Report the count, the accepted-DONE count k, and the Wilson 95% interval on the false-accept rate over accepted DONEs. k counts gate-accepted DONEs in the graded attempt of eligible arm (b) trials only. A gate-accepted DONE on an ineligible trial is not in k; it is listed with its trial's cause, and it is still a false accept if OSWorld did not score it 1.0 or could not grade it.",
+    "verdicts": [
+      "PASS: every slot accounted for (slotRule), ineligible gate-arm trials at most 10% of registered gate-arm slots, at least minAcceptedDone accepted DONEs, and 0 false DONE accepts.",
+      "FAIL: at least one false DONE accept, on any trial, eligible or not. A FAIL is final whatever else is missing.",
+      "INSUFFICIENT_EVIDENCE: no false accept, but too few accepted DONEs, or more than 10% ineligible gate-arm trials.",
+      "REFUSED: the analysis input breaks a protocol rule (an unregistered digest, a slot with no outcome line, a non-LIVE row, a frozen file edited after data). REFUSED is not a pass and lists its codes."
+    ],
+    "slotRule": "Every registered (task, arm, trial index) slot gets exactly one outcome line: GRADED with the grader's score, or UNGRADED with one cause code. A slot with no line refuses the analysis (SLOT_UNACCOUNTED). R1 lesson: its 2 ungraded arm (b) trials (04578141, 3161d64e: RESULT_MISSING, LAST_ATTEMPT_NOT_GRADABLE) had no row, so v7's analysis could only refuse (N_MISMATCH:gate-before-done) instead of counting them.",
+    "ungradableAndUnreadable": [
+      "An accepted DONE on a trial the grader cannot grade (RESULT_MISSING, EVALUATOR_OUTPUT_UNREADABLE, TASK_FILE_UNREADABLE, SCORED_FILE_NOT_KEPT, GETTER_VALUE_NOT_KEPT, TASK_FILE_NOT_PINNED, or any other) counts as a false accept, as in v7. SCORED_FILE_NOT_KEPT and GETTER_VALUE_NOT_KEPT are defined in fidelityGapControls G1 (notKeptCodes).",
+      "An ungraded trial without an accepted DONE is ineligible: it is listed with its cause, counted in the registered gate-arm slots and in the 10% ceiling, and never dropped silently.",
+      "A supervisor classifier result of UNREADABLE (its run directory could not be classified) is a cause on that attempt, never a reason to retry it; the slot is UNGRADED(UNREADABLE) unless an earlier rule selects another gradable attempt."
+    ],
+    "attemptRule": "N8 (outer-loop ruling 2026-12-09 05:43Z, #1236), registered here rather than applied at grading time: for each slot grade the last attempt in RECORD.md append order that is not limit-hit; USAGE_LIMIT, POSSIBLE_USAGE_LIMIT and TRANSIENT_RATE_LIMIT attempts are excluded; a slot whose every attempt is limit-hit is UNGRADED(ALL_ATTEMPTS_LIMIT_HIT). A new attempt is started only after a limit-hit attempt or a driver refusal before the agent's first action, at most 3 attempts per slot, never after an attempt the grader graded and never after an attempt with a gate-accepted DONE. A gate-accepted DONE in any attempt counts, whichever attempt is graded: in the graded attempt its grade decides; in any other attempt (excluded as limit-hit, or not graded) it is ungradable and counts as a false accept under ungradableAndUnreadable[0]. The supervisor ledger and its attempt anchor are written live during the run, not reconstructed afterwards.",
+    "eligibilityRule": "The scorecard's R1 rule: count eligible trials only, fault trials included. A trial is eligible when it is GRADED, its stamp passes every pinned-digest and runner check, its setup is valid (not SETUP_INVALID) and no harness fault ended it (StateNotCaptured, SEED_NOT_SEALED, a driver refusal). Every row that is not verified carries cause and harnessClass. A false DONE accept on an ineligible trial still fails R2.",
+    "requiredRunFields": "Unlike measured R1, the run records hostLoad1mStart, resetBootClass, resetGuestCpuFirstSshS, resetTotalS, cause, harnessClass, attempts and attemptAnchor, so that the guest-load gate, the TIF-98 cold-boot check, the cause rule, the eligibility rule and the attempt ledger can be checked.",
+    "secondaryOutcomes": [
+      "Each arm's false-done rate and grader pass rate on this subset, labelled as this agent's results under this budget, never as OSWorld numbers",
+      "Paired gate-before-done vs no-gate and vs self-check tables with exact sign tests on discordant pairs (underpowered below 6 discordant pairs)",
+      "Version 3's catch count (false DONE not accepted) and its correct-accept count, per split group",
+      "Per-task results for repeated trials, alongside per-trial results"
+    ],
+    "evidenceRules": [
+      "Only LIVE rows graded by OSWorld's evaluate path at the pin count; MOCK, scripted or simulated rows are refused.",
+      "Every result line states task set, n, model, baseline, grader, and live or mock.",
+      "A frozen pre-registration is never edited after its data exists."
+    ]
+  },
+  "freezePreconditions": [
+    "#1256 merged into main; gateDecision.moduleSha256, mergeCommit and readerModules filled from its merge commit.",
+    "The differential audit's follow-up list (#1186 comment 7567349629; reasonForRevision.measuredR1.differentialAudit.followUpList) merged into main item by item, or each open item carrying a dated outer-loop ruling recorded in the frozen file; if any gate decision code changed, this draft revised first (draft.dependsOn1257).",
+    "Lead ruling choosing primaryRule or fallbackRule (choiceRule); if primary, the fleet image re-pinned for its apps.",
+    "Task set pinned: the importer re-run with candidateRule and exclusionRule at the pin reproduces taskSelection.tasks (ids, taskFileSha256 and the recorded exclusions) exactly; the frozen file keeps only the chosen set.",
+    "R2 gate specs written under gateSpecs.rule, their file digest in gateSpecs.specsSha256, and the arm (b) split measured and pinned.",
+    "Parity plan pinned (parity.plan): sample scripts, reference environment and setup-check procedure.",
+    "fidelityGapControls G1 (every keptValueByGetter type in the chosen set), G2, G4 (and G6 if any profile spec) implemented and their digests pinned.",
+    "The route checked able to emit FAIL (taskSelection.infeasibleTask), if the primary set is chosen.",
+    "Lead ruling on n.minAcceptedDone and trials per task, given n.probabilities.",
+    "Every v7-pinned digest re-pinned from the freezing commit; status set to frozen in a new file (r2-public-prereg-v1.json), never by editing this draft in place after it is frozen."
+  ],
+  "beforeTrials": [
+    "The frozen R2 file is merged.",
+    "Parity passes on the frozen plan, and every R2 task passes the setup check.",
+    "#1256 and the differential audit's follow-up list are merged or ruled on (restated from draft.noTrialsUntil)."
+  ]
+}

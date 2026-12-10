@@ -1,0 +1,631 @@
+/**
+ * `myco plan run` (capability track V, #1224, slice 3): the operator command that runs a plan
+ * through operator approval and then the real gate. An operator CLI, never an agent tool. No
+ * model call: a plan comes from a file, or from a recorded model response (`RecordedProposer`).
+ *
+ *   myco plan run (--plan <file> | --recorded <file> --goal <text>)
+ *                 --evidence-root <dir> --run <runId>
+ *                 (--agent scripted:<file>
+ *                  | --agent real --agent-kind <kind> --model <id> --replay <trace>)
+ *                 (--approve-all | --approvals <file>) --trace <file> [--max-rounds <n>]
+ *                 [--first-run]
+ *
+ * `--agent real` (#1224, Track V) drives the real-agent adapter (`real-agent.ts`) from a
+ * recorded agent trace. It is never a default: without it the scripted agent runs exactly as
+ * before. The agent kind and model are named explicitly and must be the ones the trace was
+ * recorded with. This command never makes a live model call.
+ *
+ * `--first-run` is the operator's statement that the run directory is as the task set-up left
+ * it and was never run: only such a run writes the run directory's first seal (see
+ * `sealReferences`). Without it, a plan that reads reference evidence verifies only against a
+ * first seal already in the seal store.
+ *
+ * Order, each stage stopping the command before the next:
+ *  1. Arguments (exit 3). Approval is never implicit: without `--approve-all` or
+ *     `--approvals` the command refuses before reading anything. The agent script and the
+ *     approvals file are loaded here, so a bad one is refused before any step runs.
+ *  2. The plan: slice 1's `parsePlan` and `validatePlan` (exit 7), or the proposer's
+ *     refusal (exit 10). No gate is built and the agent is never called. With `--agent real`,
+ *     a trace that names a step the plan does not have is then refused (exit 3, no trace).
+ *  3. Operator approval: slice 2's `approvePlan` (exit 6 on a rejection). Nothing is
+ *     registered and nothing runs.
+ *  4. The run: slice 2's `runPlan` against the real gate (`createGate` over
+ *     `fileEvidenceReader(<evidence-root>)`, via `planGate`), one exit code per outcome.
+ *
+ * From stage 2 on, the trace document (`myco.planner.run-trace/1`) is printed to stdout and
+ * written to `--trace` (which must not exist yet). It holds no timestamp and no host path, so
+ * the same plan, approvals, agent script and starting state give a byte-identical file.
+ * Messages are fixed text and never quote a path.
+ */
+import { existsSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { isSafeId } from "../gate/api.ts";
+import { fileEvidenceReader, type TaskRegistry } from "../gate/gate.ts";
+import { type AgentScript, AgentScriptRefused, loadAgentScript, scriptedAgent } from "./agents.ts";
+import { type DoneCheck, duplicateKeyIn, type Plan, parsePlan, validatePlan } from "./plan.ts";
+import {
+  ProposalRefused,
+  type ProposePlanResult,
+  proposePlan,
+  RecordedProposer,
+} from "./propose.ts";
+import {
+  type AgentTrace,
+  loadAgentTrace,
+  REAL_AGENT_KINDS,
+  type RealAgentKind,
+  RealAgentRefused,
+  realAgent,
+  replayBackend,
+} from "./real-agent.ts";
+import {
+  type ApprovalDecision,
+  approvePlan,
+  type DoneCheckApprover,
+  planGate,
+  type RoundTrace,
+  type RunOutcome,
+  runPlan,
+  type StepAgent,
+  type StepGate,
+} from "./run.ts";
+import { agentWriteProblem, sealReferences } from "./seal.ts";
+
+/** One exit code per outcome; each is distinct. Documented in docs/planner/plan-run.md. */
+export const PLAN_RUN_EXIT = {
+  ALL_VERIFIED: 0,
+  STEP_REFUTED: 1,
+  STEP_UNCERTAIN: 2,
+  USAGE: 3,
+  NO_PROGRESS: 4,
+  ROUND_LIMIT: 5,
+  APPROVAL_REJECTED: 6,
+  PLAN_INVALID: 7,
+  AGENT_FAILED: 8,
+  FAILED: 9,
+  PROPOSAL_REFUSED: 10,
+} as const;
+
+export type PlanRunExitName = keyof typeof PLAN_RUN_EXIT;
+
+export const TRACE_SCHEMA = "myco.planner.run-trace/1";
+export const APPROVALS_SCHEMA = "myco.planner.approvals/1";
+
+/** The one message for a command that failed unexpectedly: it quotes nothing. */
+export const PLAN_RUN_FAILED_TEXT = "myco plan run: the command failed; nothing is claimed\n";
+
+export const PLAN_RUN_USAGE = `usage:
+  myco plan run (--plan <file> | --recorded <file> --goal <text>)
+                --evidence-root <dir> --run <runId>
+                (--agent scripted:<file>
+                 | --agent real --agent-kind <kind> --model <id> --replay <trace>)
+                (--approve-all | --approvals <file>) --trace <file> [--max-rounds <n>]
+                [--first-run]
+
+Runs a plan through operator approval, then the real gate. Approval is never implicit.
+--first-run: the run directory is fresh from set-up; seal its reference files now.
+--agent real: replay a recorded real-agent trace (kind: ${REAL_AGENT_KINDS.join(", ")}); no live call.
+exit: 0 all verified, 1 step refuted, 2 step uncertain, 3 usage, 4 no progress,
+      5 round limit, 6 approval rejected, 7 invalid plan, 8 agent failed, 9 failed,
+      10 proposal refused
+`;
+
+export interface PlanRunIO {
+  out(text: string): void;
+  err(text: string): void;
+}
+
+/** Observers for tests: they see every agent call, gate check and registration, and change nothing. */
+export interface PlanRunHooks {
+  readonly onAgentStep?: (stepId: string) => void;
+  readonly onGateCheck?: (stepId: string) => void;
+  readonly onRegister?: (taskIds: readonly string[]) => void;
+}
+
+// ---------------------------------------------------------------------------
+// Arguments
+// ---------------------------------------------------------------------------
+
+const VALUE_FLAGS = [
+  "--plan",
+  "--recorded",
+  "--goal",
+  "--evidence-root",
+  "--run",
+  "--agent",
+  "--approvals",
+  "--trace",
+  "--max-rounds",
+  "--agent-kind",
+  "--model",
+  "--replay",
+];
+const BOOL_FLAGS = ["--approve-all", "--first-run"];
+
+type Source =
+  | { readonly kind: "plan-file"; readonly file: string }
+  | {
+      readonly kind: "recorded-proposer";
+      readonly proposer: RecordedProposer;
+      readonly goal: string;
+    };
+
+type ApprovalMode =
+  | { readonly kind: "approve-all" }
+  | { readonly kind: "approvals-file"; readonly entries: ReadonlyMap<string, ApprovalEntry> };
+
+type ApprovalEntry =
+  | { readonly approved: true; readonly doneCheck: unknown }
+  | { readonly approved: false; readonly reason: string };
+
+/** Which adapter performs the steps. Built once the registry exists (its write guard). */
+type AgentChoice =
+  | { readonly kind: "scripted"; readonly script: AgentScript }
+  | { readonly kind: "real"; readonly trace: AgentTrace };
+
+interface Invocation {
+  readonly source: Source;
+  readonly evidenceRoot: string;
+  readonly runId: string;
+  readonly agent: AgentChoice;
+  readonly approval: ApprovalMode;
+  readonly traceFile: string;
+  readonly maxRounds: number | undefined;
+  /** `--first-run`: the operator asks for the run directory's first seal. */
+  readonly firstRun: boolean;
+}
+
+class Usage extends Error {}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/**
+ * The approvals file (`myco.planner.approvals/1`), strict. An approval names the done-check
+ * it approves, verbatim, so approving one plan never approves a changed one:
+ *   { "schema": "myco.planner.approvals/1",
+ *     "steps": { "<stepId>": { "approved": true, "doneCheck": { ... } }
+ *              | { "approved": false, "reason": "<text>" } } }
+ */
+export function parseApprovals(text: string): ReadonlyMap<string, ApprovalEntry> {
+  let raw: unknown;
+  try {
+    raw = JSON.parse(text);
+  } catch {
+    throw new Usage("the approvals file is not valid JSON");
+  }
+  if (duplicateKeyIn(text) !== undefined) throw new Usage("the approvals file repeats a key");
+  if (!isPlainObject(raw)) throw new Usage("the approvals file must be an object");
+  if (Object.keys(raw).some((key) => key !== "schema" && key !== "steps"))
+    throw new Usage("the approvals file has an unknown field");
+  if (raw.schema !== APPROVALS_SCHEMA)
+    throw new Usage(`the approvals file's schema must be "${APPROVALS_SCHEMA}"`);
+  if (!isPlainObject(raw.steps)) throw new Usage("the approvals file's steps must be an object");
+  const entries = new Map<string, ApprovalEntry>();
+  for (const [id, entry] of Object.entries(raw.steps)) {
+    if (!isSafeId(id)) throw new Usage("an approvals step id is not a safe id");
+    if (!isPlainObject(entry)) throw new Usage("an approval must be an object");
+    const keys = Object.keys(entry).sort().join(",");
+    if (entry.approved === true && keys === "approved,doneCheck")
+      entries.set(id, { approved: true, doneCheck: entry.doneCheck });
+    else if (
+      entry.approved === false &&
+      keys === "approved,reason" &&
+      typeof entry.reason === "string"
+    )
+      entries.set(id, { approved: false, reason: entry.reason });
+    else
+      throw new Usage(
+        'an approval must be exactly {"approved":true,"doneCheck":...} or {"approved":false,"reason":"..."}',
+      );
+  }
+  return entries;
+}
+
+function readText(file: string, what: string): string {
+  try {
+    return readFileSync(file, "utf8");
+  } catch {
+    throw new Usage(`${what} could not be read`);
+  }
+}
+
+/**
+ * `--agent scripted:<file>`, or `--agent real` with all of `--agent-kind`, `--model` and
+ * `--replay`. The real adapter is never chosen without `--agent real`, and its flags are
+ * refused with any other adapter, so a stray `--replay` never changes what runs.
+ */
+function parseAgentChoice(values: ReadonlyMap<string, string>): AgentChoice {
+  const agentSpec = values.get("--agent");
+  if (agentSpec === undefined) throw new Usage("--agent is required");
+  const kind = values.get("--agent-kind");
+  const model = values.get("--model");
+  const replay = values.get("--replay");
+  if (agentSpec === "real") {
+    if (kind === undefined || model === undefined || replay === undefined)
+      throw new Usage("--agent real needs --agent-kind, --model and --replay");
+    if (!REAL_AGENT_KINDS.includes(kind as RealAgentKind))
+      throw new Usage(`--agent-kind must be one of: ${REAL_AGENT_KINDS.join(", ")}`);
+    let trace: AgentTrace;
+    try {
+      trace = loadAgentTrace(replay);
+    } catch (error) {
+      if (error instanceof RealAgentRefused) throw new Usage(error.message);
+      throw error;
+    }
+    if (trace.kind !== kind || trace.model !== model)
+      throw new Usage("the agent trace was recorded with another agent kind or model");
+    return { kind: "real", trace };
+  }
+  if (kind !== undefined || model !== undefined || replay !== undefined)
+    throw new Usage("--agent-kind, --model and --replay go only with --agent real");
+  const colon = agentSpec.indexOf(":");
+  if (colon < 0 || agentSpec.slice(0, colon) !== "scripted")
+    throw new Usage("--agent must be scripted:<file> or real");
+  try {
+    return { kind: "scripted", script: loadAgentScript(agentSpec.slice(colon + 1)) };
+  } catch (error) {
+    if (error instanceof AgentScriptRefused) throw new Usage(error.message);
+    throw error;
+  }
+}
+
+function parseArgs(argv: readonly string[]): Invocation {
+  const [command, ...rest] = argv;
+  if (command !== "run") throw new Usage("the only subcommand is: run");
+  const values = new Map<string, string>();
+  const flags = new Set<string>();
+  for (let i = 0; i < rest.length; i += 1) {
+    const arg = rest[i] as string;
+    if (BOOL_FLAGS.includes(arg)) {
+      if (flags.has(arg)) throw new Usage(`${arg} given twice`);
+      flags.add(arg);
+      continue;
+    }
+    if (!VALUE_FLAGS.includes(arg)) throw new Usage("an unknown option or argument was given");
+    const value = rest[i + 1];
+    if (value === undefined || value === "" || value.startsWith("--"))
+      throw new Usage(`${arg} needs a value`);
+    if (values.has(arg)) throw new Usage(`${arg} given twice`);
+    values.set(arg, value);
+    i += 1;
+  }
+
+  // Approval first: never implicit, so nothing is read without an explicit choice.
+  const approveAll = flags.has("--approve-all");
+  const approvalsFile = values.get("--approvals");
+  if (!approveAll && approvalsFile === undefined)
+    throw new Usage(
+      "no approval given: pass --approve-all or --approvals <file>; approval is never implicit",
+    );
+  if (approveAll && approvalsFile !== undefined)
+    throw new Usage("give one of --approve-all and --approvals, not both");
+
+  const planFile = values.get("--plan");
+  const recorded = values.get("--recorded");
+  const goal = values.get("--goal");
+  if ((planFile === undefined) === (recorded === undefined))
+    throw new Usage("give exactly one plan source: --plan or --recorded");
+  if (recorded !== undefined && goal === undefined) throw new Usage("--recorded needs --goal");
+  if (planFile !== undefined && goal !== undefined) throw new Usage("--goal goes with --recorded");
+
+  const evidenceRoot = values.get("--evidence-root");
+  if (evidenceRoot === undefined) throw new Usage("--evidence-root is required");
+  let isDir = false;
+  try {
+    isDir = statSync(evidenceRoot).isDirectory();
+  } catch {
+    isDir = false;
+  }
+  if (!isDir) throw new Usage("--evidence-root is not a directory");
+
+  const runId = values.get("--run");
+  if (runId === undefined || !isSafeId(runId)) throw new Usage("--run must be a safe id");
+
+  const traceFile = values.get("--trace");
+  if (traceFile === undefined) throw new Usage("--trace is required");
+  if (existsSync(traceFile)) throw new Usage("--trace already exists; it is never overwritten");
+
+  const maxText = values.get("--max-rounds");
+  let maxRounds: number | undefined;
+  if (maxText !== undefined) {
+    if (!/^[1-9][0-9]{0,5}$/.test(maxText))
+      throw new Usage("--max-rounds must be a positive integer");
+    maxRounds = Number(maxText);
+  }
+
+  const agent = parseAgentChoice(values);
+
+  const approval: ApprovalMode =
+    approvalsFile === undefined
+      ? { kind: "approve-all" }
+      : {
+          kind: "approvals-file",
+          entries: parseApprovals(readText(approvalsFile, "the approvals file")),
+        };
+
+  let source: Source;
+  if (planFile !== undefined) source = { kind: "plan-file", file: planFile };
+  else {
+    let proposer: RecordedProposer;
+    try {
+      proposer = RecordedProposer.fromFile(recorded as string);
+    } catch (error) {
+      if (error instanceof ProposalRefused) throw new Usage(`${error.code}: ${error.detail}`);
+      throw error;
+    }
+    source = { kind: "recorded-proposer", proposer, goal: goal as string };
+  }
+
+  return {
+    source,
+    evidenceRoot,
+    runId,
+    agent,
+    approval,
+    traceFile,
+    maxRounds,
+    firstRun: flags.has("--first-run"),
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Approval
+// ---------------------------------------------------------------------------
+
+/** JSON with object keys sorted at every level: equal values give equal text. */
+function canonical(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map(canonical).join(",")}]`;
+  if (isPlainObject(value))
+    return `{${Object.keys(value)
+      .sort()
+      .map((key) => `${JSON.stringify(key)}:${canonical(value[key])}`)
+      .join(",")}}`;
+  return JSON.stringify(value);
+}
+
+/**
+ * The approver for an approvals file: a step with no entry is rejected, a rejection is
+ * passed on, and an approval counts only when its done-check equals the proposed one.
+ */
+export function fileApprover(entries: ReadonlyMap<string, ApprovalEntry>): DoneCheckApprover {
+  return {
+    review({ stepId, doneCheck }): ApprovalDecision {
+      const entry = entries.get(stepId);
+      if (entry === undefined)
+        return { approved: false, reason: "no approval recorded for this step" };
+      if (!entry.approved) return { approved: false, reason: entry.reason };
+      if (canonical(entry.doneCheck) !== canonical(doneCheck satisfies DoneCheck))
+        return { approved: false, reason: "the approved done-check is not the proposed one" };
+      return { approved: true };
+    },
+  };
+}
+
+const APPROVE_ALL: DoneCheckApprover = { review: () => ({ approved: true }) };
+
+// ---------------------------------------------------------------------------
+// The command
+// ---------------------------------------------------------------------------
+
+interface Refusal {
+  readonly stage: string;
+  readonly code: string;
+  readonly at?: string;
+  readonly stepId?: string;
+  readonly detail: string;
+}
+
+interface TraceDocument {
+  readonly schema: typeof TRACE_SCHEMA;
+  readonly runId: string;
+  readonly source: Source["kind"];
+  readonly approval: ApprovalMode["kind"];
+  /**
+   * Only with `--agent real`: the adapter, the agent kind and model it replayed, and the mode
+   * (always `replay` from this command). A scripted run's trace has no such field, so it is
+   * byte-identical to before.
+   */
+  readonly agent?: {
+    readonly adapter: "real";
+    readonly kind: RealAgentKind;
+    readonly model: string;
+    readonly mode: "replay";
+  };
+  readonly exit: { readonly code: number; readonly name: PlanRunExitName };
+  readonly outcome: RunOutcome | null;
+  readonly refusal: Refusal | null;
+  readonly verified: readonly string[];
+  readonly rounds: readonly RoundTrace[];
+}
+
+const OUTCOME_EXIT: Record<RunOutcome["kind"], PlanRunExitName> = {
+  ALL_VERIFIED: "ALL_VERIFIED",
+  STEP_REFUTED: "STEP_REFUTED",
+  STEP_UNCERTAIN: "STEP_UNCERTAIN",
+  NO_PROGRESS: "NO_PROGRESS",
+  ROUND_LIMIT: "ROUND_LIMIT",
+  AGENT_FAILED: "AGENT_FAILED",
+};
+
+async function loadPlan(source: Source): Promise<ProposePlanResult> {
+  if (source.kind === "recorded-proposer") return proposePlan(source.proposer, source.goal);
+  const parsed = parsePlan(readText(source.file, "the plan file"));
+  if (!parsed.ok)
+    return { ok: false, stage: "parse", code: parsed.code, at: parsed.at, detail: parsed.detail };
+  const valid = validatePlan(parsed.plan);
+  if (!valid.ok)
+    return { ok: false, stage: "validate", code: valid.code, at: valid.at, detail: valid.detail };
+  return { ok: true, plan: parsed.plan };
+}
+
+function observedAgent(agent: StepAgent, hooks: PlanRunHooks): StepAgent {
+  return {
+    performStep(step) {
+      hooks.onAgentStep?.(step.id);
+      return agent.performStep(step);
+    },
+  };
+}
+
+function observedGate(gate: StepGate, hooks: PlanRunHooks): StepGate {
+  return {
+    check(stepId, claim) {
+      hooks.onGateCheck?.(stepId);
+      return gate.check(stepId, claim);
+    },
+  };
+}
+
+/** Run the command. Returns the exit code; throws only on an unexpected failure. */
+export async function planRunMain(
+  argv: readonly string[],
+  io: PlanRunIO,
+  hooks: PlanRunHooks = {},
+): Promise<number> {
+  if (argv.length === 1 && (argv[0] === "--help" || argv[0] === "-h")) {
+    io.out(PLAN_RUN_USAGE);
+    return PLAN_RUN_EXIT.USAGE;
+  }
+  let inv: Invocation;
+  try {
+    inv = parseArgs(argv);
+  } catch (error) {
+    if (!(error instanceof Usage)) throw error;
+    io.err(`myco plan run: ${error.message}\n${PLAN_RUN_USAGE}`);
+    return PLAN_RUN_EXIT.USAGE;
+  }
+
+  const finish = (
+    name: PlanRunExitName,
+    rest: Pick<TraceDocument, "outcome" | "refusal" | "verified" | "rounds">,
+  ): number => {
+    const doc: TraceDocument = {
+      schema: TRACE_SCHEMA,
+      runId: inv.runId,
+      source: inv.source.kind,
+      approval: inv.approval.kind,
+      ...(inv.agent.kind === "real"
+        ? {
+            agent: {
+              adapter: "real",
+              kind: inv.agent.trace.kind,
+              model: inv.agent.trace.model,
+              mode: "replay",
+            },
+          }
+        : {}),
+      exit: { code: PLAN_RUN_EXIT[name], name },
+      ...rest,
+    };
+    const text = `${JSON.stringify(doc, null, 2)}\n`;
+    writeFileSync(inv.traceFile, text, { flag: "wx" });
+    io.out(text);
+    io.err(`myco plan run: ${name} (exit ${PLAN_RUN_EXIT[name]})\n`);
+    return PLAN_RUN_EXIT[name];
+  };
+  const refused = (name: PlanRunExitName, refusal: Refusal) =>
+    finish(name, { outcome: null, refusal, verified: [], rounds: [] });
+
+  // Stage 2: the plan. Nothing is registered, no gate is built, the agent is not called.
+  const loaded = await loadPlan(inv.source);
+  if (!loaded.ok)
+    return refused(loaded.stage === "propose" ? "PROPOSAL_REFUSED" : "PLAN_INVALID", {
+      stage: loaded.stage,
+      code: loaded.code,
+      at: loaded.at,
+      detail: loaded.detail,
+    });
+  const plan: Plan = loaded.plan;
+
+  // A real-agent trace recorded for another plan is a bad invocation (exit 3, no trace
+  // written, nothing registered or run), as a bad trace file is at stage 1. A plan step the
+  // trace lacks is not refused here: it ends the run AGENT_FAILED only if that step runs.
+  if (inv.agent.kind === "real") {
+    const stepIds = new Set(plan.steps.map((step) => step.id));
+    if ([...inv.agent.trace.steps.keys()].some((id) => !stepIds.has(id))) {
+      io.err(
+        `myco plan run: the agent trace names a step this plan does not have\n${PLAN_RUN_USAGE}`,
+      );
+      return PLAN_RUN_EXIT.USAGE;
+    }
+  }
+
+  // Stage 3: operator approval. A rejection registers nothing and runs nothing.
+  if (inv.approval.kind === "approvals-file") {
+    const stepIds = new Set(plan.steps.map((step) => step.id));
+    const stray = [...inv.approval.entries.keys()].filter((id) => !stepIds.has(id)).sort();
+    if (stray.length > 0)
+      return refused("APPROVAL_REJECTED", {
+        stage: "approve",
+        code: "APPROVALS_FOR_ANOTHER_PLAN",
+        stepId: stray[0] as string,
+        detail: "the approvals file names a step this plan does not have",
+      });
+  }
+  const approver =
+    inv.approval.kind === "approve-all" ? APPROVE_ALL : fileApprover(inv.approval.entries);
+  const approval = await approvePlan(plan, approver);
+  if (!approval.ok)
+    return refused(approval.code === "PLAN_INVALID" ? "PLAN_INVALID" : "APPROVAL_REJECTED", {
+      stage: "approve",
+      code: approval.code,
+      ...(approval.stepId === undefined ? {} : { stepId: approval.stepId }),
+      detail: approval.detail,
+    });
+
+  // Stage 4: the run, against the real gate over the evidence root. The reference files are
+  // sealed before the agent acts, and the agent may not write them or another step's files.
+  const tasks: TaskRegistry = approval.tasks;
+  hooks.onRegister?.([...tasks.keys()].sort());
+  const reader = fileEvidenceReader(inv.evidenceRoot);
+  // Tied to the run directory's first seal in the seal store, outside the evidence root, so a
+  // retry on the same run directory never takes a seed an earlier worker changed (B2-R3).
+  // Only `--first-run` writes that first seal; a run without it never falls through to one.
+  const references = await sealReferences(tasks, reader, inv.runId, {
+    evidenceRoot: inv.evidenceRoot,
+    firstRun: inv.firstRun,
+  });
+  const guard = (stepId: string, to: string) => agentWriteProblem(tasks, stepId, to);
+  const agent: StepAgent =
+    inv.agent.kind === "real"
+      ? realAgent(replayBackend(inv.agent.trace), inv.evidenceRoot, inv.runId, { guard })
+      : scriptedAgent(inv.agent.script, inv.evidenceRoot, inv.runId, { guard });
+  const gate = planGate({ tasks, reader, runId: inv.runId, references });
+  const run = await runPlan(approval.plan, {
+    agent: observedAgent(agent, hooks),
+    gate: observedGate(gate, hooks),
+    maxRounds: inv.maxRounds ?? approval.plan.steps.length,
+    runId: inv.runId,
+  });
+  return finish(OUTCOME_EXIT[run.outcome.kind], {
+    outcome: run.outcome,
+    refusal: null,
+    verified: run.verified,
+    rounds: run.trace,
+  });
+}
+
+/** The process entry: never rejects; an unexpected failure is exit 9 with fixed text. */
+export async function planRunProcess(
+  argv: readonly string[],
+  proc: {
+    exitCode?: number | string | undefined;
+    stdout: NodeJS.WritableStream;
+    stderr: NodeJS.WritableStream;
+  },
+): Promise<void> {
+  try {
+    proc.exitCode = await planRunMain(argv, {
+      out: (text) => proc.stdout.write(text),
+      err: (text) => proc.stderr.write(text),
+    });
+  } catch {
+    try {
+      proc.stderr.write(PLAN_RUN_FAILED_TEXT);
+    } catch {
+      // Nothing left to report to.
+    }
+    proc.exitCode = PLAN_RUN_EXIT.FAILED;
+  }
+}

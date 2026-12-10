@@ -28,6 +28,7 @@
     "myco-watch": "tsx scripts/myco-watch.ts",
     "myco-clip": "tsx scripts/myco-clip.ts",
     "myco-verify": "tsx scripts/myco-verify.ts",
+    "myco-plan": "tsx scripts/myco-plan.ts",
     "myco": "bash bin/myco",
     "myco-state": "tsx scripts/myco-state.ts",
     "myco-record": "tsx scripts/myco-record.ts",

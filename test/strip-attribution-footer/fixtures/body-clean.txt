@@ -1,0 +1,7 @@
+Purpose: an example PR body.
+
+Tier: 1
+
+## Tests
+
+- pnpm vitest run test/example

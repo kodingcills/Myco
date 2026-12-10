@@ -56,10 +56,7 @@ Read AGENTS.md too; it is imported here:
 ## 6. Integrity rules that no change may weaken
 
 - Harness faults are never agent outcomes.
-- **Gate and grader independence:**
-  - `myco.gate/v1` takes taskId, runId and claim only;
-  - the gate is bound to one trial;
-  - no code is shared with `src/benchmark/grade`.
+- Gate and grader independence: enforced by `test/gate/` and `test/benchmark/independence.test.ts`.
 - Agent-facing replies are codes only, and fail closed.
 - R1 evidence rules change only by a lead ruling.
 - Simulated, MOCK, smoke and plumbing rows are never evidence.
@@ -96,6 +93,7 @@ Read AGENTS.md too; it is imported here:
   - attribution guard
 - **Tier 0 docs PRs** merge on all 6 green.
 - The coordinator merges, always as an explicit squash with a clean subject and body. Builders and verifiers never merge, approve or push to main.
+- Before posting "## Ready for round N @ <sha8>", run `pnpm exec tsx scripts/strip-attribution-footer.ts --pr <n>` to strip tooling-added attribution footers from the PR body and comments (`--dry-run` to preview); run it once more right after the Ready comment.
 - After posting "## Ready for round N @ <sha8>" or "## Round N changes @ <sha8>", freeze: push nothing more until a verdict.
 - A verifier is fresh and independent. It runs the revert check, re-runs the builder's mutants, adds its own, and posts exactly one "Verifier round N @ <sha8>: PASS|FAIL" comment.
 

@@ -1440,7 +1440,7 @@ shell, or start a fresh `OUT`.
   conditions in this section (seed mismatch, a recurring fixture timeout, a host or harness
   problem). **Abandoning a sweep is the lead's decision, never the operator's.** When the
   non-verified count makes the acceptance bar unreachable (`verified ≥ 27` of 30,
-  `docs/architecture/m1.md:202`), report the count and keep going until the lead rules. The first
+  `docs/architecture/m1.md:173`), report the count and keep going until the lead rules. The first
   row-8 sweep was abandoned at 4 non-verified of 11 by a specific lead ruling (2026-11-25, because
   its misses traced to a harness bug since fixed). That was a decision about that sweep, not a
   general rule.

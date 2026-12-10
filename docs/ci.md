@@ -28,7 +28,10 @@ nothing is skipped or fails for lack of one.
 | `ci.yml` | `m2 evidence and scorecard` | yes, when the plan says so | no |
 | `ci.yml` | `strict isolation (ubuntu-latest)` | yes | no |
 | `ci.yml` | `benchmark release (bundle alone)` | yes (every PR; not gated by the plan) | no |
-| `ci.yml` | `viewer verdict budget (…)` | only with the `perf` label | no |
+| `ci.yml` | `upstream evaluators (osworld, waa)` | yes, unless the plan is docs-only | no |
+| `ci.yml` | `fleet image (build, controller answers)` | yes, unless the plan is docs-only | no |
+| `ci.yml` | `viewer verdict budget (macos-latest)`, `viewer verdict budget (ubuntu-latest)` | only with the `perf` label | no |
+| `attribution-guard.yml` | `attribution guard` | yes | yes (not listed in `scripts/ci-required-checks.json`) |
 | `tif-170-race-diagnostics.yml` | `race x1` | only when the PR touches its paths | no |
 | `macos-post-merge.yml` | `myco-agent tests (macos-latest)`, `newcomer path (macos-latest)` | never (pushes to `main` and nightly only) | no |
 
@@ -208,7 +211,8 @@ satisfy the required checks; see [Draft PRs](#draft-prs-affected-mode)):
   `schemas/`, `scripts/`, `.github/`, `agent/` and `runtime/` forces `full`, and that every
   listed prefix matches a tracked file;
 - a changed tooling path: `.github/`, `.githooks/`, `package.json`, the lockfile,
-  `tsconfig*`, `vitest.config.ts`, `biome.json`, `test/setup/`, `test/ci-hygiene/`.
+  `pnpm-workspace.yaml`, `tsconfig*`, `vitest.config.ts`, `biome.json`, `test/setup/`,
+  `test/ci-hygiene/`, `viewer/package.json`, `viewer/vite*`, `viewer/tsconfig*`.
 
 The workflow also runs on `labeled` and `unlabeled`. Adding `tier-2` after a targeted run
 starts a new run, which cancels the old one, so the required checks go back to pending
@@ -262,9 +266,10 @@ python3 scripts/ci-plan.py --event pull_request --files $(git diff --name-only o
 CI speed, #678. While a PR is a draft, CI runs only what the change can affect, on ubuntu
 only, whatever the tier. Three things still run the full jobs in a draft:
 
-- a tooling path (`.github/`, `.githooks/`, `package.json`, the lockfile, `tsconfig*`,
-  `vitest.config.ts`, `biome.json`, `test/setup/`, `test/ci-hygiene/`), because those change
-  CI itself;
+- a tooling path (`.github/`, `.githooks/`, `package.json`, the lockfile,
+  `pnpm-workspace.yaml`, `tsconfig*`, `vitest.config.ts`, `biome.json`, `test/setup/`,
+  `test/ci-hygiene/`, `viewer/package.json`, `viewer/vite*`, `viewer/tsconfig*`), because
+  those change CI itself;
 - the `full-ci` label;
 - a diff the planner cannot read, or one over 300 files.
 
@@ -374,8 +379,14 @@ static `ubuntu-latest` runner.
 
 ## Security posture
 
-The `ci hygiene (workflows)` job enforces these rules with `scripts/ci-hygiene-check.py`;
-a workflow change that breaks one fails CI. Rule list and rationale:
+The `ci hygiene (workflows)` job enforces the least-privilege, pinned-actions,
+hosted-runner and one-source-per-required-check rules below with
+`scripts/ci-hygiene-check.py`, plus no `pull_request_target` trigger and no write
+permission in a `workflow_run` workflow. A workflow change that breaks one fails that job,
+but `ci hygiene (workflows)` is not a required check (job table above), so the red run
+does not by itself block the merge. The
+script does not check the no-persisted-credentials or no-untrusted-interpolation rules
+today. Rule list and rationale:
 [docs/security/public-release-safety.md](security/public-release-safety.md) (M2-14).
 
 - **Least privilege.** Each workflow sets `permissions: contents: read` at the top
@@ -429,14 +440,14 @@ a workflow change that breaks one fails CI. Rule list and rationale:
 ## Concurrency
 
 A newer push to a PR cancels that PR's superseded run (`cancel-in-progress` is true
-only for `pull_request`). Each push to `main`, and each manual dispatch, gets its own
+only for `pull_request`). Each push to `main` gets its own
 group keyed on `github.run_id`, so a `main` run is never cancelled or displaced by a
 later one. A cancelled PR run shows as "cancelled", not failed; the newest run is
 the one that counts.
 
 ## Job timeouts
 
-`check (ubuntu-latest)` has `timeout-minutes: 25`, each macOS check shard has 35,
+`check (ubuntu-latest)` has `timeout-minutes: 35`, each macOS check shard has 35,
 `check (macos-latest)` (which only reads the shards' result) has 5, and
 `myco-agent tests` has 10. By 2026-11-27 the unsharded macOS `check` took 11-14 min on
 plain `main` and was cancelled at the 15-min limit (once on `main`, twice on #711); #747 step 1 (#758) raised it to 25
@@ -454,6 +465,11 @@ shard 2 22-25 min, and shard 2 timed out at 25 (as did docs-only PRs). #1238 par
 raised each shard to 35 until part 2 rebalances them by measured duration. Part 2 (the
 duration split under "macOS check shards" below) keeps 35 as headroom; lowering it is a
 separate decision, once main's shards have shown their new times.
+On 2026-12-10 `check (ubuntu-latest)` on `main` ran 1169-1481 s against its 1500 s
+(25 min) limit, and PRs whose tests all passed (#1261, #1262) were cancelled at 25.
+#1268 raised it to 35 (outer-loop ruling). Its name and branch protection are unchanged;
+no test is retried or skipped. Sharding the ubuntu suite, as #757 did for macOS, is a
+later follow-up.
 
 From 2026-11-23 to 11-25, macOS `myco-agent tests` took at most 0.9 min. A hang ends
 as "timed out" in the step that hung, not as an unexplained cancel. `viewer-perf` keeps

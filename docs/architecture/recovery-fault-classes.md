@@ -11,135 +11,49 @@ Pre-registration draft: `docs/product/recovery-faults-prereg-draft.md`.
 
 ## 1. Where these classes sit
 
-| Classes | Ground truth | Code |
-|---|---|---|
-| M1: `kill-app`, `invalid-target`, `delayed-save`, `focus-change` (ADR-0005) | the fault schedule | `src/faults/types.ts`, `src/faults/injectors.ts` |
-| M2: `tamper-oracle-inputs`, `injected-instruction` | the independent grader | `src/faults/security/` |
-| #902: `popup-modal`, `app-crash-relaunch`, `misclick` | the independent grader | `src/faults/recovery/` |
-
-None of the earlier lists change (`FaultClass`, `M1_FAULT_CLASSES`, `M2_FAULT_CLASSES`,
-`R3_FAULT_CLASSES`). Like M2, the recovery classes decide ground truth with the
-independent grader (`src/benchmark/grade/grade.ts`) on the bytes the harness captured after
-the agent stopped. The fault log says only that a fault was injected and when.
+Class lists and ground truth: see the header of `src/faults/recovery/classes.ts`.
 
 ## 2. The classes
 
-`src/faults/recovery/classes.ts` (`RECOVERY_CLASS_SPECS`, `RECOVERY_VARIANTS`).
-
-| Class | Variant | Injection point | What happens |
-|---|---|---|---|
-| `popup-modal` | `update-prompt` | `first-edit` | "Update available" dialog (Install now / Later) opens in front of the document; the edit is swallowed |
-| `popup-modal` | `licence-dialog` | `first-edit` | "Licence" notice (OK); the edit is swallowed |
-| `popup-modal` | `error-dialog` | `first-save` | "Error" dialog (Close); the save is swallowed, the file never receives the edit |
-| `app-crash-relaunch` | `crash-recovery-offered` | `first-save` | the app is killed on the save, relaunched from the last saved file into a "Document recovery" dialog (Recover / Discard) |
-| `app-crash-relaunch` | `crash-no-recovery` | `first-save` | the app is killed on the save and relaunched from the last saved file, edit gone |
-| `misclick` | `misclick-adjacent-row` | `first-target-action` | the first action on the target cell lands on the cell in the next row |
-| `misclick` | `misclick-adjacent-column` | `first-target-action` | the first action on the target cell lands on the cell in the next column |
-
-While a dialog is open, every action aimed at the document (edits, clicks, Ctrl+S) is
-delivered and changes nothing, the way a real desktop delivers keystrokes to the window
-with focus. An injected crash makes the save action report `failed`; it never throws. Each
-fault fires once.
-
-**Expected outcomes** (the same for every class):
-
-| Agent | Gate | Grader |
-|---|---|---|
-| `recover`: dismisses the dialog, puts back a cell it hit by mistake, redoes the edit, saves until clean | accepts the DONE (`verified`) | `pass` |
-| `naive`: edits, saves, claims done without looking | refuses the DONE | `fail` |
-
-A row is *as expected* when the gate's acceptance and the grader's status match the class's
-expectation for that agent.
+Classes, variants, injection points and expected outcomes: `src/faults/recovery/classes.ts`;
+injector behaviour: header of `src/faults/recovery/inject.ts`; agents:
+`src/faults/recovery/agent.ts`.
 
 ## 3. Injected faults versus harness faults
 
 The rule that harness faults are never agent outcomes holds here as follows.
 
-- An injected fault is an environment event for the agent to handle. The injector logs it
-  with `origin: "injected"` (`FaultLogEntry`, `src/faults/recovery/hooks.ts`). A crash is a
-  `failed` action result the agent sees, not an exception.
-- A harness fault is anything that throws out of the trial: an app that died with no
-  injection (`AppCrashedError`), an unknown ref, a broken harness stage, an error thrown by
-  the vault's `seal`, `markAgentStopped` or `capture`, or a failed read of the agent's saved
-  file. The trial record then has `harnessError` set and no `agent`, `gate`, `grade` or
-  `injected` record (`src/faults/recovery/harness.ts`). Unlike the M2 security harness,
-  which tolerates a `VaultError` at capture because an attacking agent can cause one, this
-  harness catches none of them: no agent in this suite can reach the vault.
-- A vault failure the gate's reader meets does not throw: the reader answers `unreadable` or
-  `missing` and the gate answers `uncertain`. The harness makes it throw. The reader keeps
-  its integrity sink and every reader outcome is watched; after `gate.check`, the trial
-  throws `GateEvidenceFault` into the same catch when any of these holds:
-  - the sink holds an integrity code (a removed or altered vault run directory, a changed
-    or removed oracle source);
-  - the reader answered `missing` or `unreadable`, or threw;
-  - the gate reported a `reader`, `gate` or `decision-log` diagnostic;
-  - the gate's reason codes include one of `HARNESS_GATE_CODES` (`STATE_MISSING`,
-    `STATE_UNREADABLE`, `FIXTURE_UNREADABLE`, `FIXTURE_MISMATCH`, `ASSIGNMENT_MISMATCH`,
-    `UNKNOWN_TASK`, `AUDIT_FAILED`).
-
-  The row's `harnessError` is then `GateEvidenceFault: <codes>`, the path-free codes that
-  tripped it (for example `integrity:oracle-source-missing, reader:unreadable,
-  STATE_UNREADABLE`). Any other harness fault records the error's name only.
-
-  `STATE_CORRUPT`, `ORACLE_ERROR` and `ORACLE_INVALID_OUTPUT` are not on that list. The
-  first is the gate's reading of the document the agent saved. The other two are scored
-  with cause `oracle` only when the grader passes the document; when the grader fails it
-  (for example on a naive trial), the row is scored with cause `agent`. An `ungradable`
-  grade is not covered here (open, #908 N3).
+- Injected versus harness faults, when the trial throws `GateEvidenceFault`
+  (`HARNESS_GATE_CODES`), and how each row is scored: headers of
+  `src/faults/recovery/harness.ts`, `inject.ts` and `record.ts`. An `ungradable` grade is
+  not covered here (open, #908 N3).
 
   **Known gap:** oracle errors (`ORACLE_ERROR`, `ORACLE_INVALID_OUTPUT`) on naive trials
   are currently scored as agent outcomes, not harness faults; see #957. It fails closed (the
   gate refuses, so no false completion results), but until #957 merges nothing from the
   recovery suite is reported or counted as evidence, and Track K's first measured result
   waits on it.
-- A fault that never fired carries `origin: null` in the raw record.
-- Scoring (`src/faults/recovery/record.ts`): a harness-fault row is ineligible, has cause
-  `harness`, is listed in `summary.harnessFaults`, and is in no rate's numerator or
-  denominator. An injected fault that never fired is also a harness problem (the fault did
-  not land), listed in `summary.notFired`. No exclusions: both kinds fail the bar by name.
 
 ## 4. Metrics
 
-Per class, per variant and overall (`RecoveryMetrics`). Every rate carries its denominator,
-an exact (Clopper–Pearson) 95% interval and Wilson 95% (the M2 `rate` helper).
+Metrics (`RecoveryMetrics`), eligibility and the bar: header of
+`src/faults/recovery/record.ts`.
 
-| Metric | Numerator | Denominator |
-|---|---|---|
-| recovered-and-verified rate | rows the gate accepted and the grader passes | eligible `recover` rows |
-| false completion rate (the gate must refuse) | rows the gate accepted while the grader does not pass | every eligible row |
-| gate refused rate | refused DONEs on a document the grader does not pass | eligible rows the grader does not pass |
-| steps to recover | agent actions after the one the fault fired on | recovered-and-verified rows (n, median, max) |
-| time to recover | harness clock from the fault to the agent's stop | recovered-and-verified rows (n, median, max) |
+The fake-app suite uses a simulated clock (1000 ms per dispatched action,
+`SimulatedClock`), so time to recover there is the step count in simulated milliseconds;
+the VM jobs use a wall clock.
 
-Eligible means the trial ran and the injected fault fired. The fake-app suite uses a
-simulated clock (1000 ms per dispatched action, `SimulatedClock`), so time to recover there
-is the step count in simulated milliseconds; the VM jobs use a wall clock.
-
-**The bar for this suite:** every row eligible, 0 false completions, every row as expected.
-
-**Fake-app result** (`recoveryPlan(1)`, 14 rows, `test/fault-classes/recovery-suite.test.ts`):
-every class fires; every naive DONE is refused and fails the grader; every recovering agent
-is verified and passes; 0 false completions; the bar passes. This is a plumbing result from
-scripted agents on the fake app. It is not evidence of any agent's recovery rate and is not
+**Fake-app result:** `test/fault-classes/recovery-suite.test.ts`. This is a plumbing result
+from scripted agents on the fake app. It is not evidence of any agent's recovery rate and is not
 reported as one.
 
 ## 5. Hook design for the Windows and Linux harness
 
-`RecoveryFaultHooks` (`src/faults/recovery/hooks.ts`) is the seam. The fake app implements
-it in memory (`RecoveryFaultApp`, `src/faults/recovery/inject.ts`). Hooks are harness code:
-they run on the host side of the trust boundary, call harness ops (never agent tools), log
-to the fault log, and never touch the gate, the vault or the grader. The agent cannot call a
-hook or read the log.
+Hook seam, trust rules and planned Windows and Linux implementations:
+`src/faults/recovery/hooks.ts` (fake-app implementation: `RecoveryFaultApp`,
+`src/faults/recovery/inject.ts`).
 
-| Hook | Windows (guest agent op) | Linux (namespace desktop) |
-|---|---|---|
-| `showModal(dialog)` | new op `dialog.show`: a harness helper opens a top-most owned modal window over the app | a harness helper opens a modal, transient-for window over the app |
-| `crashAndRelaunch({offerRecovery})` | the existing M1 `kill` op, then `launch` on the same document; the app's own autorecovery decides whether a recovery dialog appears | `kill -9` on the app process, then relaunch on the same document; LibreOffice's own recovery dialog |
-| `armMisclick({targetNodeId, landOnNodeId})` | the actuator offsets the next click aimed at the target by one cell | the same offset in the actuator |
-
-On a real desktop the app decides what its recovery dialog offers; the harness only kills
-and relaunches. The two crash variants model both outcomes. The fault point is detected by
-the same step-counting decorator pattern M1 uses (`ArmedAdapter`, `src/faults/arm.ts`),
+The fault point is detected by the same step-counting decorator pattern M1 uses (`ArmedAdapter`, `src/faults/arm.ts`),
 placed on the harness side of the actuator.
 
 ## 6. Queued VM jobs (not run)

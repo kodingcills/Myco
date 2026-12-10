@@ -1,0 +1,86 @@
+{
+  "schema": "myco.m2.public-r1-pack/1",
+  "rows": [
+    "R1"
+  ],
+  "preregistration": {
+    "file": "docs/benchmark/upstream/r1-public-prereg-v7.json",
+    "sha256": "39ec180a0db867eefeb2d8b46049b3be0d5d23f6763dcce69dd740e8e968c5c7"
+  },
+  "root": {
+    "name": "r1-measured-v7-20261209",
+    "recordSha256": "cb26b439340b9ba46bd3c319b05071c706370fdc020f7d2ea3b54eaa07309bec",
+    "recordLines": 351,
+    "superviseLedgerSha256": "0888e9a83f9a1ab8b560d138352c43c9eedb63105ef20afac7eac58d7a86283b",
+    "ledgerLines": 351
+  },
+  "registered": {
+    "imageDigest": "sha256:cdba5103b20057d151949488b5046c1d13176130a1d08251dd1d1be07e475526",
+    "runnerImageDigest": "sha256:7d3287254ad3f9c8a2bfa3f553c4092163e5a969ec26d94ab021d69a758e0249"
+  },
+  "expect": {
+    "graded": 349,
+    "ungraded": 2,
+    "excluded": 0,
+    "superseded": 0
+  },
+  "files": {
+    "rows.jsonl": "01ce949aeda8cfe65c3a2a08df1657769a7925745571555fad4066b1628d8fdb",
+    "ungraded.jsonl": "3f673934db651062deea4a445e0b125884b2ef8f5cac2199a9c49c0fbbc0f81c"
+  },
+  "selection": {
+    "excluded": [],
+    "superseded": [],
+    "notes": []
+  },
+  "driverRefusals": [],
+  "parityAssessment": null,
+  "notRecordedByThisRun": {
+    "fields": [
+      "hostLoad1mStart",
+      "resetBootClass",
+      "resetGuestCpuFirstSshS",
+      "resetTotalS",
+      "cause",
+      "harnessClass",
+      "attempts",
+      "attemptAnchor"
+    ],
+    "unsatisfiedProcessChecks": [
+      {
+        "check": "guest load gate",
+        "needs": [
+          "hostLoad1mStart"
+        ]
+      },
+      {
+        "check": "TIF-98 cold-boot check",
+        "needs": [
+          "resetBootClass",
+          "resetGuestCpuFirstSshS",
+          "resetTotalS"
+        ]
+      },
+      {
+        "check": "cause on every non-verified row",
+        "needs": [
+          "cause",
+          "harnessClass"
+        ]
+      },
+      {
+        "check": "R1 eligibility rule",
+        "needs": [
+          "cause"
+        ]
+      },
+      {
+        "check": "attempt ledger and its anchor",
+        "needs": [
+          "attempts",
+          "attemptAnchor"
+        ]
+      }
+    ]
+  }
+}

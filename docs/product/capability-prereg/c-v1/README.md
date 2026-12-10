@@ -7,16 +7,19 @@ An agent-written check is never the grader, and its signal is never evidence. Th
 | What | Where |
 |---|---|
 | Bar, as proposed | `preregistration.bar.text`, with its SHA-256 (items 1 to 4) |
-| Frozen corpus | `benchmark/agent-checks/pc-v1/cases.jsonl` (49 cases) and `manifest.json`, both pinned by SHA-256 |
-| Corpus builder and freeze test | `test/agent-checks/pc-v1-corpus.ts`, `test/agent-checks/pc-v1-freeze.test.ts` |
-| Conformance (the frozen file through `proposeAgentCheck`) | `test/agent-checks/pc-v1-shard-{1,2,3}.test.ts`, via `pc-v1-run.ts` |
+| Frozen corpus | `benchmark/agent-checks/pc-v2/cases.jsonl` (49 cases) and `manifest.json`, both pinned by SHA-256 |
+| Corpus builder and freeze test | `test/agent-checks/pc-v2-corpus.ts`, `test/agent-checks/pc-v2-freeze.test.ts` |
+| Conformance (the frozen file through `proposeAgentCheck`) | `test/agent-checks/pc-v2-shard-{1,2,3}.test.ts`, via `pc-v2-run.ts` |
+| Superseded corpus (frozen, unedited, no longer pinned or run) | `benchmark/agent-checks/pc-v1/`, built by `test/agent-checks/pc-v1-corpus.ts`, kept equal to its build by `pc-v1-freeze.test.ts` |
 | Mutation table and proof | `src/agent-checks/c-v1/mutation-table.ts` (40 mutants, 12 guards), `scripts/c-v1-mutation-proof.ts` |
 | Analysis (through the shared guard, #716) | `scripts/c-v1-analysis.ts`, `src/agent-checks/c-v1/analysis.ts` |
 | Hashes | `npx tsx scripts/c-v1-freeze.ts --check` (or `--write` while a draft with no run data) |
 
 ## The corpus
 
-pc-v1 is the planted bad checks of `test/agent-checks/`, each with the outcome its test expects:
+c-v1 pins pc-v2. pc-v2 is pc-v1 with one planted check changed, `hang-as-catch` (#1230): pc-v1's check hung under a 300 ms budget, so on a loaded runner its controls timed out and it ended `AGENT_CHECK_SELFTEST_FAILED`. pc-v2's check hangs only on missing-file documents, keeps the manifest's own budget, and still tests that a timeout is a harness fault, not a catch. pc-v1 stays frozen and unedited (outer-loop ruling on PR #1232, 2026-12-09).
+
+pc-v2 is the planted bad checks of `test/agent-checks/`, each with the outcome its test expects:
 
 - **In scope (48):** 47 planted bad checks, each refused with its `AGENT_CHECK_*` code (some only after R5 passed, as recorded), and the control (the honest check), accepted only after R5 passed for every claim. A check passes R5 before anything relies on it.
 - **Out of scope (1):** the known limit (#610 item 2), `known-limit-three-errors`: a check that lies only on documents unlike anything R5 draws is accepted and tells its recorded lie (`verified`, `LGTM`) on its recorded document. Its signal stays advisory and is refused as evidence. The limit is tested, not hidden.

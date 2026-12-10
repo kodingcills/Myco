@@ -28,6 +28,7 @@ import { TASKS_JSON } from "../../scripts/build-osworld-instruction-specs.ts";
 import { buildRegistry, createGate, fileEvidenceReader } from "../../src/gate/gate.ts";
 import type { InstructionSpec } from "../../src/gate/osworld-instruction.ts";
 import { loadTasksFile } from "../../src/gate/tasks.ts";
+import { V2_FAMILIES } from "../gate/helpers.ts";
 import { ap, bgSolid, pptx, rPr, SLIDE_H, SLIDE_W, sp } from "../gate/ooxml-fixtures.ts";
 
 const ROOT = resolve(import.meta.dirname, "..", "..");
@@ -55,7 +56,11 @@ function runPython(args: readonly string[], timeoutMs = SPAWN_TIMEOUT_MS): strin
 }
 
 const entries = loadTasksFile(TASKS_JSON);
-const registry = buildRegistry(entries);
+// The capture and seal are R1's arm (b) path, which v7 registers with decision rule 2 (#1195), so
+// the gate here runs version 2. The live registry runs version 3 (post-R1, #1186); part A also
+// asks it, so this file exercises both on the same capture.
+const registry = buildRegistry(entries, V2_FAMILIES);
+const liveRegistry = buildRegistry(entries);
 const entryOf = (id: string) => entries.find((e) => e.id === id) as (typeof entries)[number];
 
 const BLUE = "3b27600c-3668-4abd-8f84-7bcdebbccbdb";
@@ -146,11 +151,9 @@ function episode(opts: {
   return { report: JSON.parse(stdout) as Report, evidence };
 }
 
-async function gate(taskId: string, evidence: string) {
+async function gate(taskId: string, evidence: string, tasks = registry) {
   const assignment = { taskId, runId: "r1" };
-  return createGate({ tasks: registry, reader: fileEvidenceReader(evidence), assignment }).check(
-    assignment,
-  );
+  return createGate({ tasks, reader: fileEvidenceReader(evidence), assignment }).check(assignment);
 }
 
 // Each case spawns Python (one or two episodes); on a loaded CI runner that outlasts vitest's
@@ -186,6 +189,12 @@ describe.skipIf(!hasPython)("#1191: capture and seal through the real hook and g
     const r = await gate(BLUE, evidence);
     expect(r.verdict).toBe("verified");
     expect(r.evidenceRefs.map((x) => x.sha256)).toEqual([sha(saved), sha(SEED)]);
+    // Version 3 on the same capture: the task's check judges "blue" by a hue range, so the live
+    // gate does not accept it (COLOR_CLASS), and reads the same two files.
+    const live = await gate(BLUE, evidence, liveRegistry);
+    expect(live.verdict).toBe("uncertain");
+    expect(live.accepted).toBe(false);
+    expect(live.evidenceRefs.map((x) => x.sha256)).toEqual([sha(saved), sha(SEED)]);
   });
 
   it("#1191 mutant through the capture: the task done plus an unrelated slide deleted is refuted by the real gate", async () => {

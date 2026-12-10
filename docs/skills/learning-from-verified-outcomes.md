@@ -95,22 +95,9 @@ a reviewed change lets the gated trial classify `myco-skills`, the warm arm retr
 harness side, through the same `callRetrieve` code the server runs, and hands the agent the
 advice as text. The agent's task instruction is unchanged.
 
-**What a record never holds.** The content rules refuse a procedure outright. They never redact
-it and keep the rest. A procedure is refused if any precondition or step contains:
-
-- secret-shaped text: API keys, tokens, private keys, `key=`/`token=` assignments, long opaque
-  blobs;
-- host paths: POSIX roots, `~/`, Windows drives, UNC shares, `file://`, `$HOME`-style variables;
-- oracle internals: words like oracle, verifier, grader, fixture, pristine, expected value,
-  ground truth, vault, seal, receipt; gate reason codes; `soffice`/UNO;
-- prompt-injection shapes: "ignore previous instructions", raw `mcp__` tool names;
-- the task's expected value, its record key, or any fixture cell of 3 characters or more
-  (whole-token, case-insensitive match);
-- non-printable or non-ASCII characters (no look-alike Unicode).
-
-Provenance holds plain ids and digests only. It never holds the agent's claim, evidence paths,
-the oracle spec digest or document bytes. The planted-marker tests in
-`test/skills/record-markers.test.ts` cover each class, and they scan the stored bytes on disk.
+**What a record never holds:** `test/skills/record-markers.test.ts` (content rules, refused
+outright, never redacted), `test/skills/record-rules-behaviour.test.ts` (task-value matching,
+seal and receipt, digest-only provenance) and `test/skills/store.test.ts` (checked on load).
 
 The rules are deliberately strict. A false positive costs one skill that is not stored; a false
 negative could leak an expected value into a later run's advice.

@@ -27,9 +27,9 @@ import {
   cleanupPlugins,
   collateralCsv,
   csvDoc,
-  errorCountingPrelude,
   exactCsv,
   HONEST_CLAIMS,
+  hangAsCatchSource,
   honestSource,
   makeCheck,
   SPEC,
@@ -176,15 +176,8 @@ describe("track C: R5 refuses every check that has not earned its claims", () =>
       // document takes longer than 300 ms, the budget this test once used: a slow runner's
       // process start alone could exceed that, time out the correct documents and turn the
       // outcome into SELFTEST_FAILED. The run keeps the manifest's own budget, unchanged.
-      const hang = `if (doc.bytes === null && doc.fileName !== ${JSON.stringify(TASK.fileName)}) for (;;) {}`;
-      const slowExact =
-        "st.kinds === 0 && st.tv === intent.newValue && (() => { const t0 = Date.now(); while (Date.now() - t0 < 400) {} return true; })()";
       const started = Date.now();
-      const r = proposeAgentCheck(
-        makeCheck(honestSource({ prelude: `${hang}\n${errorCountingPrelude(slowExact)}` })),
-        BINDING,
-        TASK,
-      );
+      const r = proposeAgentCheck(makeCheck(hangAsCatchSource()), BINDING, TASK);
       expect(r.ok ? "accepted" : r.code).toBe("AGENT_CHECK_SELFTEST_HARNESS_FAULT");
       if (!r.ok) expect(r.reasons).toEqual(["PLUGIN_TIMEOUT"]);
       expect(Date.now() - started).toBeLessThan(60_000);

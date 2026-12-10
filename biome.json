@@ -20,7 +20,9 @@
     "rules": {
       "preset": "recommended",
       "suspicious": {
-        "noConsole": "error"
+        "noConsole": "error",
+        "noSkippedTests": "error",
+        "noFocusedTests": "error"
       },
       "style": {
         "noNonNullAssertion": "off"

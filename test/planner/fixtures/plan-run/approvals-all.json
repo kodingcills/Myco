@@ -1,0 +1,37 @@
+{
+  "schema": "myco.planner.approvals/1",
+  "steps": {
+    "root": {
+      "approved": true,
+      "doneCheck": {
+        "family": "todo-items",
+        "stateFile": "root.json",
+        "spec": { "items": ["item-root"] }
+      }
+    },
+    "m-right": {
+      "approved": true,
+      "doneCheck": {
+        "family": "todo-items",
+        "stateFile": "m-right.json",
+        "spec": { "items": ["item-m-right"] }
+      }
+    },
+    "z-left": {
+      "approved": true,
+      "doneCheck": {
+        "family": "todo-items",
+        "stateFile": "z-left.json",
+        "spec": { "items": ["item-z-left"] }
+      }
+    },
+    "sink": {
+      "approved": true,
+      "doneCheck": {
+        "family": "todo-items",
+        "stateFile": "sink.json",
+        "spec": { "items": ["item-sink"] }
+      }
+    }
+  }
+}

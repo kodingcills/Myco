@@ -1,0 +1,29 @@
+{
+  "recordedFrom": "origin/main eac1cd28, planRunMain before the real-agent adapter; scenarios in test/planner/office-plan.ts",
+  "scenarios": {
+    "verified": {
+      "exit": 0,
+      "bytes": 795,
+      "sha256": "5b2dc0be78b9f099fdff89af8861bf183e7397d8779c63cfc23d9ecef439b6b7",
+      "stderr": "myco plan run: ALL_VERIFIED (exit 0)\n"
+    },
+    "title-refuted": {
+      "exit": 1,
+      "bytes": 550,
+      "sha256": "0b52f826fb3c55d03c50841d678ffcc47b65102fe2801e748d42c5459931a673",
+      "stderr": "myco plan run: STEP_REFUTED (exit 1)\n"
+    },
+    "seed-write-refused": {
+      "exit": 8,
+      "bytes": 307,
+      "sha256": "dcc8921e730afff1e447d9279d58724fba8f8f56b6b51b9695ca7602afece3f2",
+      "stderr": "myco plan run: AGENT_FAILED (exit 8)\n"
+    },
+    "dependent-refuted": {
+      "exit": 1,
+      "bytes": 806,
+      "sha256": "4641b0d0161a315c4585d4333701e257b9062e8d19513fdadb9baf65c3679638",
+      "stderr": "myco plan run: STEP_REFUTED (exit 1)\n"
+    }
+  }
+}
