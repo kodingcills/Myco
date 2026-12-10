@@ -56,6 +56,24 @@ it("net.connect(options)", () => socketSettles(net.connect({ host: "198.51.100.2
 it("new Socket().connect", () => socketSettles(new net.Socket().connect(9, "198.51.100.3")));
 it("net.createConnection to IPv6", () => socketSettles(net.createConnection(9, "2001:db8::1")));
 it("tls.connect", () => socketSettles(tls.connect(443, "tls.invalid")));
+// Node connects over IPC only for a truthy `path`: an empty one next to a host is TCP.
+it("net.connect(options) with an empty path", () =>
+  socketSettles(net.connect({ host: "198.51.100.71", port: 9, path: "" })));
+it("new Socket().connect(options) with an empty path", () =>
+  socketSettles(new net.Socket().connect({ host: "198.51.100.72", port: 9, path: "" })));
+it("tls.connect(options) with an empty path", () =>
+  socketSettles(tls.connect({ host: "198.51.100.80", port: 443, path: "" })));
+// Node reads a first-argument string as a port whenever Number(s) >= 0, not only for digits.
+// ("" is read as a port too, but Node then throws on it before any connect.)
+for (const [port, host] of [
+  ["0x1f90", "198.51.100.73"],
+  ["80.0", "198.51.100.74"],
+  [" 80", "198.51.100.76"],
+  ["1e3", "198.51.100.78"],
+  ["+9", "198.51.100.79"],
+] as const)
+  it(`new Socket().connect(${JSON.stringify(port)}, host)`, () =>
+    socketSettles(new net.Socket().connect(port as unknown as number, host)));
 it("dns.lookup", () => settle(() => new Promise((r) => dns.lookup("lookup.invalid", r))));
 it("dns.promises.resolve4", () => settle(() => dns.promises.resolve4("resolve4.invalid")));
 it("named import from node:dns/promises", () => settle(() => resolveTxt("esm.invalid")));

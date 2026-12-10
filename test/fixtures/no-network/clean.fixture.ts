@@ -64,3 +64,31 @@ it("a Unix socket", async () => {
   });
   await new Promise<void>((r) => unix.close(() => r()));
 });
+
+// Node connects over IPC whenever `path` is truthy (a host next to it is ignored), and reads
+// a first-argument string as a path when Number(s) is not >= 0. Each must still reach the socket.
+it("a Unix socket through every Socket#connect shape", async () => {
+  const path = join(mkdtempSync(join(tmpdir(), "no-net-")), "s.sock");
+  const unix = net.createServer((c) => c.end());
+  await new Promise<void>((r) => unix.listen(path, r));
+  const reaches = (start: (s: net.Socket, done: () => void) => void): Promise<void> =>
+    new Promise<void>((resolve, reject) => {
+      const s = new net.Socket();
+      s.on("error", reject);
+      start(s, () => {
+        s.destroy();
+        resolve();
+      });
+    });
+  await reaches((s, done) => s.connect(path, done));
+  await reaches((s, done) => s.connect({ path }, done));
+  await reaches((s, done) => s.connect({ path, host: "198.51.100.90", port: 9 }, done));
+  await new Promise<void>((resolve, reject) => {
+    const s = net.connect({ path, host: "198.51.100.91", port: 9 }, () => {
+      s.destroy();
+      resolve();
+    });
+    s.on("error", reject);
+  });
+  await new Promise<void>((r) => unix.close(() => r()));
+});

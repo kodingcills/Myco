@@ -11,13 +11,18 @@ import { afterAll } from "vitest";
  * In every test process, a TCP, TLS, HTTP, `fetch`, UDP or DNS request to a host
  * that is not this machine is refused with `ERR_MYCO_NO_NETWORK`, and the test
  * file that made it fails, even when its code catches the error. Loopback names
- * and addresses, this machine's own interface addresses and Unix sockets are
- * allowed, so local servers keep working. This machine's host name is not on
- * that list: a connection to it by name is refused.
+ * and addresses, this machine's own interface addresses and IPC (Unix socket,
+ * named pipe) connects are allowed, so local servers keep working. A connect is
+ * IPC exactly when Node makes it one: a truthy `path` option, or a first argument
+ * that is a string Node does not read as a port (`Number(s) >= 0` is false); see
+ * `connectTarget`. This machine's host name is not local: a connection to it by
+ * name is refused.
  *
  * Not covered: processes a test spawns (their own runtime is not patched),
- * worker threads, native code that opens sockets itself, vitest `globalSetup`
- * files (they run before this setup) and the Playwright e2e files (not vitest).
+ * worker threads, code that opens a socket without `net.Socket#connect`,
+ * `dgram` or `dns` (native code, a `process.binding` handle), vitest
+ * `globalSetup` files (they run before this setup) and the Playwright e2e files
+ * (not vitest).
  */
 
 const NO_NETWORK = "ERR_MYCO_NO_NETWORK";
@@ -63,18 +68,27 @@ function record(what: string): NodeJS.ErrnoException {
   return refusal(what);
 }
 
-/** Where a `Socket#connect` call is going: a host, or an IPC path. */
-function connectTarget(args: unknown[]): { host: string; port: string } | { path: string } {
+/**
+ * Where a `Socket#connect` call is going: a host, or an IPC path. Decided as Node's
+ * lib/net.js decides it, so no call Node sends over TCP is taken for IPC:
+ * - `normalizeArgs`: an object first argument is the options; a string is a pipe path only
+ *   when `isPipeName` holds (`Number(s) >= 0` is false); anything else is the port, with
+ *   `args[1]` as the host when it is a string.
+ * - `Socket.prototype.connect`: `const pipe = !!path`, so only a truthy `path` is IPC.
+ * - `lookupAndConnect`: an empty or missing host is `localhost`.
+ */
+function connectTarget(args: unknown[]): { host: string; port: string } | { path: unknown } {
   let first = args[0];
   // net.connect() passes its already-normalised [options, callback] array.
   if (Array.isArray(first)) first = first[0];
   if (first !== null && typeof first === "object") {
     const o = first as { host?: unknown; port?: unknown; path?: unknown };
-    if (typeof o.path === "string") return { path: o.path };
-    return { host: typeof o.host === "string" ? o.host : "localhost", port: String(o.port) };
+    if (o.path) return { path: o.path };
+    return { host: o.host ? String(o.host) : "localhost", port: String(o.port) };
   }
-  if (typeof first === "string" && !/^\d+$/.test(first)) return { path: first };
-  return { host: typeof args[1] === "string" ? args[1] : "localhost", port: String(first) };
+  if (typeof first === "string" && !(Number(first) >= 0)) return { path: first };
+  const host = typeof args[1] === "string" && args[1] !== "" ? args[1] : "localhost";
+  return { host, port: String(first) };
 }
 
 function lastFunction(args: unknown[]): ((...a: unknown[]) => void) | undefined {
