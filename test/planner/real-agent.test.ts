@@ -7,6 +7,7 @@
  */
 import { createHash } from "node:crypto";
 import {
+  chmodSync,
   existsSync,
   linkSync,
   mkdtempSync,
@@ -648,7 +649,7 @@ const storeOnDisk = (ws: Workspace) =>
   JSON.parse(readFileSync(join(ws.evidenceRoot, RUN_ID, "store.json"), "utf8"));
 
 describe.each(["real", "scripted"] as const)(
-  "the %s agent may not write through a symbolic link in the run directory",
+  "the %s agent's writes land only where their path says, all or nothing: no write through a symbolic link in the run directory",
   (agent) => {
     it("the verifier's case 1: log-done saves store.json and alias/<the deck> with seed bytes: refused, the verified deck stays, nothing of that save lands", async () => {
       const { ws, code, trace, seen } = await runWith(
@@ -771,7 +772,33 @@ describe.each(["real", "scripted"] as const)(
       expect(code).toBe(PLAN_RUN_EXIT.ALL_VERIFIED);
     });
 
-    it("a save whose path runs through a file (store.json/x) fails: nothing lands and nothing staged is left", async () => {
+    // Root ignores the folder's mode, so the staging would not fail there.
+    it.skipIf(process.getuid?.() === 0)(
+      "an I/O failure while staging (a read-only folder): nothing lands and nothing staged is left",
+      async () => {
+        let readOnly = "";
+        try {
+          const { ws, code, seen } = await runWith(
+            agent,
+            { "title-note": [DECK_SAVE, { to: "logs/new.txt", from: "fixtures/done.pptx" }] },
+            (runDir) => {
+              put(runDir, "logs/today.txt", "kept");
+              readOnly = join(runDir, "logs");
+              chmodSync(readOnly, 0o500);
+            },
+          );
+          expect(code).toBe(PLAN_RUN_EXIT.AGENT_FAILED);
+          expect(seen.gate).toEqual([]);
+          expect(onDisk(ws, FILE)).toEqual(SEED);
+          const desktop = join(ws.evidenceRoot, RUN_ID, "osworld", "home", "user", "Desktop");
+          expect(readdirSync(desktop)).toEqual(["plan.pptx"]);
+        } finally {
+          if (readOnly !== "") chmodSync(readOnly, 0o700);
+        }
+      },
+    );
+
+    it("a save whose path runs through a file (store.json/x) is refused: nothing lands and nothing staged is left", async () => {
       const { ws, code, seen } = await runWith(
         agent,
         { "title-note": [DECK_SAVE, { to: "store.json/x", from: "fixtures/done.pptx" }] },
@@ -784,11 +811,11 @@ describe.each(["real", "scripted"] as const)(
       expect(readdirSync(desktop)).toEqual(["plan.pptx"]);
     });
 
-    it("a save whose target is an existing directory (osworld): refused before anything lands", async () => {
+    it("a save whose target is an existing directory: refused before anything lands", async () => {
       const { ws, code, seen } = await runWith(
         agent,
-        { "title-note": [DECK_SAVE, { to: "osworld", from: "fixtures/done.pptx" }] },
-        () => {},
+        { "title-note": [DECK_SAVE, { to: "logs", from: "fixtures/done.pptx" }] },
+        (runDir) => put(runDir, "logs/today.txt", "kept"),
       );
       expect(code).toBe(PLAN_RUN_EXIT.AGENT_FAILED);
       expect(seen.gate).toEqual([]);

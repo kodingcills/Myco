@@ -935,12 +935,28 @@ describe("B2-R3: a retry on the same evidence root never takes a seed the earlie
     return ws;
   }
 
+  /**
+   * The landing (`landWrites`) replaces a file instead of writing through it, so the worker's
+   * write no longer reaches the seed by the link (#1224 round 2). The forged state a write
+   * through the link used to leave is made here by another route, as another process would:
+   * the seed holds the worker's bytes and is again a hard link of the file the worker wrote.
+   */
+  function forgeThroughTheLink(ws: Workspace): void {
+    const seed = join(ws.evidenceRoot, RUN_ID, TITLE_SEED_FILE);
+    expect(bytesAt(ws.evidenceRoot, join(RUN_ID, TITLE_SEED_FILE))).toEqual(
+      new Uint8Array(TITLE_SEED),
+    );
+    rmSync(seed);
+    linkSync(join(ws.evidenceRoot, RUN_ID, HARD_FILE), seed);
+  }
+
   it("myco plan run retried with a hard link into the seal folder: the retry is not verified, and the dependent never runs", async () => {
     const ws = linkedWorkspace();
     const first = await planRun(ws);
     notVerified(first.trace);
     expect(first.seen.agent).not.toContain("log-done");
-    // The link carried the worker's write into the seed: the root now holds a forged seed.
+    forgeThroughTheLink(ws);
+    // The root now holds a forged seed.
     expect(bytesAt(ws.evidenceRoot, join(RUN_ID, TITLE_SEED_FILE))).toEqual(
       new Uint8Array(RED_SEED),
     );
@@ -955,6 +971,7 @@ describe("B2-R3: a retry on the same evidence root never takes a seed the earlie
   it("myco plan run retried after the link is removed (the forged seed left in place): not verified, and the dependent never runs", async () => {
     const ws = linkedWorkspace();
     await planRun(ws);
+    forgeThroughTheLink(ws);
     rmSync(join(ws.evidenceRoot, RUN_ID, HARD_FILE));
     // Control: on the root as the first run left it, the bare gate verifies the red deck.
     put(ws.evidenceRoot, join(RUN_ID, TITLE_FILE), RED_DONE);
