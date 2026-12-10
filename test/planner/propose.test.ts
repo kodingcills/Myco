@@ -218,6 +218,7 @@ describe("no live model call anywhere", () => {
       "src/planner/plan.ts",
       "src/planner/prompt.ts",
       "src/planner/propose.ts",
+      "src/planner/real-agent.ts",
       "src/planner/run.ts",
       "src/planner/seal.ts",
     ]);

@@ -1,0 +1,384 @@
+/**
+ * The real-agent adapter for `myco plan run` (capability track V, #1224). No model call here.
+ *
+ * A real computer-use agent works a step in turns, the way the C1 computer-use arm does
+ * (`src/baseline/c1-trial.ts`): it looks at the desktop, its model answers with one pixel action
+ * (`click`, `type_text`, `press_key`) or a claim (`done`, `failure`), and the desktop performs
+ * the action. The adapter reuses that machinery's vocabulary rather than a new one: the model
+ * seam is the baseline `Planner` (`act(instruction, screenshot)`), a reply is decoded the way
+ * `createPlanner` decodes it (`pixelAction`, the claim object), the turn budget is the C1
+ * `STEP_BUDGET`, and an action outcome that ends a trial (`outcomeEndsTrial`) ends the step.
+ *
+ * What differs is where the agent's work lands. The desktop does not write the run's evidence
+ * itself: after each action it reports the files that action saved (`DesktopEffect.writes`),
+ * and the ADAPTER writes them under `<evidenceRoot>/<runId>/`, through the same write guard as
+ * the scripted agent (`agentWriteProblem`, `seal.ts`). Every write of one action is checked
+ * before any of them is made, and one refusal makes the step throw, so the run ends
+ * AGENT_FAILED, the step never reaches the gate and no dependent runs. The adapter never seals
+ * and never decides anything: its claim is passed to the gate as the request's claim, which
+ * the oracle never reads.
+ *
+ * Record and replay. `myco plan run` drives the adapter only from a recorded trace
+ * (`myco.planner.agent-trace/1`): per step, the instruction the agent was given and its
+ * turns, each with the model's raw reply and, for an action, the desktop's outcome and the
+ * files it saved. `replayBackend` replays it deterministically: the recorded reply goes
+ * through the same decoding a live reply does, and the recorded effects through the same
+ * guard. Replay never constructs a model client and needs no key. A live backend (the baseline
+ * `createPlanner` plus a desktop channel) plugs into the same `RealAgentBackend` seam; it is
+ * not wired into `myco plan run` (docs/planner/plan-run.md, "The real-agent adapter").
+ *
+ * Trace file (`myco.planner.agent-trace/1`), strict: no unknown field, no repeated key.
+ *
+ *   { "schema": "myco.planner.agent-trace/1",
+ *     "agent": { "kind": "computer-use", "model": "<model id>" },
+ *     "steps": { "<stepId>": {
+ *       "instruction": "<what the agent was told>",
+ *       "turns": [ { "reply": "<raw reply>", "outcome": "delivered",
+ *                    "writes": [ { "to": "<state path>", "from": "<fixture path>" } ] },
+ *                  { "reply": "{\"claim\":\"done\"}" } ] } } }
+ *
+ * A turn whose reply decodes to an action must carry `outcome` and `writes`; any other turn
+ * carries neither and must be the step's last (the agent's turn loop stops there). `to` and
+ * `from` are as in the agent script (`agents.ts`).
+ */
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import type { CuaOutcome, Screenshot } from "../baseline/c1.ts";
+import { pixelAction, record } from "../baseline/c1.ts";
+import { STEP_BUDGET } from "../baseline/c1-trial.ts";
+import { outcomeEndsTrial } from "../baseline/hcu-shell/loop-policy.ts";
+import type { Action, Claim } from "../baseline/index.ts";
+import type { Planner } from "../baseline/planner.ts";
+import { isSafeId } from "../gate/api.ts";
+import { isSafeRelative } from "./agents.ts";
+import { duplicateKeyIn } from "./plan.ts";
+import type { AgentReport, AgentStep, StepAgent } from "./run.ts";
+
+export const AGENT_TRACE_SCHEMA = "myco.planner.agent-trace/1";
+
+/** The real agent kinds `--agent-kind` accepts: the C1 computer-use turn loop. */
+export const REAL_AGENT_KINDS = ["computer-use"] as const;
+export type RealAgentKind = (typeof REAL_AGENT_KINDS)[number];
+
+/** The most turns that act (one pixel action each) a step may take: the C1 budget. */
+export const REAL_AGENT_STEP_BUDGET = STEP_BUDGET;
+
+const CUA_OUTCOMES: readonly CuaOutcome[] = [
+  "routing-refused",
+  "delivered",
+  "delivered-stalled",
+  "save-failed",
+];
+
+/** A trace that cannot be used, or a step the agent could not finish. Quotes no path. */
+export class RealAgentRefused extends Error {
+  constructor(detail: string) {
+    super(detail);
+    this.name = "RealAgentRefused";
+  }
+}
+
+/** One file an action saved, as the desktop reports it. `to` is relative to the run. */
+export interface DesktopWrite {
+  readonly to: string;
+  readonly bytes: Uint8Array;
+}
+
+/** What performing one action did: its delivery outcome and the files it saved. */
+export interface DesktopEffect {
+  readonly outcome: CuaOutcome;
+  readonly writes: readonly DesktopWrite[];
+}
+
+/** The desktop the agent acts on. It reports writes; it never writes the evidence itself. */
+export interface PlanDesktop {
+  screenshot(): Promise<Screenshot>;
+  execute(action: Action): Promise<DesktopEffect>;
+}
+
+/** The model seam: the baseline computer-use planner's `act`. */
+export type ComputerUseModel = Pick<Planner, "act">;
+
+/** One step's model and desktop. */
+export interface RealAgentSession {
+  readonly model: ComputerUseModel;
+  readonly desktop: PlanDesktop;
+}
+
+/** Opens the session a step runs in: a replayed trace, or (not shipped) a live agent. */
+export interface RealAgentBackend {
+  readonly kind: RealAgentKind;
+  readonly model: string;
+  open(step: AgentStep): RealAgentSession;
+}
+
+/**
+ * A model reply decoded the way the baseline `createPlanner` decodes one: a single-key
+ * `{"claim":"done"|"failure"}`, else a pixel action `pixelAction` accepts, else nothing.
+ */
+export function decisionFromReply(reply: string): Action | Claim | undefined {
+  let decoded: Record<string, unknown>;
+  try {
+    decoded = record(JSON.parse(reply));
+  } catch {
+    return undefined;
+  }
+  if (
+    Object.keys(decoded).length === 1 &&
+    (decoded.claim === "done" || decoded.claim === "failure")
+  )
+    return decoded.claim;
+  try {
+    return pixelAction(decoded);
+  } catch {
+    return undefined;
+  }
+}
+
+const isClaim = (decision: Action | Claim): decision is Claim =>
+  decision === "done" || decision === "failure";
+
+// ---------------------------------------------------------------------------
+// The adapter
+// ---------------------------------------------------------------------------
+
+export interface RealAgentOptions {
+  /**
+   * Why the worker performing `stepId` may not write `to`, or undefined. `myco plan run` builds
+   * it from the approved registry (`agentWriteProblem`). Without it, any safe relative path
+   * under the run may be written; the gate's seal checks still apply.
+   */
+  readonly guard?: (stepId: string, to: string) => string | undefined;
+}
+
+export interface RealAgent extends StepAgent {
+  /** The step ids the agent was asked to perform, in order. */
+  readonly calls: readonly string[];
+}
+
+/** A `StepAgent` that runs each step's turn loop and lands its saved files under the run. */
+export function realAgent(
+  backend: RealAgentBackend,
+  evidenceRoot: string,
+  runId: string,
+  options: RealAgentOptions = {},
+): RealAgent {
+  if (!isSafeId(runId)) throw new RealAgentRefused("the run id is not a safe id");
+  const calls: string[] = [];
+  const land = (stepId: string, writes: readonly DesktopWrite[]) => {
+    for (const write of writes) {
+      if (!isSafeRelative(write.to))
+        throw new RealAgentRefused("the desktop saved a file outside the run");
+      const problem = options.guard?.(stepId, write.to);
+      if (problem !== undefined) throw new RealAgentRefused(problem);
+    }
+    for (const write of writes) {
+      const target = join(evidenceRoot, runId, ...write.to.split("/"));
+      mkdirSync(dirname(target), { recursive: true });
+      writeFileSync(target, write.bytes);
+    }
+  };
+  return {
+    calls,
+    async performStep(step: AgentStep): Promise<AgentReport> {
+      calls.push(step.id);
+      const { model, desktop } = backend.open(step);
+      for (let spent = 0; spent < REAL_AGENT_STEP_BUDGET; ) {
+        const screenshot = await desktop.screenshot();
+        const { decision } = await model.act(step.instruction, screenshot);
+        if (decision === undefined) throw new RealAgentRefused("the model's reply was no decision");
+        if (isClaim(decision)) return { claim: decision };
+        spent += 1;
+        const effect = await desktop.execute(decision);
+        land(step.id, effect.writes);
+        if (outcomeEndsTrial(effect.outcome))
+          throw new RealAgentRefused("the desktop refused an action; the step ended");
+      }
+      throw new RealAgentRefused("the step spent its turn budget without a claim");
+    },
+  };
+}
+
+// ---------------------------------------------------------------------------
+// The recorded trace
+// ---------------------------------------------------------------------------
+
+interface RecordedTurn {
+  readonly reply: string;
+  /** Only on a turn whose reply decodes to an action. */
+  readonly effect?: DesktopEffect;
+}
+
+interface RecordedStep {
+  readonly instruction: string;
+  readonly turns: readonly RecordedTurn[];
+}
+
+/** A parsed `myco.planner.agent-trace/1`. */
+export interface AgentTrace {
+  readonly kind: RealAgentKind;
+  readonly model: string;
+  readonly steps: ReadonlyMap<string, RecordedStep>;
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function onlyFields(value: Record<string, unknown>, allowed: readonly string[], what: string) {
+  for (const key of Object.keys(value))
+    if (!allowed.includes(key)) throw new RealAgentRefused(`${what} has an unknown field`);
+}
+
+function parseTurn(
+  raw: unknown,
+  readFixture: (from: string) => Uint8Array,
+): { turn: RecordedTurn; last: boolean } {
+  if (!isPlainObject(raw)) throw new RealAgentRefused("a turn must be an object");
+  onlyFields(raw, ["reply", "outcome", "writes"], "a turn");
+  if (typeof raw.reply !== "string") throw new RealAgentRefused("a turn's reply must be a string");
+  const decision = decisionFromReply(raw.reply);
+  if (decision === undefined || isClaim(decision)) {
+    if ("outcome" in raw || "writes" in raw)
+      throw new RealAgentRefused("only an action turn has an outcome and writes");
+    return { turn: { reply: raw.reply }, last: true };
+  }
+  if (!CUA_OUTCOMES.includes(raw.outcome as CuaOutcome))
+    throw new RealAgentRefused("an action turn's outcome is not a desktop outcome");
+  if (!Array.isArray(raw.writes))
+    throw new RealAgentRefused("an action turn's writes must be an array");
+  const writes = raw.writes.map((write): DesktopWrite => {
+    if (!isPlainObject(write)) throw new RealAgentRefused("a write must be an object");
+    onlyFields(write, ["to", "from"], "a write");
+    if (!isSafeRelative(write.to) || !isSafeRelative(write.from))
+      throw new RealAgentRefused("a write's to and from must be safe relative paths");
+    try {
+      return { to: write.to, bytes: readFixture(write.from) };
+    } catch {
+      throw new RealAgentRefused("a fixture named by the trace could not be read");
+    }
+  });
+  return {
+    turn: { reply: raw.reply, effect: { outcome: raw.outcome as CuaOutcome, writes } },
+    last: false,
+  };
+}
+
+/**
+ * Parse a trace's text. `readFixture` resolves a `from` path (already checked safe) to its
+ * bytes; `loadAgentTrace` reads it relative to the trace file.
+ */
+export function parseAgentTrace(
+  text: string,
+  readFixture: (from: string) => Uint8Array,
+): AgentTrace {
+  let raw: unknown;
+  try {
+    raw = JSON.parse(text);
+  } catch {
+    throw new RealAgentRefused("the agent trace is not valid JSON");
+  }
+  if (duplicateKeyIn(text) !== undefined)
+    throw new RealAgentRefused("the agent trace repeats a key");
+  if (!isPlainObject(raw)) throw new RealAgentRefused("the agent trace must be an object");
+  onlyFields(raw, ["schema", "agent", "steps"], "the agent trace");
+  if (raw.schema !== AGENT_TRACE_SCHEMA)
+    throw new RealAgentRefused(`the agent trace's schema must be "${AGENT_TRACE_SCHEMA}"`);
+  const agent = raw.agent;
+  if (!isPlainObject(agent)) throw new RealAgentRefused("the trace's agent must be an object");
+  onlyFields(agent, ["kind", "model"], "the trace's agent");
+  if (!REAL_AGENT_KINDS.includes(agent.kind as RealAgentKind))
+    throw new RealAgentRefused("the trace's agent kind is not a real agent kind");
+  if (typeof agent.model !== "string" || agent.model === "")
+    throw new RealAgentRefused("the trace's agent model must be a non-empty string");
+  if (!isPlainObject(raw.steps)) throw new RealAgentRefused("steps must be an object");
+  const steps = new Map<string, RecordedStep>();
+  for (const [id, entry] of Object.entries(raw.steps)) {
+    if (!isSafeId(id)) throw new RealAgentRefused("a trace step id is not a safe id");
+    if (!isPlainObject(entry)) throw new RealAgentRefused("a trace step must be an object");
+    onlyFields(entry, ["instruction", "turns"], "a trace step");
+    if (typeof entry.instruction !== "string")
+      throw new RealAgentRefused("a trace step's instruction must be a string");
+    if (!Array.isArray(entry.turns) || entry.turns.length === 0)
+      throw new RealAgentRefused("a trace step's turns must be a non-empty array");
+    const turns: RecordedTurn[] = [];
+    for (const [i, rawTurn] of entry.turns.entries()) {
+      const { turn, last } = parseTurn(rawTurn, readFixture);
+      if (last && i !== entry.turns.length - 1)
+        throw new RealAgentRefused("a claim or an undecodable reply must be a step's last turn");
+      turns.push(turn);
+    }
+    steps.set(id, { instruction: entry.instruction, turns });
+  }
+  return { kind: agent.kind as RealAgentKind, model: agent.model, steps };
+}
+
+/** Load a trace file; fixture paths resolve against the trace file's directory. */
+export function loadAgentTrace(traceFile: string): AgentTrace {
+  let text: string;
+  try {
+    text = readFileSync(traceFile, "utf8");
+  } catch {
+    throw new RealAgentRefused("the agent trace could not be read");
+  }
+  const base = dirname(traceFile);
+  return parseAgentTrace(text, (from) => readFileSync(join(base, ...from.split("/"))));
+}
+
+/** What a replayed desktop shows the model: a fixed 1x1 PNG. Replay does not record screens. */
+export const REPLAY_SCREENSHOT: Screenshot = {
+  mimeType: "image/png",
+  data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=",
+};
+
+/**
+ * Replay a trace. Each step's session hands the model the recorded replies in order and the
+ * desktop the recorded effects; nothing is called. A step the trace does not have, an
+ * instruction other than the recorded one, a trace that runs out of turns, or an action other
+ * than the recorded one throws, and the run ends AGENT_FAILED.
+ */
+export function replayBackend(trace: AgentTrace): RealAgentBackend {
+  return {
+    kind: trace.kind,
+    model: trace.model,
+    open(step) {
+      const recorded = trace.steps.get(step.id);
+      if (recorded === undefined) throw new RealAgentRefused("the agent trace has no such step");
+      if (recorded.instruction !== step.instruction)
+        throw new RealAgentRefused("the agent trace was recorded for another instruction");
+      let next = 0;
+      let pending: RecordedTurn | undefined;
+      return {
+        model: {
+          async act() {
+            const turn = recorded.turns[next];
+            if (turn === undefined) throw new RealAgentRefused("the agent trace ran out of turns");
+            next += 1;
+            pending = turn;
+            const decision = decisionFromReply(turn.reply);
+            return { calls: [], ...(decision === undefined ? {} : { decision }) };
+          },
+        },
+        desktop: {
+          async screenshot() {
+            return REPLAY_SCREENSHOT;
+          },
+          async execute(action) {
+            const turn = pending;
+            pending = undefined;
+            const recordedAction = turn === undefined ? undefined : decisionFromReply(turn.reply);
+            if (
+              turn?.effect === undefined ||
+              recordedAction === undefined ||
+              JSON.stringify(recordedAction) !== JSON.stringify(action)
+            )
+              throw new RealAgentRefused(
+                "the desktop was asked for an action the trace did not record",
+              );
+            return turn.effect;
+          },
+        },
+      };
+    },
+  };
+}

@@ -4,9 +4,16 @@
  * model call: a plan comes from a file, or from a recorded model response (`RecordedProposer`).
  *
  *   myco plan run (--plan <file> | --recorded <file> --goal <text>)
- *                 --evidence-root <dir> --run <runId> --agent scripted:<file>
+ *                 --evidence-root <dir> --run <runId>
+ *                 (--agent scripted:<file>
+ *                  | --agent real --agent-kind <kind> --model <id> --replay <trace>)
  *                 (--approve-all | --approvals <file>) --trace <file> [--max-rounds <n>]
  *                 [--first-run]
+ *
+ * `--agent real` (#1224, Track V) drives the real-agent adapter (`real-agent.ts`) from a
+ * recorded agent trace. It is never a default: without it the scripted agent runs exactly as
+ * before. The agent kind and model are named explicitly and must be the ones the trace was
+ * recorded with. This command never makes a live model call.
  *
  * `--first-run` is the operator's statement that the run directory is as the task set-up left
  * it and was never run: only such a run writes the run directory's first seal (see
@@ -40,6 +47,15 @@ import {
   proposePlan,
   RecordedProposer,
 } from "./propose.ts";
+import {
+  type AgentTrace,
+  loadAgentTrace,
+  REAL_AGENT_KINDS,
+  type RealAgentKind,
+  RealAgentRefused,
+  realAgent,
+  replayBackend,
+} from "./real-agent.ts";
 import {
   type ApprovalDecision,
   approvePlan,
@@ -78,12 +94,15 @@ export const PLAN_RUN_FAILED_TEXT = "myco plan run: the command failed; nothing 
 
 export const PLAN_RUN_USAGE = `usage:
   myco plan run (--plan <file> | --recorded <file> --goal <text>)
-                --evidence-root <dir> --run <runId> --agent scripted:<file>
+                --evidence-root <dir> --run <runId>
+                (--agent scripted:<file>
+                 | --agent real --agent-kind <kind> --model <id> --replay <trace>)
                 (--approve-all | --approvals <file>) --trace <file> [--max-rounds <n>]
                 [--first-run]
 
 Runs a plan through operator approval, then the real gate. Approval is never implicit.
 --first-run: the run directory is fresh from set-up; seal its reference files now.
+--agent real: replay a recorded real-agent trace (kind: ${REAL_AGENT_KINDS.join(", ")}); no live call.
 exit: 0 all verified, 1 step refuted, 2 step uncertain, 3 usage, 4 no progress,
       5 round limit, 6 approval rejected, 7 invalid plan, 8 agent failed, 9 failed,
       10 proposal refused
@@ -115,6 +134,9 @@ const VALUE_FLAGS = [
   "--approvals",
   "--trace",
   "--max-rounds",
+  "--agent-kind",
+  "--model",
+  "--replay",
 ];
 const BOOL_FLAGS = ["--approve-all", "--first-run"];
 
@@ -134,12 +156,16 @@ type ApprovalEntry =
   | { readonly approved: true; readonly doneCheck: unknown }
   | { readonly approved: false; readonly reason: string };
 
+/** Which adapter performs the steps. Built once the registry exists (its write guard). */
+type AgentChoice =
+  | { readonly kind: "scripted"; readonly script: AgentScript }
+  | { readonly kind: "real"; readonly trace: AgentTrace };
+
 interface Invocation {
   readonly source: Source;
   readonly evidenceRoot: string;
   readonly runId: string;
-  /** The scripted agent's steps; the agent is built once the registry exists (its write guard). */
-  readonly agentScript: AgentScript;
+  readonly agent: AgentChoice;
   readonly approval: ApprovalMode;
   readonly traceFile: string;
   readonly maxRounds: number | undefined;
@@ -200,6 +226,46 @@ function readText(file: string, what: string): string {
     return readFileSync(file, "utf8");
   } catch {
     throw new Usage(`${what} could not be read`);
+  }
+}
+
+/**
+ * `--agent scripted:<file>`, or `--agent real` with all of `--agent-kind`, `--model` and
+ * `--replay`. The real adapter is never chosen without `--agent real`, and its flags are
+ * refused with any other adapter, so a stray `--replay` never changes what runs.
+ */
+function parseAgentChoice(values: ReadonlyMap<string, string>): AgentChoice {
+  const agentSpec = values.get("--agent");
+  if (agentSpec === undefined) throw new Usage("--agent is required");
+  const kind = values.get("--agent-kind");
+  const model = values.get("--model");
+  const replay = values.get("--replay");
+  if (agentSpec === "real") {
+    if (kind === undefined || model === undefined || replay === undefined)
+      throw new Usage("--agent real needs --agent-kind, --model and --replay");
+    if (!REAL_AGENT_KINDS.includes(kind as RealAgentKind))
+      throw new Usage(`--agent-kind must be one of: ${REAL_AGENT_KINDS.join(", ")}`);
+    let trace: AgentTrace;
+    try {
+      trace = loadAgentTrace(replay);
+    } catch (error) {
+      if (error instanceof RealAgentRefused) throw new Usage(error.message);
+      throw error;
+    }
+    if (trace.kind !== kind || trace.model !== model)
+      throw new Usage("the agent trace was recorded with another agent kind or model");
+    return { kind: "real", trace };
+  }
+  if (kind !== undefined || model !== undefined || replay !== undefined)
+    throw new Usage("--agent-kind, --model and --replay go only with --agent real");
+  const colon = agentSpec.indexOf(":");
+  if (colon < 0 || agentSpec.slice(0, colon) !== "scripted")
+    throw new Usage("--agent must be scripted:<file> or real");
+  try {
+    return { kind: "scripted", script: loadAgentScript(agentSpec.slice(colon + 1)) };
+  } catch (error) {
+    if (error instanceof AgentScriptRefused) throw new Usage(error.message);
+    throw error;
   }
 }
 
@@ -267,18 +333,7 @@ function parseArgs(argv: readonly string[]): Invocation {
     maxRounds = Number(maxText);
   }
 
-  const agentSpec = values.get("--agent");
-  if (agentSpec === undefined) throw new Usage("--agent is required");
-  const colon = agentSpec.indexOf(":");
-  if (colon < 0 || agentSpec.slice(0, colon) !== "scripted")
-    throw new Usage("--agent must be scripted:<file>; it is the only adapter");
-  let agentScript: AgentScript;
-  try {
-    agentScript = loadAgentScript(agentSpec.slice(colon + 1));
-  } catch (error) {
-    if (error instanceof AgentScriptRefused) throw new Usage(error.message);
-    throw error;
-  }
+  const agent = parseAgentChoice(values);
 
   const approval: ApprovalMode =
     approvalsFile === undefined
@@ -305,7 +360,7 @@ function parseArgs(argv: readonly string[]): Invocation {
     source,
     evidenceRoot,
     runId,
-    agentScript,
+    agent,
     approval,
     traceFile,
     maxRounds,
@@ -365,6 +420,17 @@ interface TraceDocument {
   readonly runId: string;
   readonly source: Source["kind"];
   readonly approval: ApprovalMode["kind"];
+  /**
+   * Only with `--agent real`: the adapter, the agent kind and model it replayed, and the mode
+   * (always `replay` from this command). A scripted run's trace has no such field, so it is
+   * byte-identical to before.
+   */
+  readonly agent?: {
+    readonly adapter: "real";
+    readonly kind: RealAgentKind;
+    readonly model: string;
+    readonly mode: "replay";
+  };
   readonly exit: { readonly code: number; readonly name: PlanRunExitName };
   readonly outcome: RunOutcome | null;
   readonly refusal: Refusal | null;
@@ -438,6 +504,16 @@ export async function planRunMain(
       runId: inv.runId,
       source: inv.source.kind,
       approval: inv.approval.kind,
+      ...(inv.agent.kind === "real"
+        ? {
+            agent: {
+              adapter: "real",
+              kind: inv.agent.trace.kind,
+              model: inv.agent.trace.model,
+              mode: "replay",
+            },
+          }
+        : {}),
       exit: { code: PLAN_RUN_EXIT[name], name },
       ...rest,
     };
@@ -496,9 +572,11 @@ export async function planRunMain(
     evidenceRoot: inv.evidenceRoot,
     firstRun: inv.firstRun,
   });
-  const agent = scriptedAgent(inv.agentScript, inv.evidenceRoot, inv.runId, {
-    guard: (stepId, to) => agentWriteProblem(tasks, stepId, to),
-  });
+  const guard = (stepId: string, to: string) => agentWriteProblem(tasks, stepId, to);
+  const agent: StepAgent =
+    inv.agent.kind === "real"
+      ? realAgent(replayBackend(inv.agent.trace), inv.evidenceRoot, inv.runId, { guard })
+      : scriptedAgent(inv.agent.script, inv.evidenceRoot, inv.runId, { guard });
   const gate = planGate({ tasks, reader, runId: inv.runId, references });
   const run = await runPlan(approval.plan, {
     agent: observedAgent(agent, hooks),
