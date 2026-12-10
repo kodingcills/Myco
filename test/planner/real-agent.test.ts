@@ -6,7 +6,15 @@
  * as the scripted-agent office tests do. No model call, no network, no key.
  */
 import { createHash } from "node:crypto";
-import { existsSync, linkSync, mkdtempSync, readFileSync, rmSync, symlinkSync } from "node:fs";
+import {
+  existsSync,
+  linkSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, afterEach, describe, expect, it, vi } from "vitest";
@@ -535,7 +543,7 @@ describe("the trace has no entry for the step (blocker 5)", () => {
   });
 });
 
-describe(`the turn budget is exactly ${REAL_AGENT_STEP_BUDGET} turns (blocker 3)`, () => {
+describe("the turn budget is exactly 30 acting turns (blocker 3)", () => {
   /** `actions` acting turns, the last of which saves the edited deck, then a claim. */
   const turns = (actions: number): Turn[] => [
     ...Array.from({ length: actions - 1 }, () => act("click", { x: 480, y: 120 })),
@@ -762,5 +770,61 @@ describe.each(["real", "scripted"] as const)(
       );
       expect(code).toBe(PLAN_RUN_EXIT.ALL_VERIFIED);
     });
+
+    it("a save whose path runs through a file (store.json/x) fails: nothing lands and nothing staged is left", async () => {
+      const { ws, code, seen } = await runWith(
+        agent,
+        { "title-note": [DECK_SAVE, { to: "store.json/x", from: "fixtures/done.pptx" }] },
+        () => {},
+      );
+      expect(code).toBe(PLAN_RUN_EXIT.AGENT_FAILED);
+      expect(seen.gate).toEqual([]);
+      expect(onDisk(ws, FILE)).toEqual(SEED);
+      const desktop = join(ws.evidenceRoot, RUN_ID, "osworld", "home", "user", "Desktop");
+      expect(readdirSync(desktop)).toEqual(["plan.pptx"]);
+    });
+
+    it("a save whose target is an existing directory (osworld): refused before anything lands", async () => {
+      const { ws, code, seen } = await runWith(
+        agent,
+        { "title-note": [DECK_SAVE, { to: "osworld", from: "fixtures/done.pptx" }] },
+        () => {},
+      );
+      expect(code).toBe(PLAN_RUN_EXIT.AGENT_FAILED);
+      expect(seen.gate).toEqual([]);
+      expect(onDisk(ws, FILE)).toEqual(SEED);
+    });
+
+    it("one write inside another write of the same save (notes, notes/x): refused, nothing lands", async () => {
+      const { ws, code, seen } = await runWith(
+        agent,
+        {
+          "title-note": [
+            DECK_SAVE,
+            { to: "notes", from: "fixtures/done.pptx" },
+            { to: "notes/x", from: "fixtures/done.pptx" },
+          ],
+        },
+        () => {},
+      );
+      expect(code).toBe(PLAN_RUN_EXIT.AGENT_FAILED);
+      expect(seen.gate).toEqual([]);
+      expect(onDisk(ws, FILE)).toEqual(SEED);
+      expect(existsSync(join(ws.evidenceRoot, RUN_ID, "notes"))).toBe(false);
+    });
   },
 );
+
+it("a routing-refused action ends the step before its writes land", async () => {
+  const ws = workspace([
+    {
+      ...act("press_key", { x: 480, y: 120, key: "ctrl+s" }, [DECK_SAVE]),
+      outcome: "routing-refused",
+    },
+    claim("done"),
+  ]);
+  const { code, seen } = await replay(ws);
+  expect(code).toBe(PLAN_RUN_EXIT.AGENT_FAILED);
+  expect(seen.gate).toEqual([]);
+  expect(onDisk(ws, FILE)).toEqual(SEED);
+});

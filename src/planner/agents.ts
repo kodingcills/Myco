@@ -145,9 +145,9 @@ export interface WorkerWrite {
  * reach a guarded file.
  *
  * Refused: any component under the run directory that is a symbolic link, wherever it points
- * (an intermediate directory, the final file, a dangling link); an intermediate component that
- * is not a directory; a final component that exists and is not a regular file; and any
- * component that cannot be inspected. A component that does not exist yet is fine: the landing
+ * (an intermediate directory, the final file, a dangling link); a final component that exists
+ * and is not a regular file (renaming over it would fail after other files had landed); and
+ * any component that cannot be inspected. A component that does not exist yet is fine: the landing
  * creates real directories and a regular file there.
  *
  * Why refuse every link rather than resolve it and compare the target with the protected set:
@@ -170,10 +170,10 @@ export function runPathProblem(runDir: string, to: string): string | undefined {
     }
     if (stat.isSymbolicLink())
       return "the worker may not write through a symbolic link in the run directory";
-    const last = i === segments.length - 1;
-    if (!last && !stat.isDirectory())
-      return "a write's parent under the run directory is not a directory";
-    if (last && !stat.isFile()) return "a write's target exists and is not a regular file";
+    // A parent that is not a directory needs no check here: creating it fails, and the
+    // landing removes what it staged.
+    if (i === segments.length - 1 && !stat.isFile())
+      return "a write's target exists and is not a regular file";
   }
   return undefined;
 }
