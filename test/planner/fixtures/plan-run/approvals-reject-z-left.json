@@ -1,0 +1,30 @@
+{
+  "schema": "myco.planner.approvals/1",
+  "steps": {
+    "root": {
+      "approved": true,
+      "doneCheck": {
+        "family": "todo-items",
+        "stateFile": "root.json",
+        "spec": { "items": ["item-root"] }
+      }
+    },
+    "m-right": {
+      "approved": true,
+      "doneCheck": {
+        "family": "todo-items",
+        "stateFile": "m-right.json",
+        "spec": { "items": ["item-m-right"] }
+      }
+    },
+    "z-left": { "approved": false, "reason": "z-left's done-check is not what I asked for" },
+    "sink": {
+      "approved": true,
+      "doneCheck": {
+        "family": "todo-items",
+        "stateFile": "sink.json",
+        "spec": { "items": ["item-sink"] }
+      }
+    }
+  }
+}

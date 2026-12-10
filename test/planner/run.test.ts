@@ -14,6 +14,7 @@ import {
   type DoneCheckApprover,
   type DoneCheckProposal,
   GATE_ADAPTER_THREW,
+  GATE_RESULT_WRONG_RUN,
   GATE_RESULT_WRONG_STEP,
   planGate,
   type RoundTrace,
@@ -245,6 +246,42 @@ describe("runPlan fails closed on a misbehaving gate adapter", () => {
     const result = await runPlan(plan, { agent, gate, maxRounds: 10 });
     expect(result.outcome).toEqual({ kind: "STEP_UNCERTAIN", stepId: "root" });
     expect(result.verified).toEqual([]);
+  });
+
+  it("with runId set, a verified result about another run does not unlock (slice 3, #1249 note 3)", async () => {
+    const gate: StepGate = {
+      check: async (id) =>
+        ({
+          ...fakeResult(id, "verified", true),
+          request: { taskId: id, runId: "other-run" },
+        }) as GateResult,
+    };
+    const result = await runPlan(plan, { agent, gate, maxRounds: 10, runId: RUN_ID });
+    expect(result.outcome).toEqual({ kind: "STEP_UNCERTAIN", stepId: "root" });
+    expect(result.trace[0]?.reasonCodes).toEqual([GATE_RESULT_WRONG_RUN]);
+    expect(result.verified).toEqual([]);
+  });
+
+  it("an agent that throws ends AGENT_FAILED with the earlier rounds kept (slice 3, #1249 note 2)", async () => {
+    const checked: string[] = [];
+    const counting: StepGate = {
+      check: async (id) => {
+        checked.push(id);
+        return fakeResult(id, "verified", true);
+      },
+    };
+    const flaky = {
+      performStep: (step: { id: string }) => {
+        if (step.id === "z-left") throw new Error("agent crashed");
+        return { claim: "done" };
+      },
+    };
+    const result = await runPlan(plan, { agent: flaky, gate: counting, maxRounds: 10 });
+    expect(result.outcome).toEqual({ kind: "AGENT_FAILED", stepId: "z-left" });
+    expect(result.trace.map((r) => r.stepId)).toEqual(["root", "m-right"]);
+    expect(result.verified).toEqual(["root", "m-right"]);
+    // The failed step never went to the gate, and nothing after it ran.
+    expect(checked).toEqual(["root", "m-right"]);
   });
 
   it("refuses an invalid plan and a bad round limit", async () => {

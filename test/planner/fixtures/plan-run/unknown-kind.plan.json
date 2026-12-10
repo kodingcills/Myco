@@ -1,0 +1,15 @@
+{
+  "schema": "myco.planner.plan/1",
+  "steps": [
+    {
+      "id": "a",
+      "instruction": "make the list look finished",
+      "dependsOn": [],
+      "doneCheck": {
+        "family": "llm-judge",
+        "stateFile": "a.json",
+        "spec": { "question": "is it done?" }
+      }
+    }
+  ]
+}

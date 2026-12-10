@@ -1,0 +1,5 @@
+{
+  "schema": "myco.planner.recording/1",
+  "goal": "Add one item per step to the todo lists: root first, then left and right, then sink.",
+  "response": "{\"schema\":\"myco.planner.plan/1\",\"steps\":[{\"id\":\"root\",\"instruction\":\"add item-root to the list\",\"dependsOn\":[],\"doneCheck\":{\"family\":\"todo-items\",\"stateFile\":\"root.json\",\"spec\":{\"items\":[\"item-root\"]}}},{\"id\":\"z-left\",\"instruction\":\"add item-z-left to the list\",\"dependsOn\":[\"root\"],\"doneCheck\":{\"family\":\"todo-items\",\"stateFile\":\"z-left.json\",\"spec\":{\"items\":[\"item-z-left\"]}}},{\"id\":\"m-right\",\"instruction\":\"add item-m-right to the list\",\"dependsOn\":[\"root\"],\"doneCheck\":{\"family\":\"todo-items\",\"stateFile\":\"m-right.json\",\"spec\":{\"items\":[\"item-m-right\"]}}},{\"id\":\"sink\",\"instruction\":\"add item-sink to the list\",\"dependsOn\":[\"z-left\",\"m-right\"],\"doneCheck\":{\"family\":\"todo-items\",\"stateFile\":\"sink.json\",\"spec\":{\"items\":[\"item-sink\"]}}}]}"
+}
