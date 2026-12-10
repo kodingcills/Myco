@@ -6,7 +6,7 @@
  * passed `checkAbPack`; every record of the pack is now scanned.
  */
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
@@ -18,6 +18,7 @@ import {
 import { type AbPackInput, checkAbPack, readAbPack } from "../../src/m2/ab-pack.ts";
 import { PREREG_MD } from "../../src/pilot/ab-prereg.ts";
 import { abConfig, writeAbPack } from "../m2/ab-fixture.ts";
+import { scorecardSkeleton } from "../m2/scorecard-skeleton.ts";
 
 const REPO = resolve(import.meta.dirname, "..", "..");
 const AGENT = /agent-written check signal.*advisory only, never evidence/;
@@ -114,7 +115,7 @@ describe("D2: the scorecard's AB row refuses a pack that carries a signal", () =
         off: { ...abConfig("off"), agentCheck: signal },
       };
       writeAbPack("m2-ab-signal", { stage: 1, preregRepoFile: prereg, configs }, root);
-      const doc = readFileSync(join(REPO, "docs/m2-scorecard.md"), "utf8");
+      const doc = scorecardSkeleton(REPO);
       const line = doc.split("\n").find((l) => l.startsWith("| AB |")) as string;
       const pending = "| PENDING | — | — |";
       expect(line.endsWith(pending)).toBe(true);
