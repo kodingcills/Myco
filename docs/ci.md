@@ -447,7 +447,7 @@ the one that counts.
 
 ## Job timeouts
 
-`check (ubuntu-latest)` has `timeout-minutes: 25`, each macOS check shard has 35,
+`check (ubuntu-latest)` has `timeout-minutes: 35`, each macOS check shard has 35,
 `check (macos-latest)` (which only reads the shards' result) has 5, and
 `myco-agent tests` has 10. By 2026-11-27 the unsharded macOS `check` took 11-14 min on
 plain `main` and was cancelled at the 15-min limit (once on `main`, twice on #711); #747 step 1 (#758) raised it to 25
@@ -465,6 +465,11 @@ shard 2 22-25 min, and shard 2 timed out at 25 (as did docs-only PRs). #1238 par
 raised each shard to 35 until part 2 rebalances them by measured duration. Part 2 (the
 duration split under "macOS check shards" below) keeps 35 as headroom; lowering it is a
 separate decision, once main's shards have shown their new times.
+On 2026-12-10 `check (ubuntu-latest)` on `main` ran 1169-1481 s against its 1500 s
+(25 min) limit, and PRs whose tests all passed (#1261, #1262) were cancelled at 25.
+#1268 raised it to 35 (outer-loop ruling). Its name and branch protection are unchanged;
+no test is retried or skipped. Sharding the ubuntu suite, as #1240 did for macOS, is a
+later follow-up.
 
 From 2026-11-23 to 11-25, macOS `myco-agent tests` took at most 0.9 min. A hang ends
 as "timed out" in the step that hung, not as an unexplained cancel. `viewer-perf` keeps
