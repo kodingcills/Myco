@@ -38,7 +38,7 @@ import { readXlsxDocument } from "../../src/gate/xlsx-document.ts";
 import { readXlsxStructure } from "../../src/gate/xlsx-structure.ts";
 import { cellKey, writeXlsx, type XlsxCell, xlsxEntries } from "../../src/tasks/calc-xlsxgen.ts";
 import { writeZip } from "../../src/tasks/writer-docgen.ts";
-import { tempRoot, writeState } from "./helpers.ts";
+import { tempRoot, V2_FAMILIES, writeState } from "./helpers.ts";
 import {
   ap,
   bgSolid,
@@ -56,7 +56,8 @@ import {
 
 const ROOT = resolve(import.meta.dirname, "..", "..");
 const entries = loadTasksFile(TASKS_JSON);
-const registry = buildRegistry(entries);
+// Version 2, the rule v7 pins for R1 (#1195); version 3 is test/gate/osworld-fail-closed.test.ts.
+const registry = buildRegistry(entries, V2_FAMILIES);
 const instruction = entries.filter((e) => e.family === "osworld-instruction");
 const entryOf = (id: string) => {
   const e = instruction.find((x) => x.id === id);
