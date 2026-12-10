@@ -15,7 +15,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join, sep } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   PLAN_RUN_EXIT,
@@ -23,6 +23,7 @@ import {
   planRunMain,
   TRACE_SCHEMA,
 } from "../../src/planner/cli.ts";
+import { GUARD_ROOT_ENV } from "../helpers/tmp-leak-guard.ts";
 import { treeSnapshot } from "../watch/helpers.ts";
 
 const REPO = join(import.meta.dirname, "..", "..");
@@ -383,12 +384,31 @@ describe("myco plan run: usage and exit codes", () => {
 
   it("bin/myco plan run drives the same command end to end", () => {
     const argv = args();
+    // npx and tsx keep caches in the temp dir: give the child one this test removes.
+    // Keep its name short. tsx listens on `$TMPDIR/tsx-<uid>/<pid>.pipe`, and a Unix
+    // socket path is capped at 104 bytes on macOS (108 on Linux). The longest
+    // plausible macOS root, `/var/folders/xx/<28 chars>/T`, is 46 bytes; the per-file
+    // sandbox adds about 11 (`/m-xxx/_xxx`), this dir 9 (`/t-XXXXXX`), and tsx at most
+    // 26 (`/tsx-<10-digit uid>/99999.pipe`): about 92. The old 31-byte name came to 109.
+    // Both checks below pin this before the child is spawned.
+    const childTmp = tempDir("t-");
+    const tsxTail = join(`tsx-${"9".repeat(10)}`, "99999.pipe");
+    const here = join(childTmp, tsxTail);
+    expect(Buffer.byteLength(here), `tsx IPC socket path too long: ${here}`).toBeLessThan(100);
+    // The same path with this machine's temp base swapped for the longest plausible macOS one.
+    const guardRoot = process.env[GUARD_ROOT_ENV];
+    if (guardRoot !== undefined && childTmp.startsWith(dirname(guardRoot))) {
+      const macBase = `/var/folders/xx/${"x".repeat(28)}/T`;
+      const worst = macBase + childTmp.slice(dirname(guardRoot).length) + sep + tsxTail;
+      expect(Buffer.byteLength(worst), `worst-case macOS tsx socket path: ${worst}`).toBeLessThan(
+        100,
+      );
+    }
     const r = spawnSync(join(REPO, "bin", "myco"), ["plan", ...argv], {
       cwd: REPO,
       encoding: "utf8",
       timeout: 120_000,
-      // npx and tsx keep caches in the temp dir: give the child one this test removes.
-      env: { ...process.env, TMPDIR: tempDir("myco-plan-run-child-tmp-") },
+      env: { ...process.env, TMPDIR: childTmp },
     });
     expect(r.status, r.stderr).toBe(0);
     expect(readTrace(argv).outcome).toEqual({ kind: "ALL_VERIFIED" });
