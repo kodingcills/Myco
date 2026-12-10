@@ -1,0 +1,91 @@
+import dgram from "node:dgram";
+import dns from "node:dns";
+import { resolveTxt } from "node:dns/promises";
+import http from "node:http";
+import https from "node:https";
+import net from "node:net";
+import tls from "node:tls";
+import { expect, it } from "vitest";
+
+// Every way a test could reach the network, each to its own target, so the
+// parent test can see each one named in the failure. Every error is swallowed:
+// the file must still fail (the setup's afterAll), because the request was made.
+
+async function settle(start: () => Promise<unknown> | unknown): Promise<void> {
+  try {
+    await Promise.race([start(), new Promise((r) => setTimeout(r, 3000))]);
+  } catch {
+    // swallowed on purpose
+  }
+}
+
+function socketSettles(s: net.Socket): Promise<void> {
+  return new Promise((r) => {
+    s.on("error", () => r());
+    s.on("connect", () => {
+      s.destroy();
+      r();
+    });
+    setTimeout(() => {
+      s.destroy();
+      r();
+    }, 3000);
+  });
+}
+
+function requestSettles(req: http.ClientRequest): Promise<void> {
+  return new Promise((r) => {
+    req.on("error", () => r());
+    req.on("response", () => r());
+    setTimeout(() => {
+      req.destroy();
+      r();
+    }, 3000);
+  });
+}
+
+it("fetch", () => settle(() => fetch("https://fetch.invalid/")));
+it("http.get", () => requestSettles(http.get("http://http-get.invalid/")));
+it("https.request", () => {
+  const req = https.request("https://https-request.invalid/");
+  req.end();
+  return requestSettles(req);
+});
+it("net.connect(port, host)", () => socketSettles(net.connect(9, "198.51.100.1")));
+it("net.connect(options)", () => socketSettles(net.connect({ host: "198.51.100.2", port: 9 })));
+it("new Socket().connect", () => socketSettles(new net.Socket().connect(9, "198.51.100.3")));
+it("net.createConnection to IPv6", () => socketSettles(net.createConnection(9, "2001:db8::1")));
+it("tls.connect", () => socketSettles(tls.connect(443, "tls.invalid")));
+it("dns.lookup", () => settle(() => new Promise((r) => dns.lookup("lookup.invalid", r))));
+it("dns.promises.resolve4", () => settle(() => dns.promises.resolve4("resolve4.invalid")));
+it("named import from node:dns/promises", () => settle(() => resolveTxt("esm.invalid")));
+it("dns.Resolver", () =>
+  settle(() => new Promise((r) => new dns.Resolver().resolve4("resolver.invalid", r))));
+it("udp send", () =>
+  settle(() => {
+    const s = dgram.createSocket("udp4");
+    try {
+      s.send("x", 9, "198.51.100.4");
+    } finally {
+      s.close();
+    }
+  }));
+it("udp connect", () =>
+  settle(() => {
+    const s = dgram.createSocket("udp4");
+    try {
+      s.connect(9, "198.51.100.5");
+    } finally {
+      s.close();
+    }
+  }));
+it("WebSocket", () =>
+  settle(
+    () =>
+      new Promise((r) => {
+        const ws = new WebSocket("ws://websocket.invalid/");
+        ws.onerror = r;
+        ws.onopen = r;
+      }),
+  ));
+it("every attempt was made", () => expect(true).toBe(true));

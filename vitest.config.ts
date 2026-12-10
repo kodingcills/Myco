@@ -10,10 +10,16 @@ import DurationSequencer from "./test/setup/duration-sequencer.ts";
 // - test/setup/duration-sequencer.ts: `--shard k/N` splits files by measured macOS
 //   duration instead of by path hash, so the macOS CI shards take about the same
 //   time (#1238). Without `--shard` it changes nothing.
+// - test/setup/no-network.ts: a test file that reaches a host other than this
+//   machine fails (CLAUDE.md §7: tests use fakes, no network).
 export default defineConfig({
   test: {
     globalSetup: ["./test/setup/tmp-leak-guard.ts"],
-    setupFiles: ["./test/setup/yield-to-event-loop.ts", "./test/setup/tmp-cleanup.ts"],
+    setupFiles: [
+      "./test/setup/no-network.ts",
+      "./test/setup/yield-to-event-loop.ts",
+      "./test/setup/tmp-cleanup.ts",
+    ],
     sequence: { sequencer: DurationSequencer },
   },
 });

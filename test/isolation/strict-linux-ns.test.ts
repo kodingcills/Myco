@@ -387,7 +387,6 @@ describe("strict-linux-ns: availability", () => {
   it.runIf(required)("is available where CI requires it (MYCO_STRICT_NS_REQUIRED=1)", () => {
     expect(probe).toMatchObject({ available: true });
   });
-  if (!probe.available && !required) it.skip(`skipped: no userns (${probe.detail})`, () => {});
 });
 
 /** Lay out a run root the way a pool does: trials/<id>/ plus a vault dir. */

@@ -30,12 +30,7 @@ not checked here".
 Record kinds, the hash chain and the ledger anchor: see `src/proof/bundle.ts`. The episode
 reference and its cross-check: see `src/proof/episode-ref.ts`.
 
-```
-npx tsx scripts/proof.ts export RUN.json --out bundle.json [--forbid-file F] [--user-file U] [--identity-file I]
-npx tsx scripts/proof.ts export-pilot RUN_DIR --trial KEY --out bundle.json [--forbid-file F] [--user-file U] [--identity-file I]
-npx tsx scripts/proof.ts verify bundle.json [--evidence-dir D] [--episode E] [--expect-head H] [--expect-ledger-head H] [--user-file U] [--identity-file I]
-npx tsx scripts/proof.ts report bundle.json --out report.html [verify flags]
-```
+Usage and each command's flags: `src/proof/cli.ts` (`KNOWN`), run through `scripts/proof.ts`.
 
 Where `--out` may go, raced writes and raced inputs, and their limit (narrowed, not closed):
 see `src/proof/safe-out.ts` and, for each command's input directories, `src/proof/cli.ts` and
@@ -46,11 +41,7 @@ beside `--out`'s resolved target. A refused write can leave it where neither of 
 it (Limit, above), which can be an input directory, and the closed-layout readers (the episode
 store, M2 packs) then reject that directory until the file is removed. After a `PROOF_OUT` or
 `PROOF_PILOT_OUT` under a concurrent writer, look for `.*.<pid>.tmp` in the inputs and remove what
-the refused write left.
-
-| Out code | Refused when |
-|---|---|
-| `PROOF_OUT` | `export` or `report`: `--out` is inside an input directory, is a symlink, has a `..` after a symlinked or missing directory, or cannot be resolved (above), or a raced step of the write failed (#834) |
+the refused write left. When `PROOF_OUT` refuses: `test/proof/safe-out.test.ts`.
 
 Exit codes, `episodeFile`, and the `--forbid-file`, `--user-file` and `--identity-file` flags:
 see `src/proof/cli.ts`. `RUN.json` is a `ProofRunInput` (`src/proof/bundle.ts`)
@@ -118,14 +109,7 @@ not verify.
 ## Security model (stated plainly)
 
 **Tamper-evident, not tamper-proof.** The claim every bundle carries, and the only claim the
-verifier accepts, is:
-
-> Tamper-evident, not tamper-proof: any edit, gap, reordering or truncation of these records or
-> of the attempt ledger they carry is detected when checked against the heads pinned here (the
-> attempt ledger's guarantee, #518, and no more). The trusted harness that wrote the run is the
-> boundary: the chains are unkeyed and unsigned, so whoever can write the whole bundle can
-> regenerate a consistent one; only a head received out of band detects that. A verdict record is
-> what the gate said, not a finding that it was right.
+verifier accepts, is `PROOF_CLAIM` in `src/proof/bundle.ts` (`test/proof/bundle.test.ts`).
 
 This is exactly #518's ruled threat model (`src/m2/attempt-ledger.ts`, lead ruling on #518 D3),
 and no more:
@@ -197,11 +181,7 @@ The hashed form `h-<60hex>` and its provenance binding: see `src/proof/hashed.ts
 see `src/export-guard/seal.ts` and `sealProofBundle` / `bundleHashLedger` in
 `src/proof/bundle.ts`.
 
-The bundle and record schemas are closed: every object has `additionalProperties: false`, and
-every string has a pattern or an enum. There is no free-text string type anywhere, so the
-verifier refuses a hand-edited bundle that puts any text (a path, a note) where a digest or a
-closed id belongs (`PROOF_SCHEMA`). A test walks the schemas and fails on any unpatterned
-string (`test/proof/allowlist.test.ts`).
+Closed schemas, no unpatterned string: `test/proof/allowlist.test.ts`.
 
 Property test and probe corpus: see `test/proof/allowlist.test.ts`, `test/proof/path-fuzz.ts`
 and `test/proof/probes.test.ts`.
