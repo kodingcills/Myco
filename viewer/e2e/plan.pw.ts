@@ -60,7 +60,8 @@ test("an operator types the recorded goal and sees its planned steps with their 
   for (const [i, a] of boxes.entries()) {
     expect(a.right).toBeLessThanOrEqual(1440);
     for (const b of boxes.slice(i + 1)) {
-      const apart = a.right <= b.left || b.right <= a.left || a.bottom <= b.top || b.bottom <= a.top;
+      const apart =
+        a.right <= b.left || b.right <= a.left || a.bottom <= b.top || b.bottom <= a.top;
       expect(apart).toBe(true);
     }
   }
