@@ -974,23 +974,26 @@ describe("the desktop's own checks fail closed (N2)", () => {
   });
 
   // #1281 round 2 note 3 (slice 5b-2): a stand-in of size 0 that is not a regular file, so only
-  // the `isFile()` half of the check refuses it (a Unix socket: local IPC, no network).
-  it("a stand-in that already exists as a zero-size non-regular file (a Unix socket) fails closed", async () => {
+  // the `isFile()` half of the check refuses it. It is a FIFO, made with `mkfifo` at the real
+  // stand-in path: a Unix socket there broke on macOS, whose long $TMPDIR pushed the path past
+  // the 104-byte sun_path limit (#1286 round 2, B3). A FIFO has no path-length limit, and the
+  // code under test never opens it (`wx` gives EEXIST, then `lstat`), so nothing blocks.
+  // `mkfifo` is the test's own fixture set-up, so it runs through the real `execFileSync`, not
+  // the spies that `afterAll` reads to prove the code under test started no process.
+  it("a stand-in that already exists as a zero-size non-regular file (a FIFO) fails closed", async () => {
     const task = msTask();
     if (task === undefined) throw new Error("no calc task");
     const runDir = tempDir("myco-plan-c1-standin-");
     const path = join(runDir, C1_NO_ORIGINAL);
-    const server = net.createServer();
-    await new Promise<void>((done) => server.listen(path, done));
-    try {
-      const stat = lstatSync(path);
-      expect(stat.size).toBe(0);
-      expect(stat.isFile()).toBe(false);
-      expect(() => planStepScope(runDir, task)).toThrow(RealAgentRefused);
-      expect(() => planStepScope(runDir, task)).toThrow("not an empty regular file");
-    } finally {
-      await new Promise<void>((done) => server.close(() => done()));
-    }
+    const real = await vi.importActual<typeof import("node:child_process")>("node:child_process");
+    real.execFileSync("mkfifo", [path], { stdio: "pipe" });
+    const stat = lstatSync(path);
+    expect(stat.size).toBe(0);
+    expect(stat.isFIFO()).toBe(true);
+    expect(stat.isFile()).toBe(false);
+    expect(() => planStepScope(runDir, task)).toThrow(RealAgentRefused);
+    expect(() => planStepScope(runDir, task)).toThrow("not an empty regular file");
+    expect(lstatSync(path).isFIFO()).toBe(true);
   });
 });
 
