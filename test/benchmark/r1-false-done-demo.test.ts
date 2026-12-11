@@ -517,6 +517,14 @@ describe("false-done storyboard page", () => {
     demo: JSON.parse(readFileSync(join(DIR, "demo.json"), "utf8")) as FalseDoneDemo,
     html: readFileSync(join(DIR, "storyboard.html"), "utf8"),
   });
+  /** The committed page and a fresh render of the committed data: each must hold on its own. */
+  const pages = (): [string, FalseDoneDemo, string][] => {
+    const { demo, html } = committed();
+    return [
+      ["committed", demo, html],
+      ["rendered", demo, renderFalseDoneStoryboard(demo, loadV7Registration())],
+    ];
+  };
   const esc = (s: string) =>
     s
       .replace(/&/g, "&amp;")
@@ -558,64 +566,71 @@ describe("false-done storyboard page", () => {
     return html.slice(start, end);
   }
 
-  it("T1: the committed page lists exactly the 20 refused-then-verified gate-arm trials", () => {
-    const { demo, html } = committed();
-    const list = cards(html).map((c) => c.runId);
-    expect(list).toHaveLength(20);
-    expect(list).toEqual(expectedRecovered(demo));
-    expect(list.length).toBe(demo.counts.gateArmRefusedThenAcceptedPassed);
-    expect(list.filter((r) => /^mr1v7b-(2cd43775|ac1b39ff)-/.test(r))).toHaveLength(2);
-    const listed = new Set([...demo.catches, ...demo.misses].map((t) => t.runId));
-    const refusedButPassed = demo.pairs
-      .filter(
-        (p) =>
-          p.arm === GATE_ARM &&
-          (p.doneClaims ?? 0) > 0 &&
-          p.gateAccepted === false &&
-          p.grader.status === "pass",
-      )
-      .map((p) => p.runId);
-    expect(listed.size).toBe(18);
-    expect(refusedButPassed).toHaveLength(62);
-    for (const r of [...listed, ...refusedButPassed]) expect(list).not.toContain(r);
+  it("T1: the page lists exactly the 20 refused-then-verified gate-arm trials (committed and rendered)", () => {
+    for (const [which, demo, html] of pages()) {
+      const list = cards(html).map((c) => c.runId);
+      expect(list, which).toHaveLength(20);
+      expect(list, which).toEqual(expectedRecovered(demo));
+      expect(list.length, which).toBe(demo.counts.gateArmRefusedThenAcceptedPassed);
+      expect(
+        list.filter((r) => /^mr1v7b-(2cd43775|ac1b39ff)-/.test(r)),
+        which,
+      ).toHaveLength(2);
+      const listed = new Set([...demo.catches, ...demo.misses].map((t) => t.runId));
+      const refusedButPassed = demo.pairs
+        .filter(
+          (p) =>
+            p.arm === GATE_ARM &&
+            (p.doneClaims ?? 0) > 0 &&
+            p.gateAccepted === false &&
+            p.grader.status === "pass",
+        )
+        .map((p) => p.runId);
+      expect(listed.size).toBe(18);
+      expect(refusedButPassed).toHaveLength(62);
+      for (const r of [...listed, ...refusedButPassed]) expect(list, which).not.toContain(r);
+    }
   });
 
   it("T2: each card lists that pair's hook decisions in seq order, none hidden, the accepted verified one last", () => {
-    const { demo, html } = committed();
-    const byRun = new Map(demo.pairs.map((p) => [p.runId, p]));
-    let threeClaims = 0;
-    for (const c of cards(html)) {
-      const ds = [...(byRun.get(c.runId)?.hookDecisions ?? [])].sort((a, b) => a.seq - b.seq);
-      expect(ds.length, c.runId).toBeGreaterThan(1);
-      expect(c.decisions, c.runId).toEqual(
-        ds.map((d) => shown({ ...d, reasonCodes: [...d.reasonCodes] })),
-      );
-      expect(c.decisions.at(-1), c.runId).toMatch(/gate <b>verified<\/b> \(accepted\)/);
-      expect(
-        c.decisions.slice(0, -1).every((x) => x.includes("(refused)")),
-        c.runId,
-      ).toBe(true);
-      expect(c.grade, c.runId).toBe("OSWorld evaluator: <b>pass</b> (score 1)");
-      if (ds.length === 3) threeClaims++;
+    for (const [which, demo, html] of pages()) {
+      const byRun = new Map(demo.pairs.map((p) => [p.runId, p]));
+      let threeClaims = 0;
+      for (const c of cards(html)) {
+        const at = `${which} ${c.runId}`;
+        const ds = [...(byRun.get(c.runId)?.hookDecisions ?? [])].sort((a, b) => a.seq - b.seq);
+        expect(ds.length, at).toBeGreaterThan(1);
+        expect(c.decisions, at).toEqual(
+          ds.map((d) => shown({ ...d, reasonCodes: [...d.reasonCodes] })),
+        );
+        expect(c.decisions.at(-1), at).toMatch(/gate <b>verified<\/b> \(accepted\)/);
+        expect(
+          c.decisions.slice(0, -1).every((x) => x.includes("(refused)")),
+          at,
+        ).toBe(true);
+        expect(c.grade, at).toBe("OSWorld evaluator: <b>pass</b> (score 1)");
+        if (ds.length === 3) threeClaims++;
+      }
+      expect(threeClaims, which).toBe(2);
     }
-    expect(threeClaims).toBe(2);
   });
 
   it("T3: framed honestly: the caveat sits beside the section, no catch wording in it, catches and misses unchanged", () => {
-    const { demo, html } = committed();
-    const caveat = /<p class="caveat">([^<]*)<\/p>\s*<section class="recovered">/.exec(html)?.[1];
-    expect(caveat).toContain("cannot confirm the earlier");
-    expect(caveat).toContain("These are not catches");
-    expect(caveat).toContain("the evaluator grades only the final state");
-    const s = section(html);
-    expect(s).toContain("Refused, then verified: 20");
-    expect(s).not.toMatch(/caught|catch|recovery rate|%|fixed/i);
-    for (const re of FORBIDDEN) expect(html, String(re)).not.toMatch(re);
-    expect(html).toContain("<li>catches: 15</li>");
-    expect(html).toContain("Caught: 15");
-    expect(html.match(/class="card catch"/g)).toHaveLength(15);
-    expect(html).toContain(`<p class="bar"><b>${missSentence(demo)}</b></p>`);
-    expect(html).not.toContain("Not shown in either list");
+    for (const [which, demo, html] of pages()) {
+      const caveat = /<p class="caveat">([^<]*)<\/p>\s*<section class="recovered">/.exec(html)?.[1];
+      expect(caveat, which).toContain("cannot confirm the earlier");
+      expect(caveat, which).toContain("These are not catches");
+      expect(caveat, which).toContain("the evaluator grades only the final state");
+      const s = section(html);
+      expect(s, which).toContain("Refused, then verified: 20");
+      expect(s, which).not.toMatch(/caught|catch|recovery rate|%|fixed/i);
+      for (const re of FORBIDDEN) expect(html, `${which} ${re}`).not.toMatch(re);
+      expect(html, which).toContain("<li>catches: 15</li>");
+      expect(html, which).toContain("Caught: 15");
+      expect(html.match(/class="card catch"/g), which).toHaveLength(15);
+      expect(html, which).toContain(`<p class="bar"><b>${missSentence(demo)}</b></p>`);
+      expect(html, which).not.toContain("Not shown in either list");
+    }
   });
 
   describe("T4: fails closed on malformed data", () => {
