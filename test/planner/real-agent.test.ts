@@ -755,8 +755,11 @@ describe.each(["real", "scripted"] as const)(
       expect(storeOnDisk(ws)).toEqual({ items: ["deck updated"] });
     });
 
-    it("the step file hard-linked to the seed: the seal refuses the run (uncertain), and the save never writes through to the seed", async () => {
-      const { ws, code } = await runWith(
+    // Since #1266 N1 a refused seal stops the run before the worker acts, so nothing is saved
+    // at all. Landing a save over a hard-linked file (replaced, never written through) is
+    // covered by the case above, where the link is between two of the run's own files.
+    it("the step file hard-linked to the seed: the seal refuses the run (uncertain) before the worker acts, and nothing writes through to the seed", async () => {
+      const { ws, code, seen } = await runWith(
         agent,
         { "title-note": [DECK_SAVE], "log-done": [STORE_SAVE] },
         (runDir) => {
@@ -765,7 +768,9 @@ describe.each(["real", "scripted"] as const)(
         },
       );
       expect(code).toBe(PLAN_RUN_EXIT.STEP_UNCERTAIN);
-      expect(onDisk(ws, FILE)).toEqual(DONE);
+      expect(seen.agent).toEqual([]);
+      expect(seen.gate).toEqual([]);
+      expect(onDisk(ws, FILE)).toEqual(SEED);
       expect(onDisk(ws, SEED_FILE)).toEqual(SEED);
     });
 
