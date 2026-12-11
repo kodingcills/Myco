@@ -39,7 +39,7 @@ Nothing here is done in #669.
 | Official MCP Registry (preview) | Public install method (npm with matching `mcpName`, MCPB on a GitHub release, or OCI) and a `server.json`. |
 | OpenAI public plugin directory | Closed to stdio: needs a remote HTTPS MCP endpoint. Myco has no HTTP transport (adding one is a Tier 2 change). |
 | Cursor | No listing needed (`.cursor/mcp.json`, install deeplink). The rule and the generated `mcp.json` entry are in `integrations/cursor/` (Cursor slice of #669); still open: see "Cursor" below. |
-| Codex | No listing needed (`codex mcp add`, `config.toml`). Integration is a later slice of #669. |
+| Codex | No listing needed (`codex mcp add`, `config.toml`). The AGENTS.md section and the generated `[mcp_servers.myco-gate]` table are in `integrations/codex/` (Codex slice of #669); still open: see "Codex" below. |
 | Docker MCP catalog | Dockerfile, Docker team review, live 24 hours after approval. |
 | Glama, awesome-mcp-servers, Cline marketplace, mcpservers.org, mcp.so, Cursor Marketplace | Lower-ranked in R-C; each needs the installable launcher first. Smithery, mcp.so and cursor.directory were UNVERIFIED in R-C. |
 | PulseMCP | Submissions paused; says it will pick up from the MCP Registry. |
@@ -73,6 +73,36 @@ Nothing here is done in #669.
 8. **Remote servers are only partly checked.** The validator checks a remote server's `url`,
    `headers`, `auth` (an object) and `type`, and accepts its other fields unchecked, because
    the quoted sources do not list a remote server's full field set.
+
+## Codex (still open after the Codex slice)
+
+1. **The sources are Codex's GitHub source, not a published docs page; re-verify against a
+   tagged release before listing.** The Codex rules in `src/integrations/codex.ts` are from
+   openai/codex main, via Context7, retrieved 2026-12-11 (`codex-rs/config/src/mcp_types.rs`,
+   `codex-rs/config/src/config_toml.rs`, `codex-rs/config/src/loader/mod.rs`,
+   `codex-rs/core/src/agents_md.rs`, `codex-rs/codex-home/src/instructions/mod.rs`). Main can
+   change before a release.
+2. **Server-level field list.** The quoted source names five server-level fields
+   (`startup_timeout_sec`, `tool_timeout_sec`, `default_tools_approval_mode`, `enabled_tools`,
+   `disabled_tools`). If `RawMcpServerConfig` has more, the validator refuses them on a command
+   server as unknown fields. Check the full struct in a tagged release.
+3. **Unquoted shapes.** The element shape of `env_vars` (`McpServerEnvVar`), the type of `cwd`,
+   the values of `default_tools_approval_mode`, and the fields of the non-stdio transports are
+   not in the quoted source; the validator does not check them.
+4. **How Codex resolves `command`, and the child's environment.** The quoted source does not say
+   whether a relative `command` is resolved against `cwd`, the project or `PATH`, nor which
+   environment the stdio server inherits (the gate's `tsx` needs `node` on `PATH`). The README
+   tells the user to fill in an absolute checkout path.
+5. **`project_doc_max_bytes` default.** The quoted source names the budget, not its default
+   value. The section is kept under 2 KiB by a Myco test, not by a Codex number.
+6. **`AGENTS.override.md` in a project directory.** The quoted source says it is checked before
+   `AGENTS.md`; whether `AGENTS.md` in the same directory is then still read is not quoted. The
+   README tells the user to append the section to both when the project root has an override.
+7. **`codex mcp add`.** The CLI command that writes a server into `config.toml` is not in the
+   quoted source; the README uses the file only.
+8. **No check in a real Codex.** The tests check the table against the quoted source and start
+   the gate with `--help`; nothing has loaded the table or the section in Codex itself.
+9. The launcher (1) and per-session task and run binding (2) above apply to Codex too.
 
 R-C's ranked path: (1) Myco's own Claude Code marketplace with a launcher that runs from
 `${CLAUDE_PLUGIN_ROOT}`; (2) npm package, then the MCP Registry; (3) README snippets for
