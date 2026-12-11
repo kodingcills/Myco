@@ -534,7 +534,8 @@ describe("#1266 N1: a run whose seal is refused stops before the worker acts", (
     expect(r.err).not.toContain(ws.evidenceRoot);
   });
 
-  it("every agent path stops before acting: replay, and live with the key and the guest never opened past the seal", async () => {
+  // The C1 guest path takes Calc plans only, so this office plan stops it earlier (exit 3).
+  it("the replay and live (test desktop) paths stop before acting: no step, no desktop opened", async () => {
     for (const path of ["replay", "live-desktop"] as const) {
       const ws = workspace();
       const r = await planRun(ws, { path, firstRun: false });
