@@ -694,6 +694,8 @@ describe("the live flags are explicit, and every misuse is USAGE (3)", () => {
   const withCap = (ws: Workspace, cap: string) => liveArgs(ws, cap);
 
   const bad = (ws: Workspace): [string, readonly string[]][] => [
+    // The whole valid live invocation with only --live removed: --live is the sole difference.
+    ["every live flag but --live itself", without(liveArgs(ws), "--live", false)],
     ["--live with --replay", [...liveArgs(ws), "--replay", join(ws.work, "trace.json")]],
     ["--live without --secrets-file", without(liveArgs(ws), "--secrets-file")],
     ["--live without --spend-cap-usd", without(liveArgs(ws), "--spend-cap-usd")],
