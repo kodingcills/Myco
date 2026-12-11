@@ -14,12 +14,17 @@
  * (`CODEX_PLACEHOLDERS`); the README tells the user which literal values to fill in. Nothing
  * user-specific is hardcoded.
  *
- * The validators enforce only rules quoted from Codex's own source, openai/codex main, via
- * Context7, retrieved 2026-12-11 (`CODEX_SOURCES`), plus the checks labelled CODEX_MYCO_RULE,
- * which are Myco's own and say so in their messages:
- *   - the config must hold one `myco-gate` server, equal field for field to the builder output
- *     for the values it names, with no value empty, and no look-alike server name;
- *   - a top-level key that reads as `mcp_servers` but is spelled otherwise is refused.
+ * The validators enforce two kinds of rule, and each message says which:
+ *   - Codex's rules: on every server, only what Codex itself enforces when it reads a
+ *     `[mcp_servers.<name>]` entry, i.e. what `RawMcpServerConfig` deserialization and
+ *     `TryFrom<RawMcpServerConfig> for McpServerConfig` check, read in openai/codex main at
+ *     114057a7 (`CODEX_PIN`) and cited by file:line. Codex ignores unknown server fields
+ *     (`mcp_servers_toml_ignores_unknown_server_fields`, mcp_types_tests.rs:750), so they are
+ *     accepted on servers other than `myco-gate`.
+ *   - Myco's own rules, labelled CODEX_MYCO_RULE: the config must hold one `myco-gate` server,
+ *     equal field for field to the builder output for the values it names, with no value empty,
+ *     and no look-alike server name; a top-level key that reads as `mcp_servers` but is spelled
+ *     otherwise is refused.
  */
 
 import { parse as parseToml, stringify as stringifyToml } from "smol-toml";
@@ -33,38 +38,86 @@ export const CODEX_SOURCES = {
   instructions: "codex-rs/codex-home/src/instructions/mod.rs",
 } as const;
 
-const cite = (path: string) => `${path} (${CODEX_SOURCES_VIA})`;
+/** The Codex commit every config rule is read and cited at, by file:line. */
+export const CODEX_PIN = "openai/codex main at 114057a7, committed 2026-12-11T10:29:37Z";
+
+/** `<path>:<lines> (openai/codex main at 114057a7, ...)`. */
+const cite = (path: string, lines: string) => `${path}:${lines} (${CODEX_PIN})`;
+const types = (lines: string) => cite(CODEX_SOURCES.mcpTypes, lines);
+const CONFIG_CITE = cite(CODEX_SOURCES.configToml, "310");
 
 /** The label every check that is Myco's own, not Codex's, carries. */
 export const CODEX_MYCO_RULE = "Myco's own rule, not a Codex rule";
 
 // ---------------------------------------------------------------------------------------
-// Quoted field sets.
+// Codex's field sets, at CODEX_PIN.
 
-/** config_toml.rs: the top-level `mcp_servers: HashMap<String, McpServerConfig>` key. */
+/** config_toml.rs:310: the top-level `mcp_servers: HashMap<String, McpServerConfig>` key. */
 export const CODEX_MCP_SERVERS_KEY = "mcp_servers";
 
 /**
- * mcp_types.rs: supplying `command` selects the stdio transport, `Stdio { command: String,
- * args: Vec<String> (default empty), env: Option<HashMap<String,String>>, env_vars:
- * Vec<McpServerEnvVar>, cwd: Option<...> }`.
+ * mcp_types.rs:397-473: every field of `RawMcpServerConfig`, the struct a
+ * `[mcp_servers.<name>]` entry deserializes into (mcp_types.rs:652-660). The TOML key of
+ * `_name` is `name` (`rename = "name"`, :469). Any other key is ignored by Codex.
  */
-export const CODEX_STDIO_FIELDS: readonly string[] = ["command", "args", "env", "env_vars", "cwd"];
-
-/** mcp_types.rs: the server-level fields. */
-export const CODEX_SERVER_FIELDS: readonly string[] = [
+export const CODEX_RAW_SERVER_FIELDS: readonly string[] = [
+  "command",
+  "args",
+  "env",
+  "env_vars",
+  "cwd",
+  "http_headers",
+  "env_http_headers",
+  "url",
+  "bearer_token",
+  "bearer_token_env_var",
+  "http_headers_helper",
+  "http_headers_helper_env_vars",
+  "environment_id",
+  "auth",
   "startup_timeout_sec",
+  "startup_timeout_ms",
   "tool_timeout_sec",
+  "enabled",
+  "required",
+  "startup_readiness",
+  "supports_parallel_tool_calls",
+  "tool_input_schema_max_bytes",
+  "omit_tools_from",
   "default_tools_approval_mode",
   "enabled_tools",
   "disabled_tools",
+  "scopes",
+  "oauth",
+  "oauth_resource",
+  "name",
+  "tools",
 ];
 
-/**
- * mcp_types.rs: `type = "stdio"` appears in `-c` overrides (`mcp_servers.<name>.type = "stdio"`).
- * Optional; if present it must be "stdio" on a command server.
- */
-const TYPE_FIELD = "type";
+/** mcp_types.rs:529-541: fields Codex refuses on a `command` (stdio) server, with their line. */
+export const CODEX_NOT_FOR_STDIO: readonly (readonly [string, string])[] = [
+  ["url", "529"],
+  ["bearer_token_env_var", "530-534"],
+  ["bearer_token", "535"],
+  ["http_headers_helper", "536"],
+  ["http_headers", "537"],
+  ["env_http_headers", "538"],
+  ["oauth", "539"],
+  ["oauth_resource", "540"],
+  ["auth", "541"],
+];
+
+/** mcp_types.rs:554-558: fields Codex refuses on a `url` (streamable_http) server. */
+export const CODEX_NOT_FOR_URL: readonly (readonly [string, string])[] = [
+  ["args", "554"],
+  ["env", "555"],
+  ["env_vars", "556"],
+  ["cwd", "557"],
+  ["bearer_token", "558"],
+];
+
+/** mcp_types.rs:133: the `env_vars` sources Codex accepts on a stdio server. */
+const ENV_VAR_SOURCES: readonly string[] = ["local", "remote"];
 
 // ---------------------------------------------------------------------------------------
 // Names and the values the user fills in.
@@ -196,57 +249,109 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 const isStringArray = (value: unknown) =>
   Array.isArray(value) && value.every((item) => typeof item === "string");
 
-/** Checks of the server-level fields (mcp_types.rs), on any server. */
-function checkServerLevel(where: string, server: Record<string, unknown>, problems: Problems) {
-  for (const field of ["startup_timeout_sec", "tool_timeout_sec"])
-    if (
-      server[field] !== undefined &&
-      !(typeof server[field] === "number" && Number.isFinite(server[field]))
-    )
+/**
+ * Shared fields Codex type-checks on any server. A duration is an f64 that
+ * `Duration::try_from_secs_f64` must accept (mcp_types.rs:515 and :747): finite and not negative.
+ */
+function checkShared(where: string, server: Record<string, unknown>, problems: Problems) {
+  const durations: [string, string][] = [
+    ["startup_timeout_sec", "433, :515"],
+    ["tool_timeout_sec", "436-438, :747"],
+  ];
+  for (const [field, lines] of durations) {
+    const value = server[field];
+    if (value === undefined) continue;
+    if (!(typeof value === "number" && Number.isFinite(value)))
+      problems.push(`${where}.${field}: must be a number of seconds, f64 (${types(lines)})`);
+    else if (value < 0)
       problems.push(
-        `${where}.${field}: must be a number of seconds (${cite(CODEX_SOURCES.mcpTypes)})`,
+        `${where}.${field}: must not be negative; Duration::try_from_secs_f64 refuses it (${types(lines)})`,
       );
-  for (const field of ["enabled_tools", "disabled_tools"])
+  }
+  const lists: [string, string][] = [
+    ["enabled_tools", "459"],
+    ["disabled_tools", "461"],
+  ];
+  for (const [field, lines] of lists)
     if (server[field] !== undefined && !isStringArray(server[field]))
       problems.push(
-        `${where}.${field}: must be an array of strings, Option<Vec<String>> (${cite(CODEX_SOURCES.mcpTypes)})`,
+        `${where}.${field}: must be an array of strings, Option<Vec<String>> (${types(lines)})`,
       );
-  // default_tools_approval_mode: the quoted source names the field, not its values; unchecked.
+  // The other shared fields (enabled, required, scopes, ...) are not type-checked here.
 }
 
-/** A command (stdio) server: the stdio transport's fields (mcp_types.rs). */
-function checkStdio(where: string, server: Record<string, unknown>, problems: Problems) {
-  const allowed = [...CODEX_STDIO_FIELDS, ...CODEX_SERVER_FIELDS, TYPE_FIELD];
-  for (const key of Object.keys(server))
-    if (!allowed.includes(key))
+/** Fields Codex refuses on this transport (`throw_if_set`, mcp_types.rs:521-526). */
+function checkNotSet(
+  where: string,
+  transport: string,
+  fields: readonly (readonly [string, string])[],
+  server: Record<string, unknown>,
+  problems: Problems,
+) {
+  for (const [field, lines] of fields)
+    if (server[field] !== undefined)
       problems.push(
-        `${where}: unknown field "${key}"; the transport enum is #[serde(untagged, deny_unknown_fields)], and a stdio server has only ${allowed.join(", ")} (${cite(CODEX_SOURCES.mcpTypes)})`,
+        `${where}.${field}: Codex refuses it on a ${transport} server, "${field} is not supported for ${transport}" (${types(lines)})`,
       );
-  if (server.type !== undefined && server.type !== "stdio")
-    problems.push(
-      `${where}.type: on a command (stdio) server, if present, must be "stdio" (${cite(CODEX_SOURCES.mcpTypes)})`,
-    );
+}
+
+/** One `env_vars` element: a name, or `{ name, source? }` with no other key (mcp_types.rs:101-110). */
+function isEnvVar(value: unknown): boolean {
+  if (typeof value === "string") return true;
+  if (!isRecord(value)) return false;
+  return (
+    typeof value.name === "string" &&
+    (value.source === undefined || typeof value.source === "string") &&
+    Object.keys(value).every((key) => key === "name" || key === "source")
+  );
+}
+
+/** A `command` (stdio) server (mcp_types.rs:528-552). */
+function checkStdio(where: string, server: Record<string, unknown>, problems: Problems) {
   if (typeof server.command !== "string")
-    problems.push(
-      `${where}.command: must be a string, command: String (${cite(CODEX_SOURCES.mcpTypes)})`,
-    );
+    problems.push(`${where}.command: must be a string, Option<String> (${types("399")})`);
+  checkNotSet(where, "stdio", CODEX_NOT_FOR_STDIO, server, problems);
   if (server.args !== undefined && !isStringArray(server.args))
     problems.push(
-      `${where}.args: must be an array of strings, Vec<String> (${cite(CODEX_SOURCES.mcpTypes)})`,
+      `${where}.args: must be an array of strings, Option<Vec<String>> (${types("401")})`,
     );
   if (
     server.env !== undefined &&
     !(isRecord(server.env) && Object.values(server.env).every((v) => typeof v === "string"))
   )
     problems.push(
-      `${where}.env: must map names to strings, HashMap<String,String> (${cite(CODEX_SOURCES.mcpTypes)})`,
+      `${where}.env: must map names to strings, Option<HashMap<String, String>> (${types("403")})`,
     );
-  // env_vars: Vec<McpServerEnvVar>; the element shape is not quoted, so only the array is checked.
-  if (server.env_vars !== undefined && !Array.isArray(server.env_vars))
-    problems.push(
-      `${where}.env_vars: must be an array, Vec<McpServerEnvVar> (${cite(CODEX_SOURCES.mcpTypes)})`,
-    );
-  // cwd: Option<...>; its type is not quoted, so it is unchecked.
+  if (server.env_vars !== undefined) {
+    if (!Array.isArray(server.env_vars))
+      problems.push(
+        `${where}.env_vars: must be an array, Option<Vec<McpServerEnvVar>> (${types("405")})`,
+      );
+    else
+      server.env_vars.forEach((item, i) => {
+        if (!isEnvVar(item))
+          problems.push(
+            `${where}.env_vars[${i}]: must be a string or { name, source }, McpServerEnvVar is #[serde(untagged, deny_unknown_fields)] (${types("101-110")})`,
+          );
+        else if (
+          isRecord(item) &&
+          item.source !== undefined &&
+          !ENV_VAR_SOURCES.includes(item.source as string)
+        )
+          problems.push(
+            `${where}.env_vars[${i}].source: must be "local" or "remote" (${types("131-138, :543-545")})`,
+          );
+      });
+  }
+  // cwd: Option<LegacyAppPathString> (:407); not checked here.
+}
+
+/** A `url` (streamable_http) server (mcp_types.rs:553-582). */
+function checkUrl(where: string, server: Record<string, unknown>, problems: Problems) {
+  if (typeof server.url !== "string")
+    problems.push(`${where}.url: must be a string, Option<String> (${types("413")})`);
+  checkNotSet(where, "streamable_http", CODEX_NOT_FOR_URL, server, problems);
+  // Codex's http_headers_helper and oauth checks (:559-626) are not repeated here.
 }
 
 /** JSON text with object keys sorted, so two values compare equal whatever their key order. */
@@ -299,24 +404,24 @@ function checkMycoGate(where: string, server: Record<string, unknown>, problems:
 }
 
 /**
- * Validates one `[mcp_servers.<name>]` entry. A server with `command` (or with
- * `type = "stdio"`) is a stdio server and is checked against the stdio transport. A server
- * without either uses another transport, whose fields are not in the quoted source: only its
- * server-level fields are checked. The `myco-gate` entry must also equal the builder output.
+ * Validates one `[mcp_servers.<name>]` entry the way Codex reads it (mcp_types.rs:475-660): a
+ * `command` selects stdio, else a `url` selects streamable_http, else Codex refuses the entry as
+ * "invalid transport". Keys Codex does not know are ignored, as Codex ignores them. The
+ * `myco-gate` entry must also equal the builder output (CODEX_MYCO_RULE).
  */
 export function validateCodexMcpServer(name: string, entry: unknown): Problems {
   const where = `${CODEX_MCP_SERVERS_KEY}.${name}`;
   if (!isRecord(entry))
-    return [`${where}: must be a table (RawMcpServerConfig; ${cite(CODEX_SOURCES.mcpTypes)})`];
+    return [`${where}: must be a table, RawMcpServerConfig (${types("397, :652-660")})`];
   const problems: Problems = [];
-  const isGate = name === CODEX_MCP_SERVER_NAME;
   if (entry.command !== undefined) checkStdio(where, entry, problems);
-  else if (isGate || entry.type === "stdio")
+  else if (entry.url !== undefined) checkUrl(where, entry, problems);
+  else
     problems.push(
-      `${where}.command: missing; supplying \`command\` selects the stdio transport, whose command: String has no default (${cite(CODEX_SOURCES.mcpTypes)})`,
+      `${where}: has neither \`command\` nor \`url\`; Codex refuses it as "invalid transport" (${types("528, :553, :583-585")})`,
     );
-  checkServerLevel(where, entry, problems);
-  if (isGate) checkMycoGate(where, entry, problems);
+  checkShared(where, entry, problems);
+  if (name === CODEX_MCP_SERVER_NAME) checkMycoGate(where, entry, problems);
   return problems;
 }
 
@@ -330,29 +435,27 @@ const looksLikeMcpServers = (key: string) =>
 
 /**
  * Validates a parsed config.toml. Only `mcp_servers` is checked; other top-level keys are left
- * alone, since the quoted source does not list them.
+ * alone.
  */
 export function validateCodexConfig(config: unknown): Problems {
   if (!isRecord(config))
-    return [
-      `config.toml: must be a table with "${CODEX_MCP_SERVERS_KEY}" (${cite(CODEX_SOURCES.configToml)})`,
-    ];
+    return [`config.toml: must be a table with "${CODEX_MCP_SERVERS_KEY}" (${CONFIG_CITE})`];
   const problems: Problems = [];
   for (const key of Object.keys(config))
     if (key !== CODEX_MCP_SERVERS_KEY && looksLikeMcpServers(key))
       problems.push(
-        `config.toml: top-level key "${key}" is not "${CODEX_MCP_SERVERS_KEY}", the key Codex reads (${cite(CODEX_SOURCES.configToml)}); a look-alike is refused (${CODEX_MYCO_RULE})`,
+        `config.toml: top-level key "${key}" is not "${CODEX_MCP_SERVERS_KEY}", the key Codex reads (${CONFIG_CITE}); a look-alike is refused (${CODEX_MYCO_RULE})`,
       );
   const servers = config[CODEX_MCP_SERVERS_KEY];
   if (servers === undefined) {
     problems.push(
-      `config.toml: no "${CODEX_MCP_SERVERS_KEY}" table, so no "${CODEX_MCP_SERVER_NAME}" server (${cite(CODEX_SOURCES.configToml)}; ${CODEX_MYCO_RULE})`,
+      `config.toml: no "${CODEX_MCP_SERVERS_KEY}" table, so no "${CODEX_MCP_SERVER_NAME}" server (${CONFIG_CITE}; ${CODEX_MYCO_RULE})`,
     );
     return problems;
   }
   if (!isRecord(servers)) {
     problems.push(
-      `config.toml: "${CODEX_MCP_SERVERS_KEY}" must be a table of servers, HashMap<String, McpServerConfig> (${cite(CODEX_SOURCES.configToml)})`,
+      `config.toml: "${CODEX_MCP_SERVERS_KEY}" must be a table of servers, HashMap<String, McpServerConfig> (${CONFIG_CITE})`,
     );
     return problems;
   }

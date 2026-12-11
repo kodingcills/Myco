@@ -84,30 +84,44 @@ To remove: delete the `myco-gate` table and the section.
 `validateCodexConfig()`, which runs `validateCodexMcpServer()` on every server. Each problem
 cites its source. The two kinds of rule are listed separately.
 
-### Quoted from Codex's source
+### What Codex enforces
+
+These are the checks Codex itself makes when it reads a `[mcp_servers.<name>]` entry, read in
+openai/codex main at 114057a7 (committed 2026-12-11T10:29:37Z) and cited by file:line. An entry
+deserializes into `RawMcpServerConfig` (`mcp_types.rs:397-473`) through `McpServerConfig`'s
+hand-written `Deserialize` (`:652-660`), then `TryFrom<RawMcpServerConfig>` (`:475-650`) checks
+it. On servers other than `myco-gate` the validator enforces these and nothing stricter.
 
 - The servers are under the top-level key `mcp_servers`, a table of named servers
-  (`config_toml.rs`). Other top-level keys of `config.toml` are left alone: the quoted source
-  does not list them.
-- Each `[mcp_servers.<name>]` entry is a table (`RawMcpServerConfig`, `mcp_types.rs`).
-- Supplying `command` selects the stdio transport. On such a server:
-  - `command` is a string (`command: String`);
-  - `args` is an array of strings (`Vec<String>`);
-  - `env` maps names to strings (`HashMap<String,String>`);
-  - `env_vars` is an array (`Vec<McpServerEnvVar>`; the element shape is not quoted, so the
-    elements are not checked);
-  - `cwd` is allowed (its type is not quoted, so its value is not checked);
-  - `type` is optional; if present it must be `"stdio"`;
-  - any other key is refused: the transport enum is
-    `#[serde(untagged, deny_unknown_fields)]`, so `arg`, `cmd` or a `timeout` key is an error.
-- A server with `type = "stdio"` but no `command` is refused: the stdio transport's `command`
-  has no default. So is a `myco-gate` server with no `command`.
-- Server-level fields, on any server: `startup_timeout_sec` and `tool_timeout_sec` are numbers
-  of seconds; `enabled_tools` and `disabled_tools` are arrays of strings;
-  `default_tools_approval_mode` is allowed (its values are not quoted, so it is not checked).
-- A server without `command` and without `type = "stdio"` uses another transport. Its transport
-  fields are not in the quoted source, so they are accepted unchecked; only its server-level
-  fields are checked.
+  (`config_toml.rs:310`). Other top-level keys of `config.toml` are left alone.
+- Each `[mcp_servers.<name>]` entry is a table.
+- **Unknown keys are ignored**, as Codex ignores them: `RawMcpServerConfig` refuses unknown
+  fields only in its JSON schema (`#[schemars(deny_unknown_fields)]`, `:396`), not when parsing,
+  and the upstream test `mcp_servers_toml_ignores_unknown_server_fields`
+  (`mcp_types_tests.rs:750`) parses `trust_level = "trusted"` and expects success. `type` is
+  not a `RawMcpServerConfig` field, so `type = "http"` on a command server is ignored too.
+- **The transport.** `command` selects stdio; otherwise `url` selects streamable HTTP; an entry
+  with neither is refused as "invalid transport" (`:528`, `:553`, `:583-585`).
+- **On a `command` server:** `command` is a string (`:399`); `args` is an array of strings
+  (`:401`); `env` maps names to strings (`:403`); `env_vars` is an array (`:405`) whose
+  elements are each a name or `{ name, source }` with no other key (`McpServerEnvVar`,
+  `#[serde(untagged, deny_unknown_fields)]`, `:101-110`), and a `source` is `"local"` or
+  `"remote"` (`:131-138`, applied at `:543-545`). Codex refuses `url` (`:529`),
+  `bearer_token_env_var` (`:530-534`), `bearer_token` (`:535`), `http_headers_helper` (`:536`),
+  `http_headers` (`:537`), `env_http_headers` (`:538`), `oauth` (`:539`), `oauth_resource`
+  (`:540`) and `auth` (`:541`) on such a server.
+- **On a `url` server:** `url` is a string (`:413`). Codex refuses `args` (`:554`), `env`
+  (`:555`), `env_vars` (`:556`), `cwd` (`:557`) and `bearer_token` (`:558`) on such a server.
+- **On any server:** `startup_timeout_sec` (`:433`) and `tool_timeout_sec` (`:436-438`) are
+  finite, non-negative numbers of seconds, since `Duration::try_from_secs_f64` refuses anything
+  else (`:515`, `:747`); `enabled_tools` (`:459`) and `disabled_tools` (`:461`) are arrays of
+  strings.
+- The other `RawMcpServerConfig` fields (`enabled`, `required`, `startup_timeout_ms`,
+  `supports_parallel_tool_calls`, `environment_id`, `startup_readiness`,
+  `tool_input_schema_max_bytes`, `omit_tools_from`, `scopes`, `name`, `tools`, `cwd`,
+  `default_tools_approval_mode`, `oauth`, `oauth_resource`, ...) are accepted. Codex
+  type-checks them and checks `http_headers_helper` and `oauth` further (`:559-626`); the
+  validator does not repeat those checks.
 
 ### Myco's own rules
 
@@ -119,8 +133,10 @@ These are not Codex rules, and their messages say "Myco's own rule, not a Codex 
 - **The `myco-gate` table equals the builder output, field for field.** The validator reads the
   four values from where the builder puts them, and the entry must then equal
   `buildCodexMcpServer()` for those values: the same checkout in `command` and in the script
-  path, the same args in the same order, and no other key (no `env`, `cwd`, `type` or
-  timeout). Key order does not matter.
+  path, the same args in the same order (a table with `--task` and `--run` swapped is
+  refused), and no other key (no `env`, `cwd`, `type`, `enabled`, `disabled_tools`, timeout or
+  unknown key, though Codex accepts or ignores those on other servers). Key order does not
+  matter.
 - **No empty value.** Each of the four values must be non-empty.
 - **A look-alike `mcp_servers` key is refused.** A top-level key such as `mcp-servers`,
   `mcp_server` or `mcpServers` is not the key Codex reads, so it configures no server; it is
@@ -128,13 +144,17 @@ These are not Codex rules, and their messages say "Myco's own rule, not a Codex 
 
 ## Sources
 
-All Codex rules above are quoted from Codex's own source,
+The config rules under "What Codex enforces" were read in openai/codex main at 114057a7
+(committed 2026-12-11T10:29:37Z) and are cited by file:line above:
+
+- `codex-rs/config/src/mcp_types.rs`: `RawMcpServerConfig`, its `TryFrom` checks,
+  `McpServerConfig`'s `Deserialize`, and `McpServerEnvVar`.
+- `codex-rs/config/src/mcp_types_tests.rs`: unknown server fields are ignored (`:750`).
+- `codex-rs/config/src/config_toml.rs`: the top-level `mcp_servers` key (`:310`).
+
+The install-step facts are from Codex's own source,
 openai/codex main, via Context7, retrieved 2026-12-11:
 
-- `codex-rs/config/src/mcp_types.rs`: the `[mcp_servers.<name>]` entry (`RawMcpServerConfig`),
-  the stdio transport and its fields, `deny_unknown_fields`, the server-level fields, and
-  `type = "stdio"` in `-c` overrides.
-- `codex-rs/config/src/config_toml.rs`: the top-level `mcp_servers` key.
 - `codex-rs/config/src/loader/mod.rs`: a `.codex/config.toml` in the working directory is
   project config; `project_root_markers` (default `.git`).
 - `codex-rs/core/src/agents_md.rs`: project `AGENTS.md` files, root-to-working-directory

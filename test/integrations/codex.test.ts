@@ -2,16 +2,17 @@
  * #669, Codex slice: wire Myco's gate into Codex as an MCP client, so the agent may not report
  * done without a `verified` gate verdict. Pinned as code before any user writes a config file.
  *
- * Every Codex rule checked here is quoted from Codex's own source, openai/codex main, via
- * Context7, retrieved 2026-12-11:
- *   codex-rs/config/src/mcp_types.rs                (the [mcp_servers.<name>] entry, stdio transport,
- *                                                    deny_unknown_fields, server-level fields)
- *   codex-rs/config/src/config_toml.rs              (the top-level `mcp_servers` key)
- *   codex-rs/config/src/loader/mod.rs               (a project `.codex/config.toml`)
- *   codex-rs/core/src/agents_md.rs                  (project AGENTS.md files)
- *   codex-rs/codex-home/src/instructions/mod.rs     (personal instructions)
- * and lives in `src/integrations/codex.ts`. The checks that are Myco's own, not Codex's, say so
- * in their messages (CODEX_MYCO_RULE).
+ * Every Codex config rule checked here is what Codex itself enforces when it reads a
+ * `[mcp_servers.<name>]` entry, read in openai/codex main at 114057a7 (CODEX_PIN) and cited by
+ * file:line:
+ *   codex-rs/config/src/mcp_types.rs     (RawMcpServerConfig :397-473; TryFrom :475-650;
+ *                                         McpServerConfig's Deserialize :652-660;
+ *                                         McpServerEnvVar :101-138)
+ *   codex-rs/config/src/mcp_types_tests.rs:750  (unknown server fields are ignored)
+ *   codex-rs/config/src/config_toml.rs:310      (the top-level `mcp_servers` key)
+ * The install-step sources (loader/mod.rs, agents_md.rs, instructions/mod.rs) are cited in the
+ * README. The rules live in `src/integrations/codex.ts`. The checks that are Myco's own, not
+ * Codex's, say so in their messages (CODEX_MYCO_RULE).
  *
  * Offline: no network, no Codex. The only process spawned is the gate with `--help`.
  */
@@ -29,11 +30,13 @@ import {
   CODEX_MCP_SERVER_NAME,
   CODEX_MCP_SERVERS_KEY,
   CODEX_MYCO_RULE,
+  CODEX_NOT_FOR_STDIO,
+  CODEX_NOT_FOR_URL,
+  CODEX_PIN,
   CODEX_PLACEHOLDERS,
-  CODEX_SERVER_FIELDS,
+  CODEX_RAW_SERVER_FIELDS,
   CODEX_SOURCES,
   CODEX_SOURCES_VIA,
-  CODEX_STDIO_FIELDS,
   type CodexGateValues,
   renderCodexConfigToml,
   validateCodexConfig,
@@ -49,9 +52,9 @@ const SECTION_PATH = join(CODEX_DIR, CODEX_AGENTS_SECTION_FILE);
 const README = join(CODEX_DIR, "README.md");
 const SKILL_PATH = join(INTEGRATIONS, "claude-code", "skills", "verify-before-done", "SKILL.md");
 
-const cite = (path: string) => `${path} (${CODEX_SOURCES_VIA})`;
-const typesCite = cite(CODEX_SOURCES.mcpTypes);
-const configCite = cite(CODEX_SOURCES.configToml);
+const cite = (path: string, lines: string) => `${path}:${lines} (${CODEX_PIN})`;
+const types = (lines: string) => cite(CODEX_SOURCES.mcpTypes, lines);
+const configCite = cite(CODEX_SOURCES.configToml, "310");
 const joined = (problems: string[]) => problems.join("\n");
 const clone = <T>(value: T): T => structuredClone(value);
 
@@ -109,15 +112,64 @@ describe("sources", () => {
     });
   });
 
-  it("the field lists are the quoted stdio transport and server-level fields", () => {
+  it("config rules are pinned to openai/codex main at 114057a7", () => {
+    expect(CODEX_PIN).toBe("openai/codex main at 114057a7, committed 2026-12-11T10:29:37Z");
+  });
+
+  it("the field lists are RawMcpServerConfig and the two throw_if_set lists, at 114057a7", () => {
     expect(CODEX_MCP_SERVERS_KEY).toBe("mcp_servers");
-    expect(CODEX_STDIO_FIELDS).toEqual(["command", "args", "env", "env_vars", "cwd"]);
-    expect(CODEX_SERVER_FIELDS).toEqual([
+    // mcp_types.rs:397-473, in struct order; `_name` is read from the TOML key `name`.
+    expect(CODEX_RAW_SERVER_FIELDS).toEqual([
+      "command",
+      "args",
+      "env",
+      "env_vars",
+      "cwd",
+      "http_headers",
+      "env_http_headers",
+      "url",
+      "bearer_token",
+      "bearer_token_env_var",
+      "http_headers_helper",
+      "http_headers_helper_env_vars",
+      "environment_id",
+      "auth",
       "startup_timeout_sec",
+      "startup_timeout_ms",
       "tool_timeout_sec",
+      "enabled",
+      "required",
+      "startup_readiness",
+      "supports_parallel_tool_calls",
+      "tool_input_schema_max_bytes",
+      "omit_tools_from",
       "default_tools_approval_mode",
       "enabled_tools",
       "disabled_tools",
+      "scopes",
+      "oauth",
+      "oauth_resource",
+      "name",
+      "tools",
+    ]);
+    // mcp_types.rs:529-541 and :554-558.
+    expect(CODEX_NOT_FOR_STDIO).toEqual([
+      ["url", "529"],
+      ["bearer_token_env_var", "530-534"],
+      ["bearer_token", "535"],
+      ["http_headers_helper", "536"],
+      ["http_headers", "537"],
+      ["env_http_headers", "538"],
+      ["oauth", "539"],
+      ["oauth_resource", "540"],
+      ["auth", "541"],
+    ]);
+    expect(CODEX_NOT_FOR_URL).toEqual([
+      ["args", "554"],
+      ["env", "555"],
+      ["env_vars", "556"],
+      ["cwd", "557"],
+      ["bearer_token", "558"],
     ]);
   });
 });
@@ -182,16 +234,120 @@ describe("config.toml: each listed fault is refused, citing its source", () => {
     }
   });
 
-  it("a missing `command`", () => {
+  it("an entry with neither `command` nor `url` (Codex: invalid transport)", () => {
     const config = looseConfig();
     delete gate(config).command;
     const problems = joined(validateCodexConfig(config));
-    expect(problems).toContain("mcp_servers.myco-gate.command: missing");
-    expect(problems).toContain(typesCite);
-    // On another server too, when it says it is a stdio server.
-    const other = joined(validateCodexConfig(withOther({ type: "stdio", args: ["x"] })));
-    expect(other).toContain("mcp_servers.other.command: missing");
-    expect(other).toContain(typesCite);
+    expect(problems).toContain(
+      'mcp_servers.myco-gate: has neither `command` nor `url`; Codex refuses it as "invalid transport"',
+    );
+    expect(problems).toContain(types("528, :553, :583-585"));
+    // On another server too: `type = "stdio"` does not stand in for `command`.
+    for (const other of [{}, { type: "stdio", args: ["x"] }, { enabled: true }, { name: "x" }]) {
+      const text = joined(validateCodexConfig(withOther(other)));
+      expect(text, JSON.stringify(other)).toContain(
+        "mcp_servers.other: has neither `command` nor `url`",
+      );
+      expect(text, JSON.stringify(other)).toContain(types("528, :553, :583-585"));
+    }
+  });
+
+  it("`command` together with `url` (Codex: url is not supported for stdio)", () => {
+    const problems = joined(
+      validateCodexConfig(withOther({ command: "node", url: "https://example.test/mcp" })),
+    );
+    expect(problems).toContain(
+      'mcp_servers.other.url: Codex refuses it on a stdio server, "url is not supported for stdio"',
+    );
+    expect(problems).toContain(types("529"));
+  });
+
+  it("each other field Codex refuses on a `command` server", () => {
+    for (const [field, lines] of CODEX_NOT_FOR_STDIO) {
+      const problems = joined(validateCodexConfig(withOther({ command: "node", [field]: "x" })));
+      expect(problems, field).toContain(
+        `mcp_servers.other.${field}: Codex refuses it on a stdio server, "${field} is not supported for stdio"`,
+      );
+      expect(problems, field).toContain(types(lines));
+    }
+  });
+
+  it("`args` on a `url` server, and each other field Codex refuses there", () => {
+    const args = joined(
+      validateCodexConfig(withOther({ url: "https://example.test/mcp", args: ["--x"] })),
+    );
+    expect(args).toContain(
+      'mcp_servers.other.args: Codex refuses it on a streamable_http server, "args is not supported for streamable_http"',
+    );
+    expect(args).toContain(types("554"));
+    for (const [field, lines] of CODEX_NOT_FOR_URL) {
+      const problems = joined(
+        validateCodexConfig(withOther({ url: "https://example.test/mcp", [field]: [] })),
+      );
+      expect(problems, field).toContain(
+        `mcp_servers.other.${field}: Codex refuses it on a streamable_http server`,
+      );
+      expect(problems, field).toContain(types(lines));
+    }
+  });
+
+  it("`url` that is not a string", () => {
+    for (const url of [3, ["https://example.test"], true, { href: "x" }]) {
+      const problems = joined(validateCodexConfig(withOther({ url })));
+      expect(problems, JSON.stringify(url)).toContain("mcp_servers.other.url: must be a string");
+      expect(problems).toContain(types("413"));
+    }
+  });
+
+  it("a negative `startup_timeout_sec` or `tool_timeout_sec` (Duration::try_from_secs_f64)", () => {
+    for (const [field, lines] of [
+      ["startup_timeout_sec", "433, :515"],
+      ["tool_timeout_sec", "436-438, :747"],
+    ] as const) {
+      for (const value of [-1, -0.5]) {
+        const problems = joined(
+          validateCodexConfig(withOther({ command: "node", [field]: value })),
+        );
+        expect(problems, `${field}=${value}`).toContain(
+          `mcp_servers.other.${field}: must not be negative`,
+        );
+        expect(problems).toContain(types(lines));
+      }
+      // Zero is accepted, as Duration::try_from_secs_f64(0.0) is.
+      expect(validateCodexConfig(withOther({ command: "node", [field]: 0 }))).toEqual([]);
+    }
+  });
+
+  it("an `env_vars` element that is neither a string nor `{ name, source }`", () => {
+    for (const item of [
+      3,
+      null,
+      true,
+      ["A"],
+      {},
+      { name: 1 },
+      { source: "local" },
+      { name: "A", extra: 1 },
+      { name: "A", source: 1 },
+    ]) {
+      const problems = joined(
+        validateCodexConfig(withOther({ command: "node", env_vars: ["OK", item] })),
+      );
+      expect(problems, JSON.stringify(item)).toContain(
+        "mcp_servers.other.env_vars[1]: must be a string or { name, source }",
+      );
+      expect(problems).toContain(types("101-110"));
+    }
+  });
+
+  it('an `env_vars` source other than "local" or "remote"', () => {
+    const problems = joined(
+      validateCodexConfig(
+        withOther({ command: "node", env_vars: [{ name: "A", source: "cloud" }] }),
+      ),
+    );
+    expect(problems).toContain('mcp_servers.other.env_vars[0].source: must be "local" or "remote"');
+    expect(problems).toContain(types("131-138, :543-545"));
   });
 
   it("`command` that is not a string", () => {
@@ -200,7 +356,7 @@ describe("config.toml: each listed fault is refused, citing its source", () => {
       expect(problems, JSON.stringify(command)).toContain(
         "mcp_servers.other.command: must be a string",
       );
-      expect(problems).toContain(typesCite);
+      expect(problems).toContain(types("399"));
     }
   });
 
@@ -210,7 +366,7 @@ describe("config.toml: each listed fault is refused, citing its source", () => {
       expect(problems, JSON.stringify(args)).toContain(
         "mcp_servers.other.args: must be an array of strings",
       );
-      expect(problems).toContain(typesCite);
+      expect(problems).toContain(types("401"));
     }
   });
 
@@ -220,55 +376,32 @@ describe("config.toml: each listed fault is refused, citing its source", () => {
       expect(problems, JSON.stringify(env)).toContain(
         "mcp_servers.other.env: must map names to strings",
       );
-      expect(problems).toContain(typesCite);
-    }
-  });
-
-  it("an unknown transport field such as `arg` or `cmd`, citing deny_unknown_fields", () => {
-    for (const field of ["arg", "cmd", "environment", "url_", "timeout"]) {
-      const problems = joined(validateCodexConfig(withOther({ command: "node", [field]: "x" })));
-      expect(problems, field).toContain(`mcp_servers.other: unknown field "${field}"`);
-      expect(problems, field).toContain("deny_unknown_fields");
-      expect(problems, field).toContain(typesCite);
-    }
-  });
-
-  it('`type = "stdio"` combined with an unknown key', () => {
-    const problems = joined(
-      validateCodexConfig(withOther({ type: "stdio", command: "node", cmd: "node" })),
-    );
-    expect(problems).toContain('mcp_servers.other: unknown field "cmd"');
-    expect(problems).toContain("deny_unknown_fields");
-    // Without the unknown key, `type = "stdio"` is accepted.
-    expect(validateCodexConfig(withOther({ type: "stdio", command: "node" }))).toEqual([]);
-  });
-
-  it('`type` other than "stdio" on a command server', () => {
-    for (const type of ["http", "STDIO", "", 1, ["stdio"]]) {
-      const problems = joined(validateCodexConfig(withOther({ type, command: "node" })));
-      expect(problems, JSON.stringify(type)).toContain(
-        'mcp_servers.other.type: on a command (stdio) server, if present, must be "stdio"',
-      );
-      expect(problems).toContain(typesCite);
+      expect(problems).toContain(types("403"));
     }
   });
 
   it("server-level fields of the wrong type", () => {
-    const cases: [string, unknown, string][] = [
-      ["startup_timeout_sec", "10", "must be a number of seconds"],
-      ["startup_timeout_sec", Number.NaN, "must be a number of seconds"],
-      ["tool_timeout_sec", [60], "must be a number of seconds"],
-      ["enabled_tools", "read", "must be an array of strings"],
-      ["enabled_tools", ["read", 1], "must be an array of strings"],
-      ["disabled_tools", { a: "b" }, "must be an array of strings"],
-      ["env_vars", "A", "must be an array"],
+    const cases: [string, unknown, string, string][] = [
+      ["startup_timeout_sec", "10", "must be a number of seconds", "433, :515"],
+      ["startup_timeout_sec", Number.NaN, "must be a number of seconds", "433, :515"],
+      ["tool_timeout_sec", [60], "must be a number of seconds", "436-438, :747"],
+      [
+        "tool_timeout_sec",
+        Number.POSITIVE_INFINITY,
+        "must be a number of seconds",
+        "436-438, :747",
+      ],
+      ["enabled_tools", "read", "must be an array of strings", "459"],
+      ["enabled_tools", ["read", 1], "must be an array of strings", "459"],
+      ["disabled_tools", { a: "b" }, "must be an array of strings", "461"],
+      ["env_vars", "A", "must be an array", "405"],
     ];
-    for (const [field, value, message] of cases) {
+    for (const [field, value, message, lines] of cases) {
       const problems = joined(validateCodexConfig(withOther({ command: "node", [field]: value })));
       expect(problems, field).toContain(`mcp_servers.other.${field}: ${message}`);
-      expect(problems, field).toContain(typesCite);
+      expect(problems, field).toContain(types(lines));
     }
-    // Server-level fields are checked on a server without `command` as well.
+    // Server-level fields are checked on a `url` server as well.
     expect(
       joined(validateCodexConfig(withOther({ url: "https://example.test/mcp", enabled_tools: 1 }))),
     ).toContain("mcp_servers.other.enabled_tools: must be an array of strings");
@@ -285,6 +418,12 @@ describe("config.toml: each listed fault is refused, citing its source", () => {
       ["cwd", (s) => (s.cwd = "x")],
       ["startup_timeout_sec", (s) => (s.startup_timeout_sec = 20)],
       ["type", (s) => (s.type = "stdio")],
+      // Fields Codex accepts or ignores on other servers are still refused on myco-gate.
+      ["enabled", (s) => (s.enabled = false)],
+      ["required", (s) => (s.required = true)],
+      ["trust_level", (s) => (s.trust_level = "trusted")],
+      ["type", (s) => (s.type = "http")],
+      ["disabled_tools", (s) => (s.disabled_tools = ["myco_gate_check"])],
     ];
     for (const [field, change] of changes) {
       const config = looseConfig();
@@ -299,6 +438,24 @@ describe("config.toml: each listed fault is refused, citing its source", () => {
     expect(joined(validateCodexConfig(split))).toContain(
       'mcp_servers.myco-gate.args: must be ["myco/scripts/myco-gate.ts"',
     );
+  });
+
+  it("a myco-gate entry with `--task` and `--run` swapped: args order matters (Myco's rule)", () => {
+    // The pairs swapped: the gate would start with the task and run ids exchanged.
+    const pairs = looseConfig(FILLED);
+    const a = gate(pairs).args as string[];
+    [a[4], a[5], a[6], a[7]] = [a[6]!, a[7]!, a[4]!, a[5]!];
+    expect(a.slice(4)).toEqual(["--run", "r1", "--task", "df-s01"]);
+    // Only the flags swapped.
+    const flags = looseConfig(FILLED);
+    const b = gate(flags).args as string[];
+    [b[4], b[6]] = [b[6]!, b[4]!];
+    expect(b.slice(4)).toEqual(["--run", "df-s01", "--task", "r1"]);
+    for (const config of [pairs, flags]) {
+      const problems = joined(validateCodexConfig(config));
+      expect(problems).toContain("mcp_servers.myco-gate.args: must be");
+      expect(problems).toContain(CODEX_MYCO_RULE);
+    }
   });
 
   it("a myco-gate entry with an empty value (Myco's rule)", () => {
@@ -365,12 +522,17 @@ describe("config.toml: each listed fault is refused, citing its source", () => {
 });
 
 describe("config.toml: realistic configs a user may already have are accepted", () => {
-  it("other stdio servers with every quoted field", () => {
+  it("other stdio servers with the stdio and shared fields", () => {
     const config = withOther({
       command: "npx",
       args: ["-y", "@modelcontextprotocol/server-filesystem", "."],
       env: { LOG_LEVEL: "debug" },
-      env_vars: ["API_KEY"],
+      env_vars: [
+        "API_KEY",
+        { name: "B" },
+        { name: "C", source: "local" },
+        { name: "D", source: "remote" },
+      ],
       cwd: "tools",
       startup_timeout_sec: 20,
       tool_timeout_sec: 60.5,
@@ -383,12 +545,74 @@ describe("config.toml: realistic configs a user may already have are accepted", 
     expect(validateCodexConfig(config)).toEqual([]);
   });
 
-  it("a server without `command` (another transport) is accepted; its fields are not quoted", () => {
+  it("each newly accepted field beside a valid myco-gate (Codex accepts or ignores it)", () => {
+    const cases: Record<string, unknown>[] = [
+      { command: "docs-server", enabled: false },
+      { command: "docs-server", required: true },
+      // mcp_types_tests.rs:750, mcp_servers_toml_ignores_unknown_server_fields.
+      { command: "docs-server", trust_level: "trusted" },
+      // `type` is not a RawMcpServerConfig field, so Codex ignores it.
+      { command: "docs-server", type: "http" },
+      {
+        url: "https://example.test/mcp",
+        bearer_token_env_var: "DOCS_TOKEN_VAR",
+        http_headers: { "X-Client": "myco" },
+        env_http_headers: { "X-Team": "TEAM_VAR" },
+      },
+    ];
+    for (const other of cases)
+      expect(validateCodexConfig(withOther(other)), JSON.stringify(other)).toEqual([]);
+  });
+
+  it("every other RawMcpServerConfig shared field on a command server", () => {
     expect(
       validateCodexConfig(
-        withOther({ url: "https://example.test/mcp", bearer_token_env_var: "TOKEN" }),
+        withOther({
+          command: "docs-server",
+          startup_timeout_ms: 5000,
+          supports_parallel_tool_calls: true,
+          environment_id: "local",
+          startup_readiness: "cached",
+          tool_input_schema_max_bytes: 8000,
+          omit_tools_from: ["code_mode"],
+          scopes: ["read"],
+          name: "Docs",
+          tools: { search: { approval_mode: "approve" } },
+        }),
       ),
     ).toEqual([]);
+  });
+
+  it("a remote server with its fields, and any unknown field", () => {
+    expect(
+      validateCodexConfig(
+        withOther({
+          url: "https://example.test/mcp",
+          bearer_token_env_var: "TOKEN_VAR",
+          enabled: true,
+          required: false,
+          scopes: ["read"],
+          oauth_resource: "https://example.test",
+          startup_timeout_ms: 1000,
+          trust_level: "trusted",
+        }),
+      ),
+    ).toEqual([]);
+  });
+
+  it("the upstream TOML for an unknown field and a disabled server, beside myco-gate", () => {
+    const text = [
+      "[mcp_servers.docs]",
+      'command = "docs-server"',
+      'trust_level = "trusted"',
+      "",
+      "[mcp_servers.off]",
+      'command = "off-server"',
+      "enabled = false",
+      "",
+      renderCodexConfigToml(FILLED),
+    ].join("\n");
+    expect(validateCodexConfigToml(text)).toEqual([]);
   });
 
   it("other top-level keys of config.toml are left alone", () => {
@@ -595,7 +819,11 @@ describe("integration files", () => {
     for (const path of Object.values(CODEX_SOURCES)) expect(text, path).toContain(path);
     expect(text).toContain(CODEX_SOURCES_VIA);
     expect(text).toMatch(/^## What the validators check$/m);
-    expect(text).toMatch(/^### Quoted from Codex's source$/m);
+    expect(text).toMatch(/^### What Codex enforces$/m);
     expect(text).toMatch(/^### Myco's own rules$/m);
+    expect(text).toContain("openai/codex main at 114057a7");
+    // Round 1's two rules that Codex does not have are gone from the README.
+    expect(text).not.toContain('must be `"stdio"`');
+    expect(text).not.toMatch(/any other key is refused/);
   });
 });

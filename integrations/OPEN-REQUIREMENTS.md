@@ -77,18 +77,27 @@ Nothing here is done in #669.
 ## Codex (still open after the Codex slice)
 
 1. **The sources are Codex's GitHub source, not a published docs page; re-verify against a
-   tagged release before listing.** The Codex rules in `src/integrations/codex.ts` are from
-   openai/codex main, via Context7, retrieved 2026-12-11 (`codex-rs/config/src/mcp_types.rs`,
-   `codex-rs/config/src/config_toml.rs`, `codex-rs/config/src/loader/mod.rs`,
-   `codex-rs/core/src/agents_md.rs`, `codex-rs/codex-home/src/instructions/mod.rs`). Main can
-   change before a release.
-2. **Server-level field list.** The quoted source names five server-level fields
-   (`startup_timeout_sec`, `tool_timeout_sec`, `default_tools_approval_mode`, `enabled_tools`,
-   `disabled_tools`). If `RawMcpServerConfig` has more, the validator refuses them on a command
-   server as unknown fields. Check the full struct in a tagged release.
-3. **Unquoted shapes.** The element shape of `env_vars` (`McpServerEnvVar`), the type of `cwd`,
-   the values of `default_tools_approval_mode`, and the fields of the non-stdio transports are
-   not in the quoted source; the validator does not check them.
+   tagged release before listing.** The config rules in `src/integrations/codex.ts` were read
+   in openai/codex main at 114057a7, committed 2026-12-11T10:29:37Z
+   (`codex-rs/config/src/mcp_types.rs`, `mcp_types_tests.rs`, `config_toml.rs`); the
+   install-step facts are from openai/codex main via Context7, retrieved 2026-12-11
+   (`codex-rs/config/src/loader/mod.rs`, `codex-rs/core/src/agents_md.rs`,
+   `codex-rs/codex-home/src/instructions/mod.rs`). Main can change before a release.
+2. **Which config rules are Codex's, and which are Myco's.** On servers other than
+   `myco-gate` the validator enforces only what Codex enforces at 114057a7: what
+   `RawMcpServerConfig` and `TryFrom<RawMcpServerConfig>` check (`mcp_types.rs:397-650`). It
+   accepts every `RawMcpServerConfig` field and ignores unknown fields and `type`, as Codex
+   does (`mcp_types_tests.rs:750`). It refuses an entry with neither `command` nor `url`,
+   `command` with `url` or another HTTP-only field, `args` and the other stdio-only fields on a
+   `url` server, a negative timeout, and a malformed `env_vars` element, each cited by
+   file:line. The `myco-gate` entry must equal the builder output, field for field: that is
+   Myco's own rule and its messages say so. Check the struct and the `TryFrom` checks again in
+   a tagged release; a field Codex adds is accepted, and a check Codex adds is missed.
+3. **Checks Codex makes that the validator does not repeat.** The types of the other
+   `RawMcpServerConfig` fields (`enabled`, `required`, `startup_timeout_ms`, `scopes`, `tools`,
+   `cwd`, `default_tools_approval_mode`, ...) and the `http_headers_helper` and `oauth` checks
+   (`mcp_types.rs:559-626`). The validator accepts such a config; Codex refuses it when it
+   loads. Neither affects `myco-gate`, which must equal the builder output.
 4. **How Codex resolves `command`, and the child's environment.** The quoted source does not say
    whether a relative `command` is resolved against `cwd`, the project or `PATH`, nor which
    environment the stdio server inherits (the gate's `tsx` needs `node` on `PATH`). The README
