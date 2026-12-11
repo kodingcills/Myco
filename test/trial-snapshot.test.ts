@@ -340,7 +340,8 @@ describe("explicit-snapshot callers", () => {
     expect(read("src/baseline/c1-trial.ts")).toContain(
       'export const RESET_SNAPSHOT = "cua-c1-base";',
     );
-    expect(read("scripts/c1-sweep.ts")).toContain(
+    // The sweep's prepare() moved to scripts/c1-sweep-prepare.ts unchanged (#1224 slice 5b-2).
+    expect(read("scripts/c1-sweep-prepare.ts")).toContain(
       'execFileSync("bash", ["scripts/reset-trial-vm.sh", snapshot]',
     );
     expect(read("scripts/c1-spike.ts")).toContain(

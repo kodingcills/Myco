@@ -1,0 +1,206 @@
+/**
+ * The real C1 guest connection for `myco plan run --live` from the shell (capability track V,
+ * #1224, slice 5b-2). `scripts/myco-plan.ts` builds it with Node's own process functions and
+ * passes it as the `PlanRunLive.guest` seam; `c1DesktopFactory` (`c1-desktop.ts`) opens it once
+ * per step and polices every action. Tests build it with a fake shell and a fake transport:
+ * nothing here starts a process or opens a socket by itself.
+ *
+ * It reuses the C1 sweep's guest set-up (`src/baseline/c1-guest.ts`), step for step:
+ *
+ * - Once per run, on the first step: the Cua driver check (refused when the driver never
+ *   answers; the sweep only records it), myco-agent started in Session 1, the agent token read
+ *   from the guest over `vssh`, the ssh tunnel, and the agent ping.
+ * - Per step: the previous step's Cua channel closed and its Calc ended (`cleanupTrialGuest`
+ *   with no folder to remove, so it only kills `soffice`), the step's working copy staged from
+ *   the host run directory to `C:\myco\plan-runs\<runId>\<stateFile>` and read back to check
+ *   it landed byte for byte, Calc launched on it with the UNO socket, its window found, UNO
+ *   readiness, and the Cua MCP channel over `ssh` (`connectC1`).
+ *
+ * Not here: the VM reset. The plan run acts on the guest as the operator left it; it never
+ * resets, snapshots or restarts the VM (#1224 5b-2 ruling: the reset stays in the sweep).
+ *
+ * The agent token (outer-loop ruling 3, option (b)): read from the guest by the sweep's own
+ * read, held in this closure, and handed only to the agent client. No host token file, no
+ * token-file flag, and never in env, argv, a log line, the run trace or the repo.
+ *
+ * The VM folder (`--guest-vm`, `checkGuestVm`) is the folder the sweep uses as
+ * `~/VMs/myco-win11`: `scripts/vssh` and `ssh_config` (host `myco-win11`). It is checked
+ * before anything else is read, and refused unless it is an absolute path to a real directory
+ * outside the evidence root holding both files as regular files.
+ */
+import { lstatSync, readFileSync, realpathSync } from "node:fs";
+import { isAbsolute, relative, sep } from "node:path";
+import { connectC1 } from "../baseline/c1.ts";
+import {
+  type C1GuestAgent,
+  type C1GuestShell,
+  c1GuestVm,
+  cuaDriverPipeReachable,
+  cuaMcpChannel,
+  findCalcWindow,
+  launchCalc,
+  pingAgent,
+  readAgentToken,
+  startMycoAgent,
+  waitUnoReady,
+} from "../baseline/c1-guest.ts";
+import { cleanupTrialGuest } from "../integration/guest-health.ts";
+import type { AgentClient, SshTunnel } from "../win/agent-client.ts";
+import {
+  C1_READ_MAX_BYTES,
+  type C1GuestConnection,
+  type C1GuestConnector,
+  type C1StepTarget,
+} from "./c1-desktop.ts";
+import { RealAgentRefused } from "./real-agent.ts";
+
+/** The cell the UNO readiness check reads: any cell answers once Calc has the document. */
+export const C1_PLAN_UNO_CELL = "A1";
+
+/** The label on the guest set-up's log lines. */
+export const C1_PLAN_LOG_LABEL = "[plan]";
+
+/** The agent calls the plan run makes (a subset of `AgentClient`). */
+export type C1PlanAgent = C1GuestAgent & Pick<AgentClient, "readFile" | "writeFile" | "kill">;
+
+/** The tunnel and the agent client over it. `scripts/myco-plan.ts` passes the real ones. */
+export interface C1GuestTransport {
+  newTunnel(options: { configFile: string }): Pick<SshTunnel, "start" | "stop">;
+  overTunnel(tunnel: Pick<SshTunnel, "start" | "stop">, config: { token: string }): C1PlanAgent;
+}
+
+export interface C1ShellGuestOptions {
+  readonly shell: C1GuestShell;
+  readonly transport: C1GuestTransport;
+  /** `Date.now`, for the UNO deadline. */
+  readonly now?: () => number;
+}
+
+/**
+ * Why `--guest-vm` cannot be used, or undefined. Fail closed: a value that looks like JSON (an
+ * array-wrapped or quoted path), a relative path, anything but a real directory (a symlink, a
+ * file, a missing path), a folder inside the evidence root, or a folder without
+ * `scripts/vssh` and `ssh_config` as regular files is refused. The reason quotes no path.
+ */
+export function guestVmProblem(value: string, evidenceRoot: string): string | undefined {
+  if (/^\s*[[{"']/.test(value))
+    return "--guest-vm must be one plain absolute path, not an array, object or quoted value";
+  if (!isAbsolute(value)) return "--guest-vm must be an absolute path";
+  const stat = lstatSync(value, { throwIfNoEntry: false });
+  if (stat === undefined || stat.isSymbolicLink() || !stat.isDirectory())
+    return "--guest-vm must be an existing directory, not a symlink or a file";
+  let real: string;
+  let root: string;
+  try {
+    real = realpathSync.native(value);
+    root = realpathSync.native(evidenceRoot);
+  } catch {
+    return "--guest-vm could not be resolved";
+  }
+  const rel = relative(root, real);
+  if (rel === "" || (!rel.startsWith(`..${sep}`) && rel !== ".." && !isAbsolute(rel)))
+    return "--guest-vm must be outside the evidence root";
+  const vm = c1GuestVm(real);
+  for (const file of [vm.vssh, vm.sshConfig]) {
+    const f = lstatSync(file, { throwIfNoEntry: false });
+    if (f === undefined || !f.isFile())
+      return "--guest-vm must hold scripts/vssh and ssh_config as regular files";
+  }
+  return undefined;
+}
+
+/** The step's working copy on the host, as the run directory holds it: a regular file, capped. */
+function hostWorkingCopy(path: string): Buffer {
+  const stat = lstatSync(path, { throwIfNoEntry: false });
+  if (stat === undefined || !stat.isFile())
+    throw new RealAgentRefused("the step's working copy is not a regular file on the host");
+  if (stat.size > C1_READ_MAX_BYTES)
+    throw new RealAgentRefused("the step's working copy is over the size cap");
+  const bytes = readFileSync(path);
+  if (bytes.byteLength !== stat.size)
+    throw new RealAgentRefused("the step's working copy changed while it was read");
+  return bytes;
+}
+
+/**
+ * The real guest connector and its `close`. One VM folder per run: a step whose target names
+ * another folder is refused. A failed run set-up is not retried; every later step fails the
+ * same way (the plan run has already ended on the first).
+ */
+export function c1ShellGuest(options: C1ShellGuestOptions): {
+  readonly connect: C1GuestConnector;
+  close(): Promise<void>;
+} {
+  const { shell, transport } = options;
+  const now = options.now ?? Date.now;
+  const label = C1_PLAN_LOG_LABEL;
+  let vmDir: string | undefined;
+  let agent: Promise<C1PlanAgent> | undefined;
+  let tunnel: Pick<SshTunnel, "start" | "stop"> | undefined;
+  let channel: { closeTransport(): Promise<void> } | undefined;
+
+  async function openAgent(dir: string): Promise<C1PlanAgent> {
+    const vm = c1GuestVm(dir);
+    shell.log(`${label} Checking the Cua driver on the guest...`);
+    if (!(await cuaDriverPipeReachable(shell, vm)))
+      throw new RealAgentRefused("the Cua driver on the guest did not answer");
+    shell.log(`${label} Starting myco-agent in Session 1...`);
+    startMycoAgent(shell, vm);
+    // Held here and handed to the client only (ruling 3(b)).
+    const token = await readAgentToken(shell, vm);
+    shell.log(`${label} Opening SSH tunnel for myco-agent...`);
+    tunnel = transport.newTunnel({ configFile: vm.sshConfig });
+    await tunnel.start();
+    const client = transport.overTunnel(tunnel, { token });
+    await pingAgent(client, shell, label);
+    return client;
+  }
+
+  async function closeChannel(): Promise<void> {
+    const open = channel;
+    channel = undefined;
+    if (open) await open.closeTransport();
+  }
+
+  async function connect(target: C1StepTarget): Promise<C1GuestConnection> {
+    if (vmDir === undefined) vmDir = target.guestVm;
+    else if (vmDir !== target.guestVm)
+      throw new RealAgentRefused("a plan run reaches one guest VM folder only");
+    agent ??= openAgent(vmDir);
+    const client = await agent;
+    const vm = c1GuestVm(vmDir);
+    await closeChannel();
+
+    const bytes = hostWorkingCopy(target.hostStateFile);
+    shell.log(`${label} Step ${target.stepId}: ending any Calc left open...`);
+    await cleanupTrialGuest({ client: client as AgentClient, runRoot: target.guestDir });
+    shell.log(`${label} Step ${target.stepId}: staging the working copy...`);
+    await client.writeFile(target.guestStateFile, bytes);
+    const back = await client.readFile(target.guestStateFile);
+    if (!Buffer.from(back).equals(bytes))
+      throw new RealAgentRefused("the working copy did not land on the guest byte for byte");
+
+    shell.log(`${label} Step ${target.stepId}: launching Calc on the working copy...`);
+    await launchCalc(client, target.guestStateFile);
+    const window = await findCalcWindow(shell, vm, label);
+    await waitUnoReady(client, C1_PLAN_UNO_CELL, shell, label, now);
+
+    const mcp = cuaMcpChannel(shell, vm);
+    channel = mcp;
+    const c1 = await connectC1(await mcp.connect(), window);
+    return {
+      channel: c1,
+      files: { readFile: (path) => client.readFile(path) },
+    };
+  }
+
+  return {
+    connect,
+    async close() {
+      await closeChannel();
+      const open = tunnel;
+      tunnel = undefined;
+      if (open) await open.stop();
+    },
+  };
+}

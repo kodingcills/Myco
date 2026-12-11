@@ -1,0 +1,964 @@
+/**
+ * Track V slice 5b-2 (#1224): `myco plan run --agent real --live` from the shell, over the real
+ * C1 guest connection (`c1ShellGuest`, src/planner/c1-guest.ts) and the policed C1 desktop.
+ *
+ * The shell path is `planRunProcess` with the seam `scripts/myco-plan.ts` passes:
+ * `{ guest: c1ShellGuest(...).connect }`. Here `c1ShellGuest` runs its real code over a fake
+ * shell (its `vssh` answers and its `ssh` child, which speaks MCP over in-memory streams) and a
+ * fake transport (tunnel and agent client over an in-memory guest folder). The model is 5a's
+ * shipped client over a canned stand-in for the Messages API. Every run goes through operator
+ * approval, one policy guard per step, and the REAL gate over a temp evidence root.
+ *
+ * No live call, no network, no VM: `fetch` is stubbed to throw, test/setup/no-network.ts and
+ * test/setup/no-ssh.ts guard this file, and the spawned entry-script tests give the child an
+ * `ssh` and a `vssh` that only leave a marker file, which must stay absent.
+ */
+import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
+import { dirname, join } from "node:path";
+import { createInterface } from "node:readline";
+import { PassThrough } from "node:stream";
+import { afterAll, describe, expect, it, vi } from "vitest";
+import { documentCsv } from "../../src/gate/calc-document.ts";
+import { MS_SPEC } from "../../src/gate/multistep-demo.ts";
+import {
+  C1_PLAN_LOG_LABEL,
+  type C1GuestTransport,
+  type C1PlanAgent,
+  c1ShellGuest,
+} from "../../src/planner/c1-guest.ts";
+import {
+  LIVE_DESKTOP_UNAVAILABLE,
+  PLAN_RUN_EXIT,
+  PLAN_RUN_USAGE,
+  type PlanRunLive,
+  planRunMain,
+  planRunProcess,
+} from "../../src/planner/cli.ts";
+import { liveModelClient } from "../../src/planner/live-agent.ts";
+import { PLAN_SCHEMA } from "../../src/planner/plan.ts";
+import type { ComputerUseModel } from "../../src/planner/real-agent.ts";
+import { tempDir } from "../helpers/tmp.ts";
+
+// ---------------------------------------------------------------------------
+// No live call
+// ---------------------------------------------------------------------------
+
+const network = vi.fn(() => {
+  throw new Error("network access in a C1 guest test");
+});
+vi.stubGlobal("fetch", network);
+for (const name of ["ANTHROPIC_API_KEY", "MYCO_ANTHROPIC_KEY_FILE", "MYCO_AGENT_TOKEN"])
+  delete process.env[name];
+process.env.MYCO_PLANNER_SEAL_STORE = tempDir("myco-plan-c1-guest-seals-");
+
+afterAll(() => {
+  expect(network).not.toHaveBeenCalled();
+  vi.unstubAllGlobals();
+});
+
+const KIND = "computer-use";
+const MODEL = "claude-sonnet-5-5";
+const DUMMY = "dummy-value-for-tests-only";
+const RUN_ID = "c1-run";
+/** The guest's agent token, as the fake `vssh Get-Content` returns it. Never real. */
+const TOKEN = "guest-agent-token-not-real-0123456789abcdef";
+const REPO = join(import.meta.dirname, "..", "..");
+
+const sha256 = (bytes: string | Uint8Array) => createHash("sha256").update(bytes).digest("hex");
+const utf8 = (text: string) => Buffer.from(text, "utf8");
+
+// ---------------------------------------------------------------------------
+// The plan: two Calc steps, the second after the first (as test/planner/c1-desktop.test.ts)
+// ---------------------------------------------------------------------------
+
+const QTY_SEED = "probe-seed";
+const QTY_EDIT = { rowKey: "EMP-0003", column: "qty", newValue: "4242" };
+const QTY_FILE = "sheets/qty.csv";
+const STEPS_FILE = "sheets/steps.csv";
+const FIXTURE_FILE = "fixture.csv";
+const QTY_PRISTINE = utf8(documentCsv(QTY_SEED, []));
+const QTY_DONE = utf8(documentCsv(QTY_SEED, [QTY_EDIT]));
+const STEPS_PRISTINE = utf8(documentCsv(MS_SPEC.fixtureSeed, []));
+const STEPS_DONE = utf8(documentCsv(MS_SPEC.fixtureSeed, MS_SPEC.steps));
+
+const QTY_STEP = {
+  id: "edit-qty",
+  instruction: "Set the qty of EMP-0003 to 4242 and save the sheet in place.",
+  dependsOn: [] as string[],
+  doneCheck: {
+    family: "calc-record-edit",
+    stateFile: QTY_FILE,
+    spec: {
+      fixtureSeed: QTY_SEED,
+      ...QTY_EDIT,
+      fixtureFile: FIXTURE_FILE,
+      fixtureSha256: sha256(QTY_PRISTINE),
+    },
+  },
+};
+const STEPS_STEP = {
+  id: "edit-steps",
+  instruction: "Make the three staff edits and save the sheet in place.",
+  dependsOn: ["edit-qty"],
+  doneCheck: { family: "calc-multi-step", stateFile: STEPS_FILE, spec: MS_SPEC },
+};
+const PLAN = { schema: PLAN_SCHEMA, steps: [QTY_STEP, STEPS_STEP] };
+const STATE: Record<string, { pristine: Buffer; done: Buffer }> = {
+  [QTY_FILE]: { pristine: QTY_PRISTINE, done: QTY_DONE },
+  [STEPS_FILE]: { pristine: STEPS_PRISTINE, done: STEPS_DONE },
+  [FIXTURE_FILE]: { pristine: QTY_PRISTINE, done: QTY_DONE },
+};
+const guestPath = (rel: string) => `C:\\myco\\plan-runs\\${RUN_ID}\\${rel.split("/").join("\\")}`;
+
+// ---------------------------------------------------------------------------
+// The canned model (5a's shipped client over a stand-in Messages API)
+// ---------------------------------------------------------------------------
+
+const reply = {
+  click: () => JSON.stringify({ tool: "click", arguments: { x: 480, y: 120 } }),
+  key: (key: string) => JSON.stringify({ tool: "press_key", arguments: { x: 480, y: 120, key } }),
+  type: (text: string) =>
+    JSON.stringify({ tool: "type_text", arguments: { x: 480, y: 120, text } }),
+  done: JSON.stringify({ claim: "done" }),
+};
+const EDIT = [reply.click(), reply.type("4242"), reply.key("ctrl+s"), reply.done];
+
+function canned(replies: readonly string[]) {
+  let next = 0;
+  const state = { messages: 0, keys: [] as string[] };
+  const request = (async (url: string | URL | Request) => {
+    if (String(url).endsWith("/count_tokens")) return Response.json({ input_tokens: 1500 });
+    state.messages += 1;
+    const text = replies[next] ?? JSON.stringify({ claim: "failure" });
+    next += 1;
+    return Response.json({
+      content: [{ type: "text", text }],
+      usage: { input_tokens: 1500, output_tokens: 100 },
+      stop_reason: "end_turn",
+    });
+  }) as typeof fetch;
+  return {
+    state,
+    client: (key: string): ComputerUseModel => {
+      state.keys.push(key);
+      return liveModelClient(key, request);
+    },
+  };
+}
+
+// ---------------------------------------------------------------------------
+// The fake guest: a shell (vssh answers, an MCP-speaking ssh child) and a transport
+// ---------------------------------------------------------------------------
+
+const CALC_WINDOWS = JSON.stringify({
+  windows: [
+    { app_name: "explorer.exe", title: "Desktop", pid: 10, window_id: 1 },
+    { app_name: "soffice.bin", title: "qty.csv - LibreOffice Calc", pid: 4242, window_id: 77 },
+  ],
+});
+
+interface FakeOptions {
+  /** The Cua driver status the guest answers. */
+  readonly driver?: string;
+  /** What a Save leaves in the open document. Default: the edit done right, once typed. */
+  readonly saved?: (doc: string, typed: boolean) => Buffer;
+  /** Corrupt the staged working copy on the guest. */
+  readonly badStaging?: boolean;
+}
+
+function fakeGuestHost(vmDir: string, options: FakeOptions = {}) {
+  const vssh = join(vmDir, "scripts", "vssh");
+  /** Every call the guest connection made, in order, with the arguments it made it with. */
+  const log: unknown[][] = [];
+  const logLines: string[] = [];
+  const files = new Map<string, Buffer>();
+  const mcpActions: { name: string; args: Record<string, unknown> }[] = [];
+  let open: string | undefined;
+  let typed = false;
+  const tokens: string[] = [];
+
+  const saved =
+    options.saved ??
+    ((doc: string, wasTyped: boolean) => {
+      const rel = Object.keys(STATE).find((r) => guestPath(r) === doc);
+      const state = STATE[rel ?? ""];
+      if (state === undefined) throw new Error("no such working copy");
+      return wasTyped ? state.done : state.pristine;
+    });
+
+  function mcpChild() {
+    const stdin = new PassThrough();
+    const stdout = new PassThrough();
+    createInterface({ input: stdin }).on("line", (line) => {
+      const msg = JSON.parse(line) as {
+        id?: number;
+        method: string;
+        params?: { name: string; arguments: Record<string, unknown> };
+      };
+      if (msg.id === undefined) return;
+      let result: unknown;
+      if (msg.method === "initialize") result = { protocolVersion: "2025-11-25" };
+      else if (msg.params?.name === "get_window_state")
+        result = { content: [{ type: "image", mimeType: "image/png", data: "iVBORw0KGgo=" }] };
+      else if (msg.params !== undefined) {
+        const { name, arguments: args } = msg.params;
+        mcpActions.push({ name, args });
+        if (name === "type_text") typed = true;
+        if (name === "press_key" && args.key === "ctrl+s" && open !== undefined)
+          files.set(open, saved(open, typed));
+        result = { structuredContent: { effect: "unverifiable" } };
+      }
+      stdout.write(`${JSON.stringify({ jsonrpc: "2.0", id: msg.id, result })}\n`);
+    });
+    return {
+      stdin,
+      stdout,
+      kill() {
+        log.push(["mcp.kill"]);
+        stdin.end();
+        stdout.end();
+        return true;
+      },
+    };
+  }
+
+  const shell = {
+    execFileSync(...args: unknown[]) {
+      log.push(["execFileSync", ...args]);
+      const [file, argv] = args as [string, string[]];
+      if (file !== vssh) throw new Error("only vssh is answered");
+      const command = argv[0] ?? "";
+      if (command === "C:\\myco\\bin\\cua-driver.exe status")
+        return options.driver ?? "Cua Driver daemon is running\n";
+      if (command.startsWith("& powershell")) return Buffer.from("");
+      if (command === "Get-Content C:\\ProgramData\\Myco\\agent.token") return `${TOKEN}\r\n`;
+      if (command === "C:\\myco\\bin\\cua-driver.exe call list_windows '{}'") return CALC_WINDOWS;
+      throw new Error("unexpected guest command");
+    },
+    spawn(...args: unknown[]) {
+      log.push(["spawn", ...args]);
+      return mcpChild() as never;
+    },
+    async sleep(ms: number) {
+      log.push(["sleep", ms]);
+    },
+    log: (...args: unknown[]) => logLines.push(args.map(String).join(" ")),
+  };
+
+  const client: C1PlanAgent = {
+    async ping() {
+      log.push(["ping"]);
+      return { backend: "windows" };
+    },
+    async launch(argv: string[]) {
+      log.push(["launch", argv]);
+      open = argv[4];
+      typed = false;
+      return {} as never;
+    },
+    async unoEval(params: unknown) {
+      log.push(["unoEval", params]);
+      return "x";
+    },
+    async kill(params: unknown) {
+      log.push(["kill", params]);
+      return { killed: [], errors: [] };
+    },
+    async writeFile(path: string, data: Buffer) {
+      log.push(["writeFile", path, sha256(data)]);
+      files.set(path, options.badStaging ? utf8("garbled") : Buffer.from(data));
+      return data.length;
+    },
+    async readFile(path: string) {
+      log.push(["readFile", path]);
+      const bytes = files.get(path);
+      if (bytes === undefined) throw new Error("no such guest file");
+      return Buffer.from(bytes);
+    },
+  } as unknown as C1PlanAgent;
+
+  const transport: C1GuestTransport = {
+    newTunnel(opts) {
+      log.push(["newTunnel", { ...opts }]);
+      return {
+        async start() {
+          log.push(["tunnel.start"]);
+        },
+        async stop() {
+          log.push(["tunnel.stop"]);
+        },
+      } as never;
+    },
+    overTunnel(_tunnel, config) {
+      tokens.push(config.token);
+      log.push(["overTunnel"]);
+      return client;
+    },
+  };
+
+  const guest = c1ShellGuest({
+    shell,
+    transport,
+    now: (() => {
+      let t = 0;
+      return () => (t += 100);
+    })(),
+  });
+  return { guest, log, logLines, files, mcpActions, tokens, vssh };
+}
+
+// ---------------------------------------------------------------------------
+// The workspace and the command
+// ---------------------------------------------------------------------------
+
+const POLICY = {
+  schema: "myco.policy-config/1",
+  policies: [
+    { id: "keep-original", kind: "no-overwrite-original", effect: "deny" },
+    { id: "run-dir-only", kind: "write-scope", effect: "deny" },
+    { id: "at-most-5", kind: "destructive-limit", effect: "deny", max: 5 },
+  ],
+};
+
+function put(root: string, rel: string, content: string | Uint8Array): string {
+  const path = join(root, rel);
+  mkdirSync(dirname(path), { recursive: true });
+  writeFileSync(path, content);
+  return path;
+}
+
+function workspace(plan: unknown = PLAN, policy: unknown = POLICY) {
+  const work = tempDir("myco-plan-c1-guest-");
+  const evidenceRoot = tempDir("myco-plan-c1-guest-evidence-");
+  for (const [rel, { pristine }] of Object.entries(STATE))
+    put(evidenceRoot, join(RUN_ID, rel), pristine);
+  const marker = join(work, "ran-a-guest-command");
+  // The VM folder: a vssh and an ssh_config. The vssh only leaves a marker; it must never run.
+  put(work, "vm/scripts/vssh", `#!/bin/sh\necho vssh >> "${marker}"\nexit 99\n`);
+  chmodSync(join(work, "vm", "scripts", "vssh"), 0o755);
+  put(work, "vm/ssh_config", "Host myco-win11\n");
+  return {
+    work,
+    evidenceRoot,
+    marker,
+    vmDir: join(work, "vm"),
+    planFile: put(work, "plan.json", JSON.stringify(plan)),
+    secretsFile: put(work, "secrets/anthropic.env", `ANTHROPIC_API_KEY=${DUMMY}\n`),
+    policyFile: put(work, "host/policy.json", JSON.stringify(policy)),
+    out: tempDir("myco-plan-c1-guest-out-"),
+  };
+}
+type Workspace = ReturnType<typeof workspace>;
+
+const liveArgs = (
+  ws: Workspace,
+  extra: { guestVm?: string | null; policy?: string | null } = {},
+) => [
+  "--agent",
+  "real",
+  "--agent-kind",
+  KIND,
+  "--model",
+  MODEL,
+  "--live",
+  "--secrets-file",
+  ws.secretsFile,
+  "--spend-cap-usd",
+  "1",
+  ...(extra.policy === null ? [] : ["--policy-config", extra.policy ?? ws.policyFile]),
+  ...(extra.guestVm === null ? [] : ["--guest-vm", extra.guestVm ?? ws.vmDir]),
+];
+
+let traces = 0;
+const sink = (append: (t: string) => void) =>
+  ({
+    write(t: string) {
+      append(t);
+      return true;
+    },
+  }) as unknown as NodeJS.WritableStream;
+
+/** The shell path: `planRunProcess` with the seam scripts/myco-plan.ts passes. */
+async function shellRun(ws: Workspace, agentArgs: readonly string[], live: PlanRunLive) {
+  traces += 1;
+  const traceFile = join(ws.out, `trace-${traces}.json`);
+  let stdout = "";
+  let stderr = "";
+  const proc: Parameters<typeof planRunProcess>[1] = {
+    stdout: sink((t) => {
+      stdout += t;
+    }),
+    stderr: sink((t) => {
+      stderr += t;
+    }),
+  };
+  await planRunProcess(
+    [
+      "run",
+      "--plan",
+      ws.planFile,
+      "--evidence-root",
+      ws.evidenceRoot,
+      "--run",
+      RUN_ID,
+      ...agentArgs,
+      "--approve-all",
+      "--trace",
+      traceFile,
+      "--first-run",
+    ],
+    proc,
+    live,
+  );
+  return {
+    code: proc.exitCode,
+    stdout,
+    stderr,
+    trace: stdout === "" ? null : JSON.parse(stdout),
+    traceFile,
+    traceText: existsSync(traceFile) ? readFileSync(traceFile, "utf8") : "",
+  };
+}
+
+async function liveShell(
+  ws: Workspace,
+  replies: readonly string[],
+  options: FakeOptions = {},
+  extra: Parameters<typeof liveArgs>[1] = {},
+) {
+  const host = fakeGuestHost(ws.vmDir, options);
+  const model = canned(replies);
+  const r = await shellRun(ws, liveArgs(ws, extra), {
+    guest: host.guest.connect,
+    client: model.client,
+  });
+  await host.guest.close();
+  return { ...r, host, model };
+}
+
+const onDisk = (ws: Workspace, rel: string) => readFileSync(join(ws.evidenceRoot, RUN_ID, rel));
+
+// ---------------------------------------------------------------------------
+// Acceptance: the shell path, end to end, on the fake guest
+// ---------------------------------------------------------------------------
+
+describe("--live from the shell runs on the real guest connection (fake transport)", () => {
+  it("a correct Calc edit on each step: ALL_VERIFIED through the real gate, with the sweep's guest set-up", async () => {
+    const ws = workspace();
+    const r = await liveShell(ws, [...EDIT, ...EDIT]);
+    expect(r.code).toBe(PLAN_RUN_EXIT.ALL_VERIFIED);
+    expect(r.trace.outcome).toEqual({ kind: "ALL_VERIFIED" });
+    expect(r.trace.verified).toEqual(["edit-qty", "edit-steps"]);
+    expect(onDisk(ws, QTY_FILE)).toEqual(QTY_DONE);
+    expect(onDisk(ws, STEPS_FILE)).toEqual(STEPS_DONE);
+    expect(onDisk(ws, FIXTURE_FILE)).toEqual(QTY_PRISTINE);
+    // Every action was judged by the step's guard and reached Calc through Cua.
+    expect(
+      r.trace.agent.policy.map((p: { entries: { code: string }[] }) =>
+        p.entries.map((e) => e.code),
+      ),
+    ).toEqual([
+      ["POLICY_ALLOWED", "POLICY_ALLOWED", "POLICY_ALLOWED"],
+      ["POLICY_ALLOWED", "POLICY_ALLOWED", "POLICY_ALLOWED"],
+    ]);
+    expect(r.host.mcpActions.map((a) => [a.name, a.args.pid, a.args.window_id])).toEqual([
+      ["click", 4242, 77],
+      ["type_text", 4242, 77],
+      ["press_key", 4242, 77],
+      ["click", 4242, 77],
+      ["type_text", 4242, 77],
+      ["press_key", 4242, 77],
+    ]);
+
+    // The guest set-up, in order: once per run the sweep's driver check, agent start, token
+    // read, tunnel and ping; then per step: Calc ended, the working copy staged and read back,
+    // Calc launched on it, its window, UNO readiness, the Cua channel; and reads after actions.
+    const vssh = (command: string, opts: object) => ["execFileSync", r.host.vssh, [command], opts];
+    const guestOpts = { encoding: "utf8", timeout: 150_000 };
+    const list = vssh("C:\\myco\\bin\\cua-driver.exe call list_windows '{}'", {
+      input: "",
+      encoding: "utf8",
+      timeout: 150_000,
+    });
+    const soffice = (doc: string) => [
+      "launch",
+      [
+        "C:\\Program Files\\LibreOffice\\program\\soffice.exe",
+        "--accept=socket,host=127.0.0.1,port=2002;urp;",
+        "--norestore",
+        "--nologo",
+        doc,
+      ],
+    ];
+    const mcp = [
+      "spawn",
+      "ssh",
+      [
+        "-F",
+        join(ws.vmDir, "ssh_config"),
+        "-o",
+        "LogLevel=ERROR",
+        "myco-win11",
+        "C:\\myco\\bin\\cua-driver.exe mcp --socket \\\\.\\pipe\\cua-driver",
+      ],
+    ];
+    const kills = [
+      ["kill", { image_name: "soffice.bin" }],
+      ["kill", { image_name: "soffice.exe" }],
+    ];
+    const step = (rel: string, bytes: Buffer, first: boolean) => [
+      ...(first ? [] : [["mcp.kill"]]),
+      ...kills,
+      ["writeFile", guestPath(rel), sha256(bytes)],
+      ["readFile", guestPath(rel)],
+      soffice(guestPath(rel)),
+      ["sleep", 1000],
+      list,
+      ["unoEval", { call: "get_string", cell: "A1", socket: "2002" }],
+      mcp,
+      // One read-back per forwarded action (click, type, save).
+      ["readFile", guestPath(rel)],
+      ["readFile", guestPath(rel)],
+      ["readFile", guestPath(rel)],
+    ];
+    expect(r.host.log).toEqual([
+      ["sleep", 2000],
+      vssh("C:\\myco\\bin\\cua-driver.exe status", guestOpts),
+      vssh(
+        "& powershell -NoProfile -ExecutionPolicy Bypass -File 'C:\\myco\\bin\\run-interactive.ps1' -Exe 'C:\\Program Files\\LibreOffice\\program\\python.exe' -ArgList '-m myco_agent --host 127.0.0.1 --port 8765 --token-file C:\\ProgramData\\Myco\\agent.token --backend windows' -Name 'myco-agent' -WorkDir 'C:\\Program Files\\Myco\\agent'",
+        { stdio: "ignore", timeout: 150_000 },
+      ),
+      ["sleep", 1000],
+      vssh("Get-Content C:\\ProgramData\\Myco\\agent.token", guestOpts),
+      ["newTunnel", { configFile: join(ws.vmDir, "ssh_config") }],
+      ["tunnel.start"],
+      ["overTunnel"],
+      ["ping"],
+      ...step(QTY_FILE, QTY_PRISTINE, true),
+      ...step(STEPS_FILE, STEPS_PRISTINE, false),
+      // close(): the last Cua channel, then the tunnel.
+      ["mcp.kill"],
+      ["tunnel.stop"],
+    ]);
+    // The agent client got the token read from the guest, and nothing else did.
+    expect(r.host.tokens).toEqual([TOKEN]);
+    expect(r.host.logLines.every((line) => line.startsWith(C1_PLAN_LOG_LABEL))).toBe(true);
+    // No VM reset, no other program: every process start is vssh or the Cua ssh channel.
+    const programs = r.host.log
+      .filter((e) => e[0] === "execFileSync" || e[0] === "spawn")
+      .map((e) => e[1]);
+    expect(new Set(programs)).toEqual(new Set([r.host.vssh, "ssh"]));
+    expect(JSON.stringify(r.host.log)).not.toContain("reset-trial-vm");
+  });
+
+  it("a done claim without the edit: STEP_REFUTED, the dependent never opens on the guest", async () => {
+    const ws = workspace();
+    const r = await liveShell(ws, [reply.click(), reply.done, ...EDIT]);
+    expect(r.code).toBe(PLAN_RUN_EXIT.STEP_REFUTED);
+    expect(r.trace.outcome).toEqual({ kind: "STEP_REFUTED", stepId: "edit-qty" });
+    expect(r.host.log.filter((e) => e[0] === "launch")).toHaveLength(1);
+    expect(onDisk(ws, QTY_FILE)).toEqual(QTY_PRISTINE);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// The agent token (ruling 3(b))
+// ---------------------------------------------------------------------------
+
+describe("the agent token stays in memory (ruling 3(b))", () => {
+  it("it reaches the agent client only: never an argv, the environment, the run trace, stdout, stderr or a log line", async () => {
+    const envBefore = JSON.stringify(process.env);
+    const ws = workspace();
+    const r = await liveShell(ws, [...EDIT, ...EDIT]);
+    expect(r.code).toBe(PLAN_RUN_EXIT.ALL_VERIFIED);
+    expect(r.host.tokens).toEqual([TOKEN]);
+    // argv and options of every process the connection started (vssh and ssh).
+    const starts = r.host.log.filter((e) => e[0] === "execFileSync" || e[0] === "spawn");
+    expect(starts.length).toBeGreaterThan(0);
+    expect(JSON.stringify(starts)).not.toContain(TOKEN);
+    // No start passes an environment of its own (so none carries the token either).
+    for (const start of starts) expect(JSON.stringify(start[3] ?? {})).not.toContain("env");
+    // The environment, before and after.
+    expect(JSON.stringify(process.env)).toBe(envBefore);
+    expect(Object.values(process.env).some((v) => v?.includes(TOKEN))).toBe(false);
+    // The run trace (file and stdout), stderr, and every guest log line.
+    expect(r.traceText).not.toBe("");
+    expect(r.traceText).not.toContain(TOKEN);
+    expect(r.stdout).not.toContain(TOKEN);
+    expect(r.stderr).not.toContain(TOKEN);
+    expect(r.host.logLines.length).toBeGreaterThan(0);
+    expect(r.host.logLines.join("\n")).not.toContain(TOKEN);
+    // No host token file: nothing in the work dir, the evidence root or the output holds it.
+    for (const dir of [ws.work, ws.evidenceRoot, ws.out])
+      for (const file of walk(dir)) expect(readFileSync(file, "utf8")).not.toContain(TOKEN);
+  });
+
+  it("the repo has no --guest-token-file flag and no token env read on the plan path", () => {
+    for (const rel of [
+      "src/planner/cli.ts",
+      "src/planner/c1-guest.ts",
+      "src/baseline/c1-guest.ts",
+      "scripts/myco-plan.ts",
+    ]) {
+      const text = readFileSync(join(REPO, rel), "utf8");
+      expect(text, rel).not.toContain("--guest-token-file");
+      expect(text, rel).not.toMatch(/process\.env|MYCO_AGENT_TOKEN|fromEnv/);
+    }
+  });
+});
+
+/** Every regular file under `dir`. */
+function walk(dir: string): string[] {
+  return readdirSync(dir, { recursive: true, withFileTypes: true })
+    .filter((entry) => entry.isFile())
+    .map((entry) => join(entry.parentPath, entry.name));
+}
+
+// ---------------------------------------------------------------------------
+// --guest-vm fails closed
+// ---------------------------------------------------------------------------
+
+describe("--guest-vm is required on the guest path and fails closed (USAGE, 3)", () => {
+  const cases = (ws: Workspace): [string, string[], RegExp][] => {
+    const noVssh = join(ws.work, "vm-no-vssh");
+    put(noVssh, "ssh_config", "Host myco-win11\n");
+    const noConfig = join(ws.work, "vm-no-config");
+    put(noConfig, "scripts/vssh", "#!/bin/sh\n");
+    const vsshDir = join(ws.work, "vm-vssh-dir");
+    mkdirSync(join(vsshDir, "scripts", "vssh"), { recursive: true });
+    put(vsshDir, "ssh_config", "Host myco-win11\n");
+    const link = join(ws.work, "vm-link");
+    symlinkSync(ws.vmDir, link);
+    const inside = join(ws.evidenceRoot, "vm");
+    put(inside, "scripts/vssh", "#!/bin/sh\n");
+    put(inside, "ssh_config", "Host myco-win11\n");
+    const file = put(ws.work, "vm-file", "not a folder");
+    return [
+      ["missing", liveArgs(ws, { guestVm: null }), /needs --guest-vm <dir>/],
+      ["relative", liveArgs(ws, { guestVm: "vm" }), /must be an absolute path/],
+      ["array-wrapped", liveArgs(ws, { guestVm: JSON.stringify([ws.vmDir]) }), /not an array/],
+      ["an object", liveArgs(ws, { guestVm: JSON.stringify({ dir: ws.vmDir }) }), /not an array/],
+      ["quoted", liveArgs(ws, { guestVm: JSON.stringify(ws.vmDir) }), /not an array/],
+      ["not there", liveArgs(ws, { guestVm: join(ws.work, "no-vm") }), /existing directory/],
+      ["a file", liveArgs(ws, { guestVm: file }), /existing directory/],
+      ["a symlink to the folder", liveArgs(ws, { guestVm: link }), /not a symlink/],
+      ["no scripts/vssh", liveArgs(ws, { guestVm: noVssh }), /scripts\/vssh and ssh_config/],
+      ["no ssh_config", liveArgs(ws, { guestVm: noConfig }), /scripts\/vssh and ssh_config/],
+      ["vssh a directory", liveArgs(ws, { guestVm: vsshDir }), /scripts\/vssh and ssh_config/],
+      ["inside the evidence root", liveArgs(ws, { guestVm: inside }), /outside the evidence root/],
+      [
+        "the evidence root itself",
+        liveArgs(ws, { guestVm: ws.evidenceRoot }),
+        /outside the evidence root|scripts\/vssh/,
+      ],
+      ["given twice", [...liveArgs(ws), "--guest-vm", ws.vmDir], /given twice/],
+      [
+        "without --live (replay)",
+        [
+          "--agent",
+          "real",
+          "--agent-kind",
+          KIND,
+          "--model",
+          MODEL,
+          "--replay",
+          join(ws.work, "trace.json"),
+          "--guest-vm",
+          ws.vmDir,
+        ],
+        /go only with --live/,
+      ],
+    ];
+  };
+
+  it("each: USAGE (3), no trace, no key read, the policy config never read, no guest command", async () => {
+    const ws = workspace();
+    // A policy config that would be refused if read: the guest-vm refusal must come first.
+    const unread = put(ws.work, "host/unread.json", "{ not json");
+    for (const [name, args, message] of cases(ws)) {
+      const host = fakeGuestHost(ws.vmDir);
+      const model = canned([...EDIT, ...EDIT]);
+      const withUnread = args.map((a) => (a === ws.policyFile ? unread : a));
+      const r = await shellRun(ws, withUnread, { guest: host.guest.connect, client: model.client });
+      expect(r.code, name).toBe(PLAN_RUN_EXIT.USAGE);
+      expect(r.stderr, name).toMatch(message);
+      expect(r.stderr, name).not.toContain("--policy-config was refused");
+      expect(r.stderr, name).not.toContain(ws.work);
+      expect(r.trace, name).toBeNull();
+      expect(existsSync(r.traceFile), name).toBe(false);
+      expect(model.state.keys, name).toEqual([]);
+      expect(host.log, name).toEqual([]);
+    }
+    expect(existsSync(ws.marker)).toBe(false);
+    // Control: the valid folder runs.
+    const ok = await liveShell(ws, [...EDIT, ...EDIT]);
+    expect(ok.code).toBe(PLAN_RUN_EXIT.ALL_VERIFIED);
+  });
+
+  it("--guest-vm with the 5a test desktop (not the guest) is refused: it goes only with the C1 guest", async () => {
+    const ws = workspace();
+    let err = "";
+    const code = await planRunMain(
+      [
+        "run",
+        "--plan",
+        ws.planFile,
+        "--evidence-root",
+        ws.evidenceRoot,
+        "--run",
+        RUN_ID,
+        ...liveArgs(ws),
+        "--approve-all",
+        "--trace",
+        join(ws.out, "desktop-trace.json"),
+      ],
+      { out: () => {}, err: (t) => (err += t) },
+      {},
+      {
+        desktop: () => {
+          throw new Error("never built");
+        },
+        client: canned([]).client,
+      },
+    );
+    expect(code).toBe(PLAN_RUN_EXIT.USAGE);
+    expect(err).toContain("--guest-vm goes only with the C1 guest connection");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Every refusal holds on the shell path
+// ---------------------------------------------------------------------------
+
+describe("the refusals hold on the shell path", () => {
+  it("--live without --policy-config: USAGE (3), no guest command, no key read", async () => {
+    const ws = workspace();
+    const r = await liveShell(ws, [...EDIT, ...EDIT], {}, { policy: null });
+    expect(r.code).toBe(PLAN_RUN_EXIT.USAGE);
+    expect(r.stderr).toContain("--live needs --policy-config <file>");
+    expect(r.host.log).toEqual([]);
+    expect(r.model.state.keys).toEqual([]);
+  });
+
+  it("a policy config that is malformed or array-wrapped: USAGE (3), no guest command", async () => {
+    for (const body of ["{", JSON.stringify([POLICY]), ""]) {
+      const ws = workspace();
+      writeFileSync(ws.policyFile, body);
+      const r = await liveShell(ws, [...EDIT, ...EDIT]);
+      expect(r.code, body).toBe(PLAN_RUN_EXIT.USAGE);
+      expect(r.host.log, body).toEqual([]);
+    }
+  });
+
+  it("a plan with a step that is not a Calc done-check: USAGE (3) before approval, no guest command", async () => {
+    const plan = {
+      schema: PLAN_SCHEMA,
+      steps: [
+        QTY_STEP,
+        {
+          id: "log-done",
+          instruction: "Add the note.",
+          dependsOn: ["edit-qty"],
+          doneCheck: { family: "todo-items", stateFile: "store.json", spec: { items: ["x"] } },
+        },
+      ],
+    };
+    const ws = workspace(plan);
+    const r = await liveShell(ws, [...EDIT, ...EDIT]);
+    expect(r.code).toBe(PLAN_RUN_EXIT.USAGE);
+    expect(r.stderr).toContain("runs Calc done-checks only");
+    expect(r.trace).toBeNull();
+    expect(r.host.log).toEqual([]);
+    expect(r.model.state.keys).toEqual([]);
+  });
+
+  it("a policy-refused action (Save As) never reaches Calc: AGENT_FAILED, nothing of it lands", async () => {
+    const ws = workspace();
+    const r = await liveShell(ws, [reply.click(), reply.key("ctrl+shift+s"), ...EDIT, ...EDIT]);
+    expect(r.code).toBe(PLAN_RUN_EXIT.AGENT_FAILED);
+    expect(r.host.mcpActions.map((a) => a.name)).toEqual(["click"]);
+    expect(onDisk(ws, QTY_FILE)).toEqual(QTY_PRISTINE);
+  });
+
+  // #1281 round 2 note 1: a step whose state file is its OWN sealed fixture, under a config
+  // without `no-overwrite-original`, ends AGENT_FAILED at landing; the host fixture stays
+  // byte-identical. Here on the shell path, with the real guest connection's staging.
+  it("a step whose state file is its own sealed fixture, with no no-overwrite-original rule: AGENT_FAILED, the host fixture byte-identical", async () => {
+    const plan = {
+      schema: PLAN_SCHEMA,
+      steps: [{ ...QTY_STEP, doneCheck: { ...QTY_STEP.doneCheck, stateFile: FIXTURE_FILE } }],
+    };
+    const policy = {
+      ...POLICY,
+      policies: POLICY.policies.filter((p) => p.kind !== "no-overwrite-original"),
+    };
+    const ws = workspace(plan, policy);
+    const before = onDisk(ws, FIXTURE_FILE);
+    const r = await liveShell(ws, [reply.key("ctrl+s"), reply.done], { saved: () => QTY_DONE });
+    expect(r.code).toBe(PLAN_RUN_EXIT.AGENT_FAILED);
+    expect(r.trace.outcome).toEqual({ kind: "AGENT_FAILED", stepId: "edit-qty" });
+    // The Save reached the guest's working copy, and the read-back was refused at landing.
+    expect(r.host.mcpActions.map((a) => a.name)).toEqual(["press_key"]);
+    expect(r.host.files.get(guestPath(FIXTURE_FILE))).toEqual(QTY_DONE);
+    expect(onDisk(ws, FIXTURE_FILE)).toEqual(before);
+    expect(onDisk(ws, FIXTURE_FILE)).toEqual(QTY_PRISTINE);
+  });
+
+  it("a Cua driver that never answers: AGENT_FAILED, no agent started, no token read, nothing lands", async () => {
+    const ws = workspace();
+    const r = await liveShell(ws, [...EDIT, ...EDIT], { driver: "stopped" });
+    expect(r.code).toBe(PLAN_RUN_EXIT.AGENT_FAILED);
+    expect(r.host.tokens).toEqual([]);
+    expect(JSON.stringify(r.host.log)).not.toContain("Get-Content");
+    expect(r.host.log.filter((e) => e[0] === "sleep")).toHaveLength(6);
+    expect(onDisk(ws, QTY_FILE)).toEqual(QTY_PRISTINE);
+  });
+
+  it("a working copy that does not land on the guest byte for byte: AGENT_FAILED, Calc never launched", async () => {
+    const ws = workspace();
+    const r = await liveShell(ws, [...EDIT, ...EDIT], { badStaging: true });
+    expect(r.code).toBe(PLAN_RUN_EXIT.AGENT_FAILED);
+    expect(r.host.log.filter((e) => e[0] === "launch")).toEqual([]);
+    expect(r.host.mcpActions).toEqual([]);
+  });
+
+  it("a host working copy that is not a regular file: AGENT_FAILED, nothing staged", async () => {
+    const ws = workspace();
+    const path = join(ws.evidenceRoot, RUN_ID, QTY_FILE);
+    writeFileSync(join(ws.work, "elsewhere.csv"), QTY_PRISTINE);
+    // Replaced by a symlink: lstat sees no regular file.
+    rmSync(path);
+    symlinkSync(join(ws.work, "elsewhere.csv"), path);
+    const r = await liveShell(ws, [...EDIT, ...EDIT]);
+    expect(r.code).toBe(PLAN_RUN_EXIT.AGENT_FAILED);
+    expect(r.host.log.filter((e) => e[0] === "writeFile")).toEqual([]);
+  });
+
+  it("one VM folder per run: a target naming another folder is refused", async () => {
+    const ws = workspace();
+    const host = fakeGuestHost(ws.vmDir);
+    const target = {
+      runId: RUN_ID,
+      stepId: "edit-qty",
+      guestDir: `C:\\myco\\plan-runs\\${RUN_ID}\\`,
+      guestStateFile: guestPath(QTY_FILE),
+      stateFile: QTY_FILE,
+      hostStateFile: join(ws.evidenceRoot, RUN_ID, QTY_FILE),
+      guestVm: ws.vmDir,
+    };
+    await host.guest.connect(target);
+    await expect(
+      host.guest.connect({ ...target, guestVm: join(ws.work, "other") }),
+    ).rejects.toThrow("one guest VM folder only");
+    await host.guest.close();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// The entry script fills `guest`, never `desktop` (#1281 round 1 follow-up)
+// ---------------------------------------------------------------------------
+
+describe("scripts/myco-plan.ts fills the guest seam and never the desktop seam", () => {
+  const entry = readFileSync(join(REPO, "scripts", "myco-plan.ts"), "utf8");
+
+  it("its source passes { guest } from c1ShellGuest, with Node's own process functions, and no desktop", () => {
+    expect(entry).toContain(
+      "planRunProcess(process.argv.slice(2), process, { guest: guest.connect })",
+    );
+    expect(entry).toContain("const guest = c1ShellGuest({");
+    expect(entry).toContain('import { execFileSync, spawn } from "node:child_process";');
+    expect(entry).toContain("newTunnel: ({ configFile }) => new SshTunnel({ configFile }),");
+    expect(entry).toContain(
+      "overTunnel: (tunnel, config) => AgentClient.overTunnel(tunnel as SshTunnel, config),",
+    );
+    expect(entry).toContain("await guest.close()");
+    expect(entry).not.toMatch(/\bdesktop\s*:/);
+    expect(entry).not.toMatch(/LiveDesktopFactory|fakeDesktop|client\s*:/);
+  });
+
+  /** The entry, spawned as `pnpm myco-plan` runs it, with an ssh and a vssh that leave a marker. */
+  function spawnEntry(ws: Workspace, plan: string, extraArgs: string[] = []) {
+    const bin = join(ws.work, "bin");
+    put(bin, "ssh", `#!/bin/sh\necho ssh >> "${ws.marker}"\nexit 99\n`);
+    chmodSync(join(bin, "ssh"), 0o755);
+    const traceFile = join(ws.out, `entry-${traces++}.json`);
+    const missingSecrets = join(ws.work, "no-secrets", "anthropic.env");
+    const args = liveArgs(ws).map((a) => (a === ws.secretsFile ? missingSecrets : a));
+    const child = spawnSync(
+      process.execPath,
+      [
+        "--import",
+        "tsx",
+        join(REPO, "scripts", "myco-plan.ts"),
+        "run",
+        "--plan",
+        plan,
+        "--evidence-root",
+        ws.evidenceRoot,
+        "--run",
+        RUN_ID,
+        ...args,
+        ...extraArgs,
+        "--approve-all",
+        "--trace",
+        traceFile,
+        "--first-run",
+      ],
+      {
+        cwd: REPO,
+        encoding: "utf8",
+        timeout: 30_000,
+        env: { PATH: `${bin}:${process.env.PATH ?? ""}`, HOME: ws.work },
+      },
+    );
+    return { child, traceFile };
+  }
+
+  it("spawned with a VM folder: it gets past the guest-vm and Calc checks to the key read (exit 3), and no ssh or vssh ever ran", () => {
+    const ws = workspace();
+    const { child, traceFile } = spawnEntry(ws, ws.planFile);
+    expect(child.error).toBeUndefined();
+    expect(child.status).toBe(PLAN_RUN_EXIT.USAGE);
+    expect(child.stderr).toBe(
+      `myco plan run: the secrets file could not be read, or holds no ANTHROPIC_API_KEY\n${PLAN_RUN_USAGE}`,
+    );
+    expect(child.stderr).not.toContain(LIVE_DESKTOP_UNAVAILABLE);
+    expect(existsSync(traceFile)).toBe(false);
+    // The guest opens only when a step runs, after the key: nothing was started on it.
+    expect(existsSync(ws.marker)).toBe(false);
+  }, 30_000);
+
+  it("spawned with a non-Calc plan: exit 3 for the C1 guest's Calc-only rule, which only the guest seam applies", () => {
+    const ws = workspace();
+    const plan = put(
+      ws.work,
+      "todo-plan.json",
+      JSON.stringify({
+        schema: PLAN_SCHEMA,
+        steps: [
+          {
+            id: "log-done",
+            instruction: "Add the note.",
+            dependsOn: [],
+            doneCheck: { family: "todo-items", stateFile: "store.json", spec: { items: ["x"] } },
+          },
+        ],
+      }),
+    );
+    const { child } = spawnEntry(ws, plan);
+    expect(child.status).toBe(PLAN_RUN_EXIT.USAGE);
+    expect(child.stderr).toContain("--live drives the C1 guest, which runs Calc done-checks only");
+    expect(existsSync(ws.marker)).toBe(false);
+  }, 30_000);
+});

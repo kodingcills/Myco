@@ -21,9 +21,9 @@
  * full reservation. A refused call throws, so the step ends AGENT_FAILED before the gate.
  *
  * The desktop comes in through `LiveBackendOptions.desktop`. Slice 5b-1 adds the policed C1
- * desktop (`c1-desktop.ts`) over a guest connection that only tests inject; `myco plan run` from
- * the shell refuses `--live` until slice 5b-2 wires that connection (docs/planner/plan-run.md,
- * "The live backend" and "The C1 desktop").
+ * desktop (`c1-desktop.ts`) over a guest connection; slice 5b-2 wires the real one from the
+ * shell (`c1-guest.ts`; docs/planner/plan-run.md, "The live backend", "The C1 desktop" and
+ * "The guest connection").
  */
 import { createPlanner, MAX_CALL_MICROS, PlannerFailure } from "../baseline/planner.ts";
 import { readSecretFromFile } from "../baseline/secret-file.ts";

@@ -3,8 +3,8 @@
 Capability track V, #1224, slice 3. `myco plan run` is an operator command, never an agent
 tool. It takes a plan, puts every done-check in front of the operator's approval, then runs
 the plan step by step against the real gate. It measures nothing. Only `--live` (slice 5a)
-makes a model call, and from the shell `--live` exits 3 until slice 5b-2; every other path
-makes no model call.
+makes a model call, and from the shell (slice 5b-2) it acts on the real C1 Windows guest;
+every other path makes no model call.
 
 ```
 myco plan run (--plan <file> | --recorded <file> --goal <text>)
@@ -12,7 +12,8 @@ myco plan run (--plan <file> | --recorded <file> --goal <text>)
               (--agent scripted:<file>
                | --agent real --agent-kind <kind> --model <id> --replay <trace>
                | --agent real --agent-kind <kind> --model claude-sonnet-5-5 --live
-                 --secrets-file <path> --spend-cap-usd <n> --policy-config <file>)
+                 --secrets-file <path> --spend-cap-usd <n> --policy-config <file>
+                 --guest-vm <dir>)
               (--approve-all | --approvals <file>) --trace <file> [--max-rounds <n>]
               [--first-run]
 ```
@@ -21,10 +22,10 @@ myco plan run (--plan <file> | --recorded <file> --goal <text>)
 the default. See [The real-agent adapter](#the-real-agent-adapter).
 
 `--live` drives the same adapter with the live model instead of a recorded trace, on the C1
-Windows guest, for Calc steps only, with every action judged by the host policy in
-`--policy-config`. It is not available from the shell yet: it exits 3 until slice 5b-2 wires
-the guest connection. See [The live backend](#the-live-backend) and
-[The C1 desktop](#the-c1-desktop).
+Windows guest named by `--guest-vm`, for Calc steps only, with every action judged by the host
+policy in `--policy-config`. It spends real money and acts on a real VM: run it only under the
+VM lock, with a brief that assigns a live run. See [The live backend](#the-live-backend),
+[The C1 desktop](#the-c1-desktop) and [The guest connection](#the-guest-connection).
 
 `--first-run` says the run directory is exactly as the task set-up left it and has never been
 run. Pass it on the first run of a freshly set-up run directory, and never on a retry. See
@@ -265,7 +266,7 @@ Each outcome has its own code.
 | 0 | `ALL_VERIFIED` | Every step has a verified, accepted gate result. |
 | 1 | `STEP_REFUTED` | The gate refuted a step: its saved state does not meet the done-check. Nothing after it ran. |
 | 2 | `STEP_UNCERTAIN` | The gate could not decide a step (missing, unreadable or corrupt state, or an inconsistent result). Never treated as verified. |
-| 3 | `USAGE` | A bad invocation, including no approval given. Nothing is read past the arguments, nothing runs, and no trace is written. Some refusals come later and keep the same promise (nothing registered, sealed or run, no trace): a replay trace that names a step the plan does not have, a live C1 plan with a step that is not a Calc done-check, a live C1 plan with a name the Windows guest would not keep as written or a step whose state file is another step's sealed fixture (see "The C1 desktop"), and a `--live` secrets file that cannot be read or holds no key. A missing, malformed or array-wrapped `--policy-config` exits 3 at the arguments. `--live` from the shell also exits 3 (no guest connection until slice 5b-2). `--help` also exits 3, because 0 means verified and nothing else. |
+| 3 | `USAGE` | A bad invocation, including no approval given. Nothing is read past the arguments, nothing runs, and no trace is written. Some refusals come later and keep the same promise (nothing registered, sealed or run, no trace): a replay trace that names a step the plan does not have, a live C1 plan with a step that is not a Calc done-check, a live C1 plan with a name the Windows guest would not keep as written or a step whose state file is another step's sealed fixture (see "The C1 desktop"), and a `--live` secrets file that cannot be read or holds no key. A missing, malformed or array-wrapped `--policy-config` exits 3 at the arguments. With `--live` from the shell, a missing, malformed or array-wrapped `--guest-vm` also exits 3 at the arguments, before the policy config is read. `--help` also exits 3, because 0 means verified and nothing else. |
 | 4 | `NO_PROGRESS` | Steps remain, but none can run. A fail-closed guard: it cannot happen for a validated plan. |
 | 5 | `ROUND_LIMIT` | `--max-rounds` rounds ran (one step each) and steps remain. The default is the number of steps. |
 | 6 | `APPROVAL_REJECTED` | The operator rejected a done-check, or the approvals file is for another plan. Nothing registered, nothing ran. |
@@ -441,35 +442,42 @@ pinned the same way (`test/planner/fixtures/replay-run-trace.json`).
 ### The live backend
 
 `--agent real --agent-kind computer-use --model claude-sonnet-5-5 --live --secrets-file <path>
---spend-cap-usd <n> --policy-config <file>` (`src/planner/live-agent.ts`, #1224 slice 5a;
-`src/planner/c1-desktop.ts`, slice 5b-1) runs the same turn loop as replay, with a live model in
-place of the recorded replies. Everything after the model's reply is the same code: decoding,
-the 30-turn budget, the refused-action rule, the write landing and its guard, and the gate.
+--spend-cap-usd <n> --policy-config <file> --guest-vm <dir>` (`src/planner/live-agent.ts`,
+#1224 slice 5a; `src/planner/c1-desktop.ts`, slice 5b-1; `src/planner/c1-guest.ts`, slice
+5b-2) runs the same turn loop as replay, with a live model in place of the recorded replies.
+Everything after the model's reply is the same code: decoding, the 30-turn budget, the
+refused-action rule, the write landing and its guard, and the gate.
 
-**Not available from the shell yet.** Slice 5b-1 ships the model and the policed C1 desktop,
-but not the guest connection. The connection comes through a seam that only tests fill
-(`PlanRunLive.guest`, in the fourth argument of `planRunMain`); slice 5a's test desktop
-(`PlanRunLive.desktop`) is the other half of that seam and is never the C1 desktop. The process
-entry (`scripts/myco-plan.ts`) passes no seam, so `--live` from the shell exits 3 with
-`no guest connection is wired until slice 5b-2`. The refusal comes as soon as the agent flags
+**The seam.** The desktop comes through `PlanRunLive` (the fourth argument of `planRunMain`,
+the third of `planRunProcess`). `PlanRunLive.guest` is the C1 guest connection: the process
+entry (`scripts/myco-plan.ts`) fills it with the real one (`c1ShellGuest`, see
+[The guest connection](#the-guest-connection)), and tests fill it with fakes. Slice 5a's test
+desktop (`PlanRunLive.desktop`) is the other half of that seam: never the C1 desktop, never
+filled by the entry (`test/planner/c1-guest.test.ts` pins that the entry fills `guest` and
+never `desktop`), and it refuses `--guest-vm`.
+
+**No seam at all.** `planRunMain` called without a seam refuses `--live` with exit 3 and
+`no desktop or guest connection was handed in`. The refusal comes as soon as the agent flags
 are checked: by then the command has only checked that `--evidence-root` is a directory and that
 `--trace` does not exist. It has not read the plan, an `--approvals` file, a `--recorded`
 proposal, the policy config or the key, and nothing has run. Tests in
 `test/planner/live-agent.test.ts` pin this:
 
 - an `--approvals` file and a `--recorded` proposal that exist but are not JSON: the answer is
-  the 5b-2 message, not that file's parse error;
+  the no-seam message, not that file's parse error;
 - a `--plan`, an `--approvals` file and a `--recorded` proposal that do not exist, one at a
-  time: the answer is exactly the 5b-2 message, not that file's read error. A control hands in a
-  desktop with the same arguments and shows each read error does appear once the file is read.
-  (A read whose error was swallowed would not show here.)
-- the real entry: `scripts/myco-plan.ts` spawned with node and the repo's tsx loader, a plan, a
-  secrets file and a policy config that do not exist, and only `PATH` and a temp `HOME` in its
-  environment. It must exit 3 with exactly the 5b-2 message and the usage text, print nothing on
-  stdout, and write no trace. A connection wired into the entry script fails this test.
+  time: the answer is exactly the no-seam message, not that file's read error. A control hands
+  in a desktop with the same arguments and shows each read error does appear once the file is
+  read. (A read whose error was swallowed would not show here.)
 
-There is no stub desktop an operator could select. Slice 5b-2 lifts the guest set-up out of
-`scripts/c1-sweep.ts`, opens the guest connection, and wires it into the entry.
+**From the shell.** The entry passes the guest seam, so a guest run needs `--guest-vm`. With
+it missing, the spawned entry exits 3 with exactly
+`--live on the C1 guest needs --guest-vm <dir>, the VM folder` and the usage text, prints
+nothing on stdout and writes no trace (`test/planner/live-agent.test.ts`). With a VM folder,
+the spawned entry gets past the arguments, the plan, the Calc-only check and approval to the
+key read; an `ssh` on its `PATH` and the folder's `scripts/vssh` only leave a marker file,
+which stays absent, so nothing reached the guest before the key (`test/planner/c1-guest.test.ts`).
+There is no stub desktop an operator could select.
 
 **The `execute` tripwire.** `test/policy/actuators.test.ts` counts every `execute` member in
 `src/` and `scripts/` (every .ts .mts .cts .tsx .js .mjs .cjs .jsx file), parsed with the
@@ -587,11 +595,13 @@ myco-agent file reader. Rulings on #1224 (outer loop 2026-12-11 04:20Z and 06:02
   `C:\myco\plan-runs\<runId>\`, with `/` written as `\`
   (`sheets/qty.csv` is `C:\myco\plan-runs\<runId>\sheets\qty.csv`). There is no flag for it. The
   run id and each path segment are safe ids, so a guest path never leaves that folder, and the
-  model never names a path. (Slice 5b-2 stages the working copy there and opens Calc on it.)
+  model never names a path. (The guest connection stages the working copy there and opens Calc
+  on it: [The guest connection](#the-guest-connection).)
 - **Names the guest keeps as written.** Windows does not always open the file a name says:
   Win32 strips a segment's trailing dots and spaces (`fixture.csv.` is `fixture.csv`, and
   `data./fixture.csv` is `data\fixture.csv`), a reserved device name (`CON`, `PRN`, `AUX`,
-  `NUL`, `COM1` to `COM9`, `LPT1` to `LPT9`, with or without an extension) is a device, and
+  `NUL`, `CONIN$`, `CONOUT$`, `COM0` to `COM9`, `LPT0` to `LPT9`, and `COM`/`LPT` with a
+  superscript digit such as `COM¹`, with or without an extension) is a device, and
   letter case does not tell two files apart. So a live plan exits 3 once it is loaded, before
   approval (no key read, nothing registered, guest never opened, no trace), when the run id,
   any step's state file or any step's sealed fixture has a segment that Windows would rewrite or
@@ -657,7 +667,7 @@ myco-agent file reader. Rulings on #1224 (outer loop 2026-12-11 04:20Z and 06:02
   still protect the host evidence: only the approved state file is read back, and only through
   the approved write guard. (N4) `no-credential-input` covers `type_text` only: with the rule
   declared, the same characters entered one `press_key` at a time are allowed. `keyFacts`
-  behaves this way on main too. Both wait on a focus reader (5b-2 or later).
+  behaves this way on main too. Both wait on a focus reader (not in 5b-2).
 - **The watch list** is the approved step's state file, from the registry the operator
   approved, never anything in a model reply. After each forwarded action that does not end the
   trial, the desktop reads exactly that file back from the guest, capped at 8 MiB. A read that
@@ -672,6 +682,73 @@ channel with fake screenshots and execute outcomes, and a reader over an in-memo
 folder), the shipped live client over a canned Messages API, and the real gate. It also checks
 that no process is started (every `node:child_process` spawner is a spy, so no `ssh` or `vssh`)
 and that no socket connects.
+
+### The guest connection
+
+`src/planner/c1-guest.ts` (#1224 slice 5b-2) is the real C1 guest connection the shell passes
+as `PlanRunLive.guest`. It reuses the C1 sweep's guest set-up, which moved out of
+`scripts/c1-sweep.ts` into `src/baseline/c1-guest.ts` unchanged (the sweep's own per-trial
+`prepare()` is now `scripts/c1-sweep-prepare.ts`; `test/baseline/c1-sweep-prepare.test.ts` pins
+its whole step sequence against fakes).
+
+**`--guest-vm <dir>`** is required on this path: the absolute path of the operator's C1 VM
+folder, the one the sweep uses as `~/VMs/myco-win11`. It must hold `scripts/vssh` (one guest
+PowerShell command per call) and `ssh_config` (which names the host `myco-win11`). It is checked
+at the arguments, after the agent flags and before the policy config or any other input file is
+read, and each of these exits 3 with no trace, no key read and no guest command: missing; a
+value that looks like JSON (an array-wrapped path such as `["/x"]`, an object, a quoted path);
+a relative path; a path that is not an existing directory (missing, a file); a symlink; a folder
+inside the evidence root (or the root itself); a folder without `scripts/vssh` and
+`ssh_config` as regular files; the flag given twice; the flag without `--live`; the flag with
+slice 5a's test desktop. Messages quote no path.
+
+**What it does.** Nothing opens until the first live step runs, after approval and the key
+read. Then:
+
+1. Once per run: the Cua driver check over `vssh` (six tries two seconds apart; a driver that
+   never answers ends the step `AGENT_FAILED`, where the sweep only records it), myco-agent
+   started in the guest's Session 1, the agent token read from the guest, the ssh tunnel
+   (`SshTunnel` with the folder's `ssh_config`), and the agent ping (fifteen tries).
+2. Per step: the previous step's Cua channel closed and any Calc left open ended (the sweep's
+   reap with no folder to remove, so it only kills `soffice`); the step's working copy read
+   from the host run directory (a regular file, at most 8 MiB) and written to
+   `C:\myco\plan-runs\<runId>\<stateFile>`, then read back, and the step ends `AGENT_FAILED`
+   unless it landed byte for byte; Calc launched on it with the UNO socket (the sweep's argv);
+   its window found through Cua (thirty tries); UNO readiness (cell `A1`, up to 60 seconds);
+   and the Cua MCP channel over `ssh` (the sweep's argv), wrapped by `connectC1` and policed by
+   the C1 desktop above.
+3. When the command ends: the last Cua channel and the tunnel are closed.
+
+Every guest command uses the sweep's 150-second budget. Progress lines go to stderr, prefixed
+`myco plan run: guest: [plan]`.
+
+**The agent token (ruling 3, option (b)).** The token is read from the guest by the sweep's own
+read (`vssh Get-Content C:\ProgramData\Myco\agent.token`) and kept in memory: handed to the
+agent client and nowhere else. There is no host token file and no token-file flag, and the
+token never goes into the environment, an argv, a log line, the run trace or the repo.
+`test/planner/c1-guest.test.ts` checks the argv and options of every process the connection
+starts, the environment before and after, the trace file, stdout, stderr, every guest log line
+and every file the run leaves.
+
+**Not done here.** The VM is never reset, snapshotted or restarted: the run uses the guest as
+the operator left it (the reset stays in the sweep). These have not been tried on a real guest
+yet and are the first things to watch on a live run: Calc may show its Text Import dialog when
+it opens a `.csv` working copy, and its Keep Current Format dialog on Save; and starting
+myco-agent when one is already running relies on the second start failing harmlessly, as the
+sweep never meets that case after its reset.
+
+**Testing.** `test/planner/c1-guest.test.ts` runs the shell path (`planRunProcess` with the
+seam the entry passes) over a fake shell (`vssh` answers, an `ssh` child that speaks MCP over
+in-memory streams) and a fake transport (tunnel and agent client over an in-memory guest
+folder): a correct Calc edit verifies, every refusal holds, and the exact guest call sequence is
+pinned. `test/setup/no-ssh.ts`, loaded into every test file by `vitest.config.ts`, refuses
+`ssh` and `vssh` children (any directory, any case, `.exe` or not, or a shell started with
+`-c ssh ...`) and fails the file that tried, even when it swallows the error. The one exception
+is a stub a test wrote itself: a program that resolves to a regular file inside the OS temp
+directory (the test file's own sandbox) runs, so a recording fake `ssh` on `PATH` still works;
+anything that resolves elsewhere, or nowhere, is refused. `test/no-ssh-guard.test.ts` proves
+that under the fixture config and under the repo's own config. Not covered by that guard: a program a test starts that then runs `ssh` itself, so the
+spawned entry-script tests give the child an `ssh` and a `vssh` that only leave a marker file.
 
 ## The recorded-proposer seam
 
