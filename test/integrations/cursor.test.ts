@@ -2,12 +2,15 @@
  * #669, Cursor slice: wire Myco's gate into Cursor so the agent may not report done without a
  * `verified` gate verdict. Pinned as code before any user writes a config file.
  *
- * Every rule checked here is quoted from Cursor's docs, via Context7 /websites/cursor,
+ * Every Cursor rule checked here is quoted from Cursor's docs, via Context7 /websites/cursor,
  * retrieved 2026-12-11:
- *   https://cursor.com/docs/mcp                (mcp.json, stdio fields, interpolation)
+ *   https://cursor.com/docs/mcp                (mcp.json, stdio and remote servers, interpolation)
  *   https://cursor.com/docs/rules              (.cursor/rules, .mdc, frontmatter behaviour)
  *   https://cursor.com/docs/reference/plugins  (rule frontmatter field types)
- * and lives in `src/integrations/cursor.ts`.
+ *   https://cursor.com/docs/sdk/typescript     (McpServerConfig: `type` optional)
+ * and lives in `src/integrations/cursor.ts`. Two checks are Myco's, not Cursor's, and their
+ * messages say so: the one `myco-gate` entry (MYCO_REQUIREMENT) and the frontmatter reader's
+ * YAML subset (FRONTMATTER_SUBSET).
  *
  * Offline: no network, no Cursor. The only process spawned is the gate with `--help`.
  */
@@ -24,6 +27,7 @@ import {
   CURSOR_DOCS_VIA,
   CURSOR_ENV,
   CURSOR_MCP_SERVER_NAME,
+  CURSOR_REMOTE_TYPES,
   CURSOR_RULE_FILE,
   CURSOR_RULE_FRONTMATTER_FIELDS,
   CURSOR_STDIO_FIELDS,
@@ -86,11 +90,13 @@ describe("sources", () => {
       mcp: "https://cursor.com/docs/mcp",
       rules: "https://cursor.com/docs/rules",
       plugins: "https://cursor.com/docs/reference/plugins",
+      sdk: "https://cursor.com/docs/sdk/typescript",
     });
   });
 
   it("the stdio field list is the docs table, and the frontmatter fields are the plugins reference", () => {
     expect(CURSOR_STDIO_FIELDS).toEqual(["type", "command", "args", "env", "envFile"]);
+    expect(CURSOR_REMOTE_TYPES).toEqual(["http", "sse"]);
     expect(CURSOR_RULE_FRONTMATTER_FIELDS).toEqual(["description", "alwaysApply", "globs"]);
   });
 });
@@ -144,19 +150,23 @@ describe("mcp.json: each listed fault is refused, citing the docs", () => {
     }
   });
 
-  it('a missing `type`, or a `type` other than "stdio"', () => {
+  it('a myco-gate missing `type`, or with a `type` other than "stdio"', () => {
+    // `type` is optional for Cursor (ruling 2026-12-11), but the myco-gate entry must equal the
+    // builder's, which carries `type: "stdio"`.
     const missing = looseConfig();
     delete looseServer(missing).type;
     const noType = joined(validateCursorMcpConfig(missing));
-    expect(noType).toMatch(/mcpServers\.myco-gate\.type: required, must be "stdio"/);
-    expect(noType).toContain(mcpCite);
+    expect(noType).toContain('mcpServers.myco-gate.type: must be "stdio"');
+    expect(noType).toContain(MYCO_REQUIREMENT);
 
     for (const type of ["sse", "http", "STDIO", 1]) {
       const other = looseConfig();
       looseServer(other).type = type;
-      expect(joined(validateCursorMcpConfig(other)), String(type)).toMatch(
-        /mcpServers\.myco-gate\.type: required, must be "stdio"/,
+      const problems = joined(validateCursorMcpConfig(other));
+      expect(problems, String(type)).toContain(
+        'mcpServers.myco-gate.type: on a command (STDIO) server, if present, must be "stdio"',
       );
+      expect(problems, String(type)).toContain(mcpCite);
     }
   });
 
@@ -164,7 +174,7 @@ describe("mcp.json: each listed fault is refused, citing the docs", () => {
     const config = looseConfig();
     delete looseServer(config).command;
     const problems = joined(validateCursorMcpConfig(config));
-    expect(problems).toMatch(/mcpServers\.myco-gate\.command: required, a non-empty string/);
+    expect(problems).toContain('mcpServers.myco-gate: has neither "command" nor "url"');
     expect(problems).toContain(mcpCite);
   });
 
@@ -321,12 +331,14 @@ describe("mcp.json: other servers and the one myco-gate entry (coordinator rulin
     expect(validateCursorMcpConfig(config)).toEqual([]);
   });
 
-  it("validates every server's fields against the STDIO table", () => {
+  it("validates every command server's fields against the STDIO table", () => {
     const cases: [Record<string, unknown>, string][] = [
       [{ cwd: "." }, 'mcpServers.other: unknown field "cwd"'],
-      [{ url: "http://localhost:3000/mcp" }, 'mcpServers.other: unknown field "url"'],
-      [{ type: "sse" }, 'mcpServers.other.type: required, must be "stdio"'],
-      [{ type: undefined }, 'mcpServers.other.type: required, must be "stdio"'],
+      [{ headers: {} }, 'mcpServers.other: unknown field "headers"'],
+      [
+        { type: "sse" },
+        'mcpServers.other.type: on a command (STDIO) server, if present, must be "stdio"',
+      ],
       [{ command: "" }, "mcpServers.other.command: required, a non-empty string"],
       [{ args: "server.py" }, "mcpServers.other.args: must be an array of strings"],
       [{ env: { A: 1 } }, "mcpServers.other.env: must map names to strings"],
@@ -347,6 +359,170 @@ describe("mcp.json: other servers and the one myco-gate entry (coordinator rulin
     );
   });
 
+  it("the docs' STDIO example, which has no `type`, is accepted as another server", () => {
+    // mcp, the STDIO example `local-server`; its `env` value is elided in the quote, so a
+    // documented `${env:NAME}` stands in for it.
+    const config = looseConfig();
+    config.mcpServers["local-server"] = {
+      command: "python",
+      args: ["${workspaceFolder}/tools/mcp_server.py"],
+      env: { API_KEY: "${env:API_KEY}" },
+    };
+    expect(validateCursorMcpConfig(config)).toEqual([]);
+  });
+
+  it('a `type` other than "stdio" on a command server is refused', () => {
+    for (const type of ["http", "sse", "STDIO", "", 1, null, ["stdio"]]) {
+      const problems = joined(validateCursorMcpConfig(withOther({ type })));
+      expect(problems, JSON.stringify(type)).toContain(
+        'mcpServers.other.type: on a command (STDIO) server, if present, must be "stdio"',
+      );
+      expect(problems, JSON.stringify(type)).toContain(mcpCite);
+      expect(problems, JSON.stringify(type)).toContain(`${CURSOR_DOCS.sdk} (${CURSOR_DOCS_VIA})`);
+    }
+  });
+
+  it("a server with both `command` and `url`, or with neither, is refused", () => {
+    const both = withOther({ url: "http://localhost:3000/mcp" });
+    const bothProblems = joined(validateCursorMcpConfig(both));
+    expect(bothProblems).toContain('mcpServers.other: has both "command" and "url"');
+    expect(bothProblems).toContain(mcpCite);
+
+    for (const fields of [{}, { type: "stdio", args: ["server.py"] }, { headers: { A: "b" } }]) {
+      const config = looseConfig();
+      config.mcpServers.other = fields;
+      const problems = joined(validateCursorMcpConfig(config));
+      expect(problems, JSON.stringify(fields)).toContain(
+        'mcpServers.other: has neither "command" nor "url"',
+      );
+      expect(problems, JSON.stringify(fields)).toContain(mcpCite);
+    }
+  });
+});
+
+describe("mcp.json: remote servers beside myco-gate (coordinator ruling 2026-12-11)", () => {
+  const mcpCite = `${CURSOR_DOCS.mcp} (${CURSOR_DOCS_VIA})`;
+  /** The built config plus a remote server, `remote`. */
+  const withRemote = (server: unknown) => {
+    const config = looseConfig() as { mcpServers: Record<string, unknown> };
+    config.mcpServers.remote = server;
+    return config;
+  };
+
+  it("the docs' remote example (`url` and `headers`) is accepted", () => {
+    const config = looseConfig() as { mcpServers: Record<string, unknown> };
+    config.mcpServers["server-name"] = {
+      url: "http://localhost:3000/mcp",
+      headers: { API_KEY: "value" },
+    };
+    expect(validateCursorMcpConfig(config)).toEqual([]);
+  });
+
+  it("the docs' static OAuth example (`url` and `auth`) is accepted", () => {
+    const config = looseConfig() as { mcpServers: Record<string, unknown> };
+    config.mcpServers["oauth-server"] = {
+      url: "https://api.example.com/mcp",
+      auth: { CLIENT_ID: "...", CLIENT_SECRET: "...", scopes: ["read", "write"] },
+    };
+    expect(validateCursorMcpConfig(config)).toEqual([]);
+  });
+
+  it('`type` "http" or "sse" is accepted on a remote server, and any other `type` refused', () => {
+    for (const type of CURSOR_REMOTE_TYPES)
+      expect(validateCursorMcpConfig(withRemote({ type, url: "https://x/mcp" })), type).toEqual([]);
+    for (const type of ["stdio", "HTTP", "", 1, null, ["http"]]) {
+      const problems = joined(validateCursorMcpConfig(withRemote({ type, url: "https://x/mcp" })));
+      expect(problems, JSON.stringify(type)).toContain(
+        'mcpServers.remote.type: on a remote server, if present, must be "http" or "sse"',
+      );
+      expect(problems, JSON.stringify(type)).toContain(mcpCite);
+    }
+  });
+
+  it("the STDIO table is not applied to a remote server: its other fields are accepted unchecked", () => {
+    expect(
+      validateCursorMcpConfig(
+        withRemote({ url: "https://x/mcp", envFile: 3, timeout: "soon", cwd: ["."] }),
+      ),
+    ).toEqual([]);
+  });
+
+  it("documented variables in `url` and `headers` are accepted", () => {
+    expect(
+      validateCursorMcpConfig(
+        withRemote({
+          url: "https://${env:MCP_HOST}/mcp",
+          headers: { Authorization: "Bearer ${env:MCP_TOKEN}", X: "${workspaceFolderBasename}" },
+        }),
+      ),
+    ).toEqual([]);
+  });
+
+  it("a bad interpolation in `url` or in a `headers` value is refused", () => {
+    for (const bad of ["${env.HOST}", "${workspaceRoot}", "${ env:HOST }", "${ENV:HOST}"]) {
+      const inUrl = joined(validateCursorMcpConfig(withRemote({ url: `https://${bad}/mcp` })));
+      expect(inUrl, bad).toContain(
+        `mcpServers.remote.url: "${bad}" is not a documented interpolation variable`,
+      );
+      expect(inUrl, bad).toContain(mcpCite);
+      const inHeader = joined(
+        validateCursorMcpConfig(withRemote({ url: "https://x/mcp", headers: { API_KEY: bad } })),
+      );
+      expect(inHeader, bad).toContain(
+        `mcpServers.remote.headers.API_KEY: "${bad}" is not a documented interpolation variable`,
+      );
+    }
+    expect(
+      joined(validateCursorMcpConfig(withRemote({ url: "https://${env:HOST/mcp" }))),
+    ).toContain('mcpServers.remote.url: unclosed "${"');
+    expect(
+      joined(
+        validateCursorMcpConfig(withRemote({ url: "https://x/mcp", headers: { A: "${env:A" } })),
+      ),
+    ).toContain('mcpServers.remote.headers.A: unclosed "${"');
+  });
+
+  it("a non-string header value, or `headers` that is not an object, is refused", () => {
+    for (const headers of [{ API_KEY: 1 }, { A: "b", C: null }, { A: ["b"] }, [], "x", null]) {
+      const problems = joined(
+        validateCursorMcpConfig(withRemote({ url: "https://x/mcp", headers })),
+      );
+      expect(problems, JSON.stringify(headers)).toContain(
+        "mcpServers.remote.headers: must map names to strings",
+      );
+      expect(problems, JSON.stringify(headers)).toContain(mcpCite);
+    }
+  });
+
+  it("`auth` that is not an object is refused", () => {
+    for (const auth of ["token", [], ["CLIENT_ID"], null, 1]) {
+      const problems = joined(validateCursorMcpConfig(withRemote({ url: "https://x/mcp", auth })));
+      expect(problems, JSON.stringify(auth)).toContain("mcpServers.remote.auth: must be an object");
+      expect(problems, JSON.stringify(auth)).toContain(mcpCite);
+    }
+  });
+
+  it("fails closed on an empty, null, non-string or array-wrapped `url`", () => {
+    for (const url of ["", null, 3, [], ["http://localhost:3000/mcp"], {}]) {
+      const problems = joined(validateCursorMcpConfig(withRemote({ url })));
+      expect(problems, JSON.stringify(url)).toContain(
+        "mcpServers.remote.url: required for a remote server, a non-empty string",
+      );
+      expect(problems, JSON.stringify(url)).toContain(mcpCite);
+    }
+  });
+
+  it("a remote server named myco-gate is refused by the myco-gate requirement", () => {
+    const config = looseConfig() as { mcpServers: Record<string, unknown> };
+    config.mcpServers[CURSOR_MCP_SERVER_NAME] = { url: "http://localhost:3000/mcp" };
+    const problems = joined(validateCursorMcpConfig(config));
+    expect(problems).toContain("mcpServers.myco-gate.url: must be absent");
+    expect(problems).toContain("mcpServers.myco-gate.command: must be");
+    expect(problems).toContain(MYCO_REQUIREMENT);
+  });
+});
+
+describe("mcp.json: the myco-gate requirement (coordinator ruling 2026-12-11)", () => {
   it("refuses a config with no myco-gate", () => {
     const only = withOther();
     delete only.mcpServers[CURSOR_MCP_SERVER_NAME];
@@ -496,11 +672,14 @@ describe("rule file: each listed fault is refused, citing the docs", () => {
       expect(problems, value).toContain("rule.alwaysApply: must be a boolean");
       expect(problems, value).toContain(pluginsCite);
     }
-    // Words that YAML 1.1 reads as booleans and YAML 1.2 does not are refused as syntax.
-    for (const value of ["yes", "True", "on", "OFF"]) {
+    // Words a YAML reader may type as booleans or null (yes and on in YAML 1.1; True and NULL in
+    // 1.1 and 1.2 alike), which this reader does not type, are refused as syntax.
+    for (const value of ["yes", "True", "on", "OFF", "NULL"]) {
       const problems = joined(validateCursorRule(withFrontmatter(`alwaysApply: ${value}`)));
       expect(problems, value).toContain(`rule: frontmatter line 1 ${FRONTMATTER_SUBSET}`);
-      expect(problems, value).toContain("has a different type in different YAML versions");
+      expect(problems, value).toContain(
+        `plain "${value}" may be a boolean, null or float to a YAML reader, and this reader does not type it`,
+      );
     }
   });
 
@@ -529,6 +708,13 @@ describe("rule file: each listed fault is refused, citing the docs", () => {
       expect(problems, name).toContain(rulesCite);
     }
     expect(validateCursorRule(rule, "rules/x.mdc")).toEqual([]);
+  });
+
+  it("a name that only contains `.mdc`, such as `x.mdc.md`, is refused", () => {
+    for (const name of ["x.mdc.md", "x.mdcx", "rules/x.mdc/rule.md"]) {
+      const problems = joined(validateCursorRule(rule, name));
+      expect(problems, name).toContain(`rule file "${name}": must use the .mdc extension`);
+    }
   });
 
   it("`globs`: any array is accepted, including [], and every element must be a string", () => {
@@ -585,6 +771,8 @@ describe("rule file: each listed fault is refused, citing the docs", () => {
       ["globs: [a, ]", "a trailing comma in a flow list"],
       ["globs: [a, [b]]", '"[" inside a flow list'],
       ["globs: [a] b", "text after the closing ]"],
+      ["globs: [a: b]", '": " inside a flow list item'],
+      ["globs: [a:]", '": " inside a flow list item'],
       [
         "description: Verify before done: call the gate",
         '": " or a trailing ":" inside a plain value',
@@ -605,6 +793,36 @@ describe("rule file: each listed fault is refused, citing the docs", () => {
     expect(
       joined(validateCursorRule(withFrontmatter("alwaysApply: true\nglobs:\n  - a\n    - b"))),
     ).toContain(`rule: frontmatter line 4 ${FRONTMATTER_SUBSET}: list items at different indents`);
+  });
+
+  it("a plain `description` that starts with a digit and has a blank inside is a string", () => {
+    for (const description of [
+      "3 rules for done",
+      "2-space indentation for TypeScript",
+      "100% of tasks need a verdict",
+      "1.5 checks per task",
+    ])
+      expect(
+        validateCursorRule(withFrontmatter(`description: ${description}\nalwaysApply: true`)),
+        description,
+      ).toEqual([]);
+    // Still refused: no blank inside (a YAML reader may type it), or a leading date (a YAML 1.1
+    // timestamp may hold a blank).
+    for (const description of [
+      "1e3",
+      "0x1F",
+      "100%",
+      "2026-12-11 10:00:00",
+      "2026-12-11T10:00:00 Z",
+      "2026-12-11 notes",
+    ]) {
+      const problems = joined(
+        validateCursorRule(withFrontmatter(`alwaysApply: true\ndescription: ${description}`)),
+      );
+      expect(problems, description).toContain(
+        `rule: frontmatter line 2 ${FRONTMATTER_SUBSET}: plain "${description}" starts like a number but is not a plain decimal`,
+      );
+    }
   });
 
   it("valid YAML inside the subset is read as YAML reads it", () => {

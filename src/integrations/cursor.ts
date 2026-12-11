@@ -15,16 +15,20 @@
  *
  * Each builder has a strict validator that enforces rules quoted from Cursor's docs,
  * via Context7 /websites/cursor, retrieved 2026-12-11:
- *   - https://cursor.com/docs/mcp                (stdio fields, example structure, interpolation)
+ *   - https://cursor.com/docs/mcp                (stdio fields, remote servers, example
+ *                                                 structure, interpolation)
  *   - https://cursor.com/docs/rules              (.cursor/rules, .mdc extension, frontmatter)
  *   - https://cursor.com/docs/reference/plugins  (rule frontmatter field types)
+ *   - https://cursor.com/docs/sdk/typescript     (McpServerConfig: `type` optional)
  * On 2026-12-11 the live cursor.com pages answered 308 to another domain, not followed; see
- * integrations/OPEN-REQUIREMENTS.md. An unknown or misspelled field is an error here, so a
- * typo can never ship as a silently ignored setting.
+ * integrations/OPEN-REQUIREMENTS.md. An unknown or misspelled field on a command (STDIO)
+ * server is an error here, so a typo can never ship as a silently ignored setting. A remote
+ * (`url`) server has only the fields the quoted sources cover checked; its other fields are
+ * accepted unchecked.
  *
  * Two checks are not Cursor rules, and their messages say so:
  *   - the `myco-gate` entry (MYCO_REQUIREMENT): a config must hold exactly one, equal to the
- *     builder's; other servers are allowed and checked against the STDIO table;
+ *     builder's; other servers, command or remote, are allowed and checked as such;
  *   - the frontmatter reader accepts only the YAML subset documented at `parseFrontmatter`,
  *     and refuses any frontmatter it cannot read with certainty instead of guessing.
  */
@@ -35,6 +39,7 @@ export const CURSOR_DOCS = {
   mcp: "https://cursor.com/docs/mcp",
   rules: "https://cursor.com/docs/rules",
   plugins: "https://cursor.com/docs/reference/plugins",
+  sdk: "https://cursor.com/docs/sdk/typescript",
 } as const;
 
 const cite = (url: string) => `${url} (${CURSOR_DOCS_VIA})`;
@@ -49,11 +54,21 @@ const cite = (url: string) => `${url} (${CURSOR_DOCS_VIA})`;
 export const CURSOR_MCP_CONFIG_FIELDS: readonly string[] = ["mcpServers"];
 
 /**
- * mcp, "STDIO server configuration" table: `type` (required, e.g. "stdio"), `command`
- * (required), `args` (array), `env`, `envFile`. The page's example omits `type` while the
- * table marks it required; the table is the field reference, so `type` is required here.
+ * mcp, "STDIO server configuration" table: `type` (marked required, e.g. "stdio"), `command`
+ * (required), `args` (array), `env`, `envFile`. The page's own STDIO example omits `type`, and
+ * the SDK's McpServerConfig marks it optional, so (coordinator ruling 2026-12-11) `type` is
+ * optional here, and must be "stdio" when present. `myco-gate` still carries it, as built.
+ * The SDK's `cwd` row is not an mcp.json field, so it stays refused.
  */
 export const CURSOR_STDIO_FIELDS: readonly string[] = ["type", "command", "args", "env", "envFile"];
+
+/**
+ * mcp, "Configure a remote MCP server over HTTP or SSE": a server with `url` ("required for
+ * remote MCP") and `headers`, or with static OAuth credentials in `auth` ("Add the auth object
+ * to remote server entries that use url."). sdk, McpServerConfig HTTP/SSE variant: `type`
+ * ("http" | "sse", optional). Fields beyond these are accepted on a remote server unchecked.
+ */
+export const CURSOR_REMOTE_TYPES: readonly string[] = ["http", "sse"];
 
 /**
  * mcp, "Config interpolation": "Cursor resolves variables in these fields". The STDIO table's
@@ -223,18 +238,84 @@ function checkInterpolation(where: string, text: string, problems: Problems): vo
     problems.push(`${where}: unclosed "\${" (${cite(CURSOR_DOCS.mcp)})`);
 }
 
-function checkStdioServer(where: string, server: unknown, problems: Problems): void {
+/** `type` is optional (sdk, McpServerConfig); when present it must be one of `allowed`. */
+function checkType(
+  where: string,
+  server: Record<string, unknown>,
+  allowed: readonly string[],
+  kind: string,
+  problems: Problems,
+): void {
+  if (server.type !== undefined && !allowed.includes(server.type as string))
+    problems.push(
+      `${where}.type: on a ${kind} server, if present, must be ${allowed.map((t) => `"${t}"`).join(" or ")} (${cite(CURSOR_DOCS.mcp)}; ${cite(CURSOR_DOCS.sdk)})`,
+    );
+}
+
+/**
+ * One server: a command (STDIO) server has `command` and no `url`; a remote server has `url`
+ * and no `command`. A server with both, or with neither, is refused.
+ */
+function checkServer(where: string, server: unknown, problems: Problems): void {
   if (!isRecord(server)) {
     problems.push(`${where}: must be an object (${cite(CURSOR_DOCS.mcp)})`);
     return;
   }
+  const hasCommand = server.command !== undefined;
+  const hasUrl = server.url !== undefined;
+  if (hasCommand && hasUrl)
+    problems.push(
+      `${where}: has both "command" and "url"; a server is either a command (STDIO) server with "command" or a remote server with "url", not both (${cite(CURSOR_DOCS.mcp)})`,
+    );
+  else if (!(hasCommand || hasUrl))
+    problems.push(
+      `${where}: has neither "command" nor "url"; a command (STDIO) server needs "command", a remote server needs "url" (${cite(CURSOR_DOCS.mcp)})`,
+    );
+  else if (hasUrl) checkRemoteServer(where, server, problems);
+  else checkStdioServer(where, server, problems);
+}
+
+/**
+ * A remote server: `url` a non-empty string, `headers` (if present) names to strings, `auth`
+ * (if present) an object, `type` (if present) "http" or "sse"; `${…}` checked in `url` and
+ * `headers`, which the interpolation section lists. Its other fields are accepted unchecked.
+ */
+function checkRemoteServer(
+  where: string,
+  server: Record<string, unknown>,
+  problems: Problems,
+): void {
+  checkType(where, server, CURSOR_REMOTE_TYPES, "remote", problems);
+  if (typeof server.url !== "string" || server.url === "")
+    problems.push(
+      `${where}.url: required for a remote server, a non-empty string (${cite(CURSOR_DOCS.mcp)})`,
+    );
+  else checkInterpolation(`${where}.url`, server.url, problems);
+  if (server.headers !== undefined) {
+    if (
+      !isRecord(server.headers) ||
+      !Object.values(server.headers).every((v) => typeof v === "string")
+    )
+      problems.push(`${where}.headers: must map names to strings (${cite(CURSOR_DOCS.mcp)})`);
+    else
+      for (const [name, value] of Object.entries(server.headers))
+        checkInterpolation(`${where}.headers.${name}`, value as string, problems);
+  }
+  if (server.auth !== undefined && !isRecord(server.auth))
+    problems.push(`${where}.auth: must be an object (${cite(CURSOR_DOCS.mcp)})`);
+}
+
+function checkStdioServer(
+  where: string,
+  server: Record<string, unknown>,
+  problems: Problems,
+): void {
   for (const key of Object.keys(server))
     if (!CURSOR_STDIO_FIELDS.includes(key))
       problems.push(
         `${where}: unknown field "${key}" (not in the STDIO field table: ${CURSOR_STDIO_FIELDS.join(", ")}; ${cite(CURSOR_DOCS.mcp)})`,
       );
-  if (server.type !== "stdio")
-    problems.push(`${where}.type: required, must be "stdio" (${cite(CURSOR_DOCS.mcp)})`);
+  checkType(where, server, ["stdio"], "command (STDIO)", problems);
   if (typeof server.command !== "string" || server.command === "")
     problems.push(`${where}.command: required, a non-empty string (${cite(CURSOR_DOCS.mcp)})`);
   else checkInterpolation(`${where}.command`, server.command, problems);
@@ -293,7 +374,7 @@ function checkMycoGate(servers: Record<string, unknown>, problems: Problems): vo
     return;
   }
   const server = servers[CURSOR_MCP_SERVER_NAME];
-  if (!isRecord(server)) return; // checkStdioServer has reported it.
+  if (!isRecord(server)) return; // checkServer has reported it.
   const expected = buildCursorMcpConfig().mcpServers[CURSOR_MCP_SERVER_NAME] as unknown as Record<
     string,
     unknown
@@ -306,8 +387,9 @@ function checkMycoGate(servers: Record<string, unknown>, problems: Problems): vo
 }
 
 /**
- * Validates a project `mcp.json` object. Every server is checked against the STDIO table, and
- * the config must hold the one `myco-gate` entry; other servers are allowed beside it.
+ * Validates a project `mcp.json` object. Every server is checked as a command (STDIO) or a
+ * remote server, and the config must hold the one `myco-gate` entry; other servers are allowed
+ * beside it.
  */
 export function validateCursorMcpConfig(config: unknown): Problems {
   if (!isRecord(config))
@@ -328,7 +410,7 @@ export function validateCursorMcpConfig(config: unknown): Problems {
     return problems;
   }
   for (const [name, server] of Object.entries(servers))
-    checkStdioServer(`mcpServers.${name}`, server, problems);
+    checkServer(`mcpServers.${name}`, server, problems);
   checkMycoGate(servers, problems);
   return problems;
 }
@@ -342,7 +424,11 @@ export const FRONTMATTER_SUBSET =
 
 class FrontmatterSyntax extends Error {}
 
-/** Plain words that YAML 1.1 and YAML 1.2 readers type differently. */
+/**
+ * Plain words a YAML reader may type as a boolean, null or float, which this reader does not
+ * type: yes, no, on, off, y and n are booleans in YAML 1.1 and strings in YAML 1.2; True, NULL,
+ * .inf and the like are typed so by both. Refused rather than read as strings.
+ */
 const AMBIGUOUS_PLAIN =
   /^(?:y|Y|yes|Yes|YES|n|N|no|No|NO|on|On|ON|off|Off|OFF|True|TRUE|False|FALSE|Null|NULL|[-+]?\.(?:inf|Inf|INF)|\.(?:nan|NaN|NAN))$/;
 
@@ -358,10 +444,13 @@ function plainScalar(text: string): Scalar {
   if (text === "null" || text === "~") return null;
   if (AMBIGUOUS_PLAIN.test(text))
     throw new FrontmatterSyntax(
-      `plain "${text}" has a different type in different YAML versions; quote it, or write true, false or null`,
+      `plain "${text}" may be a boolean, null or float to a YAML reader, and this reader does not type it; quote it, or write true, false or null`,
     );
   if (/^[-+]?\.?\d/.test(text)) {
     if (/^-?\d+(?:\.\d+)?$/.test(text)) return Number(text);
+    // No YAML version reads a value with a blank inside as a number; only a YAML 1.1 timestamp
+    // (it starts with a date) can hold one. So "3 rules for done" is a string.
+    if (/[ \t]/.test(text) && !/^\d{4}-\d\d?-\d\d?/.test(text)) return text;
     throw new FrontmatterSyntax(
       `plain "${text}" starts like a number but is not a plain decimal; quote it`,
     );
@@ -505,10 +594,13 @@ const SKIPPED_LINE = /^[ \t]*(?:#.*)?$/;
  *     or "- ", "? ", ": "), holds no ": " and does not end in ":";
  *   - after `key:` alone, a block list of `- scalar` lines, all at the same indent of spaces;
  *   - a trailing ` # comment` after any value.
- * Plain scalars are typed as YAML 1.2 core does for true, false, null, ~ and plain decimals;
- * a plain word typed differently across YAML versions (yes, True, NULL, .inf, …) and a plain
- * value that starts like a number but is not a plain decimal (0x1F, 1e3, 2026-12-11) are
- * refused, so no reader can see another type than this one does.
+ * Plain scalars are typed as YAML 1.2 core does for true, false, null, ~ and plain decimals.
+ * A plain word that a YAML reader may type as a boolean, null or float (yes and on in YAML
+ * 1.1; True, NULL, .inf in both 1.1 and 1.2) is refused, since this reader does not type it.
+ * A plain value that starts like a number but is not a plain decimal is refused when it has no
+ * blank inside (0x1F, 1e3, 2026-12-11) or starts with a date (a possible YAML 1.1 timestamp,
+ * such as 2026-12-11 10:00:00); with a blank inside otherwise it is a string in every YAML version
+ * ("3 rules for done").
  */
 function parseFrontmatter(
   block: string,

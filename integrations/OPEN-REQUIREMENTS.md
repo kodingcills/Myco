@@ -59,8 +59,10 @@ Nothing here is done in #669.
    with the variables set.
 3. **No check in a real Cursor.** The tests check the config against the quoted docs and start
    the gate with `--help`; nothing has loaded the rule or the server in Cursor itself.
-4. **Docs inconsistency on `type`.** The MCP page's example omits `type`; its STDIO table marks
-   it required. The validator requires it. Confirm with the live docs.
+4. **Docs inconsistency on `type`.** The MCP page's STDIO table marks `type` required; the
+   page's own example and the SDK's `McpServerConfig` omit it or mark it optional. By the
+   coordinator ruling of 2026-12-11 the validator accepts a missing `type` on servers other
+   than `myco-gate`. Confirm with the live docs.
 5. **Install deeplink** (a one-click install link for the server) is not built; its format is not
    in the quoted sources.
 6. The launcher (1) and per-session task and run binding (2) above apply to Cursor too.
@@ -68,6 +70,9 @@ Nothing here is done in #669.
    `${env:NAME}` whose variable is not set. If it substitutes an empty string, the command
    becomes `/node_modules/.bin/tsx`. The test's resolve helper leaves an unset reference as is;
    that describes the helper, not Cursor.
+8. **Remote servers are only partly checked.** The validator checks a remote server's `url`,
+   `headers`, `auth` (an object) and `type`, and accepts its other fields unchecked, because
+   the quoted sources do not list a remote server's full field set.
 
 R-C's ranked path: (1) Myco's own Claude Code marketplace with a launcher that runs from
 `${CLAUDE_PLUGIN_ROOT}`; (2) npm package, then the MCP Registry; (3) README snippets for
