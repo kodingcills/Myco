@@ -56,6 +56,23 @@ describe("win32SegmentProblem: a segment must name exactly itself on Windows", (
     expect(win32SegmentProblem(segment)).toBeTypeOf("string");
   });
 
+  // #1286 round 1, B1: these names are refused by the safe-id rule before `win32SegmentProblem`
+  // is asked on the plan path, so only a direct row pins the superscript digits and the console
+  // names in `DEVICE`. Each is a plain name to every other check here: no reserved character,
+  // no short name, no trailing dot or space.
+  it.each([
+    ["COM¹", "a serial port with a superscript digit"],
+    ["COM².csv", "a superscript serial port with an extension"],
+    ["com³", "a superscript serial port in lower case"],
+    ["LPT³", "a printer port with a superscript digit"],
+    ["LPT¹.txt", "a superscript printer port with an extension"],
+    ["CONOUT$", "the console output"],
+    ["conout$.log", "the console output in lower case with an extension"],
+    ["CONIN$.csv", "the console input with an extension"],
+  ])("%j names a Windows device (%s)", (segment) => {
+    expect(win32SegmentProblem(segment)).toBe("a segment naming a Windows device");
+  });
+
   it.each([
     ["undefined", undefined],
     ["null", null],

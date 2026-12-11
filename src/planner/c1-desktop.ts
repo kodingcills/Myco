@@ -2,10 +2,10 @@
  * The live C1 desktop for `myco plan run --live` (capability track V, #1224, slice 5b-1).
  *
  * A live step acts on the C1 Windows guest: the Cua channel the C1 baseline arm drives (one Calc
- * window, screenshots, pixel actions) and the myco-agent file reader. Slice 5b-1 takes that
- * connection through an injected seam only (`PlanRunLive.guest`, which only tests fill); slice
- * 5b-2 wires the real guest. Rulings (#1224, outer loop 2026-12-11 04:20Z and 06:02Z; coordinator
- * 2026-12-11):
+ * window, screenshots, pixel actions) and the myco-agent file reader. The connection comes
+ * through the `PlanRunLive.guest` seam: from the shell, `scripts/myco-plan.ts` fills it with
+ * the real guest connection (`c1ShellGuest`, slice 5b-2); tests fill it with fakes. Rulings
+ * (#1224, outer loop 2026-12-11 04:20Z and 06:02Z; coordinator 2026-12-11):
  *
  * - **Calc only.** The guest runs the Calc done-checks (`C1_DONE_CHECK_KINDS`). `myco plan run`
  *   refuses a live plan with any other step before approval (exit 3); `c1WatchList` refuses one
@@ -193,9 +193,21 @@ export interface C1StepTarget {
   readonly guestDir: string;
   /** The step's working copy: its state file under `guestDir`. */
   readonly guestStateFile: string;
+  /** The approved step's state file, relative to the run (slice 5b-2). */
+  readonly stateFile: string;
+  /**
+   * The same file on the host: `<evidenceRoot>/<runId>/<stateFile>` at the run directory's
+   * real path. The real connector stages these bytes to `guestStateFile` (slice 5b-2).
+   */
+  readonly hostStateFile: string;
+  /** `--guest-vm`, absolute and checked: the operator's VM folder (slice 5b-2). */
+  readonly guestVm: string;
 }
 
-/** Opens a step's guest connection. Slice 5b-1: injected by tests only. */
+/**
+ * Opens a step's guest connection. From the shell, `scripts/myco-plan.ts` passes the real one
+ * (`c1ShellGuest`, `src/planner/c1-guest.ts`, slice 5b-2); tests pass fakes.
+ */
 export type C1GuestConnector = (
   target: C1StepTarget,
 ) => C1GuestConnection | Promise<C1GuestConnection>;
@@ -301,6 +313,8 @@ export interface C1DesktopOptions {
   readonly policyConfig: string;
   /** The digest of the config as it was checked: a step whose guard reads other bytes is refused. */
   readonly policySha256: string;
+  /** `--guest-vm`, absolute and checked; handed to the connector in each step's target. */
+  readonly guestVm: string;
   readonly connect: C1GuestConnector;
 }
 
@@ -313,7 +327,7 @@ export function c1DesktopFactory(options: C1DesktopOptions): {
   desktop(step: AgentStep): PlanDesktop;
   records(): readonly PolicyRecord[];
 } {
-  const { tasks, evidenceRoot, runId, policyConfig, policySha256, connect } = options;
+  const { tasks, evidenceRoot, runId, policyConfig, policySha256, guestVm, connect } = options;
   const guards: PolicyGuard[] = [];
   return {
     records: () => guards.map((guard) => guard.record()),
@@ -337,18 +351,22 @@ export function c1DesktopFactory(options: C1DesktopOptions): {
       if (started.guard.configSha256 !== policySha256)
         throw new RealAgentRefused("the policy config changed after it was checked; nothing ran");
       guards.push(started.guard);
+      const workingCopy = join(runDir, ...task.stateFile.split("/"));
       const target: C1StepTarget = Object.freeze({
         runId,
         stepId: step.id,
         guestDir: c1GuestRunDir(runId),
         guestStateFile: c1GuestPath(runId, task.stateFile),
+        stateFile: task.stateFile,
+        hostStateFile: workingCopy,
+        guestVm,
       });
       const connection = Promise.resolve().then(() => connect(target));
       // Awaited by the first screenshot; this only keeps a refusal from going unhandled.
       connection.catch(() => {});
       return policedPlanDesktop(c1Desktop(connection, runId, watch), started.guard, {
         trigger: NO_APPROVALS,
-        workingCopy: join(runDir, ...task.stateFile.split("/")),
+        workingCopy,
         // Nothing on the guest reads what has focus, so a credential field cannot be ruled out:
         // a config that declares `no-credential-input` holds every typed text (fail closed).
         focusIsCredential: () => true,

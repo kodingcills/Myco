@@ -706,15 +706,16 @@ describe("the key is read only from --secrets-file, and only on the live path", 
 });
 
 // ---------------------------------------------------------------------------
-// From the shell: no guest connection is wired until 5b-2
+// planRunMain with no live seam (the shell itself passes the real C1 guest since slice 5b-2;
+// see test/planner/c1-guest.test.ts)
 // ---------------------------------------------------------------------------
 
-describe("--live from the shell, where no guest connection is wired (slice 5b-2)", () => {
-  it("planRunMain with no live seam: USAGE (3) with the 5b-2 message, no key read, no trace, nothing performed", async () => {
+describe("--live with no desktop and no guest connection handed in", () => {
+  it("planRunMain with no live seam: USAGE (3) with the no-seam message, no key read, no trace, nothing performed", async () => {
     const ws = workspace();
     const r = await run(ws, liveArgs(ws), undefined);
     expect(r.code).toBe(PLAN_RUN_EXIT.USAGE);
-    expect(LIVE_DESKTOP_UNAVAILABLE).toContain("no guest connection is wired until slice 5b-2");
+    expect(LIVE_DESKTOP_UNAVAILABLE).toContain("no desktop or guest connection was handed in");
     expect(r.err).toContain(LIVE_DESKTOP_UNAVAILABLE);
     expect(r.trace).toBeNull();
     expect(r.seen.registered).toEqual([]);
@@ -724,7 +725,8 @@ describe("--live from the shell, where no guest connection is wired (slice 5b-2)
   });
 
   // The refusal comes before any input file is read: an approvals file or a recorded proposal
-  // that would be refused if read (not JSON) is never reached, so the 5b message is the answer.
+  // that would be refused if read (not JSON) is never reached, so the no-seam message is the
+  // answer.
   it.each([
     [
       "an --approvals file",
@@ -743,7 +745,7 @@ describe("--live from the shell, where no guest connection is wired (slice 5b-2)
       /RECORDING_INVALID|recording/,
     ],
   ])(
-    "with %s that is not JSON: the 5b message, so neither that file nor the key was read",
+    "with %s that is not JSON: the no-seam message, so neither that file nor the key was read",
     async (_name, source, readError) => {
       const ws = workspace();
       const bad = join(ws.work, "not-json.json");
@@ -783,7 +785,7 @@ describe("--live from the shell, where no guest connection is wired (slice 5b-2)
     },
   );
 
-  it("planRunProcess, the function scripts/myco-plan.ts calls: exit 3 with the 5b message", async () => {
+  it("planRunProcess with no seam passed (the entry script passes one): exit 3 with the no-seam message", async () => {
     const ws = workspace();
     let stderr = "";
     let stdout = "";
@@ -828,7 +830,7 @@ describe("--live from the shell, where no guest connection is wired (slice 5b-2)
   });
 
   // The refusal comes before any input file is read. Each input here does not exist, so reading
-  // it before the refusal would answer with that file's read error instead of the 5b message;
+  // it before the refusal would answer with that file's read error instead of the no-seam message;
   // the control shows the same arguments with a desktop handed in do reach the read. (A read
   // whose error is swallowed would not show here; none of the reads in cli.ts swallows one.)
   it.each([
@@ -855,7 +857,7 @@ describe("--live from the shell, where no guest connection is wired (slice 5b-2)
       /^myco plan run: RECORDING_INVALID: the recording file could not be read\n/,
     ],
   ])(
-    "with %s missing: exactly the 5b message, so that file was not read before the refusal",
+    "with %s missing: exactly the no-seam message, so that file was not read before the refusal",
     async (_name, source, readError) => {
       const ws = workspace();
       const missing = join(ws.work, "does-not-exist.json");
@@ -896,11 +898,13 @@ describe("--live from the shell, where no guest connection is wired (slice 5b-2)
     },
   );
 
-  // The real entry, spawned as `pnpm myco-plan` runs it (node with the repo's tsx loader), so a
-  // desktop wired in scripts/myco-plan.ts itself is seen. No network and no key: the child gets
-  // only PATH and a temp HOME, and the plan and the secrets file do not exist, so even a
-  // regressed entry fails on the plan read before it could open a model.
-  it("the spawned entry script scripts/myco-plan.ts: exit 3 with exactly the 5b message, nothing read, no trace", () => {
+  // The real entry, spawned as `pnpm myco-plan` runs it (node with the repo's tsx loader), so
+  // what scripts/myco-plan.ts itself wires is seen. Since slice 5b-2 it passes the real C1
+  // guest, so with no --guest-vm the answer is the guest-vm refusal, not the no-seam one. No
+  // network and no key: the child gets only PATH and a temp HOME, and the plan and the secrets
+  // file do not exist, so even a regressed entry fails on the plan read before it could open a
+  // model. (test/planner/c1-guest.test.ts spawns the entry further, with a VM folder.)
+  it("the spawned entry script scripts/myco-plan.ts with no --guest-vm: exit 3 with exactly the guest-vm refusal, nothing read, no trace", () => {
     const ws = workspace();
     const repo = join(import.meta.dirname, "..", "..");
     const traceFile = join(ws.out, "entry-trace.json");
@@ -946,7 +950,9 @@ describe("--live from the shell, where no guest connection is wired (slice 5b-2)
     );
     expect(child.error).toBeUndefined();
     expect(child.status).toBe(PLAN_RUN_EXIT.USAGE);
-    expect(child.stderr).toBe(`myco plan run: ${LIVE_DESKTOP_UNAVAILABLE}\n${PLAN_RUN_USAGE}`);
+    expect(child.stderr).toBe(
+      `myco plan run: --live on the C1 guest needs --guest-vm <dir>, the VM folder\n${PLAN_RUN_USAGE}`,
+    );
     expect(child.stdout).toBe("");
     expect(existsSync(traceFile)).toBe(false);
     expect(existsSync(missingSecrets)).toBe(false);

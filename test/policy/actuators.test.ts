@@ -351,12 +351,27 @@ describe("every actuator path is guarded: enumeration", () => {
     );
     expect(executeMembers(readFileSync(join(SRC, "planner", "live-agent.ts"), "utf8"))).toBe(0);
     // Handing an existing guest channel to the live seam would add no `execute` member, so it is
-    // pinned separately: no planner module and no myco-plan entry names one.
+    // pinned separately: no planner module and no myco-plan entry names one, except the real
+    // guest connection (#1224 slice 5b-2), which opens the C1 channel and returns it only as a
+    // `C1GuestConnection` for the guest seam, which `c1DesktopFactory` wraps in the policed
+    // desktop. It never names the unpoliced 5a test desktop seam or a PlanDesktop, and the entry
+    // passes it only as `guest` (test/planner/c1-guest.test.ts).
     const planEntries = [
       ...tsFiles(join(SRC, "planner")),
       join(ROOT, "scripts", "myco-plan.ts"),
     ].filter((f) => /\bconnect(?:C1|HcuGui|Gui)\b/.test(readFileSync(f, "utf8")));
-    expect(planEntries.map((f) => relative(ROOT, f))).toEqual([]);
+    expect(planEntries.map((f) => relative(ROOT, f))).toEqual(["src/planner/c1-guest.ts"]);
+    const guest = readFileSync(join(SRC, "planner", "c1-guest.ts"), "utf8");
+    expect(guest).toContain('import { connectC1 } from "../baseline/c1.ts";');
+    expect(guest.match(/\bconnectC1\(/g)).toHaveLength(1); // the one call
+    expect(guest).not.toMatch(/\bconnect(?:HcuGui|Gui)\b/);
+    expect(guest).toContain(
+      "async function connect(target: C1StepTarget): Promise<C1GuestConnection> {",
+    );
+    expect(guest).not.toMatch(/\bPlanDesktop\b|\bLiveDesktopFactory\b|\bdesktop\s*:/);
+    const entry = readFileSync(join(ROOT, "scripts", "myco-plan.ts"), "utf8");
+    expect(entry).toContain("{ guest: guest.connect }");
+    expect(entry).not.toMatch(/\bdesktop\s*:/);
     // The C1 desktop is not exported, and the one place it is built hands it to the wrapper.
     const c1 = readFileSync(join(SRC, "planner", "c1-desktop.ts"), "utf8");
     expect(c1).not.toMatch(/export\s+(?:async\s+)?(?:function|const|let)\s+c1Desktop\b/);

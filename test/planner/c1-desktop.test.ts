@@ -18,7 +18,15 @@
 
 import * as childProcess from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  readFileSync,
+  realpathSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import net from "node:net";
 import { dirname, join } from "node:path";
 import { afterAll, beforeEach, describe, expect, it, vi } from "vitest";
@@ -327,6 +335,8 @@ interface Workspace {
   readonly policyFile: string;
   readonly evidenceRoot: string;
   readonly out: string;
+  /** `--guest-vm`: a VM folder shaped as the operator's (slice 5b-2). Nothing in it runs. */
+  readonly vmDir: string;
 }
 
 function put(root: string, rel: string, content: string | Uint8Array): string {
@@ -353,7 +363,15 @@ function workspace(plan: unknown = PLAN, policy: unknown = POLICY): Workspace {
     ),
     evidenceRoot,
     out: tempDir("myco-plan-c1-out-"),
+    vmDir: fakeVm(work),
   };
+}
+
+/** A VM folder as `--guest-vm` wants it: `scripts/vssh` and `ssh_config`. Never run. */
+function fakeVm(work: string): string {
+  put(work, "vm/scripts/vssh", "#!/bin/sh\nexit 99\n");
+  put(work, "vm/ssh_config", "Host myco-win11\n");
+  return join(work, "vm");
 }
 
 const liveArgs = (ws: Workspace, cap = "1"): string[] => [
@@ -370,6 +388,8 @@ const liveArgs = (ws: Workspace, cap = "1"): string[] => [
   cap,
   "--policy-config",
   ws.policyFile,
+  "--guest-vm",
+  ws.vmDir,
 ];
 
 let traces = 0;
@@ -471,19 +491,27 @@ describe("a live run on the injected C1 guest, policed, through the real gate", 
         "plan-desktop.execute",
       ]);
     }
-    // The guest was opened on the fixed run folder, one working copy per step.
+    // The guest was opened on the fixed run folder, one working copy per step, with the host
+    // copy to stage and the checked VM folder (slice 5b-2).
+    const runDir = join(realpathSync(ws.evidenceRoot), RUN_ID);
     expect(guest.targets).toEqual([
       {
         runId: RUN_ID,
         stepId: "edit-qty",
         guestDir: "C:\\myco\\plan-runs\\c1-run\\",
         guestStateFile: "C:\\myco\\plan-runs\\c1-run\\sheets\\qty.csv",
+        stateFile: QTY_FILE,
+        hostStateFile: join(runDir, "sheets", "qty.csv"),
+        guestVm: ws.vmDir,
       },
       {
         runId: RUN_ID,
         stepId: "edit-steps",
         guestDir: "C:\\myco\\plan-runs\\c1-run\\",
         guestStateFile: "C:\\myco\\plan-runs\\c1-run\\sheets\\steps.csv",
+        stateFile: STEPS_FILE,
+        hostStateFile: join(runDir, "sheets", "steps.csv"),
+        guestVm: ws.vmDir,
       },
     ]);
     // A step with no sealed fixture judged Save against a stand-in no action can name.
@@ -713,7 +741,16 @@ const planWithNames = (stateFile: string, fixtureFile = FIXTURE_FILE) => ({
 });
 
 /** Win32 rewrites or reads each of these as a device; `fixture.csv.` is the sealed `fixture.csv`. */
-const WIN32_REWRITTEN = ["fixture.csv.", "data./fixture.csv", "fixture.csv ", "NUL", "COM1.csv"];
+// `COM¹` and `CONOUT$` are #1281 round 2 note 3 (slice 5b-2): Windows reads both as devices.
+const WIN32_REWRITTEN = [
+  "fixture.csv.",
+  "data./fixture.csv",
+  "fixture.csv ",
+  "NUL",
+  "COM1.csv",
+  "COM¹",
+  "CONOUT$",
+];
 
 /** Expect a pre-approval USAGE refusal: nothing read, registered or opened, no trace. */
 function expectRefusedBeforeApproval(
@@ -810,6 +847,7 @@ describe("a name the Windows guest would rewrite, or read as a device, is refuse
         runId: RUN_ID,
         policyConfig: ws.policyFile,
         policySha256: sha256(readFileSync(ws.policyFile)),
+        guestVm: ws.vmDir,
         connect: guest.connect,
       });
       expect(() => factory.desktop({ id: QTY_STEP.id, instruction: QTY_STEP.instruction })).toThrow(
@@ -838,6 +876,32 @@ describe("a step whose state file is another step's sealed fixture is refused be
       const plan = {
         schema: PLAN_SCHEMA,
         steps: [QTY_STEP, { ...STEPS_STEP, doneCheck: { ...STEPS_STEP.doneCheck, stateFile } }],
+      };
+      const ws = workspace(plan);
+      const guest = fakeGuest();
+      const model = canned([...EDIT, ...EDIT]);
+      const r = await live(ws, model, guest);
+      expectRefusedBeforeApproval(
+        r,
+        ws,
+        guest,
+        model,
+        'step "edit-steps": its state file is the sealed fixture of step "edit-qty"',
+      );
+      expect(onDisk(ws, FIXTURE_FILE)).toEqual(QTY_PRISTINE);
+    },
+  );
+
+  // #1281 round 2 note 3 (slice 5b-2): the borrowing step listed BEFORE the fixture's owner.
+  it.each([FIXTURE_FILE, "FIXTURE.CSV", "Fixture.Csv"])(
+    "the other plan order: step 1's state file %j is step 2's sealed fixture: USAGE (3), the guest never opened",
+    async (stateFile) => {
+      const plan = {
+        schema: PLAN_SCHEMA,
+        steps: [
+          { ...STEPS_STEP, dependsOn: [], doneCheck: { ...STEPS_STEP.doneCheck, stateFile } },
+          QTY_STEP,
+        ],
       };
       const ws = workspace(plan);
       const guest = fakeGuest();
@@ -907,6 +971,29 @@ describe("the desktop's own checks fail closed (N2)", () => {
     make(join(runDir, C1_NO_ORIGINAL));
     expect(() => planStepScope(runDir, task)).toThrow(RealAgentRefused);
     expect(() => planStepScope(runDir, task)).toThrow("not an empty regular file");
+  });
+
+  // #1281 round 2 note 3 (slice 5b-2): a stand-in of size 0 that is not a regular file, so only
+  // the `isFile()` half of the check refuses it. It is a FIFO, made with `mkfifo` at the real
+  // stand-in path: a Unix socket there broke on macOS, whose long $TMPDIR pushed the path past
+  // the 104-byte sun_path limit (#1286 round 2, B3). A FIFO has no path-length limit, and the
+  // code under test never opens it (`wx` gives EEXIST, then `lstat`), so nothing blocks.
+  // `mkfifo` is the test's own fixture set-up, so it runs through the real `execFileSync`, not
+  // the spies that `afterAll` reads to prove the code under test started no process.
+  it("a stand-in that already exists as a zero-size non-regular file (a FIFO) fails closed", async () => {
+    const task = msTask();
+    if (task === undefined) throw new Error("no calc task");
+    const runDir = tempDir("myco-plan-c1-standin-");
+    const path = join(runDir, C1_NO_ORIGINAL);
+    const real = await vi.importActual<typeof import("node:child_process")>("node:child_process");
+    real.execFileSync("mkfifo", [path], { stdio: "pipe" });
+    const stat = lstatSync(path);
+    expect(stat.size).toBe(0);
+    expect(stat.isFIFO()).toBe(true);
+    expect(stat.isFile()).toBe(false);
+    expect(() => planStepScope(runDir, task)).toThrow(RealAgentRefused);
+    expect(() => planStepScope(runDir, task)).toThrow("not an empty regular file");
+    expect(lstatSync(path).isFIFO()).toBe(true);
   });
 });
 
@@ -1177,16 +1264,17 @@ describe("--policy-config is required with --live and fails closed (USAGE, 3)", 
 });
 
 // ---------------------------------------------------------------------------
-// From the shell: no guest connection until 5b-2
+// planRunMain with no seam at all (the shell passes the real guest since 5b-2:
+// test/planner/c1-guest.test.ts)
 // ---------------------------------------------------------------------------
 
-describe("--live from the shell, where no guest connection is wired (slice 5b-2)", () => {
-  it("with every live flag and a valid policy config: USAGE (3) with the 5b-2 message, nothing read or run", async () => {
+describe("--live with no desktop and no guest connection handed in", () => {
+  it("with every live flag and a valid policy config: USAGE (3) with the no-seam message, nothing read or run", async () => {
     const ws = workspace();
     const r = await run(ws, liveArgs(ws), undefined);
     expect(r.code).toBe(PLAN_RUN_EXIT.USAGE);
     expect(r.err).toContain(LIVE_DESKTOP_UNAVAILABLE);
-    expect(LIVE_DESKTOP_UNAVAILABLE).toContain("until slice 5b-2");
+    expect(LIVE_DESKTOP_UNAVAILABLE).not.toContain("5b-2");
     expect(r.trace).toBeNull();
     expect(r.seen.registered).toEqual([]);
     expect(readKey).not.toHaveBeenCalled();
