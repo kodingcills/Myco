@@ -730,7 +730,7 @@ describe("--live from the shell, where no desktop is wired (slice 5b)", () => {
       /RECORDING_INVALID|recording/,
     ],
   ])(
-    "with %s that is not JSON: the 5b message, so neither that file nor the plan nor the key was read",
+    "with %s that is not JSON: the 5b message, so neither that file nor the key was read",
     async (_name, source, readError) => {
       const ws = workspace();
       const bad = join(ws.work, "not-json.json");
