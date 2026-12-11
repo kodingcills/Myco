@@ -106,5 +106,7 @@ export const ACTUATOR_IDS = [
   "cross-app.calc-set",
   "cross-app.writer-append",
   "action-router.policy",
+  /** #1224 slice 5b-1: `PlanDesktop.execute`, the live C1 desktop of `myco plan run --live`. */
+  "plan-desktop.execute",
 ] as const;
 export type ActuatorId = (typeof ACTUATOR_IDS)[number];

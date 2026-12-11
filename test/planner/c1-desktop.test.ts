@@ -1,0 +1,1209 @@
+/**
+ * Track V slice 5b-1 (#1224): the policed live C1 `PlanDesktop` over an injected guest
+ * connection.
+ *
+ * `myco plan run --agent real --live --policy-config <file>` with the guest seam filled acts on
+ * the C1 Windows guest, for Calc done-checks only. Here the guest is a fake: a channel that
+ * answers screenshots and execute outcomes, and a file reader over an in-memory guest folder.
+ * The model is 5a's live client (the shipped `liveModelClient`) over a canned stand-in for the
+ * Messages API. Every run goes through operator approval, one policy guard per step, and the
+ * REAL gate over a temp evidence root.
+ *
+ * No live call, no network, no child process: the global `fetch` is stubbed to throw, every
+ * process-spawning function of `node:child_process` is a spy, and the socket connect is a spy.
+ * None of them may be called (checked after all tests). Assertions are about exit codes,
+ * outcomes, the run trace, what the guest was asked to do and read, and what landed on disk or
+ * was refused.
+ */
+
+import * as childProcess from "node:child_process";
+import { createHash } from "node:crypto";
+import { existsSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
+import net from "node:net";
+import { dirname, join } from "node:path";
+import { afterAll, beforeEach, describe, expect, it, vi } from "vitest";
+import type { CuaOutcome, Screenshot } from "../../src/baseline/c1.ts";
+import type { Action } from "../../src/baseline/index.ts";
+import { MAX_CALL_MICROS } from "../../src/baseline/planner.ts";
+import { readSecretFromFile } from "../../src/baseline/secret-file.ts";
+import { documentCsv } from "../../src/gate/calc-document.ts";
+import { buildRegistry } from "../../src/gate/gate.ts";
+import { MS_SPEC } from "../../src/gate/multistep-demo.ts";
+import {
+  C1_NO_ORIGINAL,
+  C1_READ_MAX_BYTES,
+  type C1GuestConnection,
+  type C1StepTarget,
+  c1DesktopFactory,
+  c1GuestPath,
+  c1GuestRunDir,
+  c1PlanRefusal,
+  c1WatchList,
+  planStepScope,
+} from "../../src/planner/c1-desktop.ts";
+import {
+  LIVE_DESKTOP_UNAVAILABLE,
+  PLAN_RUN_EXIT,
+  type PlanRunHooks,
+  type PlanRunLive,
+  planRunMain,
+} from "../../src/planner/cli.ts";
+import { liveModelClient } from "../../src/planner/live-agent.ts";
+import { PLAN_SCHEMA, plannerFamilies } from "../../src/planner/plan.ts";
+import { type ComputerUseModel, RealAgentRefused } from "../../src/planner/real-agent.ts";
+import { tempDir } from "../helpers/tmp.ts";
+
+vi.mock("../../src/baseline/secret-file.ts", async (importOriginal) => {
+  const real = await importOriginal<typeof import("../../src/baseline/secret-file.ts")>();
+  return { ...real, readSecretFromFile: vi.fn(real.readSecretFromFile) };
+});
+
+// Every way to start a process is a spy that still works, so a call is seen, never hidden.
+vi.mock("node:child_process", async (importOriginal) => {
+  const real = await importOriginal<typeof import("node:child_process")>();
+  return {
+    ...real,
+    spawn: vi.fn(real.spawn),
+    spawnSync: vi.fn(real.spawnSync),
+    exec: vi.fn(real.exec),
+    execSync: vi.fn(real.execSync),
+    execFile: vi.fn(real.execFile),
+    execFileSync: vi.fn(real.execFileSync),
+    fork: vi.fn(real.fork),
+  };
+});
+
+const SPAWNERS: readonly ((...args: never[]) => unknown)[] = [
+  childProcess.spawn,
+  childProcess.spawnSync,
+  childProcess.exec,
+  childProcess.execSync,
+  childProcess.execFile,
+  childProcess.execFileSync,
+  childProcess.fork,
+];
+
+// ---------------------------------------------------------------------------
+// No live call, no socket, no child process
+// ---------------------------------------------------------------------------
+
+const network = vi.fn(() => {
+  throw new Error("network access in a C1 desktop test");
+});
+vi.stubGlobal("fetch", network);
+for (const name of ["ANTHROPIC_API_KEY", "MYCO_ANTHROPIC_KEY_FILE"]) delete process.env[name];
+const socketConnect = vi.spyOn(net.Socket.prototype, "connect");
+
+const SEAL_STORE = tempDir("myco-plan-c1-seals-");
+process.env.MYCO_PLANNER_SEAL_STORE = SEAL_STORE;
+
+afterAll(() => {
+  expect(network).not.toHaveBeenCalled();
+  expect(socketConnect).not.toHaveBeenCalled();
+  // No process was started at all, so no `ssh` and no `vssh` (the real C1 transport) either.
+  const spawned = SPAWNERS.flatMap((fn) => vi.mocked(fn).mock.calls);
+  expect(spawned).toEqual([]);
+  expect(JSON.stringify(spawned)).not.toMatch(/\bv?ssh\b/);
+  vi.unstubAllGlobals();
+  socketConnect.mockRestore();
+});
+
+const readKey = vi.mocked(readSecretFromFile);
+beforeEach(() => {
+  readKey.mockClear();
+});
+
+const KIND = "computer-use";
+const MODEL = "claude-sonnet-5-5";
+const DUMMY = "dummy-value-for-tests-only";
+const CALL_MICROS = 1500 * 2 + 100 * 10;
+const RUN_ID = "c1-run";
+
+const sha256 = (bytes: string | Uint8Array) => createHash("sha256").update(bytes).digest("hex");
+const utf8 = (text: string) => new TextEncoder().encode(text);
+
+// ---------------------------------------------------------------------------
+// The plan: two Calc steps, the second after the first
+// ---------------------------------------------------------------------------
+
+const QTY_SEED = "probe-seed";
+const QTY_EDIT = { rowKey: "EMP-0003", column: "qty", newValue: "4242" };
+const QTY_FILE = "sheets/qty.csv";
+const STEPS_FILE = "sheets/steps.csv";
+const FIXTURE_FILE = "fixture.csv";
+
+const QTY_PRISTINE = utf8(documentCsv(QTY_SEED, []));
+const QTY_DONE = utf8(documentCsv(QTY_SEED, [QTY_EDIT]));
+const STEPS_PRISTINE = utf8(documentCsv(MS_SPEC.fixtureSeed, []));
+const STEPS_DONE = utf8(documentCsv(MS_SPEC.fixtureSeed, MS_SPEC.steps));
+
+const QTY_STEP = {
+  id: "edit-qty",
+  instruction: "Set the qty of EMP-0003 to 4242 and save the sheet in place.",
+  dependsOn: [] as string[],
+  doneCheck: {
+    family: "calc-record-edit",
+    stateFile: QTY_FILE,
+    spec: {
+      fixtureSeed: QTY_SEED,
+      ...QTY_EDIT,
+      fixtureFile: FIXTURE_FILE,
+      fixtureSha256: sha256(QTY_PRISTINE),
+    },
+  },
+};
+
+const STEPS_STEP = {
+  id: "edit-steps",
+  instruction: "Make the three staff edits and save the sheet in place.",
+  dependsOn: ["edit-qty"],
+  doneCheck: { family: "calc-multi-step", stateFile: STEPS_FILE, spec: MS_SPEC },
+};
+
+const PLAN = { schema: PLAN_SCHEMA, steps: [QTY_STEP, STEPS_STEP] };
+
+/** A plan whose one step's working copy is its own sealed fixture. */
+const SEALED_PLAN = {
+  schema: PLAN_SCHEMA,
+  steps: [{ ...QTY_STEP, doneCheck: { ...QTY_STEP.doneCheck, stateFile: FIXTURE_FILE } }],
+};
+
+const STATE: Record<string, { pristine: Uint8Array; done: Uint8Array }> = {
+  [QTY_FILE]: { pristine: QTY_PRISTINE, done: QTY_DONE },
+  [STEPS_FILE]: { pristine: STEPS_PRISTINE, done: STEPS_DONE },
+  [FIXTURE_FILE]: { pristine: QTY_PRISTINE, done: QTY_DONE },
+};
+
+// ---------------------------------------------------------------------------
+// The canned model (5a's shipped client over a stand-in Messages API)
+// ---------------------------------------------------------------------------
+
+const reply = {
+  click: (x = 480, y = 120) => JSON.stringify({ tool: "click", arguments: { x, y } }),
+  key: (key: string) => JSON.stringify({ tool: "press_key", arguments: { x: 480, y: 120, key } }),
+  type: (text: string) =>
+    JSON.stringify({ tool: "type_text", arguments: { x: 480, y: 120, text } }),
+  done: JSON.stringify({ claim: "done" }),
+};
+
+/** One Calc step done right: click the cell, type the value, save, claim done. */
+const EDIT = [reply.click(), reply.type("4242"), reply.key("ctrl+s"), reply.done];
+
+interface Canned {
+  readonly client: (key: string) => ComputerUseModel;
+  readonly factoryKeys: string[];
+  messages: number;
+  readonly urls: string[];
+}
+
+function canned(replies: readonly string[]): Canned {
+  let next = 0;
+  const state: Canned = {
+    client: (key) => {
+      state.factoryKeys.push(key);
+      return liveModelClient(key, request);
+    },
+    factoryKeys: [],
+    messages: 0,
+    urls: [],
+  };
+  const request = (async (url: string | URL | Request) => {
+    const target = String(url);
+    state.urls.push(target);
+    if (target.endsWith("/count_tokens")) return Response.json({ input_tokens: 1500 });
+    state.messages += 1;
+    const text = replies[next] ?? JSON.stringify({ claim: "failure" });
+    next += 1;
+    return Response.json({
+      content: [{ type: "text", text }],
+      usage: { input_tokens: 1500, output_tokens: 100 },
+      stop_reason: "end_turn",
+    });
+  }) as typeof fetch;
+  return state;
+}
+
+// ---------------------------------------------------------------------------
+// The fake guest: a channel and a file reader over an in-memory guest folder
+// ---------------------------------------------------------------------------
+
+const SHOT: Screenshot = { mimeType: "image/png", data: "iVBORw0KGgo=" };
+
+const isSave = (action: Action) =>
+  action.tool === "press_key" && (action.arguments as { key?: unknown }).key === "ctrl+s";
+const isType = (action: Action) => action.tool === "type_text";
+
+interface GuestOptions {
+  /** What a save leaves in the working copy. Default: the step's edit done right, once typed. */
+  readonly saved?: (target: C1StepTarget, typed: boolean) => Uint8Array;
+  /** Overrides the reader. Default: the in-memory folder; a missing file throws. */
+  readonly read?: (path: string, files: Map<string, Uint8Array>) => Promise<unknown>;
+  readonly outcome?: (action: Action) => CuaOutcome;
+  /** The connector refuses (the guest could not be reached). */
+  readonly unreachable?: boolean;
+}
+
+interface FakeGuest {
+  readonly connect: NonNullable<PlanRunLive["guest"]>;
+  readonly files: Map<string, Uint8Array>;
+  readonly targets: C1StepTarget[];
+  readonly actions: { stepId: string; action: Action }[];
+  readonly reads: string[];
+}
+
+const defaultSaved = (target: C1StepTarget, typed: boolean): Uint8Array => {
+  const rel = Object.keys(STATE).find(
+    (file) => target.guestStateFile === c1GuestPath(RUN_ID, file),
+  );
+  const state = STATE[rel ?? ""];
+  if (state === undefined) throw new Error("the fake guest has no such working copy");
+  return typed ? state.done : state.pristine;
+};
+
+function fakeGuest(options: GuestOptions = {}): FakeGuest {
+  const files = new Map<string, Uint8Array>();
+  // As 5b-2's staging leaves the guest folder: each working copy as the task set-up made it.
+  for (const [rel, { pristine }] of Object.entries(STATE))
+    files.set(c1GuestPath(RUN_ID, rel), pristine);
+  const guest: FakeGuest = {
+    files,
+    targets: [],
+    actions: [],
+    reads: [],
+    connect: (target) => {
+      guest.targets.push(target);
+      if (options.unreachable) throw new Error("guest unreachable");
+      let typed = false;
+      const connection: C1GuestConnection = {
+        channel: {
+          async screenshot() {
+            return SHOT;
+          },
+          async execute(action) {
+            guest.actions.push({ stepId: target.stepId, action });
+            if (isType(action)) typed = true;
+            if (isSave(action))
+              files.set(target.guestStateFile, (options.saved ?? defaultSaved)(target, typed));
+            return {
+              outcome: options.outcome?.(action) ?? "delivered",
+              deliveryMode: "background",
+              escalated: false,
+            };
+          },
+        },
+        files: {
+          async readFile(path) {
+            guest.reads.push(path);
+            if (options.read) return options.read(path, files) as Promise<Uint8Array>;
+            const bytes = files.get(path);
+            if (bytes === undefined) throw new Error("no such guest file");
+            return Buffer.from(bytes);
+          },
+        },
+      };
+      return connection;
+    },
+  };
+  return guest;
+}
+
+// ---------------------------------------------------------------------------
+// The workspace and the command
+// ---------------------------------------------------------------------------
+
+const POLICY = {
+  schema: "myco.policy-config/1",
+  policies: [
+    { id: "keep-original", kind: "no-overwrite-original", effect: "deny" },
+    { id: "run-dir-only", kind: "write-scope", effect: "deny" },
+    { id: "at-most-5", kind: "destructive-limit", effect: "deny", max: 5 },
+  ],
+};
+
+interface Workspace {
+  readonly work: string;
+  readonly planFile: string;
+  readonly secretsFile: string;
+  readonly policyFile: string;
+  readonly evidenceRoot: string;
+  readonly out: string;
+}
+
+function put(root: string, rel: string, content: string | Uint8Array): string {
+  const path = join(root, rel);
+  mkdirSync(dirname(path), { recursive: true });
+  writeFileSync(path, content);
+  return path;
+}
+
+function workspace(plan: unknown = PLAN, policy: unknown = POLICY): Workspace {
+  const work = tempDir("myco-plan-c1-");
+  const evidenceRoot = tempDir("myco-plan-c1-evidence-");
+  // The run directory as the task set-up leaves it: each working copy pristine, the sealed fixture.
+  for (const [rel, { pristine }] of Object.entries(STATE))
+    put(evidenceRoot, join(RUN_ID, rel), pristine);
+  return {
+    work,
+    planFile: put(work, "plan.json", JSON.stringify(plan)),
+    secretsFile: put(work, "secrets/anthropic.env", `ANTHROPIC_API_KEY=${DUMMY}\n`),
+    policyFile: put(
+      work,
+      "host/policy.json",
+      typeof policy === "string" ? policy : JSON.stringify(policy),
+    ),
+    evidenceRoot,
+    out: tempDir("myco-plan-c1-out-"),
+  };
+}
+
+const liveArgs = (ws: Workspace, cap = "1"): string[] => [
+  "--agent",
+  "real",
+  "--agent-kind",
+  KIND,
+  "--model",
+  MODEL,
+  "--live",
+  "--secrets-file",
+  ws.secretsFile,
+  "--spend-cap-usd",
+  cap,
+  "--policy-config",
+  ws.policyFile,
+];
+
+let traces = 0;
+
+async function run(
+  ws: Workspace,
+  agentArgs: readonly string[],
+  live: PlanRunLive | undefined,
+  extraHooks: PlanRunHooks = {},
+) {
+  const seen = { agent: [] as string[], gate: [] as string[], registered: [] as string[] };
+  const hooks: PlanRunHooks = {
+    onAgentStep: (id) => seen.agent.push(id),
+    onGateCheck: (id) => seen.gate.push(id),
+    onRegister: (ids) => {
+      seen.registered.push(...ids);
+      extraHooks.onRegister?.(ids);
+    },
+  };
+  traces += 1;
+  const traceFile = join(ws.out, `trace-${traces}.json`);
+  let out = "";
+  let err = "";
+  const argv = [
+    "run",
+    "--plan",
+    ws.planFile,
+    "--evidence-root",
+    ws.evidenceRoot,
+    "--run",
+    RUN_ID,
+    ...agentArgs,
+    "--approve-all",
+    "--trace",
+    traceFile,
+    "--first-run",
+  ];
+  const code = await planRunMain(
+    argv,
+    { out: (t) => (out += t), err: (t) => (err += t) },
+    hooks,
+    live,
+  );
+  return { code, trace: out === "" ? null : JSON.parse(out), err, seen, traceFile };
+}
+
+/** A live run of `ws` on the fake C1 guest with the canned model. */
+async function live(
+  ws: Workspace,
+  model: Canned,
+  guest: FakeGuest = fakeGuest(),
+  cap = "1",
+  hooks: PlanRunHooks = {},
+) {
+  return run(ws, liveArgs(ws, cap), { guest: guest.connect, client: model.client }, hooks);
+}
+
+const onDisk = (ws: Workspace, rel: string) =>
+  new Uint8Array(readFileSync(join(ws.evidenceRoot, RUN_ID, rel)));
+
+const policyCodes = (trace: { agent: { policy: { entries: { code: string }[] }[] } }) =>
+  trace.agent.policy.map((record) => record.entries.map((entry) => entry.code));
+
+// ---------------------------------------------------------------------------
+// Acceptance: a live run on the C1 guest, through the real gate
+// ---------------------------------------------------------------------------
+
+describe("a live run on the injected C1 guest, policed, through the real gate", () => {
+  it("a correct Calc edit saved with Ctrl+S: ALL_VERIFIED, the dependent runs, and every action was judged", async () => {
+    const ws = workspace();
+    const guest = fakeGuest();
+    const model = canned([...EDIT, ...EDIT]);
+    const { code, trace, seen } = await live(ws, model, guest);
+    expect(code).toBe(PLAN_RUN_EXIT.ALL_VERIFIED);
+    expect(trace.outcome).toEqual({ kind: "ALL_VERIFIED" });
+    expect(trace.verified).toEqual(["edit-qty", "edit-steps"]);
+    expect(seen.gate).toEqual(["edit-qty", "edit-steps"]);
+    // What the guest saved landed under the run, byte for byte; the sealed fixture is untouched.
+    expect(onDisk(ws, QTY_FILE)).toEqual(QTY_DONE);
+    expect(onDisk(ws, STEPS_FILE)).toEqual(STEPS_DONE);
+    expect(onDisk(ws, FIXTURE_FILE)).toEqual(QTY_PRISTINE);
+    // One guard per step, bound to the run and the step, with the config's digest.
+    const configSha256 = sha256(readFileSync(ws.policyFile));
+    expect(trace.agent).toMatchObject({ adapter: "real", kind: KIND, model: MODEL, mode: "live" });
+    expect(trace.agent.spend).toEqual({ capMicros: 1_000_000, spentMicros: 8 * CALL_MICROS });
+    expect(
+      trace.agent.policy.map((r: { runId: string; taskId: string }) => [r.runId, r.taskId]),
+    ).toEqual([
+      [RUN_ID, "edit-qty"],
+      [RUN_ID, "edit-steps"],
+    ]);
+    for (const record of trace.agent.policy) {
+      expect(record.schema).toBe("myco.policy.log/1");
+      expect(record.configSha256).toBe(configSha256);
+      expect(record.decisions).toEqual({ allow: 3, deny: 0, requireApproval: 0 });
+      expect(record.entries.map((e: { actuator: string }) => e.actuator)).toEqual([
+        "plan-desktop.execute",
+        "plan-desktop.execute",
+        "plan-desktop.execute",
+      ]);
+    }
+    // The guest was opened on the fixed run folder, one working copy per step.
+    expect(guest.targets).toEqual([
+      {
+        runId: RUN_ID,
+        stepId: "edit-qty",
+        guestDir: "C:\\myco\\plan-runs\\c1-run\\",
+        guestStateFile: "C:\\myco\\plan-runs\\c1-run\\sheets\\qty.csv",
+      },
+      {
+        runId: RUN_ID,
+        stepId: "edit-steps",
+        guestDir: "C:\\myco\\plan-runs\\c1-run\\",
+        guestStateFile: "C:\\myco\\plan-runs\\c1-run\\sheets\\steps.csv",
+      },
+    ]);
+    // A step with no sealed fixture judged Save against a stand-in no action can name.
+    expect(onDisk(ws, C1_NO_ORIGINAL)).toEqual(new Uint8Array());
+    expect(model.factoryKeys).toEqual([DUMMY]);
+  });
+
+  it("the watch list is the approved step's state file, never anything a reply names: each action reads back exactly that file", async () => {
+    const ws = workspace();
+    const guest = fakeGuest();
+    const forgedPath = c1GuestPath(RUN_ID, FIXTURE_FILE);
+    const model = canned([
+      reply.click(),
+      reply.type(forgedPath),
+      reply.type("4242"),
+      reply.key("ctrl+s"),
+      reply.done,
+      ...EDIT,
+    ]);
+    const { code } = await live(ws, model, guest);
+    expect(code).toBe(PLAN_RUN_EXIT.ALL_VERIFIED);
+    const qty = c1GuestPath(RUN_ID, QTY_FILE);
+    const steps = c1GuestPath(RUN_ID, STEPS_FILE);
+    expect(guest.reads).toEqual([qty, qty, qty, qty, steps, steps, steps]);
+    expect(onDisk(ws, FIXTURE_FILE)).toEqual(QTY_PRISTINE);
+  });
+
+  it("a done claim without the edit: STEP_REFUTED, and the dependent never runs", async () => {
+    const ws = workspace();
+    const guest = fakeGuest();
+    const { code, trace, seen } = await live(
+      ws,
+      canned([reply.click(), reply.done, ...EDIT]),
+      guest,
+    );
+    expect(code).toBe(PLAN_RUN_EXIT.STEP_REFUTED);
+    expect(trace.outcome).toEqual({ kind: "STEP_REFUTED", stepId: "edit-qty" });
+    expect(trace.rounds[0]).toMatchObject({ claim: "done", verdict: "refuted", unlocked: false });
+    expect(seen.agent).toEqual(["edit-qty"]);
+    expect(guest.targets.map((t) => t.stepId)).toEqual(["edit-qty"]);
+    expect(onDisk(ws, QTY_FILE)).toEqual(QTY_PRISTINE);
+    expect(onDisk(ws, STEPS_FILE)).toEqual(STEPS_PRISTINE);
+  });
+
+  it("a Save whose working copy is the step's sealed fixture is refused by the policy before the guest acts: AGENT_FAILED, nothing lands", async () => {
+    const ws = workspace(SEALED_PLAN);
+    const guest = fakeGuest();
+    const { code, trace, seen } = await live(ws, canned([reply.key("ctrl+s"), reply.done]), guest);
+    expect(code).toBe(PLAN_RUN_EXIT.AGENT_FAILED);
+    expect(trace.outcome).toEqual({ kind: "AGENT_FAILED", stepId: "edit-qty" });
+    expect(guest.actions).toEqual([]);
+    expect(guest.reads).toEqual([]);
+    expect(seen.gate).toEqual([]);
+    expect(policyCodes(trace)).toEqual([["POLICY_OVERWRITE_ORIGINAL"]]);
+    expect(onDisk(ws, FIXTURE_FILE)).toEqual(QTY_PRISTINE);
+  });
+
+  it("the sealed fixture as the working copy, with no no-overwrite-original rule: the read-back write is refused at landing, nothing lands", async () => {
+    const policy = {
+      ...POLICY,
+      policies: POLICY.policies.filter((p) => p.kind !== "no-overwrite-original"),
+    };
+    const ws = workspace(SEALED_PLAN, policy);
+    const guest = fakeGuest({ saved: () => QTY_DONE });
+    const { code, trace, seen } = await live(ws, canned([reply.key("ctrl+s"), reply.done]), guest);
+    expect(code).toBe(PLAN_RUN_EXIT.AGENT_FAILED);
+    expect(trace.outcome).toEqual({ kind: "AGENT_FAILED", stepId: "edit-qty" });
+    expect(guest.actions).toHaveLength(1);
+    expect(seen.gate).toEqual([]);
+    expect(onDisk(ws, FIXTURE_FILE)).toEqual(QTY_PRISTINE);
+  });
+
+  it.each([
+    ["an unknown chord (Save As)", "ctrl+shift+s", "POLICY_ACTION_UNRECOGNISED"],
+    ["a menu accelerator", "alt+f", "POLICY_ACTION_UNRECOGNISED"],
+    ["a close chord", "ctrl+w", "POLICY_ACTION_UNRECOGNISED"],
+  ])(
+    "a policy-refused action (%s) ends the step before the guest acts: AGENT_FAILED, nothing of it lands",
+    async (_name, chord, code) => {
+      const ws = workspace();
+      const guest = fakeGuest({ saved: () => QTY_DONE });
+      const model = canned([reply.click(), reply.key(chord), ...EDIT, ...EDIT]);
+      const r = await live(ws, model, guest);
+      expect(r.code).toBe(PLAN_RUN_EXIT.AGENT_FAILED);
+      expect(r.trace.outcome).toEqual({ kind: "AGENT_FAILED", stepId: "edit-qty" });
+      expect(guest.actions.map((a) => a.action.tool)).toEqual(["click"]);
+      expect(model.messages).toBe(2);
+      expect(r.seen.gate).toEqual([]);
+      expect(policyCodes(r.trace)).toEqual([["POLICY_ALLOWED", code]]);
+      expect(onDisk(ws, QTY_FILE)).toEqual(QTY_PRISTINE);
+    },
+  );
+
+  it("an irreversible-action rule holds every click (nothing under it was read): AGENT_FAILED, the guest never acts", async () => {
+    const ws = workspace(PLAN, {
+      ...POLICY,
+      policies: [...POLICY.policies, { id: "hold", kind: "irreversible-action", effect: "deny" }],
+    });
+    const guest = fakeGuest();
+    const r = await live(ws, canned([...EDIT, ...EDIT]), guest);
+    expect(r.code).toBe(PLAN_RUN_EXIT.AGENT_FAILED);
+    expect(guest.actions).toEqual([]);
+    expect(policyCodes(r.trace)).toEqual([["POLICY_IRREVERSIBLE_ACTION"]]);
+  });
+
+  it("a no-credential-input rule holds every typed text (nothing reads what has focus): the click runs, the typing does not", async () => {
+    const ws = workspace(PLAN, {
+      ...POLICY,
+      policies: [
+        ...POLICY.policies,
+        { id: "no-creds", kind: "no-credential-input", effect: "deny" },
+      ],
+    });
+    const guest = fakeGuest();
+    const r = await live(ws, canned([...EDIT, ...EDIT]), guest);
+    expect(r.code).toBe(PLAN_RUN_EXIT.AGENT_FAILED);
+    expect(guest.actions.map((a) => a.action.tool)).toEqual(["click"]);
+    expect(policyCodes(r.trace)).toEqual([["POLICY_ALLOWED", "POLICY_CREDENTIAL_INPUT"]]);
+  });
+
+  it("a destructive-limit rule counts each Save as one overwrite of the working copy", async () => {
+    const ws = workspace(PLAN, {
+      ...POLICY,
+      policies: [
+        ...POLICY.policies,
+        { id: "one-save", kind: "destructive-limit", effect: "deny", max: 1 },
+      ],
+    });
+    const guest = fakeGuest();
+    const twice = [
+      reply.click(),
+      reply.type("4242"),
+      reply.key("ctrl+s"),
+      reply.key("ctrl+s"),
+      reply.done,
+    ];
+    const r = await live(ws, canned([...twice, ...EDIT]), guest);
+    expect(r.code).toBe(PLAN_RUN_EXIT.AGENT_FAILED);
+    expect(guest.actions.filter((a) => isSave(a.action))).toHaveLength(1);
+    expect(policyCodes(r.trace)).toEqual([
+      ["POLICY_ALLOWED", "POLICY_ALLOWED", "POLICY_ALLOWED", "POLICY_DESTRUCTIVE_LIMIT"],
+    ]);
+    // The first save's read-back landed; the refused second save added nothing.
+    expect(onDisk(ws, QTY_FILE)).toEqual(QTY_DONE);
+  });
+
+  it("a require-approval rule cannot reach a human in a plan run: the action is refused, never forwarded", async () => {
+    const ws = workspace(PLAN, {
+      ...POLICY,
+      policies: [{ id: "ask", kind: "irreversible-action", effect: "require-approval" }],
+    });
+    const guest = fakeGuest();
+    const r = await live(ws, canned([...EDIT, ...EDIT]), guest);
+    expect(r.code).toBe(PLAN_RUN_EXIT.AGENT_FAILED);
+    expect(guest.actions).toEqual([]);
+  });
+
+  it("a desktop outcome that ends a trial (routing refused) ends the step with nothing read or landed", async () => {
+    const ws = workspace();
+    const guest = fakeGuest({ outcome: (a) => (isSave(a) ? "routing-refused" : "delivered") });
+    const r = await live(ws, canned([...EDIT, ...EDIT]), guest);
+    expect(r.code).toBe(PLAN_RUN_EXIT.AGENT_FAILED);
+    expect(guest.reads).toHaveLength(2);
+    expect(onDisk(ws, QTY_FILE)).toEqual(QTY_PRISTINE);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Guest scope: Calc done-checks only
+// ---------------------------------------------------------------------------
+
+describe("the C1 guest runs Calc done-checks only", () => {
+  const todoStep = {
+    id: "log-done",
+    instruction: "Add the item 'sheet updated' to the todo store.",
+    dependsOn: ["edit-qty"],
+    doneCheck: {
+      family: "todo-items",
+      stateFile: "store.json",
+      spec: { items: ["sheet updated"] },
+    },
+  };
+
+  it.each([
+    ["a todo-items step after a Calc step", { schema: PLAN_SCHEMA, steps: [QTY_STEP, todoStep] }],
+    [
+      "a plan of one todo-items step",
+      { schema: PLAN_SCHEMA, steps: [{ ...todoStep, dependsOn: [] }] },
+    ],
+  ])(
+    "%s: USAGE (3) with a clear message, before approval: no key, no guest, nothing registered, no trace",
+    async (_name, plan) => {
+      const ws = workspace(plan);
+      const guest = fakeGuest();
+      const model = canned([...EDIT, ...EDIT]);
+      const r = await live(ws, model, guest);
+      expect(r.code).toBe(PLAN_RUN_EXIT.USAGE);
+      expect(r.err).toContain("calc-record-edit, calc-multi-step");
+      expect(r.err).toContain('step "log-done" is todo-items');
+      expect(r.trace).toBeNull();
+      expect(existsSync(r.traceFile)).toBe(false);
+      expect(r.seen.registered).toEqual([]);
+      expect(guest.targets).toEqual([]);
+      expect(model.factoryKeys).toEqual([]);
+      expect(readKey).not.toHaveBeenCalled();
+    },
+  );
+});
+
+// ---------------------------------------------------------------------------
+// Round 2 (B1, N1): names the Windows guest would not keep as written
+// ---------------------------------------------------------------------------
+
+/** One Calc step whose state file (and, if given, sealed fixture) is `stateFile`/`fixtureFile`. */
+const planWithNames = (stateFile: string, fixtureFile = FIXTURE_FILE) => ({
+  schema: PLAN_SCHEMA,
+  steps: [
+    {
+      ...QTY_STEP,
+      doneCheck: {
+        ...QTY_STEP.doneCheck,
+        stateFile,
+        spec: { ...QTY_STEP.doneCheck.spec, fixtureFile },
+      },
+    },
+  ],
+});
+
+/** Win32 rewrites or reads each of these as a device; `fixture.csv.` is the sealed `fixture.csv`. */
+const WIN32_REWRITTEN = ["fixture.csv.", "data./fixture.csv", "fixture.csv ", "NUL", "COM1.csv"];
+
+/** Expect a pre-approval USAGE refusal: nothing read, registered or opened, no trace. */
+function expectRefusedBeforeApproval(
+  r: Awaited<ReturnType<typeof live>>,
+  ws: Workspace,
+  guest: FakeGuest,
+  model: Canned,
+  text: string,
+) {
+  expect(r.code).toBe(PLAN_RUN_EXIT.USAGE);
+  expect(r.err).toContain(text);
+  expect(r.err).not.toContain(ws.work);
+  expect(r.err).not.toContain(ws.evidenceRoot);
+  expect(r.trace).toBeNull();
+  expect(existsSync(r.traceFile)).toBe(false);
+  expect(r.seen.registered).toEqual([]);
+  expect(guest.targets).toEqual([]);
+  expect(guest.actions).toEqual([]);
+  expect(model.factoryKeys).toEqual([]);
+  expect(readKey).not.toHaveBeenCalled();
+}
+
+describe("a name the Windows guest would rewrite, or read as a device, is refused before the guest opens (B1)", () => {
+  it.each(WIN32_REWRITTEN)(
+    "state file %j: USAGE (3) before approval, the guest never opened",
+    async (stateFile) => {
+      const ws = workspace(planWithNames(stateFile));
+      const guest = fakeGuest();
+      const model = canned([reply.click(), reply.type("4242"), reply.key("ctrl+s"), reply.done]);
+      const r = await live(ws, model, guest);
+      expectRefusedBeforeApproval(
+        r,
+        ws,
+        guest,
+        model,
+        "its state file is not a name the Windows guest keeps as written",
+      );
+      expect(onDisk(ws, FIXTURE_FILE)).toEqual(QTY_PRISTINE);
+    },
+  );
+
+  it.each(["fixture.csv.", "NUL", "COM1.csv"])(
+    "sealed fixture %j: USAGE (3) before approval, the guest never opened",
+    async (fixtureFile) => {
+      const ws = workspace(planWithNames(QTY_FILE, fixtureFile));
+      const guest = fakeGuest();
+      const model = canned([...EDIT]);
+      const r = await live(ws, model, guest);
+      expectRefusedBeforeApproval(
+        r,
+        ws,
+        guest,
+        model,
+        "its sealed fixture is not a name the Windows guest keeps as written",
+      );
+    },
+  );
+
+  it("the plain names still run: the same plan with a plain state file verifies", async () => {
+    const ws = workspace(planWithNames(QTY_FILE));
+    const r = await live(ws, canned([...EDIT]));
+    expect(r.code).toBe(PLAN_RUN_EXIT.ALL_VERIFIED);
+  });
+
+  it("c1PlanRefusal also refuses a run id the guest would rewrite, and passes the shipped plan", () => {
+    expect(c1PlanRefusal(RUN_ID, PLAN.steps)).toBeUndefined();
+    expect(c1PlanRefusal(RUN_ID, SEALED_PLAN.steps)).toBeUndefined();
+    for (const runId of ["c1-run.", "NUL", "COM1.x", ""])
+      expect(c1PlanRefusal(runId, PLAN.steps), runId).toContain("run id");
+  });
+
+  // The desktop's own layer: with the pre-approval check bypassed, building the step's guest
+  // path refuses the same names, so the connector is never called.
+  it.each(WIN32_REWRITTEN)(
+    "c1GuestPath refuses %j, and a desktop built on it refuses before the connector is called",
+    (stateFile) => {
+      expect(() => c1GuestPath(RUN_ID, stateFile)).toThrow(RealAgentRefused);
+      const ws = workspace();
+      const tasks = buildRegistry(
+        [
+          {
+            id: QTY_STEP.id,
+            family: "calc-record-edit",
+            stateFile,
+            spec: QTY_STEP.doneCheck.spec,
+          },
+        ],
+        plannerFamilies(),
+      );
+      const guest = fakeGuest();
+      const factory = c1DesktopFactory({
+        tasks,
+        evidenceRoot: ws.evidenceRoot,
+        runId: RUN_ID,
+        policyConfig: ws.policyFile,
+        policySha256: sha256(readFileSync(ws.policyFile)),
+        connect: guest.connect,
+      });
+      expect(() => factory.desktop({ id: QTY_STEP.id, instruction: QTY_STEP.instruction })).toThrow(
+        /keeps as written/,
+      );
+      expect(guest.targets).toEqual([]);
+    },
+  );
+
+  it.each(["c1-run.", "NUL", "com9", "run "])("c1GuestRunDir refuses the run id %j", (runId) => {
+    expect(() => c1GuestRunDir(runId)).toThrow(RealAgentRefused);
+  });
+
+  it("c1GuestPath keeps a plain path as written", () => {
+    expect(c1GuestPath(RUN_ID, "sheets/qty.csv")).toBe(
+      "C:\\myco\\plan-runs\\c1-run\\sheets\\qty.csv",
+    );
+    expect(c1GuestPath(RUN_ID, "CONSOLE.csv")).toBe("C:\\myco\\plan-runs\\c1-run\\CONSOLE.csv");
+  });
+});
+
+describe("a step whose state file is another step's sealed fixture is refused before approval (N1)", () => {
+  it.each([FIXTURE_FILE, "FIXTURE.CSV", "Fixture.Csv"])(
+    "step 2's state file %j is step 1's sealed fixture: USAGE (3), the guest never opened",
+    async (stateFile) => {
+      const plan = {
+        schema: PLAN_SCHEMA,
+        steps: [QTY_STEP, { ...STEPS_STEP, doneCheck: { ...STEPS_STEP.doneCheck, stateFile } }],
+      };
+      const ws = workspace(plan);
+      const guest = fakeGuest();
+      const model = canned([...EDIT, ...EDIT]);
+      const r = await live(ws, model, guest);
+      expectRefusedBeforeApproval(
+        r,
+        ws,
+        guest,
+        model,
+        'step "edit-steps": its state file is the sealed fixture of step "edit-qty"',
+      );
+      expect(onDisk(ws, FIXTURE_FILE)).toEqual(QTY_PRISTINE);
+    },
+  );
+});
+
+// ---------------------------------------------------------------------------
+// N2: the desktop's own Calc check and the stand-in check fail closed
+// ---------------------------------------------------------------------------
+
+describe("the desktop's own checks fail closed (N2)", () => {
+  const msTask = () =>
+    buildRegistry(
+      [{ id: STEPS_STEP.id, family: "calc-multi-step", stateFile: STEPS_FILE, spec: MS_SPEC }],
+      plannerFamilies(),
+    ).get(STEPS_STEP.id);
+
+  it("c1WatchList refuses a step that is not a Calc done-check, and watches a Calc step's state file", () => {
+    const todo = buildRegistry(
+      [{ id: "log-done", family: "todo-items", stateFile: "store.json", spec: { items: ["x"] } }],
+      plannerFamilies(),
+    ).get("log-done");
+    if (todo === undefined) throw new Error("no todo task");
+    expect(() => c1WatchList(todo)).toThrow(RealAgentRefused);
+    expect(() => c1WatchList(todo)).toThrow("Calc done-checks only");
+    const calc = msTask();
+    if (calc === undefined) throw new Error("no calc task");
+    expect(c1WatchList(calc)).toEqual([STEPS_FILE]);
+  });
+
+  it("with no sealed fixture, the stand-in original is made empty, and an existing empty one is reused", () => {
+    const task = msTask();
+    if (task === undefined) throw new Error("no calc task");
+    const runDir = tempDir("myco-plan-c1-standin-");
+    const scope = planStepScope(runDir, task);
+    expect(scope).toEqual({ documentDir: runDir, originalDocument: join(runDir, C1_NO_ORIGINAL) });
+    expect(readFileSync(join(runDir, C1_NO_ORIGINAL))).toHaveLength(0);
+    expect(planStepScope(runDir, task)).toEqual(scope);
+  });
+
+  it.each([
+    ["a non-empty file", (path: string) => writeFileSync(path, "x")],
+    [
+      "a symlink to an empty file",
+      (path: string) => {
+        const target = join(dirname(path), "empty-target");
+        writeFileSync(target, "");
+        symlinkSync(target, path);
+      },
+    ],
+    ["a directory", (path: string) => mkdirSync(path)],
+  ])("a stand-in that already exists as %s fails closed", (_name, make) => {
+    const task = msTask();
+    if (task === undefined) throw new Error("no calc task");
+    const runDir = tempDir("myco-plan-c1-standin-");
+    make(join(runDir, C1_NO_ORIGINAL));
+    expect(() => planStepScope(runDir, task)).toThrow(RealAgentRefused);
+    expect(() => planStepScope(runDir, task)).toThrow("not an empty regular file");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// N3: what a live Calc config may declare (docs/planner/plan-run.md)
+// ---------------------------------------------------------------------------
+
+describe("what a live Calc config may declare (docs/planner/plan-run.md, N3)", () => {
+  const ROOT = join(import.meta.dirname, "..", "..");
+  const ONE_STEP = { schema: PLAN_SCHEMA, steps: [QTY_STEP] };
+
+  it("the doc's table names exactly the rules pinned below", () => {
+    const doc = readFileSync(join(ROOT, "docs", "planner", "plan-run.md"), "utf8");
+    const section = doc.slice(doc.indexOf("**What a live Calc config may declare.**"));
+    for (const kind of ["irreversible-action", "no-credential-input", "flagged-screen"])
+      expect(section).toContain(`| \`${kind}\``);
+    expect(section).toContain(
+      "`docs/policy/guardrails.md` declares `no-credential-input` and `flagged-screen`",
+    );
+  });
+
+  it("the compatible config (no-overwrite-original, write-scope, destructive-limit max 1, app-allowlist) runs a Calc edit to ALL_VERIFIED", async () => {
+    const ws = workspace(ONE_STEP, {
+      schema: "myco.policy-config/1",
+      policies: [
+        { id: "keep-original", kind: "no-overwrite-original", effect: "deny" },
+        { id: "run-dir-only", kind: "write-scope", effect: "deny" },
+        { id: "one-save", kind: "destructive-limit", effect: "deny", max: 1 },
+        { id: "apps", kind: "app-allowlist", effect: "deny", apps: ["soffice"] },
+      ],
+    });
+    const r = await live(ws, canned([...EDIT]));
+    expect(r.code).toBe(PLAN_RUN_EXIT.ALL_VERIFIED);
+    expect(policyCodes(r.trace)).toEqual([["POLICY_ALLOWED", "POLICY_ALLOWED", "POLICY_ALLOWED"]]);
+  });
+
+  it.each([
+    ["irreversible-action", "deny", PLAN_RUN_EXIT.AGENT_FAILED, []],
+    ["irreversible-action", "require-approval", PLAN_RUN_EXIT.AGENT_FAILED, []],
+    ["no-credential-input", "deny", PLAN_RUN_EXIT.AGENT_FAILED, ["click"]],
+    ["no-credential-input", "require-approval", PLAN_RUN_EXIT.AGENT_FAILED, ["click"]],
+    ["flagged-screen", "deny", PLAN_RUN_EXIT.USAGE, []],
+    ["flagged-screen", "require-approval", PLAN_RUN_EXIT.USAGE, []],
+  ])("adding %s (%s) to that config stops the Calc step", async (kind, effect, code, forwarded) => {
+    const ws = workspace(ONE_STEP, {
+      ...POLICY,
+      policies: [...POLICY.policies, { id: "added", kind, effect }],
+    });
+    const guest = fakeGuest();
+    const r = await live(ws, canned([...EDIT]), guest);
+    expect(r.code).toBe(code);
+    expect(guest.actions.map((a) => a.action.tool)).toEqual(forwarded);
+    expect(onDisk(ws, QTY_FILE)).toEqual(QTY_PRISTINE);
+  });
+
+  it("the example config in docs/policy/guardrails.md is refused on this path: USAGE (3)", async () => {
+    const doc = readFileSync(join(ROOT, "docs", "policy", "guardrails.md"), "utf8");
+    const block = /## The host config[\s\S]*?```json\n([\s\S]*?)```/.exec(doc)?.[1];
+    if (block === undefined) throw new Error("the guardrails example is gone");
+    const ws = workspace(ONE_STEP, block);
+    const guest = fakeGuest();
+    const r = await live(ws, canned([...EDIT]), guest);
+    expect(r.code).toBe(PLAN_RUN_EXIT.USAGE);
+    expect(r.trace).toBeNull();
+    expect(guest.targets).toEqual([]);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Budget and spend, on the C1 path
+// ---------------------------------------------------------------------------
+
+describe("the 30-turn budget and the spend cap hold on the C1 path", () => {
+  const acting = (actions: number) => [
+    ...Array.from({ length: actions - 2 }, () => reply.click()),
+    reply.type("4242"),
+    reply.key("ctrl+s"),
+    reply.done,
+    ...EDIT,
+  ];
+
+  it("29 actions then a claim verifies", async () => {
+    const { code } = await live(workspace(), canned(acting(29)));
+    expect(code).toBe(PLAN_RUN_EXIT.ALL_VERIFIED);
+  });
+
+  it("30 actions then a claim: AGENT_FAILED at the budget, the 31st call is never made, no gate call", async () => {
+    const guest = fakeGuest();
+    const model = canned(acting(30));
+    const { code, seen } = await live(workspace(), model, guest);
+    expect(code).toBe(PLAN_RUN_EXIT.AGENT_FAILED);
+    expect(model.messages).toBe(30);
+    expect(guest.actions).toHaveLength(30);
+    expect(seen.gate).toEqual([]);
+  });
+
+  it("a cap below one call's reservation: no request at all, the guest never acts", async () => {
+    const ws = workspace();
+    const guest = fakeGuest();
+    const model = canned([...EDIT, ...EDIT]);
+    const { code, trace } = await live(ws, model, guest, "0.02");
+    expect(code).toBe(PLAN_RUN_EXIT.AGENT_FAILED);
+    expect(model.urls).toEqual([]);
+    expect(guest.actions).toEqual([]);
+    expect(trace.agent.spend).toEqual({ capMicros: 20_000, spentMicros: 0 });
+    expect(onDisk(ws, QTY_FILE)).toEqual(QTY_PRISTINE);
+  });
+
+  it("the cap covers the run: step 1 spends part of it, step 2's first call is refused", async () => {
+    const capMicros = 4 * CALL_MICROS + MAX_CALL_MICROS - 1;
+    const ws = workspace();
+    const guest = fakeGuest();
+    const model = canned([...EDIT, ...EDIT]);
+    const { code, trace } = await live(ws, model, guest, String(capMicros / 1_000_000));
+    expect(code).toBe(PLAN_RUN_EXIT.AGENT_FAILED);
+    expect(trace.outcome).toEqual({ kind: "AGENT_FAILED", stepId: "edit-steps" });
+    expect(trace.verified).toEqual(["edit-qty"]);
+    expect(model.messages).toBe(EDIT.length);
+    expect(guest.actions.every((a) => a.stepId === "edit-qty")).toBe(true);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Guest reads fail closed
+// ---------------------------------------------------------------------------
+
+describe("a guest read that fails, is oversized or is not bytes fails closed", () => {
+  it.each([
+    ["a read that throws", async () => Promise.reject(new Error("read_file failed"))],
+    ["a read one byte over the cap", async () => new Uint8Array(C1_READ_MAX_BYTES + 1)],
+    ["a read that is not bytes", async () => "not bytes"],
+    ["a read that answers nothing", async () => undefined],
+  ])("%s: AGENT_FAILED at the first action, nothing lands, no gate call", async (_name, read) => {
+    const ws = workspace();
+    const guest = fakeGuest({ read });
+    const model = canned([...EDIT, ...EDIT]);
+    const r = await live(ws, model, guest);
+    expect(r.code).toBe(PLAN_RUN_EXIT.AGENT_FAILED);
+    expect(r.trace.outcome).toEqual({ kind: "AGENT_FAILED", stepId: "edit-qty" });
+    expect(guest.actions).toHaveLength(1);
+    expect(model.messages).toBe(1);
+    expect(r.seen.gate).toEqual([]);
+    expect(onDisk(ws, QTY_FILE)).toEqual(QTY_PRISTINE);
+  });
+
+  it("a read exactly at the cap is accepted and lands (the gate then decides)", async () => {
+    const ws = workspace();
+    const big = new Uint8Array(C1_READ_MAX_BYTES).fill(0x41);
+    const guest = fakeGuest({ read: async () => big });
+    const r = await live(ws, canned([reply.click(), reply.done]), guest);
+    expect(r.seen.gate).toEqual(["edit-qty"]);
+    expect(onDisk(ws, QTY_FILE).byteLength).toBe(C1_READ_MAX_BYTES);
+  });
+
+  it("an unreachable guest: AGENT_FAILED, no action, nothing lands", async () => {
+    const ws = workspace();
+    const guest = fakeGuest({ unreachable: true });
+    const r = await live(ws, canned([...EDIT, ...EDIT]), guest);
+    expect(r.code).toBe(PLAN_RUN_EXIT.AGENT_FAILED);
+    expect(guest.actions).toEqual([]);
+    expect(onDisk(ws, QTY_FILE)).toEqual(QTY_PRISTINE);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// --policy-config: required with --live, and fail closed
+// ---------------------------------------------------------------------------
+
+describe("--policy-config is required with --live and fails closed (USAGE, 3)", () => {
+  const without = (args: readonly string[], flag: string) => {
+    const i = args.indexOf(flag);
+    return [...args.slice(0, i), ...args.slice(i + 2)];
+  };
+  const withConfig = (ws: Workspace, path: string) => [
+    ...without(liveArgs(ws), "--policy-config"),
+    "--policy-config",
+    path,
+  ];
+
+  const cases = (ws: Workspace): [string, readonly string[]][] => [
+    ["--live without --policy-config", without(liveArgs(ws), "--policy-config")],
+    ["a config that does not exist", withConfig(ws, join(ws.work, "host", "missing.json"))],
+    ["a directory", withConfig(ws, join(ws.work, "host"))],
+    ["not JSON", withConfig(ws, put(ws.work, "host/bad.json", "{"))],
+    ["an empty file", withConfig(ws, put(ws.work, "host/empty.json", ""))],
+    [
+      "an array-wrapped config",
+      withConfig(ws, put(ws.work, "host/array.json", JSON.stringify([POLICY]))),
+    ],
+    [
+      "a config with no rules",
+      withConfig(ws, put(ws.work, "host/none.json", JSON.stringify({ ...POLICY, policies: [] }))),
+    ],
+    [
+      "a config with an unknown field",
+      withConfig(ws, put(ws.work, "host/extra.json", JSON.stringify({ ...POLICY, mode: "audit" }))),
+    ],
+    [
+      "a flagged-screen rule (the C1 desktop has no screen sensor)",
+      withConfig(
+        ws,
+        put(
+          ws.work,
+          "host/screen.json",
+          JSON.stringify({
+            ...POLICY,
+            policies: [{ id: "s", kind: "flagged-screen", effect: "deny" }],
+          }),
+        ),
+      ),
+    ],
+    [
+      "a config inside the evidence root (the agent's side)",
+      withConfig(ws, put(ws.evidenceRoot, "policy.json", JSON.stringify(POLICY))),
+    ],
+    ["an array-wrapped path", withConfig(ws, JSON.stringify([ws.policyFile]))],
+    [
+      "--policy-config without --live (replay)",
+      [
+        "--agent",
+        "real",
+        "--agent-kind",
+        KIND,
+        "--model",
+        MODEL,
+        "--replay",
+        join(ws.work, "trace.json"),
+        "--policy-config",
+        ws.policyFile,
+      ],
+    ],
+    ["--policy-config given twice", [...liveArgs(ws), "--policy-config", ws.policyFile]],
+  ];
+
+  it("each: USAGE (3), no trace, no key read, no guest, nothing registered; the valid config runs", async () => {
+    const ws = workspace();
+    for (const [name, args] of cases(ws)) {
+      const guest = fakeGuest();
+      const model = canned([...EDIT, ...EDIT]);
+      const r = await run(ws, args, { guest: guest.connect, client: model.client });
+      expect(r.code, name).toBe(PLAN_RUN_EXIT.USAGE);
+      expect(r.trace, name).toBeNull();
+      expect(r.seen.registered, name).toEqual([]);
+      expect(guest.targets, name).toEqual([]);
+      expect(model.factoryKeys, name).toEqual([]);
+      expect(r.err, name).not.toContain(ws.work);
+    }
+    expect(readKey).not.toHaveBeenCalled();
+    const ok = await live(ws, canned([...EDIT, ...EDIT]));
+    expect(ok.code).toBe(PLAN_RUN_EXIT.ALL_VERIFIED);
+  });
+
+  it("a config changed after it was checked: the step's guard refuses to start, AGENT_FAILED, the guest never opens", async () => {
+    const ws = workspace();
+    const guest = fakeGuest();
+    const changed: PlanRunHooks = {
+      onRegister: () =>
+        writeFileSync(
+          ws.policyFile,
+          JSON.stringify({ ...POLICY, policies: POLICY.policies.slice(1) }),
+        ),
+    };
+    const r = await live(ws, canned([...EDIT, ...EDIT]), guest, "1", changed);
+    expect(r.code).toBe(PLAN_RUN_EXIT.AGENT_FAILED);
+    expect(guest.targets).toEqual([]);
+    expect(onDisk(ws, QTY_FILE)).toEqual(QTY_PRISTINE);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// From the shell: no guest connection until 5b-2
+// ---------------------------------------------------------------------------
+
+describe("--live from the shell, where no guest connection is wired (slice 5b-2)", () => {
+  it("with every live flag and a valid policy config: USAGE (3) with the 5b-2 message, nothing read or run", async () => {
+    const ws = workspace();
+    const r = await run(ws, liveArgs(ws), undefined);
+    expect(r.code).toBe(PLAN_RUN_EXIT.USAGE);
+    expect(r.err).toContain(LIVE_DESKTOP_UNAVAILABLE);
+    expect(LIVE_DESKTOP_UNAVAILABLE).toContain("until slice 5b-2");
+    expect(r.trace).toBeNull();
+    expect(r.seen.registered).toEqual([]);
+    expect(readKey).not.toHaveBeenCalled();
+  });
+
+  it("a seam with both a test desktop and a guest is a programming error, not a run", async () => {
+    const ws = workspace();
+    const guest = fakeGuest();
+    await expect(
+      run(ws, liveArgs(ws), {
+        guest: guest.connect,
+        desktop: () => {
+          throw new Error("unused");
+        },
+        client: canned([]).client,
+      }),
+    ).rejects.toThrow();
+    expect(guest.targets).toEqual([]);
+  });
+});

@@ -112,6 +112,7 @@ export const EPISODE_POLICY_ACTUATORS = [
   "cross-app.calc-set",
   "cross-app.writer-append",
   "action-router.policy",
+  "plan-desktop.execute",
 ] as const;
 /** The opaque policy id the engine derives (`pol-<12 hex>`); never the rule's own name. */
 export const EPISODE_POLICY_ID_PATTERN = "^pol-[0-9a-f]{12}$";
