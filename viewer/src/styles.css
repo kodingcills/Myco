@@ -1786,3 +1786,47 @@
   color: var(--color-text-secondary);
   overflow-wrap: anywhere;
 }
+
+/* A step's recorded verdict: glyph + word + verdict colour, never colour alone. Only the verdict
+   word and glyph take the colour; the detail line stays neutral text. */
+[data-plan-verdict-block] {
+  display: flex;
+  flex-direction: column;
+  gap: var(--spacing-1);
+  padding-top: var(--spacing-2);
+  border-top: var(--border-width) solid var(--color-border-subtle);
+}
+
+[data-plan-verdict] {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--spacing-1);
+  font-weight: 600;
+  color: var(--color-text-secondary);
+}
+
+[data-plan-verdict] svg {
+  flex: none;
+  width: var(--icon-size);
+  height: var(--icon-size);
+}
+
+[data-plan-verdict="Verified"] {
+  color: var(--color-verdict-verified-fg);
+}
+
+[data-plan-verdict="Refuted"] {
+  color: var(--color-verdict-failed-fg);
+}
+
+[data-plan-verdict="Uncertain"],
+[data-plan-verdict="Not accepted"] {
+  color: var(--color-verdict-unknown-fg);
+}
+
+[data-plan-verdict-detail] {
+  color: var(--color-text-secondary);
+  font-size: var(--text-small);
+  line-height: var(--text-small--line-height);
+  overflow-wrap: anywhere;
+}
