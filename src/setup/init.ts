@@ -157,6 +157,13 @@ const SAFE_ID = new RegExp(GATE_REQUEST_SCHEMA.properties.taskId.pattern);
 export const LINUX_INSTALL =
   "sudo apt-get install -y --no-install-recommends libreoffice-calc python3-uno";
 
+/**
+ * The two lines init prints when the Linux desktop path is missing, exactly as
+ * docs/product/linux-path.md §1 gives them. A fresh Debian box has no package lists yet, so
+ * the install line alone fails there without the update first.
+ */
+export const LINUX_INSTALL_LINES = ["sudo apt-get update", LINUX_INSTALL] as const;
+
 export const INIT_USAGE = `usage: myco init [options]
 
 Checks the Linux desktop path, starts the gate once to prove it launches, and writes the
@@ -807,7 +814,8 @@ export function checkDesktop(deps: InitDeps): { ok: boolean; lines: string[] } {
     lines.push("  attached: run `pnpm myco-linux --demo` to drive it end to end");
   else
     lines.push(
-      `  to install (Debian/Ubuntu, what CI runs): ${LINUX_INSTALL}`,
+      "  to install (Debian/Ubuntu, what CI runs):",
+      ...LINUX_INSTALL_LINES.map((l) => `    ${l}`),
       "  then re-run `myco init`, or pass --skip-desktop to configure the gate without it",
     );
   return { ok: sofficeOk && unoOk, lines };

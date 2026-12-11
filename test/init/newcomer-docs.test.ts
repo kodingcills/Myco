@@ -9,7 +9,12 @@ import { readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { describe, expect, it } from "vitest";
 import { DEMO_TASK } from "../../src/linux/run.ts";
-import { InitUsageError, LINUX_INSTALL, parseInitArgs } from "../../src/setup/init.ts";
+import {
+  InitUsageError,
+  LINUX_INSTALL,
+  LINUX_INSTALL_LINES,
+  parseInitArgs,
+} from "../../src/setup/init.ts";
 import {
   documentedSteps,
   initArgv,
@@ -39,7 +44,7 @@ const MAC_JOB = "newcomer path (macos-latest)";
 const BLOCKS = [
   { doc: "docs/product/linux-path.md", text: LINUX, name: "clone" },
   { doc: "docs/product/setup.md", text: SETUP, name: "setup" },
-  { doc: "README.md", text: README, name: "readme-quickstart" },
+  { doc: "README.md", text: README, name: "readme-getting-started" },
   { doc: "docs/product/setup.md", text: SETUP, name: "linux" },
   { doc: "docs/product/setup.md", text: SETUP, name: "macos" },
 ] as const;
@@ -117,7 +122,7 @@ describe("newcomer path: the docs agree with init, with each other and with CI",
       for (const c of commands) expect(() => substitute(c, P), `${b.doc}: ${c}`).not.toThrow();
     }
     // No marker the live run would silently ignore.
-    expect(markerNames(README)).toEqual(["readme-quickstart"]);
+    expect(markerNames(README)).toEqual(["readme-getting-started"]);
     expect(markerNames(SETUP)).toEqual(["setup", "linux", "macos"]);
     expect(markerNames(LINUX)).toEqual(["clone"]);
   });
@@ -129,9 +134,9 @@ describe("newcomer path: the docs agree with init, with each other and with CI",
       .filter((l) => l.startsWith("/path/to/Myco/bin/myco init"));
     const lines = [...BLOCKS.flatMap((b) => markedBlock(b.text, b.name)), ...fromReadme];
     const inits = lines.map((c) => initArgv(substitute(c, P))).filter((a) => a !== null);
-    // setup: 2, readme quickstart: 2, linux: 1, plus the README "Getting started" line
-    // (the macos block has no init: it is followed by the setup block).
-    expect(inits.length).toBeGreaterThanOrEqual(6);
+    // setup: 2, readme getting started: 2 (counted twice: in its block and as README lines),
+    // linux: 1 (the macos block has no init: it is followed by the setup block).
+    expect(inits.length).toBeGreaterThanOrEqual(7);
     for (const argv of inits) {
       let parsed: unknown;
       try {
@@ -144,10 +149,50 @@ describe("newcomer path: the docs agree with init, with each other and with CI",
     }
   });
 
-  it("the README quickstart is a subset of setup.md's block", () => {
-    expect(
-      missingFrom(markedBlock(README, "readme-quickstart"), markedBlock(SETUP, "setup")),
-    ).toEqual([]);
+  it("the README's one Getting started path: install, gate demo, Linux demo, plan runs, init", () => {
+    const block = markedBlock(README, "readme-getting-started");
+    expect(block.slice(0, 3)).toEqual([
+      "pnpm install --frozen-lockfile",
+      "pnpm myco-gate demo --transport mock",
+      "pnpm myco-linux --demo",
+    ]);
+    const plans = block.slice(3, -2);
+    expect(plans).toHaveLength(3);
+    for (const line of plans) {
+      expect(line).toMatch(/^pnpm myco plan run /);
+      expect(line).toMatch(/ --approve-all | --approvals /);
+    }
+    expect(block.slice(-2)).toEqual([
+      "/path/to/Myco/bin/myco init --dry-run --project /path/to/your/project",
+      "/path/to/Myco/bin/myco init --project /path/to/your/project",
+    ]);
+    // The two init lines are setup.md's quickstart, aimed at the project with --project
+    // instead of a `cd` into it (the block runs from the Myco checkout).
+    const setupInits = markedBlock(SETUP, "setup")
+      .map((c) => initArgv(substitute(c, P)))
+      .filter((a) => a !== null);
+    const readmeInits = block.slice(-2).map((c) => {
+      const argv = initArgv(substitute(c, P)) ?? [];
+      expect(argv[argv.indexOf("--project") + 1], c).toBe(P.project);
+      return argv.filter((w, i) => w !== "--project" && argv[i - 1] !== "--project");
+    });
+    expect(readmeInits).toEqual(setupInits);
+    expect(missingFrom(["pnpm install --frozen-lockfile"], markedBlock(SETUP, "setup"))).toEqual(
+      [],
+    );
+    // The Linux-only line says so where it is written (the macOS newcomer run skips it).
+    const linuxLine = README.split("\n").find((l) => l.startsWith("pnpm myco-linux --demo"));
+    expect(linuxLine).toMatch(/ # Linux: /);
+  });
+
+  it("the README's M2 status line agrees with the M2 scorecard, the status of record", () => {
+    // When an M2 row turns DONE, the README's status line must change with it.
+    const status = /^Status: (\d+) of (\d+) rows DONE/m.exec(read("docs/m2-scorecard.md"));
+    expect(status?.slice(1, 3), "docs/m2-scorecard.md status line").toEqual(["0", "8"]);
+    expect(README).toContain("None of M2's eight acceptance rows is DONE yet.");
+    expect(README).toContain(
+      "[docs/m2-scorecard.md](docs/m2-scorecard.md) is the status of record",
+    );
   });
 
   it("the clone block clones this repo and checks the Linux path from the checkout", () => {
@@ -176,6 +221,11 @@ describe("newcomer path: the docs agree with init, with each other and with CI",
     );
     expect(SETUP).toContain(`(\`${LINUX_INSTALL}\`)`);
     expect(LINUX.split("\n")).toContain(LINUX_INSTALL);
+    // What init prints is linux-path.md §1's two lines, in order: on a fresh Debian box the
+    // install alone fails without the update first. setup.md names both.
+    expect(LINUX_INSTALL_LINES).toEqual(["sudo apt-get update", LINUX_INSTALL]);
+    expect(LINUX).toContain(`\n${LINUX_INSTALL_LINES.join("\n")}\n`);
+    expect(SETUP).toContain(`\`${LINUX_INSTALL_LINES[0]}\`, then`);
     const job = jobBlock(CI, JOB);
     const installs = job.split("\n").filter((l) => l.includes("apt-get install"));
     expect(installs.map((l) => l.trim())).toEqual([`run: sudo apt-get update && ${LINUX_INSTALL}`]);

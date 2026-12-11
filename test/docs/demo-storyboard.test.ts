@@ -7,6 +7,10 @@
  * `myco-gate check`, `myco verify` and `myco clip export` on its output, the mock watch demo
  * (#513, #715), the replay of a recorded run (#1025), the corrections-loop test (#514) and a
  * `myco init --dry-run` into a scratch project with a scratch HOME (#512).
+ *
+ * Of the README's Getting started lines, this file runs the gate demo and the watch line. The
+ * Linux Calc demo and the init lines run in the newcomer path job (test/init/newcomer-path.test.ts),
+ * and the three `myco plan run` lines in test/planner/examples.test.ts.
  */
 import { type ChildProcess, spawn, spawnSync } from "node:child_process";
 import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
@@ -211,7 +215,13 @@ describe("demo storyboard commands", () => {
     // Nothing here is stale: no line or note still waits on the merged watch view (#513).
     expect(DOC).not.toMatch(/lands with #513/);
     expect(README).not.toMatch(/lands with #513/);
-    expect(readmeTemplate).toEqual([expect.stringMatching(/myco init --dry-run --project /)]);
+    // The README's Getting started ends with init on the reader's project: the dry run, then
+    // the same with writes. Both name --project; neither is run here (the newcomer path job
+    // runs them on a fresh clone).
+    expect(readmeTemplate).toEqual([
+      expect.stringMatching(/myco init --dry-run --project /),
+      expect.stringMatching(/myco init --project /),
+    ]);
   });
 
   it("never tells the operator to run a relative bin/myco (it targets the Myco checkout)", () => {
@@ -223,7 +233,7 @@ describe("demo storyboard commands", () => {
       expect(relative, name).toEqual([]);
     }
     for (const line of readmeTemplate)
-      expect(line).toMatch(/^\/path\/to\/Myco\/bin\/myco init --dry-run --project \S+ /);
+      expect(line).toMatch(/^\/path\/to\/Myco\/bin\/myco init (--dry-run )?--project \S+( |$)/);
     // Every storyboard `myco init` keeps `--project` (without it, init configures the cwd).
     const inits = [...DOC.matchAll(/[^\n`]*myco"? init[^\n`]*/g)].map((m) => m[0]);
     expect(inits.length).toBeGreaterThanOrEqual(2);
@@ -533,8 +543,15 @@ describe("demo storyboard commands", () => {
   );
 
   it("runs the README's main-today demo line and backs its stated outcome", () => {
+    // Only the gate demo runs here. The Linux Calc demo needs LibreOffice (the newcomer path
+    // job installs it and runs the whole block on a fresh clone), and the three plan runs are
+    // run as written by test/planner/examples.test.ts.
     expect(readmeRunnable).toEqual([
       expect.stringMatching(/^pnpm myco-gate demo --transport mock /),
+      expect.stringMatching(/^pnpm myco-linux --demo /),
+      expect.stringMatching(/^pnpm myco plan run --plan .* --approve-all /),
+      expect.stringMatching(/^pnpm myco plan run --plan .* --approvals /),
+      expect.stringMatching(/^pnpm myco plan run --recorded .* --approve-all /),
     ]);
     const line = (readmeRunnable[0] ?? "").replace(/\s+#.*$/, "");
     const result = run(line, {});
