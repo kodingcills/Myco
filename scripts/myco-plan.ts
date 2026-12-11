@@ -22,6 +22,12 @@
  * the default text-only Messages client (`src/baseline/plan-text-model.ts`). It never opens the
  * guest. Its key comes from `--secrets-file` only, never from the environment.
  *
+ *   pnpm myco-plan preflight --guest-vm <dir> --evidence-root <dir>
+ *
+ * `preflight` runs `run --live`'s once-per-run guest set-up through the same `c1ShellGuest`
+ * (`guest.preflight`) and stops after the agent ping, then closes the tunnel. It reads no key,
+ * plan or policy config and runs no step.
+ *
  * See docs/planner/plan-run.md. All logic lives in src/planner/cli.ts; `planRunProcess` never
  * rejects, so an unexpected failure exits 9 with fixed text, never with a stack trace.
  */
@@ -45,7 +51,10 @@ const guest = c1ShellGuest({
 });
 
 try {
-  await planRunProcess(process.argv.slice(2), process, { guest: guest.connect });
+  // `preflight` gets the guest check only; every other subcommand gets the guest connection.
+  if (process.argv[2] === "preflight")
+    await planRunProcess(process.argv.slice(2), process, { preflight: guest.preflight });
+  else await planRunProcess(process.argv.slice(2), process, { guest: guest.connect });
 } finally {
   await guest.close().catch(() => {});
 }

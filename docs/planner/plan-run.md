@@ -27,7 +27,9 @@ the default. See [The real-agent adapter](#the-real-agent-adapter).
 Windows guest named by `--guest-vm`, for Calc steps only, with every action judged by the host
 policy in `--policy-config`. It spends real money and acts on a real VM: run it only under the
 VM lock, with a brief that assigns a live run. See [The live backend](#the-live-backend),
-[The C1 desktop](#the-c1-desktop) and [The guest connection](#the-guest-connection).
+[The C1 desktop](#the-c1-desktop) and [The guest connection](#the-guest-connection). Check the
+guest first, with no key and no step, using `myco plan preflight`: see
+[Checking the guest first](#checking-the-guest-first).
 
 `--first-run` says the run directory is exactly as the task set-up left it and has never been
 run. Pass it on the first run of a freshly set-up run directory, and never on a retry. See
@@ -780,6 +782,42 @@ The guard reads only the first word of a shell's script and only a separate `-c`
 it also misses a script whose first word is `exec`, an assignment (`X=1 ssh`) or another command
 (`true && ssh`), combined flags (`sh -ec "ssh"`), and `env ssh`. `util.promisify(execFile)` and
 `util.promisify(exec)` are refused the same way and still resolve to `{ stdout, stderr }`.
+
+### Checking the guest first
+
+`myco plan preflight` (#1224, after slice 6) checks the guest end of `--live` on its own, before
+the operator writes a policy config or approvals, reads a key or uses a `--first-run` run
+directory:
+
+```
+myco plan preflight --guest-vm <dir> --evidence-root <dir>
+```
+
+1. **Arguments** (exit 3, no guest command). Both flags are required, once each. `--guest-vm`
+   is checked exactly as `run` checks it (`guestVmProblem`, against `--evidence-root`), with the
+   same messages. Every `run` and `propose` flag (`--secrets-file`, `--live`, `--plan`,
+   `--approve-all`, `--policy-config` and the rest) is refused, so no key, plan, approvals or
+   policy config is ever read.
+2. **The run's own set-up.** `c1ShellGuest(...).preflight` runs the same function a run's first
+   step runs (one shared function, not a copy), in five stages: `driver` (the Cua driver check),
+   `agent-start` (myco-agent started in Session 1), `token` (the agent token read and kept in
+   memory, handed only to the agent client), `tunnel` (the ssh tunnel) and `ping` (the agent
+   ping). The first stage that fails ends the preflight; no later stage runs.
+3. **The tunnel is closed**, ready or not. Nothing is staged, no Calc is launched, no Cua
+   channel is opened, nothing is written on the host or the guest, and the VM is never reset.
+
+It prints one `myco.planner.preflight-result/1` document on stdout:
+`{ schema, exit: { code, name }, passed: [<stage>...], failed: <stage> | null }`, and one line on
+stderr: `myco plan preflight: READY (exit 0)` or `myco plan preflight: GUEST_NOT_READY at <stage>
+(exit 8)`. A failure is reported by its stage name only, never by its error text, a path or the
+token. Exits: 0 `READY`; 3 `USAGE`; 8 `GUEST_NOT_READY`, the number `run` exits with when this
+guest's set-up fails (the first step ends `AGENT_FAILED`); 9 for an unexpected failure.
+
+A preflight leaves myco-agent running on the guest, so the run that follows starts it a second
+time. That is the untried case listed under "Not done here" above; a second preflight exercises
+it on purpose, without a key or a step. `test/planner/preflight.test.ts` pins all of this over
+the same kind of fake shell and transport as `test/planner/c1-guest.test.ts`, including that a
+preflight and a run's first connect make the same guest calls in the same order.
 
 ## Proposing a plan with the live model
 

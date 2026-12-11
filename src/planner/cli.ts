@@ -64,6 +64,12 @@
  * metered against `--spend-cap-usd`. Its only output is a `myco.planner.recording/1` file at
  * `--out` and a `myco.planner.propose-result/1` document on stdout; nothing is approved,
  * registered, sealed or run, and `run` is unchanged by it.
+ *
+ * `myco plan preflight` (`planPreflightMain`) checks the guest end of `run --live` on its own:
+ * `--guest-vm` as `run` checks it, then the run's own once-per-run guest set-up through the
+ * `PlanRunLive.preflight` seam (`c1ShellGuest(...).preflight`), then the tunnel closed. It reads
+ * no key, plan, approvals or policy config, writes nothing on the host or the guest, and runs no
+ * step. Exit 0 ready, 8 when the set-up fails (the stage named), 3 usage.
  */
 import { existsSync, lstatSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
@@ -79,7 +85,7 @@ import {
   c1PlanRefusal,
   isC1DoneCheckKind,
 } from "./c1-desktop.ts";
-import { guestVmProblem } from "./c1-guest.ts";
+import { type C1GuestPreflight, guestVmProblem } from "./c1-guest.ts";
 import {
   LIVE_MODEL,
   type LiveClientFactory,
@@ -220,6 +226,11 @@ export interface PlanRunLive {
   readonly guest?: C1GuestConnector;
   /** Builds the model client from the key read from `--secrets-file`. Default: `liveModelClient`. */
   readonly client?: LiveClientFactory;
+  /**
+   * `myco plan preflight`'s guest check: the real one from the shell (`c1ShellGuest(...)
+   * .preflight`), a fake in tests. Only `preflight` uses it; `run` never calls it.
+   */
+  readonly preflight?: C1GuestPreflight;
 }
 
 // ---------------------------------------------------------------------------
@@ -474,7 +485,7 @@ type LiveSeam = "none" | "desktop" | "guest";
  */
 function parseArgs(argv: readonly string[], seam: LiveSeam): Invocation {
   const [command, ...rest] = argv;
-  if (command !== "run") throw new Usage("the subcommands are: run, propose");
+  if (command !== "run") throw new Usage("the subcommands are: run, propose, preflight");
   const values = new Map<string, string>();
   const flags = new Set<string>();
   for (let i = 0; i < rest.length; i += 1) {
@@ -720,6 +731,7 @@ export async function planRunMain(
   propose?: PlanProposeSeams,
 ): Promise<number> {
   if (argv[0] === "propose") return planProposeMain(argv.slice(1), io, propose);
+  if (argv[0] === "preflight") return planPreflightMain(argv.slice(1), io, live?.preflight);
   if (argv.length === 1 && (argv[0] === "--help" || argv[0] === "-h")) {
     io.out(PLAN_RUN_USAGE);
     return PLAN_RUN_EXIT.USAGE;
@@ -1112,6 +1124,112 @@ export async function planProposeMain(
   const checked = await proposePlan(new RecordedProposer(recordingText), inv.goal);
   if (!checked.ok) return finish("PLAN_INVALID", checked, null);
   return finish("PROPOSED", null, checked.plan.steps.length);
+}
+
+// ---------------------------------------------------------------------------
+// myco plan preflight
+// ---------------------------------------------------------------------------
+
+export const PREFLIGHT_RESULT_SCHEMA = "myco.planner.preflight-result/1";
+
+/**
+ * `preflight`'s exit codes: the same numbers as `run`'s for the same meaning. A guest whose
+ * set-up fails here is one on which `run --live` would end its first step `AGENT_FAILED`.
+ */
+export const PLAN_PREFLIGHT_EXIT = {
+  READY: 0,
+  USAGE: PLAN_RUN_EXIT.USAGE,
+  GUEST_NOT_READY: PLAN_RUN_EXIT.AGENT_FAILED,
+} as const;
+
+export type PlanPreflightExitName = keyof typeof PLAN_PREFLIGHT_EXIT;
+
+export const PLAN_PREFLIGHT_USAGE = `usage:
+  myco plan preflight --guest-vm <dir> --evidence-root <dir>
+
+Checks the C1 guest for myco plan run --live without running anything: --guest-vm as run
+checks it, then run's own guest set-up (the Cua driver, myco-agent started in Session 1, the
+agent token read and kept in memory, the ssh tunnel, the agent ping), then the tunnel closed.
+No key, plan, approvals or policy config is read; nothing is staged, launched or written; the
+VM is never reset. Prints one myco.planner.preflight-result/1 document.
+exit: 0 ready, 3 usage, 8 guest not ready (the failed stage is named), 9 failed
+`;
+
+const PREFLIGHT_FLAGS = ["--guest-vm", "--evidence-root"];
+
+/** Both flags required, once each; every `run` and `propose` flag refused. Reads no file. */
+function parsePreflightArgs(argv: readonly string[]): { guestVm: string } {
+  const values = new Map<string, string>();
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i] as string;
+    if (!PREFLIGHT_FLAGS.includes(arg)) {
+      if (VALUE_FLAGS.includes(arg) || BOOL_FLAGS.includes(arg) || PROPOSE_FLAGS.includes(arg))
+        throw new Usage(`${arg} does not go with myco plan preflight`);
+      throw new Usage("an unknown option or argument was given");
+    }
+    const value = argv[i + 1];
+    if (value === undefined || value === "" || value.startsWith("--"))
+      throw new Usage(`${arg} needs a value`);
+    if (values.has(arg)) throw new Usage(`${arg} given twice`);
+    values.set(arg, value);
+    i += 1;
+  }
+  const missing = PREFLIGHT_FLAGS.find((flag) => !values.has(flag));
+  if (missing !== undefined) throw new Usage(`${missing} is required`);
+  const evidenceRoot = values.get("--evidence-root") as string;
+  let isDir = false;
+  try {
+    isDir = statSync(evidenceRoot).isDirectory();
+  } catch {
+    isDir = false;
+  }
+  if (!isDir) throw new Usage("--evidence-root is not a directory");
+  const guestVm = values.get("--guest-vm") as string;
+  const problem = guestVmProblem(guestVm, evidenceRoot);
+  if (problem !== undefined) throw new Usage(problem);
+  return { guestVm: resolve(guestVm) };
+}
+
+/**
+ * `myco plan preflight`: arguments (exit 3, no guest call), then the seam's guest check. Prints
+ * one `myco.planner.preflight-result/1` document: the stages that passed and the first that
+ * failed, by name only. Never quotes an error, a path or the agent token.
+ */
+export async function planPreflightMain(
+  argv: readonly string[],
+  io: PlanRunIO,
+  preflight: C1GuestPreflight | undefined,
+): Promise<number> {
+  if (argv.length === 1 && (argv[0] === "--help" || argv[0] === "-h")) {
+    io.out(PLAN_PREFLIGHT_USAGE);
+    return PLAN_PREFLIGHT_EXIT.USAGE;
+  }
+  let guestVm: string;
+  try {
+    if (preflight === undefined)
+      throw new Usage("no guest connection was handed in; nothing was checked");
+    ({ guestVm } = parsePreflightArgs(argv));
+  } catch (error) {
+    if (!(error instanceof Usage)) throw error;
+    io.err(`myco plan preflight: ${error.message}\n${PLAN_PREFLIGHT_USAGE}`);
+    return PLAN_PREFLIGHT_EXIT.USAGE;
+  }
+  const report = await preflight(guestVm);
+  const name: PlanPreflightExitName = report.failed === null ? "READY" : "GUEST_NOT_READY";
+  const code = PLAN_PREFLIGHT_EXIT[name];
+  const doc = {
+    schema: PREFLIGHT_RESULT_SCHEMA,
+    exit: { code, name },
+    passed: [...report.passed],
+    failed: report.failed,
+  };
+  io.out(`${JSON.stringify(doc, null, 2)}\n`);
+  io.err(
+    report.failed === null
+      ? `myco plan preflight: ${name} (exit ${code})\n`
+      : `myco plan preflight: ${name} at ${report.failed} (exit ${code})\n`,
+  );
+  return code;
 }
 
 /**
