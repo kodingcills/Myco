@@ -55,9 +55,15 @@
  * written to `--trace` (which must not exist yet). It holds no timestamp and no host path, so
  * the same plan, approvals, agent script and starting state give a byte-identical file.
  * Messages are fixed text and never quote a path.
+ *
+ * `myco plan propose` (slice 6, `planProposeMain`) is the one subcommand that calls a model to
+ * get a plan: `LiveProposer` (`live-proposer.ts`), its key read from `--secrets-file`, one call
+ * metered against `--spend-cap-usd`. Its only output is a `myco.planner.recording/1` file at
+ * `--out` and a `myco.planner.propose-result/1` document on stdout; nothing is approved,
+ * registered, sealed or run, and `run` is unchanged by it.
  */
-import { existsSync, readFileSync, statSync, writeFileSync } from "node:fs";
-import { resolve } from "node:path";
+import { existsSync, lstatSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { dirname, resolve } from "node:path";
 import { isSafeId } from "../gate/api.ts";
 import { fileEvidenceReader, type TaskRegistry } from "../gate/gate.ts";
 import { loadPolicyConfig } from "../policy/config.ts";
@@ -81,11 +87,13 @@ import {
   openLiveModel,
   parseSpendCapUsd,
 } from "./live-agent.ts";
+import { LiveProposer, type PlanTextModelFactory } from "./live-proposer.ts";
 import { type DoneCheck, duplicateKeyIn, type Plan, parsePlan, validatePlan } from "./plan.ts";
 import {
   ProposalRefused,
   type ProposePlanResult,
   proposePlan,
+  RECORDING_SCHEMA,
   RecordedProposer,
 } from "./propose.ts";
 import {
@@ -454,7 +462,7 @@ type LiveSeam = "none" | "desktop" | "guest";
  */
 function parseArgs(argv: readonly string[], seam: LiveSeam): Invocation {
   const [command, ...rest] = argv;
-  if (command !== "run") throw new Usage("the only subcommand is: run");
+  if (command !== "run") throw new Usage("the subcommands are: run, propose");
   const values = new Map<string, string>();
   const flags = new Set<string>();
   for (let i = 0; i < rest.length; i += 1) {
@@ -685,13 +693,18 @@ function observedGate(gate: StepGate, hooks: PlanRunHooks): StepGate {
   };
 }
 
-/** Run the command. Returns the exit code; throws only on an unexpected failure. */
+/**
+ * Run the command. Returns the exit code; throws only on an unexpected failure. `propose`
+ * (slice 6) goes to `planProposeMain` with `propose`'s seams; `run` never reads them.
+ */
 export async function planRunMain(
   argv: readonly string[],
   io: PlanRunIO,
   hooks: PlanRunHooks = {},
   live?: PlanRunLive,
+  propose?: PlanProposeSeams,
 ): Promise<number> {
+  if (argv[0] === "propose") return planProposeMain(argv.slice(1), io, propose);
   if (argv.length === 1 && (argv[0] === "--help" || argv[0] === "-h")) {
     io.out(PLAN_RUN_USAGE);
     return PLAN_RUN_EXIT.USAGE;
@@ -899,6 +912,179 @@ export async function planRunMain(
     verified: run.verified,
     rounds: run.trace,
   });
+}
+
+// ---------------------------------------------------------------------------
+// myco plan propose (slice 6)
+// ---------------------------------------------------------------------------
+
+export const PROPOSE_RESULT_SCHEMA = "myco.planner.propose-result/1";
+
+/** `propose`'s exit codes: the same numbers as `run`'s for the same meaning. */
+export const PLAN_PROPOSE_EXIT = {
+  PROPOSED: 0,
+  USAGE: PLAN_RUN_EXIT.USAGE,
+  PLAN_INVALID: PLAN_RUN_EXIT.PLAN_INVALID,
+  PROPOSAL_REFUSED: PLAN_RUN_EXIT.PROPOSAL_REFUSED,
+} as const;
+
+export type PlanProposeExitName = keyof typeof PLAN_PROPOSE_EXIT;
+
+export const PLAN_PROPOSE_USAGE = `usage:
+  myco plan propose --goal <text> --out <file> --model ${LIVE_MODEL}
+                    --secrets-file <path> --spend-cap-usd <n>
+
+Asks the live model, once, for a plan for the goal and writes its raw reply to --out as a
+myco.planner.recording/1 file (--out must not exist; it is never overwritten). Nothing is
+approved, registered or run: run it with myco plan run --recorded <out> --goal <same text>.
+The key is read from --secrets-file, never env; the call is refused before it is made if it
+could cross --spend-cap-usd, in dollars. No retry, no fallback.
+exit: 0 proposed, 3 usage, 7 invalid plan (the recording is still written), 9 failed,
+      10 proposal refused
+`;
+
+/** Test seams for `propose`. The shell passes none: the client is `createPlanTextModel`. */
+export interface PlanProposeSeams {
+  readonly client?: PlanTextModelFactory;
+}
+
+const PROPOSE_FLAGS = ["--goal", "--out", "--model", "--secrets-file", "--spend-cap-usd"];
+
+interface ProposeInvocation {
+  readonly goal: string;
+  readonly out: string;
+  readonly secretsFile: string;
+  readonly spendCapMicros: number;
+}
+
+/** Every flag required, once each; `run`'s flags refused; `--out` must not exist. Reads nothing. */
+function parseProposeArgs(argv: readonly string[]): ProposeInvocation {
+  const values = new Map<string, string>();
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i] as string;
+    if (!PROPOSE_FLAGS.includes(arg)) {
+      if (VALUE_FLAGS.includes(arg) || BOOL_FLAGS.includes(arg))
+        throw new Usage(`${arg} goes only with myco plan run`);
+      throw new Usage("an unknown option or argument was given");
+    }
+    const value = argv[i + 1];
+    if (value === undefined || value === "" || value.startsWith("--"))
+      throw new Usage(`${arg} needs a value`);
+    if (values.has(arg)) throw new Usage(`${arg} given twice`);
+    values.set(arg, value);
+    i += 1;
+  }
+  const missing = PROPOSE_FLAGS.find((flag) => !values.has(flag));
+  if (missing !== undefined) throw new Usage(`${missing} is required`);
+  const goal = values.get("--goal") as string;
+  if (goal.trim() === "") throw new Usage("--goal must not be blank");
+  if (values.get("--model") !== LIVE_MODEL)
+    throw new Usage(`propose calls only the baseline planner's model: --model ${LIVE_MODEL}`);
+  const spendCapMicros = parseSpendCapUsd(values.get("--spend-cap-usd") as string);
+  if (spendCapMicros === undefined)
+    throw new Usage(
+      "--spend-cap-usd must be a positive dollar amount, at most 999999.999999, like 1 or 0.5",
+    );
+  const out = values.get("--out") as string;
+  let exists = true;
+  try {
+    lstatSync(out);
+  } catch {
+    exists = false;
+  }
+  if (exists) throw new Usage("--out already exists; it is never overwritten");
+  let parentIsDir = false;
+  try {
+    parentIsDir = statSync(dirname(resolve(out))).isDirectory();
+  } catch {
+    parentIsDir = false;
+  }
+  if (!parentIsDir) throw new Usage("--out's folder is not a directory");
+  return { goal, out, secretsFile: values.get("--secrets-file") as string, spendCapMicros };
+}
+
+/**
+ * `myco plan propose`: arguments (exit 3), the key from `--secrets-file` (exit 3, no request),
+ * one metered model call (exit 10 on a refusal), the raw reply written to `--out` exclusively,
+ * then `parsePlan` and `validatePlan` over the written recording (exit 7, recording kept, or
+ * 0). Prints one `myco.planner.propose-result/1` document from the call on. Nothing is
+ * approved, registered, sealed or run.
+ */
+export async function planProposeMain(
+  argv: readonly string[],
+  io: PlanRunIO,
+  seams: PlanProposeSeams = {},
+): Promise<number> {
+  const usage = (message: string): number => {
+    io.err(`myco plan propose: ${message}\n${PLAN_PROPOSE_USAGE}`);
+    return PLAN_PROPOSE_EXIT.USAGE;
+  };
+  if (argv.length === 1 && (argv[0] === "--help" || argv[0] === "-h")) {
+    io.out(PLAN_PROPOSE_USAGE);
+    return PLAN_PROPOSE_EXIT.USAGE;
+  }
+  let inv: ProposeInvocation;
+  try {
+    inv = parseProposeArgs(argv);
+  } catch (error) {
+    if (!(error instanceof Usage)) throw error;
+    return usage(error.message);
+  }
+  let proposer: LiveProposer;
+  try {
+    proposer = new LiveProposer({
+      secretsFile: inv.secretsFile,
+      spendCapMicros: inv.spendCapMicros,
+      ...(seams.client === undefined ? {} : { client: seams.client }),
+    });
+  } catch (error) {
+    if (!(error instanceof LiveKeyUnavailable)) throw error;
+    return usage(error.message);
+  }
+  const finish = (
+    name: PlanProposeExitName,
+    refusal: { stage: string; code: string; detail: string } | null,
+    steps: number | null,
+  ): number => {
+    const doc = {
+      schema: PROPOSE_RESULT_SCHEMA,
+      exit: { code: PLAN_PROPOSE_EXIT[name], name },
+      refusal: refusal === null ? null : { stage: refusal.stage, code: refusal.code },
+      steps,
+      spend: proposer.spend(),
+    };
+    io.out(`${JSON.stringify(doc, null, 2)}\n`);
+    if (refusal !== null) io.err(`myco plan propose: ${refusal.code}: ${refusal.detail}\n`);
+    io.err(`myco plan propose: ${name} (exit ${PLAN_PROPOSE_EXIT[name]})\n`);
+    return PLAN_PROPOSE_EXIT[name];
+  };
+
+  let reply: string;
+  try {
+    reply = await proposer.propose(inv.goal);
+  } catch (error) {
+    if (!(error instanceof ProposalRefused)) throw error;
+    return finish(
+      "PROPOSAL_REFUSED",
+      { stage: "propose", code: error.code, detail: error.detail },
+      null,
+    );
+  }
+  // The raw reply, byte for byte, in a recording `plan run --recorded` replays. Created
+  // exclusively: a path that appeared during the call is left as it is (exit 3).
+  const recordingText = `${JSON.stringify({ schema: RECORDING_SCHEMA, goal: inv.goal, response: reply }, null, 2)}\n`;
+  try {
+    writeFileSync(inv.out, recordingText, { flag: "wx" });
+  } catch {
+    const { spentMicros } = proposer.spend();
+    return usage(
+      `--out could not be created (it is never overwritten); the call was made and booked ${spentMicros} microdollars`,
+    );
+  }
+  // Checked through the written recording, so the verdict is the one `plan run --recorded` gives.
+  const checked = await proposePlan(new RecordedProposer(recordingText), inv.goal);
+  if (!checked.ok) return finish("PLAN_INVALID", checked, null);
+  return finish("PROPOSED", null, checked.plan.steps.length);
 }
 
 /**
