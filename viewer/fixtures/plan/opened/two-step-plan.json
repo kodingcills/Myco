@@ -1,0 +1,25 @@
+{
+  "schema": "myco.planner.plan/1",
+  "steps": [
+    {
+      "id": "milk",
+      "instruction": "put milk on the list first",
+      "dependsOn": [],
+      "doneCheck": {
+        "family": "todo-items",
+        "stateFile": "milk.json",
+        "spec": { "items": ["milk"] }
+      }
+    },
+    {
+      "id": "bread",
+      "instruction": "then put bread on the list",
+      "dependsOn": ["milk"],
+      "doneCheck": {
+        "family": "todo-items",
+        "stateFile": "bread.json",
+        "spec": { "items": ["bread"] }
+      }
+    }
+  ]
+}
