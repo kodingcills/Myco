@@ -80,9 +80,12 @@ fresh clone.
 Each stage stops the command before the next one starts.
 
 1. **Arguments** (exit 3). Approval is never implicit. Without `--approve-all` or
-   `--approvals` the command refuses before it reads anything. The agent script and the
-   approvals file are loaded at this stage, so a bad one is refused before any step runs.
-   `--trace` must not exist yet; it is never overwritten.
+   `--approvals` the command refuses before it reads anything. The agent script, the
+   approvals file, the `--plan` file and the `--recorded` recording are read at this stage,
+   so one that cannot be read (missing, a directory, a dangling symlink, no read permission)
+   is refused here, with no trace, on every agent path (#1279). A bad agent script or
+   approvals file is refused before any step runs. `--trace` must not exist yet; it is never
+   overwritten.
 2. **The plan.** `--plan` is parsed and validated with slice 1's `parsePlan` and
    `validatePlan`. `--recorded` replays a recorded model reply through `RecordedProposer`
    (below), and its text goes through the same two functions. A refusal exits 7 (or 10 when
@@ -99,6 +102,10 @@ Each stage stops the command before the next one starts.
 4. **The run.** Slice 2's `runPlan` runs against the real gate: `createGate` over
    `fileEvidenceReader(<evidence-root>)`, through `planGate`, with every result required to
    be about this step and this run. The agent is told only each step's id and instruction.
+   The reference files are sealed first ([The first seal](#the-first-seal)). When the seal
+   is refused, the run stops there, before the worker acts (#1266): no step runs, the run
+   ends `STEP_UNCERTAIN` (exit 2) with a `seal` refusal in the trace, and the command tells
+   the operator to set the run up afresh under a new `--run`.
 
 ## Done-check kinds
 
@@ -162,8 +169,9 @@ They only ever withhold `verified`, never grant it:
   finds it is not set-up trust: an earlier run's worker may have changed a reference file and
   left it. So the seal a run checks against is the first one ever taken of its run directory,
   as described in [The first seal](#the-first-seal). A run whose reference files differ from
-  it verifies nothing: every step is `uncertain`, the run ends `STEP_UNCERTAIN` (exit 2), and
-  no dependent runs.
+  it verifies nothing: `myco plan run` stops before the worker acts and ends `STEP_UNCERTAIN`
+  (exit 2), and for any other caller of `runPlan` with `planGate` every step is `uncertain`
+  and no dependent runs.
 - A check that names a colour class ("purple") instead of an exact value makes the gate answer
   `uncertain`, even when every check holds. So do the deck audit's `SHAPE_SET` and
   `ATTRIBUTE_DIFFERS` rules. The step is not verified, the run ends `STEP_UNCERTAIN` (exit 2),
@@ -217,7 +225,10 @@ acts, in `myco plan run` and for any caller of `runPlan` with `planGate`.
   `--first-run` on a used run directory). The worker can delete it, so its absence proves
   nothing, and no run is ever sealed because the marker is missing.
 
-A run verifies nothing (every step `uncertain`, exit 2) when any of these holds:
+A run's seal is refused, and the run verifies nothing, when any of these holds. `myco plan
+run` then stops before the worker acts: no step runs, the trace's `refusal` has stage `seal`
+and the seal's code, and the exit is `STEP_UNCERTAIN` (2). A caller of `runPlan` with
+`planGate` gets every step `uncertain` (exit 2 in the same sense).
 
 - a reference file's sha256 differs from the first seal, including a file that could not be
   read then and can be now;
@@ -240,16 +251,30 @@ as before.
 
 An honest `--first-run` on a freshly set-up run directory verifies as before. A plain retry on
 it (no `--first-run`, same store, same path) verifies again, because its reference files still
-match the first seal. If you forget `--first-run`, the run is refused and its worker has
-already acted, so the run directory is used. To start again after any refusal, set the run up
-afresh under a new `--run`, and run it with `--first-run`.
+match the first seal. If you forget `--first-run`, the run is refused before its worker acts
+(#1266), but it has left the marker, so the run directory counts as used: a later
+`--first-run` on it is refused too. The refused run says so:
+
+```
+myco plan run: the run directory's seal was refused, so nothing can be verified and no step ran; set the run up afresh under a new --run and run that with --first-run. Do not re-run this run directory with --first-run.
+```
+
+To start again after any refusal, set the run up afresh under a new `--run`, and run it with
+`--first-run`.
+
+Only `--first-run` asks for a first seal. A `firstRun` field in the plan, a recorded model
+reply or recording, the approvals file, the agent script or the agent trace is refused as an
+unknown field, and no environment variable asks for one (`test/planner/hardening.test.ts`).
 
 What it does not cover:
 
 - **An operator who passes `--first-run` on a run directory that is not fresh from set-up.**
   The flag is the operator's own set-up statement. When the store holds no first seal for the
   run directory and the worker has removed the marker, nothing can tell a used run directory
-  from a fresh one. This is the set-up trust the ruling leaves to the operator.
+  from a fresh one. This is the set-up trust the ruling leaves to the operator. It includes a
+  plain run of a plan that reads no reference file (it is not refused, so its worker acts)
+  whose worker, or another process, forged a reference file and removed the marker, followed
+  by `--first-run` of a plan that reads it.
 - **A process that can write the operator's seal store.** It could write a first seal that
   names forged digests, or remove a first seal. Only the operator's own account writes there.   The scripted agent writes only under `<evidence-root>/<run>/`, the store must not overlap
   the evidence root, and a run directory with a symlink into the store is refused.
@@ -267,8 +292,8 @@ Each outcome has its own code.
 |---|---|---|
 | 0 | `ALL_VERIFIED` | Every step has a verified, accepted gate result. |
 | 1 | `STEP_REFUTED` | The gate refuted a step: its saved state does not meet the done-check. Nothing after it ran. |
-| 2 | `STEP_UNCERTAIN` | The gate could not decide a step (missing, unreadable or corrupt state, or an inconsistent result). Never treated as verified. |
-| 3 | `USAGE` | A bad invocation, including no approval given. Nothing is read past the arguments, nothing runs, and no trace is written. Some refusals come later and keep the same promise (nothing registered, sealed or run, no trace): a replay trace that names a step the plan does not have, a live C1 plan with a step that is not a Calc done-check, a live C1 plan with a name the Windows guest would not keep as written or a step whose state file is another step's sealed fixture (see "The C1 desktop"), and a `--live` secrets file that cannot be read or holds no key. A missing, malformed or array-wrapped `--policy-config` exits 3 at the arguments. With `--live` from the shell, a missing, malformed or array-wrapped `--guest-vm` also exits 3 at the arguments, before the policy config is read. `--help` also exits 3, because 0 means verified and nothing else. |
+| 2 | `STEP_UNCERTAIN` | The gate could not decide a step (missing, unreadable or corrupt state, or an inconsistent result), or the run's seal was refused, in which case no step ran ([The first seal](#the-first-seal)). Never treated as verified. |
+| 3 | `USAGE` | A bad invocation, including no approval given and an input file (`--plan`, `--approvals`, `--recorded`, the agent script or trace) that cannot be read. Nothing is read past the arguments, nothing runs, and no trace is written. Some refusals come later and keep the same promise (nothing registered, sealed or run, no trace): a replay trace that names a step the plan does not have, a live C1 plan with a step that is not a Calc done-check, a live C1 plan with a name the Windows guest would not keep as written or a step whose state file is another step's sealed fixture (see "The C1 desktop"), and a `--live` secrets file that cannot be read or holds no key. A missing, malformed or array-wrapped `--policy-config` exits 3 at the arguments. With `--live` from the shell, a missing, malformed or array-wrapped `--guest-vm` also exits 3 at the arguments, before the policy config is read. `--help` also exits 3, because 0 means verified and nothing else. |
 | 4 | `NO_PROGRESS` | Steps remain, but none can run. A fail-closed guard: it cannot happen for a validated plan. |
 | 5 | `ROUND_LIMIT` | `--max-rounds` rounds ran (one step each) and steps remain. The default is the number of steps. |
 | 6 | `APPROVAL_REJECTED` | The operator rejected a done-check, or the approvals file is for another plan. Nothing registered, nothing ran. |

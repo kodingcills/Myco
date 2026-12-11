@@ -940,6 +940,8 @@ describe("B2-R3: a retry on the same evidence root never takes a seed the earlie
    * write no longer reaches the seed by the link (#1224 round 2). The forged state a write
    * through the link used to leave is made here by another route, as another process would:
    * the seed holds the worker's bytes and is again a hard link of the file the worker wrote.
+   * Since #1266 N1 the first run's seal is refused (the seed has another hard link), so its
+   * worker never acts: that process also writes the bytes the worker would have written.
    */
   function forgeThroughTheLink(ws: Workspace): void {
     const seed = join(ws.evidenceRoot, RUN_ID, TITLE_SEED_FILE);
@@ -947,6 +949,7 @@ describe("B2-R3: a retry on the same evidence root never takes a seed the earlie
       new Uint8Array(TITLE_SEED),
     );
     rmSync(seed);
+    put(ws.evidenceRoot, join(RUN_ID, HARD_FILE), RED_SEED);
     linkSync(join(ws.evidenceRoot, RUN_ID, HARD_FILE), seed);
   }
 
@@ -955,6 +958,8 @@ describe("B2-R3: a retry on the same evidence root never takes a seed the earlie
     const first = await planRun(ws);
     notVerified(first.trace);
     expect(first.seen.agent).not.toContain("log-done");
+    // The seal refuses the hard-linked seed, so the worker never acted (#1266 N1).
+    expect(first.seen.agent).toEqual([]);
     forgeThroughTheLink(ws);
     // The root now holds a forged seed.
     expect(bytesAt(ws.evidenceRoot, join(RUN_ID, TITLE_SEED_FILE))).toEqual(
