@@ -27,6 +27,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, relative, resolve } from "node:path";
+import ts from "typescript";
 import { describe, expect, it } from "vitest";
 import { type ActionPolicy, workspacePolicy } from "../../src/actions/policy.ts";
 import type { ActResult, AppAdapter, ProgramAction } from "../../src/core/adapter.ts";
@@ -124,6 +125,8 @@ const REVIEWED_NON_ACTUATORS: Record<string, string> = {
     "simulated HcuShellPlanner.act for the dry run; actuates nothing",
   "src/planner/real-agent.ts":
     "replayed Planner.act returns a recorded decision for myco plan run (#1224); actuates nothing",
+  "src/planner/live-agent.ts":
+    "spend meter around the baseline Planner.act for myco plan run --live (#1224 5a): it asks a model for a decision and actuates nothing; the desktop (PlanDesktop.execute) is a separate seam with no live implementation in src/ (5b needs a ruling)",
   "src/foundry/baseline/executor.ts":
     "Foundry baseline-arm harness (TIF-58): external baseline arms, audited by the Foundry scorer; not O's B / B+O agent (follow-up)",
   "src/foundry/baseline/recorder.ts": "records a delivered action; actuates nothing",
@@ -133,15 +136,147 @@ const REVIEWED_NON_ACTUATORS: Record<string, string> = {
 
 const MEMBER = /^\s+(?:async\s+)?(?:act|calcSet|writerAppend)\??\s*[(<]/m;
 
+/** Every TypeScript or JavaScript source extension the toolchain runs: .ts .mts .cts .tsx and the .js forms. */
+const SOURCE_FILE = /\.[cm]?[jt]sx?$/;
+
 function tsFiles(dir: string): string[] {
   const out: string[] = [];
   for (const name of readdirSync(dir)) {
     const p = join(dir, name);
     if (statSync(p).isDirectory()) out.push(...tsFiles(p));
-    else if (name.endsWith(".ts")) out.push(p);
+    else if (SOURCE_FILE.test(name)) out.push(p);
   }
   return out;
 }
+
+const hasModifier = (node: ts.Node, kinds: readonly ts.SyntaxKind[]): boolean =>
+  ts.canHaveModifiers(node) && (ts.getModifiers(node) ?? []).some((m) => kinds.includes(m.kind));
+
+/** A constructor parameter that is also a class member (`readonly`, `public`, `private`, `protected`, `override`). */
+const PARAMETER_PROPERTY = [
+  ts.SyntaxKind.ReadonlyKeyword,
+  ts.SyntaxKind.PublicKeyword,
+  ts.SyntaxKind.PrivateKeyword,
+  ts.SyntaxKind.ProtectedKeyword,
+  ts.SyntaxKind.OverrideKeyword,
+];
+
+/** A member name as written, when it is a plain name, a string, or a computed string literal. */
+function memberName(name: ts.Node | undefined): string | undefined {
+  if (name === undefined) return undefined;
+  if (ts.isIdentifier(name) || ts.isPrivateIdentifier(name)) return name.text.replace(/^#/, "");
+  if (ts.isStringLiteral(name) || ts.isNoSubstitutionTemplateLiteral(name)) return name.text;
+  if (ts.isComputedPropertyName(name)) return memberName(name.expression);
+  return undefined;
+}
+
+/**
+ * Every place `text` declares or assigns a member named `execute`, parsed with the TypeScript
+ * compiler (#1224 slice 5a, the `PlanDesktop.execute` tripwire). It counts, in classes, object
+ * literals, interfaces and type literals:
+ * - a method, `execute() {}` or `async execute() {}`, and a method signature;
+ * - a property, `execute: async () => {}`, `execute: function () {}`, `readonly execute: ...`,
+ *   or a class field `execute = async () => {}`;
+ * - a constructor parameter property, `constructor(readonly execute: ...)` (any of `readonly`,
+ *   `public`, `private`, `protected`, `override`);
+ * - a shorthand property, `{ execute }`;
+ * - a getter or setter named `execute`;
+ * - any of these written with a string or computed string-literal name (`"execute"`,
+ *   `["execute"]`), or a private `#execute`;
+ * - an assignment to it with any assignment operator, `x.execute = ...`, `x["execute"] = ...`,
+ *   `x.execute ??= ...`, `||=`, `&&=`, `+=` and the rest;
+ * - a module or namespace export named `execute`, so that `import * as desktop` is a desktop:
+ *   `export function execute`, `export const execute`, `export class execute`, and an export
+ *   specifier `export { execute }`, `export { run as execute }` or `export { execute } from`.
+ * The pin runs it over every .ts .mts .cts .tsx .js .mjs .cjs .jsx file under src/ and scripts/.
+ * It does NOT see:
+ * - a name built at run time (`["exe" + "cute"]`, a variable key, a `Proxy` trap, `eval`);
+ * - `Object.defineProperty`, `Object.defineProperties` or `Reflect.set`;
+ * - a member copied in from elsewhere: a spread, a class mixin, `Object.assign` of another
+ *   object, or a class that inherits `execute` from a base class declared outside the scan;
+ * - an `execute` declared outside src/ and scripts/ (a dependency, test/, another package) and
+ *   handed in from there, for example `import * as desktop` of such a module;
+ * - an export by destructuring, `export const { execute } = other`;
+ * - a file whose extension is none of those above.
+ */
+function executeMembers(text: string, fileName = "probe.ts"): number {
+  const source = ts.createSourceFile(fileName, text, ts.ScriptTarget.Latest, false);
+  let found = 0;
+  const visit = (node: ts.Node): void => {
+    if (
+      (ts.isMethodDeclaration(node) ||
+        ts.isMethodSignature(node) ||
+        ts.isPropertyDeclaration(node) ||
+        ts.isPropertySignature(node) ||
+        ts.isPropertyAssignment(node) ||
+        ts.isShorthandPropertyAssignment(node) ||
+        ts.isGetAccessorDeclaration(node) ||
+        ts.isSetAccessorDeclaration(node) ||
+        (ts.isParameter(node) && hasModifier(node, PARAMETER_PROPERTY))) &&
+      memberName(node.name) === "execute"
+    )
+      found += 1;
+    // A module export named `execute`: the module object itself has the member.
+    if (
+      ((ts.isFunctionDeclaration(node) || ts.isClassDeclaration(node)) &&
+        hasModifier(node, [ts.SyntaxKind.ExportKeyword]) &&
+        memberName(node.name) === "execute") ||
+      (ts.isVariableStatement(node) &&
+        hasModifier(node, [ts.SyntaxKind.ExportKeyword]) &&
+        node.declarationList.declarations.some((d) => memberName(d.name) === "execute")) ||
+      (ts.isExportSpecifier(node) && memberName(node.name) === "execute")
+    )
+      found += 1;
+    if (
+      ts.isBinaryExpression(node) &&
+      node.operatorToken.kind >= ts.SyntaxKind.FirstAssignment &&
+      node.operatorToken.kind <= ts.SyntaxKind.LastAssignment &&
+      ((ts.isPropertyAccessExpression(node.left) && memberName(node.left.name) === "execute") ||
+        (ts.isElementAccessExpression(node.left) &&
+          memberName(node.left.argumentExpression) === "execute"))
+    )
+      found += 1;
+    ts.forEachChild(node, visit);
+  };
+  visit(source);
+  return found;
+}
+
+/**
+ * Every file in src/ that declares an `execute` member, with how many it declares and why none
+ * of them is a live `PlanDesktop` (an unguarded actuator path; see the pin below).
+ */
+const EXECUTE_MEMBERS: Record<string, { readonly count: number; readonly reason: string }> = {
+  "src/planner/real-agent.ts": {
+    count: 2,
+    reason:
+      "the PlanDesktop interface's execute signature, and the replayed desktop, which returns a recorded effect and actuates nothing (#1224)",
+  },
+  "src/baseline/c1.ts": {
+    count: 1,
+    reason:
+      "connectC1: the C1 baseline arm's Cua guest channel for the baseline sweep, not a PlanDesktop; no planner module or myco-plan entry names it (pinned below)",
+  },
+  "src/baseline/hcu-shell/hcu-gui.ts": {
+    count: 1,
+    reason:
+      "connectHcuGui: the hcu+shell baseline arm's GUI channel, not a PlanDesktop; no planner module or myco-plan entry names it (pinned below)",
+  },
+  "src/baseline/hcu-shell/trial.ts": {
+    count: 1,
+    reason: "the HcuGui interface's execute signature (the hcu+shell arm); declares no body",
+  },
+  "src/baseline/hcu-shell-live/simulated.ts": {
+    count: 1,
+    reason:
+      "the $0 simulated hcu+shell GUI, which returns a fixed delivered outcome and actuates nothing",
+  },
+  "src/skills/arm.ts": {
+    count: 1,
+    reason:
+      "SkillTrial.execute runs a skill trial with advice; a property signature, not a desktop",
+  },
+};
 
 describe("every actuator path is guarded: enumeration", () => {
   it("the entry points are the closed ACTUATOR_IDS, each with a wrapper", () => {
@@ -169,6 +304,87 @@ describe("every actuator path is guarded: enumeration", () => {
       .map((f) => relative(ROOT, f))
       .filter((f) => !known.has(f));
     expect(unclassified).toEqual([]);
+  });
+
+  // #1224 slice 5a: `PlanDesktop.execute` is an actuator path (a live desktop performs the
+  // agent's action). It is not yet guarded by a policed wrapper, so src/ may hold no live
+  // implementation of it: the only one is the replayed desktop, which returns a recorded effect
+  // and actuates nothing. Every `execute` member in src/ and scripts/, in any of the shapes
+  // `executeMembers` lists, whatever types it names, is counted per file against
+  // EXECUTE_MEMBERS. A desktop written in one of those shapes, in a new file or beside a
+  // classified one, fails here until it is ruled on, wrapped and classified. The shapes it does
+  // not see are listed on `executeMembers`; the shell refusal itself is held end to end by the
+  // spawned-entry test in test/planner/live-agent.test.ts.
+  it("every execute member in src/ and scripts/ is classified, so PlanDesktop.execute has no live implementation", () => {
+    const declared: Record<string, number> = {};
+    for (const file of [...tsFiles(SRC), ...tsFiles(join(ROOT, "scripts"))]) {
+      const text = readFileSync(file, "utf8");
+      if (!text.includes("execute")) continue;
+      const count = executeMembers(text, file);
+      if (count > 0) declared[relative(ROOT, file)] = count;
+    }
+    expect(declared).toEqual(
+      Object.fromEntries(Object.entries(EXECUTE_MEMBERS).map(([f, { count }]) => [f, count])),
+    );
+    expect(executeMembers(readFileSync(join(SRC, "planner", "live-agent.ts"), "utf8"))).toBe(0);
+    // Handing an existing guest channel to the live seam would add no `execute` member, so it is
+    // pinned separately: no planner module and no myco-plan entry names one.
+    const planEntries = [
+      ...tsFiles(join(SRC, "planner")),
+      join(ROOT, "scripts", "myco-plan.ts"),
+    ].filter((f) => /\bconnect(?:C1|HcuGui|Gui)\b/.test(readFileSync(f, "utf8")));
+    expect(planEntries.map((f) => relative(ROOT, f))).toEqual([]);
+  });
+
+  it("the execute scan bites: each shape executeMembers lists is counted", () => {
+    const shapes: Record<string, string> = {
+      "async method naming PlanDesktop":
+        "const d: PlanDesktop = { async screenshot() { return s; }, async execute(a) { return e; } };",
+      "arrow property naming PlanDesktop":
+        "const d: PlanDesktop = { screenshot: async () => s, execute: async (a) => e };",
+      "method typed only through LiveDesktopFactory":
+        "export const f: LiveDesktopFactory = () => ({ async screenshot() { return s; }, async execute() { return e; } });",
+      "function-expression property": "const d = { execute: function (a) { return e; } };",
+      "shorthand property": "const execute = async () => e; export const d = { execute };",
+      "class method": "class D { async execute(a: Action) { return e; } }",
+      "class arrow field": "class D { readonly execute = async (a: Action) => e; }",
+      "quoted name": 'const d = { "execute": async () => e };',
+      "computed literal name": 'const d = { ["execute"]: async () => e };',
+      getter: "const d = { get execute() { return run; } };",
+      "assigned afterwards": "const d = {} as PlanDesktop; d.execute = async () => e;",
+      "element-assigned afterwards": 'const d = {} as PlanDesktop; d["execute"] = async () => e;',
+      "constructor parameter property":
+        "class D implements PlanDesktop { constructor(readonly execute: (a: Action) => Promise<DesktopEffect>) {} }",
+      "private parameter property": "class D { constructor(private execute: Run) {} }",
+      "logical assignment ??=": "const d = {} as PlanDesktop; d.execute ??= async () => e;",
+      "logical assignment ||=": "const d = {} as PlanDesktop; d.execute ||= async () => e;",
+      "logical assignment &&=": 'const d = {} as PlanDesktop; d["execute"] &&= async () => e;',
+      "compound assignment +=": "d.execute += run;",
+      "exported async function (a module used as the desktop)":
+        "export async function screenshot() { return s; } export async function execute(a: Action) { return e; }",
+      "exported const": "export const execute = async (a: Action) => e;",
+      "export specifier": "const execute = async () => e; export { execute };",
+      "renamed export specifier": "const run = async () => e; export { run as execute };",
+      "re-export": 'export { execute } from "./desktop.ts";',
+      "CommonJS export": "module.exports.execute = async () => e;",
+    };
+    for (const [name, text] of Object.entries(shapes))
+      expect(executeMembers(text), name).toBeGreaterThan(0);
+    // The method form is counted in every source extension the scan reads.
+    for (const ext of [".ts", ".mts", ".cts", ".tsx", ".js", ".mjs", ".cjs", ".jsx"]) {
+      expect(SOURCE_FILE.test(`desktop${ext}`), ext).toBe(true);
+      expect(
+        executeMembers("const d = { async execute(a) { return e; } };", `desktop${ext}`),
+        ext,
+      ).toBe(1);
+    }
+    // A call is not a declaration, a plain parameter is not a member, and an unexported
+    // function is not a module member (it is counted once it is exported or put in an object).
+    expect(executeMembers("await desktop.execute(action);")).toBe(0);
+    expect(executeMembers("function run(execute: Run) { return execute(a); }")).toBe(0);
+    expect(executeMembers("class D { constructor(execute: Run) {} }")).toBe(0);
+    expect(executeMembers("async function execute(a: Action) { return e; }")).toBe(0);
+    expect(executeMembers("if (d.execute === undefined) throw e;")).toBe(0);
   });
 
   it("the structural interfaces accept the real ones (type-level)", () => {

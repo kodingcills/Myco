@@ -6,14 +6,21 @@
  *   myco plan run (--plan <file> | --recorded <file> --goal <text>)
  *                 --evidence-root <dir> --run <runId>
  *                 (--agent scripted:<file>
- *                  | --agent real --agent-kind <kind> --model <id> --replay <trace>)
+ *                  | --agent real --agent-kind <kind> --model <id> --replay <trace>
+ *                  | --agent real --agent-kind <kind> --model <id> --live
+ *                    --secrets-file <path> --spend-cap-usd <n>)
  *                 (--approve-all | --approvals <file>) --trace <file> [--max-rounds <n>]
  *                 [--first-run]
  *
  * `--agent real` (#1224, Track V) drives the real-agent adapter (`real-agent.ts`) from a
  * recorded agent trace. It is never a default: without it the scripted agent runs exactly as
  * before. The agent kind and model are named explicitly and must be the ones the trace was
- * recorded with. This command never makes a live model call.
+ * recorded with. Replay never makes a live model call and never reads a key.
+ *
+ * `--live` (slice 5a) swaps the recorded replies for the live model (`live-agent.ts`): the
+ * baseline `createPlanner`, its key read from `--secrets-file` only once the plan is approved,
+ * every call metered against `--spend-cap-usd`. The desktop comes only through the
+ * `PlanRunLive` seam, which only tests fill; from the shell `--live` exits 3 until slice 5b.
  *
  * `--first-run` is the operator's statement that the run directory is as the task set-up left
  * it and was never run: only such a run writes the run directory's first seal (see
@@ -41,6 +48,16 @@ import { existsSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { isSafeId } from "../gate/api.ts";
 import { fileEvidenceReader, type TaskRegistry } from "../gate/gate.ts";
 import { type AgentScript, AgentScriptRefused, loadAgentScript, scriptedAgent } from "./agents.ts";
+import {
+  LIVE_MODEL,
+  type LiveClientFactory,
+  type LiveDesktopFactory,
+  LiveKeyUnavailable,
+  type LiveSpend,
+  liveBackend,
+  openLiveModel,
+  parseSpendCapUsd,
+} from "./live-agent.ts";
 import { type DoneCheck, duplicateKeyIn, type Plan, parsePlan, validatePlan } from "./plan.ts";
 import {
   ProposalRefused,
@@ -93,17 +110,30 @@ export const APPROVALS_SCHEMA = "myco.planner.approvals/1";
 /** The one message for a command that failed unexpectedly: it quotes nothing. */
 export const PLAN_RUN_FAILED_TEXT = "myco plan run: the command failed; nothing is claimed\n";
 
+/**
+ * Why `--live` refuses from the shell in slice 5a: no desktop channel is wired yet. The refusal
+ * comes as soon as the agent flags are checked, so no input file (the plan, an approvals file,
+ * a recorded proposal) and no key has been read, and nothing has run.
+ */
+export const LIVE_DESKTOP_UNAVAILABLE =
+  "--live: live desktop not available until slice 5b; no plan, approvals, proposal or key was read, and nothing ran";
+
 export const PLAN_RUN_USAGE = `usage:
   myco plan run (--plan <file> | --recorded <file> --goal <text>)
                 --evidence-root <dir> --run <runId>
                 (--agent scripted:<file>
-                 | --agent real --agent-kind <kind> --model <id> --replay <trace>)
+                 | --agent real --agent-kind <kind> --model <id> --replay <trace>
+                 | --agent real --agent-kind <kind> --model ${LIVE_MODEL} --live
+                   --secrets-file <path> --spend-cap-usd <n>)
                 (--approve-all | --approvals <file>) --trace <file> [--max-rounds <n>]
                 [--first-run]
 
 Runs a plan through operator approval, then the real gate. Approval is never implicit.
 --first-run: the run directory is fresh from set-up; seal its reference files now.
 --agent real: replay a recorded real-agent trace (kind: ${REAL_AGENT_KINDS.join(", ")}); no live call.
+--live: drive the live model instead (the key is read from --secrets-file, never env; every
+        call is refused before it is made if it could cross --spend-cap-usd, in dollars).
+        Not available from the shell until slice 5b wires a live desktop.
 exit: 0 all verified, 1 step refuted, 2 step uncertain, 3 usage, 4 no progress,
       5 round limit, 6 approval rejected, 7 invalid plan, 8 agent failed, 9 failed,
       10 proposal refused
@@ -119,6 +149,18 @@ export interface PlanRunHooks {
   readonly onAgentStep?: (stepId: string) => void;
   readonly onGateCheck?: (stepId: string) => void;
   readonly onRegister?: (taskIds: readonly string[]) => void;
+}
+
+/**
+ * The live backend's seams (#1224 slice 5a). Only tests pass them: the process entry
+ * (`planRunProcess`) passes none, so `--live` from the shell refuses until slice 5b wires a
+ * desktop channel. They are used only with `--live`; every other run ignores them.
+ */
+export interface PlanRunLive {
+  /** The desktop each live step acts on. */
+  readonly desktop: LiveDesktopFactory;
+  /** Builds the model client from the key read from `--secrets-file`. Default: `liveModelClient`. */
+  readonly client?: LiveClientFactory;
 }
 
 // ---------------------------------------------------------------------------
@@ -138,8 +180,10 @@ const VALUE_FLAGS = [
   "--agent-kind",
   "--model",
   "--replay",
+  "--secrets-file",
+  "--spend-cap-usd",
 ];
-const BOOL_FLAGS = ["--approve-all", "--first-run"];
+const BOOL_FLAGS = ["--approve-all", "--first-run", "--live"];
 
 type Source =
   | { readonly kind: "plan-file"; readonly file: string }
@@ -160,7 +204,15 @@ type ApprovalEntry =
 /** Which adapter performs the steps. Built once the registry exists (its write guard). */
 type AgentChoice =
   | { readonly kind: "scripted"; readonly script: AgentScript }
-  | { readonly kind: "real"; readonly trace: AgentTrace };
+  | { readonly kind: "real"; readonly trace: AgentTrace }
+  | {
+      readonly kind: "live";
+      readonly agentKind: RealAgentKind;
+      readonly model: string;
+      /** Read only when the live backend opens, after approval and before anything is sealed. */
+      readonly secretsFile: string;
+      readonly spendCapMicros: number;
+    };
 
 interface Invocation {
   readonly source: Source;
@@ -231,19 +283,48 @@ function readText(file: string, what: string): string {
 }
 
 /**
- * `--agent scripted:<file>`, or `--agent real` with all of `--agent-kind`, `--model` and
- * `--replay`. The real adapter is never chosen without `--agent real`, and its flags are
- * refused with any other adapter, so a stray `--replay` never changes what runs.
+ * `--agent scripted:<file>`, or `--agent real` with `--agent-kind` and `--model` and either
+ * `--replay <trace>` or `--live --secrets-file <path> --spend-cap-usd <n>`. The real adapter is
+ * never chosen without `--agent real`, the live backend never without `--live`, and each flag is
+ * refused where it does not belong, so a stray flag never changes what runs. The secrets file
+ * is not read here: only its path is kept.
  */
-function parseAgentChoice(values: ReadonlyMap<string, string>): AgentChoice {
+function parseAgentChoice(
+  values: ReadonlyMap<string, string>,
+  flags: ReadonlySet<string>,
+): AgentChoice {
   const agentSpec = values.get("--agent");
   if (agentSpec === undefined) throw new Usage("--agent is required");
   const kind = values.get("--agent-kind");
   const model = values.get("--model");
   const replay = values.get("--replay");
+  const live = flags.has("--live");
+  const secretsFile = values.get("--secrets-file");
+  const capText = values.get("--spend-cap-usd");
+  if (!live && (secretsFile !== undefined || capText !== undefined))
+    throw new Usage("--secrets-file and --spend-cap-usd go only with --live");
+  if (live) {
+    if (agentSpec !== "real") throw new Usage("--live goes only with --agent real");
+    if (replay !== undefined) throw new Usage("give one of --live and --replay, not both");
+    if (kind === undefined || model === undefined)
+      throw new Usage("--agent real --live needs --agent-kind and --model");
+    if (!REAL_AGENT_KINDS.includes(kind as RealAgentKind))
+      throw new Usage(`--agent-kind must be one of: ${REAL_AGENT_KINDS.join(", ")}`);
+    if (model !== LIVE_MODEL)
+      throw new Usage(`--live drives only the baseline planner's model: --model ${LIVE_MODEL}`);
+    if (secretsFile === undefined)
+      throw new Usage("--live needs --secrets-file <path>; the key is never read from env");
+    if (capText === undefined) throw new Usage("--live needs --spend-cap-usd <n>");
+    const spendCapMicros = parseSpendCapUsd(capText);
+    if (spendCapMicros === undefined)
+      throw new Usage(
+        "--spend-cap-usd must be a positive dollar amount, at most 999999.999999, like 1 or 0.5",
+      );
+    return { kind: "live", agentKind: kind as RealAgentKind, model, secretsFile, spendCapMicros };
+  }
   if (agentSpec === "real") {
     if (kind === undefined || model === undefined || replay === undefined)
-      throw new Usage("--agent real needs --agent-kind, --model and --replay");
+      throw new Usage("--agent real needs --agent-kind, --model and --replay (or --live)");
     if (!REAL_AGENT_KINDS.includes(kind as RealAgentKind))
       throw new Usage(`--agent-kind must be one of: ${REAL_AGENT_KINDS.join(", ")}`);
     let trace: AgentTrace;
@@ -270,7 +351,12 @@ function parseAgentChoice(values: ReadonlyMap<string, string>): AgentChoice {
   }
 }
 
-function parseArgs(argv: readonly string[]): Invocation {
+/**
+ * `liveDesktop` says whether a live desktop was handed in. Without one, `--live` is refused as
+ * soon as the agent flags are checked, before the approvals file, the recorded proposal, the
+ * plan or the key is read.
+ */
+function parseArgs(argv: readonly string[], liveDesktop: boolean): Invocation {
   const [command, ...rest] = argv;
   if (command !== "run") throw new Usage("the only subcommand is: run");
   const values = new Map<string, string>();
@@ -334,7 +420,9 @@ function parseArgs(argv: readonly string[]): Invocation {
     maxRounds = Number(maxText);
   }
 
-  const agent = parseAgentChoice(values);
+  const agent = parseAgentChoice(values, flags);
+  // `--live` with no desktop (the shell, in slice 5a): refused before any input file is read.
+  if (agent.kind === "live" && !liveDesktop) throw new Usage(LIVE_DESKTOP_UNAVAILABLE);
 
   const approval: ApprovalMode =
     approvalsFile === undefined
@@ -422,16 +510,24 @@ interface TraceDocument {
   readonly source: Source["kind"];
   readonly approval: ApprovalMode["kind"];
   /**
-   * Only with `--agent real`: the adapter, the agent kind and model it replayed, and the mode
-   * (always `replay` from this command). A scripted run's trace has no such field, so it is
-   * byte-identical to before.
+   * Only with `--agent real`: the adapter, the agent kind and model, and the mode (`replay`,
+   * or `live` with what the spend meter booked against the cap). A scripted run's trace has no
+   * such field, and a replayed run's has no `spend`, so both are byte-identical to before.
    */
-  readonly agent?: {
-    readonly adapter: "real";
-    readonly kind: RealAgentKind;
-    readonly model: string;
-    readonly mode: "replay";
-  };
+  readonly agent?:
+    | {
+        readonly adapter: "real";
+        readonly kind: RealAgentKind;
+        readonly model: string;
+        readonly mode: "replay";
+      }
+    | {
+        readonly adapter: "real";
+        readonly kind: RealAgentKind;
+        readonly model: string;
+        readonly mode: "live";
+        readonly spend: LiveSpend;
+      };
   readonly exit: { readonly code: number; readonly name: PlanRunExitName };
   readonly outcome: RunOutcome | null;
   readonly refusal: Refusal | null;
@@ -482,6 +578,7 @@ export async function planRunMain(
   argv: readonly string[],
   io: PlanRunIO,
   hooks: PlanRunHooks = {},
+  live?: PlanRunLive,
 ): Promise<number> {
   if (argv.length === 1 && (argv[0] === "--help" || argv[0] === "-h")) {
     io.out(PLAN_RUN_USAGE);
@@ -489,12 +586,14 @@ export async function planRunMain(
   }
   let inv: Invocation;
   try {
-    inv = parseArgs(argv);
+    inv = parseArgs(argv, live !== undefined);
   } catch (error) {
     if (!(error instanceof Usage)) throw error;
     io.err(`myco plan run: ${error.message}\n${PLAN_RUN_USAGE}`);
     return PLAN_RUN_EXIT.USAGE;
   }
+  /** The live backend, once it opens (after approval); its meter is reported in the trace. */
+  let backend: ReturnType<typeof liveBackend> | undefined;
 
   const finish = (
     name: PlanRunExitName,
@@ -512,6 +611,20 @@ export async function planRunMain(
               kind: inv.agent.trace.kind,
               model: inv.agent.trace.model,
               mode: "replay",
+            },
+          }
+        : {}),
+      ...(inv.agent.kind === "live"
+        ? {
+            agent: {
+              adapter: "real",
+              kind: inv.agent.agentKind,
+              model: inv.agent.model,
+              mode: "live",
+              spend: backend?.spend() ?? {
+                capMicros: inv.agent.spendCapMicros,
+                spentMicros: 0,
+              },
             },
           }
         : {}),
@@ -576,6 +689,27 @@ export async function planRunMain(
 
   // Stage 4: the run, against the real gate over the evidence root. The reference files are
   // sealed before the agent acts, and the agent may not write them or another step's files.
+  // The live backend opens here, at the point of use: the key is read from the secrets file
+  // only now, after approval and before anything is registered or sealed. A secrets file that
+  // cannot be read or holds no key is a bad invocation (exit 3, no trace): there is no fallback.
+  if (inv.agent.kind === "live" && live !== undefined) {
+    let client: ReturnType<typeof openLiveModel>;
+    try {
+      client = openLiveModel(inv.agent.secretsFile, live.client);
+    } catch (error) {
+      if (!(error instanceof LiveKeyUnavailable)) throw error;
+      io.err(`myco plan run: ${error.message}\n${PLAN_RUN_USAGE}`);
+      return PLAN_RUN_EXIT.USAGE;
+    }
+    backend = liveBackend({
+      kind: inv.agent.agentKind,
+      model: inv.agent.model,
+      client,
+      desktop: live.desktop,
+      spendCapMicros: inv.agent.spendCapMicros,
+    });
+  }
+
   const tasks: TaskRegistry = approval.tasks;
   hooks.onRegister?.([...tasks.keys()].sort());
   const reader = fileEvidenceReader(inv.evidenceRoot);
@@ -587,10 +721,14 @@ export async function planRunMain(
     firstRun: inv.firstRun,
   });
   const guard = (stepId: string, to: string) => agentWriteProblem(tasks, stepId, to);
-  const agent: StepAgent =
-    inv.agent.kind === "real"
-      ? realAgent(replayBackend(inv.agent.trace), inv.evidenceRoot, inv.runId, { guard })
-      : scriptedAgent(inv.agent.script, inv.evidenceRoot, inv.runId, { guard });
+  // Every adapter lands its writes through `landWrites` under the same guard; none seals.
+  let agent: StepAgent;
+  if (inv.agent.kind === "live") {
+    if (backend === undefined) throw new Error("the live backend did not open");
+    agent = realAgent(backend, inv.evidenceRoot, inv.runId, { guard });
+  } else if (inv.agent.kind === "real")
+    agent = realAgent(replayBackend(inv.agent.trace), inv.evidenceRoot, inv.runId, { guard });
+  else agent = scriptedAgent(inv.agent.script, inv.evidenceRoot, inv.runId, { guard });
   const gate = planGate({ tasks, reader, runId: inv.runId, references });
   const run = await runPlan(approval.plan, {
     agent: observedAgent(agent, hooks),

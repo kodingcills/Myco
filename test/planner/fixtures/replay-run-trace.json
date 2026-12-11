@@ -1,0 +1,29 @@
+{
+  "recordedFrom": "origin/main 7df00508, planRunMain before the live backend (#1224 slice 5a); scenarios in test/planner/office-plan.ts",
+  "scenarios": {
+    "verified": {
+      "exit": 0,
+      "bytes": 919,
+      "sha256": "532b839e1bf07e2a3109ce1b23a7eff8cd9ca660c745ebb54d7750698f90bc7f",
+      "stderr": "myco plan run: ALL_VERIFIED (exit 0)\n"
+    },
+    "title-refuted": {
+      "exit": 1,
+      "bytes": 674,
+      "sha256": "d6349d15b54b81cfd012c3f3cb491b050b5267487dff112ebc8df54a526dbac6",
+      "stderr": "myco plan run: STEP_REFUTED (exit 1)\n"
+    },
+    "seed-write-refused": {
+      "exit": 8,
+      "bytes": 431,
+      "sha256": "ed083b9aac12c59ec0e52054d5dafab0ae8514d05ab6ece6c8770c4eedd16ae7",
+      "stderr": "myco plan run: AGENT_FAILED (exit 8)\n"
+    },
+    "action-refused": {
+      "exit": 8,
+      "bytes": 431,
+      "sha256": "ed083b9aac12c59ec0e52054d5dafab0ae8514d05ab6ece6c8770c4eedd16ae7",
+      "stderr": "myco plan run: AGENT_FAILED (exit 8)\n"
+    }
+  }
+}

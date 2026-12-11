@@ -1,6 +1,7 @@
 /**
  * The two-step office plan the real-agent tests use (`real-agent.test.ts`), and the scripted
- * runs whose run-trace bytes are pinned (`fixtures/scripted-run-trace/`).
+ * runs whose run-trace bytes are pinned (`fixtures/scripted-run-trace.json`), and the replayed
+ * real-agent runs pinned the same way (`fixtures/replay-run-trace.json`).
  *
  * Step `title-note`: on slide 2 of the deck, title "Note", right aligned (an
  * `osworld-instruction` check with a sealed seed). Step `log-done`, after it: a todo-store item.
@@ -152,6 +153,107 @@ export async function scriptedRunTrace(
         RUN_ID,
         "--agent",
         `scripted:${join(work, "agent.json")}`,
+        "--approve-all",
+        "--trace",
+        traceFile,
+        "--first-run",
+      ],
+      { out: (t) => (out += t), err: (t) => (err += t) },
+    );
+    return { code, trace: readFileSync(traceFile), out, err };
+  } finally {
+    if (before === undefined) delete process.env.MYCO_PLANNER_SEAL_STORE;
+    else process.env.MYCO_PLANNER_SEAL_STORE = before;
+    rmSync(work, { recursive: true, force: true });
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Replayed real-agent runs whose run-trace bytes are pinned (`fixtures/replay-run-trace.json`,
+// #1224 slice 5a). Recorded with origin/main's `planRunMain` (7df00508), before the live backend.
+// ---------------------------------------------------------------------------
+
+type TraceTurn = { reply: string; outcome?: string; writes?: ScriptWrite[] };
+
+const turn = (tool: string, args: Record<string, unknown>, writes: ScriptWrite[] = []) => ({
+  reply: JSON.stringify({ tool, arguments: args }),
+  outcome: "delivered",
+  writes,
+});
+const claimTurn = (what: "done" | "failure"): TraceTurn => ({
+  reply: JSON.stringify({ claim: what }),
+});
+const SAVE_DECK = turn("press_key", { x: 480, y: 120, key: "ctrl+s" }, [DECK]);
+const LOG_STEP = {
+  instruction: LOG_INSTRUCTION,
+  turns: [turn("press_key", { x: 10, y: 10, key: "ctrl+s" }, [STORE]), claimTurn("done")],
+};
+
+/** Per scenario, the recorded turns of each step (`log-done` always saves the store). */
+export const REPLAY_SCENARIOS: Readonly<Record<string, Record<string, TraceTurn[]>>> = {
+  verified: { "title-note": [turn("click", { x: 480, y: 120 }), SAVE_DECK, claimTurn("done")] },
+  "title-refuted": { "title-note": [turn("click", { x: 480, y: 120 }), claimTurn("done")] },
+  "seed-write-refused": {
+    "title-note": [
+      turn("press_key", { x: 480, y: 120, key: "ctrl+s" }, [
+        DECK,
+        { to: SEED_FILE, from: "fixtures/done.pptx" },
+      ]),
+      claimTurn("done"),
+    ],
+  },
+  "action-refused": {
+    "title-note": [{ ...turn("click", { x: 1, y: 1 }), outcome: "routing-refused" }],
+  },
+};
+
+/** As `scriptedRunTrace`, for one replayed real-agent scenario (`--agent real --replay`). */
+export async function replayRunTrace(
+  main: Main,
+  scenario: string,
+): Promise<{ code: number; trace: Buffer; out: string; err: string }> {
+  const steps = REPLAY_SCENARIOS[scenario];
+  if (steps === undefined) throw new Error(`no scenario ${scenario}`);
+  const work = mkdtempSync(join(tmpdir(), "myco-plan-replay-pin-"));
+  const before = process.env.MYCO_PLANNER_SEAL_STORE;
+  try {
+    process.env.MYCO_PLANNER_SEAL_STORE = join(work, "seals");
+    put(work, "plan.json", JSON.stringify(PLAN));
+    putFixtures(work);
+    put(
+      work,
+      "trace.json",
+      JSON.stringify({
+        schema: "myco.planner.agent-trace/1",
+        agent: { kind: "computer-use", model: "claude-sonnet-5-5" },
+        steps: {
+          "title-note": { instruction: INSTRUCTION, turns: steps["title-note"] },
+          "log-done": LOG_STEP,
+        },
+      }),
+    );
+    seedEvidence(join(work, "evidence"));
+    const traceFile = join(work, "out", "trace.json");
+    mkdirSync(dirname(traceFile), { recursive: true });
+    let out = "";
+    let err = "";
+    const code = await main(
+      [
+        "run",
+        "--plan",
+        join(work, "plan.json"),
+        "--evidence-root",
+        join(work, "evidence"),
+        "--run",
+        RUN_ID,
+        "--agent",
+        "real",
+        "--agent-kind",
+        "computer-use",
+        "--model",
+        "claude-sonnet-5-5",
+        "--replay",
+        join(work, "trace.json"),
         "--approve-all",
         "--trace",
         traceFile,
