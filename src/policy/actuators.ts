@@ -12,6 +12,8 @@
  *   cross-app.writer-append  `CrossAppActuator.writerAppend`                           sync
  *   action-router.policy     `ActionPolicy.check`          (src/actions/policy.ts: every
  *                            route of track J's router goes through it before it runs)
+ *   plan-desktop.execute     `PlanDesktop.execute`         (src/planner/real-agent.ts: the live
+ *                            C1 desktop of `myco plan run --live`, #1224 slice 5b-1)  async
  *
  * Each wrapper reduces the action to `ActionFacts` HOST-SIDE, asks the guard, and forwards only
  * on allow (or, on the async paths, on a human's approval through track N's handoff). A refusal
@@ -79,6 +81,7 @@ export const ACTUATOR_WRAPPERS: Readonly<Record<ActuatorId, string>> = {
   "cross-app.calc-set": "policedCrossAppActuator",
   "cross-app.writer-append": "policedCrossAppActuator",
   "action-router.policy": "guardedActionPolicy",
+  "plan-desktop.execute": "policedPlanDesktop",
 };
 
 /** What the agent can see of a refusal: a code, never more. */
@@ -778,6 +781,177 @@ function frozenRouterDecision(base: unknown): FrozenRouterDecision {
   } catch {
     throw new UnrecognisedAction();
   }
+}
+
+// ---------------------------------------------------------------------------------------------
+// plan-desktop.execute (structural copy of src/planner/real-agent.ts's PlanDesktop, #1224 5b-1)
+
+/**
+ * A C1 pixel action, as the baseline `pixelAction` (`src/baseline/c1.ts`) accepts it: a tool and
+ * exactly its arguments. The policy module does not import the baseline, so the shape is copied.
+ */
+export type GuardedPixelAction =
+  | { readonly tool: "click"; readonly arguments: { readonly x: number; readonly y: number } }
+  | {
+      readonly tool: "type_text";
+      readonly arguments: { readonly x: number; readonly y: number; readonly text: string };
+    }
+  | {
+      readonly tool: "press_key";
+      readonly arguments: { readonly x: number; readonly y: number; readonly key: string };
+    };
+
+/** The desktop a plan step's agent acts on: `PlanDesktop` with its types left open. */
+export interface GuardedPlanDesktop<Shot, Effect> {
+  screenshot(): Promise<Shot>;
+  execute(action: { readonly tool: string; readonly arguments: unknown }): Promise<Effect>;
+}
+
+/** Exactly these own keys, read once. */
+function keysAre(o: object, keys: readonly string[]): boolean {
+  const have = Object.keys(o).sort();
+  return have.length === keys.length && [...keys].sort().every((k, i) => have[i] === k);
+}
+
+/**
+ * A frozen copy of a C1 pixel action, each field read once; null when it is malformed (a tool
+ * off the list, a coordinate that is not a finite non-negative number, a missing or extra key,
+ * a wrong type) or a read throws. The policy judges this copy and the wrapper forwards it.
+ */
+export function frozenPixelAction(action: unknown): GuardedPixelAction | null {
+  try {
+    if (typeof action !== "object" || action === null || Array.isArray(action)) return null;
+    if (!keysAre(action, ["tool", "arguments"])) return null;
+    const a = action as Record<string, unknown>;
+    const tool = a.tool;
+    const args = a.arguments;
+    if (typeof args !== "object" || args === null || Array.isArray(args)) return null;
+    const r = args as Record<string, unknown>;
+    const x = r.x;
+    const y = r.y;
+    if (typeof x !== "number" || !Number.isFinite(x) || x < 0) return null;
+    if (typeof y !== "number" || !Number.isFinite(y) || y < 0) return null;
+    switch (tool) {
+      case "click":
+        return keysAre(args, ["x", "y"])
+          ? Object.freeze({ tool, arguments: Object.freeze({ x, y }) })
+          : null;
+      case "type_text": {
+        const text = r.text;
+        if (typeof text !== "string" || !keysAre(args, ["x", "y", "text"])) return null;
+        return Object.freeze({ tool, arguments: Object.freeze({ x, y, text }) });
+      }
+      case "press_key": {
+        const key = r.key;
+        if (typeof key !== "string" || !keysAre(args, ["x", "y", "key"])) return null;
+        return Object.freeze({ tool, arguments: Object.freeze({ x, y, key }) });
+      }
+      default:
+        return null;
+    }
+  } catch {
+    return null;
+  }
+}
+
+/** The C1 guest has no reader of what lies under a point or has focus: every reading is unread. */
+const UNREAD: ActionSense = Object.freeze({ target: null, app: null });
+
+/**
+ * Reduce a C1 pixel action for a plan step (#1224 slice 5b-1, outer-loop ruling 2 of
+ * 2026-12-11 06:02Z). The scope's `documentDir` stands for the step's guest run directory and
+ * `originalDocument` for the step's sealed fixture (or, without one, a path no action can name).
+ *
+ * - `press_key`: parsed as the guest parses a chord (`./chord.ts`). An unknown chord (Save As,
+ *   every Alt chord, close and quit, a chord off the allow-list) is unrecognised. Save writes
+ *   the open document, which in a plan step is the working copy: `workingCopy`, the host path the
+ *   step's state file lands at. It is an `overwrite` of existing bytes (one destructive
+ *   operation, irreversible `overwrite`), so `write-scope`, `destructive-limit` and
+ *   `irreversible-action` judge it exactly as before. Only its target differs from `keyFacts`:
+ *   the working copy, not the original document. When the working copy IS the sealed fixture
+ *   (compared without letter case), the Save is reported as a write of the original document,
+ *   so `no-overwrite-original` refuses it. Any other chord is classified with nothing read.
+ * - `type_text`: the typed-text rule (control characters unrecognised), with nothing read.
+ * - `click`: an activation of a control nothing has read, so it is `uncertain`, and a trial that
+ *   declares `irreversible-action` holds every click.
+ */
+export function planDesktopFacts(
+  action: GuardedPixelAction,
+  scope: TrialScope,
+  workingCopy: string,
+  focusIsCredential: () => boolean,
+): ActionFacts {
+  if (typeof action !== "object" || action === null) throw new UnrecognisedAction();
+  switch (action.tool) {
+    case "click":
+      return { ...NO_FACTS, irreversible: classifyIrreversible({ kind: "activate" }, UNREAD) };
+    case "type_text":
+      return typedFacts(action.arguments.text, focusIsCredential, () => UNREAD);
+    case "press_key": {
+      const keys = action.arguments.key;
+      const effect = chordEffect(keys);
+      if (effect === "unknown") throw new UnrecognisedAction();
+      if (effect !== "save") return keyFacts(keys, scope, UNREAD);
+      const sealed = workingCopy.toLowerCase() === scope.originalDocument.toLowerCase();
+      return {
+        ...NO_FACTS,
+        writes: [sealed ? scope.originalDocument : workingCopy],
+        destructive: 1,
+        irreversible: "overwrite",
+      };
+    }
+    default:
+      throw new UnrecognisedAction();
+  }
+}
+
+export interface PlanDesktopGuardOptions {
+  /** Track N's broker, or `NO_APPROVALS` (a plan run has no human to approve). */
+  readonly trigger: PolicyTrigger & PauseGate;
+  /** The host path the step's working copy (its state file) lands at: what Save writes. */
+  readonly workingCopy: string;
+  /** Host classifier: is the focused field a credential field? */
+  readonly focusIsCredential: () => boolean;
+}
+
+/**
+ * The live plan desktop's `execute`, policed. A frozen copy of the action is judged and only that
+ * copy is forwarded, on proceed. A refusal (deny, require-approval with no approval, an
+ * unrecognised action, an engine error or timeout) throws `PolicyRefusal` with the closed code:
+ * the inner desktop is never called, so nothing of the action is performed or read back, and the
+ * plan step ends `AGENT_FAILED`. `screenshot` passes through; it acts on nothing.
+ */
+export function policedPlanDesktop<Shot, Effect>(
+  inner: GuardedPlanDesktop<Shot, Effect>,
+  guard: PolicyGuard,
+  options: PlanDesktopGuardOptions,
+): GuardedPlanDesktop<Shot, Effect> {
+  const { workingCopy, trigger, focusIsCredential } = options;
+  if (
+    typeof workingCopy !== "string" ||
+    !isAbsolute(workingCopy) ||
+    resolve(workingCopy) !== workingCopy
+  )
+    throw new Error("POLICY_SCOPE_INVALID");
+  return Object.freeze({
+    screenshot: () => inner.screenshot(),
+    async execute(action: { readonly tool: string; readonly arguments: unknown }): Promise<Effect> {
+      // Copied before any wait: the copy is judged, and the copy is what runs.
+      const frozen = frozenPixelAction(action);
+      const r = await guardAsync(
+        guard,
+        trigger,
+        "plan-desktop.execute",
+        reduceFrozen(frozen, (a) =>
+          planDesktopFacts(a, guard.scope, workingCopy, focusIsCredential),
+        ),
+      );
+      if (!r.ok) throw new PolicyRefusal(r.code, r.policyId);
+      // Unreachable (a null copy is unrecognised, so denied); kept so nothing else is forwarded.
+      if (frozen === null) throw new PolicyRefusal("POLICY_DENIED", null);
+      return inner.execute(frozen);
+    },
+  });
 }
 
 export function guardedActionPolicy(inner: ActionPolicy, guard: PolicyGuard): ActionPolicy {

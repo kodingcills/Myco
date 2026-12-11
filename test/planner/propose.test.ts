@@ -214,6 +214,8 @@ describe("no live model call anywhere", () => {
     const planner = srcFiles.filter((path) => rel(path).startsWith("src/planner/"));
     expect(planner.map(rel).sort()).toEqual([
       "src/planner/agents.ts",
+      // #1224 slice 5b-1: the policed C1 desktop; it takes its guest connection injected.
+      "src/planner/c1-desktop.ts",
       "src/planner/cli.ts",
       "src/planner/live-agent.ts",
       "src/planner/plan.ts",

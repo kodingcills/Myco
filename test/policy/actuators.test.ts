@@ -30,17 +30,21 @@ import { join, relative, resolve } from "node:path";
 import ts from "typescript";
 import { describe, expect, it } from "vitest";
 import { type ActionPolicy, workspacePolicy } from "../../src/actions/policy.ts";
+import type { Screenshot } from "../../src/baseline/c1.ts";
 import type { ActResult, AppAdapter, ProgramAction } from "../../src/core/adapter.ts";
 import type { DesktopTransport } from "../../src/discovery/live-runner.ts";
 import type { CrossAppActuator } from "../../src/gate/cross-app-demo.ts";
 import type { Actuator } from "../../src/linux/actuator.ts";
+import type { DesktopEffect, PlanDesktop } from "../../src/planner/real-agent.ts";
 import {
   ACTUATOR_WRAPPERS,
   freezeLaunchTable,
+  frozenPixelAction,
   type GuardedCrossAppActuator,
   type GuardedDesktopAction,
   type GuardedDesktopTransport,
   type GuardedLinuxActuator,
+  type GuardedPlanDesktop,
   guardedActionPolicy,
   type LaunchTable,
   NO_APPROVALS,
@@ -49,6 +53,7 @@ import {
   policedCrossAppActuator,
   policedDesktopTransport,
   policedLinuxActuator,
+  policedPlanDesktop,
 } from "../../src/policy/actuators.ts";
 import { ACTUATOR_IDS } from "../../src/policy/codes.ts";
 import { allStrings, flush } from "../handoff/helpers.ts";
@@ -95,6 +100,11 @@ const ENTRY_POINTS: Record<string, { file: string; decl: RegExp }> = {
     file: "src/actions/router.ts",
     decl: /const decision = options\.policy\.check\(request\);/,
   },
+  "plan-desktop.execute": {
+    // #1224 slice 5b-1: the desktop a live plan step acts on.
+    file: "src/planner/real-agent.ts",
+    decl: /export interface PlanDesktop \{[^}]*\n\s+execute\(action: Action\): Promise<DesktopEffect>;/,
+  },
 };
 
 /** Files that implement a guarded entry point (wrapped by that entry point's wrapper). */
@@ -126,7 +136,7 @@ const REVIEWED_NON_ACTUATORS: Record<string, string> = {
   "src/planner/real-agent.ts":
     "replayed Planner.act returns a recorded decision for myco plan run (#1224); actuates nothing",
   "src/planner/live-agent.ts":
-    "spend meter around the baseline Planner.act for myco plan run --live (#1224 5a): it asks a model for a decision and actuates nothing; the desktop (PlanDesktop.execute) is a separate seam with no live implementation in src/ (5b needs a ruling)",
+    "spend meter around the baseline Planner.act for myco plan run --live (#1224 5a): it asks a model for a decision and actuates nothing; the desktop (PlanDesktop.execute) is a separate seam, policed as plan-desktop.execute (5b-1)",
   "src/foundry/baseline/executor.ts":
     "Foundry baseline-arm harness (TIF-58): external baseline arms, audited by the Foundry scorer; not O's B / B+O agent (follow-up)",
   "src/foundry/baseline/recorder.ts": "records a delivered action; actuates nothing",
@@ -243,14 +253,25 @@ function executeMembers(text: string, fileName = "probe.ts"): number {
 }
 
 /**
- * Every file in src/ that declares an `execute` member, with how many it declares and why none
- * of them is a live `PlanDesktop` (an unguarded actuator path; see the pin below).
+ * Every file in src/ that declares an `execute` member, with how many it declares and why each
+ * is either not a live `PlanDesktop` or the policed one (an unguarded actuator path; see the pin
+ * below).
  */
 const EXECUTE_MEMBERS: Record<string, { readonly count: number; readonly reason: string }> = {
   "src/planner/real-agent.ts": {
     count: 2,
     reason:
       "the PlanDesktop interface's execute signature, and the replayed desktop, which returns a recorded effect and actuates nothing (#1224)",
+  },
+  "src/planner/c1-desktop.ts": {
+    count: 2,
+    reason:
+      "POLICED (#1224 5b-1): the C1Channel interface's execute signature, and the live C1 desktop over the injected guest connection, which is module-private and handed out only inside policedPlanDesktop (plan-desktop.execute; pinned below)",
+  },
+  "src/policy/actuators.ts": {
+    count: 2,
+    reason:
+      "the policed wrapper itself: the GuardedPlanDesktop structural execute signature, and policedPlanDesktop's execute, which judges a frozen copy before forwarding it",
   },
   "src/baseline/c1.ts": {
     count: 1,
@@ -307,15 +328,17 @@ describe("every actuator path is guarded: enumeration", () => {
   });
 
   // #1224 slice 5a: `PlanDesktop.execute` is an actuator path (a live desktop performs the
-  // agent's action). It is not yet guarded by a policed wrapper, so src/ may hold no live
-  // implementation of it: the only one is the replayed desktop, which returns a recorded effect
-  // and actuates nothing. Every `execute` member in src/ and scripts/, in any of the shapes
-  // `executeMembers` lists, whatever types it names, is counted per file against
-  // EXECUTE_MEMBERS. A desktop written in one of those shapes, in a new file or beside a
-  // classified one, fails here until it is ruled on, wrapped and classified. The shapes it does
-  // not see are listed on `executeMembers`; the shell refusal itself is held end to end by the
-  // spawned-entry test in test/planner/live-agent.test.ts.
-  it("every execute member in src/ and scripts/ is classified, so PlanDesktop.execute has no live implementation", () => {
+  // agent's action). Slice 5b-1 polices it (`plan-desktop.execute`, `policedPlanDesktop`): the
+  // one live implementation is the C1 desktop in src/planner/c1-desktop.ts, which is private to
+  // that module and handed out only inside the policed wrapper (pinned below; the behaviour is
+  // held by test/planner/c1-desktop.test.ts, where a refusing policy never reaches the guest).
+  // Every `execute` member in src/ and scripts/, in any of the shapes `executeMembers` lists,
+  // whatever types it names, is counted per file against EXECUTE_MEMBERS. A desktop written in
+  // one of those shapes, in a new file or beside a classified one, fails here until it is ruled
+  // on, wrapped and classified. The shapes it does not see are listed on `executeMembers`; the
+  // shell refusal itself is held end to end by the spawned-entry test in
+  // test/planner/live-agent.test.ts.
+  it("every execute member in src/ and scripts/ is classified, so the only live PlanDesktop is the policed one", () => {
     const declared: Record<string, number> = {};
     for (const file of [...tsFiles(SRC), ...tsFiles(join(ROOT, "scripts"))]) {
       const text = readFileSync(file, "utf8");
@@ -334,6 +357,12 @@ describe("every actuator path is guarded: enumeration", () => {
       join(ROOT, "scripts", "myco-plan.ts"),
     ].filter((f) => /\bconnect(?:C1|HcuGui|Gui)\b/.test(readFileSync(f, "utf8")));
     expect(planEntries.map((f) => relative(ROOT, f))).toEqual([]);
+    // The C1 desktop is not exported, and the one place it is built hands it to the wrapper.
+    const c1 = readFileSync(join(SRC, "planner", "c1-desktop.ts"), "utf8");
+    expect(c1).not.toMatch(/export\s+(?:async\s+)?(?:function|const|let)\s+c1Desktop\b/);
+    expect(c1).not.toMatch(/export\s*\{[^}]*\bc1Desktop\b/);
+    expect(c1.match(/\bc1Desktop\(/g)).toHaveLength(2); // its declaration and its one call
+    expect(c1).toMatch(/return policedPlanDesktop\(c1Desktop\(/);
   });
 
   it("the execute scan bites: each shape executeMembers lists is counted", () => {
@@ -395,7 +424,12 @@ describe("every actuator path is guarded: enumeration", () => {
     const desk = <S>(t: DesktopTransport): GuardedDesktopTransport<S> =>
       t as unknown as GuardedDesktopTransport<S>;
     const deskAction = (a: Parameters<DesktopTransport["act"]>[1]): GuardedDesktopAction => a;
-    expect([linux, cross, desk, deskAction].every((f) => typeof f === "function")).toBe(true);
+    // The plan desktop both ways: the wrapper takes a PlanDesktop and its result is one.
+    const plan = (d: PlanDesktop): GuardedPlanDesktop<Screenshot, DesktopEffect> => d;
+    const planBack = (d: GuardedPlanDesktop<Screenshot, DesktopEffect>): PlanDesktop => d;
+    expect(
+      [linux, cross, desk, deskAction, plan, planBack].every((f) => typeof f === "function"),
+    ).toBe(true);
   });
 });
 
@@ -454,6 +488,25 @@ function fakeCross() {
   };
   return { a, calls };
 }
+
+function fakePlanDesktop() {
+  const calls: unknown[] = [];
+  const desk: GuardedPlanDesktop<string, string> = {
+    screenshot: async () => "shot",
+    execute: async (a) => {
+      calls.push(a);
+      return "delivered";
+    },
+  };
+  return { desk, calls };
+}
+
+/** The working copy of a plan step: a state file in the document directory (not the original). */
+const planOpts = (f: Fixture) => ({
+  trigger: NO_APPROVALS,
+  workingCopy: join(realpathSync(f.docDir), "sheet.csv"),
+  focusIsCredential: () => false,
+});
 
 function scratchOf(f: Fixture): string {
   const s = join(f.docDir, "scratch");
@@ -542,6 +595,17 @@ const WRAPPER_CASES: Record<
     });
     // The router runs a route only when check allows: "reached" means allowed through.
     return { reached: reached && (result as { allow: boolean }).allow, result };
+  },
+  "plan-desktop.execute": async (f, config) => {
+    const { desk, calls } = fakePlanDesktop();
+    const p = policedPlanDesktop(desk, guardFor(f, config), planOpts(f));
+    let result: unknown = "ok";
+    try {
+      result = await p.execute({ tool: "click", arguments: { x: 1, y: 1 } });
+    } catch (e) {
+      result = e;
+    }
+    return { reached: calls.length === 1, result };
   },
 };
 
@@ -1392,4 +1456,182 @@ describe("policed wrappers: require-approval opens a track N handoff (async path
     expect((await held).outcome).toBe("delivered_unverified");
     expect(calls).toHaveLength(1);
   });
+});
+
+// ---------------------------------------------------------------------------------------------
+// 4. plan-desktop.execute (#1224 slice 5b-1): the live C1 desktop of myco plan run.
+
+describe("policedPlanDesktop: a plan step's pixel actions, judged host-side", () => {
+  const key = (k: string) => ({ tool: "press_key", arguments: { x: 1, y: 1, key: k } });
+  const refusal = async (p: Promise<unknown>) =>
+    p.then(
+      () => null,
+      (e: unknown) => e,
+    );
+
+  it("Ctrl+S writes the working copy, not the original document: allowed by no-overwrite-original and write-scope, one overwrite", async () => {
+    const f = fixture();
+    const g = guardFor(f, {
+      schema: "myco.policy-config/1",
+      policies: [
+        { id: "keep-original", kind: "no-overwrite-original", effect: "deny" },
+        { id: "doc-dir-only", kind: "write-scope", effect: "deny" },
+        { id: "one", kind: "destructive-limit", effect: "deny", max: 1 },
+      ],
+    });
+    const { desk, calls } = fakePlanDesktop();
+    const p = policedPlanDesktop(desk, g, planOpts(f));
+    expect(await p.execute(key("ctrl+s"))).toBe("delivered");
+    // The save was one destructive operation: a second is over the limit.
+    expect(await refusal(p.execute(key("ctrl+s")))).toBeInstanceOf(PolicyRefusal);
+    expect(calls).toHaveLength(1);
+    expect(g.log().map((e) => [e.actuator, e.code])).toEqual([
+      ["plan-desktop.execute", "POLICY_ALLOWED"],
+      ["plan-desktop.execute", "POLICY_DESTRUCTIVE_LIMIT"],
+    ]);
+  });
+
+  it.each(["original.xlsx", "ORIGINAL.XLSX"])(
+    "a Save whose working copy is the sealed fixture (%s) is a write of the original: refused, never forwarded",
+    async (name) => {
+      const f = fixture();
+      const g = guardFor(f, oneRule({ kind: "no-overwrite-original", effect: "deny" }));
+      const { desk, calls } = fakePlanDesktop();
+      const p = policedPlanDesktop(desk, g, {
+        ...planOpts(f),
+        workingCopy: join(realpathSync(f.docDir), name),
+      });
+      const e = await refusal(p.execute(key("ctrl+s")));
+      expect(e).toBeInstanceOf(PolicyRefusal);
+      expect((e as PolicyRefusal).message).toBe("POLICY_DENIED");
+      expect((e as PolicyRefusal).code).toBe("POLICY_DENIED");
+      expect(calls).toEqual([]);
+      expect(g.log().map((x) => x.code)).toEqual(["POLICY_OVERWRITE_ORIGINAL"]);
+    },
+  );
+
+  it("a working copy outside the document directory is refused by write-scope", async () => {
+    const f = fixture();
+    const g = guardFor(f, oneRule({ kind: "write-scope", effect: "deny" }));
+    const { desk, calls } = fakePlanDesktop();
+    const p = policedPlanDesktop(desk, g, { ...planOpts(f), workingCopy: realpathSync(f.outside) });
+    expect(await refusal(p.execute(key("ctrl+s")))).toBeInstanceOf(PolicyRefusal);
+    expect(calls).toEqual([]);
+  });
+
+  it.each(["ctrl+shift+s", "f12", "alt+f", "ctrl+w", "ctrl+q", "Ctrl+S", "page_down", ""])(
+    "%j is unrecognised and never forwarded, whatever the config",
+    async (chord) => {
+      const f = fixture();
+      const g = guardFor(f, ALLOW_ALL);
+      const { desk, calls } = fakePlanDesktop();
+      const p = policedPlanDesktop(desk, g, planOpts(f));
+      expect(await refusal(p.execute(key(chord)))).toBeInstanceOf(PolicyRefusal);
+      expect(calls).toEqual([]);
+      expect(g.log().map((e) => e.code)).toEqual(["POLICY_ACTION_UNRECOGNISED"]);
+    },
+  );
+
+  it("a click and a key are unsure with nothing read (irreversible-action holds them); typed text with a control character is unrecognised", async () => {
+    const f = fixture();
+    const g = guardFor(f, oneRule({ kind: "irreversible-action", effect: "deny" }));
+    const { desk, calls } = fakePlanDesktop();
+    const p = policedPlanDesktop(desk, g, planOpts(f));
+    expect(await refusal(p.execute({ tool: "click", arguments: { x: 3, y: 4 } }))).toBeInstanceOf(
+      PolicyRefusal,
+    );
+    expect(await refusal(p.execute(key("enter")))).toBeInstanceOf(PolicyRefusal);
+    const h = guardFor(f, ALLOW_ALL);
+    const q = policedPlanDesktop(desk, h, planOpts(f));
+    expect(
+      await refusal(q.execute({ tool: "type_text", arguments: { x: 1, y: 1, text: "a\u0013" } })),
+    ).toBeInstanceOf(PolicyRefusal);
+    expect(await q.execute({ tool: "type_text", arguments: { x: 1, y: 1, text: "4242" } })).toBe(
+      "delivered",
+    );
+    expect(calls).toHaveLength(1);
+    expect(g.log().map((e) => e.code)).toEqual([
+      "POLICY_IRREVERSIBLE_ACTION",
+      "POLICY_IRREVERSIBLE_ACTION",
+    ]);
+    expect(h.log().map((e) => e.code)).toEqual(["POLICY_ACTION_UNRECOGNISED", "POLICY_ALLOWED"]);
+  });
+
+  it.each([
+    ["not an object", "click"],
+    ["an unknown tool", { tool: "drag", arguments: { x: 1, y: 1 } }],
+    ["a negative coordinate", { tool: "click", arguments: { x: -1, y: 1 } }],
+    ["a non-finite coordinate", { tool: "click", arguments: { x: Number.NaN, y: 1 } }],
+    [
+      "an extra argument",
+      { tool: "click", arguments: { x: 1, y: 1, delivery_mode: "foreground" } },
+    ],
+    ["an extra top-level key", { tool: "click", arguments: { x: 1, y: 1 }, pid: 7 }],
+    ["a missing key", { tool: "press_key", arguments: { x: 1, y: 1 } }],
+    ["array-wrapped", [{ tool: "click", arguments: { x: 1, y: 1 } }]],
+    ["array arguments", { tool: "click", arguments: [1, 1] }],
+  ])("a malformed action (%s) is unrecognised and never forwarded", async (_name, action) => {
+    const f = fixture();
+    const g = guardFor(f, ALLOW_ALL);
+    const { desk, calls } = fakePlanDesktop();
+    const p = policedPlanDesktop(desk, g, planOpts(f));
+    expect(await refusal(p.execute(action as { tool: string; arguments: unknown }))).toBeInstanceOf(
+      PolicyRefusal,
+    );
+    expect(calls).toEqual([]);
+    expect(g.log().map((e) => e.code)).toEqual(["POLICY_ACTION_UNRECOGNISED"]);
+  });
+
+  it("what runs is what was judged: each field is read once and the frozen copy is forwarded", async () => {
+    const f = fixture();
+    const g = guardFor(f, ALLOW_ALL);
+    const { desk, calls } = fakePlanDesktop();
+    const p = policedPlanDesktop(desk, g, planOpts(f));
+    let reads = 0;
+    const shifty = {
+      tool: "press_key",
+      get arguments() {
+        reads += 1;
+        return { x: 1, y: 1, key: reads === 1 ? "ctrl+c" : "ctrl+shift+s" };
+      },
+    };
+    expect(await p.execute(shifty)).toBe("delivered");
+    expect(reads).toBe(1);
+    expect(calls).toEqual([{ tool: "press_key", arguments: { x: 1, y: 1, key: "ctrl+c" } }]);
+    expect(Object.isFrozen(calls[0])).toBe(true);
+    expect(frozenPixelAction({ tool: "click", arguments: { x: 1, y: 2 } })).toEqual({
+      tool: "click",
+      arguments: { x: 1, y: 2 },
+    });
+    const throwing = {
+      tool: "click",
+      get arguments(): unknown {
+        throw new Error("x");
+      },
+    };
+    expect(frozenPixelAction(throwing)).toBeNull();
+  });
+
+  it("a require-approval with no broker is never forwarded; screenshot passes through", async () => {
+    const f = fixture();
+    const g = guardFor(f, oneRule({ kind: "irreversible-action", effect: "require-approval" }));
+    const { desk, calls } = fakePlanDesktop();
+    const p = policedPlanDesktop(desk, g, planOpts(f));
+    expect(await p.screenshot()).toBe("shot");
+    expect(await refusal(p.execute({ tool: "click", arguments: { x: 1, y: 1 } }))).toBeInstanceOf(
+      PolicyRefusal,
+    );
+    expect(calls).toEqual([]);
+  });
+
+  it.each([["relative"], ["/a/../b"], [""]])(
+    "a working copy that is not a clean absolute path (%j) refuses to build the wrapper",
+    (workingCopy) => {
+      const f = fixture();
+      const g = guardFor(f, ALLOW_ALL);
+      expect(() =>
+        policedPlanDesktop(fakePlanDesktop().desk, g, { ...planOpts(f), workingCopy }),
+      ).toThrow("POLICY_SCOPE_INVALID");
+    },
+  );
 });

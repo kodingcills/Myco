@@ -26,9 +26,10 @@
  * files it saved. `replayBackend` replays it deterministically: the recorded reply goes
  * through the same decoding a live reply does, and the recorded effects through the same
  * guard. Replay never constructs a model client and needs no key. The live backend
- * (`live-agent.ts`, slice 5a: the baseline `createPlanner` plus an injected desktop) plugs into
- * the same `RealAgentBackend` seam; `myco plan run --live` exits 3 from the shell until slice 5b
- * wires a desktop channel (docs/planner/plan-run.md, "The live backend").
+ * (`live-agent.ts`, slice 5a: the baseline `createPlanner` plus an injected desktop; slice 5b-1:
+ * the policed C1 desktop, `c1-desktop.ts`) plugs into the same `RealAgentBackend` seam;
+ * `myco plan run --live` exits 3 from the shell until slice 5b-2 wires the guest connection
+ * (docs/planner/plan-run.md, "The live backend").
  *
  * Trace file (`myco.planner.agent-trace/1`), strict: no unknown field, no repeated key.
  *

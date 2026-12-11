@@ -3,8 +3,8 @@
 Capability track V, #1224, slice 3. `myco plan run` is an operator command, never an agent
 tool. It takes a plan, puts every done-check in front of the operator's approval, then runs
 the plan step by step against the real gate. It measures nothing. Only `--live` (slice 5a)
-makes a model call, and from the shell `--live` exits 3 until slice 5b; every other path makes
-no model call.
+makes a model call, and from the shell `--live` exits 3 until slice 5b-2; every other path
+makes no model call.
 
 ```
 myco plan run (--plan <file> | --recorded <file> --goal <text>)
@@ -12,7 +12,7 @@ myco plan run (--plan <file> | --recorded <file> --goal <text>)
               (--agent scripted:<file>
                | --agent real --agent-kind <kind> --model <id> --replay <trace>
                | --agent real --agent-kind <kind> --model claude-sonnet-5-5 --live
-                 --secrets-file <path> --spend-cap-usd <n>)
+                 --secrets-file <path> --spend-cap-usd <n> --policy-config <file>)
               (--approve-all | --approvals <file>) --trace <file> [--max-rounds <n>]
               [--first-run]
 ```
@@ -20,9 +20,11 @@ myco plan run (--plan <file> | --recorded <file> --goal <text>)
 `--agent real` replays a recorded real-agent trace through the real-agent adapter. It is never
 the default. See [The real-agent adapter](#the-real-agent-adapter).
 
-`--live` drives the same adapter with the live model instead of a recorded trace. In slice 5a
-it is not available from the shell: it exits 3 until slice 5b wires a desktop. See
-[The live backend](#the-live-backend).
+`--live` drives the same adapter with the live model instead of a recorded trace, on the C1
+Windows guest, for Calc steps only, with every action judged by the host policy in
+`--policy-config`. It is not available from the shell yet: it exits 3 until slice 5b-2 wires
+the guest connection. See [The live backend](#the-live-backend) and
+[The C1 desktop](#the-c1-desktop).
 
 `--first-run` says the run directory is exactly as the task set-up left it and has never been
 run. Pass it on the first run of a freshly set-up run directory, and never on a retry. See
@@ -86,6 +88,8 @@ Each stage stops the command before the next one starts.
 3. **Operator approval.** Slice 2's `approvePlan` shows each done-check to the approver in
    the plan's topological order. The first rejection stops the command (exit 6). Nothing is
    registered and nothing runs.
+   With `--live` on the C1 guest, a plan with any step that is not a Calc done-check
+   (`calc-record-edit`, `calc-multi-step`) exits 3 before approval, with no trace.
    With `--live`, the live backend opens here, after approval: the key is read from
    `--secrets-file`. A file that cannot be read or holds no key exits 3, with no trace,
    before anything is registered or sealed.
@@ -261,7 +265,7 @@ Each outcome has its own code.
 | 0 | `ALL_VERIFIED` | Every step has a verified, accepted gate result. |
 | 1 | `STEP_REFUTED` | The gate refuted a step: its saved state does not meet the done-check. Nothing after it ran. |
 | 2 | `STEP_UNCERTAIN` | The gate could not decide a step (missing, unreadable or corrupt state, or an inconsistent result). Never treated as verified. |
-| 3 | `USAGE` | A bad invocation, including no approval given. Nothing is read past the arguments, nothing runs, and no trace is written. Two refusals come later and keep the same promise (nothing registered, sealed or run, no trace): a replay trace that names a step the plan does not have, and a `--live` secrets file that cannot be read or holds no key. `--live` from the shell also exits 3 (no desktop until slice 5b). `--help` also exits 3, because 0 means verified and nothing else. |
+| 3 | `USAGE` | A bad invocation, including no approval given. Nothing is read past the arguments, nothing runs, and no trace is written. Two refusals come later and keep the same promise (nothing registered, sealed or run, no trace): a replay trace that names a step the plan does not have, a live C1 plan with a step that is not a Calc done-check, and a `--live` secrets file that cannot be read or holds no key. A missing, malformed or array-wrapped `--policy-config` exits 3 at the arguments. `--live` from the shell also exits 3 (no guest connection until slice 5b-2). `--help` also exits 3, because 0 means verified and nothing else. |
 | 4 | `NO_PROGRESS` | Steps remain, but none can run. A fail-closed guard: it cannot happen for a validated plan. |
 | 5 | `ROUND_LIMIT` | `--max-rounds` rounds ran (one step each) and steps remain. The default is the number of steps. |
 | 6 | `APPROVAL_REJECTED` | The operator rejected a done-check, or the approvals file is for another plan. Nothing registered, nothing ran. |
@@ -437,37 +441,41 @@ pinned the same way (`test/planner/fixtures/replay-run-trace.json`).
 ### The live backend
 
 `--agent real --agent-kind computer-use --model claude-sonnet-5-5 --live --secrets-file <path>
---spend-cap-usd <n>` (`src/planner/live-agent.ts`, #1224 slice 5a) runs the same turn loop as
-replay, with a live model in place of the recorded replies. Everything after the model's reply
-is the same code: decoding, the 30-turn budget, the refused-action rule, the write landing and
-its guard, and the gate.
+--spend-cap-usd <n> --policy-config <file>` (`src/planner/live-agent.ts`, #1224 slice 5a;
+`src/planner/c1-desktop.ts`, slice 5b-1) runs the same turn loop as replay, with a live model in
+place of the recorded replies. Everything after the model's reply is the same code: decoding,
+the 30-turn budget, the refused-action rule, the write landing and its guard, and the gate.
 
-**Not available from the shell yet.** Slice 5a ships the model half only. The desktop the
-agent acts on comes through a seam that only tests fill (`PlanRunLive`, the fourth argument of
-`planRunMain`). The process entry (`scripts/myco-plan.ts`) passes none, so `--live` from the
-shell exits 3 with `live desktop not available until slice 5b`. The refusal comes as soon as
-the agent flags are checked: by then the command has only checked that `--evidence-root` is a
-directory and that `--trace` does not exist. It has not read the plan, an `--approvals` file, a
-`--recorded` proposal or the key, and nothing has run. Tests in
+**Not available from the shell yet.** Slice 5b-1 ships the model and the policed C1 desktop,
+but not the guest connection. The connection comes through a seam that only tests fill
+(`PlanRunLive.guest`, in the fourth argument of `planRunMain`); slice 5a's test desktop
+(`PlanRunLive.desktop`) is the other half of that seam and is never the C1 desktop. The process
+entry (`scripts/myco-plan.ts`) passes no seam, so `--live` from the shell exits 3 with
+`no guest connection is wired until slice 5b-2`. The refusal comes as soon as the agent flags
+are checked: by then the command has only checked that `--evidence-root` is a directory and that
+`--trace` does not exist. It has not read the plan, an `--approvals` file, a `--recorded`
+proposal, the policy config or the key, and nothing has run. Tests in
 `test/planner/live-agent.test.ts` pin this:
 
 - an `--approvals` file and a `--recorded` proposal that exist but are not JSON: the answer is
-  the 5b message, not that file's parse error;
+  the 5b-2 message, not that file's parse error;
 - a `--plan`, an `--approvals` file and a `--recorded` proposal that do not exist, one at a
-  time: the answer is exactly the 5b message, not that file's read error. A control hands in a
+  time: the answer is exactly the 5b-2 message, not that file's read error. A control hands in a
   desktop with the same arguments and shows each read error does appear once the file is read.
   (A read whose error was swallowed would not show here.)
-- the real entry: `scripts/myco-plan.ts` spawned with node and the repo's tsx loader, a plan
-  and a secrets file that do not exist, and only `PATH` and a temp `HOME` in its environment.
-  It must exit 3 with exactly the 5b message and the usage text, print nothing on stdout, and
-  write no trace. A desktop wired into the entry script fails this test.
+- the real entry: `scripts/myco-plan.ts` spawned with node and the repo's tsx loader, a plan, a
+  secrets file and a policy config that do not exist, and only `PATH` and a temp `HOME` in its
+  environment. It must exit 3 with exactly the 5b-2 message and the usage text, print nothing on
+  stdout, and write no trace. A connection wired into the entry script fails this test.
 
-There is no stub desktop an operator could select. Slice 5b adds the real desktop channel; it
-needs a ruling first (which guest, and how its `execute` is policed; see #1224).
+There is no stub desktop an operator could select. Slice 5b-2 lifts the guest set-up out of
+`scripts/c1-sweep.ts`, opens the guest connection, and wires it into the entry.
 
-**The `execute` tripwire.** Until then, `test/policy/actuators.test.ts` counts every `execute`
-member in `src/` and `scripts/` (every .ts .mts .cts .tsx .js .mjs .cjs .jsx file), parsed with
-the TypeScript compiler, against a reviewed per-file table. It counts:
+**The `execute` tripwire.** `test/policy/actuators.test.ts` counts every `execute` member in
+`src/` and `scripts/` (every .ts .mts .cts .tsx .js .mjs .cjs .jsx file), parsed with the
+TypeScript compiler, against a reviewed per-file table. The one live `PlanDesktop` it allows is
+the C1 desktop in `src/planner/c1-desktop.ts`, classified as policed: it is private to that
+module and handed out only inside `policedPlanDesktop` (a pin checks both). It counts:
 
 - a method or method signature;
 - a property, including an arrow or function value and a class field;
@@ -536,14 +544,20 @@ one reservation makes no call at all.
   without `--model`;
 - `--live` with any `--agent` other than `real`, or with no `--agent`;
 - `--live` with a `--model` other than `claude-sonnet-5-5`, or an unknown `--agent-kind`;
-- `--secrets-file` or `--spend-cap-usd` without `--live`;
+- `--secrets-file`, `--spend-cap-usd` or `--policy-config` without `--live`;
 - a malformed or missing cap (above);
-- `--live` given twice.
+- `--live` without `--policy-config`, or a policy config that is refused (see
+  [The C1 desktop](#the-c1-desktop));
+- `--live` or `--policy-config` given twice.
 
 **The run trace.** A live run's trace holds
 `"agent": {"adapter": "real", "kind", "model", "mode": "live", "spend": {"capMicros",
-"spentMicros"}}`, in integer microdollars. It holds no key. The replay and scripted traces are
-unchanged: tests pin their bytes against hashes recorded with origin/main's command.
+"spentMicros"}}`, in integer microdollars. On the C1 desktop it also holds `"policy"`: each
+step's policy decision log (`myco.policy.log/1`: the run and step it is bound to, the config's
+digest, the decision counts, and each decision's actuator, opaque policy id, decision and code),
+in the order the steps opened. It holds no key and nothing the agent sent. The replay and
+scripted traces are unchanged: tests pin their bytes against hashes recorded with origin/main's
+command.
 
 **Trust boundaries.** They are the replay adapter's (above). The desktop reports writes and
 never writes the evidence; every write lands through `landWrites` under the approved
@@ -557,6 +571,68 @@ desktop that reports writes. Some tests also put a different dummy value in
 `ANTHROPIC_API_KEY`; in the ones that make requests, every request must carry the secrets
 file's value. The global
 `fetch` is stubbed to throw and is checked never to have been called.
+
+### The C1 desktop
+
+`src/planner/c1-desktop.ts` (#1224 slice 5b-1) is the desktop a live step acts on: the C1
+Windows guest's Calc window, through the Cua channel the C1 baseline arm drives, and the
+myco-agent file reader. Rulings on #1224 (outer loop 2026-12-11 04:20Z and 06:02Z, coordinator
+2026-12-11):
+
+- **Calc steps only.** A live plan whose steps are not all `calc-record-edit` or
+  `calc-multi-step` exits 3 once it is loaded, before approval: no key is read, nothing is
+  registered, the guest is never opened, and no trace is written. There is no Windows-to-OSWorld
+  path mapping.
+- **The fixed guest folder.** Each step's working copy is its state file under
+  `C:\myco\plan-runs\<runId>\`, with `/` written as `\`
+  (`sheets/qty.csv` is `C:\myco\plan-runs\<runId>\sheets\qty.csv`). There is no flag for it. The
+  run id and each path segment are safe ids, so a guest path never leaves that folder, and the
+  model never names a path. (Slice 5b-2 stages the working copy there and opens Calc on it.)
+- **Every action is policed.** `PlanDesktop.execute` goes only through `policedPlanDesktop`
+  (`src/policy/actuators.ts`, actuator `plan-desktop.execute`). Each step gets its own policy
+  guard from `startPolicy`, bound to `{ runId, taskId: <step id> }`, built from
+  `--policy-config`. The wrapper judges a frozen copy of the action and forwards only that copy;
+  a refusal throws, the guest never sees the action, and the step ends `AGENT_FAILED`
+  (exit 8). A `require-approval` decision has no human to reach in a plan run, so it is refused.
+- **How each action is judged.** A key chord is parsed exactly as the guest parses one: Save
+  (Ctrl+S) writes the working copy; an unknown chord (Save As, every Alt chord, close and quit,
+  anything off the allow-list) is `POLICY_ACTION_UNRECOGNISED`. Typed text with a control
+  character is unrecognised. Nothing on the guest reads the control under a point or with
+  focus, so every click and key is `uncertain` (an `irreversible-action` rule holds it) and
+  every typed text may be a credential (a `no-credential-input` rule holds it).
+- **The policy scope (ruling 2).** `documentDir` is the guest run folder, judged through its
+  host side, the run directory `<evidence-root>/<runId>/`, where every captured file lands at
+  the same relative path. `originalDocument` is the step's sealed fixture there
+  (`spec.fixtureFile`). A step with no sealed fixture gets an empty file
+  `.myco-plan-no-original` in the run directory as its original: the name is not a safe id, so
+  no state file, no landed write and no Save can name it. A Save of the working copy is one
+  overwrite (one destructive operation, irreversible `overwrite`) inside the run directory, so
+  `write-scope` and `no-overwrite-original` allow it, while `destructive-limit` and
+  `irreversible-action` judge it as they judge any overwrite. A Save whose working copy is the
+  sealed fixture itself is a write of the original, which `no-overwrite-original` refuses (and
+  the landing guard refuses that write too). Nothing else is loosened.
+- **`--policy-config`** is required with `--live`. It is checked once at the arguments, by the
+  loader every guard uses: an absolute host path (a relative one is taken from the current
+  directory) outside the evidence root, a regular file of at most 64 KiB, exactly the closed
+  `myco.policy-config/1` schema (`docs/policy/guardrails.md`). A missing file, a directory, a
+  symlink, a file inside the evidence root, text that is not that schema (not JSON, empty, an
+  array-wrapped config, no rules, an unknown field) or a `flagged-screen` rule (the desktop has
+  no screen sensor) exits 3 with no trace. Each step's guard reads the file again; if its digest
+  differs from the one checked, the step ends `AGENT_FAILED` before the guest is opened.
+- **The watch list** is the approved step's state file, from the registry the operator
+  approved, never anything in a model reply. After each forwarded action that does not end the
+  trial, the desktop reads exactly that file back from the guest, capped at 8 MiB. A read that
+  fails, answers anything but bytes, or is over the cap ends the step `AGENT_FAILED` with
+  nothing of that action landed; an unreachable guest does the same. The bytes are reported as
+  the action's writes and land through `landWrites` under the approved registry's write guard.
+  The desktop never writes the evidence, never seals and never decides. (The agent protocol has
+  no ranged read, so the cap is checked after the transfer.)
+
+`test/planner/c1-desktop.test.ts` drives all of this through `planRunMain` with a fake guest (a
+channel with fake screenshots and execute outcomes, and a reader over an in-memory guest
+folder), the shipped live client over a canned Messages API, and the real gate. It also checks
+that no process is started (every `node:child_process` spawner is a spy, so no `ssh` or `vssh`)
+and that no socket connects.
 
 ## The recorded-proposer seam
 

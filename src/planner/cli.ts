@@ -8,7 +8,7 @@
  *                 (--agent scripted:<file>
  *                  | --agent real --agent-kind <kind> --model <id> --replay <trace>
  *                  | --agent real --agent-kind <kind> --model <id> --live
- *                    --secrets-file <path> --spend-cap-usd <n>)
+ *                    --secrets-file <path> --spend-cap-usd <n> --policy-config <file>)
  *                 (--approve-all | --approvals <file>) --trace <file> [--max-rounds <n>]
  *                 [--first-run]
  *
@@ -20,7 +20,13 @@
  * `--live` (slice 5a) swaps the recorded replies for the live model (`live-agent.ts`): the
  * baseline `createPlanner`, its key read from `--secrets-file` only once the plan is approved,
  * every call metered against `--spend-cap-usd`. The desktop comes only through the
- * `PlanRunLive` seam, which only tests fill; from the shell `--live` exits 3 until slice 5b.
+ * `PlanRunLive` seam, which only tests fill; from the shell `--live` exits 3 until slice 5b-2.
+ *
+ * Slice 5b-1 adds the live C1 desktop (`c1-desktop.ts`): with the seam's injected guest
+ * connection, each step acts on the C1 Windows guest, every action judged by a per-step policy
+ * guard built from `--policy-config` (required with `--live`; a missing, malformed or
+ * array-wrapped config exits 3). Such a run takes Calc done-checks only: a plan with any other
+ * step exits 3 once it is loaded, before approval.
  *
  * `--first-run` is the operator's statement that the run directory is as the task set-up left
  * it and was never run: only such a run writes the run directory's first seal (see
@@ -45,9 +51,18 @@
  * Messages are fixed text and never quote a path.
  */
 import { existsSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { resolve } from "node:path";
 import { isSafeId } from "../gate/api.ts";
 import { fileEvidenceReader, type TaskRegistry } from "../gate/gate.ts";
+import { loadPolicyConfig } from "../policy/config.ts";
+import type { PolicyRecord } from "../policy/guard.ts";
 import { type AgentScript, AgentScriptRefused, loadAgentScript, scriptedAgent } from "./agents.ts";
+import {
+  C1_DONE_CHECK_KINDS,
+  type C1GuestConnector,
+  c1DesktopFactory,
+  isC1DoneCheckKind,
+} from "./c1-desktop.ts";
 import {
   LIVE_MODEL,
   type LiveClientFactory,
@@ -111,12 +126,12 @@ export const APPROVALS_SCHEMA = "myco.planner.approvals/1";
 export const PLAN_RUN_FAILED_TEXT = "myco plan run: the command failed; nothing is claimed\n";
 
 /**
- * Why `--live` refuses from the shell in slice 5a: no desktop channel is wired yet. The refusal
- * comes as soon as the agent flags are checked, so no input file (the plan, an approvals file,
- * a recorded proposal) and no key has been read, and nothing has run.
+ * Why `--live` refuses from the shell until slice 5b-2: no guest connection is wired yet. The
+ * refusal comes as soon as the agent flags are checked, so no input file (the plan, an approvals
+ * file, a recorded proposal, the policy config) and no key has been read, and nothing has run.
  */
 export const LIVE_DESKTOP_UNAVAILABLE =
-  "--live: live desktop not available until slice 5b; no plan, approvals, proposal or key was read, and nothing ran";
+  "--live: no guest connection is wired until slice 5b-2; no plan, approvals, proposal, policy config or key was read, and nothing ran";
 
 export const PLAN_RUN_USAGE = `usage:
   myco plan run (--plan <file> | --recorded <file> --goal <text>)
@@ -124,7 +139,7 @@ export const PLAN_RUN_USAGE = `usage:
                 (--agent scripted:<file>
                  | --agent real --agent-kind <kind> --model <id> --replay <trace>
                  | --agent real --agent-kind <kind> --model ${LIVE_MODEL} --live
-                   --secrets-file <path> --spend-cap-usd <n>)
+                   --secrets-file <path> --spend-cap-usd <n> --policy-config <file>)
                 (--approve-all | --approvals <file>) --trace <file> [--max-rounds <n>]
                 [--first-run]
 
@@ -132,8 +147,10 @@ Runs a plan through operator approval, then the real gate. Approval is never imp
 --first-run: the run directory is fresh from set-up; seal its reference files now.
 --agent real: replay a recorded real-agent trace (kind: ${REAL_AGENT_KINDS.join(", ")}); no live call.
 --live: drive the live model instead (the key is read from --secrets-file, never env; every
-        call is refused before it is made if it could cross --spend-cap-usd, in dollars).
-        Not available from the shell until slice 5b wires a live desktop.
+        call is refused before it is made if it could cross --spend-cap-usd, in dollars),
+        on the C1 guest, Calc steps only, every action judged by the host policy in
+        --policy-config (myco.policy-config/1). Not available from the shell until slice
+        5b-2 wires the guest connection.
 exit: 0 all verified, 1 step refuted, 2 step uncertain, 3 usage, 4 no progress,
       5 round limit, 6 approval rejected, 7 invalid plan, 8 agent failed, 9 failed,
       10 proposal refused
@@ -152,13 +169,22 @@ export interface PlanRunHooks {
 }
 
 /**
- * The live backend's seams (#1224 slice 5a). Only tests pass them: the process entry
- * (`planRunProcess`) passes none, so `--live` from the shell refuses until slice 5b wires a
- * desktop channel. They are used only with `--live`; every other run ignores them.
+ * The live backend's seams (#1224 slices 5a and 5b-1). Only tests pass them: the process entry
+ * (`planRunProcess`) passes none, so `--live` from the shell refuses until slice 5b-2 wires the
+ * guest connection. They are used only with `--live`; every other run ignores them. Exactly one
+ * of `desktop` and `guest` is given.
  */
 export interface PlanRunLive {
-  /** The desktop each live step acts on. */
-  readonly desktop: LiveDesktopFactory;
+  /**
+   * Slice 5a's model-half seam: a test desktop handed in as is, for any done-check kind. It is
+   * not policed and is never the C1 desktop; the shell can never reach it.
+   */
+  readonly desktop?: LiveDesktopFactory;
+  /**
+   * Slice 5b-1: the injected C1 guest connection. Each step then acts on the policed C1 desktop
+   * (`c1DesktopFactory`), Calc done-checks only.
+   */
+  readonly guest?: C1GuestConnector;
   /** Builds the model client from the key read from `--secrets-file`. Default: `liveModelClient`. */
   readonly client?: LiveClientFactory;
 }
@@ -182,6 +208,7 @@ const VALUE_FLAGS = [
   "--replay",
   "--secrets-file",
   "--spend-cap-usd",
+  "--policy-config",
 ];
 const BOOL_FLAGS = ["--approve-all", "--first-run", "--live"];
 
@@ -212,6 +239,10 @@ type AgentChoice =
       /** Read only when the live backend opens, after approval and before anything is sealed. */
       readonly secretsFile: string;
       readonly spendCapMicros: number;
+      /** `--policy-config`, absolute; checked once at stage 1, read again by each step's guard. */
+      readonly policyConfig: string;
+      /** The checked config's digest; empty until it is checked (after the shell refusal). */
+      readonly policySha256: string;
     };
 
 interface Invocation {
@@ -301,8 +332,9 @@ function parseAgentChoice(
   const live = flags.has("--live");
   const secretsFile = values.get("--secrets-file");
   const capText = values.get("--spend-cap-usd");
-  if (!live && (secretsFile !== undefined || capText !== undefined))
-    throw new Usage("--secrets-file and --spend-cap-usd go only with --live");
+  const policyConfig = values.get("--policy-config");
+  if (!live && (secretsFile !== undefined || capText !== undefined || policyConfig !== undefined))
+    throw new Usage("--secrets-file, --spend-cap-usd and --policy-config go only with --live");
   if (live) {
     if (agentSpec !== "real") throw new Usage("--live goes only with --agent real");
     if (replay !== undefined) throw new Usage("give one of --live and --replay, not both");
@@ -320,7 +352,17 @@ function parseAgentChoice(
       throw new Usage(
         "--spend-cap-usd must be a positive dollar amount, at most 999999.999999, like 1 or 0.5",
       );
-    return { kind: "live", agentKind: kind as RealAgentKind, model, secretsFile, spendCapMicros };
+    if (policyConfig === undefined)
+      throw new Usage("--live needs --policy-config <file>; every live action is policed");
+    return {
+      kind: "live",
+      agentKind: kind as RealAgentKind,
+      model,
+      secretsFile,
+      spendCapMicros,
+      policyConfig: resolve(policyConfig),
+      policySha256: "",
+    };
   }
   if (agentSpec === "real") {
     if (kind === undefined || model === undefined || replay === undefined)
@@ -349,6 +391,28 @@ function parseAgentChoice(
     if (error instanceof AgentScriptRefused) throw new Usage(error.message);
     throw error;
   }
+}
+
+/**
+ * `--policy-config`, checked once before anything else is read or run, by the same loader each
+ * step's guard uses (`loadPolicyConfig`): an absolute host path outside the evidence root, a
+ * regular file of bounded size, exactly the closed `myco.policy-config/1` schema. A missing or
+ * unreadable file, a symlink, a directory, a file inside the evidence root, a file that does not
+ * parse to that schema (JSON that is not an object, an array-wrapped config, no rules, an
+ * unknown field) are each refused: no run starts on a config that would deny everything. A
+ * `flagged-screen` rule is refused too, because the live desktop has no screen sensor. Returns
+ * the config's sha256. Messages quote no path.
+ */
+function checkPolicyConfig(path: string, evidenceRoot: string): string {
+  const loaded = loadPolicyConfig(path, { agentRoots: [evidenceRoot] });
+  if (!loaded.ok) throw new Usage(`--policy-config was refused (${loaded.code})`);
+  if (loaded.config === null)
+    throw new Usage("--policy-config does not hold a valid myco.policy-config/1 document");
+  if (loaded.config.policies.some((rule) => rule.kind === "flagged-screen"))
+    throw new Usage(
+      "--policy-config declares flagged-screen, and the live desktop has no screen sensor",
+    );
+  return loaded.sha256;
 }
 
 /**
@@ -420,9 +484,11 @@ function parseArgs(argv: readonly string[], liveDesktop: boolean): Invocation {
     maxRounds = Number(maxText);
   }
 
-  const agent = parseAgentChoice(values, flags);
-  // `--live` with no desktop (the shell, in slice 5a): refused before any input file is read.
+  let agent = parseAgentChoice(values, flags);
+  // `--live` with no desktop (the shell, until slice 5b-2): refused before any input file is read.
   if (agent.kind === "live" && !liveDesktop) throw new Usage(LIVE_DESKTOP_UNAVAILABLE);
+  if (agent.kind === "live")
+    agent = { ...agent, policySha256: checkPolicyConfig(agent.policyConfig, evidenceRoot) };
 
   const approval: ApprovalMode =
     approvalsFile === undefined
@@ -527,6 +593,11 @@ interface TraceDocument {
         readonly model: string;
         readonly mode: "live";
         readonly spend: LiveSpend;
+        /**
+         * On the C1 desktop only (slice 5b-1): each step's policy decision log, in the order the
+         * steps opened. Closed values only (`PolicyGuard.record`).
+         */
+        readonly policy?: readonly PolicyRecord[];
       };
   readonly exit: { readonly code: number; readonly name: PlanRunExitName };
   readonly outcome: RunOutcome | null;
@@ -584,6 +655,9 @@ export async function planRunMain(
     io.out(PLAN_RUN_USAGE);
     return PLAN_RUN_EXIT.USAGE;
   }
+  // A seam with both a test desktop and a guest is a caller's bug: refuse it, never pick one.
+  if (live !== undefined && (live.desktop === undefined) === (live.guest === undefined))
+    throw new Error("PlanRunLive takes exactly one of desktop and guest");
   let inv: Invocation;
   try {
     inv = parseArgs(argv, live !== undefined);
@@ -594,6 +668,8 @@ export async function planRunMain(
   }
   /** The live backend, once it opens (after approval); its meter is reported in the trace. */
   let backend: ReturnType<typeof liveBackend> | undefined;
+  /** The C1 desktop's per-step policy logs, once it is built (slice 5b-1). */
+  let policyRecords: (() => readonly PolicyRecord[]) | undefined;
 
   const finish = (
     name: PlanRunExitName,
@@ -625,6 +701,7 @@ export async function planRunMain(
                 capMicros: inv.agent.spendCapMicros,
                 spentMicros: 0,
               },
+              ...(policyRecords === undefined ? {} : { policy: policyRecords() }),
             },
           }
         : {}),
@@ -659,6 +736,19 @@ export async function planRunMain(
     if ([...inv.agent.trace.steps.keys()].some((id) => !stepIds.has(id))) {
       io.err(
         `myco plan run: the agent trace names a step this plan does not have\n${PLAN_RUN_USAGE}`,
+      );
+      return PLAN_RUN_EXIT.USAGE;
+    }
+  }
+
+  // The C1 guest runs Calc done-checks only (#1224 slice 5b-1, ruling 1). A live plan with any
+  // other step is a bad invocation (exit 3, no trace), refused before approval: no key is read,
+  // nothing is registered, and the guest is never opened.
+  if (inv.agent.kind === "live" && live?.guest !== undefined) {
+    const other = plan.steps.find((step) => !isC1DoneCheckKind(step.doneCheck.family));
+    if (other !== undefined) {
+      io.err(
+        `myco plan run: --live drives the C1 guest, which runs Calc done-checks only (${C1_DONE_CHECK_KINDS.join(", ")}); step "${other.id}" is ${other.doneCheck.family}\n${PLAN_RUN_USAGE}`,
       );
       return PLAN_RUN_EXIT.USAGE;
     }
@@ -701,11 +791,26 @@ export async function planRunMain(
       io.err(`myco plan run: ${error.message}\n${PLAN_RUN_USAGE}`);
       return PLAN_RUN_EXIT.USAGE;
     }
+    let desktop: LiveDesktopFactory;
+    if (live.guest !== undefined) {
+      // Slice 5b-1: the policed C1 desktop, its watch list and scope from the approved registry.
+      const c1 = c1DesktopFactory({
+        tasks: approval.tasks,
+        evidenceRoot: inv.evidenceRoot,
+        runId: inv.runId,
+        policyConfig: inv.agent.policyConfig,
+        policySha256: inv.agent.policySha256,
+        connect: live.guest,
+      });
+      desktop = c1.desktop;
+      policyRecords = c1.records;
+    } else if (live.desktop !== undefined) desktop = live.desktop;
+    else throw new Error("PlanRunLive takes exactly one of desktop and guest");
     backend = liveBackend({
       kind: inv.agent.agentKind,
       model: inv.agent.model,
       client,
-      desktop: live.desktop,
+      desktop,
       spendCapMicros: inv.agent.spendCapMicros,
     });
   }

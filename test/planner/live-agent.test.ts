@@ -233,21 +233,31 @@ function fakeDesktop(effect = honestEffect): FakeDesktop {
 interface Workspace {
   readonly planFile: string;
   readonly secretsFile: string;
+  /** `--policy-config` (slice 5b-1: required with `--live`). The 5a test desktop is not policed. */
+  readonly policyFile: string;
   readonly evidenceRoot: string;
   readonly work: string;
   readonly out: string;
 }
+
+/** A host policy config outside the evidence root. */
+const POLICY = {
+  schema: "myco.policy-config/1",
+  policies: [{ id: "keep-original", kind: "no-overwrite-original", effect: "deny" }],
+};
 
 function workspace(secrets = `ANTHROPIC_API_KEY=${DUMMY}\n`): Workspace {
   const work = tempDir("myco-plan-live-");
   put(work, "plan.json", JSON.stringify(PLAN));
   putFixtures(work);
   put(work, "secrets/anthropic.env", secrets);
+  put(work, "host/policy.json", JSON.stringify(POLICY));
   const evidenceRoot = tempDir("myco-plan-live-evidence-");
   seedEvidence(evidenceRoot);
   return {
     planFile: join(work, "plan.json"),
     secretsFile: join(work, "secrets", "anthropic.env"),
+    policyFile: join(work, "host", "policy.json"),
     evidenceRoot,
     work,
     out: tempDir("myco-plan-live-out-"),
@@ -266,6 +276,8 @@ const liveArgs = (ws: Workspace, cap = "1"): string[] => [
   ws.secretsFile,
   "--spend-cap-usd",
   cap,
+  "--policy-config",
+  ws.policyFile,
 ];
 
 let traces = 0;
@@ -694,15 +706,16 @@ describe("the key is read only from --secrets-file, and only on the live path", 
 });
 
 // ---------------------------------------------------------------------------
-// From the shell: no desktop is wired in 5a
+// From the shell: no guest connection is wired until 5b-2
 // ---------------------------------------------------------------------------
 
-describe("--live from the shell, where no desktop is wired (slice 5b)", () => {
-  it("planRunMain with no live seam: USAGE (3) with the 5b message, no key read, no trace, nothing performed", async () => {
+describe("--live from the shell, where no guest connection is wired (slice 5b-2)", () => {
+  it("planRunMain with no live seam: USAGE (3) with the 5b-2 message, no key read, no trace, nothing performed", async () => {
     const ws = workspace();
     const r = await run(ws, liveArgs(ws), undefined);
     expect(r.code).toBe(PLAN_RUN_EXIT.USAGE);
-    expect(r.err).toContain("live desktop not available until slice 5b");
+    expect(LIVE_DESKTOP_UNAVAILABLE).toContain("no guest connection is wired until slice 5b-2");
+    expect(r.err).toContain(LIVE_DESKTOP_UNAVAILABLE);
     expect(r.trace).toBeNull();
     expect(r.seen.registered).toEqual([]);
     expect(r.seen.agent).toEqual([]);
@@ -751,7 +764,7 @@ describe("--live from the shell, where no desktop is wired (slice 5b)", () => {
       ];
       const code = await planRunMain(argv, { out: (t) => (out += t), err: (t) => (err += t) });
       expect(code).toBe(PLAN_RUN_EXIT.USAGE);
-      expect(err).toContain("live desktop not available until slice 5b");
+      expect(err).toContain(LIVE_DESKTOP_UNAVAILABLE);
       expect(err).not.toMatch(readError);
       expect(out).toBe("");
       expect(readKey).not.toHaveBeenCalled();
@@ -808,7 +821,7 @@ describe("--live from the shell, where no desktop is wired (slice 5b)", () => {
       proc,
     );
     expect(proc.exitCode).toBe(PLAN_RUN_EXIT.USAGE);
-    expect(stderr).toContain("live desktop not available until slice 5b");
+    expect(stderr).toContain(LIVE_DESKTOP_UNAVAILABLE);
     expect(stdout).toBe("");
     expect(readKey).not.toHaveBeenCalled();
     expect(onDisk(ws, FILE)).toEqual(SEED);
@@ -916,6 +929,9 @@ describe("--live from the shell, where no desktop is wired (slice 5b)", () => {
         missingSecrets,
         "--spend-cap-usd",
         "1",
+        // Does not exist either: the refusal comes before it would be read.
+        "--policy-config",
+        join(ws.work, "no-host", "policy.json"),
         "--approve-all",
         "--trace",
         traceFile,
@@ -955,6 +971,7 @@ describe("the live flags are explicit, and every misuse is USAGE (3)", () => {
     ["--live with --replay", [...liveArgs(ws), "--replay", join(ws.work, "trace.json")]],
     ["--live without --secrets-file", without(liveArgs(ws), "--secrets-file")],
     ["--live without --spend-cap-usd", without(liveArgs(ws), "--spend-cap-usd")],
+    ["--live without --policy-config", without(liveArgs(ws), "--policy-config")],
     ["--live without --agent-kind", without(liveArgs(ws), "--agent-kind")],
     ["--live without --model", without(liveArgs(ws), "--model")],
     ["--live with an unknown agent kind", liveArgs(ws).map((a) => (a === KIND ? "hcu" : a))],
