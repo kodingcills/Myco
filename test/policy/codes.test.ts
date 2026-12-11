@@ -59,7 +59,9 @@ describe("track O closed vocabularies", () => {
       "POLICY_UNPOLICED_SURFACE",
     ]);
     expect(POLICY_PACK_REFUSALS).toHaveLength(5);
-    expect(ACTUATOR_IDS).toHaveLength(6);
+    // #1224 slice 5b-1 added `plan-desktop.execute`.
+    expect(ACTUATOR_IDS).toHaveLength(7);
+    expect(ACTUATOR_IDS[6]).toBe("plan-desktop.execute");
   });
 
   it("every rule kind has its own decision code", () => {

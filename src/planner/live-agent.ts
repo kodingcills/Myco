@@ -20,9 +20,10 @@
  * a call whose cost is unknown (a failure that carries none, a usage without a cost) books the
  * full reservation. A refused call throws, so the step ends AGENT_FAILED before the gate.
  *
- * The desktop is NOT part of this slice. It comes in through `LiveBackendOptions.desktop`,
- * which only tests fill; `myco plan run` from the shell refuses `--live` until slice 5b wires
- * a desktop channel (docs/planner/plan-run.md, "The live backend").
+ * The desktop comes in through `LiveBackendOptions.desktop`. Slice 5b-1 adds the policed C1
+ * desktop (`c1-desktop.ts`) over a guest connection; slice 5b-2 wires the real one from the
+ * shell (`c1-guest.ts`; docs/planner/plan-run.md, "The live backend", "The C1 desktop" and
+ * "The guest connection").
  */
 import { createPlanner, MAX_CALL_MICROS, PlannerFailure } from "../baseline/planner.ts";
 import { readSecretFromFile } from "../baseline/secret-file.ts";
@@ -41,7 +42,7 @@ export { SONNET as LIVE_MODEL } from "../baseline/planner.ts";
 /** Builds the live model client from the key. The default is `liveModelClient`. */
 export type LiveClientFactory = (key: string) => ComputerUseModel;
 
-/** The desktop a live step acts on. Only tests provide one in slice 5a. */
+/** The desktop a live step acts on: a test desktop (5a) or the policed C1 desktop (5b-1). */
 export type LiveDesktopFactory = (step: AgentStep) => PlanDesktop;
 
 /**

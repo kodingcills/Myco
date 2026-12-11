@@ -233,21 +233,31 @@ function fakeDesktop(effect = honestEffect): FakeDesktop {
 interface Workspace {
   readonly planFile: string;
   readonly secretsFile: string;
+  /** `--policy-config` (slice 5b-1: required with `--live`). The 5a test desktop is not policed. */
+  readonly policyFile: string;
   readonly evidenceRoot: string;
   readonly work: string;
   readonly out: string;
 }
+
+/** A host policy config outside the evidence root. */
+const POLICY = {
+  schema: "myco.policy-config/1",
+  policies: [{ id: "keep-original", kind: "no-overwrite-original", effect: "deny" }],
+};
 
 function workspace(secrets = `ANTHROPIC_API_KEY=${DUMMY}\n`): Workspace {
   const work = tempDir("myco-plan-live-");
   put(work, "plan.json", JSON.stringify(PLAN));
   putFixtures(work);
   put(work, "secrets/anthropic.env", secrets);
+  put(work, "host/policy.json", JSON.stringify(POLICY));
   const evidenceRoot = tempDir("myco-plan-live-evidence-");
   seedEvidence(evidenceRoot);
   return {
     planFile: join(work, "plan.json"),
     secretsFile: join(work, "secrets", "anthropic.env"),
+    policyFile: join(work, "host", "policy.json"),
     evidenceRoot,
     work,
     out: tempDir("myco-plan-live-out-"),
@@ -266,6 +276,8 @@ const liveArgs = (ws: Workspace, cap = "1"): string[] => [
   ws.secretsFile,
   "--spend-cap-usd",
   cap,
+  "--policy-config",
+  ws.policyFile,
 ];
 
 let traces = 0;
@@ -694,15 +706,17 @@ describe("the key is read only from --secrets-file, and only on the live path", 
 });
 
 // ---------------------------------------------------------------------------
-// From the shell: no desktop is wired in 5a
+// planRunMain with no live seam (the shell itself passes the real C1 guest since slice 5b-2;
+// see test/planner/c1-guest.test.ts)
 // ---------------------------------------------------------------------------
 
-describe("--live from the shell, where no desktop is wired (slice 5b)", () => {
-  it("planRunMain with no live seam: USAGE (3) with the 5b message, no key read, no trace, nothing performed", async () => {
+describe("--live with no desktop and no guest connection handed in", () => {
+  it("planRunMain with no live seam: USAGE (3) with the no-seam message, no key read, no trace, nothing performed", async () => {
     const ws = workspace();
     const r = await run(ws, liveArgs(ws), undefined);
     expect(r.code).toBe(PLAN_RUN_EXIT.USAGE);
-    expect(r.err).toContain("live desktop not available until slice 5b");
+    expect(LIVE_DESKTOP_UNAVAILABLE).toContain("no desktop or guest connection was handed in");
+    expect(r.err).toContain(LIVE_DESKTOP_UNAVAILABLE);
     expect(r.trace).toBeNull();
     expect(r.seen.registered).toEqual([]);
     expect(r.seen.agent).toEqual([]);
@@ -711,7 +725,8 @@ describe("--live from the shell, where no desktop is wired (slice 5b)", () => {
   });
 
   // The refusal comes before any input file is read: an approvals file or a recorded proposal
-  // that would be refused if read (not JSON) is never reached, so the 5b message is the answer.
+  // that would be refused if read (not JSON) is never reached, so the no-seam message is the
+  // answer.
   it.each([
     [
       "an --approvals file",
@@ -730,7 +745,7 @@ describe("--live from the shell, where no desktop is wired (slice 5b)", () => {
       /RECORDING_INVALID|recording/,
     ],
   ])(
-    "with %s that is not JSON: the 5b message, so neither that file nor the key was read",
+    "with %s that is not JSON: the no-seam message, so neither that file nor the key was read",
     async (_name, source, readError) => {
       const ws = workspace();
       const bad = join(ws.work, "not-json.json");
@@ -751,7 +766,7 @@ describe("--live from the shell, where no desktop is wired (slice 5b)", () => {
       ];
       const code = await planRunMain(argv, { out: (t) => (out += t), err: (t) => (err += t) });
       expect(code).toBe(PLAN_RUN_EXIT.USAGE);
-      expect(err).toContain("live desktop not available until slice 5b");
+      expect(err).toContain(LIVE_DESKTOP_UNAVAILABLE);
       expect(err).not.toMatch(readError);
       expect(out).toBe("");
       expect(readKey).not.toHaveBeenCalled();
@@ -770,7 +785,7 @@ describe("--live from the shell, where no desktop is wired (slice 5b)", () => {
     },
   );
 
-  it("planRunProcess, the function scripts/myco-plan.ts calls: exit 3 with the 5b message", async () => {
+  it("planRunProcess with no seam passed (the entry script passes one): exit 3 with the no-seam message", async () => {
     const ws = workspace();
     let stderr = "";
     let stdout = "";
@@ -808,14 +823,14 @@ describe("--live from the shell, where no desktop is wired (slice 5b)", () => {
       proc,
     );
     expect(proc.exitCode).toBe(PLAN_RUN_EXIT.USAGE);
-    expect(stderr).toContain("live desktop not available until slice 5b");
+    expect(stderr).toContain(LIVE_DESKTOP_UNAVAILABLE);
     expect(stdout).toBe("");
     expect(readKey).not.toHaveBeenCalled();
     expect(onDisk(ws, FILE)).toEqual(SEED);
   });
 
   // The refusal comes before any input file is read. Each input here does not exist, so reading
-  // it before the refusal would answer with that file's read error instead of the 5b message;
+  // it before the refusal would answer with that file's read error instead of the no-seam message;
   // the control shows the same arguments with a desktop handed in do reach the read. (A read
   // whose error is swallowed would not show here; none of the reads in cli.ts swallows one.)
   it.each([
@@ -842,7 +857,7 @@ describe("--live from the shell, where no desktop is wired (slice 5b)", () => {
       /^myco plan run: RECORDING_INVALID: the recording file could not be read\n/,
     ],
   ])(
-    "with %s missing: exactly the 5b message, so that file was not read before the refusal",
+    "with %s missing: exactly the no-seam message, so that file was not read before the refusal",
     async (_name, source, readError) => {
       const ws = workspace();
       const missing = join(ws.work, "does-not-exist.json");
@@ -883,11 +898,13 @@ describe("--live from the shell, where no desktop is wired (slice 5b)", () => {
     },
   );
 
-  // The real entry, spawned as `pnpm myco-plan` runs it (node with the repo's tsx loader), so a
-  // desktop wired in scripts/myco-plan.ts itself is seen. No network and no key: the child gets
-  // only PATH and a temp HOME, and the plan and the secrets file do not exist, so even a
-  // regressed entry fails on the plan read before it could open a model.
-  it("the spawned entry script scripts/myco-plan.ts: exit 3 with exactly the 5b message, nothing read, no trace", () => {
+  // The real entry, spawned as `pnpm myco-plan` runs it (node with the repo's tsx loader), so
+  // what scripts/myco-plan.ts itself wires is seen. Since slice 5b-2 it passes the real C1
+  // guest, so with no --guest-vm the answer is the guest-vm refusal, not the no-seam one. No
+  // network and no key: the child gets only PATH and a temp HOME, and the plan and the secrets
+  // file do not exist, so even a regressed entry fails on the plan read before it could open a
+  // model. (test/planner/c1-guest.test.ts spawns the entry further, with a VM folder.)
+  it("the spawned entry script scripts/myco-plan.ts with no --guest-vm: exit 3 with exactly the guest-vm refusal, nothing read, no trace", () => {
     const ws = workspace();
     const repo = join(import.meta.dirname, "..", "..");
     const traceFile = join(ws.out, "entry-trace.json");
@@ -916,6 +933,9 @@ describe("--live from the shell, where no desktop is wired (slice 5b)", () => {
         missingSecrets,
         "--spend-cap-usd",
         "1",
+        // Does not exist either: the refusal comes before it would be read.
+        "--policy-config",
+        join(ws.work, "no-host", "policy.json"),
         "--approve-all",
         "--trace",
         traceFile,
@@ -930,7 +950,9 @@ describe("--live from the shell, where no desktop is wired (slice 5b)", () => {
     );
     expect(child.error).toBeUndefined();
     expect(child.status).toBe(PLAN_RUN_EXIT.USAGE);
-    expect(child.stderr).toBe(`myco plan run: ${LIVE_DESKTOP_UNAVAILABLE}\n${PLAN_RUN_USAGE}`);
+    expect(child.stderr).toBe(
+      `myco plan run: --live on the C1 guest needs --guest-vm <dir>, the VM folder\n${PLAN_RUN_USAGE}`,
+    );
     expect(child.stdout).toBe("");
     expect(existsSync(traceFile)).toBe(false);
     expect(existsSync(missingSecrets)).toBe(false);
@@ -955,6 +977,7 @@ describe("the live flags are explicit, and every misuse is USAGE (3)", () => {
     ["--live with --replay", [...liveArgs(ws), "--replay", join(ws.work, "trace.json")]],
     ["--live without --secrets-file", without(liveArgs(ws), "--secrets-file")],
     ["--live without --spend-cap-usd", without(liveArgs(ws), "--spend-cap-usd")],
+    ["--live without --policy-config", without(liveArgs(ws), "--policy-config")],
     ["--live without --agent-kind", without(liveArgs(ws), "--agent-kind")],
     ["--live without --model", without(liveArgs(ws), "--model")],
     ["--live with an unknown agent kind", liveArgs(ws).map((a) => (a === KIND ? "hcu" : a))],

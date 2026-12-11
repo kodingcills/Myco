@@ -8,7 +8,8 @@
  *                 (--agent scripted:<file>
  *                  | --agent real --agent-kind <kind> --model <id> --replay <trace>
  *                  | --agent real --agent-kind <kind> --model <id> --live
- *                    --secrets-file <path> --spend-cap-usd <n>)
+ *                    --secrets-file <path> --spend-cap-usd <n> --policy-config <file>
+ *                    --guest-vm <dir>)
  *                 (--approve-all | --approvals <file>) --trace <file> [--max-rounds <n>]
  *                 [--first-run]
  *
@@ -20,7 +21,18 @@
  * `--live` (slice 5a) swaps the recorded replies for the live model (`live-agent.ts`): the
  * baseline `createPlanner`, its key read from `--secrets-file` only once the plan is approved,
  * every call metered against `--spend-cap-usd`. The desktop comes only through the
- * `PlanRunLive` seam, which only tests fill; from the shell `--live` exits 3 until slice 5b.
+ * `PlanRunLive` seam; `planRunMain` called without it refuses `--live` (exit 3).
+ *
+ * Slice 5b-1 adds the live C1 desktop (`c1-desktop.ts`): with the seam's guest connection,
+ * each step acts on the C1 Windows guest, every action judged by a per-step policy guard built
+ * from `--policy-config` (required with `--live`; a missing, malformed or array-wrapped config
+ * exits 3). Such a run takes Calc done-checks only: a plan with any other step exits 3 once it
+ * is loaded, before approval.
+ *
+ * Slice 5b-2 wires the real guest connection from the shell: `scripts/myco-plan.ts` passes
+ * `c1ShellGuest` (`c1-guest.ts`) as the seam's `guest`, never a `desktop`. A guest run needs
+ * `--guest-vm <dir>`, the operator's VM folder (`scripts/vssh`, `ssh_config`), checked at the
+ * arguments before any input file is read: missing, malformed or array-wrapped exits 3.
  *
  * `--first-run` is the operator's statement that the run directory is as the task set-up left
  * it and was never run: only such a run writes the run directory's first seal (see
@@ -43,11 +55,28 @@
  * written to `--trace` (which must not exist yet). It holds no timestamp and no host path, so
  * the same plan, approvals, agent script and starting state give a byte-identical file.
  * Messages are fixed text and never quote a path.
+ *
+ * `myco plan propose` (slice 6, `planProposeMain`) is the one subcommand that calls a model to
+ * get a plan: `LiveProposer` (`live-proposer.ts`), its key read from `--secrets-file`, one call
+ * metered against `--spend-cap-usd`. Its only output is a `myco.planner.recording/1` file at
+ * `--out` and a `myco.planner.propose-result/1` document on stdout; nothing is approved,
+ * registered, sealed or run, and `run` is unchanged by it.
  */
-import { existsSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { dirname, resolve } from "node:path";
 import { isSafeId } from "../gate/api.ts";
 import { fileEvidenceReader, type TaskRegistry } from "../gate/gate.ts";
+import { loadPolicyConfig } from "../policy/config.ts";
+import type { PolicyRecord } from "../policy/guard.ts";
 import { type AgentScript, AgentScriptRefused, loadAgentScript, scriptedAgent } from "./agents.ts";
+import {
+  C1_DONE_CHECK_KINDS,
+  type C1GuestConnector,
+  c1DesktopFactory,
+  c1PlanRefusal,
+  isC1DoneCheckKind,
+} from "./c1-desktop.ts";
+import { guestVmProblem } from "./c1-guest.ts";
 import {
   LIVE_MODEL,
   type LiveClientFactory,
@@ -58,11 +87,13 @@ import {
   openLiveModel,
   parseSpendCapUsd,
 } from "./live-agent.ts";
+import { LiveProposer, type PlanTextModelFactory } from "./live-proposer.ts";
 import { type DoneCheck, duplicateKeyIn, type Plan, parsePlan, validatePlan } from "./plan.ts";
 import {
   ProposalRefused,
   type ProposePlanResult,
   proposePlan,
+  RECORDING_SCHEMA,
   RecordedProposer,
 } from "./propose.ts";
 import {
@@ -111,12 +142,14 @@ export const APPROVALS_SCHEMA = "myco.planner.approvals/1";
 export const PLAN_RUN_FAILED_TEXT = "myco plan run: the command failed; nothing is claimed\n";
 
 /**
- * Why `--live` refuses from the shell in slice 5a: no desktop channel is wired yet. The refusal
- * comes as soon as the agent flags are checked, so no input file (the plan, an approvals file,
- * a recorded proposal) and no key has been read, and nothing has run.
+ * Why `--live` refuses when `planRunMain` is called without the `PlanRunLive` seam: there is
+ * no desktop and no guest connection to act on. The shell never reaches this since slice 5b-2
+ * (`scripts/myco-plan.ts` passes the real guest connection). The refusal comes as soon as the
+ * agent flags are checked, so no input file (the plan, an approvals file, a recorded proposal,
+ * the policy config) and no key has been read, and nothing has run.
  */
 export const LIVE_DESKTOP_UNAVAILABLE =
-  "--live: live desktop not available until slice 5b; no plan, approvals, proposal or key was read, and nothing ran";
+  "--live: no desktop or guest connection was handed in; no plan, approvals, proposal, policy config or key was read, and nothing ran";
 
 export const PLAN_RUN_USAGE = `usage:
   myco plan run (--plan <file> | --recorded <file> --goal <text>)
@@ -124,7 +157,8 @@ export const PLAN_RUN_USAGE = `usage:
                 (--agent scripted:<file>
                  | --agent real --agent-kind <kind> --model <id> --replay <trace>
                  | --agent real --agent-kind <kind> --model ${LIVE_MODEL} --live
-                   --secrets-file <path> --spend-cap-usd <n>)
+                   --secrets-file <path> --spend-cap-usd <n> --policy-config <file>
+                   --guest-vm <dir>)
                 (--approve-all | --approvals <file>) --trace <file> [--max-rounds <n>]
                 [--first-run]
 
@@ -132,8 +166,12 @@ Runs a plan through operator approval, then the real gate. Approval is never imp
 --first-run: the run directory is fresh from set-up; seal its reference files now.
 --agent real: replay a recorded real-agent trace (kind: ${REAL_AGENT_KINDS.join(", ")}); no live call.
 --live: drive the live model instead (the key is read from --secrets-file, never env; every
-        call is refused before it is made if it could cross --spend-cap-usd, in dollars).
-        Not available from the shell until slice 5b wires a live desktop.
+        call is refused before it is made if it could cross --spend-cap-usd, in dollars),
+        on the C1 guest, Calc steps only, every action judged by the host policy in
+        --policy-config (myco.policy-config/1).
+--guest-vm: with --live, the absolute path of the C1 VM folder holding scripts/vssh and
+        ssh_config (host myco-win11), as the C1 sweep's ~/VMs/myco-win11. The guest is used
+        as it is: never reset. The agent token is read from the guest and kept in memory.
 exit: 0 all verified, 1 step refuted, 2 step uncertain, 3 usage, 4 no progress,
       5 round limit, 6 approval rejected, 7 invalid plan, 8 agent failed, 9 failed,
       10 proposal refused
@@ -152,13 +190,23 @@ export interface PlanRunHooks {
 }
 
 /**
- * The live backend's seams (#1224 slice 5a). Only tests pass them: the process entry
- * (`planRunProcess`) passes none, so `--live` from the shell refuses until slice 5b wires a
- * desktop channel. They are used only with `--live`; every other run ignores them.
+ * The live backend's seams (#1224 slices 5a, 5b-1 and 5b-2). `scripts/myco-plan.ts` passes
+ * `guest` (the real C1 guest connection) and nothing else; tests pass fakes. They are used only
+ * with `--live`; every other run ignores them. Exactly one of `desktop` and `guest` is given.
  */
 export interface PlanRunLive {
-  /** The desktop each live step acts on. */
-  readonly desktop: LiveDesktopFactory;
+  /**
+   * Slice 5a's model-half seam: a test desktop handed in as is, for any done-check kind. It is
+   * not policed and is never the C1 desktop; the shell can never reach it (the entry script
+   * fills `guest` only, pinned by test/planner/c1-guest.test.ts).
+   */
+  readonly desktop?: LiveDesktopFactory;
+  /**
+   * The C1 guest connection: the real one from the shell (slice 5b-2), a fake in tests. Each
+   * step then acts on the policed C1 desktop (`c1DesktopFactory`), Calc done-checks only, and
+   * the run needs `--guest-vm`.
+   */
+  readonly guest?: C1GuestConnector;
   /** Builds the model client from the key read from `--secrets-file`. Default: `liveModelClient`. */
   readonly client?: LiveClientFactory;
 }
@@ -182,6 +230,8 @@ const VALUE_FLAGS = [
   "--replay",
   "--secrets-file",
   "--spend-cap-usd",
+  "--policy-config",
+  "--guest-vm",
 ];
 const BOOL_FLAGS = ["--approve-all", "--first-run", "--live"];
 
@@ -212,6 +262,12 @@ type AgentChoice =
       /** Read only when the live backend opens, after approval and before anything is sealed. */
       readonly secretsFile: string;
       readonly spendCapMicros: number;
+      /** `--policy-config`, absolute; checked once at stage 1, read again by each step's guard. */
+      readonly policyConfig: string;
+      /** The checked config's digest; empty until it is checked (after the seam refusal). */
+      readonly policySha256: string;
+      /** `--guest-vm`, absolute; checked before the policy config. Empty on the 5a test desktop. */
+      readonly guestVm: string;
     };
 
 interface Invocation {
@@ -301,8 +357,18 @@ function parseAgentChoice(
   const live = flags.has("--live");
   const secretsFile = values.get("--secrets-file");
   const capText = values.get("--spend-cap-usd");
-  if (!live && (secretsFile !== undefined || capText !== undefined))
-    throw new Usage("--secrets-file and --spend-cap-usd go only with --live");
+  const policyConfig = values.get("--policy-config");
+  const guestVm = values.get("--guest-vm");
+  if (
+    !live &&
+    (secretsFile !== undefined ||
+      capText !== undefined ||
+      policyConfig !== undefined ||
+      guestVm !== undefined)
+  )
+    throw new Usage(
+      "--secrets-file, --spend-cap-usd, --policy-config and --guest-vm go only with --live",
+    );
   if (live) {
     if (agentSpec !== "real") throw new Usage("--live goes only with --agent real");
     if (replay !== undefined) throw new Usage("give one of --live and --replay, not both");
@@ -320,7 +386,19 @@ function parseAgentChoice(
       throw new Usage(
         "--spend-cap-usd must be a positive dollar amount, at most 999999.999999, like 1 or 0.5",
       );
-    return { kind: "live", agentKind: kind as RealAgentKind, model, secretsFile, spendCapMicros };
+    if (policyConfig === undefined)
+      throw new Usage("--live needs --policy-config <file>; every live action is policed");
+    return {
+      kind: "live",
+      agentKind: kind as RealAgentKind,
+      model,
+      secretsFile,
+      spendCapMicros,
+      policyConfig: resolve(policyConfig),
+      policySha256: "",
+      // Kept as given; checked (and refused unless absolute) once the seam is known.
+      guestVm: guestVm ?? "",
+    };
   }
   if (agentSpec === "real") {
     if (kind === undefined || model === undefined || replay === undefined)
@@ -352,13 +430,39 @@ function parseAgentChoice(
 }
 
 /**
- * `liveDesktop` says whether a live desktop was handed in. Without one, `--live` is refused as
- * soon as the agent flags are checked, before the approvals file, the recorded proposal, the
- * plan or the key is read.
+ * `--policy-config`, checked once before anything else is read or run, by the same loader each
+ * step's guard uses (`loadPolicyConfig`): an absolute host path outside the evidence root, a
+ * regular file of bounded size, exactly the closed `myco.policy-config/1` schema. A missing or
+ * unreadable file, a symlink, a directory, a file inside the evidence root, a file that does not
+ * parse to that schema (JSON that is not an object, an array-wrapped config, no rules, an
+ * unknown field) are each refused: no run starts on a config that would deny everything. A
+ * `flagged-screen` rule is refused too, because the live desktop has no screen sensor. Returns
+ * the config's sha256. Messages quote no path.
  */
-function parseArgs(argv: readonly string[], liveDesktop: boolean): Invocation {
+function checkPolicyConfig(path: string, evidenceRoot: string): string {
+  const loaded = loadPolicyConfig(path, { agentRoots: [evidenceRoot] });
+  if (!loaded.ok) throw new Usage(`--policy-config was refused (${loaded.code})`);
+  if (loaded.config === null)
+    throw new Usage("--policy-config does not hold a valid myco.policy-config/1 document");
+  if (loaded.config.policies.some((rule) => rule.kind === "flagged-screen"))
+    throw new Usage(
+      "--policy-config declares flagged-screen, and the live desktop has no screen sensor",
+    );
+  return loaded.sha256;
+}
+
+/** Which `PlanRunLive` seam the caller passed: none, the 5a test desktop, or a C1 guest. */
+type LiveSeam = "none" | "desktop" | "guest";
+
+/**
+ * `seam` says what was handed in for `--live`. With nothing, `--live` is refused as soon as the
+ * agent flags are checked, before the approvals file, the recorded proposal, the plan or the
+ * key is read. With a guest, `--guest-vm` is required and checked next, still before any input
+ * file is read; with the 5a test desktop it is refused.
+ */
+function parseArgs(argv: readonly string[], seam: LiveSeam): Invocation {
   const [command, ...rest] = argv;
-  if (command !== "run") throw new Usage("the only subcommand is: run");
+  if (command !== "run") throw new Usage("the subcommands are: run, propose");
   const values = new Map<string, string>();
   const flags = new Set<string>();
   for (let i = 0; i < rest.length; i += 1) {
@@ -420,9 +524,20 @@ function parseArgs(argv: readonly string[], liveDesktop: boolean): Invocation {
     maxRounds = Number(maxText);
   }
 
-  const agent = parseAgentChoice(values, flags);
-  // `--live` with no desktop (the shell, in slice 5a): refused before any input file is read.
-  if (agent.kind === "live" && !liveDesktop) throw new Usage(LIVE_DESKTOP_UNAVAILABLE);
+  let agent = parseAgentChoice(values, flags);
+  // `--live` with nothing to act on: refused before any input file is read.
+  if (agent.kind === "live" && seam === "none") throw new Usage(LIVE_DESKTOP_UNAVAILABLE);
+  if (agent.kind === "live" && seam === "desktop" && agent.guestVm !== "")
+    throw new Usage("--guest-vm goes only with the C1 guest connection");
+  if (agent.kind === "live" && seam === "guest") {
+    if (agent.guestVm === "")
+      throw new Usage("--live on the C1 guest needs --guest-vm <dir>, the VM folder");
+    const problem = guestVmProblem(agent.guestVm, evidenceRoot);
+    if (problem !== undefined) throw new Usage(problem);
+    agent = { ...agent, guestVm: resolve(agent.guestVm) };
+  }
+  if (agent.kind === "live")
+    agent = { ...agent, policySha256: checkPolicyConfig(agent.policyConfig, evidenceRoot) };
 
   const approval: ApprovalMode =
     approvalsFile === undefined
@@ -527,6 +642,11 @@ interface TraceDocument {
         readonly model: string;
         readonly mode: "live";
         readonly spend: LiveSpend;
+        /**
+         * On the C1 desktop only (slice 5b-1): each step's policy decision log, in the order the
+         * steps opened. Closed values only (`PolicyGuard.record`).
+         */
+        readonly policy?: readonly PolicyRecord[];
       };
   readonly exit: { readonly code: number; readonly name: PlanRunExitName };
   readonly outcome: RunOutcome | null;
@@ -573,20 +693,31 @@ function observedGate(gate: StepGate, hooks: PlanRunHooks): StepGate {
   };
 }
 
-/** Run the command. Returns the exit code; throws only on an unexpected failure. */
+/**
+ * Run the command. Returns the exit code; throws only on an unexpected failure. `propose`
+ * (slice 6) goes to `planProposeMain` with `propose`'s seams; `run` never reads them.
+ */
 export async function planRunMain(
   argv: readonly string[],
   io: PlanRunIO,
   hooks: PlanRunHooks = {},
   live?: PlanRunLive,
+  propose?: PlanProposeSeams,
 ): Promise<number> {
+  if (argv[0] === "propose") return planProposeMain(argv.slice(1), io, propose);
   if (argv.length === 1 && (argv[0] === "--help" || argv[0] === "-h")) {
     io.out(PLAN_RUN_USAGE);
     return PLAN_RUN_EXIT.USAGE;
   }
+  // A seam with both a test desktop and a guest is a caller's bug: refuse it, never pick one.
+  if (live !== undefined && (live.desktop === undefined) === (live.guest === undefined))
+    throw new Error("PlanRunLive takes exactly one of desktop and guest");
   let inv: Invocation;
   try {
-    inv = parseArgs(argv, live !== undefined);
+    inv = parseArgs(
+      argv,
+      live === undefined ? "none" : live.guest !== undefined ? "guest" : "desktop",
+    );
   } catch (error) {
     if (!(error instanceof Usage)) throw error;
     io.err(`myco plan run: ${error.message}\n${PLAN_RUN_USAGE}`);
@@ -594,6 +725,8 @@ export async function planRunMain(
   }
   /** The live backend, once it opens (after approval); its meter is reported in the trace. */
   let backend: ReturnType<typeof liveBackend> | undefined;
+  /** The C1 desktop's per-step policy logs, once it is built (slice 5b-1). */
+  let policyRecords: (() => readonly PolicyRecord[]) | undefined;
 
   const finish = (
     name: PlanRunExitName,
@@ -625,6 +758,7 @@ export async function planRunMain(
                 capMicros: inv.agent.spendCapMicros,
                 spentMicros: 0,
               },
+              ...(policyRecords === undefined ? {} : { policy: policyRecords() }),
             },
           }
         : {}),
@@ -660,6 +794,26 @@ export async function planRunMain(
       io.err(
         `myco plan run: the agent trace names a step this plan does not have\n${PLAN_RUN_USAGE}`,
       );
+      return PLAN_RUN_EXIT.USAGE;
+    }
+  }
+
+  // The C1 guest runs Calc done-checks only (#1224 slice 5b-1, ruling 1). A live plan with any
+  // other step is a bad invocation (exit 3, no trace), refused before approval: no key is read,
+  // nothing is registered, and the guest is never opened.
+  if (inv.agent.kind === "live" && live?.guest !== undefined) {
+    const other = plan.steps.find((step) => !isC1DoneCheckKind(step.doneCheck.family));
+    if (other !== undefined) {
+      io.err(
+        `myco plan run: --live drives the C1 guest, which runs Calc done-checks only (${C1_DONE_CHECK_KINDS.join(", ")}); step "${other.id}" is ${other.doneCheck.family}\n${PLAN_RUN_USAGE}`,
+      );
+      return PLAN_RUN_EXIT.USAGE;
+    }
+    // Round 2 (B1, N1): every name the guest opens must name exactly itself on Windows, and no
+    // step may save over another step's sealed fixture there. Refused here, before approval.
+    const names = c1PlanRefusal(inv.runId, plan.steps);
+    if (names !== undefined) {
+      io.err(`myco plan run: --live on the C1 guest: ${names}\n${PLAN_RUN_USAGE}`);
       return PLAN_RUN_EXIT.USAGE;
     }
   }
@@ -701,11 +855,27 @@ export async function planRunMain(
       io.err(`myco plan run: ${error.message}\n${PLAN_RUN_USAGE}`);
       return PLAN_RUN_EXIT.USAGE;
     }
+    let desktop: LiveDesktopFactory;
+    if (live.guest !== undefined) {
+      // Slice 5b-1: the policed C1 desktop, its watch list and scope from the approved registry.
+      const c1 = c1DesktopFactory({
+        tasks: approval.tasks,
+        evidenceRoot: inv.evidenceRoot,
+        runId: inv.runId,
+        policyConfig: inv.agent.policyConfig,
+        policySha256: inv.agent.policySha256,
+        guestVm: inv.agent.guestVm,
+        connect: live.guest,
+      });
+      desktop = c1.desktop;
+      policyRecords = c1.records;
+    } else if (live.desktop !== undefined) desktop = live.desktop;
+    else throw new Error("PlanRunLive takes exactly one of desktop and guest");
     backend = liveBackend({
       kind: inv.agent.agentKind,
       model: inv.agent.model,
       client,
-      desktop: live.desktop,
+      desktop,
       spendCapMicros: inv.agent.spendCapMicros,
     });
   }
@@ -744,7 +914,183 @@ export async function planRunMain(
   });
 }
 
-/** The process entry: never rejects; an unexpected failure is exit 9 with fixed text. */
+// ---------------------------------------------------------------------------
+// myco plan propose (slice 6)
+// ---------------------------------------------------------------------------
+
+export const PROPOSE_RESULT_SCHEMA = "myco.planner.propose-result/1";
+
+/** `propose`'s exit codes: the same numbers as `run`'s for the same meaning. */
+export const PLAN_PROPOSE_EXIT = {
+  PROPOSED: 0,
+  USAGE: PLAN_RUN_EXIT.USAGE,
+  PLAN_INVALID: PLAN_RUN_EXIT.PLAN_INVALID,
+  PROPOSAL_REFUSED: PLAN_RUN_EXIT.PROPOSAL_REFUSED,
+} as const;
+
+export type PlanProposeExitName = keyof typeof PLAN_PROPOSE_EXIT;
+
+export const PLAN_PROPOSE_USAGE = `usage:
+  myco plan propose --goal <text> --out <file> --model ${LIVE_MODEL}
+                    --secrets-file <path> --spend-cap-usd <n>
+
+Asks the live model, once, for a plan for the goal and writes its raw reply to --out as a
+myco.planner.recording/1 file (--out must not exist; it is never overwritten). Nothing is
+approved, registered or run: run it with myco plan run --recorded <out> --goal <same text>.
+The key is read from --secrets-file, never env; the call is refused before it is made if it
+could cross --spend-cap-usd, in dollars. No retry, no fallback.
+exit: 0 proposed, 3 usage, 7 invalid plan (the recording is still written), 9 failed,
+      10 proposal refused
+`;
+
+/** Test seams for `propose`. The shell passes none: the client is `createPlanTextModel`. */
+export interface PlanProposeSeams {
+  readonly client?: PlanTextModelFactory;
+}
+
+const PROPOSE_FLAGS = ["--goal", "--out", "--model", "--secrets-file", "--spend-cap-usd"];
+
+interface ProposeInvocation {
+  readonly goal: string;
+  readonly out: string;
+  readonly secretsFile: string;
+  readonly spendCapMicros: number;
+}
+
+/** Every flag required, once each; `run`'s flags refused; `--out` must not exist. Reads nothing. */
+function parseProposeArgs(argv: readonly string[]): ProposeInvocation {
+  const values = new Map<string, string>();
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i] as string;
+    if (!PROPOSE_FLAGS.includes(arg)) {
+      if (VALUE_FLAGS.includes(arg) || BOOL_FLAGS.includes(arg))
+        throw new Usage(`${arg} goes only with myco plan run`);
+      throw new Usage("an unknown option or argument was given");
+    }
+    const value = argv[i + 1];
+    if (value === undefined || value === "" || value.startsWith("--"))
+      throw new Usage(`${arg} needs a value`);
+    if (values.has(arg)) throw new Usage(`${arg} given twice`);
+    values.set(arg, value);
+    i += 1;
+  }
+  const missing = PROPOSE_FLAGS.find((flag) => !values.has(flag));
+  if (missing !== undefined) throw new Usage(`${missing} is required`);
+  const goal = values.get("--goal") as string;
+  if (goal.trim() === "") throw new Usage("--goal must not be blank");
+  if (values.get("--model") !== LIVE_MODEL)
+    throw new Usage(`propose calls only the baseline planner's model: --model ${LIVE_MODEL}`);
+  const spendCapMicros = parseSpendCapUsd(values.get("--spend-cap-usd") as string);
+  if (spendCapMicros === undefined)
+    throw new Usage(
+      "--spend-cap-usd must be a positive dollar amount, at most 999999.999999, like 1 or 0.5",
+    );
+  const out = values.get("--out") as string;
+  let exists = true;
+  try {
+    lstatSync(out);
+  } catch {
+    exists = false;
+  }
+  if (exists) throw new Usage("--out already exists; it is never overwritten");
+  let parentIsDir = false;
+  try {
+    parentIsDir = statSync(dirname(resolve(out))).isDirectory();
+  } catch {
+    parentIsDir = false;
+  }
+  if (!parentIsDir) throw new Usage("--out's folder is not a directory");
+  return { goal, out, secretsFile: values.get("--secrets-file") as string, spendCapMicros };
+}
+
+/**
+ * `myco plan propose`: arguments (exit 3), the key from `--secrets-file` (exit 3, no request),
+ * one metered model call (exit 10 on a refusal), the raw reply written to `--out` exclusively,
+ * then `parsePlan` and `validatePlan` over the written recording (exit 7, recording kept, or
+ * 0). Prints one `myco.planner.propose-result/1` document from the call on. Nothing is
+ * approved, registered, sealed or run.
+ */
+export async function planProposeMain(
+  argv: readonly string[],
+  io: PlanRunIO,
+  seams: PlanProposeSeams = {},
+): Promise<number> {
+  const usage = (message: string): number => {
+    io.err(`myco plan propose: ${message}\n${PLAN_PROPOSE_USAGE}`);
+    return PLAN_PROPOSE_EXIT.USAGE;
+  };
+  if (argv.length === 1 && (argv[0] === "--help" || argv[0] === "-h")) {
+    io.out(PLAN_PROPOSE_USAGE);
+    return PLAN_PROPOSE_EXIT.USAGE;
+  }
+  let inv: ProposeInvocation;
+  try {
+    inv = parseProposeArgs(argv);
+  } catch (error) {
+    if (!(error instanceof Usage)) throw error;
+    return usage(error.message);
+  }
+  let proposer: LiveProposer;
+  try {
+    proposer = new LiveProposer({
+      secretsFile: inv.secretsFile,
+      spendCapMicros: inv.spendCapMicros,
+      ...(seams.client === undefined ? {} : { client: seams.client }),
+    });
+  } catch (error) {
+    if (!(error instanceof LiveKeyUnavailable)) throw error;
+    return usage(error.message);
+  }
+  const finish = (
+    name: PlanProposeExitName,
+    refusal: { stage: string; code: string; detail: string } | null,
+    steps: number | null,
+  ): number => {
+    const doc = {
+      schema: PROPOSE_RESULT_SCHEMA,
+      exit: { code: PLAN_PROPOSE_EXIT[name], name },
+      refusal: refusal === null ? null : { stage: refusal.stage, code: refusal.code },
+      steps,
+      spend: proposer.spend(),
+    };
+    io.out(`${JSON.stringify(doc, null, 2)}\n`);
+    if (refusal !== null) io.err(`myco plan propose: ${refusal.code}: ${refusal.detail}\n`);
+    io.err(`myco plan propose: ${name} (exit ${PLAN_PROPOSE_EXIT[name]})\n`);
+    return PLAN_PROPOSE_EXIT[name];
+  };
+
+  let reply: string;
+  try {
+    reply = await proposer.propose(inv.goal);
+  } catch (error) {
+    if (!(error instanceof ProposalRefused)) throw error;
+    return finish(
+      "PROPOSAL_REFUSED",
+      { stage: "propose", code: error.code, detail: error.detail },
+      null,
+    );
+  }
+  // The raw reply, byte for byte, in a recording `plan run --recorded` replays. Created
+  // exclusively: a path that appeared during the call is left as it is (exit 3).
+  const recordingText = `${JSON.stringify({ schema: RECORDING_SCHEMA, goal: inv.goal, response: reply }, null, 2)}\n`;
+  try {
+    writeFileSync(inv.out, recordingText, { flag: "wx" });
+  } catch {
+    const { spentMicros } = proposer.spend();
+    return usage(
+      `--out could not be created (it is never overwritten); the call was made and booked ${spentMicros} microdollars`,
+    );
+  }
+  // Checked through the written recording, so the verdict is the one `plan run --recorded` gives.
+  const checked = await proposePlan(new RecordedProposer(recordingText), inv.goal);
+  if (!checked.ok) return finish("PLAN_INVALID", checked, null);
+  return finish("PROPOSED", null, checked.plan.steps.length);
+}
+
+/**
+ * The process entry: never rejects; an unexpected failure is exit 9 with fixed text.
+ * `scripts/myco-plan.ts` passes `{ guest }`, the real C1 guest connection (slice 5b-2).
+ */
 export async function planRunProcess(
   argv: readonly string[],
   proc: {
@@ -752,12 +1098,18 @@ export async function planRunProcess(
     stdout: NodeJS.WritableStream;
     stderr: NodeJS.WritableStream;
   },
+  live?: PlanRunLive,
 ): Promise<void> {
   try {
-    proc.exitCode = await planRunMain(argv, {
-      out: (text) => proc.stdout.write(text),
-      err: (text) => proc.stderr.write(text),
-    });
+    proc.exitCode = await planRunMain(
+      argv,
+      {
+        out: (text) => proc.stdout.write(text),
+        err: (text) => proc.stderr.write(text),
+      },
+      {},
+      live,
+    );
   } catch {
     try {
       proc.stderr.write(PLAN_RUN_FAILED_TEXT);

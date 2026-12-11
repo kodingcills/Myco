@@ -11,6 +11,7 @@ import { SavedCanvasFocus } from "./canvas/SavedCanvasFocus.tsx";
 import { CompareApp } from "./HeadToHead.tsx";
 import { Inspector } from "./Inspector.tsx";
 import { OpenPicker, OpenScreen } from "./OpenScreen.tsx";
+import { PlanApp } from "./PlanView.tsx";
 import { Proof } from "./Proof.tsx";
 import { layoutNumber, RunsSidebar } from "./RunsSidebar.tsx";
 import { Screenshots } from "./Screenshots.tsx";
@@ -95,16 +96,30 @@ function isCanvasHash(hash: string) {
   return hash === "#/canvas" || hash.startsWith("#/canvas?") || hash.startsWith("#/canvas/");
 }
 
+function isPlanHash(hash: string) {
+  return hash === "#/plan";
+}
+
+type Route = "canvas" | "plan" | "viewer";
+
+function routeOf(hash: string): Route {
+  if (isCanvasHash(hash)) return "canvas";
+  if (isPlanHash(hash)) return "plan";
+  return "viewer";
+}
+
 export function App() {
-  const [canvasRoute, setCanvasRoute] = useState(() =>
-    typeof location === "undefined" ? false : isCanvasHash(location.hash),
+  const [route, setRoute] = useState<Route>(() =>
+    typeof location === "undefined" ? "viewer" : routeOf(location.hash),
   );
   useEffect(() => {
-    const sync = () => setCanvasRoute(isCanvasHash(location.hash));
+    const sync = () => setRoute(routeOf(location.hash));
     window.addEventListener("hashchange", sync);
     return () => window.removeEventListener("hashchange", sync);
   }, []);
-  return canvasRoute ? <CanvasApp /> : <ViewerApp />;
+  if (route === "canvas") return <CanvasApp />;
+  if (route === "plan") return <PlanApp />;
+  return <ViewerApp />;
 }
 
 function ViewerApp() {

@@ -146,3 +146,28 @@ surface's input, with no invented numbers:
 
 Provenance is derived from what the artifacts carry. A pair where one side's claim is
 unknown is **not** called live; it renders as `Unknown source` until the claim exists.
+
+## Planned DAG (`#/plan`) — pending outer-loop sign-off
+
+A new full-screen view, not in `gui-spec.md` §2. It shows the recorded planner example on main
+(`examples/planner/plan.json`, for the goal in `examples/planner/recorded-goal.json`) as a DAG:
+one node per step, each with its instruction and its done-check, and one line per dependency.
+
+- **Type.** It mounts with `[data-canvas-app]`, so it uses the canvas palette and General Sans
+  (`font.family.canvas`) with no monospace and no all-caps, like `#/canvas`. Step ids,
+  state-file names and the done-check spec are machine values that §1.2 would set in mono; here
+  they are sans, as on the canvas. Offline it falls back to the system sans, as the canvas does.
+- **No live planner.** There is no model call and no proposer in the viewer. The goal field
+  shows the plan only for the exact recorded goal (the rule `RecordedProposer` applies); any
+  other goal reads "No plan is recorded for this goal." and shows no nodes. The screen says it
+  is a recorded example and names both files.
+- **Own reader.** `src/planner/plan.ts` cannot be bundled into the browser (its done-check
+  decision builds the gate registry, which needs `node:fs`, `node:crypto` and `node:path`), so
+  `viewer/src/data/plan.ts` reads only the fields it renders, refuses unknown fields, duplicate
+  ids, unknown dependencies and cycles, and does not judge whether a done-check is decidable.
+- **No source refs.** §4.7's source chips belong to run evidence; a plan is not evidence, so
+  the screen names its source file instead.
+- **Edges** are straight lines between node centres under opaque nodes, so each line shows
+  only in the gutter between two nodes. No arrowheads: columns run left to right in dependency
+  order and every node says "Runs first" or "After …". Screenshots:
+  `viewer/screenshots/plan-dag-1440.png` and `plan-unrecorded-goal-1440.png`.
