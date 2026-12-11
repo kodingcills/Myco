@@ -4,6 +4,8 @@
  * are prohibited: they were proven not to land in Tk (RT-003).
  *
  * Two scans, both in the required `check` job (this file's name puts it in the safety set):
+ * `--window` below means the option or any unique prefix of it (`--w` to `--windo`, with or
+ * without `=value`), since getopt_long accepts those.
  *  1. runtime/crates/myco-rt-agent/src/ (the guest agent's actuation code) never contains
  *     `--window`, `send_event`, `sendevent` or `XSendEvent`, in any letter case, comments
  *     included.
@@ -15,7 +17,8 @@
  *     (an argument list split over lines), fails.
  *
  * Not covered: synthetic events sent another way outside myco-rt-agent (python-xlib, a
- * hand-built XSendEvent), xdotool driven from files outside those four trees, and docs.
+ * hand-built XSendEvent), xdotool driven from files outside those four trees, docs, and a
+ * short `-w` option (not checked: xdotool's short options were not confirmed here).
  */
 import { readdirSync, readFileSync, statSync } from "node:fs";
 import { join, relative, resolve } from "node:path";
@@ -25,7 +28,10 @@ const ROOT = resolve(import.meta.dirname, "..");
 const AGENT_SRC = join(ROOT, "runtime", "crates", "myco-rt-agent", "src");
 const TREES = ["runtime", "src", "scripts", "dogfood"].map((d) => join(ROOT, d));
 const SKIP_DIRS = new Set(["node_modules", "target", ".git", "__pycache__"]);
-const SEND_EVENT = /--window|send_?event|xsendevent/i;
+/** `--window`, or any prefix of it from `--w` (getopt_long takes a unique prefix). */
+const WINDOW = /--w(?:i(?:n(?:d(?:o(?:w)?)?)?)?)?(?![\w-])/;
+const WINDOW_TOKEN = /^--w(?:i(?:n(?:d(?:o(?:w)?)?)?)?)?(?:=|$)/;
+const SEND_EVENT = new RegExp(`${WINDOW.source}|send_?event|xsendevent`, "i");
 const POINTER_ONLY = new Set(["mousemove", "mousemove_relative"]);
 const XDOTOOL_COMMANDS = new Set(
   [
@@ -65,12 +71,12 @@ function windowOffences(source: string, rel: string): string[] {
   if (!/xdotool/i.test(source)) return [];
   const out: string[] = [];
   source.split(/\r?\n/).forEach((line, n) => {
-    if (!line.includes("--window")) return;
+    if (!WINDOW.test(line)) return;
     const tokens = line.split(/[\s"'`,()[\]]+/).filter((t) => t !== "");
     let command: string | null = null;
     for (const t of tokens) {
       if (XDOTOOL_COMMANDS.has(t)) command = t;
-      else if (t === "--window" || t.startsWith("--window=")) {
+      else if (WINDOW_TOKEN.test(t)) {
         if (command === null || !POINTER_ONLY.has(command)) {
           const after = command === null ? "no xdotool command" : `\`${command}\``;
           out.push(`${rel}:${n + 1}: \`--window\` after ${after}`);
@@ -119,6 +125,17 @@ describe("the --window scan bites (probes)", () => {
     "xdotool mousemove 1 1 type --window $W x",
     'Command::new("xdotool").args(["key", "--window", &wid, "Return"])',
     '    "--window",',
+    // getopt_long accepts any unique prefix of a long option, with or without `=`.
+    'xdotool key --win "$WID" ctrl+a',
+    'xdotool type --win "$WID" hello',
+    "xdotool key --w 1 a",
+    "xdotool key --wi 1 a",
+    "xdotool key --wind 1 a",
+    "xdotool key --windo 1 a",
+    "xdotool key --w=1 a",
+    "xdotool key --win=1 a",
+    "xdotool key --windo=1 a",
+    "xdotool key --window=1 a",
   ])
     it(`refused: ${line}`, () => {
       expect(windowOffences(`# uses xdotool\n${line}\n`, "probe")).toHaveLength(1);
@@ -127,13 +144,25 @@ describe("the --window scan bites (probes)", () => {
   for (const line of [
     'xdotool mousemove --window "$WID" 10 10',
     "xdotool mousemove_relative --window 1 2 3",
+    "xdotool mousemove --win 1 10 10",
+    "xdotool key --delay 50 --width-is-not-an-option a",
   ])
     it(`allowed: ${line}`, () => {
       expect(windowOffences(`# uses xdotool\n${line}\n`, "probe")).toEqual([]);
     });
 
   it("the agent-source pattern matches every spelling it forbids", () => {
-    for (const s of ["--window", "send_event", "SendEvent", "XSendEvent", "sendevent"])
+    for (const s of [
+      "--window",
+      "--win",
+      "--w ",
+      "--WIN=1",
+      "send_event",
+      "SendEvent",
+      "XSendEvent",
+      "sendevent",
+    ])
       expect(s).toMatch(SEND_EVENT);
+    for (const s of ["--wait", "--width", "--windowed"]) expect(s).not.toMatch(SEND_EVENT);
   });
 });

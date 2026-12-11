@@ -388,7 +388,10 @@ but `ci hygiene (workflows)` is not a required check (job table above), so the r
 does not by itself block the merge. Four of those rules (no `pull_request_target`, no
 secret read, no persisted credentials, no event data in `run:`) also run in the required
 `check` job, from `test/ci-workflow-guard.test.ts`, which reads the workflow text without a
-YAML parser and fails closed where the text is ambiguous. The job also runs actionlint
+YAML parser. Its rules see ordinary spellings only, so it refuses the YAML forms that could
+show a parser something the text does not: escapes in double-quoted scalars, explicit `?`
+keys, anchors and tags, quoted scalars that do not close on their line, and bare carriage
+returns (the full list is in the test's header). The job also runs actionlint
 1.7.7 (checksum pinned; shellcheck and pyflakes off). Rule list and rationale:
 [docs/security/public-release-safety.md](security/public-release-safety.md) (M2-14).
 

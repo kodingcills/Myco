@@ -87,7 +87,10 @@ Rules:
                         (functions and literals allowed). `github`, `inputs`, `env`,
                         `steps`, `needs`, `vars`, `job`, `strategy` and any other context
                         fail, as does an expression the script cannot read and a `run:`
-                        that is not a string. Event data reaches a script through `env:`.
+                        that is not a string. A step's `shell:` and a workflow's or job's
+                        `defaults: run: shell:` are read the same way (GitHub runs the
+                        template with the script in `{0}`). Event data reaches a script
+                        through `env:`.
                         Not covered: a matrix whose values come from an expression (its
                         `matrix.*` values are then not literals), and inputs interpolated
                         by actions (`actions/github-script`'s `script:`, say).
@@ -834,20 +837,35 @@ def check_step_security(steps: object, where: str, res: Result) -> None:
                 if not (value is False or value == "false"):
                     shown = "missing" if value is MISSING else f"`{text_of(value)}`"
                     res.add("persist-credentials", at, f"`persist-credentials` is {shown}; it must be `false`")
-        if "run" in step:
-            run = text_of(step["run"])
-            if not isinstance(run, str):
-                res.add("run-interpolation", at, "`run:` is not a string")
-                continue
-            for body in expression_bodies(run):
-                roots = None if body is None else context_roots(body)
-                if roots is None:
-                    res.add("run-interpolation", at, "`run:` holds an expression the script cannot read")
-                elif roots - SAFE_RUN_CONTEXTS:
-                    res.add(
-                        "run-interpolation", at,
-                        f"`run:` interpolates {sorted(roots - SAFE_RUN_CONTEXTS)}; pass event data through `env:`",
-                    )
+        for key in ("run", "shell"):
+            if key in step:
+                check_script(step[key], key, at, res)
+
+
+def check_script(value: object, key: str, at: str, res: Result) -> None:
+    """run-interpolation over one `run:` or `shell:` value. GitHub runs a `shell:` template
+    (`bash -c "...{0}"`) with the script path in `{0}`, so the template is script text too."""
+    script = text_of(value)
+    if not isinstance(script, str):
+        res.add("run-interpolation", at, f"`{key}:` is not a string")
+        return
+    for body in expression_bodies(script):
+        roots = None if body is None else context_roots(body)
+        if roots is None:
+            res.add("run-interpolation", at, f"`{key}:` holds an expression the script cannot read")
+        elif roots - SAFE_RUN_CONTEXTS:
+            res.add(
+                "run-interpolation", at,
+                f"`{key}:` interpolates {sorted(roots - SAFE_RUN_CONTEXTS)}; pass event data through `env:`",
+            )
+
+
+def check_default_shell(owner: object, where: str, res: Result) -> None:
+    """run-interpolation over a workflow's or job's `defaults: run: shell:`."""
+    defaults = owner.get("defaults") if isinstance(owner, dict) else None
+    run = defaults.get("run") if isinstance(defaults, dict) else None
+    if isinstance(run, dict) and "shell" in run:
+        check_script(run["shell"], "shell", f"{where} defaults", res)
 
 
 def sure_load(text: str, rel: str) -> object:
@@ -860,6 +878,7 @@ def sure_load(text: str, rel: str) -> object:
 def check_workflow_security(doc: dict, text: str, rel: str, res: Result) -> None:
     check_no_secrets(doc, rel, res)
     sure = sure_load(text, rel)
+    check_default_shell(sure, rel, res)
     jobs = sure.get("jobs") if isinstance(sure, dict) else None
     if jobs is None:
         return
@@ -869,6 +888,7 @@ def check_workflow_security(doc: dict, text: str, rel: str, res: Result) -> None
         return
     for jid, job in jobs.items():
         if isinstance(job, dict):
+            check_default_shell(job, f"{rel} job {jid}", res)
             check_step_security(job.get("steps"), f"{rel} job {jid}", res)
 
 

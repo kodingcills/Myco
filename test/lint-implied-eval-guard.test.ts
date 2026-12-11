@@ -44,6 +44,9 @@ const NOT_CAUGHT = [
   'const F = Function;\nnew F("x");',
   'Reflect.construct(Function, ["x"]);',
   '(() => {}).constructor("x");',
+  'new (Function)("x");',
+  'new Function.prototype.constructor("x");',
+  "declare const code: string;\nsetTimeout(code, 1);",
 ];
 
 describe("code built from a string fails the lint", () => {

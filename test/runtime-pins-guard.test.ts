@@ -7,12 +7,14 @@
  * `[target.'cfg(...)'.*]` forms and `[workspace.dependencies]`. Each dependency whose package
  * name starts with `xa11y` (a renamed `package = "xa11y"` included) must have a version that is
  * exactly `=X.Y.Z`; `workspace = true` defers to `[workspace.dependencies]`, which is checked
- * too; a git or path source, or a missing version, fails. runtime/Cargo.lock must hold exactly
- * one `xa11y` package, at that version. Runs in the required `check` job (its name puts it in
- * the safety set, so every PR runs it).
+ * too; a git or path source, or a missing version, fails. Any `[patch.<source>]` or
+ * `[replace]` entry for an xa11y package fails, whatever it points at. runtime/Cargo.lock must
+ * hold exactly one `xa11y` package, at that version, from the crates.io registry. Runs in the
+ * required `check` job (its name puts it in the safety set, so every PR runs it).
  *
  * Not covered: xa11y-core and xa11y-linux, which xa11y itself requires (their versions are
- * fixed by the lockfile only), and Cargo.toml files outside runtime/.
+ * fixed by the lockfile only), Cargo.toml files outside runtime/, and a `.cargo/config.toml`
+ * (`[patch]`, `[source]` replacement, `paths`) or a `--config` flag given at build time.
  */
 import { readdirSync, readFileSync, statSync } from "node:fs";
 import { join, relative, resolve } from "node:path";
@@ -65,6 +67,26 @@ function dependencies(doc: Table, file: string): Dep[] {
   return out;
 }
 
+/** Every `[patch.<source>]` and `[replace]` entry of a parsed manifest, by package name
+ * (a `[replace]` key is `name:version`). Either one swaps the source of a dependency. */
+function overrides(doc: Table, file: string): Dep[] {
+  const out: Dep[] = [];
+  const take = (table: unknown, where: string, nameOf: (key: string) => string) => {
+    if (table === undefined) return;
+    if (!isTable(table)) {
+      out.push({ where: `${file} [${where}]`, name: "<not a table>", spec: table });
+      return;
+    }
+    for (const [key, spec] of Object.entries(table))
+      out.push({ where: `${file} [${where}]`, name: nameOf(key), spec });
+  };
+  if (isTable(doc.patch))
+    for (const [source, body] of Object.entries(doc.patch)) take(body, `patch.${source}`, (k) => k);
+  else take(doc.patch, "patch", (k) => k);
+  take(doc.replace, "replace", (k) => k.split(":")[0] as string);
+  return out;
+}
+
 /** The package a dependency entry names (its `package` key, or its key). */
 const packageOf = (d: Dep) =>
   isTable(d.spec) && typeof d.spec.package === "string" ? d.spec.package : d.name;
@@ -104,14 +126,26 @@ function scan(files: [string, string][]): { problems: string[]; pins: string[] }
       else if (!(isTable(d.spec) && d.spec.workspace === true))
         pins.push(String(isTable(d.spec) ? d.spec.version : d.spec));
     }
+    for (const o of overrides(doc, file)) {
+      if (o.name === "<not a table>") problems.push(`${o.where}: not a table`);
+      else if (packageOf(o).startsWith("xa11y"))
+        problems.push(`${o.where} ${o.name}: a [patch] or [replace] override of xa11y`);
+    }
   }
   return { problems, pins };
 }
 
-/** The versions of package `name` in a Cargo.lock. */
+const CRATES_IO = "registry+https://github.com/rust-lang/crates.io-index";
+
+/** Each locked `name` package as `version from source`. Anything but crates.io (a git, path
+ * or other registry source, or none) shows in the source part and fails the comparison. */
 function lockedVersions(lock: string, name: string): string[] {
-  const doc = parse(lock) as { package?: { name?: unknown; version?: unknown }[] };
-  return (doc.package ?? []).filter((p) => p.name === name).map((p) => String(p.version));
+  const doc = parse(lock) as {
+    package?: { name?: unknown; version?: unknown; source?: unknown }[];
+  };
+  return (doc.package ?? [])
+    .filter((p) => p.name === name)
+    .map((p) => `${String(p.version)} from ${String(p.source)}`);
 }
 
 describe("xa11y is pinned with an exact = requirement (required check)", () => {
@@ -132,7 +166,7 @@ describe("xa11y is pinned with an exact = requirement (required check)", () => {
     const pinned = [...new Set(result.pins.map((p) => p.slice(1)))];
     expect(pinned).toHaveLength(1);
     const lock = readFileSync(join(RUNTIME, "Cargo.lock"), "utf8");
-    expect(lockedVersions(lock, "xa11y")).toEqual(pinned);
+    expect(lockedVersions(lock, "xa11y")).toEqual(pinned.map((v) => `${v} from ${CRATES_IO}`));
   });
 });
 
@@ -166,6 +200,33 @@ describe("the pin check bites (probes)", () => {
     expect(dep('xa11y = { path = "../xa11y" }')).toHaveLength(1);
     expect(dep("xa11y = { features = [] }")).toHaveLength(1);
     expect(dep('xa11y-linux = "0.16.1"')).toHaveLength(1);
+  });
+
+  it("a [patch] or [replace] override of xa11y fails, whatever its source", () => {
+    expect(
+      probe('[patch.crates-io]\nxa11y = { git = "https://example.invalid/x" }\n'),
+    ).toHaveLength(1);
+    expect(probe('[patch.crates-io]\nxa11y = { version = "=0.16.1" }\n')).toHaveLength(1);
+    expect(
+      probe('[patch."https://example.invalid/r"]\nax = { package = "xa11y", path = "x" }\n'),
+    ).toHaveLength(1);
+    expect(
+      probe('[replace]\n"xa11y:0.16.1" = { git = "https://example.invalid/x" }\n'),
+    ).toHaveLength(1);
+    expect(probe('[patch.crates-io]\nserde = { path = "x" }\n')).toEqual([]);
+    expect(probe("patch = 1\n")).toHaveLength(1);
+    expect(probe("[patch]\ncrates-io = [1]\n")).toHaveLength(1);
+    expect(probe("replace = [1]\n")).toHaveLength(1);
+  });
+
+  it("the lockfile entry must come from crates.io", () => {
+    const lock = (source: string) =>
+      lockedVersions(`[[package]]\nname = "xa11y"\nversion = "0.16.1"\n${source}`, "xa11y");
+    expect(lock(`source = "${CRATES_IO}"\n`)).toEqual([`0.16.1 from ${CRATES_IO}`]);
+    expect(lock('source = "git+https://example.invalid/x#abc"\n')).not.toEqual([
+      `0.16.1 from ${CRATES_IO}`,
+    ]);
+    expect(lock("")).not.toEqual([`0.16.1 from ${CRATES_IO}`]);
   });
 
   it("malformed input fails closed: unparseable, a table that is not one, array-wrapped", () => {

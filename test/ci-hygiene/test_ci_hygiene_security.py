@@ -177,6 +177,19 @@ class RunInterpolation(Base):
         self.assertRule(mutate(RUN, "      - run: echo ${{ github.head_ref\n"), "run-interpolation")
         self.assertRule(mutate(RUN, "      - run: [echo, hi]\n"), "run-interpolation")
 
+    def test_shell_template_on_a_step_or_in_defaults(self):
+        title = "${{ github.event.pull_request.title }}"
+        self.assertRule(mutate(RUN, f"      - run: echo hi\n        shell: bash -c \"echo {title}; {{0}}\"\n"),
+                        "run-interpolation")
+        self.assertRule(mutate("    runs-on: ubuntu-24.04\n",
+                               f"    runs-on: ubuntu-24.04\n    defaults:\n      run:\n        shell: bash -c '{title} {{0}}'\n"),
+                        "run-interpolation")
+        self.assertRule(mutate("permissions:\n", f"defaults:\n  run:\n    shell: bash -c '{title} {{0}}'\npermissions:\n"),
+                        "run-interpolation")
+        self.assertRule(mutate(RUN, "      - run: echo hi\n        shell: [bash]\n"), "run-interpolation")
+        self.assertNoRule(mutate(RUN, "      - run: echo hi\n        shell: bash -c \"${{ runner.os }} {0}\"\n"),
+                          "run-interpolation")
+
     def test_run_in_a_local_composite_action(self):
         action = """\
         name: local

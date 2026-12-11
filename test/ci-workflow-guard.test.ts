@@ -8,8 +8,13 @@
  * `ci hygiene (workflows)`, which is not a required check. This file runs the same four rules
  * on `.github/workflows/*.y(a)ml` and `.github/actions/**\/action.y(a)ml` in the required
  * `check` job (its name puts it in the safety set, so every PR runs it). The Node side has
- * no YAML parser, so the rules here read the text, and fail closed wherever the text could
- * hide what a parser would see:
+ * no YAML parser, so the rules here read the text. They see ordinary spellings only, so the
+ * file first refuses (rule `unreadable`) the YAML forms that would let a parser read keys or
+ * values the text does not show:
+ *  - unreadable: a carriage return outside CRLF; and on every line that is YAML structure
+ *    (not a `run:` or `shell:` script body or another block scalar body) an explicit `?` key
+ *    or `:` value indicator, an anchor or tag on any node, a backslash in a double-quoted
+ *    scalar (an escape or a line join), and a quoted scalar that does not close on its line;
  *  - pull-request-target: the word anywhere except on a line that is only a comment;
  *  - no-secrets: any `${{ }}` in the file (comments included) whose expression reads the
  *    `secrets` context, any `secrets:` key, and any expression it cannot read;
@@ -18,8 +23,8 @@
  *    value that is an alias, anchor or tag, a merge key `<<`, a flow mapping holding a
  *    step key, a tab in the indentation, a character YAML 1.1 reads as a line break, and a
  *    step this reader cannot delimit all fail;
- *  - run-interpolation: every `${{ }}` in a `run:` value (the key line plus every deeper
- *    line) reads only the `runner` and `matrix` contexts.
+ *  - run-interpolation: every `${{ }}` in a `run:` or `shell:` value (the key line plus
+ *    every deeper line) reads only the `runner` and `matrix` contexts.
  * Not covered here: everything else ci-hygiene-check.py checks (permissions, pins, runners,
  * required-check uniqueness), a matrix whose values come from an expression, and inputs
  * that actions interpolate themselves (`actions/github-script`'s `script:`).
@@ -30,6 +35,7 @@ import { describe, expect, it } from "vitest";
 
 const ROOT = resolve(import.meta.dirname, "..");
 const SAFE_RUN = new Set(["runner", "matrix"]);
+const SCRIPT_KEY = "(?:run|shell)";
 const LITERALS = new Set(["true", "false", "null", "nan", "infinity"]);
 const STEP_KEYS = /[{,]\s*["']?(uses|run|with|persist-credentials|secrets|steps)["']?\s*:/;
 // NEL, LINE SEPARATOR, PARAGRAPH SEPARATOR: line breaks to YAML 1.1 only.
@@ -121,6 +127,70 @@ function keyLine(line: string, key: string): [number, string] | null {
 }
 const unquote = (v: string) => /^(["'])(.*)\1$/.exec(v)?.[2] ?? v;
 
+/** What one structural line (not script text) holds that this reader refuses, and the column
+ * of the key or item that owns a block scalar (`|`, `>`) opened on it. */
+interface LineRead {
+  problem: string | null;
+  block: number | null;
+}
+
+/** Reads one line token by token as YAML would, and fails closed on what the text-level rules
+ * cannot see through: an explicit `?` key or `:` value indicator, an anchor or tag on any
+ * node, a backslash in a double-quoted scalar (an escape), and a quoted scalar that does not
+ * close on its line. */
+function readLine(line: string): LineRead {
+  const space = (j: number) => j >= line.length || /\s/.test(line[j] as string);
+  const refuse = (problem: string): LineRead => ({ problem, block: null });
+  let flow = 0;
+  let atNode = true;
+  let owner = indentOf(line);
+  let token = owner;
+  for (let i = 0; i < line.length; i++) {
+    const c = line[i] as string;
+    if (/\s/.test(c)) continue;
+    if (c === "#" && (i === 0 || space(i - 1))) break;
+    if (atNode) {
+      if (flow === 0 && c === "-" && space(i + 1)) {
+        owner = i;
+        continue;
+      }
+      if ((c === "?" || c === ":") && space(i + 1))
+        return refuse(`an explicit \`${c}\` key or value indicator`);
+      if (c === "&" || c === "!") return refuse("an anchor or tag");
+      if (c === "|" || c === ">") return { problem: null, block: owner };
+      if (c === "[" || c === "{") {
+        flow++;
+        continue;
+      }
+      token = i;
+      atNode = false;
+      if (c === '"' || c === "'") {
+        let j = i + 1;
+        for (; j < line.length; j++) {
+          if (c === '"' && line[j] === "\\")
+            return refuse("a backslash (an escape) in a double-quoted scalar");
+          if (c === "'" && line.startsWith("''", j)) j++;
+          else if (line[j] === c) break;
+        }
+        if (j >= line.length) return refuse("a quoted scalar that does not close on its line");
+        i = j;
+        if (line[i + 1] === ":") {
+          owner = token;
+          atNode = true;
+          i++;
+        }
+        continue;
+      }
+    }
+    if (c === ":" && (space(i + 1) || (flow > 0 && /[,[\]{}]/.test(line[i + 1] as string)))) {
+      owner = token;
+      atNode = true;
+    } else if (flow > 0 && c === ",") atNode = true;
+    else if (flow > 0 && (c === "]" || c === "}")) flow--;
+  }
+  return { problem: null, block: null };
+}
+
 function scanWorkflow(text: string, rel = "workflow.yml"): Scan {
   const violations: string[] = [];
   const add = (rule: string, line: number, msg: string) =>
@@ -129,14 +199,16 @@ function scanWorkflow(text: string, rel = "workflow.yml"): Scan {
     add("persist-credentials", 0, "a character YAML 1.1 reads as a line break");
   const lines = text.split(/\r?\n/);
 
-  // run: values, and the lines that belong to them (script text, not YAML structure).
+  // run: and shell: values, and the lines that belong to them (script text, not YAML
+  // structure). GitHub runs a `shell:` template with `{0}` as the script, so it is script too.
   const runBody = new Set<number>();
   let runs = 0;
   for (let n = 0; n < lines.length; n++) {
     if (runBody.has(n)) continue;
-    const k = keyLine(lines[n] as string, "run");
+    const k = keyLine(lines[n] as string, SCRIPT_KEY);
     if (!k) continue;
-    runs++;
+    const key = keyLine(lines[n] as string, "run") ? "run" : "shell";
+    if (key === "run") runs++;
     const [col, value] = k;
     let body = (lines[n] as string).slice((lines[n] as string).indexOf(":", col) + 1);
     let m = n + 1;
@@ -148,16 +220,37 @@ function scanWorkflow(text: string, rel = "workflow.yml"): Scan {
       runBody.add(m);
       m++;
     }
-    if (/^[*&!]/.test(value)) add("run-interpolation", n + 1, "`run:` is an alias, anchor or tag");
+    if (/^[*&!]/.test(value))
+      add("run-interpolation", n + 1, `\`${key}:\` is an alias, anchor or tag`);
     for (const expr of expressionBodies(body)) {
       const roots = expr === null ? null : contextRoots(expr);
       if (roots === null)
-        add("run-interpolation", n + 1, "`run:` holds an expression this reader cannot read");
+        add("run-interpolation", n + 1, `\`${key}:\` holds an expression this reader cannot read`);
       else {
         const bad = [...roots].filter((r) => !SAFE_RUN.has(r)).sort();
         if (bad.length > 0)
-          add("run-interpolation", n + 1, `\`run:\` interpolates ${bad.join(", ")}; use env:`);
+          add("run-interpolation", n + 1, `\`${key}:\` interpolates ${bad.join(", ")}; use env:`);
       }
+    }
+  }
+
+  // unreadable: what a parser would read differently from the rules below.
+  if (/\r(?!\n)/.test(text)) add("unreadable", 0, "a carriage return that is not part of CRLF");
+  const scriptText = new Set(runBody);
+  for (let n = 0; n < lines.length; n++) {
+    if (scriptText.has(n)) continue;
+    const line = lines[n] as string;
+    const run = keyLine(line, SCRIPT_KEY);
+    // A plain or block script value is script text; only its key, or a quoted value, is YAML.
+    const read = readLine(
+      run && !/^["']/.test(run[1]) ? line.slice(0, line.indexOf(":", run[0]) + 1) : line,
+    );
+    if (read.problem) add("unreadable", n + 1, read.problem);
+    if (read.block === null) continue;
+    for (let m = n + 1; m < lines.length; m++) {
+      const next = lines[m] as string;
+      if (next.trim() !== "" && indentOf(next) <= read.block) break;
+      scriptText.add(m);
     }
   }
 
@@ -435,6 +528,142 @@ describe("each rule bites on a seeded violation", () => {
       "run-interpolation",
     );
     expect(inBlockRun(`echo ${OPEN} github.head_ref`)).toContain("run-interpolation");
+  });
+});
+
+describe("the guard refuses what it cannot read (round 1 verifier probes)", () => {
+  const step = (text: string) => mutate("      - name: env\n", `${text}      - name: env\n`);
+  const trigger = (text: string) => mutate("on:\n  pull_request:\n", text);
+  const jobKey = (text: string) => mutate("    runs-on:", `    ${text}\n    runs-on:`);
+  const envKey = (text: string) =>
+    mutate("          TITLE:", `          ${text}\n          TITLE:`);
+  const headRef = gha("github.head_ref");
+  const checkout = `      - uses: actions/checkout@${SHA} # v4.4.0\n        with:\n          persist-credentials: "false"\n`;
+  /** The guard fails a workflow on a violation, or when a line naming actions/checkout@ was
+   * not read as a checkout step (the repo test's count backstop). */
+  const guardFails = (text: string) => {
+    const scan = scanWorkflow(text);
+    const named = (text.match(/actions\/checkout@/gi) ?? []).length;
+    return scan.violations.length > 0 || scan.checkouts !== named;
+  };
+  const probes: [string, string][] = [
+    // Escapes in double-quoted scalars, and the backslash-newline join.
+    ["escaped run key", step(`      - "ru\\x6e": echo ${headRef}\n`)],
+    ["escaped expression opener in run:", step(`      - run: "echo \\x24{{ github.head_ref }}"\n`)],
+    ["escaped secrets expression, \\x7b", envKey(`T: "$\\x7b{ secrets.X }}"`)],
+    ["escaped secrets expression, \\u0024", envKey(`T: "\\u0024{{ secrets.X }}"`)],
+    [
+      "backslash-newline join into a secrets expression",
+      envKey(`T: "$\\\n            {{ secrets.X }}"`),
+    ],
+    [
+      "backslash-newline join in run:",
+      step(`      - run: "echo $\\\n          {{ github.head_ref }}"\n`),
+    ],
+    ["escaped trigger in a flow list", trigger(`on: ["pull_request\\x5ftarget"]\n`)],
+    ["escaped trigger key", trigger(`on:\n  "pull_request_t\\x61rget":\n`)],
+    ["escaped checkout name, no with:", step(`      - uses: "actions/check\\x6fut@${SHA}"\n`)],
+    ["escaped secrets: key", jobKey(`"secr\\x65ts": inherit`)],
+    [
+      "escaped duplicate persist-credentials key",
+      mutate(
+        "persist-credentials: false\n",
+        'persist-credentials: false\n          "persist-credential\\x73": true\n',
+      ),
+    ],
+    // Explicit keys.
+    ["? run / : value", step(`      - ? run\n        : echo ${headRef}\n`)],
+    ["? secrets / : inherit", jobKey("? secrets\n    : inherit")],
+    ["? pull_request_target", trigger("on:\n  ? pull_request_target\n")],
+    ["? uses / : checkout", step(`      - ? uses\n        : actions/checkout@${SHA}\n`)],
+    ["a bare : value line", step("      - name: x\n        : echo\n")],
+    // An anchor or tag before a key, or on any node.
+    ["&k run:", step(`      - name: a\n        &k run: echo ${headRef}\n`)],
+    ["!!str run:", step(`      - name: a\n        !!str run: echo ${headRef}\n`)],
+    ["! run:", step(`      - name: a\n        ! run: echo ${headRef}\n`)],
+    ["&s secrets:", jobKey("&s secrets: inherit")],
+    ["!!str secrets:", jobKey("!!str secrets: inherit")],
+    ["&a uses: checkout", step(`      - &a uses: actions/checkout@${SHA}\n`)],
+    ["anchor in a flow mapping", step(`      - {&a run: echo ${headRef}}\n`)],
+    ["anchor on a value", step("      - name: &n x\n        run: echo\n")],
+    // A quoted scalar continued on the next line, at the key's indentation.
+    ["double-quoted run: continued", step(`      - run: "echo\n        ${headRef}"\n`)],
+    ["single-quoted run: continued", step(`      - run: 'echo\n        ${headRef}'\n`)],
+    [
+      "persist-credentials inside a quoted ref:",
+      mutate(
+        "          fetch-depth: 0\n          persist-credentials: false\n",
+        '          ref: "x\n          persist-credentials: false\n          "\n',
+      ),
+    ],
+    [
+      "with: inside a quoted name:",
+      mutate(
+        checkout,
+        `      - uses: actions/checkout@${SHA} # v4.4.0\n        name: "x\n        with:\n          persist-credentials: false\n        "\n`,
+      ),
+    ],
+    // A carriage return outside CRLF.
+    ["CR: trigger behind a comment", trigger("on:\n  # c\r  pull_request_target:\n")],
+    ["CR: run behind a name", step(`      - name: x\r        run: echo ${headRef}\n`)],
+    ["CR: secrets: behind a comment", jobKey("# c\r    secrets: inherit")],
+    ["CR: checkout behind a comment", step(`      # c\r      - uses: actions/checkout@${SHA}\n`)],
+    [
+      "CR: duplicate persist-credentials",
+      mutate(
+        "persist-credentials: false\n",
+        "persist-credentials: false\r          persist-credentials: true\n",
+      ),
+    ],
+  ];
+  for (const [name, text] of probes)
+    it(`unreadable: ${name}`, () => {
+      expect(rules(text)).toContain("unreadable");
+      expect(guardFails(text)).toBe(true);
+    });
+
+  it("the four rules broken at once with escapes (verifier 1's end-to-end plant)", () => {
+    const text = step(
+      `      - uses: "actions/check\\x6fut@${SHA}"\n      - env:\n          M: "$\\x7b{ secrets.M }}"\n        "ru\\x6e": echo ${headRef}\n`,
+    ).replace("on:\n  pull_request:\n", 'on: ["pull_request\\x5ftarget"]\n');
+    expect(guardFails(text)).toBe(true);
+    expect(rules(text).filter((r) => r === "unreadable")).toHaveLength(4);
+  });
+
+  it("run-interpolation: event data in a shell: template, on a step or in defaults", () => {
+    const title = gha("github.event.pull_request.title");
+    expect(
+      rules(step(`      - shell: bash -c "echo ${title}; {0}"\n        run: echo\n`)),
+    ).toContain("run-interpolation");
+    expect(
+      rules(jobKey(`defaults:\n      run:\n        shell: bash -c '${headRef} {0}'`)),
+    ).toContain("run-interpolation");
+    expect(
+      rules(step(`      - shell: bash -c "${gha("runner.os")} {0}"\n        run: echo\n`)),
+    ).toEqual([]);
+  });
+
+  it("control: script and block scalar text, and plain quoting, are not refused", () => {
+    const text = step(
+      [
+        `      - uses: actions/github-script@${SHA}`,
+        "        with:",
+        "          script: |",
+        "            ? x",
+        '            const a = "open',
+        '            "\\x41" & !b',
+        "      - name: 'it''s \"fine\"'",
+        "        run: |",
+        '          printf "a\\tb\\n" \\',
+        "            ? &x !y",
+        '      - "name": "a # b"',
+        '        with: {a: "b", c: \'d\', e: [f, "g"]}',
+        '        run: echo "x: \'y" # c',
+        "",
+      ].join("\n"),
+    );
+    expect(scanWorkflow(text).violations).toEqual([]);
+    expect(scanWorkflow(`${CLEAN.replace(/\n/g, "\r\n")}`).violations).toEqual([]);
   });
 });
 

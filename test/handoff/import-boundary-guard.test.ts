@@ -51,8 +51,7 @@ interface Ref {
 const literal = (n: ts.Node | undefined): string | null =>
   n && (ts.isStringLiteral(n) || ts.isNoSubstitutionTemplateLiteral(n)) ? n.text : null;
 
-// biome-ignore lint/suspicious/noExportsInTest: left exported pending a lead ruling (see the PR's Ready post); nothing imports it
-export function references(source: string, fileName = "x.ts"): Ref[] {
+function references(source: string, fileName = "x.ts"): Ref[] {
   const sf = ts.createSourceFile(fileName, source, ts.ScriptTarget.Latest, true);
   const refs: Ref[] = [];
   const visit = (n: ts.Node): void => {
