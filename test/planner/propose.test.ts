@@ -216,6 +216,9 @@ describe("no live model call anywhere", () => {
       "src/planner/agents.ts",
       // #1224 slice 5b-1: the policed C1 desktop; it takes its guest connection injected.
       "src/planner/c1-desktop.ts",
+      // #1224 slice 5b-2: the real guest connection; every process, tunnel and agent client it
+      // uses is injected (scripts/myco-plan.ts passes the real ones), so it reaches none itself.
+      "src/planner/c1-guest.ts",
       "src/planner/cli.ts",
       "src/planner/live-agent.ts",
       "src/planner/plan.ts",

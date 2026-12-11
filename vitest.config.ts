@@ -12,11 +12,15 @@ import DurationSequencer from "./test/setup/duration-sequencer.ts";
 //   time (#1238). Without `--shard` it changes nothing.
 // - test/setup/no-network.ts: a test file that reaches a host other than this
 //   machine fails (CLAUDE.md §7: tests use fakes, no network).
+// - test/setup/no-ssh.ts: a test file that starts an `ssh` or `vssh` child (the real C1 guest
+//   transport) fails, unless the program is a stub the test wrote in its temp dir (CLAUDE.md
+//   §7: no VM; #1224 slice 5b-2).
 export default defineConfig({
   test: {
     globalSetup: ["./test/setup/tmp-leak-guard.ts"],
     setupFiles: [
       "./test/setup/no-network.ts",
+      "./test/setup/no-ssh.ts",
       "./test/setup/yield-to-event-loop.ts",
       "./test/setup/tmp-cleanup.ts",
     ],
