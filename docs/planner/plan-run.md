@@ -2,19 +2,27 @@
 
 Capability track V, #1224, slice 3. `myco plan run` is an operator command, never an agent
 tool. It takes a plan, puts every done-check in front of the operator's approval, then runs
-the plan step by step against the real gate. It makes no model call and measures nothing.
+the plan step by step against the real gate. It measures nothing. Only `--live` (slice 5a)
+makes a model call, and from the shell `--live` exits 3 until slice 5b; every other path makes
+no model call.
 
 ```
 myco plan run (--plan <file> | --recorded <file> --goal <text>)
               --evidence-root <dir> --run <runId>
               (--agent scripted:<file>
-               | --agent real --agent-kind <kind> --model <id> --replay <trace>)
+               | --agent real --agent-kind <kind> --model <id> --replay <trace>
+               | --agent real --agent-kind <kind> --model claude-sonnet-5-5 --live
+                 --secrets-file <path> --spend-cap-usd <n>)
               (--approve-all | --approvals <file>) --trace <file> [--max-rounds <n>]
               [--first-run]
 ```
 
 `--agent real` replays a recorded real-agent trace through the real-agent adapter. It is never
 the default. See [The real-agent adapter](#the-real-agent-adapter).
+
+`--live` drives the same adapter with the live model instead of a recorded trace. In slice 5a
+it is not available from the shell: it exits 3 until slice 5b wires a desktop. See
+[The live backend](#the-live-backend).
 
 `--first-run` says the run directory is exactly as the task set-up left it and has never been
 run. Pass it on the first run of a freshly set-up run directory, and never on a retry. See
@@ -39,6 +47,9 @@ Each stage stops the command before the next one starts.
 3. **Operator approval.** Slice 2's `approvePlan` shows each done-check to the approver in
    the plan's topological order. The first rejection stops the command (exit 6). Nothing is
    registered and nothing runs.
+   With `--live`, the live backend opens here, after approval: the key is read from
+   `--secrets-file`. A file that cannot be read or holds no key exits 3, with no trace,
+   before anything is registered or sealed.
 4. **The run.** Slice 2's `runPlan` runs against the real gate: `createGate` over
    `fileEvidenceReader(<evidence-root>)`, through `planGate`, with every result required to
    be about this step and this run. The agent is told only each step's id and instruction.
@@ -211,7 +222,7 @@ Each outcome has its own code.
 | 0 | `ALL_VERIFIED` | Every step has a verified, accepted gate result. |
 | 1 | `STEP_REFUTED` | The gate refuted a step: its saved state does not meet the done-check. Nothing after it ran. |
 | 2 | `STEP_UNCERTAIN` | The gate could not decide a step (missing, unreadable or corrupt state, or an inconsistent result). Never treated as verified. |
-| 3 | `USAGE` | A bad invocation, including no approval given. Nothing is read past the arguments, nothing runs, and no trace is written. `--help` also exits 3, because 0 means verified and nothing else. |
+| 3 | `USAGE` | A bad invocation, including no approval given. Nothing is read past the arguments, nothing runs, and no trace is written. Two refusals come later and keep the same promise (nothing registered, sealed or run, no trace): a replay trace that names a step the plan does not have, and a `--live` secrets file that cannot be read or holds no key. `--live` from the shell also exits 3 (no desktop until slice 5b). `--help` also exits 3, because 0 means verified and nothing else. |
 | 4 | `NO_PROGRESS` | Steps remain, but none can run. A fail-closed guard: it cannot happen for a validated plan. |
 | 5 | `ROUND_LIMIT` | `--max-rounds` rounds ran (one step each) and steps remain. The default is the number of steps. |
 | 6 | `APPROVAL_REJECTED` | The operator rejected a done-check, or the approvals file is for another plan. Nothing registered, nothing ran. |
@@ -293,9 +304,9 @@ given with any other `--agent` is a usage error (exit 3). The kind and model mus
 the trace records. They are named on the command line so that an operator states which agent
 they are replaying.
 
-`myco plan run` drives this adapter only from a recorded trace. It makes no model call and
-reads no key. A live run (the baseline `createPlanner` plus a desktop channel, behind the same
-`RealAgentBackend` seam) is not wired into this command. No test or CI job makes one.
+With `--replay`, the adapter runs from a recorded trace. It makes no model call and reads no
+key. With `--live`, it runs from the live model, behind the same `RealAgentBackend` seam; see
+[The live backend](#the-live-backend). No test or CI job makes a live call.
 
 #### The trace format
 
@@ -347,7 +358,8 @@ The run ends `AGENT_FAILED` (exit 8), and the step never reaches the gate, when:
 The same plan, trace and starting state give a byte-identical run trace. With `--agent real`,
 the run trace also holds `"agent": {"adapter": "real", "kind", "model", "mode": "replay"}`.
 A scripted run's trace has no `agent` field and is unchanged: a test pins the trace bytes of
-four scripted runs against hashes recorded with origin/main's command.
+four scripted runs against hashes recorded with origin/main's command. Four replayed runs are
+pinned the same way (`test/planner/fixtures/replay-run-trace.json`).
 
 #### Trust boundaries
 
@@ -381,6 +393,75 @@ four scripted runs against hashes recorded with origin/main's command.
   [The first seal](#the-first-seal): it verifies only if the reference files still match.
 - **No live call.** In replay, no model client is built and no key is read. The tests replay
   traces with `fetch` stubbed to throw and check that it was never called.
+
+### The live backend
+
+`--agent real --agent-kind computer-use --model claude-sonnet-5-5 --live --secrets-file <path>
+--spend-cap-usd <n>` (`src/planner/live-agent.ts`, #1224 slice 5a) runs the same turn loop as
+replay, with a live model in place of the recorded replies. Everything after the model's reply
+is the same code: decoding, the 30-turn budget, the refused-action rule, the write landing and
+its guard, and the gate.
+
+**Not available from the shell yet.** Slice 5a ships the model half only. The desktop the
+agent acts on comes through a seam that only tests fill (`PlanRunLive`, the fourth argument of
+`planRunMain`). The process entry (`scripts/myco-plan.ts`) passes none, so `--live` from the
+shell exits 3 with `live desktop not available until slice 5b`, before the plan or the key is
+read. There is no stub desktop an operator could select. Slice 5b adds the real desktop
+channel; it needs a ruling first (which guest, and how its `execute` is policed; see #1224).
+
+**The model.** The live model is the baseline `createPlanner` from `src/baseline/planner.ts`,
+unchanged, on its paid path only. Its prompt is the C1 arm's prompt, and it is written for
+LibreOffice Calc ("Edit the open LibreOffice Calc document ..."), with the step's instruction
+appended as `Task:`. So live runs suit Calc-style steps until a later change gives the live
+backend its own prompt. `--model` must be `claude-sonnet-5-5`, the model that planner calls.
+There is no fallback: the planner is built without `ALLOW_FALLBACK`, so a model failure ends
+the step `AGENT_FAILED` and never falls back to a local model.
+
+**The key.** The key is read from `--secrets-file` (a `NAME=value` file holding
+`ANTHROPIC_API_KEY`) by `readSecretFromFile`, at the point of use: once the plan is approved,
+before anything is registered or sealed. It is never read from the environment
+(`ANTHROPIC_API_KEY` and `MYCO_ANTHROPIC_KEY_FILE` are ignored) and never passed on a command
+line or into a child process. A secrets file that cannot be read, or holds no key, exits 3
+with fixed text that quotes neither the path nor any value; no run trace is written and nothing
+runs. The scripted and replay paths never read a key and never build a client; a test pins
+that, with a secrets file named in the environment.
+
+**The spend cap.** `--spend-cap-usd` is required with `--live`. It is a plain positive dollar
+amount with at most six decimals and at most six integer digits (`1`, `0.5`, `12.345678`).
+Anything else exits 3: empty, zero, signed, an exponent, hex, padding, a trailing or leading
+dot, a leading zero, or an array-wrapped value such as `[1]`. The cap covers the whole run.
+Before every model call, the meter reserves the planner's worst-case call (`MAX_CALL_MICROS`,
+$0.02024) and refuses the call, without making it, if the spend so far plus that reservation
+would cross the cap. A refused call ends the step `AGENT_FAILED`. After each call the meter
+books the call's reported cost. A call whose cost is unknown (a failed call that reports none,
+or a usage without a cost) books the full reservation. So the cap holds even when the provider
+misbehaves. A cap below one reservation makes no call at all.
+
+**Flag errors** (each exits 3, writes no trace, reads no key and runs nothing):
+
+- `--live` with `--replay`;
+- `--live` without `--secrets-file`, without `--spend-cap-usd`, without `--agent-kind` or
+  without `--model`;
+- `--live` with any `--agent` other than `real`, or with no `--agent`;
+- `--live` with a `--model` other than `claude-sonnet-5-5`, or an unknown `--agent-kind`;
+- `--secrets-file` or `--spend-cap-usd` without `--live`;
+- a malformed or missing cap (above);
+- `--live` given twice.
+
+**The run trace.** A live run's trace holds
+`"agent": {"adapter": "real", "kind", "model", "mode": "live", "spend": {"capMicros",
+"spentMicros"}}`, in integer microdollars. It holds no key. The replay and scripted traces are
+unchanged: tests pin their bytes against hashes recorded with origin/main's command.
+
+**Trust boundaries.** They are the replay adapter's (above). The desktop reports writes and
+never writes the evidence; every write lands through `landWrites` under the approved
+registry's write guard; the backend never seals and never decides; the model's claim is passed
+to the gate, which never reads it.
+
+**No live call in tests.** The tests (`test/planner/live-agent.test.ts`) build the live model
+from a temp secrets file holding a dummy value, over a canned stand-in for the Messages API
+passed through the client seam, and act on a fake desktop that reports writes. The global
+`fetch` is stubbed to throw and is checked never to have been called.
 
 ## The recorded-proposer seam
 

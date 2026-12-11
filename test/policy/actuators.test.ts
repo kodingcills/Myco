@@ -124,6 +124,8 @@ const REVIEWED_NON_ACTUATORS: Record<string, string> = {
     "simulated HcuShellPlanner.act for the dry run; actuates nothing",
   "src/planner/real-agent.ts":
     "replayed Planner.act returns a recorded decision for myco plan run (#1224); actuates nothing",
+  "src/planner/live-agent.ts":
+    "spend meter around the baseline Planner.act for myco plan run --live (#1224 5a): it asks a model for a decision and actuates nothing; the desktop (PlanDesktop.execute) is a separate seam with no live implementation in src/ (5b needs a ruling)",
   "src/foundry/baseline/executor.ts":
     "Foundry baseline-arm harness (TIF-58): external baseline arms, audited by the Foundry scorer; not O's B / B+O agent (follow-up)",
   "src/foundry/baseline/recorder.ts": "records a delivered action; actuates nothing",
@@ -169,6 +171,22 @@ describe("every actuator path is guarded: enumeration", () => {
       .map((f) => relative(ROOT, f))
       .filter((f) => !known.has(f));
     expect(unclassified).toEqual([]);
+  });
+
+  // #1224 slice 5a: `PlanDesktop.execute` is an actuator path (a live desktop performs the
+  // agent's action). It is not yet guarded by a policed wrapper, so src/ may hold no live
+  // implementation of it: the only one is the replayed desktop, which returns a recorded effect
+  // and actuates nothing. A live desktop (slice 5b) fails here until it is ruled on and wrapped.
+  it("PlanDesktop.execute has no live implementation in src/ (only the replayed desktop)", () => {
+    const EXECUTE = /^\s+(?:async\s+)?execute\??\s*[(<]/m;
+    const implementing = tsFiles(SRC)
+      .filter((f) => {
+        const text = readFileSync(f, "utf8");
+        return EXECUTE.test(text) && /\bPlanDesktop\b|\bDesktopEffect\b/.test(text);
+      })
+      .map((f) => relative(ROOT, f));
+    expect(implementing).toEqual(["src/planner/real-agent.ts"]);
+    expect(readFileSync(join(SRC, "planner", "live-agent.ts"), "utf8")).not.toMatch(EXECUTE);
   });
 
   it("the structural interfaces accept the real ones (type-level)", () => {
