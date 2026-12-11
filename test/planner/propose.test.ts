@@ -193,7 +193,8 @@ describe("no live model call anywhere", () => {
     readFileSync(path, "utf8").replace(/^\s*(\/\/|\*|\/\*\*).*$/gm, "");
   const srcFiles = files(SRC);
 
-  it("the proposer interface's only shipped implementation in src/ is RecordedProposer", () => {
+  // #1224 slice 6: LiveProposer is the second, behind `myco plan propose` only.
+  it("the proposer implementations in src/ are RecordedProposer and LiveProposer", () => {
     expect(srcFiles.length).toBeGreaterThan(50);
     // Every class or object declared as a PlanProposer, anywhere in src/.
     const implementations = srcFiles.flatMap((path) =>
@@ -203,11 +204,14 @@ describe("no live model call anywhere", () => {
         ),
       ].map((m) => `${rel(path)}:${m[1] ?? m[2]}`),
     );
-    expect(implementations).toEqual(["src/planner/propose.ts:RecordedProposer"]);
-    // And nothing outside the seam's own module names the interface (so nothing else can
-    // declare itself one), apart from that module.
+    expect(implementations.sort()).toEqual([
+      "src/planner/live-proposer.ts:LiveProposer",
+      "src/planner/propose.ts:RecordedProposer",
+    ]);
+    // And nothing outside those two modules names the interface (so nothing else can declare
+    // itself one).
     const namers = srcFiles.filter((path) => /\bPlanProposer\b/.test(code(path))).map(rel);
-    expect(namers).toEqual(["src/planner/propose.ts"]);
+    expect(namers.sort()).toEqual(["src/planner/live-proposer.ts", "src/planner/propose.ts"]);
   });
 
   it("no planner module reaches a network or model client directly", () => {
@@ -221,6 +225,9 @@ describe("no live model call anywhere", () => {
       "src/planner/c1-guest.ts",
       "src/planner/cli.ts",
       "src/planner/live-agent.ts",
+      // #1224 slice 6: the live proposer; its Messages client is injected (the default lives in
+      // src/baseline/plan-text-model.ts, outside src/planner/), so it reaches none itself.
+      "src/planner/live-proposer.ts",
       "src/planner/plan.ts",
       "src/planner/prompt.ts",
       "src/planner/propose.ts",
@@ -233,36 +240,43 @@ describe("no live model call anywhere", () => {
     for (const path of planner) expect(code(path), rel(path)).not.toMatch(network);
   });
 
-  // #1224 slice 5a: the live backend is the one planner module that can reach a model, and only
-  // through the baseline planner (`createPlanner`, unchanged), behind `--live`. Nothing else in
-  // src/planner/ builds a model client, and the key loader is used only there.
-  it("only live-agent.ts builds a model client, through the baseline planner, and only it reads a key", () => {
+  // #1224 slice 5a: the live backend is the one planner module that can reach a computer-use
+  // model, and only through the baseline planner (`createPlanner`, unchanged), behind `--live`.
+  // Slice 6: the live proposer is the one that builds the text-only plan client, behind
+  // `myco plan propose`. These two are the only key readers in src/planner/.
+  it("only live-agent.ts and live-proposer.ts build a model client, and only they read a key", () => {
     const planner = srcFiles.filter((path) => rel(path).startsWith("src/planner/"));
     const builders = planner.filter((path) => /\bcreatePlanner\b/.test(code(path))).map(rel);
     expect(builders).toEqual(["src/planner/live-agent.ts"]);
+    const textBuilders = planner
+      .filter((path) => /\bcreatePlanTextModel\b/.test(code(path)))
+      .map(rel);
+    expect(textBuilders).toEqual(["src/planner/live-proposer.ts"]);
     const keyReaders = planner
       .filter((path) => /\breadSecretFromFile\b|\bresolveAnthropicKey\b/.test(code(path)))
       .map(rel);
-    expect(keyReaders).toEqual(["src/planner/live-agent.ts"]);
+    expect(keyReaders).toEqual(["src/planner/live-agent.ts", "src/planner/live-proposer.ts"]);
     // `process` at all, not only `process.env`, so a destructured `const { env } = process` or
-    // `process["env"]` is caught too. The behaviour tests in live-agent.test.ts are the first line.
+    // `process["env"]` is caught too. The behaviour tests in live-agent.test.ts and
+    // live-proposer.test.ts are the first line.
+    for (const file of ["live-agent.ts", "live-proposer.ts"])
+      expect(code(join(SRC, "planner", file)), file).not.toMatch(
+        /\bresolveAnthropicKey\b|\bprocess\b|\bglobalThis\b|ALLOW_FALLBACK\s*:/,
+      );
     const live = code(join(SRC, "planner", "live-agent.ts"));
-    expect(live).not.toMatch(
-      /\bresolveAnthropicKey\b|\bprocess\b|\bglobalThis\b|ALLOW_FALLBACK\s*:/,
-    );
     // `createPlanner`'s env argument defaults to `process.env`, so the one call must pass it, and
     // pass only the secrets file's key: `createPlanner(request)` would read the env key unnamed.
     expect(live.match(/\bcreatePlanner\b/g)).toHaveLength(2); // the import and the one call
     expect(live).toContain("createPlanner(request, { ANTHROPIC_API_KEY: key })");
   });
 
-  it("the check bites: a planted second proposer would be reported", () => {
+  it("the check bites: a planted third proposer would be reported", () => {
     const planted =
-      "export class LiveProposer implements PlanProposer { async propose() { return ''; } }";
+      "export class ThirdProposer implements PlanProposer { async propose() { return ''; } }";
     expect(
       [...planted.matchAll(/class\s+(\w+)[^{]*\bimplements\b[^{]*\bPlanProposer\b/g)].map(
         (m) => m[1],
       ),
-    ).toEqual(["LiveProposer"]);
+    ).toEqual(["ThirdProposer"]);
   });
 });
