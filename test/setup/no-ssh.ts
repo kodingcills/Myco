@@ -3,6 +3,7 @@ import { realpathSync, statSync } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { delimiter, isAbsolute, join, resolve, sep } from "node:path";
+import { promisify } from "node:util";
 import { afterAll } from "vitest";
 
 /**
@@ -27,9 +28,16 @@ import { afterAll } from "vitest";
  * transport, and it runs (test/pilot/hcu-ssh-env.test.ts puts a recording `ssh` on `PATH`).
  * A program that resolves anywhere else, or does not resolve at all, is refused.
  *
+ * `util.promisify(execFile)` and `util.promisify(exec)` are refused the same way, and still
+ * resolve to `{ stdout, stderr }` (the wrappers carry a guarded `util.promisify.custom`).
+ *
  * Not covered: a program a test starts that then runs `ssh` itself (a script file, `env ssh`,
  * a shell script that is not its first word), `fork`, worker threads, and vitest
  * `globalSetup` files (they run before this setup).
+ * Also not covered (#1286 round 1, note 3), since only the first word of a shell's script is
+ * read and only a separate `-c`-style flag is: a script whose first word is `exec`
+ * (`sh -c "exec ssh"`), an assignment (`X=1 ssh`) or another command (`true && ssh`,
+ * `true; ssh`), combined flags (`sh -ec "ssh"`), and `env ssh`.
  */
 
 const NO_SSH = "ERR_MYCO_NO_SSH";
@@ -155,37 +163,77 @@ function refusal(what: string): NodeJS.ErrnoException {
 
 type AnyFn = (...args: unknown[]) => unknown;
 
+/** Refuse (and record) `args` as `name` would start them, when they start ssh or vssh. */
+function checkFileCall(name: string, args: unknown[]): void {
+  const argv = Array.isArray(args[1]) ? args[1] : [];
+  const options = Array.isArray(args[1]) ? args[2] : args[1];
+  const child = sshChild(args[0], argv);
+  if (child !== undefined && !isSandboxedStub(child.word, childPath(options))) {
+    const what = `${name}(${child.what})`;
+    state().attempts.push(what);
+    throw refusal(what);
+  }
+}
+
+function checkLineCall(name: string, args: unknown[]): void {
+  const child = sshChild(args[0]);
+  if (child !== undefined && !isSandboxedStub(child.word, childPath(args[1]))) {
+    const what = `${name}(${child.what})`;
+    state().attempts.push(what);
+    throw refusal(what);
+  }
+}
+
+/**
+ * `util.promisify(execFile)` and `util.promisify(exec)` resolve to `{ stdout, stderr }` only
+ * through the original's `util.promisify.custom` (#1286 round 1, note 1). The wrapper carries
+ * it, guarded: Node's own custom function calls the unwrapped original, so copying it bare
+ * would let `promisify(execFile)("ssh")` past this guard.
+ */
+function carryPromisifyCustom(
+  wrapper: AnyFn,
+  original: AnyFn,
+  name: string,
+  check: (name: string, args: unknown[]) => void,
+): void {
+  const custom = (original as unknown as Record<symbol, unknown>)[promisify.custom];
+  if (typeof custom !== "function") return;
+  const label = `promisify(${name})`;
+  const guarded = function (this: unknown, ...args: unknown[]) {
+    check(label, args);
+    return (custom as AnyFn).apply(this, args);
+  };
+  Object.defineProperty(wrapper, promisify.custom, {
+    value: guarded,
+    enumerable: false,
+    writable: false,
+    configurable: true,
+  });
+}
+
 function install(): void {
   const cp = childProcess as unknown as Record<string, AnyFn>;
   // spawn / spawnSync / execFile / execFileSync: (file, args?, ...).
   for (const name of ["spawn", "spawnSync", "execFile", "execFileSync"]) {
     const original = cp[name];
     if (typeof original !== "function") continue;
-    cp[name] = function (this: unknown, ...args: unknown[]) {
-      const argv = Array.isArray(args[1]) ? args[1] : [];
-      const options = Array.isArray(args[1]) ? args[2] : args[1];
-      const child = sshChild(args[0], argv);
-      if (child !== undefined && !isSandboxedStub(child.word, childPath(options))) {
-        const what = `${name}(${child.what})`;
-        state().attempts.push(what);
-        throw refusal(what);
-      }
+    const wrapper = function (this: unknown, ...args: unknown[]) {
+      checkFileCall(name, args);
       return original.apply(this, args);
     };
+    carryPromisifyCustom(wrapper, original, name, checkFileCall);
+    cp[name] = wrapper;
   }
   // exec / execSync: (command line, options?, ...), run by a shell.
   for (const name of ["exec", "execSync"]) {
     const original = cp[name];
     if (typeof original !== "function") continue;
-    cp[name] = function (this: unknown, ...args: unknown[]) {
-      const child = sshChild(args[0]);
-      if (child !== undefined && !isSandboxedStub(child.word, childPath(args[1]))) {
-        const what = `${name}(${child.what})`;
-        state().attempts.push(what);
-        throw refusal(what);
-      }
+    const wrapper = function (this: unknown, ...args: unknown[]) {
+      checkLineCall(name, args);
       return original.apply(this, args);
     };
+    carryPromisifyCustom(wrapper, original, name, checkLineCall);
+    cp[name] = wrapper;
   }
   syncBuiltinESMExports();
 }

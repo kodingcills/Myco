@@ -31,6 +31,7 @@ import { PassThrough } from "node:stream";
 import { afterAll, describe, expect, it, vi } from "vitest";
 import { documentCsv } from "../../src/gate/calc-document.ts";
 import { MS_SPEC } from "../../src/gate/multistep-demo.ts";
+import { C1_READ_MAX_BYTES } from "../../src/planner/c1-desktop.ts";
 import {
   C1_PLAN_LOG_LABEL,
   type C1GuestTransport,
@@ -843,6 +844,18 @@ describe("the refusals hold on the shell path", () => {
     const r = await liveShell(ws, [...EDIT, ...EDIT]);
     expect(r.code).toBe(PLAN_RUN_EXIT.AGENT_FAILED);
     expect(r.host.log.filter((e) => e[0] === "writeFile")).toEqual([]);
+  });
+
+  it("a host working copy over the size cap (8 MiB): AGENT_FAILED, nothing staged, Calc never launched", async () => {
+    // #1286 round 1, note 2: pins the cap at `hostWorkingCopy` (src/planner/c1-guest.ts).
+    const ws = workspace();
+    const path = join(ws.evidenceRoot, RUN_ID, QTY_FILE);
+    writeFileSync(path, Buffer.alloc(C1_READ_MAX_BYTES + 1, 0x41));
+    const r = await liveShell(ws, [...EDIT, ...EDIT]);
+    expect(r.code).toBe(PLAN_RUN_EXIT.AGENT_FAILED);
+    expect(r.host.log.filter((e) => e[0] === "writeFile")).toEqual([]);
+    expect(r.host.log.filter((e) => e[0] === "launch")).toEqual([]);
+    expect(r.host.mcpActions).toEqual([]);
   });
 
   it("one VM folder per run: a target naming another folder is refused", async () => {

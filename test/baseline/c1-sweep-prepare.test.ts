@@ -423,6 +423,118 @@ describe("the sweep's prepare() is unchanged by the move (#1224 slice 5b-2)", ()
     expect(f.log).toEqual(Array.from({ length: 5 }, () => vssh(LIST, LIST_OPTS)));
   });
 
+  // #1286 round 1, B2: which window the arm acts on (`looksLikeCalc`) and what the judge's
+  // `documentState` reports, one clause per row, so a change to either predicate fails here.
+  const ONE = (windows: object[]) => JSON.stringify({ windows });
+  const DESKTOP = { app_name: "explorer.exe", title: "Desktop", pid: 10, window_id: 1 };
+
+  it.each([
+    [
+      "only by its title ('Calc' in the title, no soffice or calc in the app name)",
+      { app_name: "office-host.exe", title: "Book1 - LibreOffice Calc", pid: 5151, window_id: 81 },
+    ],
+    [
+      "only by 'calc' in its app name (no soffice, no calc in the title)",
+      { app_name: "SCALC.EXE", title: "Book1", pid: 5252, window_id: 82 },
+    ],
+    [
+      "by 'soffice' in its app name (no calc anywhere)",
+      { app_name: "SOFFICE.BIN", title: "Book1", pid: 5353, window_id: 83 },
+    ],
+  ])("the Calc window is found %s", async (_name, calc) => {
+    const f = fakes({ list: [ONE([DESKTOP, calc])] });
+    const prepared = await createC1SweepPrepare(f.deps).prepare(
+      structuredClone(TARGET),
+      RESET_SNAPSHOT,
+    );
+    expect(prepared.window).toEqual({ pid: calc.pid, window_id: calc.window_id });
+  });
+
+  it("no window that looks like Calc (an app named 'scale', a title naming another program) is not taken", async () => {
+    const f = fakes({
+      list: [
+        ONE([
+          DESKTOP,
+          { app_name: "scale.exe", title: "Notepad", pid: 5454, window_id: 84 },
+          { app_name: "notepad.exe", title: "notes.txt - Notepad", pid: 5555, window_id: 85 },
+        ]),
+      ],
+    });
+    await expect(
+      createC1SweepPrepare(f.deps).prepare(structuredClone(TARGET), RESET_SNAPSHOT),
+    ).rejects.toThrow("Calc window not found after launch");
+  });
+
+  it.each([
+    [
+      "open: a window matched only by its title",
+      [DESKTOP, { app_name: "office-host.exe", title: "x - Calc", pid: 6001, window_id: 90 }],
+      "open",
+    ],
+    [
+      "open: a window matched only by 'calc' in its app name",
+      [DESKTOP, { app_name: "scalc.exe", title: "Book1", pid: 6002, window_id: 91 }],
+      "open",
+    ],
+    [
+      "open: a window matched only by the Calc window's pid (4242), nothing Calc-like in it",
+      [DESKTOP, { app_name: "host.exe", title: "Book1", pid: 4242, window_id: 92 }],
+      "open",
+    ],
+    [
+      "closed: no Calc-like window and none with the Calc window's pid",
+      [DESKTOP, { app_name: "host.exe", title: "Book1", pid: 6003, window_id: 93 }],
+      "closed",
+    ],
+    [
+      "dialog: a window titled 'Confirm ...' owned by the Calc pid",
+      [
+        { app_name: "soffice.bin", title: "Calc", pid: 4242, window_id: 77 },
+        { app_name: "soffice.bin", title: "Confirm overwrite", pid: 4242, window_id: 94 },
+      ],
+      "dialog",
+    ],
+    [
+      "dialog: a window titled 'Error ...' owned by the Calc pid",
+      [
+        { app_name: "soffice.bin", title: "Calc", pid: 4242, window_id: 77 },
+        { app_name: "soffice.bin", title: "Error reading file", pid: 4242, window_id: 95 },
+      ],
+      "dialog",
+    ],
+    [
+      "dialog: a 'Save' window owned by the Calc window's app name under another pid",
+      [
+        { app_name: "soffice.bin", title: "Calc", pid: 4242, window_id: 77 },
+        { app_name: "soffice.bin", title: "Save As", pid: 7001, window_id: 96 },
+      ],
+      "dialog",
+    ],
+    [
+      "open: a 'Save' window owned by another app and another pid is not Calc's dialog",
+      [
+        { app_name: "soffice.bin", title: "Calc", pid: 4242, window_id: 77 },
+        { app_name: "notepad.exe", title: "Save As", pid: 7002, window_id: 97 },
+      ],
+      "open",
+    ],
+    [
+      "open: a 'Confirm' or 'Error' window owned by another app and another pid is not Calc's dialog",
+      [
+        { app_name: "soffice.bin", title: "Calc", pid: 4242, window_id: 77 },
+        { app_name: "notepad.exe", title: "Confirm close", pid: 7003, window_id: 98 },
+        { app_name: "explorer.exe", title: "Error", pid: 7004, window_id: 99 },
+      ],
+      "open",
+    ],
+  ])("the judge's documentState is %s", async (_name, windows, expected) => {
+    const f = fakes({ list: [NO_CALC, CALC_WINDOWS, ONE(windows)] });
+    await createC1SweepPrepare(f.deps).prepare(structuredClone(TARGET), RESET_SNAPSHOT);
+    const state = f.documentState();
+    if (state === undefined) throw new Error("no documentState");
+    expect(await state()).toBe(expected);
+  });
+
   it("a second prepare stops the first tunnel before opening its own; stopTunnel stops the last one once", async () => {
     const f = fakes({
       status: ["Cua Driver daemon is running"],

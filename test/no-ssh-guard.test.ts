@@ -1,7 +1,8 @@
-import { spawnSync } from "node:child_process";
+import { exec, execFile, spawnSync } from "node:child_process";
 import { chmodSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { promisify } from "node:util";
 import { describe, expect, test } from "vitest";
 import { isSandboxedStub, resolveProgram, sshChild } from "./setup/no-ssh.ts";
 
@@ -51,12 +52,12 @@ describe("no ssh or vssh child in tests", () => {
       NO_SSH_FIXTURE: "violations.fixture.ts",
     });
     expect(status, out).not.toBe(0);
-    expect(tests, out).toHaveLength(7);
+    expect(tests, out).toHaveLength(9);
     expect(
       tests.every((s) => s === "passed"),
       out,
     ).toBe(true);
-    expect(fileMessage, out).toContain("7 ssh/vssh child process(es) in this file");
+    expect(fileMessage, out).toContain("9 ssh/vssh child process(es) in this file");
     for (const what of [
       "spawn(ssh)",
       "spawnSync(vssh)",
@@ -65,6 +66,8 @@ describe("no ssh or vssh child in tests", () => {
       "exec(ssh)",
       "execSync(vssh)",
       "spawnSync(bash -c ssh)",
+      "promisify(execFile)(ssh)",
+      "promisify(exec)(vssh)",
     ])
       expect(fileMessage, what).toContain(what);
   }, 120_000);
@@ -86,6 +89,20 @@ describe("no ssh or vssh child in tests", () => {
     const without = runVitest([probe], { NO_SSH_ROOT_PROBE: "0" });
     expect(without.status, without.out).toBe(0);
   }, 120_000);
+
+  test("under the guard, promisify(execFile) and promisify(exec) still resolve to { stdout, stderr }", async () => {
+    // #1286 round 1, note 1. This file runs under the repo config, so the guard is installed.
+    expect((globalThis as Record<symbol, unknown>)[Symbol.for("myco.test.no-ssh.installed")]).toBe(
+      true,
+    );
+    const fromFile = await promisify(execFile)(process.execPath, ["-e", ""]);
+    expect(fromFile).toBeTypeOf("object");
+    expect(fromFile).toHaveProperty("stdout");
+    expect(fromFile).toHaveProperty("stderr");
+    expect(fromFile).toEqual({ stdout: "", stderr: "" });
+    const fromLine = await promisify(exec)(`"${process.execPath}" -e "process.stdout.write('ok')"`);
+    expect(fromLine).toEqual({ stdout: "ok", stderr: "" });
+  });
 
   test("what counts as an ssh or vssh child", () => {
     for (const [command, args, what] of [

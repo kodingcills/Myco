@@ -749,6 +749,10 @@ directory (the test file's own sandbox) runs, so a recording fake `ssh` on `PATH
 anything that resolves elsewhere, or nowhere, is refused. `test/no-ssh-guard.test.ts` proves
 that under the fixture config and under the repo's own config. Not covered by that guard: a program a test starts that then runs `ssh` itself, so the
 spawned entry-script tests give the child an `ssh` and a `vssh` that only leave a marker file.
+The guard reads only the first word of a shell's script and only a separate `-c`-style flag, so
+it also misses a script whose first word is `exec`, an assignment (`X=1 ssh`) or another command
+(`true && ssh`), combined flags (`sh -ec "ssh"`), and `env ssh`. `util.promisify(execFile)` and
+`util.promisify(exec)` are refused the same way and still resolve to `{ stdout, stderr }`.
 
 ## The recorded-proposer seam
 

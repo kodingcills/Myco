@@ -1,4 +1,5 @@
 import * as cp from "node:child_process";
+import { promisify } from "node:util";
 import { expect, it } from "vitest";
 
 // Run by test/no-ssh-guard.test.ts under test/setup/no-ssh.ts. Every test swallows its error
@@ -14,6 +15,9 @@ const attempts: [string, () => unknown][] = [
   ["exec ssh line", () => cp.exec("ssh -V")],
   ["execSync quoted vssh", () => cp.execSync('"/no/such/vm/scripts/vssh" status')],
   ["bash -c ssh", () => cp.spawnSync("bash", ["-c", "ssh -V"])],
+  // #1286 round 1, note 1: the promisified forms go through the guarded promisify.custom.
+  ["promisify execFile ssh", () => promisify(cp.execFile)("ssh", ["-V"])],
+  ["promisify exec vssh line", () => promisify(cp.exec)("vssh status")],
 ];
 
 for (const [name, attempt] of attempts) {
