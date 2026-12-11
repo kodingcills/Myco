@@ -405,8 +405,11 @@ its guard, and the gate.
 **Not available from the shell yet.** Slice 5a ships the model half only. The desktop the
 agent acts on comes through a seam that only tests fill (`PlanRunLive`, the fourth argument of
 `planRunMain`). The process entry (`scripts/myco-plan.ts`) passes none, so `--live` from the
-shell exits 3 with `live desktop not available until slice 5b`, before the plan or the key is
-read. There is no stub desktop an operator could select. Slice 5b adds the real desktop
+shell exits 3 with `live desktop not available until slice 5b`. The refusal comes as soon as
+the agent flags are checked: by then the command has only checked that `--evidence-root` is a
+directory and that `--trace` does not exist. It has not read the plan, an `--approvals` file, a
+`--recorded` proposal or the key, and nothing has run; a test pins this with an approvals file
+and a recording that do not exist. There is no stub desktop an operator could select. Slice 5b adds the real desktop
 channel; it needs a ruling first (which guest, and how its `execute` is policed; see #1224).
 
 **The model.** The live model is the baseline `createPlanner` from `src/baseline/planner.ts`,
@@ -429,11 +432,14 @@ that, with a secrets file named in the environment.
 **The spend cap.** `--spend-cap-usd` is required with `--live`. It is a plain positive dollar
 amount with at most six decimals and at most six integer digits (`1`, `0.5`, `12.345678`).
 Anything else exits 3: empty, zero, signed, an exponent, hex, padding, a trailing or leading
-dot, a leading zero, or an array-wrapped value such as `[1]`. The cap covers the whole run.
+dot, a leading zero, or an array-wrapped value such as `[1]`. The cap covers the whole run,
+not each step: one meter is built when the backend opens and every step's calls book against
+it.
 Before every model call, the meter reserves the planner's worst-case call (`MAX_CALL_MICROS`,
 $0.02024) and refuses the call, without making it, if the spend so far plus that reservation
 would cross the cap. A refused call ends the step `AGENT_FAILED`. After each call the meter
-books the call's reported cost. A call whose cost is unknown (a failed call that reports none,
+books the call's reported cost; a failed call that reports a known cost (a reply cut off at
+`max_tokens`) books that cost. A call whose cost is unknown (a failed call that reports none,
 or a usage without a cost) books the full reservation. So the cap holds even when the provider
 misbehaves. A cap below one reservation makes no call at all.
 
@@ -459,8 +465,10 @@ registry's write guard; the backend never seals and never decides; the model's c
 to the gate, which never reads it.
 
 **No live call in tests.** The tests (`test/planner/live-agent.test.ts`) build the live model
-from a temp secrets file holding a dummy value, over a canned stand-in for the Messages API
-passed through the client seam, and act on a fake desktop that reports writes. The global
+from a temp secrets file holding a dummy value with the shipped factory (`liveModelClient`),
+over a canned stand-in for the Messages API passed through the client seam, and act on a fake
+desktop that reports writes. A different dummy value sits in `ANTHROPIC_API_KEY` in one of
+them, and every request must carry the secrets file's value. The global
 `fetch` is stubbed to throw and is checked never to have been called.
 
 ## The recorded-proposer seam

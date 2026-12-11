@@ -27,6 +27,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, relative, resolve } from "node:path";
+import ts from "typescript";
 import { describe, expect, it } from "vitest";
 import { type ActionPolicy, workspacePolicy } from "../../src/actions/policy.ts";
 import type { ActResult, AppAdapter, ProgramAction } from "../../src/core/adapter.ts";
@@ -145,6 +146,97 @@ function tsFiles(dir: string): string[] {
   return out;
 }
 
+/** A member name as written, when it is a plain name, a string, or a computed string literal. */
+function memberName(name: ts.Node | undefined): string | undefined {
+  if (name === undefined) return undefined;
+  if (ts.isIdentifier(name) || ts.isPrivateIdentifier(name)) return name.text.replace(/^#/, "");
+  if (ts.isStringLiteral(name) || ts.isNoSubstitutionTemplateLiteral(name)) return name.text;
+  if (ts.isComputedPropertyName(name)) return memberName(name.expression);
+  return undefined;
+}
+
+/**
+ * Every place `text` declares or assigns a member named `execute`, parsed with the TypeScript
+ * compiler (#1224 slice 5a, the `PlanDesktop.execute` tripwire). It counts, in classes, object
+ * literals, interfaces and type literals:
+ * - a method, `execute() {}` or `async execute() {}`, and a method signature;
+ * - a property, `execute: async () => {}`, `execute: function () {}`, `readonly execute: ...`,
+ *   or a class field `execute = async () => {}`;
+ * - a shorthand property, `{ execute }`;
+ * - a getter or setter named `execute`;
+ * - any of these written with a string or computed string-literal name (`"execute"`,
+ *   `["execute"]`), or a private `#execute`;
+ * - an assignment to it, `x.execute = ...` or `x["execute"] = ...`.
+ * It does NOT see a name built at run time (`["exe" + "cute"]`, a variable key),
+ * `Object.defineProperty` or `Reflect.set`, or a member copied in from elsewhere (a spread, a
+ * class mixin, `Object.assign` of another module's object).
+ */
+function executeMembers(text: string, fileName = "probe.ts"): number {
+  const source = ts.createSourceFile(fileName, text, ts.ScriptTarget.Latest, false);
+  let found = 0;
+  const visit = (node: ts.Node): void => {
+    if (
+      (ts.isMethodDeclaration(node) ||
+        ts.isMethodSignature(node) ||
+        ts.isPropertyDeclaration(node) ||
+        ts.isPropertySignature(node) ||
+        ts.isPropertyAssignment(node) ||
+        ts.isShorthandPropertyAssignment(node) ||
+        ts.isGetAccessorDeclaration(node) ||
+        ts.isSetAccessorDeclaration(node)) &&
+      memberName(node.name) === "execute"
+    )
+      found += 1;
+    if (
+      ts.isBinaryExpression(node) &&
+      node.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
+      ((ts.isPropertyAccessExpression(node.left) && memberName(node.left.name) === "execute") ||
+        (ts.isElementAccessExpression(node.left) &&
+          memberName(node.left.argumentExpression) === "execute"))
+    )
+      found += 1;
+    ts.forEachChild(node, visit);
+  };
+  visit(source);
+  return found;
+}
+
+/**
+ * Every file in src/ that declares an `execute` member, with how many it declares and why none
+ * of them is a live `PlanDesktop` (an unguarded actuator path; see the pin below).
+ */
+const EXECUTE_MEMBERS: Record<string, { readonly count: number; readonly reason: string }> = {
+  "src/planner/real-agent.ts": {
+    count: 2,
+    reason:
+      "the PlanDesktop interface's execute signature, and the replayed desktop, which returns a recorded effect and actuates nothing (#1224)",
+  },
+  "src/baseline/c1.ts": {
+    count: 1,
+    reason:
+      "connectC1: the C1 baseline arm's Cua guest channel for the baseline sweep, not a PlanDesktop; no planner module or myco-plan entry names it (pinned below)",
+  },
+  "src/baseline/hcu-shell/hcu-gui.ts": {
+    count: 1,
+    reason:
+      "connectHcuGui: the hcu+shell baseline arm's GUI channel, not a PlanDesktop; no planner module or myco-plan entry names it (pinned below)",
+  },
+  "src/baseline/hcu-shell/trial.ts": {
+    count: 1,
+    reason: "the HcuGui interface's execute signature (the hcu+shell arm); declares no body",
+  },
+  "src/baseline/hcu-shell-live/simulated.ts": {
+    count: 1,
+    reason:
+      "the $0 simulated hcu+shell GUI, which returns a fixed delivered outcome and actuates nothing",
+  },
+  "src/skills/arm.ts": {
+    count: 1,
+    reason:
+      "SkillTrial.execute runs a skill trial with advice; a property signature, not a desktop",
+  },
+};
+
 describe("every actuator path is guarded: enumeration", () => {
   it("the entry points are the closed ACTUATOR_IDS, each with a wrapper", () => {
     expect(Object.keys(ENTRY_POINTS).sort()).toEqual([...ACTUATOR_IDS].sort());
@@ -176,17 +268,54 @@ describe("every actuator path is guarded: enumeration", () => {
   // #1224 slice 5a: `PlanDesktop.execute` is an actuator path (a live desktop performs the
   // agent's action). It is not yet guarded by a policed wrapper, so src/ may hold no live
   // implementation of it: the only one is the replayed desktop, which returns a recorded effect
-  // and actuates nothing. A live desktop (slice 5b) fails here until it is ruled on and wrapped.
-  it("PlanDesktop.execute has no live implementation in src/ (only the replayed desktop)", () => {
-    const EXECUTE = /^\s+(?:async\s+)?execute\??\s*[(<]/m;
-    const implementing = tsFiles(SRC)
-      .filter((f) => {
-        const text = readFileSync(f, "utf8");
-        return EXECUTE.test(text) && /\bPlanDesktop\b|\bDesktopEffect\b/.test(text);
-      })
-      .map((f) => relative(ROOT, f));
-    expect(implementing).toEqual(["src/planner/real-agent.ts"]);
-    expect(readFileSync(join(SRC, "planner", "live-agent.ts"), "utf8")).not.toMatch(EXECUTE);
+  // and actuates nothing. Every `execute` member in src/, in any of the shapes `executeMembers`
+  // lists (method, arrow or function property, class field, shorthand, accessor, quoted or
+  // computed-literal name, assignment), whatever types it names, is counted per file against
+  // EXECUTE_MEMBERS. A new desktop, in a new file or beside a classified one, fails here until it
+  // is ruled on, wrapped and classified. What it cannot see is listed on `executeMembers`.
+  it("every execute member in src/ is classified, so PlanDesktop.execute has no live implementation", () => {
+    const declared: Record<string, number> = {};
+    for (const file of tsFiles(SRC)) {
+      const text = readFileSync(file, "utf8");
+      if (!text.includes("execute")) continue;
+      const count = executeMembers(text, file);
+      if (count > 0) declared[relative(ROOT, file)] = count;
+    }
+    expect(declared).toEqual(
+      Object.fromEntries(Object.entries(EXECUTE_MEMBERS).map(([f, { count }]) => [f, count])),
+    );
+    expect(executeMembers(readFileSync(join(SRC, "planner", "live-agent.ts"), "utf8"))).toBe(0);
+    // Handing an existing guest channel to the live seam would add no `execute` member, so it is
+    // pinned separately: no planner module and no myco-plan entry names one.
+    const planEntries = [
+      ...tsFiles(join(SRC, "planner")),
+      join(ROOT, "scripts", "myco-plan.ts"),
+    ].filter((f) => /\bconnect(?:C1|HcuGui|Gui)\b/.test(readFileSync(f, "utf8")));
+    expect(planEntries.map((f) => relative(ROOT, f))).toEqual([]);
+  });
+
+  it("the execute scan bites: each ordinary way to write a desktop is counted", () => {
+    const shapes: Record<string, string> = {
+      "async method naming PlanDesktop":
+        "const d: PlanDesktop = { async screenshot() { return s; }, async execute(a) { return e; } };",
+      "arrow property naming PlanDesktop":
+        "const d: PlanDesktop = { screenshot: async () => s, execute: async (a) => e };",
+      "method typed only through LiveDesktopFactory":
+        "export const f: LiveDesktopFactory = () => ({ async screenshot() { return s; }, async execute() { return e; } });",
+      "function-expression property": "const d = { execute: function (a) { return e; } };",
+      "shorthand property": "const execute = async () => e; export const d = { execute };",
+      "class method": "class D { async execute(a: Action) { return e; } }",
+      "class arrow field": "class D { readonly execute = async (a: Action) => e; }",
+      "quoted name": 'const d = { "execute": async () => e };',
+      "computed literal name": 'const d = { ["execute"]: async () => e };',
+      getter: "const d = { get execute() { return run; } };",
+      "assigned afterwards": "const d = {} as PlanDesktop; d.execute = async () => e;",
+      "element-assigned afterwards": 'const d = {} as PlanDesktop; d["execute"] = async () => e;',
+    };
+    for (const [name, text] of Object.entries(shapes))
+      expect(executeMembers(text), name).toBeGreaterThan(0);
+    // A call is not a declaration.
+    expect(executeMembers("await desktop.execute(action);")).toBe(0);
   });
 
   it("the structural interfaces accept the real ones (type-level)", () => {

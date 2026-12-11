@@ -19,7 +19,7 @@ import { join } from "node:path";
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Screenshot } from "../../src/baseline/c1.ts";
 import type { Action } from "../../src/baseline/index.ts";
-import { createPlanner, MAX_CALL_MICROS, PlannerFailure } from "../../src/baseline/planner.ts";
+import { MAX_CALL_MICROS, PlannerFailure, SONNET } from "../../src/baseline/planner.ts";
 import { readSecretFromFile, resolveAnthropicKey } from "../../src/baseline/secret-file.ts";
 import {
   PLAN_RUN_EXIT,
@@ -28,8 +28,8 @@ import {
   planRunMain,
   planRunProcess,
 } from "../../src/planner/cli.ts";
-import { liveModelClient } from "../../src/planner/live-agent.ts";
-import type { DesktopEffect, PlanDesktop } from "../../src/planner/real-agent.ts";
+import { liveModelClient, meteredModel } from "../../src/planner/live-agent.ts";
+import type { ComputerUseModel, DesktopEffect, PlanDesktop } from "../../src/planner/real-agent.ts";
 import type { AgentStep } from "../../src/planner/run.ts";
 import {
   DONE,
@@ -133,8 +133,8 @@ const apiKeyHeader = (init: RequestInit | undefined): string =>
   ((init?.headers ?? {}) as Record<string, string>)["x-api-key"] ?? "";
 
 interface Canned {
-  /** The client factory `planRunMain` is given: createPlanner over the canned transport. */
-  readonly client: (key: string) => ReturnType<typeof createPlanner>;
+  /** The client factory `planRunMain` is given: the shipped `liveModelClient`, canned transport. */
+  readonly client: (key: string) => ComputerUseModel;
   /** The keys the factory was handed, and the keys each request carried. */
   readonly factoryKeys: string[];
   readonly requestKeys: string[];
@@ -146,14 +146,18 @@ interface Canned {
 /**
  * A stand-in for the Messages API: count_tokens answers 1500, a message answers the next reply
  * (then `{"claim":"failure"}` once the replies run out) with fixed usage. `transport: "fail"`
- * makes every request throw, as an unreachable provider would.
+ * makes every request throw, as an unreachable provider would; `transport: "truncated"` cuts
+ * every message off at `max_tokens`, a billed call the planner refuses with its known cost.
+ *
+ * The client is the SHIPPED factory, `liveModelClient(key, request)`, so every live run here
+ * goes through the code `--live` builds, with only the transport replaced.
  */
-function canned(replies: readonly string[], transport: "ok" | "fail" = "ok"): Canned {
+function canned(replies: readonly string[], transport: "ok" | "fail" | "truncated" = "ok"): Canned {
   let next = 0;
   const state: Canned = {
     client: (key) => {
       state.factoryKeys.push(key);
-      return createPlanner(request, { ANTHROPIC_API_KEY: key });
+      return liveModelClient(key, request);
     },
     factoryKeys: [],
     requestKeys: [],
@@ -172,7 +176,7 @@ function canned(replies: readonly string[], transport: "ok" | "fail" = "ok"): Ca
     return Response.json({
       content: [{ type: "text", text }],
       usage: { input_tokens: 1500, output_tokens: 100 },
-      stop_reason: "end_turn",
+      stop_reason: transport === "truncated" ? "max_tokens" : "end_turn",
     });
   }) as typeof fetch;
   return state;
@@ -500,6 +504,72 @@ describe("the spend cap: a call that could cross it is refused before it is made
     expect(code).toBe(PLAN_RUN_EXIT.AGENT_FAILED);
     expect(trace.agent.spend.spentMicros).toBe(MAX_CALL_MICROS);
   });
+
+  it("the cap covers the whole run: step 1 spends part of it, and step 2's first call is refused", async () => {
+    // Step 1 (EDIT) makes five calls: the fifth fits, since 4 calls + one reservation <= cap.
+    // After them, 5 calls + one reservation > cap, so step 2's first call is never made. A meter
+    // that restarted at each step would let step 2 run and the plan verify.
+    const capMicros = 5 * CALL_MICROS + MAX_CALL_MICROS - 1;
+    expect(4 * CALL_MICROS + MAX_CALL_MICROS).toBeLessThanOrEqual(capMicros);
+    expect(LOG.length * CALL_MICROS + MAX_CALL_MICROS).toBeLessThanOrEqual(capMicros);
+    const ws = workspace();
+    const model = canned([...EDIT, ...LOG]);
+    const desk = fakeDesktop();
+    const { code, trace, seen } = await live(ws, model, desk, String(capMicros / 1_000_000));
+    expect(code).toBe(PLAN_RUN_EXIT.AGENT_FAILED);
+    expect(trace.outcome).toEqual({ kind: "AGENT_FAILED", stepId: "log-done" });
+    expect(trace.verified).toEqual(["title-note"]);
+    expect(seen.agent).toEqual(["title-note", "log-done"]);
+    expect(seen.gate).toEqual(["title-note"]);
+    expect(model.messages).toBe(EDIT.length);
+    expect(desk.actions.map((a) => a.stepId)).toEqual(EDIT.slice(0, -1).map(() => "title-note"));
+    expect(trace.agent.spend).toEqual({ capMicros, spentMicros: EDIT.length * CALL_MICROS });
+    expect(storeOnDisk(ws)).toEqual({ items: [] });
+  });
+
+  it("a failed call with a known cost (a reply cut off at max_tokens) books that cost, not 0 and not the reservation", async () => {
+    const ws = workspace();
+    const model = canned([...EDIT, ...LOG], "truncated");
+    const { code, trace, seen } = await live(ws, model);
+    expect(code).toBe(PLAN_RUN_EXIT.AGENT_FAILED);
+    expect(trace.outcome).toEqual({ kind: "AGENT_FAILED", stepId: "title-note" });
+    expect(model.messages).toBe(1);
+    expect(seen.gate).toEqual([]);
+    expect(trace.agent.spend.spentMicros).toBe(CALL_MICROS);
+  });
+});
+
+describe("meteredModel books what each returned call cost", () => {
+  /** A model that returns `calls` once and makes no request. */
+  const returning = (
+    calls: Awaited<ReturnType<ComputerUseModel["act"]>>["calls"],
+  ): ComputerUseModel => ({
+    act: async () => ({ calls, decision: "done" as const }),
+  });
+
+  it("a returned call with no usable cost books the full reservation, not 0", async () => {
+    const meter = meteredModel(
+      returning([
+        { model: SONNET, usage: {} },
+        { model: SONNET, usage: { cost: Number.NaN } },
+        { model: SONNET, usage: { cost: CALL_MICROS / 1_000_000 } },
+      ]),
+      10 * MAX_CALL_MICROS,
+    );
+    await meter.model.act("Do the thing.", SHOT);
+    expect(meter.spend()).toEqual({
+      capMicros: 10 * MAX_CALL_MICROS,
+      spentMicros: 2 * MAX_CALL_MICROS + CALL_MICROS,
+    });
+  });
+
+  it("so a later call is refused before it is made, as the cap requires", async () => {
+    const inner = vi.fn(returning([{ model: SONNET, usage: {} }]).act);
+    const meter = meteredModel({ act: inner }, 2 * MAX_CALL_MICROS - 1);
+    await meter.model.act("Do the thing.", SHOT);
+    await expect(meter.model.act("Do the thing.", SHOT)).rejects.toThrow(/spend cap/);
+    expect(inner).toHaveBeenCalledTimes(1);
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -636,6 +706,66 @@ describe("--live from the shell, where no desktop is wired (slice 5b)", () => {
     expect(readKey).not.toHaveBeenCalled();
     expect(onDisk(ws, FILE)).toEqual(SEED);
   });
+
+  // The refusal comes before any input file is read: an approvals file or a recorded proposal
+  // that would be refused if read (not JSON) is never reached, so the 5b message is the answer.
+  it.each([
+    [
+      "an --approvals file",
+      (ws: Workspace, bad: string) => ["--plan", ws.planFile, "--approvals", bad],
+      /approvals file/,
+    ],
+    [
+      "a --recorded proposal",
+      (_ws: Workspace, bad: string) => [
+        "--recorded",
+        bad,
+        "--goal",
+        "Add the note",
+        "--approve-all",
+      ],
+      /RECORDING_INVALID|recording/,
+    ],
+  ])(
+    "with %s that is not JSON: the 5b message, so neither that file nor the plan nor the key was read",
+    async (_name, source, readError) => {
+      const ws = workspace();
+      const bad = join(ws.work, "not-json.json");
+      writeFileSync(bad, "this is not JSON");
+      let err = "";
+      let out = "";
+      const argv = [
+        "run",
+        ...source(ws, bad),
+        "--evidence-root",
+        ws.evidenceRoot,
+        "--run",
+        RUN_ID,
+        ...liveArgs(ws),
+        "--trace",
+        join(ws.out, "shell-trace.json"),
+        "--first-run",
+      ];
+      const code = await planRunMain(argv, { out: (t) => (out += t), err: (t) => (err += t) });
+      expect(code).toBe(PLAN_RUN_EXIT.USAGE);
+      expect(err).toContain("live desktop not available until slice 5b");
+      expect(err).not.toMatch(readError);
+      expect(out).toBe("");
+      expect(readKey).not.toHaveBeenCalled();
+      // Control: the same arguments with a desktop handed in DO read that file and refuse it.
+      const model = canned([...EDIT, ...LOG]);
+      let errWithDesktop = "";
+      const control = await planRunMain(
+        argv,
+        { out: () => {}, err: (t) => (errWithDesktop += t) },
+        {},
+        { desktop: fakeDesktop().desktop, client: model.client },
+      );
+      expect(control).toBe(PLAN_RUN_EXIT.USAGE);
+      expect(errWithDesktop).toMatch(readError);
+      expect(model.factoryKeys).toEqual([]);
+    },
+  );
 
   it("the process entry (what scripts/myco-plan.ts runs): exit 3 with the 5b message", async () => {
     const ws = workspace();
@@ -826,6 +956,55 @@ describe("liveModelClient, the client --live builds from the key", () => {
     await expect(client.act("Do the thing.", SHOT)).rejects.toThrow(PlannerFailure);
     expect(urls).toEqual(["https://api.anthropic.com/v1/messages/count_tokens"]);
     expect(keys).toEqual([DUMMY]);
+  });
+
+  it("ignores a different key in the environment, even with ALLOW_FALLBACK set: the request carries the key it was given, and only the stub sees it", async () => {
+    const ENV_DECOY = "env-decoy-value-not-the-secrets-file";
+    const keys: string[] = [];
+    const urls: string[] = [];
+    const request = (async (url: string | URL | Request, init?: RequestInit) => {
+      urls.push(String(url));
+      keys.push(apiKeyHeader(init));
+      if (String(url).endsWith("/count_tokens")) return Response.json({ input_tokens: 1500 });
+      return Response.json({
+        content: [{ type: "text", text: reply.done }],
+        usage: { input_tokens: 1500, output_tokens: 100 },
+        stop_reason: "end_turn",
+      });
+    }) as typeof fetch;
+    process.env.ANTHROPIC_API_KEY = ENV_DECOY;
+    process.env.ALLOW_FALLBACK = "true";
+    try {
+      const result = await liveModelClient(DUMMY, request).act("Do the thing.", SHOT);
+      expect(result.decision).toBe("done");
+    } finally {
+      delete process.env.ANTHROPIC_API_KEY;
+      delete process.env.ALLOW_FALLBACK;
+    }
+    expect(urls).toEqual([
+      "https://api.anthropic.com/v1/messages/count_tokens",
+      "https://api.anthropic.com/v1/messages",
+    ]);
+    expect(keys).toEqual([DUMMY, DUMMY]);
+    expect(network).not.toHaveBeenCalled();
+  });
+
+  it("an end-to-end live run with a different key in the environment: every request carries the secrets file's key", async () => {
+    const ENV_DECOY = "env-decoy-value-not-the-secrets-file";
+    const ws = workspace();
+    process.env.ANTHROPIC_API_KEY = ENV_DECOY;
+    process.env.ALLOW_FALLBACK = "true";
+    try {
+      const model = canned([...EDIT, ...LOG]);
+      const { code } = await live(ws, model);
+      expect(code).toBe(PLAN_RUN_EXIT.ALL_VERIFIED);
+      expect(model.requestKeys).toHaveLength(14);
+      expect(new Set(model.requestKeys)).toEqual(new Set([DUMMY]));
+    } finally {
+      delete process.env.ANTHROPIC_API_KEY;
+      delete process.env.ALLOW_FALLBACK;
+    }
+    expect(network).not.toHaveBeenCalled();
   });
 
   it("refuses an empty key instead of falling back", () => {

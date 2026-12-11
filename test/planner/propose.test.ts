@@ -239,8 +239,10 @@ describe("no live model call anywhere", () => {
       .filter((path) => /\breadSecretFromFile\b|\bresolveAnthropicKey\b/.test(code(path)))
       .map(rel);
     expect(keyReaders).toEqual(["src/planner/live-agent.ts"]);
+    // `process` at all, not only `process.env`, so a destructured `const { env } = process` or
+    // `process["env"]` is caught too. The behaviour tests in live-agent.test.ts are the first line.
     expect(code(join(SRC, "planner", "live-agent.ts"))).not.toMatch(
-      /\bresolveAnthropicKey\b|process\.env|ALLOW_FALLBACK\s*:/,
+      /\bresolveAnthropicKey\b|\bprocess\b|\bglobalThis\b|ALLOW_FALLBACK\s*:/,
     );
   });
 

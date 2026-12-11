@@ -110,9 +110,13 @@ export const APPROVALS_SCHEMA = "myco.planner.approvals/1";
 /** The one message for a command that failed unexpectedly: it quotes nothing. */
 export const PLAN_RUN_FAILED_TEXT = "myco plan run: the command failed; nothing is claimed\n";
 
-/** Why `--live` refuses from the shell in slice 5a: no desktop channel is wired yet. */
+/**
+ * Why `--live` refuses from the shell in slice 5a: no desktop channel is wired yet. The refusal
+ * comes as soon as the agent flags are checked, so no input file (the plan, an approvals file,
+ * a recorded proposal) and no key has been read, and nothing has run.
+ */
 export const LIVE_DESKTOP_UNAVAILABLE =
-  "--live: live desktop not available until slice 5b; nothing was read or run";
+  "--live: live desktop not available until slice 5b; no plan, approvals, proposal or key was read, and nothing ran";
 
 export const PLAN_RUN_USAGE = `usage:
   myco plan run (--plan <file> | --recorded <file> --goal <text>)
@@ -347,7 +351,12 @@ function parseAgentChoice(
   }
 }
 
-function parseArgs(argv: readonly string[]): Invocation {
+/**
+ * `liveDesktop` says whether a live desktop was handed in. Without one, `--live` is refused as
+ * soon as the agent flags are checked, before the approvals file, the recorded proposal, the
+ * plan or the key is read.
+ */
+function parseArgs(argv: readonly string[], liveDesktop: boolean): Invocation {
   const [command, ...rest] = argv;
   if (command !== "run") throw new Usage("the only subcommand is: run");
   const values = new Map<string, string>();
@@ -412,6 +421,8 @@ function parseArgs(argv: readonly string[]): Invocation {
   }
 
   const agent = parseAgentChoice(values, flags);
+  // `--live` with no desktop (the shell, in slice 5a): refused before any input file is read.
+  if (agent.kind === "live" && !liveDesktop) throw new Usage(LIVE_DESKTOP_UNAVAILABLE);
 
   const approval: ApprovalMode =
     approvalsFile === undefined
@@ -575,15 +586,10 @@ export async function planRunMain(
   }
   let inv: Invocation;
   try {
-    inv = parseArgs(argv);
+    inv = parseArgs(argv, live !== undefined);
   } catch (error) {
     if (!(error instanceof Usage)) throw error;
     io.err(`myco plan run: ${error.message}\n${PLAN_RUN_USAGE}`);
-    return PLAN_RUN_EXIT.USAGE;
-  }
-  // `--live` with no desktop (the shell, in slice 5a): refused before the plan or key is read.
-  if (inv.agent.kind === "live" && live === undefined) {
-    io.err(`myco plan run: ${LIVE_DESKTOP_UNAVAILABLE}\n${PLAN_RUN_USAGE}`);
     return PLAN_RUN_EXIT.USAGE;
   }
   /** The live backend, once it opens (after approval); its meter is reported in the trace. */

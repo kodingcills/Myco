@@ -108,7 +108,7 @@ export interface RealAgentSession {
   readonly desktop: PlanDesktop;
 }
 
-/** Opens the session a step runs in: a replayed trace, or (not shipped) a live agent. */
+/** Opens the session a step runs in: a replayed trace, or the live backend (`live-agent.ts`). */
 export interface RealAgentBackend {
   readonly kind: RealAgentKind;
   readonly model: string;
