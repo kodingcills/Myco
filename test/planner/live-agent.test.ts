@@ -837,8 +837,8 @@ describe("--live with no desktop and no guest connection handed in", () => {
     [
       "the --plan file",
       (_ws: Workspace, missing: string) => ["--plan", missing, "--approve-all"],
-      // As on main, an unreadable plan file escapes planRunMain (the process entry exits 9).
-      /^the plan file could not be read$/,
+      // Since #1279 an unreadable plan file is usage (exit 3) on stderr, like the other two.
+      /^myco plan run: the plan file could not be read\n/,
     ],
     [
       "the --approvals file",
@@ -880,19 +880,18 @@ describe("--live with no desktop and no guest connection handed in", () => {
       expect(err).toBe(`myco plan run: ${LIVE_DESKTOP_UNAVAILABLE}\n${PLAN_RUN_USAGE}`);
       expect(out).toBe("");
       expect(readKey).not.toHaveBeenCalled();
-      // Control: with a desktop handed in, the same arguments reach that file and fail its read
-      // (reported on stderr, or thrown out of planRunMain for the plan file).
+      // Control: with a desktop handed in, the same arguments reach that file and fail its read,
+      // reported on stderr as usage (exit 3).
       const model = canned([...EDIT, ...LOG]);
       let errWithDesktop = "";
-      const reached = await planRunMain(
+      const reachedCode = await planRunMain(
         argv,
         { out: () => {}, err: (t) => (errWithDesktop += t) },
         {},
         { desktop: fakeDesktop().desktop, client: model.client },
-      ).then(
-        () => errWithDesktop,
-        (error: Error) => error.message,
       );
+      expect(reachedCode).toBe(PLAN_RUN_EXIT.USAGE);
+      const reached = errWithDesktop;
       expect(reached).toMatch(readError);
       expect(reached).not.toContain(LIVE_DESKTOP_UNAVAILABLE);
     },
