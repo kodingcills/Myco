@@ -5,7 +5,9 @@
 
 M2-14 (plan label, Linear pending). The policy is in docs/ci.md ("Security posture")
 and docs/security/public-release-safety.md. This script is its enforcement: CI runs it
-in the `ci hygiene (workflows)` job. It reads every `.github/workflows/*.yml|*.yaml`
+in the required `check` job and its macOS shards, in every mode (step `Workflow security
+rules (parser, every mode)`, #1280), and in `ci hygiene (workflows)`. A missing PyYAML
+fails the import, so the step fails. It reads every `.github/workflows/*.yml|*.yaml`
 under --root (default: this repo) and every local action under `.github/actions/`
 (`action.yml|action.yaml`), and reports each violation as
 

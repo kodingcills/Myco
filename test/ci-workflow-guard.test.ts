@@ -3,14 +3,21 @@
  * trigger, no job reads a secret, `actions/checkout` runs with `persist-credentials: false`,
  * and event data reaches a `run:` script through `env:`, never through `${{ }}`.
  *
- * scripts/ci-hygiene-check.py enforces these (rules pull-request-target, no-secrets,
- * persist-credentials, run-interpolation) from a YAML parse, but only in
- * `ci hygiene (workflows)`, which is not a required check. This file runs the same four rules
- * on `.github/workflows/*.y(a)ml` and `.github/actions/**\/action.y(a)ml` in the required
- * `check` job (its name puts it in the safety set, so every PR runs it). The Node side has
- * no YAML parser, so the rules here read the text. They see ordinary spellings only, so the
- * file first refuses (rule `unreadable`) the YAML forms that would let a parser read keys or
- * values the text does not show:
+ * The enforcement of these four rules is scripts/ci-hygiene-check.py (rules
+ * pull-request-target, no-secrets, persist-credentials, run-interpolation), which reads a
+ * YAML parse. The required `check` job and its macOS shards run it in every mode, in the
+ * step `Workflow security rules (parser, every mode)`, together with
+ * test/ci-hygiene/test_ci_hygiene_probes.py, which runs every #1280 verifier probe through it.
+ *
+ * This file is an extra, defence-in-depth layer, not the enforcement and not complete. It
+ * runs the same four rules on `.github/workflows/*.y(a)ml` and
+ * `.github/actions/**\/action.y(a)ml` (its name puts it in the safety set, so every PR runs
+ * it). The Node side has no YAML parser, so the rules here read the text, and they catch
+ * ordinary spellings only. The `unreadable` rule refuses some forms a parser reads
+ * differently, but not all: the round 2 verifier of #1280 found 25 forms (a job id `run`,
+ * comment-wrapped expressions, flow collections over two lines, U+00A0, `?` without a
+ * space, and others) that pass this file and that the parser checker refuses. The forms
+ * refused here:
  *  - unreadable: a carriage return outside CRLF; and on every line that is YAML structure
  *    (not a `run:` or `shell:` script body or another block scalar body) an explicit `?` key
  *    or `:` value indicator, an anchor or tag on any node, a backslash in a double-quoted
@@ -665,6 +672,53 @@ describe("the guard refuses what it cannot read (round 1 verifier probes)", () =
     expect(scanWorkflow(text).violations).toEqual([]);
     expect(scanWorkflow(`${CLEAN.replace(/\n/g, "\r\n")}`).violations).toEqual([]);
   });
+});
+
+// #1280 round 3 (coordinator ruling 2026-12-11): the parser checker is the enforcement, and
+// it runs in the required `check` job and each macOS shard. This file is in the safety set,
+// so every mode of `check` runs this pin: removing the parser step, or adding an `if:`,
+// `continue-on-error` or any other key to it, fails a required check here. The workflow
+// logic around the step (every mode runs it, a failing command fails it, no PyYAML fails
+// it) is executed in test/ci-hygiene/test_ci_plan.py.
+const PARSER_STEPS = [
+  "      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0",
+  "        id: hygiene-python",
+  "        with:",
+  '          python-version: "3.12"',
+  "          update-environment: false",
+  "      - name: Install PyYAML (hash pinned)",
+  "        env:",
+  `          HYGIENE_PYTHON: ${gha("steps.hygiene-python.outputs.python-path")}`,
+  "        run: |",
+  '          "$HYGIENE_PYTHON" -m venv "$RUNNER_TEMP/hygiene-venv"',
+  '          export PATH="$RUNNER_TEMP/hygiene-venv/bin:$PATH"',
+  "          python3 -m pip install --require-hashes --only-binary :all: --no-deps -r scripts/ci-hygiene-requirements.txt",
+  "      - name: Workflow security rules (parser, every mode)",
+  "        run: |",
+  '          export PATH="$RUNNER_TEMP/hygiene-venv/bin:$PATH"',
+  "          python3 -I scripts/ci-hygiene-check.py",
+  "          python3 -I -m unittest discover -s test/ci-hygiene -p 'test_ci_hygiene_*.py'",
+  "      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0",
+].join("\n");
+
+/** The lines of top-level job `key` in ci.yml, up to the next job key. */
+function ciJob(key: string): string {
+  const lines = readFileSync(join(ROOT, ".github/workflows/ci.yml"), "utf8").split("\n");
+  const start = lines.indexOf(`  ${key}:`);
+  expect(start, `no job ${key}`).toBeGreaterThan(-1);
+  let end = start + 1;
+  while (end < lines.length && !/^ {2}[A-Za-z0-9_-]+:\s*$/.test(lines[end] as string)) end++;
+  return lines.slice(start, end).join("\n");
+}
+
+describe("the parser checker runs in the required check jobs (#1280 round 3)", () => {
+  for (const key of ["check", "check-macos-shard"]) {
+    it(`${key}: the parser steps, verbatim, with no key that could skip or excuse them`, () => {
+      const job = ciJob(key);
+      expect(job.split(PARSER_STEPS).length - 1).toBe(1);
+      expect(job).not.toMatch(/continue-on-error|^ {4}defaults:|^ {6}shell:|^ {8}shell:/m);
+    });
+  }
 });
 
 describe("the expression reader", () => {

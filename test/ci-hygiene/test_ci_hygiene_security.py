@@ -4,9 +4,11 @@ scripts/ci-hygiene-check.py, and for the pinned actionlint step (no-prose audit 
 Run: python3 -m unittest discover -s test/ci-hygiene -v
 
 Each test seeds one violation into the clean fixture of test_ci_hygiene_check.py and
-asserts the checker fails with that rule. These run in `ci hygiene (workflows)`, which is
-not a required check; test/ci-workflow-guard.test.ts runs the same three rules on this
-repo's workflows in the required `check` job.
+asserts the checker fails with that rule. These run in the required `check` job and its
+macOS shards (step `Workflow security rules (parser, every mode)`, #1280) and in
+`ci hygiene (workflows)`. test_ci_hygiene_probes.py runs every #1280 verifier probe through
+the same checker. test/ci-workflow-guard.test.ts runs the same rules on the workflow text
+as defence in depth only.
 """
 
 from __future__ import annotations
