@@ -338,21 +338,29 @@ describe("config.toml: each listed fault is refused, citing its source", () => {
   });
 
   it("each validator check fails closed on malformed, empty, null and array-wrapped input", () => {
-    for (const input of [undefined, null, "", 0, true, [], [buildCodexConfig()], {}])
-      expect(validateCodexConfig(input).length, JSON.stringify(input)).toBeGreaterThan(0);
-    for (const servers of [null, [], "x", 3, [buildCodexConfig().mcp_servers]])
-      expect(
-        validateCodexConfig({ mcp_servers: servers }).length,
-        JSON.stringify(servers),
-      ).toBeGreaterThan(0);
+    for (const input of [undefined, null, "", 0, true, [], [buildCodexConfig()]])
+      expect(joined(validateCodexConfig(input)), JSON.stringify(input)).toContain(
+        'config.toml: must be a table with "mcp_servers"',
+      );
+    expect(joined(validateCodexConfig({}))).toContain('config.toml: no "mcp_servers" table');
+    for (const servers of [null, [], "x", 3, [buildCodexConfig().mcp_servers]]) {
+      const problems = joined(validateCodexConfig({ mcp_servers: servers }));
+      expect(problems, JSON.stringify(servers)).toContain(
+        'config.toml: "mcp_servers" must be a table of servers',
+      );
+      expect(problems).toContain(configCite);
+    }
     for (const entry of [undefined, null, "", [], [buildCodexMcpServer()], 3]) {
       const problems = joined(validateCodexMcpServer("other", entry));
       expect(problems, JSON.stringify(entry)).toContain("mcp_servers.other: must be a table");
       expect(validateCodexMcpServer(CODEX_MCP_SERVER_NAME, entry).length).toBeGreaterThan(0);
     }
     expect(validateCodexMcpServer(CODEX_MCP_SERVER_NAME, {}).length).toBeGreaterThan(0);
-    for (const text of [undefined, null, 3, [], ""] as unknown[])
-      expect(validateCodexConfigToml(text).length, JSON.stringify(text)).toBeGreaterThan(0);
+    for (const text of [undefined, null, 3, [], { mcp_servers: {} }] as unknown[])
+      expect(joined(validateCodexConfigToml(text)), JSON.stringify(text)).toContain(
+        "config.toml: must be the file's text",
+      );
+    expect(joined(validateCodexConfigToml(""))).toContain('config.toml: no "mcp_servers" table');
   });
 });
 
