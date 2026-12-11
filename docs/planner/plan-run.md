@@ -4,7 +4,9 @@ Capability track V, #1224, slice 3. `myco plan run` is an operator command, neve
 tool. It takes a plan, puts every done-check in front of the operator's approval, then runs
 the plan step by step against the real gate. It measures nothing. Only `--live` (slice 5a)
 makes a model call, and from the shell (slice 5b-2) it acts on the real C1 Windows guest;
-every other path makes no model call.
+every other path makes no model call. The separate `myco plan propose` (slice 6) makes one
+model call to turn a goal into a plan recording, and runs nothing: see
+[Proposing a plan with the live model](#proposing-a-plan-with-the-live-model).
 
 ```
 myco plan run (--plan <file> | --recorded <file> --goal <text>)
@@ -273,7 +275,7 @@ Each outcome has its own code.
 | 7 | `PLAN_INVALID` | `parsePlan` or `validatePlan` refused the plan (for example `DEPENDENCY_CYCLE` or `DONE_CHECK_UNKNOWN_KIND`). No gate call, no agent call. |
 | 8 | `AGENT_FAILED` | The agent failed on a step. That step never went to the gate, and the earlier rounds stay in the trace. |
 | 9 | `FAILED` | An unexpected failure. Fixed text, no stack trace, nothing claimed. |
-| 10 | `PROPOSAL_REFUSED` | The proposer refused, for example a recording made for another goal. Nothing ran. |
+| 10 | `PROPOSAL_REFUSED` | The proposer refused, for example a recording made for another goal (`RECORDING_GOAL_MISMATCH`). Nothing ran. `myco plan propose` adds two codes: `PROPOSAL_MODEL_FAILED` (the live call failed or gave no usable reply) and `PROPOSAL_SPEND_CAP` (the call could cross the cap, so it was not made). |
 
 ## Approval
 
@@ -754,14 +756,68 @@ it also misses a script whose first word is `exec`, an assignment (`X=1 ssh`) or
 (`true && ssh`), combined flags (`sh -ec "ssh"`), and `env ssh`. `util.promisify(execFile)` and
 `util.promisify(exec)` are refused the same way and still resolve to `{ stdout, stderr }`.
 
+## Proposing a plan with the live model
+
+Slice 6. `myco plan propose` asks the live model, once, for a plan for a goal. Its only output
+is a recording file that `myco plan run --recorded` then approves and runs as it does today.
+
+```
+myco plan propose --goal <text> --out <file> --model claude-sonnet-5-5
+                  --secrets-file <path> --spend-cap-usd <n>
+```
+
+It makes a paid call: run it only with a brief that assigns a live call. In order:
+
+1. **Arguments** (exit 3). Every flag is required, once each. `--model` must be the baseline
+   planner's model. `--spend-cap-usd` is parsed as for `--live`. Any `run` flag
+   (`--approve-all`, `--plan`, `--live`, `--evidence-root` and the rest) is refused. `--out`
+   must not exist, as a file, folder or symlink; it is never overwritten.
+2. **The key** is read from `--secrets-file` by `readSecretFromFile`, never from the
+   environment. A file that cannot be read or holds no key exits 3, with fixed text that quotes
+   neither the path nor a value. No request is made and no `--out` is written.
+3. **One metered call** (`LiveProposer`, `src/planner/live-proposer.ts`, over the text-only
+   Messages client `src/baseline/plan-text-model.ts`). The prompt is slice 1's
+   `buildPlanPrompt({ goal })`, with the goal inserted verbatim.
+   - The call is capped at 5,000 input and 2,048 output tokens, at the baseline's frozen rates.
+     Its worst case is 30,480 µ$. If that could cross the cap, the call is not made
+     (`PROPOSAL_SPEND_CAP`, exit 10).
+   - After the call, its reported cost is booked. A failure that proves no cost books the full
+     30,480 µ$.
+   - There is no retry and no fallback. An HTTP error, a transport failure, an invalid body, a
+     usage that cannot be checked, a reply cut at `max_tokens`, or a reply that quotes the key
+     is `PROPOSAL_MODEL_FAILED` (exit 10). A 400's provider message is kept, scrubbed of the
+     key, on stderr.
+4. **The recording.** The raw reply, byte for byte, goes into
+   `{ "schema": "myco.planner.recording/1", "goal", "response" }` at `--out`, created
+   exclusively. A file that appears at `--out` during the call is left as it is (exit 3).
+5. **The check.** The written recording goes through `RecordedProposer`, `parsePlan` and
+   `validatePlan`, as `plan run --recorded` would. A valid plan exits 0. A refusal exits 7
+   with its typed code, and the recording is kept so the reply can be read.
+
+From the call on, stdout gets one `myco.planner.propose-result/1` document: the exit code and
+name (`PROPOSED`, `PLAN_INVALID` or `PROPOSAL_REFUSED`), the refusal's stage and code or the
+plan's step count, and `spend { capMicros, spentMicros }`. It holds no key, no host path and no
+reply text. Nothing is approved, registered, sealed or run, and no evidence root is used.
+
+Then run the plan with the same goal, word for word:
+
+```
+myco plan run --recorded <out> --goal <same text> ... (--approve-all | --approvals <file>)
+```
+
+The prompt offers every done-check kind, so a proposed plan with a step that is not a Calc
+done-check is refused by `plan run --live` on the C1 guest (exit 3, before approval).
+
 ## The recorded-proposer seam
 
-`PlanProposer` (`src/planner/propose.ts`) turns a goal into a model's raw reply text. The
-only implementation in `src/` is `RecordedProposer`, and a test pins that. It replays a
-strict `myco.planner.recording/1` file, `{ "schema", "goal", "response" }`, and answers only
-the goal it was recorded for. The reply is untrusted. It always goes through `parsePlan`,
-`validatePlan` and operator approval, so a proposed plan never registers or runs without
-approval. A live proposer is not part of this slice.
+`PlanProposer` (`src/planner/propose.ts`) turns a goal into a model's raw reply text. The two
+implementations in `src/` are `RecordedProposer` and slice 6's `LiveProposer`, and a test pins
+that. `RecordedProposer` replays a strict `myco.planner.recording/1` file,
+`{ "schema", "goal", "response" }`, and answers only the goal it was recorded for.
+`LiveProposer` runs only behind `myco plan propose` (above), which writes such a recording;
+`myco plan run` never calls a live proposer. The reply is untrusted. It always goes through
+`parsePlan`, `validatePlan` and operator approval, so a proposed plan never registers or runs
+without approval.
 
 ## The trace
 
