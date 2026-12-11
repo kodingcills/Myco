@@ -383,10 +383,19 @@ static `ubuntu-latest` runner.
 hosted-runner and one-source-per-required-check rules below, plus no
 `pull_request_target` trigger, no write permission in a `workflow_run` workflow, no
 secret read, no persisted credentials and no event data interpolated in `run:` or
-`shell:`. It reads each workflow through a YAML parser (PyYAML, hash pinned). The
-required `check` job and its macOS shards run it in every mode, docs mode included, in
-the step `Workflow security rules (parser, every mode)` (#1280), so a workflow change that
-breaks one of these rules fails a required check. That step also runs the checker's tests
+`shell:`. It reads each workflow, and each local action (`action.yml` or `action.yaml`)
+anywhere in the repo outside `.git/` and `node_modules/`, through a YAML parser (PyYAML,
+hash pinned). The required `check` job and its macOS shards run it in every mode, docs
+mode included, in the step `Workflow security rules (parser, every mode)` (#1280, #1285),
+so a workflow change that breaks one of these rules in a form PyYAML reads fails a
+required check. The secret rule reads every key and value before the document is built,
+so a YAML 1.1 key collision (`yes` and `on`) or a `<<` merge cannot hide one. Where the
+step rules cannot be sure of their reading they fail closed: a local `uses: ./...` naming
+an action the checker did not read, an explicit tag, a duplicate or merge key, or a plain
+scalar YAML 1.1 and 1.2 read differently (other than the top-level `on`). Not covered:
+`github.token`, a matrix whose values come from an expression, inputs that an action
+interpolates itself (`actions/github-script`'s `script:`), and any difference between
+GitHub's YAML reader and PyYAML's that no verifier has found. That step also runs the checker's tests
 and `test/ci-hygiene/test_ci_hygiene_probes.py`, which feeds it every evasion the #1280
 verifiers found (escapes, explicit `?` keys, anchors and tags, bare CR, U+00A0, flow
 collections over two lines, comment-wrapped expressions), so deleting a rule fails it too.

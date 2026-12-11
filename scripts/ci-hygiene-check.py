@@ -8,8 +8,9 @@ and docs/security/public-release-safety.md. This script is its enforcement: CI r
 in the required `check` job and its macOS shards, in every mode (step `Workflow security
 rules (parser, every mode)`, #1280), and in `ci hygiene (workflows)`. A missing PyYAML
 fails the import, so the step fails. It reads every `.github/workflows/*.yml|*.yaml`
-under --root (default: this repo) and every local action under `.github/actions/`
-(`action.yml|action.yaml`), and reports each violation as
+under --root (default: this repo) and every local action (`action.yml|action.yaml`)
+anywhere in the repo outside `.git/` and `node_modules/` (#1285), and reports each
+violation as
 
   VIOLATION <rule> <file>[ job <id>][ step <n>]: <what is wrong>
 
@@ -75,11 +76,16 @@ Rules:
                         `secrets` context (any letter case, `secrets.X`, `secrets['X']`,
                         `toJSON(secrets)`), and no mapping key is `secrets` (a reusable
                         call's `secrets: inherit` or mapping, `on.workflow_call.secrets`).
-                        An expression the script cannot read (an unterminated string or
-                        expression) fails. Not covered: `github.token`, which is the
-                        read-only workflow token, not a repository secret.
-  persist-credentials   every step that uses `actions/checkout` (owner and repo in any
-                        letter case) has `with: persist-credentials: false` (the YAML
+                        It reads the COMPOSED nodes (every key and value before the
+                        document is built), so two keys YAML 1.1 reads as one (`yes` and
+                        `on`, `no` and `off`) and a `<<` merge cannot drop an entry
+                        (#1285). An expression the script cannot read (an unterminated
+                        string or expression) fails. Not covered: `github.token`, which is
+                        the read-only workflow token, not a repository secret.
+  persist-credentials   every step that uses `actions/checkout` (owner and repo are the
+                        first two path segments of `uses:`, split on `/` and `\\`, empty
+                        segments dropped, in any letter case: `actions/checkout/.@<sha>`
+                        counts, #1285) has `with: persist-credentials: false` (the YAML
                         boolean, or the text `false`), read with the YAML 1.2-sure loader:
                         a YAML 1.1-only spelling (`no`, `off`), an expression, a missing
                         `with:` or key, a `with:` that is not a mapping, a step mapping
@@ -96,6 +102,10 @@ Rules:
                         Not covered: a matrix whose values come from an expression (its
                         `matrix.*` values are then not literals), and inputs interpolated
                         by actions (`actions/github-script`'s `script:`, say).
+  Both step rules fail closed (#1285) on anything they could not read: a local `uses: ./...`
+  that names no action (for a job, no workflow) this script read, and anywhere in a workflow
+  or action an explicit tag, a duplicate or `<<` merge key, or a plain scalar YAML 1.1 and
+  1.2 read differently (`yes`, `off`, `1.0`), other than a workflow's top-level `on` key.
 
 Exit 0 with `CI HYGIENE OK: ...` when there is no violation, 1 with
 `CI HYGIENE FAILED: <n> violations` otherwise, and 2 when there is nothing to check
@@ -256,6 +266,9 @@ class Result:
     actions: int = 0
     jobs: int = 0
     uses: int = 0
+    # (#1285 F1) Each local `uses: ./...` as (ref, where, job_level), resolved once every
+    # file is read: it must name an action (or, for a job, a workflow) the checker read.
+    local_uses: list[tuple[str, str, bool]] = field(default_factory=list)
 
     def add(self, rule: str, where: str, msg: str) -> None:
         self.violations.append(f"VIOLATION {rule} {where}: {msg}")
@@ -676,12 +689,13 @@ def check_required_unique(required: list[str], runs: list[CheckRun], res: Result
         )
 
 
-def check_uses(ref: object, where: str, res: Result) -> None:
+def check_uses(ref: object, where: str, res: Result, job_level: bool = False) -> None:
     res.uses += 1
     if not isinstance(ref, str):
         res.add("unpinned-action", where, f"`uses: {ref}` is not a string")
         return
     if ref.startswith("./"):
+        res.local_uses.append((ref, where, job_level))
         return
     if ref.startswith("docker://"):
         if not DOCKER_PIN.match(ref):
@@ -712,8 +726,20 @@ def check_steps(steps: object, where: str, res: Result) -> None:
 SAFE_RUN_CONTEXTS = {"runner", "matrix"}
 EXPR_LITERALS = {"true", "false", "null", "nan", "infinity"}
 EXPR_IDENT = re.compile(r"[A-Za-z_][A-Za-z0-9_-]*")
-CHECKOUT = re.compile(r"^actions/checkout@", re.IGNORECASE)
 MISSING = object()
+# Plain or explicit `on:` is the one top-level key both readings may disagree on: PyYAML reads
+# it as True, GitHub as the text `on`, and the checker reads it as GitHub does (`triggers`).
+TOP_LEVEL_ON = "on"
+
+
+def is_checkout(uses: str) -> bool:
+    """(#1285 F3) A `uses:` names `actions/checkout` when its first two path segments (the
+    text before `@`, split on `/` and `\\`, empty segments dropped) are `actions` and
+    `checkout` in any letter case: `actions/checkout/.@<sha>`, `actions\\checkout@<sha>` and
+    `actions//checkout@<sha>` all are."""
+    path = uses.strip().split("@", 1)[0]
+    segments = [s.strip() for s in re.split(r"[/\\]", path) if s.strip()]
+    return [s.lower() for s in segments[:2]] == ["actions", "checkout"]
 
 
 def expression_bodies(text: str) -> list[str | None]:
@@ -778,28 +804,51 @@ def context_roots(body: str) -> set[str] | None:
     return roots
 
 
-def walk_nodes(node: object, where: str):
-    """Every key and scalar in a parsed document, as (where, value, is_key)."""
-    if isinstance(node, dict):
-        for k, v in node.items():
-            yield where, k, True
-            yield from walk_nodes(v, f"{where}.{k}" if where else str(k))
-    elif isinstance(node, list):
-        for i, v in enumerate(node):
-            yield from walk_nodes(v, f"{where}[{i}]")
-    else:
-        yield where, node, False
+def composed_scalars(node: yaml.Node | None, where: str, seen: set[int]):
+    """(#1285 F2/F5) Every scalar of a COMPOSED document, keys included, as (where, text,
+    is_key). Composition comes before construction, so nothing is lost to it: two keys YAML
+    1.1 reads as one (`yes` and `on`, `no` and `off`), a duplicate key, and a `<<` merge that
+    drops an entry whose key already exists are all still here. A scalar's text is its value
+    after escapes are decoded; a tag does not change it. An alias is the anchored node
+    itself: a collection is walked once (an anchor may hold its own alias), a scalar every
+    time it appears, so an aliased `secrets` key is still a key."""
+    if isinstance(node, yaml.ScalarNode):
+        yield where, node.value, False
+        return
+    if node is None or id(node) in seen:
+        return
+    seen.add(id(node))
+    if isinstance(node, yaml.MappingNode):
+        for key, value in node.value:
+            if isinstance(key, yaml.ScalarNode):
+                yield where, key.value, True
+                sub = f"{where}.{key.value}" if where else key.value
+            else:  # a complex key (`? [a, b]`): its scalars are read as values
+                sub = f"{where}.<key>"
+                yield from composed_scalars(key, sub, seen)
+            yield from composed_scalars(value, sub, seen)
+    elif isinstance(node, yaml.SequenceNode):
+        for i, item in enumerate(node.value):
+            yield from composed_scalars(item, f"{where}[{i}]", seen)
 
 
-def check_no_secrets(doc: dict, rel: str, res: Result) -> None:
-    for where, value, is_key in walk_nodes(doc, ""):
+def compose(text: str, rel: str) -> yaml.Node | None:
+    try:
+        return yaml.compose(text, Loader=yaml.SafeLoader)
+    except yaml.YAMLError as exc:
+        raise ValueError(f"{rel}: does not parse: {exc}") from exc
+
+
+def check_no_secrets(text: str, rel: str, res: Result) -> None:
+    """no-secrets over the composed nodes of `text` (never the constructed document, which
+    a key collision or a merge key can drop an entry from)."""
+    for where, value, is_key in composed_scalars(compose(text, rel), "", set()):
         at = f"{rel} {where}" if where else rel
         if is_key and value == "secrets":
             res.add("no-secrets", at, "a `secrets:` key passes or declares repository secrets")
-        text = value.text if isinstance(value, Unsure) else value
-        if not isinstance(text, str) or "${{" not in text:
+        if "${{" not in value:
             continue
-        for body in expression_bodies(text):
+        for body in expression_bodies(value):
             roots = None if body is None else context_roots(body)
             if roots is None:
                 res.add("no-secrets", at, "an expression the script cannot read (unterminated)")
@@ -809,6 +858,40 @@ def check_no_secrets(doc: dict, rel: str, res: Result) -> None:
 
 def text_of(value: object) -> object:
     return value.text if isinstance(value, Unsure) else value
+
+
+def unsure_entries(node: object, where: str, seen: set[int]):
+    """Every `Unsure` key and value in a YAML 1.2-sure parse, as (where, value, is_key)."""
+    if isinstance(node, Unsure):
+        yield where, node, False
+        return
+    if not isinstance(node, (dict, list)) or id(node) in seen:
+        return
+    seen.add(id(node))
+    items = node.items() if isinstance(node, dict) else ((f"[{i}]", v) for i, v in enumerate(node))
+    for k, v in items:
+        if isinstance(node, dict) and isinstance(k, Unsure):
+            yield where, k, True
+        sub = (f"{where}.{k}" if where else str(k)) if isinstance(node, dict) else f"{where}{k}"
+        yield from unsure_entries(v, sub, seen)
+
+
+def check_sure_reading(sure: object, rel: str, res: Result, workflow: bool) -> None:
+    """(#1285 F2/F4/F5) The step rules read the document by key, so a key or mapping whose
+    reading is not certain could hide a `run:`, `shell:`, `steps:`, `defaults:` or `with:`
+    from them. Every `Unsure` in the 1.2-sure parse fails: a plain scalar YAML 1.1 and 1.2
+    read differently (`yes`, `off`, `1.0`, `010`), any explicit tag (`!!str run:`,
+    `defaults: !!map`, `runs: !!map`), a duplicate key (`yes` and `on` collide in YAML 1.1),
+    and a `<<` merge key. The one exception is a workflow's top-level `on` key."""
+    for where, value, is_key in unsure_entries(sure, "", set()):
+        if workflow and is_key and where == "" and value.text == TOP_LEVEL_ON:
+            continue
+        what = "key" if is_key else "value"
+        at = f"{rel} {where}" if where else rel
+        msg = (f"{what} `{value.text}` is tagged, a duplicate or merge key, or read differently by YAML 1.1 "
+               "and 1.2: the file cannot be read for certain")
+        res.add("persist-credentials", at, msg)
+        res.add("run-interpolation", at, msg)
 
 
 def check_step_security(steps: object, where: str, res: Result) -> None:
@@ -828,7 +911,7 @@ def check_step_security(steps: object, where: str, res: Result) -> None:
         if any(isinstance(k, Unsure) for k in step):
             res.add("persist-credentials", at, "step has a duplicate or unsure key: it cannot be read")
         uses = text_of(step.get("uses"))
-        if isinstance(uses, str) and CHECKOUT.match(uses.strip()):
+        if isinstance(uses, str) and is_checkout(uses):
             with_ = step.get("with")
             if not isinstance(with_, dict):
                 res.add("persist-credentials", at, "`actions/checkout` without a `with:` mapping; set `persist-credentials: false`")
@@ -877,9 +960,10 @@ def sure_load(text: str, rel: str) -> object:
         raise ValueError(f"{rel}: does not parse: {exc}") from exc
 
 
-def check_workflow_security(doc: dict, text: str, rel: str, res: Result) -> None:
-    check_no_secrets(doc, rel, res)
+def check_workflow_security(text: str, rel: str, res: Result) -> None:
+    check_no_secrets(text, rel, res)
     sure = sure_load(text, rel)
+    check_sure_reading(sure, rel, res, workflow=True)
     check_default_shell(sure, rel, res)
     jobs = sure.get("jobs") if isinstance(sure, dict) else None
     if jobs is None:
@@ -931,10 +1015,10 @@ def check_workflow(path: str, rel: str, res: Result, runs: list[CheckRun]) -> No
         check_job_permissions(job, where, res)
         check_runner(job, where, res)
         if "uses" in job:
-            check_uses(job["uses"], where, res)
+            check_uses(job["uses"], where, res, job_level=True)
         check_steps(job.get("steps"), where, res)
     check_pin_comments(text, rel, res)
-    check_workflow_security(doc, text, rel, res)
+    check_workflow_security(text, rel, res)
     runs += workflow_check_runs(text, rel)
 
 
@@ -980,24 +1064,51 @@ def check_action(path: str, rel: str, res: Result) -> None:
         if isinstance(image, str) and image.startswith("docker://"):
             check_uses(image, rel, res)
     check_pin_comments(text, rel, res)
-    check_no_secrets(doc, rel, res)
+    check_no_secrets(text, rel, res)
     sure = sure_load(text, rel)
+    check_sure_reading(sure, rel, res, workflow=False)
     sure_runs = sure.get("runs") if isinstance(sure, dict) else None
     if isinstance(sure_runs, dict):
         check_step_security(sure_runs.get("steps"), rel, res)
 
 
+# Directories `discover` does not walk for actions: git's own data and installed packages.
+# A local `uses:` naming a directory under one fails (`check_local_uses`), never passes.
+SKIPPED_DIRS = {".git", "node_modules"}
+
+
 def discover(root: str) -> tuple[list[str], list[str]]:
+    """Every workflow file, and (#1285 F1) every `action.yml`/`action.yaml` anywhere in the
+    repo outside SKIPPED_DIRS: GitHub runs a local action from any directory (`uses: ./`
+    names the repo root), not only from `.github/actions/`."""
     wf_dir = os.path.join(root, ".github", "workflows")
     workflows = sorted(
         os.path.join(wf_dir, f) for f in (os.listdir(wf_dir) if os.path.isdir(wf_dir) else [])
         if f.lower().endswith((".yml", ".yaml"))  # `extra.YML` too: refuse, never skip
     )
     actions: list[str] = []
-    act_dir = os.path.join(root, ".github", "actions")
-    for dirpath, _dirs, files in os.walk(act_dir):
+    for dirpath, dirs, files in os.walk(root):
+        dirs[:] = sorted(d for d in dirs if d not in SKIPPED_DIRS)
         actions += [os.path.join(dirpath, f) for f in files if f in ("action.yml", "action.yaml")]
     return workflows, sorted(actions)
+
+
+def check_local_uses(root: str, workflows: list[str], actions: list[str], res: Result) -> None:
+    """(#1285 F1) Each local `uses: ./...` must name a directory holding an action the
+    checker read (a job's call: a workflow file it read). One outside the repo, under a
+    skipped directory, or with no action file cannot be checked, so it fails."""
+    real_root = os.path.realpath(root)
+    read_actions = {os.path.realpath(os.path.dirname(p)) for p in actions}
+    read_workflows = {os.path.realpath(p) for p in workflows}
+    for ref, where, job_level in res.local_uses:
+        target = os.path.realpath(os.path.join(root, ref))
+        inside = target == real_root or target.startswith(real_root + os.sep)
+        if inside and target in (read_workflows if job_level else read_actions):
+            continue
+        kind = "a workflow file" if job_level else "a directory holding an action.yml or action.yaml"
+        msg = f"`{ref}` does not name {kind} this check read: its steps cannot be checked"
+        res.add("persist-credentials", where, msg)
+        res.add("run-interpolation", where, msg)
 
 
 def run(root: str) -> tuple[int, Result, str]:
@@ -1012,6 +1123,7 @@ def run(root: str) -> tuple[int, Result, str]:
             check_workflow(path, os.path.relpath(path, root), res, runs)
         for path in actions:
             check_action(path, os.path.relpath(path, root), res)
+        check_local_uses(root, workflows, actions, res)
         check_required_unique(required, runs, res)
     except (ValueError, OSError) as exc:
         return 2, res, str(exc)

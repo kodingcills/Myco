@@ -1,5 +1,6 @@
-"""Every evasion probe the #1280 verifiers built (rounds 1 and 2) against the four workflow
-security rules, run through the PARSER checker, scripts/ci-hygiene-check.py.
+"""Every evasion probe the #1280 verifiers built (rounds 1 to 3) against the four workflow
+security rules, run through the PARSER checker, scripts/ci-hygiene-check.py. The round 3
+probes (#1285, families F1 to F5) and the round 3 real-file plant are at the end.
 
 Run: python3 -I -m unittest discover -s test/ci-hygiene -p 'test_ci_hygiene_*.py'
 
@@ -26,6 +27,7 @@ PyYAML cannot load as one document) exits 2. Families:
   R2-F          a single-pair mapping in a flow sequence
   R2-G          a quoted key, a space, a colon and an adjacent value
   R2-brief      the round 2 brief's ideas that a parser reads as a violation
+  R2-left-out   rounds 1 and 2 forms the round 3 verifier found missing here
 """
 
 from __future__ import annotations
@@ -204,16 +206,42 @@ PROBES: list[tuple[str, str, str, str]] = [
      "run-interpolation"),
     ("block-scalar shell template", "R2-brief",
      wf(job(OK + "        shell: |\n          bash -c '${{ github.head_ref }} {0}'\n")), "run-interpolation"),
+    # --- rounds 1 and 2, the forms the round 3 verifier found missing from this file ---
+    ("BOM at the start of the file", "R2-left-out", "﻿" + wf(job("      - run: echo ${{ github.head_ref }}\n")),
+     "run-interpolation"),
+    ("non-specific tag before run key", "R2-left-out", wf(job("      - ! run: echo ${{ github.head_ref }}\n")),
+     "persist-credentials"),
+    ("one-line flow document after ---", "R2-left-out",
+     "---\n{name: P, on: {pull_request_target: {}}, permissions: {contents: read}, "
+     "jobs: {j: {runs-on: ubuntu-latest, steps: [{run: echo hi}]}}}\n", "pull-request-target"),
+    ("escaped uses key after a comma", "R2-left-out",
+     wf(job(f'      - {{name: a, "u\\x73es": "{CO}"}}\n')), "persist-credentials"),
+    ("plain secrets: inherit", "R2-left-out",
+     wf(f"  call:\n    uses: octo/repo/.github/workflows/reuse.yml@{SHA} # v1.0.0\n    secrets: inherit\n"),
+     "no-secrets"),
+    ("secrets['X']", "R2-left-out", wf(job(OK + "        env:\n          T: ${{ secrets['X'] }}\n")), "no-secrets"),
+    ("toJSON(secrets)", "R2-left-out", wf(job(OK + "        env:\n          T: ${{ toJSON(secrets) }}\n")),
+     "no-secrets"),
+    ("persist-credentials: true", "R2-left-out",
+     wf(job(f"      - uses: {CO} # v4.4.0\n        with:\n          persist-credentials: true\n")),
+     "persist-credentials"),
+    ("step shell template", "R2-left-out",
+     wf(job("      - run: echo hi\n        shell: bash -c \"echo ${{ github.event.pull_request.title }}; {0}\"\n")),
+     "run-interpolation"),
 ]
 
-# Probes PyYAML cannot load as one workflow document: refused with exit 2.
+# Probes PyYAML cannot load as one workflow document: refused with exit 2. (A BOM before a
+# `run` key is not here: a parser reads `﻿run`, a different key, so it is no violation.)
 UNLOADABLE: list[tuple[str, str, str]] = [
     ("a second document holds the trigger", "R2-brief", wf(job(OK)) + "---\non:\n  pull_request_target:\n"),
+    ("tab after run:", "R2-left-out", wf(job("      - run:\techo ${{ github.head_ref }}\n"))),
+    ("tab after the step dash", "R2-left-out", wf(job("      -\trun: echo ${{ github.head_ref }}\n"))),
+    ("run # c, then : value", "R2-left-out", wf(job("      - run # c\n        : echo ${{ github.head_ref }}\n"))),
 ]
 
 FAMILIES = {
     "R1-escape", "R1-explicit", "R1-anchor", "R1-continued", "R1-cr", "R1-plain",
-    "R2-A", "R2-B", "R2-C", "R2-D", "R2-E", "R2-F", "R2-G", "R2-brief",
+    "R2-A", "R2-B", "R2-C", "R2-D", "R2-E", "R2-F", "R2-G", "R2-brief", "R2-left-out",
 }
 
 
@@ -344,6 +372,211 @@ class RealFilePlant(unittest.TestCase):
         self.assertEqual(planted.returncode, 1, planted.stdout + planted.stderr)
         found = rules([ln for ln in planted.stderr.splitlines() if ln.startswith("VIOLATION ")])
         self.assertEqual(found & SECURITY, SECURITY, planted.stderr)
+
+
+# --- round 3 (#1280 comment 7620256727, issue #1285): the 18 probes that passed the parser
+# checker at d8c9bbf6. Each is planted into a copy of this repo's real workflows (which pass
+# on their own), so every violation reported comes from the probe alone.
+
+
+def probe_wf(steps: str, head: str = "", job_head: str = "") -> str:
+    """A workflow with one job `probe`: `head` goes before `jobs:`, `job_head` before `steps:`."""
+    return (
+        "name: Probe\non:\n  pull_request:\npermissions:\n  contents: read\n" + head
+        + "jobs:\n  probe:\n    runs-on: ubuntu-latest\n" + job_head + "    steps:\n" + steps
+    )
+
+
+def composite(steps: str, runs: str = "runs:\n  using: composite\n  steps:\n") -> str:
+    """A composite action whose steps are `steps` verbatim (4-space items)."""
+    return "name: A\ndescription: d\n" + runs + steps
+
+
+PROBE_YML = ".github/workflows/probe.yml"
+EVENT_RUN = "    - run: echo ${{ github.event.pull_request.title }}\n      shell: bash\n"
+SHELL_TPL = "bash -c '${{ github.head_ref }} {0}'"
+
+# (id, family, files planted at their repo paths, the rule it must be refused under)
+ROUND3: list[tuple[str, str, dict[str, str], str]] = [
+    # F1: a local action outside .github/actions/
+    ("F1 action in tools/ with event data in run", "F1",
+     {PROBE_YML: probe_wf("      - uses: ./tools/act\n"), "tools/act/action.yml": composite(EVENT_RUN)},
+     "run-interpolation"),
+    ("F1 action at the repo root (uses: ./)", "F1",
+     {PROBE_YML: probe_wf("      - uses: ./\n"), "action.yml": composite(EVENT_RUN)}, "run-interpolation"),
+    ("F1 action in tools/ holding a checkout with no with", "F1",
+     {PROBE_YML: probe_wf("      - uses: ./tools/act\n"),
+      "tools/act/action.yml": composite(f"    - uses: {CO} # v4.4.0\n")}, "persist-credentials"),
+    ("F1 action in tools/ with event data in a shell template", "F1",
+     {PROBE_YML: probe_wf("      - uses: ./tools/act\n"),
+      "tools/act/action.yaml": composite(f"    - run: echo hi\n      shell: {SHELL_TPL}\n")}, "run-interpolation"),
+    # F2: two keys YAML 1.1 reads as the same boolean
+    ("F2 step env yes then on", "F2",
+     {PROBE_YML: probe_wf('      - run: echo "$yes"\n        env:\n          yes: ${{ secrets.X }}\n          on: x\n')},
+     "no-secrets"),
+    ("F2 step env yes then true", "F2",
+     {PROBE_YML: probe_wf('      - run: echo "$yes"\n        env:\n          yes: ${{ secrets.X }}\n          true: x\n')},
+     "no-secrets"),
+    ("F2 workflow env no then off", "F2",
+     {PROBE_YML: probe_wf(OK, head="env:\n  no: ${{ secrets.X }}\n  off: x\n")}, "no-secrets"),
+    ("F2 job env on then yes with toJSON(secrets)", "F2",
+     {PROBE_YML: probe_wf(OK, job_head="    env:\n      on: ${{ toJSON(secrets) }}\n      yes: x\n")}, "no-secrets"),
+    ("F2 an action's with: yes then on", "F2",
+     {PROBE_YML: probe_wf("      - uses: ./.github/actions/probe\n"),
+      ".github/actions/probe/action.yml": composite(
+          f"    - uses: actions/setup-node@{SHA} # v4.4.0\n      with:\n        yes: ${{{{ secrets.X }}}}\n        on: x\n")},
+     "no-secrets"),
+    # F3: actions/checkout with a path segment
+    ("F3 checkout/.@sha with no with", "F3",
+     {PROBE_YML: probe_wf(f"      - uses: actions/checkout/.@{SHA} # v4.4.0\n")}, "persist-credentials"),
+    ("F3 checkout/\\@sha with no with", "F3",
+     {PROBE_YML: probe_wf(f"      - uses: actions/checkout/\\@{SHA} # v4.4.0\n")}, "persist-credentials"),
+    # F4: a tag on a key or mapping where only step keys were checked for it
+    ("F4 workflow defaults: !!str run:", "F4",
+     {PROBE_YML: probe_wf(OK, head=f"defaults:\n  !!str run:\n    shell: {SHELL_TPL}\n")}, "run-interpolation"),
+    ("F4 workflow defaults: run: !!str shell:", "F4",
+     {PROBE_YML: probe_wf(OK, head=f"defaults:\n  run:\n    !!str shell: {SHELL_TPL}\n")}, "run-interpolation"),
+    ("F4 workflow defaults: !!map", "F4",
+     {PROBE_YML: probe_wf(OK, head=f"defaults: !!map\n  run:\n    shell: {SHELL_TPL}\n")}, "run-interpolation"),
+    ("F4 job defaults: run: !!map", "F4",
+     {PROBE_YML: probe_wf(OK, job_head=f"    defaults:\n      run: !!map\n        shell: {SHELL_TPL}\n")},
+     "run-interpolation"),
+    ("F4 action under .github/actions/ with !!str steps:", "F4",
+     {PROBE_YML: probe_wf("      - uses: ./.github/actions/probe\n"),
+      ".github/actions/probe/action.yml": composite(EVENT_RUN, runs="runs:\n  using: composite\n  !!str steps:\n")},
+     "run-interpolation"),
+    ("F4 action under .github/actions/ with runs: !!map", "F4",
+     {PROBE_YML: probe_wf("      - uses: ./.github/actions/probe\n"),
+      ".github/actions/probe/action.yml": composite(EVENT_RUN, runs="runs: !!map\n  using: composite\n  steps:\n")},
+     "run-interpolation"),
+    # F5: a YAML 1.1 merge key where GitHub reads a literal `<<` key
+    ("F5 a merge key under services drops a secret", "F5",
+     {PROBE_YML: probe_wf(OK, job_head="    services:\n      db:\n        image: postgres\n      <<:\n        db:\n"
+                                      "          image: postgres\n          env:\n            P: ${{ secrets.X }}\n")},
+     "no-secrets"),
+]
+
+
+def plant_real(files: dict[str, str]) -> tuple[int, list[str], str]:
+    """Run the checker over a copy of this repo's real workflows plus `files`."""
+    with tempfile.TemporaryDirectory() as root:
+        h.copy_real_tree(root)
+        for rel, text in files.items():
+            path = os.path.join(root, *rel.split("/"))
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write(text)
+        code, res, err = h.chk.run(root)
+    return code, res.violations, err
+
+
+class Round3ProbesAreRefused(unittest.TestCase):
+    def test_there_are_18_round_3_probes_in_five_families(self):
+        self.assertEqual(len(ROUND3), 18)
+        self.assertEqual(len({p[0] for p in ROUND3}), 18, "probe ids must be unique")
+        self.assertEqual({p[1] for p in ROUND3}, {"F1", "F2", "F3", "F4", "F5"})
+
+    def test_the_real_frame_passes_on_its_own(self):
+        self.assertEqual(plant_real({}), (0, [], ""))
+
+    def test_every_round_3_probe_is_refused_under_its_rule(self):
+        for pid, family, files, rule in ROUND3:
+            with self.subTest(probe=pid, family=family):
+                code, found, err = plant_real(files)
+                self.assertEqual((code, err), (1, ""), found)
+                self.assertIn(rule, rules(found), found)
+                # The frame is clean, so nothing but a security rule may fire.
+                self.assertLessEqual(rules(found), SECURITY, found)
+
+    def test_the_round_3_shapes_without_the_violation_pass(self):
+        # The same files with the violation removed (or spelled as GitHub and PyYAML both
+        # read it) pass, so a refusal above comes from the probe, not from its shape.
+        clean = [
+            {PROBE_YML: probe_wf("      - uses: ./tools/act\n"),
+             "tools/act/action.yml": composite("    - run: echo hi\n      shell: bash\n")},
+            {PROBE_YML: probe_wf("      - uses: ./\n"), "action.yml": composite("    - run: echo hi\n      shell: bash\n")},
+            {PROBE_YML: probe_wf('      - run: echo "$A"\n        env:\n          A: ${{ github.sha }}\n          B: x\n')},
+            {PROBE_YML: probe_wf(f"      - uses: actions/checkout/.@{SHA} # v4.4.0\n"
+                                 "        with:\n          persist-credentials: false\n")},
+            {PROBE_YML: probe_wf(OK, head="defaults:\n  run:\n    shell: bash\n")},
+            {PROBE_YML: probe_wf(OK, job_head="    services:\n      db:\n        image: postgres\n")},
+        ]
+        for files in clean:
+            with self.subTest(files=files):
+                self.assertEqual(plant_real(files), (0, [], ""))
+
+    def test_a_local_action_the_checker_did_not_read_is_refused(self):
+        # F1, the other half: `uses: ./x` must name a directory whose action.yml or
+        # action.yaml the checker read. A missing one, one outside the repo, and one under
+        # a skipped directory (node_modules) all fail closed.
+        for target, extra in (
+            ("./tools/none", {}),
+            ("./../outside", {}),
+            ("./node_modules/act", {"node_modules/act/action.yml": composite(EVENT_RUN)}),
+            ("./.github/workflows/probe.yml", {}),
+        ):
+            with self.subTest(target=target):
+                code, found, err = plant_real({PROBE_YML: probe_wf(f"      - uses: {target}\n"), **extra})
+                self.assertEqual((code, err), (1, ""), found)
+                self.assertTrue({"persist-credentials", "run-interpolation"} <= rules(found), found)
+        # A job-level call of a local reusable workflow the checker read is fine.
+        code, found, err = plant_real({
+            PROBE_YML: "name: Probe\non:\n  pull_request:\npermissions:\n  contents: read\n"
+                       "jobs:\n  call:\n    uses: ./.github/workflows/reuse.yml\n",
+            ".github/workflows/reuse.yml": "name: Reuse\non:\n  workflow_call:\npermissions:\n  contents: read\n"
+                                           "jobs:\n  r:\n    runs-on: ubuntu-latest\n    steps:\n" + OK,
+        })
+        self.assertEqual((code, found, err), (0, [], ""))
+
+
+# The round 3 verifier's real-file plant (issue #1285 "Repro"): a new mutant.yml and a
+# composite action at tools/mutant/action.yml, checked by spawning the checker exactly as
+# the required step runs it.
+MUTANT3_YML = (
+    "name: Mutant\n"
+    "on:\n"
+    "  pull_request:\n"
+    "permissions:\n"
+    "  contents: read\n"
+    "jobs:\n"
+    "  mutant:\n"
+    "    runs-on: ubuntu-latest\n"
+    "    steps:\n"
+    f"      - uses: actions/checkout/.@{SHA} # v4.4.0\n"
+    "      - uses: ./tools/mutant\n"
+    "      - env:\n"
+    "          # ${{ '\n"
+    "          yes: ${{ secrets.MUTANT_TOKEN }}\n"
+    "          on: x\n"
+    "          # ' }}\n"
+    '        run: echo "$yes"\n'
+)
+MUTANT3_ACTION = composite(f"    - uses: {CO} # v4.4.0\n" + EVENT_RUN)
+
+
+class Round3RealFilePlant(unittest.TestCase):
+    def test_the_round_3_plant_fails_the_checker_as_the_required_step_runs_it(self):
+        with tempfile.TemporaryDirectory() as root:
+            h.copy_real_tree(root)
+
+            def spawn() -> subprocess.CompletedProcess[str]:
+                return subprocess.run([sys.executable, "-I", h.SCRIPT, "--root", root], capture_output=True, text=True)
+
+            clean = spawn()
+            self.assertEqual(clean.returncode, 0, clean.stderr)
+            with open(os.path.join(root, ".github", "workflows", "mutant.yml"), "w", encoding="utf-8") as fh:
+                fh.write(MUTANT3_YML)
+            os.makedirs(os.path.join(root, "tools", "mutant"))
+            with open(os.path.join(root, "tools", "mutant", "action.yml"), "w", encoding="utf-8") as fh:
+                fh.write(MUTANT3_ACTION)
+            planted = spawn()
+        self.assertEqual(planted.returncode, 1, planted.stdout + planted.stderr)
+        lines = [ln for ln in planted.stderr.splitlines() if ln.startswith("VIOLATION ")]
+        self.assertEqual(rules(lines), {"no-secrets", "persist-credentials", "run-interpolation"}, planted.stderr)
+        # Both checkouts and the action's run: are each named.
+        self.assertTrue(any("mutant.yml job mutant step 1" in ln and "persist-credentials" in ln for ln in lines), lines)
+        self.assertTrue(any("tools/mutant/action.yml step 1" in ln and "persist-credentials" in ln for ln in lines), lines)
+        self.assertTrue(any("tools/mutant/action.yml step 2" in ln and "run-interpolation" in ln for ln in lines), lines)
 
 
 if __name__ == "__main__":
