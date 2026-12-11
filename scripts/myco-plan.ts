@@ -14,6 +14,14 @@
  * approval and the key read; the tunnel and the Cua channel are closed when the run ends. The
  * VM is never reset. Guest set-up progress goes to stderr; the agent token never does.
  *
+ *   pnpm myco-plan propose --goal <text> --out <file> --model <id> --secrets-file <path>
+ *     --spend-cap-usd <n>
+ *
+ * `propose` (slice 6) asks the live model for a plan and writes its raw reply to `--out` as a
+ * recording; it reaches `planProposeMain` through `planRunProcess` with the same argv, and uses
+ * the default text-only Messages client (`src/baseline/plan-text-model.ts`). It never opens the
+ * guest. Its key comes from `--secrets-file` only, never from the environment.
+ *
  * See docs/planner/plan-run.md. All logic lives in src/planner/cli.ts; `planRunProcess` never
  * rejects, so an unexpected failure exits 9 with fixed text, never with a stack trace.
  */

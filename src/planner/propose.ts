@@ -2,9 +2,10 @@
  * Prompt-to-DAG planner, slice 3 (capability track V, #1224): the model-proposed-plan seam,
  * without a live model call.
  *
- * A `PlanProposer` turns a goal into the raw JSON text a model would reply with. The only
- * implementation shipped in `src/` is `RecordedProposer`, which replays a recorded response
- * from a file (`test/planner/propose.test.ts` pins that). A live proposer is out of scope.
+ * A `PlanProposer` turns a goal into the raw JSON text a model would reply with. The two
+ * implementations shipped in `src/` are `RecordedProposer`, which replays a recorded response
+ * from a file, and slice 6's `LiveProposer` (`live-proposer.ts`), behind `myco plan propose`
+ * only (`test/planner/propose.test.ts` pins both).
  *
  * Trust: a proposer's text is model output and is never trusted. `proposePlan` puts it
  * through slice 1's `parsePlan` and `validatePlan`, which fail closed with typed codes, and
@@ -35,6 +36,10 @@ export const PROPOSAL_REFUSAL_CODES = [
   "RECORDING_INVALID",
   /** The recording was made for another goal; it is never replayed for this one. */
   "RECORDING_GOAL_MISMATCH",
+  /** The live model call failed or gave no usable reply (slice 6, `LiveProposer`). */
+  "PROPOSAL_MODEL_FAILED",
+  /** The live model call could cross the spend cap, so it was not made (slice 6). */
+  "PROPOSAL_SPEND_CAP",
 ] as const;
 
 export type ProposalRefusalCode = (typeof PROPOSAL_REFUSAL_CODES)[number];
