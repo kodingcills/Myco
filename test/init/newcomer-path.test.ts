@@ -15,7 +15,10 @@
  *   2. setup.md `setup` (from the clone): --dry-run must write nothing; init must print the
  *      four documented steps and write exactly .mcp.json and .codex/config.toml; on macOS
  *      step 2 must say it was skipped on darwin;
- *   3. README `readme-quickstart` (from the project): run again, must change no byte;
+ *   3. README `readme-getting-started` (from the clone), verbatim: install, the mock gate
+ *      demo (DEMO: PASS), the Linux Calc demo (skipped on macOS: its README line says Linux),
+ *      the three `myco plan run` example lines (each ALL_VERIFIED), then init on the project
+ *      with --project; init already ran in step 2, so it must change no byte;
  *   4. a SIMULATED task, and the official MCP client, spawned exactly from the written
  *      .mcp.json (environment PATH alone), must get `verified` for `honest` and `refuted`
  *      for the other agent:
@@ -271,10 +274,28 @@ describe("newcomer path: clone, follow the docs, reach a working gate (Linux, ma
         for (const n of [".claude", ".claude.json", ".codex"])
           expect(existsSync(join(home, n))).toBe(false);
 
-        // 3. README quickstart from the project: a second run changes no byte.
+        // 3. README Getting started, from the clone, verbatim: install, the mock gate demo, the
+        //    Linux Calc demo (Linux only, as its README line says), the three plan runs (each
+        //    ALL_VERIFIED), then init on the project. Init already ran in step 2, so this run of
+        //    it is the second: the dry run and the writing run must both change no byte.
         const before = files(project);
-        const quick = docBlock("README.md", "readme-quickstart");
-        const readmeOut = runBlock(quick.label, quick.commands, project).outs;
+        const start = docBlock("README.md", "readme-getting-started");
+        const linuxOnly = (c: string) => c.startsWith("pnpm myco-linux ");
+        const startCommands =
+          platform === "darwin" ? start.commands.filter((c) => !linuxOnly(c)) : start.commands;
+        if (platform === "darwin") {
+          say();
+          say(`(skipped on darwin, Linux only as the README says: pnpm myco-linux --demo)`);
+          expect(start.commands.filter(linuxOnly)).toEqual(["pnpm myco-linux --demo"]);
+        }
+        const readmeOut = runBlock(start.label, startCommands, myco).outs;
+        startCommands.forEach((c, i) => {
+          const out = readmeOut[i] as string;
+          if (c.startsWith("pnpm myco-gate demo ")) expect(out).toContain("DEMO: PASS");
+          if (c.startsWith("pnpm myco plan run "))
+            expect(out, c).toContain("myco plan run: ALL_VERIFIED (exit 0)");
+        });
+        expect(startCommands.filter((c) => c.startsWith("pnpm myco plan run "))).toHaveLength(3);
         expect(files(project)).toEqual(before);
         expect(readmeOut.at(-1)).toContain("unchanged");
 

@@ -233,6 +233,10 @@ LINUX_PATH = (
     "src/setup/",
     "scripts/myco-init.ts",
     "test/init/",
+    # The `newcomer path` job runs the README's Getting started block verbatim, including
+    # the planner example, so an edit to either reruns it (newcomer-path ruling 2026-12-11).
+    "README.md",
+    "examples/planner/",
 )
 M2 = ("src/m2/", "scripts/m2-", "test/m2/")
 

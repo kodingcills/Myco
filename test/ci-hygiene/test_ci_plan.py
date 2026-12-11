@@ -236,6 +236,14 @@ class Decisions(unittest.TestCase):
         self.assertTrue(pr(["test/init/init.test.ts"]).linux_path)
         self.assertTrue(pr(["test/linux/x.test.ts"]).linux_path)
         self.assertFalse(pr(["test/tasks/intent.test.ts"]).linux_path)
+        # The newcomer path job runs the README's Getting started block and its planner
+        # example verbatim: a change to either reruns it, even when the root README alone
+        # narrows the run to docs mode. A nested README does not.
+        self.assertEqual(pr(["README.md"]).mode, "docs")
+        self.assertTrue(pr(["README.md"]).linux_path)
+        self.assertTrue(pr(["examples/planner/plan.json"]).linux_path)
+        self.assertEqual(pr(["docs/gate/README.md"]).mode, "docs")
+        self.assertFalse(pr(["docs/gate/README.md"]).linux_path)
         self.assertFalse(pr(["test/tasks/intent.test.ts"]).m2)
         # Full mode keeps every side job on (the job-level ifs read the mode too).
         self.assertTrue(pr(["scripts/m2-r1-dryrun.ts"]).m2)

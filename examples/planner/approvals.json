@@ -1,0 +1,29 @@
+{
+  "schema": "myco.planner.approvals/1",
+  "steps": {
+    "milk": {
+      "approved": true,
+      "doneCheck": {
+        "family": "todo-items",
+        "stateFile": "milk.json",
+        "spec": { "items": ["milk"] }
+      }
+    },
+    "eggs": {
+      "approved": true,
+      "doneCheck": {
+        "family": "todo-items",
+        "stateFile": "eggs.json",
+        "spec": { "items": ["eggs"] }
+      }
+    },
+    "bread": {
+      "approved": true,
+      "doneCheck": {
+        "family": "todo-items",
+        "stateFile": "bread.json",
+        "spec": { "items": ["bread"] }
+      }
+    }
+  }
+}
