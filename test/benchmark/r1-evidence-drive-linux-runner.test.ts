@@ -392,6 +392,30 @@ except BlockingIOError:
 esac
 `;
 
+/**
+ * Stub `df -Pk`: reports FAKE_DF_FREE_KIB free.
+ *
+ * #1241: while `$STUB_DIR/df-hold` exists, a df called by the watchdog blocks until the test
+ * writes `$STUB_DIR/df-release` (or the scratch dir is gone). Each monitor tick of
+ * `r1-evidence-watchdog.sh` computes the elapsed time, reads df, then checks the wall cap, so
+ * the wall cap cannot fire before the release. The test releases once the container runs and
+ * any fault is in place. The wall cap still has to fire by itself after the release. The
+ * watchdog's df runs in a `$(...)` subshell that keeps the watchdog's argv; the driver's own
+ * startup df (its parent is the driver) is never held, so the driver's startup is not slowed.
+ */
+const STUB_DF = `#!/bin/bash
+if [ -f "$STUB_DIR/df-hold" ]; then
+  case "$(ps -ww -o args= -p "$PPID" 2>/dev/null)" in
+    *r1-evidence-watchdog.sh*)
+      while [ ! -f "$STUB_DIR/df-release" ] && [ -d "$STUB_DIR" ]; do sleep 0.02; done
+      ;;
+  esac
+fi
+echo "Filesystem 1024-blocks Used Available Capacity Mounted"
+free=$FAKE_DF_FREE_KIB
+echo "fake 99999999 1 $free 1% /"
+`;
+
 interface Fixture {
   dir: string;
   bin: string;
@@ -424,6 +448,8 @@ interface FixtureOptions {
   repoDigests?: string;
   resultsOverride?: string;
   startDaemon?: boolean;
+  /** #1241: hold the watchdog's df (and so its wall-cap check) until `releaseWatchdogDf`. */
+  holdWatchdogDf?: boolean;
 }
 
 const made: Fixture[] = [];
@@ -454,10 +480,8 @@ function fixture(opts: FixtureOptions = {}): Fixture {
     mkdirSync(d, { recursive: true });
   const exe = (path: string, body: string) => writeFileSync(path, body, { mode: 0o755 });
   exe(join(bin, "docker"), STUB_DOCKER);
-  exe(
-    join(bin, "df"),
-    '#!/bin/bash\necho "Filesystem 1024-blocks Used Available Capacity Mounted"\nfree=$FAKE_DF_FREE_KIB\necho "fake 99999999 1 $free 1% /"\n',
-  );
+  exe(join(bin, "df"), STUB_DF);
+  if (opts.holdWatchdogDf) writeFileSync(join(stub, "df-hold"), "");
   symlinkSync(join(ROOT, "scripts/vm-lock.sh"), join(myco, "scripts/vm-lock.sh"));
   symlinkSync(join(ROOT, "scripts/r1-runner-bound.mjs"), join(myco, "scripts/r1-runner-bound.mjs"));
   if (opts.procs) writeFileSync(join(myco, "scripts/r1-trial-procs.py"), opts.procs);
@@ -689,6 +713,11 @@ async function waitForLockFree(lock: string, ms = 15_000): Promise<void> {
   }
 }
 
+/** #1241: lets a held watchdog df (`holdWatchdogDf`) return, so its wall-cap check can run. */
+function releaseWatchdogDf(f: Fixture): void {
+  writeFileSync(join(f.stub, "df-release"), "");
+}
+
 function exited(child: ChildProcess): Promise<{ code: number | null; signal: string | null }> {
   return new Promise((res) => child.on("exit", (code, signal) => res({ code, signal })));
 }
@@ -855,6 +884,7 @@ async function runWatchdogWithDockerFault(opts: {
     startDaemon: true,
     driver: opts.driverText,
     procs: opts.procsText,
+    holdWatchdogDf: true,
     env: {
       STUB_CONTAINER_MODE: "ignore",
       MYCO_R1_WATCHDOG_WALL_CAP_S: "2",
@@ -882,7 +912,11 @@ async function runWatchdogWithDockerFault(opts: {
   expect(alive(cpid)).toBe(true);
 
   // Inject the docker fault while the container lives, then wait for watchdog WALL_CAP.
+  // #1241: the watchdog's df is held until here, so the 2 s wall cap cannot fire before the
+  // container has started (a 30 s container-started timeout) or before the fault is in place
+  // (the sweep then kills the container and frees the lock: `expected true to be false`).
   opts.fault(f.stub);
+  releaseWatchdogDf(f);
 
   let violations = 0;
   while (!done) {
@@ -934,18 +968,20 @@ async function waitForUnless(
 }
 
 /**
- * #1241: one wall-cap attempt of the watchdog wrapping the driver, with a container that ignores
- * SIGTERM and a `capS` second wall cap. Returns once the container has started while the
- * watchdog runs (`started`), or once the watchdog has exited first.
+ * #1241: the watchdog wrapping the driver, with a container that ignores SIGTERM and a 2 s wall
+ * cap. The watchdog's df is held, so its wall-cap check waits; the hold is released once the
+ * container has started, and the wall cap then has to fire by itself. Fails if the watchdog
+ * exits before the container starts.
  */
-async function startWatchdogCap(capS: number) {
+async function startWatchdogCap() {
   const f = fixture({
     arm: "self-check",
     hostPlaceholders: true,
     startDaemon: true,
+    holdWatchdogDf: true,
     env: {
       STUB_CONTAINER_MODE: "ignore",
-      MYCO_R1_WATCHDOG_WALL_CAP_S: String(capS),
+      MYCO_R1_WATCHDOG_WALL_CAP_S: "2",
       MYCO_R1_WATCHDOG_KILL_GRACE_S: "40",
       MYCO_R1_WATCHDOG_INTERVAL_S: "1",
       MYCO_R1_DRIVE_KILL_GRACE_S: "1",
@@ -964,9 +1000,13 @@ async function startWatchdogCap(capS: number) {
     return e;
   });
   const isDone = () => done;
-  // The watchdog exits by its cap plus grace; this bound only catches a hang.
-  const started = await waitForUnless(join(f.stub, "container-started"), isDone, 60_000, 25);
-  return { f, exit, isDone, started };
+  // The watchdog cannot breach while its df is held, so the container starts while it runs; the
+  // bound only catches a hang.
+  const started = await waitForUnless(join(f.stub, "container-started"), isDone, 30_000, 25);
+  if (!started) throw new Error("the watchdog exited before the container started");
+  const cpid = Number(readFileSync(join(f.stub, `container-${CONTAINER_NAME}.pid`), "utf8").trim());
+  releaseWatchdogDf(f);
+  return { f, exit, isDone, cpid };
 }
 
 describe("#1193: r1-evidence-drive.sh Linux runner launch and argv", SLOW, () => {
@@ -1200,30 +1240,11 @@ describe("#1193: lock, container sweep, and watchdog guarantees", SLOW, () => {
 
     // #1241: the wall cap counts from the watchdog's own start, so the driver's startup (several
     // python3 and node launches before `docker run`) runs against it, and a 2 s cap is 1 to 2 s
-    // of wall time (bash's SECONDS ticks whole seconds). On a loaded macOS runner the cap can fire
-    // before the container exists; that attempt then has no container to sweep. It is retried
-    // with a longer cap, and must still have breached WALL_CAP and logged its END. The last
-    // attempt must see the container start while the watchdog runs, or the case fails.
-    const capsS = [2, 6, 15] as const;
-    let attempt = await startWatchdogCap(capsS[0]);
-    for (const capS of capsS.slice(1)) {
-      if (attempt.started) break;
-      const missed = await attempt.exit;
-      const missedLog = readFileSync(
-        join(attempt.f.results, "drive-logs", `${RUN_ID}.watchdog.log`),
-        "utf8",
-      );
-      expect(missed.code).toBe(70);
-      expect(missedLog).toContain("WATCHDOG BREACH WALL_CAP");
-      expect(missedLog).toMatch(/WATCHDOG END driver_exit=\S+ reason=WALL_CAP/);
-      attempt = await startWatchdogCap(capS);
-    }
-    if (!attempt.started)
-      throw new Error(`the container never started while the watchdog ran (caps ${capsS} s)`);
-    const { f: cap, exit } = attempt;
-    const cpid = Number(
-      readFileSync(join(cap.stub, `container-${CONTAINER_NAME}.pid`), "utf8").trim(),
-    );
+    // of wall time (bash's SECONDS ticks whole seconds). On a loaded macOS runner the cap could
+    // fire before the container existed, leaving no container to sweep. The watchdog's df is
+    // held until the container runs, so its wall-cap check waits for that ordering instead.
+    const attempt = await startWatchdogCap();
+    const { f: cap, exit, cpid } = attempt;
     let violations = 0;
     while (!attempt.isDone()) {
       if (lockFree(cap.lock) && alive(cpid)) violations++;
