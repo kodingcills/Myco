@@ -4,7 +4,10 @@
  *
  *   pnpm myco-plan run (--plan <file> | --recorded <file> --goal <text>) --evidence-root <dir>
  *     --run <runId> (--agent scripted:<file> | --agent real --agent-kind <kind> --model <id>
- *     --replay <trace>) (--approve-all | --approvals <file>) --trace <file>
+ *     (--replay <trace> | --live --secrets-file <path> --spend-cap-usd <n>))
+ *     (--approve-all | --approvals <file>) --trace <file>
+ *
+ * `--live` exits 3 from here in slice 5a: this entry wires no live desktop (slice 5b).
  *
  * See docs/planner/plan-run.md. All logic lives in src/planner/cli.ts; `planRunProcess` never
  * rejects, so an unexpected failure exits 9 with fixed text, never with a stack trace.
