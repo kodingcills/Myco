@@ -28,7 +28,7 @@ not a supported install.
 | Step | What | On failure |
 |---|---|---|
 | 1. gate launcher | `node_modules/.bin/tsx` and `scripts/myco-gate.ts` exist in this checkout | says to run `pnpm install --frozen-lockfile`; writes nothing; exit 1 |
-| 2. Linux desktop path | `soffice --version` names LibreOffice, and `python3 -c 'import uno'` works (the headless Calc path CI's `linux-path` job runs, [linux-path.md](linux-path.md)). `MYCO_SOFFICE` / `MYCO_PYTHON` override the binaries. Skipped off Linux, or with `--skip-desktop`. | names each missing piece and prints the install line CI uses (`sudo apt-get install -y --no-install-recommends libreoffice-calc python3-uno`); the configs are still written; exit 1 |
+| 2. Linux desktop path | `soffice --version` names LibreOffice, and `python3 -c 'import uno'` works (the headless Calc path CI's `linux-path` job runs, [linux-path.md](linux-path.md)). `MYCO_SOFFICE` / `MYCO_PYTHON` override the binaries. Skipped off Linux, or with `--skip-desktop`. | names each missing piece and prints the two install lines of [linux-path.md §1](linux-path.md#1-prerequisites): `sudo apt-get update`, then the install line CI uses (`sudo apt-get install -y --no-install-recommends libreoffice-calc python3-uno`); the configs are still written; exit 1 |
 | 3. gate health check | starts the gate with the **exact launch line it is about to write**, with `PATH` as its only environment variable, and runs an MCP session: `initialize`, `tools/list` (must be exactly `myco_gate_check`), and one `tools/call` naming a task other than the assignment, which must come back `uncertain` / `ASSIGNMENT_MISMATCH` (the gate is bound to its trial and fails closed). The probe reads no evidence. | prints what failed; **writes nothing**; exit 1 |
 | 4. MCP client configs | merges the `myco-gate` entry into `<project>/.mcp.json` (Claude Code) and `<project>/.codex/config.toml` (Codex) | a file that cannot be merged safely is a conflict; **no file is written while any conflict remains** (not even the other one); exit 1 |
 
@@ -219,9 +219,12 @@ written, every command of the blocks marked `<!-- newcomer-path: ... -->`:
 2. the quickstart block at the top of this page (`--dry-run` must write nothing; the real
    run must print the four steps of the table above and write exactly `.mcp.json` and
    `.codex/config.toml`);
-3. the README's [Quickstart: one command](../../README.md#quickstart-one-command) block,
-   whose commands must all appear in step 2's block; run a second time, it must change no
-   byte (the idempotency promise above);
+3. the README's [Getting started](../../README.md#getting-started) block, verbatim, from the
+   clone: `pnpm install`, the mock gate demo (must print `DEMO: PASS`), the Linux Calc demo
+   (`pnpm myco-linux --demo`), the three `myco plan run` examples (each must print
+   `ALL_VERIFIED (exit 0)`), then this page's two init lines aimed at the project with
+   `--project`. Init already ran in step 2, so this second run must change no byte (the
+   idempotency promise above);
 4. the Linux path block above, then a **simulated** task: scripted agents (`honest`,
    `skips-save`) drive a real headless Calc on the file under the written evidence root,
    and the official MCP client, spawned exactly from the written `.mcp.json`, must get
@@ -234,7 +237,8 @@ nightly, not on pull requests (`.github/workflows/macos-post-merge.yml`, #678):
 1. the [macOS](#macos) block above, from an empty directory (the same clone URL rewrite);
 2. the quickstart block, with the same checks as step 2 above. In addition, step 2 of init's
    output must say it was skipped on darwin;
-3. the README block, as in step 3 above;
+3. the README block, as in step 3 above, except its Linux-only `pnpm myco-linux --demo` line,
+   which the README marks as Linux and the run skips on macOS;
 4. a **simulated** `df-s01` task through the config the quickstart wrote: a scripted agent
    drives the mock desktop (no Calc on macOS) and the harness puts its saved store under the
    written evidence root. The official MCP client, spawned exactly from the written
@@ -252,9 +256,11 @@ and the run fails if clone to the first verified verdict takes longer than
 are never evidence.
 
 `test/init/newcomer-docs.test.ts` runs on every PR and catches drift without a clone:
-every marked block exists and parses as init flags; the README quickstart is a subset of
-this page's; the LibreOffice install line is the same in init, this page, linux-path.md and
-the CI job; the Node and pnpm versions agree between `package.json`, the README,
+every marked block exists and parses as init flags; the README's Getting started block is
+install, the gate demo, the Linux demo, three plan runs with an approval flag, and this
+page's two init lines with `--project`; the LibreOffice install line is the same in init,
+this page, linux-path.md and the CI job, and init prints linux-path.md's two lines
+(`sudo apt-get update` first); the Node and pnpm versions agree between `package.json`, the README,
 linux-path.md and the CI job; this page's step table matches init's step headers; and the
 shipped task file is the Linux demo task.
 
