@@ -265,7 +265,7 @@ Each outcome has its own code.
 | 0 | `ALL_VERIFIED` | Every step has a verified, accepted gate result. |
 | 1 | `STEP_REFUTED` | The gate refuted a step: its saved state does not meet the done-check. Nothing after it ran. |
 | 2 | `STEP_UNCERTAIN` | The gate could not decide a step (missing, unreadable or corrupt state, or an inconsistent result). Never treated as verified. |
-| 3 | `USAGE` | A bad invocation, including no approval given. Nothing is read past the arguments, nothing runs, and no trace is written. Two refusals come later and keep the same promise (nothing registered, sealed or run, no trace): a replay trace that names a step the plan does not have, a live C1 plan with a step that is not a Calc done-check, and a `--live` secrets file that cannot be read or holds no key. A missing, malformed or array-wrapped `--policy-config` exits 3 at the arguments. `--live` from the shell also exits 3 (no guest connection until slice 5b-2). `--help` also exits 3, because 0 means verified and nothing else. |
+| 3 | `USAGE` | A bad invocation, including no approval given. Nothing is read past the arguments, nothing runs, and no trace is written. Some refusals come later and keep the same promise (nothing registered, sealed or run, no trace): a replay trace that names a step the plan does not have, a live C1 plan with a step that is not a Calc done-check, a live C1 plan with a name the Windows guest would not keep as written or a step whose state file is another step's sealed fixture (see "The C1 desktop"), and a `--live` secrets file that cannot be read or holds no key. A missing, malformed or array-wrapped `--policy-config` exits 3 at the arguments. `--live` from the shell also exits 3 (no guest connection until slice 5b-2). `--help` also exits 3, because 0 means verified and nothing else. |
 | 4 | `NO_PROGRESS` | Steps remain, but none can run. A fail-closed guard: it cannot happen for a validated plan. |
 | 5 | `ROUND_LIMIT` | `--max-rounds` rounds ran (one step each) and steps remain. The default is the number of steps. |
 | 6 | `APPROVAL_REJECTED` | The operator rejected a done-check, or the approvals file is for another plan. Nothing registered, nothing ran. |
@@ -588,6 +588,21 @@ myco-agent file reader. Rulings on #1224 (outer loop 2026-12-11 04:20Z and 06:02
   (`sheets/qty.csv` is `C:\myco\plan-runs\<runId>\sheets\qty.csv`). There is no flag for it. The
   run id and each path segment are safe ids, so a guest path never leaves that folder, and the
   model never names a path. (Slice 5b-2 stages the working copy there and opens Calc on it.)
+- **Names the guest keeps as written.** Windows does not always open the file a name says:
+  Win32 strips a segment's trailing dots and spaces (`fixture.csv.` is `fixture.csv`, and
+  `data./fixture.csv` is `data\fixture.csv`), a reserved device name (`CON`, `PRN`, `AUX`,
+  `NUL`, `COM1` to `COM9`, `LPT1` to `LPT9`, with or without an extension) is a device, and
+  letter case does not tell two files apart. So a live plan exits 3 once it is loaded, before
+  approval (no key read, nothing registered, guest never opened, no trace), when the run id,
+  any step's state file or any step's sealed fixture has a segment that Windows would rewrite or
+  read as a device, or when a step's state file is ANOTHER step's sealed fixture as the guest
+  names files (letter case and trailing dots and spaces folded); otherwise that step's Save
+  would overwrite the other step's fixture on the guest before the landing guard refused the
+  read-back. The desktop refuses the same names again when it builds a guest path
+  (`c1GuestPath`), and the policy compares the working copy with the original the way the guest
+  names files (`win32PathKey` in `src/policy/win32-name.ts`), so each layer holds alone. A step
+  whose state file is its OWN sealed fixture is held by `no-overwrite-original` and the landing
+  guard (below).
 - **Every action is policed.** `PlanDesktop.execute` goes only through `policedPlanDesktop`
   (`src/policy/actuators.ts`, actuator `plan-desktop.execute`). Each step gets its own policy
   guard from `startPolicy`, bound to `{ runId, taskId: <step id> }`, built from
@@ -609,8 +624,9 @@ myco-agent file reader. Rulings on #1224 (outer loop 2026-12-11 04:20Z and 06:02
   overwrite (one destructive operation, irreversible `overwrite`) inside the run directory, so
   `write-scope` and `no-overwrite-original` allow it, while `destructive-limit` and
   `irreversible-action` judge it as they judge any overwrite. A Save whose working copy is the
-  sealed fixture itself is a write of the original, which `no-overwrite-original` refuses (and
-  the landing guard refuses that write too). Nothing else is loosened.
+  sealed fixture itself (compared without letter case and without each segment's trailing dots
+  and spaces) is a write of the original, which `no-overwrite-original` refuses (and the
+  landing guard refuses that write too). Nothing else is loosened.
 - **`--policy-config`** is required with `--live`. It is checked once at the arguments, by the
   loader every guard uses: an absolute host path (a relative one is taken from the current
   directory) outside the evidence root, a regular file of at most 64 KiB, exactly the closed
@@ -619,6 +635,29 @@ myco-agent file reader. Rulings on #1224 (outer loop 2026-12-11 04:20Z and 06:02
   array-wrapped config, no rules, an unknown field) or a `flagged-screen` rule (the desktop has
   no screen sensor) exits 3 with no trace. Each step's guard reads the file again; if its digest
   differs from the one checked, the step ends `AGENT_FAILED` before the guest is opened.
+- **What a live Calc config may declare.** Because nothing on the guest reads focus or the
+  control under a point, three rule kinds stop every Calc step, so a config for this path must
+  leave them out:
+
+  | Rule kind | On a live Calc step |
+  |---|---|
+  | `irreversible-action` (deny or require-approval) | holds the first click: `AGENT_FAILED` (exit 8), the guest never acts |
+  | `no-credential-input` (deny or require-approval) | holds every `type_text`, which is how the planner prompt enters values: `AGENT_FAILED` (exit 8) at the typing |
+  | `flagged-screen` | refused at the arguments: exit 3, no trace |
+
+  `no-overwrite-original`, `write-scope`, `destructive-limit` (with `max` of at least the number
+  of Saves a step makes, so at least 1) and `app-allowlist` are compatible: a config of exactly
+  those four runs a correct Calc edit to `ALL_VERIFIED`. The example config in
+  `docs/policy/guardrails.md` declares `no-credential-input` and `flagged-screen`, so it is
+  refused on this path (exit 3); do not copy it for a live Calc run. There is no shipped
+  default: `--policy-config` is required and no config file ships. `test/planner/c1-desktop.test.ts`
+  ("what a live Calc config may declare") pins this table and the guardrails example.
+- **Known limits.** (N5) A live Calc config cannot declare `irreversible-action`, so clicks,
+  menu clicks among them (File, Save As), are not judged. The watch list and the landing guard
+  still protect the host evidence: only the approved state file is read back, and only through
+  the approved write guard. (N4) `no-credential-input` covers `type_text` only: with the rule
+  declared, the same characters entered one `press_key` at a time are allowed. `keyFacts`
+  behaves this way on main too. Both wait on a focus reader (5b-2 or later).
 - **The watch list** is the approved step's state file, from the registry the operator
   approved, never anything in a model reply. After each forwarded action that does not end the
   trial, the desktop reads exactly that file back from the guest, capped at 8 MiB. A read that

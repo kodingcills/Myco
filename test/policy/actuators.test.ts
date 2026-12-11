@@ -1510,6 +1510,43 @@ describe("policedPlanDesktop: a plan step's pixel actions, judged host-side", ()
     },
   );
 
+  // Round 2 (B1): the Windows guest strips a segment's trailing dots and spaces, so each of
+  // these is the sealed fixture on the guest. The wrapper refuses them on its own, whatever the
+  // planner checked first.
+  it.each([
+    ["a trailing dot", (doc: string) => join(doc, "original.xlsx.")],
+    ["a trailing space", (doc: string) => join(doc, "original.xlsx ")],
+    ["trailing dots and spaces", (doc: string) => join(doc, "Original.XLSX. .")],
+    ["a folder segment with a trailing dot", (doc: string) => `${doc}./original.xlsx`],
+  ])(
+    "a Save whose working copy differs from the sealed fixture only by %s is a write of the original: refused, never forwarded",
+    async (_name, workingCopyOf) => {
+      const f = fixture();
+      const g = guardFor(f, oneRule({ kind: "no-overwrite-original", effect: "deny" }));
+      const { desk, calls } = fakePlanDesktop();
+      const p = policedPlanDesktop(desk, g, {
+        ...planOpts(f),
+        workingCopy: workingCopyOf(realpathSync(f.docDir)),
+      });
+      const e = await refusal(p.execute(key("ctrl+s")));
+      expect(e).toBeInstanceOf(PolicyRefusal);
+      expect(calls).toEqual([]);
+      expect(g.log().map((x) => x.code)).toEqual(["POLICY_OVERWRITE_ORIGINAL"]);
+    },
+  );
+
+  it("a working copy whose name only starts like the sealed fixture is the working copy: allowed", async () => {
+    const f = fixture();
+    const g = guardFor(f, oneRule({ kind: "no-overwrite-original", effect: "deny" }));
+    const { desk, calls } = fakePlanDesktop();
+    const p = policedPlanDesktop(desk, g, {
+      ...planOpts(f),
+      workingCopy: join(realpathSync(f.docDir), "original.xlsx.csv"),
+    });
+    expect(await p.execute(key("ctrl+s"))).toBe("delivered");
+    expect(calls).toHaveLength(1);
+  });
+
   it("a working copy outside the document directory is refused by write-scope", async () => {
     const f = fixture();
     const g = guardFor(f, oneRule({ kind: "write-scope", effect: "deny" }));

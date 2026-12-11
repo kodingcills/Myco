@@ -72,6 +72,7 @@ import {
   classifyIrreversible,
   type IrreversibleClassification,
 } from "./irreversible.ts";
+import { win32PathKey } from "./win32-name.ts";
 
 /** The wrapper guarding each actuator entry point. A test pins that this is complete. */
 export const ACTUATOR_WRAPPERS: Readonly<Record<ActuatorId, string>> = {
@@ -869,8 +870,9 @@ const UNREAD: ActionSense = Object.freeze({ target: null, app: null });
  *   operation, irreversible `overwrite`), so `write-scope`, `destructive-limit` and
  *   `irreversible-action` judge it exactly as before. Only its target differs from `keyFacts`:
  *   the working copy, not the original document. When the working copy IS the sealed fixture
- *   (compared without letter case), the Save is reported as a write of the original document,
- *   so `no-overwrite-original` refuses it. Any other chord is classified with nothing read.
+ *   (compared as the guest names files: without letter case, and without each segment's
+ *   trailing dots and spaces, `win32PathKey`), the Save is reported as a write of the original
+ *   document, so `no-overwrite-original` refuses it. Any other chord is classified with nothing read.
  * - `type_text`: the typed-text rule (control characters unrecognised), with nothing read.
  * - `click`: an activation of a control nothing has read, so it is `uncertain`, and a trial that
  *   declares `irreversible-action` holds every click.
@@ -892,7 +894,9 @@ export function planDesktopFacts(
       const effect = chordEffect(keys);
       if (effect === "unknown") throw new UnrecognisedAction();
       if (effect !== "save") return keyFacts(keys, scope, UNREAD);
-      const sealed = workingCopy.toLowerCase() === scope.originalDocument.toLowerCase();
+      // Compared as the Windows guest names files (`win32PathKey`): letter case and each
+      // segment's trailing dots and spaces fold, so `fixture.csv.` is the sealed `fixture.csv`.
+      const sealed = win32PathKey(workingCopy) === win32PathKey(scope.originalDocument);
       return {
         ...NO_FACTS,
         writes: [sealed ? scope.originalDocument : workingCopy],

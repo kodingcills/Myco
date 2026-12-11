@@ -61,6 +61,7 @@ import {
   C1_DONE_CHECK_KINDS,
   type C1GuestConnector,
   c1DesktopFactory,
+  c1PlanRefusal,
   isC1DoneCheckKind,
 } from "./c1-desktop.ts";
 import {
@@ -750,6 +751,13 @@ export async function planRunMain(
       io.err(
         `myco plan run: --live drives the C1 guest, which runs Calc done-checks only (${C1_DONE_CHECK_KINDS.join(", ")}); step "${other.id}" is ${other.doneCheck.family}\n${PLAN_RUN_USAGE}`,
       );
+      return PLAN_RUN_EXIT.USAGE;
+    }
+    // Round 2 (B1, N1): every name the guest opens must name exactly itself on Windows, and no
+    // step may save over another step's sealed fixture there. Refused here, before approval.
+    const names = c1PlanRefusal(inv.runId, plan.steps);
+    if (names !== undefined) {
+      io.err(`myco plan run: --live on the C1 guest: ${names}\n${PLAN_RUN_USAGE}`);
       return PLAN_RUN_EXIT.USAGE;
     }
   }

@@ -13,6 +13,10 @@
  * - **The fixed guest folder.** A step's working copy is its state file under
  *   `C:\myco\plan-runs\<runId>\`, `/` written as `\` (`c1GuestPath`). The run id and every path
  *   segment are safe ids, so a guest path never leaves that folder. The model never names a path.
+ *   Every segment must also name exactly itself on Windows (round 2, B1): a trailing dot or
+ *   space (Win32 strips them, so `fixture.csv.` is `fixture.csv`) or a device name (`NUL`,
+ *   `COM1.csv`) is refused by `c1GuestPath` and, before approval, by `c1PlanRefusal`, which
+ *   also refuses a step whose state file is another step's sealed fixture.
  * - **Policed.** Every `execute` goes through `policedPlanDesktop` (`src/policy/actuators.ts`,
  *   actuator `plan-desktop.execute`), with one policy guard per step from `startPolicy`, bound to
  *   `{ runId, taskId: stepId }`. The unpoliced desktop below is private to this module: the only
@@ -36,8 +40,12 @@
  *
  * Known limits: nothing on the guest reads the control under a point or with focus, so every
  * click is `uncertain` (an `irreversible-action` rule holds it) and every typed text may be a
- * credential (a `no-credential-input` rule holds it). The agent protocol has no ranged read, so
- * the cap is checked on the bytes the reader returns, after the transfer.
+ * credential (a `no-credential-input` rule holds it). So a live Calc config cannot declare
+ * either rule, and menu clicks (File, Save As) go unjudged; the watch list and the landing
+ * guard still protect the host evidence. `no-credential-input` covers `type_text` only: the
+ * same characters entered one `press_key` at a time are not held (as `keyFacts` on main). The
+ * agent protocol has no ranged read, so the cap is checked on the bytes the reader returns,
+ * after the transfer.
  */
 import { lstatSync, mkdirSync, realpathSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -45,10 +53,12 @@ import type { CuaOutcome, DeliveryMode, Screenshot } from "../baseline/c1.ts";
 import { outcomeEndsTrial } from "../baseline/hcu-shell/loop-policy.ts";
 import type { Action } from "../baseline/index.ts";
 import { isSafeId } from "../gate/api.ts";
+import { FAMILIES } from "../gate/families.ts";
 import type { GateTask, TaskRegistry } from "../gate/gate.ts";
 import { NO_APPROVALS, policedPlanDesktop } from "../policy/actuators.ts";
 import type { TrialScope } from "../policy/engine.ts";
 import { type PolicyGuard, type PolicyRecord, startPolicy } from "../policy/guard.ts";
+import { win32PathKey, win32SegmentProblem } from "../policy/win32-name.ts";
 import { isSafeRelative } from "./agents.ts";
 import { type DesktopEffect, type PlanDesktop, RealAgentRefused } from "./real-agent.ts";
 import type { AgentStep } from "./run.ts";
@@ -69,16 +79,81 @@ export const C1_READ_MAX_BYTES = 8 * 1024 * 1024;
 /** The stand-in for the original document when a step has no sealed fixture. Not a safe id. */
 export const C1_NO_ORIGINAL = ".myco-plan-no-original";
 
+/**
+ * Whether `rel` names exactly itself in the guest folder: a safe relative path whose every
+ * segment is a plain Windows file name (`win32SegmentProblem`: no trailing dot or space, no
+ * device name). Win32 would open `fixture.csv.` as `fixture.csv` and `NUL` as a device.
+ */
+export function isC1GuestRelative(rel: unknown): rel is string {
+  return (
+    isSafeRelative(rel) && rel.split("/").every((seg) => win32SegmentProblem(seg) === undefined)
+  );
+}
+
 /** `C:\myco\plan-runs\<runId>\`. */
 export function c1GuestRunDir(runId: string): string {
-  if (!isSafeId(runId)) throw new RealAgentRefused("the run id is not a safe id");
+  if (!isSafeId(runId) || win32SegmentProblem(runId) !== undefined)
+    throw new RealAgentRefused("the run id is not a safe id the guest keeps as written");
   return `${C1_GUEST_RUN_ROOT}${runId}\\`;
 }
 
-/** The guest path of `rel` (a safe relative path under the run), `/` written as `\`. */
+/**
+ * The guest path of `rel` (a safe relative path under the run), `/` written as `\`. A segment
+ * Win32 would rewrite or read as a device is refused (`isC1GuestRelative`), so the path the
+ * guest opens is the path the host judged.
+ */
 export function c1GuestPath(runId: string, rel: string): string {
-  if (!isSafeRelative(rel)) throw new RealAgentRefused("a guest path must be a safe relative path");
+  if (!isC1GuestRelative(rel))
+    throw new RealAgentRefused(
+      "a guest path must be a safe relative path the guest keeps as written",
+    );
   return `${c1GuestRunDir(runId)}${rel.split("/").join("\\")}`;
+}
+
+/** The plan fields `c1PlanRefusal` reads: each step's id and done-check. */
+export interface C1PlanStep {
+  readonly id: string;
+  readonly doneCheck: {
+    readonly family: string;
+    readonly stateFile: string;
+    readonly spec: unknown;
+  };
+}
+
+/**
+ * Why a live plan's file names cannot run on the C1 guest, or undefined. `myco plan run` checks
+ * it before approval (exit 3), so no key is read and the guest never opens:
+ *
+ * - the run id, every step's state file and every step's sealed fixture must each name exactly
+ *   itself on the guest (`isC1GuestRelative`): no trailing dot or space, no device name;
+ * - no step's state file may be another step's sealed fixture, compared as the guest names
+ *   files (`win32PathKey`: letter case and trailing dots and spaces fold). Otherwise that
+ *   step's Save would overwrite the other step's fixture on the guest before the landing guard
+ *   refused the read-back. A step whose state file is its OWN fixture is left to the policy
+ *   (`no-overwrite-original`) and the landing guard, which hold it.
+ *
+ * The message names a step id and never a path.
+ */
+export function c1PlanRefusal(runId: string, steps: readonly C1PlanStep[]): string | undefined {
+  if (!isSafeId(runId) || win32SegmentProblem(runId) !== undefined)
+    return "the run id is not a name the Windows guest keeps as written";
+  const fixtures = new Map<string, string>();
+  for (const step of steps) {
+    const { family, stateFile, spec } = step.doneCheck;
+    if (!isC1GuestRelative(stateFile))
+      return `step "${step.id}": its state file is not a name the Windows guest keeps as written (a trailing dot or space, or a device name)`;
+    const fixture = FAMILIES.get(family)?.sealedFixture?.(spec)?.file;
+    if (fixture === undefined) continue;
+    if (!isC1GuestRelative(fixture))
+      return `step "${step.id}": its sealed fixture is not a name the Windows guest keeps as written (a trailing dot or space, or a device name)`;
+    fixtures.set(win32PathKey(fixture), step.id);
+  }
+  for (const step of steps) {
+    const owner = fixtures.get(win32PathKey(step.doneCheck.stateFile));
+    if (owner !== undefined && owner !== step.id)
+      return `step "${step.id}": its state file is the sealed fixture of step "${owner}" on the Windows guest`;
+  }
+  return undefined;
 }
 
 /** The files a step's desktop reads back after each action: the approved state file. */
