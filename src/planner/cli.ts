@@ -41,15 +41,18 @@
  *
  * Order, each stage stopping the command before the next:
  *  1. Arguments (exit 3). Approval is never implicit: without `--approve-all` or
- *     `--approvals` the command refuses before reading anything. The agent script and the
- *     approvals file are loaded here, so a bad one is refused before any step runs.
+ *     `--approvals` the command refuses before reading anything. The agent script, the
+ *     approvals file, the plan file and the recording are read here, so one that cannot be
+ *     read is usage on every agent path (#1279), and a bad one is refused before any step runs.
  *  2. The plan: slice 1's `parsePlan` and `validatePlan` (exit 7), or the proposer's
  *     refusal (exit 10). No gate is built and the agent is never called. With `--agent real`,
  *     a trace that names a step the plan does not have is then refused (exit 3, no trace).
  *  3. Operator approval: slice 2's `approvePlan` (exit 6 on a rejection). Nothing is
  *     registered and nothing runs.
  *  4. The run: slice 2's `runPlan` against the real gate (`createGate` over
- *     `fileEvidenceReader(<evidence-root>)`, via `planGate`), one exit code per outcome.
+ *     `fileEvidenceReader(<evidence-root>)`, via `planGate`), one exit code per outcome. A
+ *     refused seal (`sealReferences`) stops the run first, before the worker acts (#1266):
+ *     exit 2 with a `seal` refusal in the trace.
  *
  * From stage 2 on, the trace document (`myco.planner.run-trace/1`) is printed to stdout and
  * written to `--trace` (which must not exist yet). It holds no timestamp and no host path, so
@@ -116,7 +119,7 @@ import {
   type StepAgent,
   type StepGate,
 } from "./run.ts";
-import { agentWriteProblem, sealReferences } from "./seal.ts";
+import { agentWriteProblem, sealReferences, sealRefusal } from "./seal.ts";
 
 /** One exit code per outcome; each is distinct. Documented in docs/planner/plan-run.md. */
 export const PLAN_RUN_EXIT = {
@@ -150,6 +153,14 @@ export const PLAN_RUN_FAILED_TEXT = "myco plan run: the command failed; nothing 
  */
 export const LIVE_DESKTOP_UNAVAILABLE =
   "--live: no desktop or guest connection was handed in; no plan, approvals, proposal, policy config or key was read, and nothing ran";
+
+/**
+ * What a run whose seal is refused tells the operator (#1266 N1). It stopped before the worker
+ * acted; the run directory now carries the marker, so the way on is a fresh set-up under a new
+ * `--run`, never this run directory again with `--first-run`. Fixed text: it quotes no path.
+ */
+export const SEAL_REFUSED_TEXT =
+  "the run directory's seal was refused, so nothing can be verified and no step ran; set the run up afresh under a new --run and run that with --first-run. Do not re-run this run directory with --first-run.";
 
 export const PLAN_RUN_USAGE = `usage:
   myco plan run (--plan <file> | --recorded <file> --goal <text>)
@@ -236,7 +247,8 @@ const VALUE_FLAGS = [
 const BOOL_FLAGS = ["--approve-all", "--first-run", "--live"];
 
 type Source =
-  | { readonly kind: "plan-file"; readonly file: string }
+  /** The plan file's text, read at the arguments so a file that cannot be read is usage (#1279). */
+  | { readonly kind: "plan-file"; readonly text: string }
   | {
       readonly kind: "recorded-proposer";
       readonly proposer: RecordedProposer;
@@ -548,7 +560,10 @@ function parseArgs(argv: readonly string[], seam: LiveSeam): Invocation {
         };
 
   let source: Source;
-  if (planFile !== undefined) source = { kind: "plan-file", file: planFile };
+  // Read here, at the arguments, like every other input file: a plan file that cannot be read
+  // is a usage error (exit 3, no trace) on every agent path, never an unhandled failure (#1279).
+  if (planFile !== undefined)
+    source = { kind: "plan-file", text: readText(planFile, "the plan file") };
   else {
     let proposer: RecordedProposer;
     try {
@@ -666,7 +681,7 @@ const OUTCOME_EXIT: Record<RunOutcome["kind"], PlanRunExitName> = {
 
 async function loadPlan(source: Source): Promise<ProposePlanResult> {
   if (source.kind === "recorded-proposer") return proposePlan(source.proposer, source.goal);
-  const parsed = parsePlan(readText(source.file, "the plan file"));
+  const parsed = parsePlan(source.text);
   if (!parsed.ok)
     return { ok: false, stage: "parse", code: parsed.code, at: parsed.at, detail: parsed.detail };
   const valid = validatePlan(parsed.plan);
@@ -890,6 +905,18 @@ export async function planRunMain(
     evidenceRoot: inv.evidenceRoot,
     firstRun: inv.firstRun,
   });
+  // A refused seal verifies nothing, so the run stops here, before the worker acts (#1266 N1).
+  // Its worker would otherwise act on a run directory no later run can trust: it could forge a
+  // reference file and remove the marker, and a later `--first-run` would seal the forgery.
+  const sealRefused = sealRefusal(references);
+  if (sealRefused !== undefined) {
+    io.err(`myco plan run: ${SEAL_REFUSED_TEXT}\n`);
+    return refused("STEP_UNCERTAIN", {
+      stage: "seal",
+      code: sealRefused.code,
+      detail: sealRefused.detail,
+    });
+  }
   const guard = (stepId: string, to: string) => agentWriteProblem(tasks, stepId, to);
   // Every adapter lands its writes through `landWrites` under the same guard; none seals.
   let agent: StepAgent;
