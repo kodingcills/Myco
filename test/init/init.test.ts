@@ -44,6 +44,7 @@ import {
   type InitEnv,
   initCwd,
   LINUX_INSTALL,
+  LINUX_INSTALL_LINES,
   launchLine,
   mainInit,
   mergeJson,
@@ -1086,6 +1087,10 @@ describe("Linux desktop path", () => {
     expect(text).toContain("MISSING  soffice (soffice): NOT FOUND");
     expect(text).toContain("MISSING  python-uno (python3 -c 'import uno'): NOT FOUND");
     expect(text).toContain(LINUX_INSTALL);
+    // The update line comes first, on its own line: without it the install fails on a fresh
+    // Debian box (no package lists yet). Same two lines as linux-path.md §1.
+    expect(LINUX_INSTALL_LINES).toEqual(["sudo apt-get update", LINUX_INSTALL]);
+    expect(text).toContain(`\n    sudo apt-get update\n    ${LINUX_INSTALL}\n`);
     expect(text).toContain("--skip-desktop");
     expect(readFileSync(join(sb.project, ".mcp.json"), "utf8")).toContain("myco-gate");
   });

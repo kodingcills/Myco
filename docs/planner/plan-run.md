@@ -31,6 +31,45 @@ run. Pass it on the first run of a freshly set-up run directory, and never on a 
 The code is `src/planner/cli.ts`. The entry script is `scripts/myco-plan.ts` (also
 `pnpm myco-plan`).
 
+## Try it
+
+Three commands, from the Myco checkout after `pnpm install --frozen-lockfile`. Each one exits 0
+and prints `myco plan run: ALL_VERIFIED (exit 0)`. No VM, no model, no key and no network.
+
+```sh
+pnpm myco plan run --plan examples/planner/plan.json --agent scripted:examples/planner/agent.json --approve-all --evidence-root "$(mktemp -d)" --run example --trace "$(mktemp -d)/trace.json" > /dev/null
+pnpm myco plan run --plan examples/planner/plan.json --agent scripted:examples/planner/agent.json --approvals examples/planner/approvals.json --evidence-root "$(mktemp -d)" --run example --trace "$(mktemp -d)/trace.json" > /dev/null
+pnpm myco plan run --recorded examples/planner/recorded-goal.json --goal "Put milk, eggs and bread on the shopping list, milk first." --agent scripted:examples/planner/agent.json --approve-all --evidence-root "$(mktemp -d)" --run example --trace "$(mktemp -d)/trace.json" > /dev/null
+```
+
+The files are in [`examples/planner/`](../../examples/planner/):
+
+| File | What it is |
+|---|---|
+| `plan.json` | A `myco.planner.plan/1` plan with three steps: `milk`, then `eggs` and `bread`, which both depend on `milk`. Each step's done-check is a `todo-items` check of its own saved file. |
+| `agent.json` | A `myco.planner.agent-script/1` script. For each step, the scripted agent copies a file from `state/` into the run and claims `done`. |
+| `approvals.json` | A `myco.planner.approvals/1` file that approves each of the plan's done-checks by name and content. |
+| `recorded-goal.json` | A `myco.planner.recording/1` recording: a goal, and the raw model reply recorded for it, which is the same plan. |
+
+- The first command approves every done-check with `--approve-all`.
+- The second approves each done-check from `approvals.json`. Change a done-check in the plan,
+  and the same file rejects it (exit 6).
+- The third gets the plan from the recorded reply. `--goal` must be the recorded goal word for
+  word; any other goal is refused (exit 10). The reply still goes through `parsePlan`,
+  `validatePlan` and approval, like a plan file.
+
+In all three, the real gate reads each step's saved file under the evidence root and decides
+the step before any step that depends on it runs. The scripted agent's claim decides nothing.
+Each command uses fresh temporary directories, so you can run them again. The run trace (JSON,
+[below](#the-trace)) goes to stdout and to `--trace`. Drop `> /dev/null` to see it. This is a
+rehearsal against fixture state. No desktop is driven, no model is called, and nothing here is
+evidence.
+
+`test/planner/examples.test.ts` runs this block, checks that each command's trace is
+`ALL_VERIFIED` with every step verified, and checks that the block is the same as the README's
+Getting started lines. CI's `newcomer path (ubuntu-latest)` job runs the README's block on a
+fresh clone.
+
 ## What it does, in order
 
 Each stage stops the command before the next one starts.
@@ -283,8 +322,9 @@ run's saved state and what to claim:
 
 The claim is recorded and decides nothing: the gate reads the state the script left. A step
 the script does not have ends the run as `AGENT_FAILED`. This adapter lets an operator
-rehearse a plan end to end against fixture state. The fixtures under
-`test/planner/fixtures/plan-run/` are a working example.
+rehearse a plan end to end against fixture state. [`examples/planner/`](../../examples/planner/)
+is a working example ([Try it](#try-it)). The test fixtures under
+`test/planner/fixtures/plan-run/` are more examples.
 
 ### The real-agent adapter
 

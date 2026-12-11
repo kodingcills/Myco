@@ -1,0 +1,5 @@
+{
+  "schema": "myco.planner.recording/1",
+  "goal": "Put milk, eggs and bread on the shopping list, milk first.",
+  "response": "{\"schema\":\"myco.planner.plan/1\",\"steps\":[{\"id\":\"milk\",\"instruction\":\"add milk to the shopping list\",\"dependsOn\":[],\"doneCheck\":{\"family\":\"todo-items\",\"stateFile\":\"milk.json\",\"spec\":{\"items\":[\"milk\"]}}},{\"id\":\"eggs\",\"instruction\":\"add eggs to the shopping list\",\"dependsOn\":[\"milk\"],\"doneCheck\":{\"family\":\"todo-items\",\"stateFile\":\"eggs.json\",\"spec\":{\"items\":[\"eggs\"]}}},{\"id\":\"bread\",\"instruction\":\"add bread to the shopping list\",\"dependsOn\":[\"milk\"],\"doneCheck\":{\"family\":\"todo-items\",\"stateFile\":\"bread.json\",\"spec\":{\"items\":[\"bread\"]}}}]}"
+}
