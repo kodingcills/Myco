@@ -13,7 +13,7 @@
  * interpolation, which Cursor resolves in a server's `command`, `args` and `env`. Nothing
  * user-specific is hardcoded.
  *
- * Each builder has a strict validator that enforces only rules quoted from Cursor's docs,
+ * Each builder has a strict validator that enforces rules quoted from Cursor's docs,
  * via Context7 /websites/cursor, retrieved 2026-12-11:
  *   - https://cursor.com/docs/mcp                (stdio fields, example structure, interpolation)
  *   - https://cursor.com/docs/rules              (.cursor/rules, .mdc extension, frontmatter)
@@ -21,6 +21,12 @@
  * On 2026-12-11 the live cursor.com pages answered 308 to another domain, not followed; see
  * integrations/OPEN-REQUIREMENTS.md. An unknown or misspelled field is an error here, so a
  * typo can never ship as a silently ignored setting.
+ *
+ * Two checks are not Cursor rules, and their messages say so:
+ *   - the `myco-gate` entry (MYCO_REQUIREMENT): a config must hold exactly one, equal to the
+ *     builder's; other servers are allowed and checked against the STDIO table;
+ *   - the frontmatter reader accepts only the YAML subset documented at `parseFrontmatter`,
+ *     and refuses any frontmatter it cannot read with certainty instead of guessing.
  */
 
 export const CURSOR_DOCS_RETRIEVED = "2026-12-11";
@@ -49,7 +55,10 @@ export const CURSOR_MCP_CONFIG_FIELDS: readonly string[] = ["mcpServers"];
  */
 export const CURSOR_STDIO_FIELDS: readonly string[] = ["type", "command", "args", "env", "envFile"];
 
-/** mcp, "Config interpolation": "Cursor resolves variables in these fields". */
+/**
+ * mcp, "Config interpolation": "Cursor resolves variables in these fields". The STDIO table's
+ * own `envFile` example is `"${workspaceFolder}/.env"`, so `envFile` is checked as well.
+ */
 export const CURSOR_INTERPOLATED_FIELDS: readonly string[] = [
   "command",
   "args",
@@ -57,6 +66,10 @@ export const CURSOR_INTERPOLATED_FIELDS: readonly string[] = [
   "url",
   "headers",
 ];
+
+/** The source of the `myco-gate` entry checks, which are Myco's requirement, not Cursor's. */
+export const MYCO_REQUIREMENT =
+  "Myco requirement, not a Cursor rule: coordinator ruling 2026-12-11 on PR #1275";
 
 /** mcp, "Config interpolation": the supported variables besides `${env:NAME}`. */
 export const CURSOR_INTERPOLATION_VARIABLES: readonly string[] = [
@@ -137,8 +150,10 @@ export function buildCursorMcpConfig(): CursorMcpConfig {
   };
 }
 
+// The description and the body are the Claude Code skill's
+// (integrations/claude-code/skills/verify-before-done/SKILL.md); a test pins them equal.
 const RULE_DESCRIPTION =
-  "Before reporting any task as done, call the myco-gate MCP server's myco_gate_check tool; only a verified verdict allows done.";
+  "Use before reporting any task as done, finished or complete. You may not report done without a verified verdict from the myco-gate MCP server's myco_gate_check tool.";
 
 const RULE_BODY = `# Verify before done
 
@@ -240,14 +255,60 @@ function checkStdioServer(where: string, server: unknown, problems: Problems): v
   if (server.envFile !== undefined) {
     if (typeof server.envFile !== "string" || server.envFile === "")
       problems.push(`${where}.envFile: must be a non-empty path (${cite(CURSOR_DOCS.mcp)})`);
-    else if (server.envFile.includes("${"))
-      problems.push(
-        `${where}.envFile: Cursor resolves variables only in ${CURSOR_INTERPOLATED_FIELDS.slice(0, -1).join(", ")} and ${CURSOR_INTERPOLATED_FIELDS.at(-1)} (${cite(CURSOR_DOCS.mcp)})`,
-      );
+    // The STDIO table's envFile examples are ".env" and "${workspaceFolder}/.env".
+    else checkInterpolation(`${where}.envFile`, server.envFile, problems);
   }
 }
 
-/** Validates a project `mcp.json` object holding stdio servers only. */
+/** JSON text with object keys sorted, so two values compare equal whatever their key order. */
+function canonical(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map(canonical).join(",")}]`;
+  if (isRecord(value))
+    return `{${Object.keys(value)
+      .sort()
+      .map((key) => `${JSON.stringify(key)}:${canonical(value[key])}`)
+      .join(",")}}`;
+  return JSON.stringify(value) ?? "undefined";
+}
+
+/** A server name that reads as `myco-gate` once case and punctuation are dropped. */
+const looksLikeMycoGate = (name: string) =>
+  name.toLowerCase().replace(/[^a-z0-9]/g, "") === "mycogate";
+
+/**
+ * The `myco-gate` entry (MYCO_REQUIREMENT): exactly one, under that exact name, equal field for
+ * field to the entry `buildCursorMcpConfig()` returns, so it starts the real gate for the task
+ * and run the user set.
+ */
+function checkMycoGate(servers: Record<string, unknown>, problems: Problems): void {
+  for (const name of Object.keys(servers))
+    if (name !== CURSOR_MCP_SERVER_NAME && looksLikeMycoGate(name))
+      problems.push(
+        `mcpServers.${name}: reads as "${CURSOR_MCP_SERVER_NAME}" but is not that exact name; the config must hold exactly one ${CURSOR_MCP_SERVER_NAME} entry (${MYCO_REQUIREMENT})`,
+      );
+  if (!Object.hasOwn(servers, CURSOR_MCP_SERVER_NAME)) {
+    problems.push(
+      `mcp.json.mcpServers: no "${CURSOR_MCP_SERVER_NAME}" server; add the entry buildCursorMcpConfig() returns (${MYCO_REQUIREMENT})`,
+    );
+    return;
+  }
+  const server = servers[CURSOR_MCP_SERVER_NAME];
+  if (!isRecord(server)) return; // checkStdioServer has reported it.
+  const expected = buildCursorMcpConfig().mcpServers[CURSOR_MCP_SERVER_NAME] as unknown as Record<
+    string,
+    unknown
+  >;
+  for (const key of new Set([...Object.keys(expected), ...Object.keys(server)]))
+    if (canonical(server[key]) !== canonical(expected[key]))
+      problems.push(
+        `mcpServers.${CURSOR_MCP_SERVER_NAME}.${key}: must be ${key in expected ? JSON.stringify(expected[key]) : "absent"}, as in the entry buildCursorMcpConfig() returns (${MYCO_REQUIREMENT})`,
+      );
+}
+
+/**
+ * Validates a project `mcp.json` object. Every server is checked against the STDIO table, and
+ * the config must hold the one `myco-gate` entry; other servers are allowed beside it.
+ */
 export function validateCursorMcpConfig(config: unknown): Problems {
   if (!isRecord(config))
     return [`mcp.json: must be an object with "mcpServers" (${cite(CURSOR_DOCS.mcp)})`];
@@ -266,67 +327,243 @@ export function validateCursorMcpConfig(config: unknown): Problems {
     problems.push(`mcp.json.mcpServers: must be an object of servers (${cite(CURSOR_DOCS.mcp)})`);
     return problems;
   }
-  if (Object.keys(servers).length === 0)
-    problems.push(`mcp.json.mcpServers: names no server (${cite(CURSOR_DOCS.mcp)})`);
   for (const [name, server] of Object.entries(servers))
     checkStdioServer(`mcpServers.${name}`, server, problems);
+  checkMycoGate(servers, problems);
   return problems;
 }
 
 type Scalar = string | number | boolean | null;
 type FrontmatterValue = Scalar | Scalar[];
 
-function unquote(text: string): string | undefined {
-  const match = text.match(/^"(.*)"$|^'(.*)'$/);
-  return match ? (match[1] ?? match[2] ?? "") : undefined;
-}
+/** The text every frontmatter syntax refusal carries. */
+export const FRONTMATTER_SUBSET =
+  "is outside the YAML subset this reader accepts (see parseFrontmatter in src/integrations/cursor.ts), so the frontmatter is refused rather than guessed";
 
-function scalar(text: string): Scalar {
-  const quoted = unquote(text);
-  if (quoted !== undefined) return quoted;
+class FrontmatterSyntax extends Error {}
+
+/** Plain words that YAML 1.1 and YAML 1.2 readers type differently. */
+const AMBIGUOUS_PLAIN =
+  /^(?:y|Y|yes|Yes|YES|n|N|no|No|NO|on|On|ON|off|Off|OFF|True|TRUE|False|FALSE|Null|NULL|[-+]?\.(?:inf|Inf|INF)|\.(?:nan|NaN|NAN))$/;
+
+/** Characters a plain value may not start with (YAML indicators). */
+const PLAIN_FORBIDDEN_FIRST = "[]{},#&*!|>'\"%@`";
+
+const isBlank = (ch: string | undefined) => ch === " " || ch === "\t";
+
+/** Types a plain scalar: true, false, null, ~ and plain decimals; anything ambiguous is refused. */
+function plainScalar(text: string): Scalar {
   if (text === "true") return true;
   if (text === "false") return false;
-  if (text === "" || text === "null" || text === "~") return null;
-  if (/^-?\d+(\.\d+)?$/.test(text)) return Number(text);
+  if (text === "null" || text === "~") return null;
+  if (AMBIGUOUS_PLAIN.test(text))
+    throw new FrontmatterSyntax(
+      `plain "${text}" has a different type in different YAML versions; quote it, or write true, false or null`,
+    );
+  if (/^[-+]?\.?\d/.test(text)) {
+    if (/^-?\d+(?:\.\d+)?$/.test(text)) return Number(text);
+    throw new FrontmatterSyntax(
+      `plain "${text}" starts like a number but is not a plain decimal; quote it`,
+    );
+  }
   return text;
 }
 
-function value(text: string): FrontmatterValue {
-  const flow = text.match(/^\[(.*)\]$/);
-  if (!flow) return scalar(text);
-  const inner = (flow[1] ?? "").trim();
-  return inner === "" ? [] : inner.split(",").map((item) => scalar(item.trim()));
+function checkPlainStart(text: string): void {
+  const first = text[0] ?? "";
+  if (PLAIN_FORBIDDEN_FIRST.includes(first))
+    throw new FrontmatterSyntax(`a plain value may not start with "${first}"; quote the value`);
+  if ("-?:".includes(first) && (text.length === 1 || isBlank(text[1])))
+    throw new FrontmatterSyntax(`a plain value may not start with "${first} "; quote the value`);
 }
 
-/** A strict reader for the flat `key: value` frontmatter the docs show. */
+/** A quoted scalar starting at `text[0]`; returns its value and the text after the closing quote. */
+function quoted(text: string): { value: string; rest: string } {
+  const quote = text[0];
+  let out = "";
+  for (let i = 1; i < text.length; i++) {
+    const ch = text[i] as string;
+    if (quote === "'") {
+      if (ch !== "'") out += ch;
+      else if (text[i + 1] === "'") {
+        out += "'";
+        i++;
+      } else return { value: out, rest: text.slice(i + 1) };
+    } else if (ch === "\\") {
+      const escaped = { '"': '"', "\\": "\\", "/": "/", n: "\n", t: "\t" }[text[i + 1] ?? ""];
+      if (escaped === undefined)
+        throw new FrontmatterSyntax(
+          `unsupported escape "\\${text[i + 1] ?? ""}" in a quoted value`,
+        );
+      out += escaped;
+      i++;
+    } else if (ch === '"') return { value: out, rest: text.slice(i + 1) };
+    else out += ch;
+  }
+  throw new FrontmatterSyntax(`unterminated ${quote} quote`);
+}
+
+/** After a quoted value or a flow list, only blanks and a ` # comment` may follow. */
+function checkTrailing(rest: string, what: string): void {
+  if (!/^(?:[ \t]*|[ \t]+#.*)$/.test(rest))
+    throw new FrontmatterSyntax(`text after the ${what}: "${rest.trim()}"`);
+}
+
+/** A plain value outside a flow list: no ": " inside; a " #" starts a comment. */
+function plainBlock(text: string): Scalar {
+  checkPlainStart(text);
+  let end = text.length;
+  for (let i = 0; i < text.length; i++) {
+    if (text[i] === ":" && (i + 1 === text.length || isBlank(text[i + 1])))
+      throw new FrontmatterSyntax(`": " or a trailing ":" inside a plain value; quote the value`);
+    if (text[i] === "#" && isBlank(text[i - 1])) {
+      end = i;
+      break;
+    }
+  }
+  return plainScalar(text.slice(0, end).trim());
+}
+
+/** A flow list `[a, "b", 'c']` of scalars, closed on the same line, without a trailing comma. */
+function flowList(text: string): Scalar[] {
+  const items: Scalar[] = [];
+  let i = 1;
+  const skip = () => {
+    while (isBlank(text[i])) i++;
+  };
+  skip();
+  if (text[i] === "]") {
+    checkTrailing(text.slice(i + 1), "closing ]");
+    return items;
+  }
+  for (;;) {
+    skip();
+    const ch = text[i];
+    if (ch === undefined) throw new FrontmatterSyntax("a flow list with no closing ]");
+    if (ch === '"' || ch === "'") {
+      const { value, rest } = quoted(text.slice(i));
+      items.push(value);
+      i = text.length - rest.length;
+    } else {
+      let j = i;
+      while (j < text.length && text[j] !== "," && text[j] !== "]") {
+        const c = text[j];
+        if (c === "[" || c === "{" || c === "}")
+          throw new FrontmatterSyntax(`"${c}" inside a flow list; only scalars are supported`);
+        if (c === ":" && (j + 1 === text.length || /[ \t,\]]/.test(text[j + 1] ?? "")))
+          throw new FrontmatterSyntax(`": " inside a flow list item; quote the item`);
+        if (c === "#" && isBlank(text[j - 1]))
+          throw new FrontmatterSyntax("a comment inside a flow list");
+        j++;
+      }
+      const item = text.slice(i, j).trim();
+      if (item === "") throw new FrontmatterSyntax("an empty flow list item");
+      checkPlainStart(item);
+      items.push(plainScalar(item));
+      i = j;
+    }
+    skip();
+    if (text[i] === "]") {
+      checkTrailing(text.slice(i + 1), "closing ]");
+      return items;
+    }
+    if (text[i] !== ",") throw new FrontmatterSyntax("a flow list with no closing ]");
+    i++;
+    skip();
+    if (text[i] === "]") throw new FrontmatterSyntax("a trailing comma in a flow list");
+  }
+}
+
+/** One value: a quoted scalar, a flow list, or a plain scalar. Empty is null. */
+function frontmatterValue(text: string, allowList: boolean): FrontmatterValue {
+  if (text === "" || text.startsWith("#")) return null;
+  if (text[0] === '"' || text[0] === "'") {
+    const { value, rest } = quoted(text);
+    checkTrailing(rest, "closing quote");
+    return value;
+  }
+  if (text[0] === "[") {
+    if (!allowList) throw new FrontmatterSyntax("a list inside a list; only scalars are supported");
+    return flowList(text);
+  }
+  return plainBlock(text);
+}
+
+const KEY_LINE = /^([A-Za-z_][A-Za-z0-9_-]*):(?:[ \t]+(.*))?$/;
+const ITEM_LINE = /^( *)-(?:[ \t]+(.*))?$/;
+const SKIPPED_LINE = /^[ \t]*(?:#.*)?$/;
+
+/**
+ * A strict reader for a documented subset of YAML, enough for the frontmatter the docs show.
+ * It accepts, and nothing else:
+ *   - blank lines, and comment lines starting with `#`;
+ *   - `key: value` at column 0, the key matching [A-Za-z_][A-Za-z0-9_-]*, unique, with one or
+ *     more blanks after the colon, or `key:` alone;
+ *   - a value that is: a double-quoted string (escapes \" \\ \/ \n \t only); a single-quoted
+ *     string ('' for a quote); a flow list `[…]` of such scalars on one line, with no trailing
+ *     comma; or a plain scalar that does not start with an indicator ([ ] { } , # & * ! | > ' " % @ `,
+ *     or "- ", "? ", ": "), holds no ": " and does not end in ":";
+ *   - after `key:` alone, a block list of `- scalar` lines, all at the same indent of spaces;
+ *   - a trailing ` # comment` after any value.
+ * Plain scalars are typed as YAML 1.2 core does for true, false, null, ~ and plain decimals;
+ * a plain word typed differently across YAML versions (yes, True, NULL, .inf, …) and a plain
+ * value that starts like a number but is not a plain decimal (0x1F, 1e3, 2026-12-11) are
+ * refused, so no reader can see another type than this one does.
+ */
 function parseFrontmatter(
   block: string,
   problems: Problems,
 ): Map<string, FrontmatterValue> | undefined {
   const fields = new Map<string, FrontmatterValue>();
   const lines = block.split("\n");
+  const refuse = (index: number, reason: string) => {
+    problems.push(`rule: frontmatter line ${index + 1} ${FRONTMATTER_SUBSET}: ${reason}`);
+    return undefined;
+  };
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i] ?? "";
-    if (line.trim() === "") continue;
-    const match = line.match(/^([A-Za-z_$][\w$-]*):(?:[ \t]+(.*?))?[ \t]*$/);
-    if (!match) {
-      problems.push(
-        `rule: frontmatter line ${i + 1} is not "key: value" (${cite(CURSOR_DOCS.rules)})`,
+    if (SKIPPED_LINE.test(line)) continue;
+    const match = line.match(KEY_LINE);
+    if (!match)
+      return refuse(
+        i,
+        ITEM_LINE.test(line)
+          ? "a list item that does not follow a `key:` line"
+          : 'not a "key: value" line',
       );
-      return undefined;
-    }
     const key = match[1] as string;
     if (fields.has(key)) {
       problems.push(`rule: frontmatter field "${key}" appears twice (${cite(CURSOR_DOCS.rules)})`);
       return undefined;
     }
-    let parsed: FrontmatterValue = value(match[2] ?? "");
+    const raw = (match[2] ?? "").replace(/[ \t]+$/, "");
+    let parsed: FrontmatterValue;
+    try {
+      parsed = frontmatterValue(raw, true);
+    } catch (error) {
+      if (error instanceof FrontmatterSyntax) return refuse(i, error.message);
+      throw error;
+    }
     if (parsed === null) {
-      // A block list: `key:` followed by indented `- item` lines.
+      // A block list: `key:` followed by `- item` lines at one indent.
       const items: Scalar[] = [];
-      while ((lines[i + 1] ?? "").match(/^\s+-\s+/)) {
-        i++;
-        items.push(scalar((lines[i] ?? "").replace(/^\s+-\s+/, "").trim()));
+      let indent: string | undefined;
+      for (let j = i + 1; j < lines.length; j++) {
+        const next = lines[j] ?? "";
+        if (SKIPPED_LINE.test(next)) continue;
+        const item = next.match(ITEM_LINE);
+        if (!item) break;
+        if (indent !== undefined && item[1] !== indent)
+          return refuse(j, "list items at different indents");
+        indent = item[1];
+        try {
+          const itemValue = frontmatterValue((item[2] ?? "").replace(/[ \t]+$/, ""), false);
+          items.push(itemValue as Scalar);
+        } catch (error) {
+          if (error instanceof FrontmatterSyntax) return refuse(j, error.message);
+          throw error;
+        }
+        i = j;
       }
       if (items.length > 0) parsed = items;
     }
@@ -341,10 +578,13 @@ function parseFrontmatter(
  */
 export function validateCursorRule(text: unknown, fileName: unknown = CURSOR_RULE_FILE): Problems {
   const problems: Problems = [];
+  const baseName = typeof fileName === "string" ? (fileName.split(/[\\/]/).pop() ?? "") : "";
+  // A file named exactly ".mdc" is a dotfile with no extension (Node's extname(".mdc") is ""),
+  // so it does not "use the .mdc extension".
   if (
     typeof fileName !== "string" ||
-    !fileName.endsWith(CURSOR_RULE_EXTENSION) ||
-    fileName.length <= CURSOR_RULE_EXTENSION.length
+    !baseName.endsWith(CURSOR_RULE_EXTENSION) ||
+    baseName.length <= CURSOR_RULE_EXTENSION.length
   )
     problems.push(
       `rule file "${String(fileName)}": must use the ${CURSOR_RULE_EXTENSION} extension; a plain .md file in .cursor/rules is ignored (${cite(CURSOR_DOCS.rules)})`,
@@ -387,11 +627,13 @@ export function validateCursorRule(text: unknown, fileName: unknown = CURSOR_RUL
   if (fields.has("alwaysApply") && typeof fields.get("alwaysApply") !== "boolean")
     problems.push(`rule.alwaysApply: must be a boolean (${cite(CURSOR_DOCS.plugins)})`);
   if (fields.has("globs")) {
+    // plugins reference: `globs` (string or array). An empty array is an array; each element
+    // is a glob, so it must be a string.
     const globs = fields.get("globs");
     if (
       !(
         typeof globs === "string" ||
-        (Array.isArray(globs) && globs.length > 0 && globs.every((g) => typeof g === "string"))
+        (Array.isArray(globs) && globs.every((g) => typeof g === "string"))
       )
     )
       problems.push(
@@ -411,9 +653,10 @@ export interface CursorVariableContext {
 }
 
 /**
- * Replaces each documented `${…}` reference with its value, the way Cursor does at server
- * start. A reference with no value is left as is. Used by the test to resolve the server
- * against this checkout; never by a shipped path.
+ * Replaces each documented `${…}` reference with its value from `context`. A reference with no
+ * value in `context` is left as is; what Cursor itself does with an unset variable is not in
+ * the quoted sources (integrations/OPEN-REQUIREMENTS.md). Used by the test to resolve the
+ * server against this checkout; never by a shipped path.
  */
 export function resolveCursorVariables(text: string, context: CursorVariableContext): string {
   return text.replace(/\$\{([^}]*)\}/g, (whole, name: string) => {

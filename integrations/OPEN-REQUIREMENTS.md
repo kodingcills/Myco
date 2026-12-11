@@ -51,7 +51,7 @@ Nothing here is done in #669.
    https://cursor.com/docs/rules and https://cursor.com/docs/reference/plugins via Context7
    /websites/cursor, retrieved 2026-12-11. On 2026-12-11 the live pages
    https://cursor.com/docs/mcp and https://cursor.com/docs/rules answered HTTP 308 Permanent
-   Redirect to docs.grok.com, which was not followed or verified.
+   Redirect to another domain, which was not followed or verified.
 2. **Environment of a desktop-started Cursor.** The server reads `MYCO_CHECKOUT`,
    `MYCO_EVIDENCE_ROOT`, `MYCO_TASK` and `MYCO_RUN` through `${env:NAME}`. The quoted docs do not
    say which environment a Cursor started from the desktop (not a shell) passes to that
@@ -64,6 +64,10 @@ Nothing here is done in #669.
 5. **Install deeplink** (a one-click install link for the server) is not built; its format is not
    in the quoted sources.
 6. The launcher (1) and per-session task and run binding (2) above apply to Cursor too.
+7. **An unset variable.** The quoted docs do not say what Cursor substitutes for an
+   `${env:NAME}` whose variable is not set. If it substitutes an empty string, the command
+   becomes `/node_modules/.bin/tsx`. The test's resolve helper leaves an unset reference as is;
+   that describes the helper, not Cursor.
 
 R-C's ranked path: (1) Myco's own Claude Code marketplace with a launcher that runs from
 `${CLAUDE_PLUGIN_ROOT}`; (2) npm package, then the MCP Registry; (3) README snippets for

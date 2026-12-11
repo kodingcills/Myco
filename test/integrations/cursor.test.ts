@@ -28,6 +28,8 @@ import {
   CURSOR_RULE_FRONTMATTER_FIELDS,
   CURSOR_STDIO_FIELDS,
   envRef,
+  FRONTMATTER_SUBSET,
+  MYCO_REQUIREMENT,
   resolveCursorVariables,
   validateCursorMcpConfig,
   validateCursorRule,
@@ -39,6 +41,14 @@ const INTEGRATIONS = join(REPO_ROOT, "integrations");
 const CURSOR_DIR = join(INTEGRATIONS, "cursor");
 const RULE_PATH = join(CURSOR_DIR, "rules", CURSOR_RULE_FILE);
 const README = join(CURSOR_DIR, "README.md");
+const SKILL_PATH = join(INTEGRATIONS, "claude-code", "skills", "verify-before-done", "SKILL.md");
+
+/** The text after a file's closing `---` frontmatter line. */
+const afterFrontmatter = (text: string) => {
+  const end = text.indexOf("\n---\n", 4);
+  expect(text.startsWith("---\n") && end > 0, "has a frontmatter block").toBe(true);
+  return text.slice(end + 5);
+};
 
 const clone = <T>(value: T): T => structuredClone(value);
 const joined = (problems: string[]) => problems.join("\n");
@@ -51,6 +61,12 @@ function looseConfig(): { mcpServers: Record<string, Record<string, unknown>> } 
 }
 function looseServer(config = looseConfig()): Record<string, unknown> {
   return config.mcpServers[CURSOR_MCP_SERVER_NAME]!;
+}
+/** The built config plus a second stdio server, `other`, shaped like the docs' example row. */
+function withOther(fields: Record<string, unknown> = {}) {
+  const config = looseConfig();
+  config.mcpServers.other = { type: "stdio", command: "python", args: ["server.py"], ...fields };
+  return config;
 }
 
 function walk(dir: string, out: string[] = []): string[] {
@@ -79,7 +95,7 @@ describe("sources", () => {
   });
 });
 
-describe("mcp.json: the builder output passes, and starts the gate's MCP mode", () => {
+describe("mcp.json: the builder output passes, and is the gate's MCP-mode command", () => {
   const config = buildCursorMcpConfig();
   const server = config.mcpServers[CURSOR_MCP_SERVER_NAME]!;
 
@@ -181,7 +197,13 @@ describe("mcp.json: each listed fault is refused, citing the docs", () => {
   });
 
   it("an interpolation variable not in the documented list", () => {
-    for (const bad of ["${user_config.task}", "${env.NAME}", "${workspaceRoot}", "${env:}"]) {
+    for (const bad of [
+      "${user_config.task}",
+      "${env.NAME}",
+      "${workspaceRoot}",
+      "${env:}",
+      "${}",
+    ]) {
       const config = looseConfig();
       (looseServer(config).args as string[]).push(bad);
       const problems = joined(validateCursorMcpConfig(config));
@@ -202,26 +224,73 @@ describe("mcp.json: each listed fault is refused, citing the docs", () => {
   });
 
   it("every documented variable is accepted", () => {
-    const config = looseConfig();
-    (looseServer(config).args as string[]).push(
-      "${env:HOME_DIR}",
-      "${userHome}",
-      "${workspaceFolder}",
-      "${workspaceFolderBasename}",
-      "${pathSeparator}",
-      "${/}",
-    );
-    looseServer(config).env = { A: "${workspaceFolder}${/}x" };
-    looseServer(config).envFile = ".env.myco";
+    const config = withOther({
+      command: "${userHome}/bin/server",
+      args: [
+        "${env:HOME_DIR}",
+        "${env:api-key}",
+        "${userHome}",
+        "${workspaceFolder}",
+        "${workspaceFolderBasename}",
+        "${pathSeparator}",
+        "${/}",
+      ],
+      env: { A: "${workspaceFolder}${/}x" },
+      envFile: ".env.myco",
+    });
     expect(validateCursorMcpConfig(config)).toEqual([]);
   });
 
-  it("a variable in a field Cursor does not resolve (envFile) is refused", () => {
-    const config = looseConfig();
-    looseServer(config).envFile = "${workspaceFolder}/.env.myco";
-    expect(joined(validateCursorMcpConfig(config))).toMatch(
-      /envFile: Cursor resolves variables only in command, args, env, url and headers/,
+  it("a padded variable such as `${ env:X }` is refused", () => {
+    for (const bad of [
+      "${ env:X }",
+      "${env:X }",
+      "${env: X}",
+      "${ env:X}",
+      "${ workspaceFolder }",
+    ]) {
+      const problems = joined(validateCursorMcpConfig(withOther({ args: [bad] })));
+      expect(problems, bad).toContain(
+        `mcpServers.other.args[0]: "${bad}" is not a documented interpolation variable`,
+      );
+      expect(problems, bad).toContain(mcpCite);
+    }
+  });
+
+  it("variable names are case-sensitive", () => {
+    for (const bad of [
+      "${ENV:X}",
+      "${Env:X}",
+      "${WorkspaceFolder}",
+      "${workspacefolder}",
+      "${USERHOME}",
+      "${PathSeparator}",
+    ]) {
+      expect(joined(validateCursorMcpConfig(withOther({ args: [bad] }))), bad).toContain(
+        `mcpServers.other.args[0]: "${bad}" is not a documented interpolation variable`,
+      );
+    }
+  });
+
+  it('`envFile`: the STDIO table\'s example ".env" is accepted', () => {
+    expect(validateCursorMcpConfig(withOther({ envFile: ".env" }))).toEqual([]);
+  });
+
+  it('`envFile`: the STDIO table\'s example "${workspaceFolder}/.env" is accepted', () => {
+    expect(validateCursorMcpConfig(withOther({ envFile: "${workspaceFolder}/.env" }))).toEqual([]);
+  });
+
+  it("`envFile`: an undocumented or unclosed variable is refused", () => {
+    const problems = joined(
+      validateCursorMcpConfig(withOther({ envFile: "${workspaceRoot}/.env" })),
     );
+    expect(problems).toContain(
+      'mcpServers.other.envFile: "${workspaceRoot}" is not a documented interpolation variable',
+    );
+    expect(problems).toContain(mcpCite);
+    expect(
+      joined(validateCursorMcpConfig(withOther({ envFile: "${workspaceFolder/.env" }))),
+    ).toMatch(/mcpServers\.other\.envFile: unclosed "\$\{"/);
   });
 
   it("fails closed on malformed, empty and array-wrapped input", () => {
@@ -240,6 +309,100 @@ describe("mcp.json: each listed fault is refused, citing the docs", () => {
     const badEnvFile = looseConfig();
     looseServer(badEnvFile).envFile = 1;
     expect(validateCursorMcpConfig(badEnvFile)).not.toEqual([]);
+  });
+});
+
+describe("mcp.json: other servers and the one myco-gate entry (coordinator ruling 2026-12-11)", () => {
+  const mcpCite = `${CURSOR_DOCS.mcp} (${CURSOR_DOCS_VIA})`;
+
+  it("accepts other stdio servers beside myco-gate", () => {
+    const config = withOther({ env: { API_KEY: "${env:API_KEY}" }, envFile: ".env" });
+    config.mcpServers.third = { type: "stdio", command: "docker" };
+    expect(validateCursorMcpConfig(config)).toEqual([]);
+  });
+
+  it("validates every server's fields against the STDIO table", () => {
+    const cases: [Record<string, unknown>, string][] = [
+      [{ cwd: "." }, 'mcpServers.other: unknown field "cwd"'],
+      [{ url: "http://localhost:3000/mcp" }, 'mcpServers.other: unknown field "url"'],
+      [{ type: "sse" }, 'mcpServers.other.type: required, must be "stdio"'],
+      [{ type: undefined }, 'mcpServers.other.type: required, must be "stdio"'],
+      [{ command: "" }, "mcpServers.other.command: required, a non-empty string"],
+      [{ args: "server.py" }, "mcpServers.other.args: must be an array of strings"],
+      [{ env: { A: 1 } }, "mcpServers.other.env: must map names to strings"],
+      [{ envFile: "" }, "mcpServers.other.envFile: must be a non-empty path"],
+    ];
+    for (const [fields, message] of cases) {
+      const config = withOther(fields);
+      const other = config.mcpServers.other!;
+      for (const [key, value] of Object.entries(fields)) if (value === undefined) delete other[key];
+      const problems = joined(validateCursorMcpConfig(config));
+      expect(problems, message).toContain(message);
+      expect(problems, message).toContain(mcpCite);
+    }
+    const notObject = looseConfig();
+    (notObject.mcpServers as Record<string, unknown>).other = "node";
+    expect(joined(validateCursorMcpConfig(notObject))).toContain(
+      "mcpServers.other: must be an object",
+    );
+  });
+
+  it("refuses a config with no myco-gate", () => {
+    const only = withOther();
+    delete only.mcpServers[CURSOR_MCP_SERVER_NAME];
+    for (const config of [only, { mcpServers: {} }]) {
+      const problems = joined(validateCursorMcpConfig(config));
+      expect(problems).toContain('mcp.json.mcpServers: no "myco-gate" server');
+      expect(problems).toContain(MYCO_REQUIREMENT);
+    }
+  });
+
+  it("requires exactly one myco-gate entry: a look-alike name is refused, beside it or instead of it", () => {
+    for (const name of ["Myco-Gate", "myco_gate", "mycogate", "MYCO GATE"]) {
+      const beside = looseConfig();
+      beside.mcpServers[name] = looseServer();
+      const besideProblems = joined(validateCursorMcpConfig(beside));
+      expect(besideProblems, name).toContain(
+        `mcpServers.${name}: reads as "myco-gate" but is not that exact name`,
+      );
+      expect(besideProblems, name).toContain(MYCO_REQUIREMENT);
+
+      const instead = looseConfig();
+      instead.mcpServers[name] = looseServer();
+      delete instead.mcpServers[CURSOR_MCP_SERVER_NAME];
+      const insteadProblems = joined(validateCursorMcpConfig(instead));
+      expect(insteadProblems, name).toContain(`mcpServers.${name}: reads as "myco-gate"`);
+      expect(insteadProblems, name).toContain('no "myco-gate" server');
+    }
+  });
+
+  it("validates the myco-gate entry strictly: every field equals the builder's", () => {
+    const cases: [(server: Record<string, unknown>) => void, string][] = [
+      [(s) => (s.command = "node"), "mcpServers.myco-gate.command: must be"],
+      [(s) => (s.args as string[]).push("--verbose"), "mcpServers.myco-gate.args: must be"],
+      [(s) => (s.args as string[]).reverse(), "mcpServers.myco-gate.args: must be"],
+      [
+        (s) => ((s.args as string[])[6] = "${env:OTHER_TASK}"),
+        "mcpServers.myco-gate.args: must be",
+      ],
+      [
+        (s) => (s.env = { NODE_OPTIONS: "--require x" }),
+        "mcpServers.myco-gate.env: must be absent",
+      ],
+      [(s) => (s.envFile = ".env"), "mcpServers.myco-gate.envFile: must be absent"],
+    ];
+    for (const [plant, message] of cases) {
+      const config = looseConfig();
+      plant(looseServer(config));
+      const problems = joined(validateCursorMcpConfig(config));
+      expect(problems, message).toContain(message);
+      expect(problems, message).toContain(MYCO_REQUIREMENT);
+    }
+    // Key order does not matter.
+    const reordered = looseConfig();
+    const { type, command, args } = looseServer(reordered);
+    reordered.mcpServers[CURSOR_MCP_SERVER_NAME] = { args, command, type };
+    expect(validateCursorMcpConfig(reordered)).toEqual([]);
   });
 });
 
@@ -280,6 +443,34 @@ describe("rule file: the builder output passes, and the committed file is the bu
     const missing = section("## If the gate is not available");
     expect(missing).toContain("the gate is unavailable. Do not report done.");
   });
+
+  it("the rule body equals the Claude Code SKILL.md body", () => {
+    const skillBody = afterFrontmatter(readFileSync(SKILL_PATH, "utf8"));
+    expect(skillBody.startsWith("\n# Verify before done\n")).toBe(true);
+    expect(afterFrontmatter(rule)).toBe(skillBody);
+  });
+
+  it("the rule description equals the Claude Code SKILL.md description", () => {
+    const description = (text: string) =>
+      text.slice(0, text.indexOf("\n---\n", 4)).match(/^description: (.*)$/m)?.[1];
+    const skillDescription = description(readFileSync(SKILL_PATH, "utf8"));
+    expect(skillDescription).toContain("You may not report done without a verified verdict");
+    expect(description(rule)).toBe(skillDescription);
+  });
+
+  it("keeps each instruction the gate relies on, and grants no exception", () => {
+    const flat = afterFrontmatter(rule).replace(/\s+/g, " ").trim();
+    for (const sentence of [
+      "Decide on `accepted` and `reasonCodes`, not on the wording of `reasons`.",
+      "Fix the work, save it, then call the gate again.",
+      "if it is still `uncertain`, stop and tell the user the task is not verified and why. Never report it as done.",
+      "## If the gate is not available If the `myco_gate_check` tool is missing or fails to start, say the task is not verified and that the gate is unavailable. Do not report done.",
+    ])
+      expect(flat, sentence).toContain(sentence);
+    // The last section is the gate-missing one, and nothing follows its last sentence.
+    expect(flat.endsWith("the gate is unavailable. Do not report done.")).toBe(true);
+    expect(flat).not.toMatch(/\bmay report done\b|\bexception\b|\bunless\b|\bwithout a verdict\b/i);
+  });
 });
 
 describe("rule file: each listed fault is refused, citing the docs", () => {
@@ -300,10 +491,16 @@ describe("rule file: each listed fault is refused, citing the docs", () => {
   });
 
   it("`alwaysApply` that is not a boolean", () => {
-    for (const value of ['"true"', "yes", "1", "True", "[true]"]) {
+    for (const value of ['"true"', "'false'", "1", "[true]", "null", "", "truthy"]) {
       const problems = joined(validateCursorRule(withFrontmatter(`alwaysApply: ${value}`)));
       expect(problems, value).toContain("rule.alwaysApply: must be a boolean");
       expect(problems, value).toContain(pluginsCite);
+    }
+    // Words that YAML 1.1 reads as booleans and YAML 1.2 does not are refused as syntax.
+    for (const value of ["yes", "True", "on", "OFF"]) {
+      const problems = joined(validateCursorRule(withFrontmatter(`alwaysApply: ${value}`)));
+      expect(problems, value).toContain(`rule: frontmatter line 1 ${FRONTMATTER_SUBSET}`);
+      expect(problems, value).toContain("has a different type in different YAML versions");
     }
   });
 
@@ -325,6 +522,32 @@ describe("rule file: each listed fault is refused, citing the docs", () => {
     expect(problems).toContain(rulesCite);
   });
 
+  it("a file named exactly `.mdc` is refused", () => {
+    for (const name of [".mdc", "rules/.mdc", ".cursor\\rules\\.mdc"]) {
+      const problems = joined(validateCursorRule(rule, name));
+      expect(problems, name).toContain(`rule file "${name}": must use the .mdc extension`);
+      expect(problems, name).toContain(rulesCite);
+    }
+    expect(validateCursorRule(rule, "rules/x.mdc")).toEqual([]);
+  });
+
+  it("`globs`: any array is accepted, including [], and every element must be a string", () => {
+    expect(validateCursorRule(withFrontmatter("globs: []"))).toEqual([]);
+    expect(validateCursorRule(withFrontmatter("globs: [src/**]"))).toEqual([]);
+    for (const globs of [
+      "globs: [1]",
+      'globs: ["src/**", 2]',
+      "globs: [true]",
+      "globs: [null]",
+      "globs:\n  - src/**\n  - 3",
+      "globs:\n  -",
+    ]) {
+      const problems = joined(validateCursorRule(withFrontmatter(globs)));
+      expect(problems, globs).toContain("rule.globs: must be a string or an array of strings");
+      expect(problems, globs).toContain(pluginsCite);
+    }
+  });
+
   it("documented field types are accepted and wrong ones refused", () => {
     expect(
       validateCursorRule(
@@ -341,11 +564,68 @@ describe("rule file: each listed fault is refused, citing the docs", () => {
     );
   });
 
+  it("frontmatter that is not valid YAML is refused for its syntax, on its line", () => {
+    // The verifier's eight malformed values (round 1), each rejected by a YAML parser, then the
+    // bare text line and other malformed lines. Each sits on line 2, after a valid line 1, so
+    // no other check (empty frontmatter, types) can refuse it in the syntax check's place.
+    const malformed: [string, string][] = [
+      ["description: a: b", '": " or a trailing ":" inside a plain value'],
+      ['description: "unterminated', 'unterminated " quote'],
+      ['description: "a" b', 'text after the closing quote: "b"'],
+      ["globs: [a, b", "a flow list with no closing ]"],
+      ["description: {a", 'a plain value may not start with "{"'],
+      ["description: *alias", 'a plain value may not start with "*"'],
+      ["description: @x", 'a plain value may not start with "@"'],
+      ["description: %x", 'a plain value may not start with "%"'],
+      ["not a key value line", 'not a "key: value" line'],
+      ["alwaysApply:true", 'not a "key: value" line'],
+      ["  description: indented", 'not a "key: value" line'],
+      ["description: 'it's'", "text after the closing quote"],
+      ['description: "bad \\q escape"', 'unsupported escape "\\q"'],
+      ["globs: [a, ]", "a trailing comma in a flow list"],
+      ["globs: [a, [b]]", '"[" inside a flow list'],
+      ["globs: [a] b", "text after the closing ]"],
+      [
+        "description: Verify before done: call the gate",
+        '": " or a trailing ":" inside a plain value',
+      ],
+      ["description: trailing:", '": " or a trailing ":" inside a plain value'],
+      ["description: - item", 'a plain value may not start with "- "'],
+      [
+        "description: 2026-12-11",
+        'plain "2026-12-11" starts like a number but is not a plain decimal',
+      ],
+      ["- item", "a list item that does not follow a `key:` line"],
+    ];
+    for (const [line, reason] of malformed) {
+      const problems = joined(validateCursorRule(withFrontmatter(`alwaysApply: true\n${line}`)));
+      expect(problems, line).toContain(`rule: frontmatter line 2 ${FRONTMATTER_SUBSET}: ${reason}`);
+    }
+    // A block list at two indents.
+    expect(
+      joined(validateCursorRule(withFrontmatter("alwaysApply: true\nglobs:\n  - a\n    - b"))),
+    ).toContain(`rule: frontmatter line 4 ${FRONTMATTER_SUBSET}: list items at different indents`);
+  });
+
+  it("valid YAML inside the subset is read as YAML reads it", () => {
+    for (const lines of [
+      "# a comment\nalwaysApply: true # trailing comment",
+      "description: 'it''s quoted'\nalwaysApply: false",
+      'description: "say \\"done\\" only when verified"\nalwaysApply: true',
+      "description: fix #123 later\nalwaysApply: true",
+      "globs:\n- src/**\n- '*.ts'",
+      "globs: src/**/*.{ts,tsx}",
+      "globs: [\"a,b\", 'c']",
+      "description: ''",
+      "description: use the [x] tool, then stop",
+    ])
+      expect(validateCursorRule(withFrontmatter(lines)), lines).toEqual([]);
+  });
+
   it("fails closed on malformed, empty and array-wrapped input", () => {
     for (const input of [undefined, null, "", 0, [], [rule], { rule }])
       expect(validateCursorRule(input).length, JSON.stringify(input)).toBeGreaterThan(0);
     expect(validateCursorRule(rule, "")).not.toEqual([]);
-    expect(validateCursorRule(withFrontmatter("not a key value line"))).not.toEqual([]);
     expect(validateCursorRule(withFrontmatter("alwaysApply: true\nalwaysApply: true"))).not.toEqual(
       [],
     );
@@ -382,7 +662,7 @@ describe("the resolved gate command starts, with this checkout substituted", () 
     ]);
   });
 
-  it("an unset variable is left as is, so it can never start a different command", () => {
+  it("the test's resolve helper leaves an unset variable as is (what Cursor does is open)", () => {
     expect(resolveCursorVariables(server.command, { env: {} })).toBe(server.command);
   });
 
