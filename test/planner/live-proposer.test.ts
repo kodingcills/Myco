@@ -28,6 +28,7 @@ import { afterAll, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   createPlanTextModel,
   PLAN_TEXT_MAX_CALL_MICROS,
+  PLAN_TEXT_MAX_INPUT,
   PLAN_TEXT_MAX_OUTPUT,
 } from "../../src/baseline/plan-text-model.ts";
 import { SONNET } from "../../src/baseline/planner.ts";
@@ -94,6 +95,14 @@ interface Sent {
   readonly url: string;
   readonly headers: Record<string, string>;
   readonly body: Record<string, unknown>;
+  readonly redirect: RequestInit["redirect"];
+}
+
+interface TransportOptions {
+  /** The count_tokens answer body; default `{ input_tokens: 1500 }`. */
+  readonly counted?: Record<string, unknown>;
+  /** The text of the error a `"throw"` answer raises. */
+  readonly thrown?: string;
 }
 
 type Answer = Response | (() => Response) | "throw";
@@ -111,7 +120,7 @@ function reply(
 }
 
 /** A scripted transport: count_tokens answers 1500, each messages call the next answer. */
-function transport(answers: Answer[]) {
+function transport(answers: Answer[], options: TransportOptions = {}) {
   const sent: Sent[] = [];
   const request = (async (url: string | URL | Request, init?: RequestInit) => {
     const target = String(url);
@@ -119,11 +128,13 @@ function transport(answers: Answer[]) {
       url: target,
       headers: { ...(init?.headers as Record<string, string>) },
       body: JSON.parse(String(init?.body)),
+      redirect: init?.redirect,
     });
-    if (target.endsWith("/count_tokens")) return Response.json({ input_tokens: 1500 });
+    if (target.endsWith("/count_tokens"))
+      return Response.json(options.counted ?? { input_tokens: 1500 });
     const next = answers.shift();
     if (next === undefined) throw new Error("no scripted answer left");
-    if (next === "throw") throw new Error(`socket closed for ${FILE_KEY}`);
+    if (next === "throw") throw new Error(options.thrown ?? `socket closed for ${FILE_KEY}`);
     return typeof next === "function" ? next() : next;
   }) as typeof fetch;
   const messages = () => sent.filter((s) => !s.url.endsWith("/count_tokens"));
@@ -163,8 +174,8 @@ function argv(a: ProposeArgs = {}): string[] {
   ];
 }
 
-async function propose(args: string[], answers: Answer[] = []) {
-  const t = transport(answers);
+async function propose(args: string[], answers: Answer[] = [], options: TransportOptions = {}) {
+  const t = transport(answers, options);
   let out = "";
   let err = "";
   const code = await planRunMain(
@@ -345,6 +356,70 @@ describe("myco plan propose: the key", () => {
     expect(errs[0]).toContain("[redacted");
     expect(errs[1]).toContain("the reply quotes the key; it is dropped");
   });
+
+  it("a transport error quoting the key and the secrets path reports neither", async () => {
+    const secrets = secretsFile();
+    const thrown = `socket closed for ${FILE_KEY} (read from ${secrets})`;
+    const args = argv({ secrets });
+    const r = await propose(args, ["throw"], { thrown });
+    expect(r.code).toBe(PLAN_RUN_EXIT.PROPOSAL_REFUSED);
+    expect(r.doc).toMatchObject({
+      refusal: { stage: "propose", code: "PROPOSAL_MODEL_FAILED" },
+      spend: { spentMicros: PLAN_TEXT_MAX_CALL_MICROS },
+    });
+    expect(r.messages()).toHaveLength(1);
+    for (const text of [r.out, r.err]) {
+      expect(text).not.toContain(FILE_KEY);
+      expect(text).not.toContain(secrets);
+      expect(text).not.toContain("socket closed");
+    }
+    expect(r.err).toContain("myco plan propose: PROPOSAL_MODEL_FAILED: transport failure\n");
+    expect(existsSync(flag(args, "--out"))).toBe(false);
+  });
+
+  it("a provider error type off the allowlist is reported as unknown, never raw", async () => {
+    const secrets = secretsFile();
+    const rawType = `leaked_${FILE_KEY}_error`;
+    for (const status of [400, 429, 500, 529]) {
+      const args = argv({ secrets });
+      const answer = Response.json(
+        { error: { type: rawType, message: `type ${rawType} for key ${FILE_KEY}` } },
+        { status },
+      );
+      const r = await propose(args, [answer]);
+      expect(r.code, String(status)).toBe(PLAN_RUN_EXIT.PROPOSAL_REFUSED);
+      expect(r.doc, String(status)).toMatchObject({
+        refusal: { stage: "propose", code: "PROPOSAL_MODEL_FAILED" },
+        spend: { spentMicros: PLAN_TEXT_MAX_CALL_MICROS },
+      });
+      for (const text of [r.out, r.err]) {
+        expect(text, String(status)).not.toContain(rawType);
+        expect(text, String(status)).not.toContain(FILE_KEY);
+        expect(text, String(status)).not.toContain(secrets);
+      }
+      expect(r.err, String(status)).toContain(
+        `myco plan propose: PROPOSAL_MODEL_FAILED: HTTP ${status} (unknown error type)`,
+      );
+      expect(r.messages()).toHaveLength(1);
+      expect(existsSync(flag(args, "--out"))).toBe(false);
+    }
+  });
+
+  it("every request is made with redirect: error", async () => {
+    const ok = await propose(argv(), [reply(PLAN_TEXT)]);
+    expect(ok.code).toBe(0);
+    const failed = await propose(argv(), [
+      Response.json({ error: { type: "api_error", message: "boom" } }, { status: 500 }),
+    ]);
+    expect(failed.code).toBe(PLAN_RUN_EXIT.PROPOSAL_REFUSED);
+    for (const r of [ok, failed]) {
+      expect(r.sent.map((s) => s.url)).toEqual([
+        "https://api.anthropic.com/v1/messages/count_tokens",
+        "https://api.anthropic.com/v1/messages",
+      ]);
+      for (const sent of r.sent) expect(sent.redirect, sent.url).toBe("error");
+    }
+  });
 });
 
 describe("myco plan propose: spend and model failures", () => {
@@ -367,6 +442,60 @@ describe("myco plan propose: spend and model failures", () => {
     // Exactly one reservation is enough.
     const r = await propose(argv({ cap: "0.03048" }), [reply(PLAN_TEXT)]);
     expect(r.code).toBe(0);
+  });
+
+  it("a count_tokens answer over the input cap makes no messages call", async () => {
+    const over = [PLAN_TEXT_MAX_INPUT - 1_000 + 1, PLAN_TEXT_MAX_INPUT, 1_000_000];
+    for (const input_tokens of over) {
+      const args = argv();
+      const r = await propose(args, [reply(PLAN_TEXT)], { counted: { input_tokens } });
+      expect(r.code, String(input_tokens)).toBe(PLAN_RUN_EXIT.PROPOSAL_REFUSED);
+      expect(r.doc, String(input_tokens)).toMatchObject({
+        exit: { code: 10, name: "PROPOSAL_REFUSED" },
+        refusal: { stage: "propose", code: "PROPOSAL_MODEL_FAILED" },
+        steps: null,
+      });
+      expect(r.err).toContain(
+        "myco plan propose: PROPOSAL_MODEL_FAILED: the prompt's token count is missing or over the cap\n",
+      );
+      expect(r.sent.map((s) => s.url)).toEqual([
+        "https://api.anthropic.com/v1/messages/count_tokens",
+      ]);
+      expect(r.messages()).toHaveLength(0);
+      expect(existsSync(flag(args, "--out"))).toBe(false);
+    }
+    // The cap itself is allowed: the bound is the check, not a refusal of every count.
+    const atCap = await propose(argv(), [reply(PLAN_TEXT)], {
+      counted: { input_tokens: PLAN_TEXT_MAX_INPUT - 1_000 },
+    });
+    expect(atCap.code).toBe(0);
+    expect(atCap.messages()).toHaveLength(1);
+  });
+
+  it("a count_tokens answer of 0, or with no count, makes no messages call", async () => {
+    const counts: Record<string, unknown>[] = [
+      { input_tokens: 0 },
+      {},
+      { input_tokens: null },
+      { input_tokens: "1500" },
+    ];
+    for (const counted of counts) {
+      const label = JSON.stringify(counted);
+      const args = argv();
+      const r = await propose(args, [reply(PLAN_TEXT)], { counted });
+      expect(r.code, label).toBe(PLAN_RUN_EXIT.PROPOSAL_REFUSED);
+      expect(r.doc, label).toMatchObject({
+        exit: { code: 10, name: "PROPOSAL_REFUSED" },
+        refusal: { stage: "propose", code: "PROPOSAL_MODEL_FAILED" },
+        steps: null,
+      });
+      expect(r.err, label).toContain(
+        "myco plan propose: PROPOSAL_MODEL_FAILED: the prompt's token count is missing or over the cap\n",
+      );
+      expect(r.sent, label).toHaveLength(1);
+      expect(r.messages(), label).toHaveLength(0);
+      expect(existsSync(flag(args, "--out"))).toBe(false);
+    }
   });
 
   it("a provider failure is not retried and never falls back", async () => {
