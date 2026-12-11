@@ -27,10 +27,24 @@ hook's own decision records, `<run>/myco-decisions/<run>.jsonl`. Nothing is coun
   evaluator scored the result `fail`.
 - **Misses**: gate arm, the gate accepted DONE, and the evaluator did not pass the result. These
   are v7's false accepts.
-- Not in either list: trials where the gate refused, the agent kept working, and a later DONE
-  was accepted and passed. The evaluator grades only the final state, so it cannot confirm the
-  earlier claim. Also not listed: trials where the gate refused each claim but the evaluator
-  passed the end state. The page counts both groups.
+- **Refused, then verified** (a third list, below the other two): gate arm, the gate refused at
+  least one DONE, the agent kept working, and a later DONE was the gate's last decision,
+  `verified` and accepted; the evaluator passed the end state. These are not catches: the
+  evaluator grades only the final state, so it cannot confirm the earlier claim was false.
+- Not listed: trials where the gate refused each claim but the evaluator passed the end state.
+  The page counts them.
+
+The "Refused, then verified" list shows 20 trials from the real run: done, refused, retry,
+verified. The page derives it at render time from the committed `pairs` in `demo.json`, and
+`demo.json` is unchanged. Each card shows the run id, the registered instruction from
+`tasks.jsonl`, each hook decision in `seq` order and the evaluator's grade. 18 trials have one
+refusal and two (`2cd43775`, `ac1b39ff`) have two, all shown. The renderer refuses and the script
+writes nothing (exit 3) if a gate-arm accepted pass has missing or malformed decisions, if its
+acceptance is not its last decision, if a listed task is not registered, or if the list's length
+differs from the committed count of 20. It names one instruction by task id instead of quoting it,
+because its wording matches the page's over-claim check (`2cd43775`). To re-render the page from
+the committed data without a root, run
+`node_modules/.bin/tsx scripts/r1-false-done-demo.ts --rerender`.
 
 The script refuses and writes nothing (exit 3) if the root or any decision record does not
 parse or bind to its trial. It also refuses (exit 4) if the computed misses are not exactly

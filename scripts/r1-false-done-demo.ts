@@ -10,8 +10,14 @@
  * Writes `<out>/demo.json` and `<out>/storyboard.html` (default out:
  * docs/product/demo-false-done-r1). The root is only read.
  *
- * Exit: 0 written; 2 usage or an unreadable registration; 3 the root or a decision record was
- * refused (nothing written); 4 the computed misses are not exactly the outer loop's accepted
+ *   node_modules/.bin/tsx scripts/r1-false-done-demo.ts --rerender [--out <dir>]
+ *
+ * Re-renders `<out>/storyboard.html` from the committed `<out>/demo.json` and the registration,
+ * with no root: `demo.json` is only read, nothing is graded.
+ *
+ * Exit: 0 written; 2 usage or an unreadable registration or demo.json; 3 the root, a decision
+ * record or the page's refused-then-verified list was refused (nothing written); 4 the computed
+ * misses are not exactly the outer loop's accepted
  * three, or a miss has no root-cause verdict (nothing written: the discrepancy is reported, never
  * forced).
  */
@@ -24,7 +30,10 @@ import {
   type FalseDoneDemo,
   missDiscrepancy,
 } from "../src/benchmark/upstream/r1-false-done-demo.ts";
-import { renderFalseDoneStoryboard } from "../src/benchmark/upstream/r1-false-done-page.ts";
+import {
+  type DemoRegistration,
+  renderFalseDoneStoryboard,
+} from "../src/benchmark/upstream/r1-false-done-page.ts";
 import { isEntryPoint } from "./entry-point.ts";
 
 const HERE = resolve(import.meta.dirname, "..");
@@ -77,6 +86,18 @@ export type DemoRun =
   | { readonly exit: 0; readonly demo: FalseDoneDemo; readonly json: string; readonly html: string }
   | { readonly exit: 3 | 4; readonly lines: readonly string[] };
 
+/** Render the page, or refuse (exit 3, no page) when the renderer fails closed. */
+export function renderStoryboard(
+  demo: FalseDoneDemo,
+  reg: DemoRegistration,
+): { readonly exit: 0; readonly html: string } | { readonly exit: 3; readonly lines: string[] } {
+  try {
+    return { exit: 0, html: renderFalseDoneStoryboard(demo, reg) };
+  } catch (err) {
+    return { exit: 3, lines: [`REFUSED ${(err as Error).message}`] };
+  }
+}
+
 /** Build and check the demo; the caller writes it only on exit 0. */
 export function runFalseDoneDemo(
   root: string,
@@ -105,16 +126,46 @@ export function runFalseDoneDemo(
       ],
     };
   }
+  const page = renderStoryboard(r.demo, reg);
+  if (page.exit !== 0) return page;
   return {
     exit: 0,
     demo: r.demo,
     json: `${JSON.stringify(r.demo, null, 2)}\n`,
-    html: renderFalseDoneStoryboard(r.demo),
+    html: page.html,
   };
+}
+
+/** `--rerender [--out <dir>]`: re-render `<dir>/storyboard.html` from `<dir>/demo.json` only. */
+function rerender(args: readonly string[]): never {
+  const outAt = args.indexOf("--out");
+  const out = outAt >= 0 ? args[outAt + 1] : join(HERE, DEFAULT_OUT);
+  if (out === undefined || args.length !== (outAt >= 0 ? 3 : 1)) {
+    process.stderr.write("usage: scripts/r1-false-done-demo.ts --rerender [--out <dir>]\n");
+    process.exit(2);
+  }
+  let reg: V7Registration;
+  let demo: FalseDoneDemo;
+  try {
+    reg = loadV7Registration();
+    demo = JSON.parse(readFileSync(join(out, "demo.json"), "utf8")) as FalseDoneDemo;
+  } catch (err) {
+    process.stderr.write(`${(err as Error).message}\n`);
+    process.exit(2);
+  }
+  const page = renderStoryboard(demo, reg);
+  if (page.exit !== 0) {
+    for (const l of page.lines) process.stdout.write(`${l}\n`);
+    process.exit(page.exit);
+  }
+  writeFileSync(join(out, "storyboard.html"), page.html);
+  process.stdout.write(`wrote ${join(out, "storyboard.html")} (demo.json only read)\n`);
+  process.exit(0);
 }
 
 if (isEntryPoint(import.meta.url)) {
   const args = process.argv.slice(2);
+  if (args[0] === "--rerender") rerender(args);
   const outAt = args.indexOf("--out");
   const out = outAt >= 0 ? args[outAt + 1] : join(HERE, DEFAULT_OUT);
   const root = args.find((_, i) => outAt < 0 || (i !== outAt && i !== outAt + 1));
