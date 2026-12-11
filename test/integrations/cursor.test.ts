@@ -759,6 +759,8 @@ describe("rule file: each listed fault is refused, citing the docs", () => {
       ['description: "unterminated', 'unterminated " quote'],
       ['description: "a" b', 'text after the closing quote: "b"'],
       ["globs: [a, b", "a flow list with no closing ]"],
+      ["globs: [a,", "a flow list with no closing ]"],
+      ["globs: [", "a flow list with no closing ]"],
       ["description: {a", 'a plain value may not start with "{"'],
       ["description: *alias", 'a plain value may not start with "*"'],
       ["description: @x", 'a plain value may not start with "@"'],
