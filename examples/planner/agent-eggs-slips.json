@@ -1,0 +1,11 @@
+{
+  "schema": "myco.planner.agent-script/1",
+  "steps": {
+    "milk": { "claim": "done", "writes": [{ "to": "milk.json", "from": "state/milk.json" }] },
+    "eggs": {
+      "claim": "done",
+      "writes": [{ "to": "eggs.json", "from": "state/eggs-slipped.json" }]
+    },
+    "bread": { "claim": "done", "writes": [{ "to": "bread.json", "from": "state/bread.json" }] }
+  }
+}
