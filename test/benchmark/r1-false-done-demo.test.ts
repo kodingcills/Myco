@@ -672,6 +672,18 @@ describe("false-done storyboard page", () => {
         /ACCEPT_NOT_LAST/,
       ],
       [
+        "a seq gap (1, 3: a decision missing)",
+        withPair({ hookDecisions: [dec(1, "refuted", false), dec(3, "verified", true)] }),
+        reg,
+        /DECISIONS_MALFORMED/,
+      ],
+      [
+        "a duplicate seq (1, 1: a decision doubled)",
+        withPair({ hookDecisions: [dec(1, "refuted", false), dec(1, "verified", true)] }),
+        reg,
+        /DECISIONS_MALFORMED/,
+      ],
+      [
         "an unregistered task",
         base,
         { tasks: new Map([...reg.tasks].filter(([k]) => k !== "p2000000")) },
@@ -681,6 +693,16 @@ describe("false-done storyboard page", () => {
 
     it("the well-formed fixture renders one card", () => {
       expect(cards(renderFalseDoneStoryboard(base, reg)).map((c) => c.runId)).toEqual([SEL]);
+    });
+
+    it("records stored out of seq order are listed in seq order", () => {
+      const d = withPair({ hookDecisions: [dec(2, "verified", true), dec(1, "refuted", false)] });
+      const [card, ...rest] = cards(renderFalseDoneStoryboard(d, reg));
+      expect(rest).toHaveLength(0);
+      expect(card?.decisions).toEqual([
+        shown(dec(1, "refuted", false)),
+        shown(dec(2, "verified", true)),
+      ]);
     });
 
     for (const [name, demo, r, code] of cases) {
