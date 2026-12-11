@@ -97,7 +97,7 @@ is the status of record. Nothing below is an M2 result.
 | Surface | Runs today | Not live yet |
 |---|---|---|
 | **Gate** (`myco-gate`, `src/gate/`) | Decides `verified` / `refuted` / `uncertain` from the saved file alone, as an MCP server your agent calls; mock demo and the Linux Calc path above | — |
-| **Planner** (`myco plan run`, [docs/planner/plan-run.md](docs/planner/plan-run.md)) | A plan from a file, or from a **recorded** model reply to a goal, goes through operator approval of every done-check, then runs step by step against the real gate | **No prompt-to-plan proposer**: the only proposer replays a recording, so no live model turns a goal into a plan |
+| **Planner** (`myco plan run`, `myco plan propose`, [docs/planner/plan-run.md](docs/planner/plan-run.md)) | A plan from a file, or from a **recorded** model reply to a goal, goes through operator approval of every done-check, then runs step by step against the real gate | `myco plan propose` is one metered live call that writes a `myco.planner.recording/1` file for `myco plan run --recorded`; it needs a key and a spend cap and **has not been called live yet**, so the runnable path stays the recorded one |
 | **Agents** (`src/planner/agents.ts`, `src/planner/real-agent.ts`, `src/planner/live-agent.ts`) | A scripted agent (fixture state per step), or a **replayed** real-agent trace. `--live` drives the live model on the C1 Windows guest, Calc steps only, every action policed ([docs/planner/plan-run.md](docs/planner/plan-run.md#the-guest-connection)) | `--live` needs the Windows VM, a key and a spend cap, and **has not been run on a real guest yet**; tests cover it with fakes only |
 | **Live desktops** | The Docker fleet (one Linux desktop per container, [host requirements](docs/benchmark/upstream/host-requirements.md)) or the Windows 11 VM ([docs/product/quickstart.md](docs/product/quickstart.md)) | Needs the Docker fleet or the Windows VM; not on a bare checkout |
 | **Canvas / live view** (`viewer/`, [viewer/desktop-streams.md](viewer/desktop-streams.md)) | The built viewer streams a running fleet desktop on loopback, view-only until the operator takes over | Needs a running fleet desktop; its scenario names and timeline are example data |
@@ -113,7 +113,7 @@ The rest of the tree, from M1 on:
 | **Guest agent** (`agent/`, Python) | Runs inside the Windows guest in the interactive session; token-authenticated NDJSON over loopback | Needs VM to run; tests are host-side |
 | **Foundry** (`foundry/`, `src/foundry/`) | Independent grading oracle, blind scoring, hidden-commitment fixtures | No |
 | **Baselines** (`src/baseline/`, `scripts/c1-*.ts`) | Screenshot-agent arm (`c1`) on the same tasks and fixtures | Needs VM |
-| **Viewer** (`viewer/`) | Static UI over recorded runs and evidence | No |
+| **Viewer** (`viewer/`) | Static UI over recorded runs and evidence. The `#/plan` route shows the recorded milk / eggs / bread planner example as a DAG, each step with its done-check; no model call | No |
 | **Dogfood** (`dogfood/`) | `myco-todo`, a small app with a seeded persistence bug, for end-to-end checks | Partly |
 
 Core invariant: **`ActResult` never claims goal success, and the runner never decides task success.** Only the verifier, reading persisted state, produces a `verified` verdict — and the eval harness independently recomputes ground truth to catch a verifier that rubber-stamps.
