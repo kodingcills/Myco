@@ -241,9 +241,14 @@ describe("no live model call anywhere", () => {
     expect(keyReaders).toEqual(["src/planner/live-agent.ts"]);
     // `process` at all, not only `process.env`, so a destructured `const { env } = process` or
     // `process["env"]` is caught too. The behaviour tests in live-agent.test.ts are the first line.
-    expect(code(join(SRC, "planner", "live-agent.ts"))).not.toMatch(
+    const live = code(join(SRC, "planner", "live-agent.ts"));
+    expect(live).not.toMatch(
       /\bresolveAnthropicKey\b|\bprocess\b|\bglobalThis\b|ALLOW_FALLBACK\s*:/,
     );
+    // `createPlanner`'s env argument defaults to `process.env`, so the one call must pass it, and
+    // pass only the secrets file's key: `createPlanner(request)` would read the env key unnamed.
+    expect(live.match(/\bcreatePlanner\b/g)).toHaveLength(2); // the import and the one call
+    expect(live).toContain("createPlanner(request, { ANTHROPIC_API_KEY: key })");
   });
 
   it("the check bites: a planted second proposer would be reported", () => {

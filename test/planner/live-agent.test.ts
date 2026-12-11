@@ -12,8 +12,9 @@
  * outcomes, the run trace, and what landed on disk or was refused.
  */
 
+import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -22,7 +23,9 @@ import type { Action } from "../../src/baseline/index.ts";
 import { MAX_CALL_MICROS, PlannerFailure, SONNET } from "../../src/baseline/planner.ts";
 import { readSecretFromFile, resolveAnthropicKey } from "../../src/baseline/secret-file.ts";
 import {
+  LIVE_DESKTOP_UNAVAILABLE,
   PLAN_RUN_EXIT,
+  PLAN_RUN_USAGE,
   type PlanRunHooks,
   type PlanRunLive,
   planRunMain,
@@ -767,7 +770,7 @@ describe("--live from the shell, where no desktop is wired (slice 5b)", () => {
     },
   );
 
-  it("the process entry (what scripts/myco-plan.ts runs): exit 3 with the 5b message", async () => {
+  it("planRunProcess, the function scripts/myco-plan.ts calls: exit 3 with the 5b message", async () => {
     const ws = workspace();
     let stderr = "";
     let stdout = "";
@@ -810,6 +813,129 @@ describe("--live from the shell, where no desktop is wired (slice 5b)", () => {
     expect(readKey).not.toHaveBeenCalled();
     expect(onDisk(ws, FILE)).toEqual(SEED);
   });
+
+  // The refusal comes before any input file is read. Each input here does not exist, so reading
+  // it before the refusal would answer with that file's read error instead of the 5b message;
+  // the control shows the same arguments with a desktop handed in do reach the read. (A read
+  // whose error is swallowed would not show here; none of the reads in cli.ts swallows one.)
+  it.each([
+    [
+      "the --plan file",
+      (_ws: Workspace, missing: string) => ["--plan", missing, "--approve-all"],
+      // As on main, an unreadable plan file escapes planRunMain (the process entry exits 9).
+      /^the plan file could not be read$/,
+    ],
+    [
+      "the --approvals file",
+      (ws: Workspace, missing: string) => ["--plan", ws.planFile, "--approvals", missing],
+      /^myco plan run: the approvals file could not be read\n/,
+    ],
+    [
+      "the --recorded proposal",
+      (_ws: Workspace, missing: string) => [
+        "--recorded",
+        missing,
+        "--goal",
+        "Add the note",
+        "--approve-all",
+      ],
+      /^myco plan run: RECORDING_INVALID: the recording file could not be read\n/,
+    ],
+  ])(
+    "with %s missing: exactly the 5b message, so that file was not read before the refusal",
+    async (_name, source, readError) => {
+      const ws = workspace();
+      const missing = join(ws.work, "does-not-exist.json");
+      const argv = [
+        "run",
+        ...source(ws, missing),
+        "--evidence-root",
+        ws.evidenceRoot,
+        "--run",
+        RUN_ID,
+        ...liveArgs(ws),
+        "--trace",
+        join(ws.out, "shell-trace.json"),
+        "--first-run",
+      ];
+      let err = "";
+      let out = "";
+      const code = await planRunMain(argv, { out: (t) => (out += t), err: (t) => (err += t) });
+      expect(code).toBe(PLAN_RUN_EXIT.USAGE);
+      expect(err).toBe(`myco plan run: ${LIVE_DESKTOP_UNAVAILABLE}\n${PLAN_RUN_USAGE}`);
+      expect(out).toBe("");
+      expect(readKey).not.toHaveBeenCalled();
+      // Control: with a desktop handed in, the same arguments reach that file and fail its read
+      // (reported on stderr, or thrown out of planRunMain for the plan file).
+      const model = canned([...EDIT, ...LOG]);
+      let errWithDesktop = "";
+      const reached = await planRunMain(
+        argv,
+        { out: () => {}, err: (t) => (errWithDesktop += t) },
+        {},
+        { desktop: fakeDesktop().desktop, client: model.client },
+      ).then(
+        () => errWithDesktop,
+        (error: Error) => error.message,
+      );
+      expect(reached).toMatch(readError);
+      expect(reached).not.toContain(LIVE_DESKTOP_UNAVAILABLE);
+    },
+  );
+
+  // The real entry, spawned as `pnpm myco-plan` runs it (node with the repo's tsx loader), so a
+  // desktop wired in scripts/myco-plan.ts itself is seen. No network and no key: the child gets
+  // only PATH and a temp HOME, and the plan and the secrets file do not exist, so even a
+  // regressed entry fails on the plan read before it could open a model.
+  it("the spawned entry script scripts/myco-plan.ts: exit 3 with exactly the 5b message, nothing read, no trace", () => {
+    const ws = workspace();
+    const repo = join(import.meta.dirname, "..", "..");
+    const traceFile = join(ws.out, "entry-trace.json");
+    const missingSecrets = join(ws.work, "no-secrets", "anthropic.env");
+    const child = spawnSync(
+      process.execPath,
+      [
+        "--import",
+        "tsx",
+        join(repo, "scripts", "myco-plan.ts"),
+        "run",
+        "--plan",
+        join(ws.work, "no-plan.json"),
+        "--evidence-root",
+        ws.evidenceRoot,
+        "--run",
+        RUN_ID,
+        "--agent",
+        "real",
+        "--agent-kind",
+        KIND,
+        "--model",
+        MODEL,
+        "--live",
+        "--secrets-file",
+        missingSecrets,
+        "--spend-cap-usd",
+        "1",
+        "--approve-all",
+        "--trace",
+        traceFile,
+        "--first-run",
+      ],
+      {
+        cwd: repo,
+        encoding: "utf8",
+        timeout: 30_000,
+        env: { PATH: process.env.PATH ?? "", HOME: ws.work },
+      },
+    );
+    expect(child.error).toBeUndefined();
+    expect(child.status).toBe(PLAN_RUN_EXIT.USAGE);
+    expect(child.stderr).toBe(`myco plan run: ${LIVE_DESKTOP_UNAVAILABLE}\n${PLAN_RUN_USAGE}`);
+    expect(child.stdout).toBe("");
+    expect(existsSync(traceFile)).toBe(false);
+    expect(existsSync(missingSecrets)).toBe(false);
+    expect(onDisk(ws, FILE)).toEqual(SEED);
+  }, 30_000);
 });
 
 // ---------------------------------------------------------------------------

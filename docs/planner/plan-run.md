@@ -408,9 +408,52 @@ agent acts on comes through a seam that only tests fill (`PlanRunLive`, the four
 shell exits 3 with `live desktop not available until slice 5b`. The refusal comes as soon as
 the agent flags are checked: by then the command has only checked that `--evidence-root` is a
 directory and that `--trace` does not exist. It has not read the plan, an `--approvals` file, a
-`--recorded` proposal or the key, and nothing has run; a test pins this with an approvals file
-and a recording that do not exist. There is no stub desktop an operator could select. Slice 5b adds the real desktop
-channel; it needs a ruling first (which guest, and how its `execute` is policed; see #1224).
+`--recorded` proposal or the key, and nothing has run. Tests in
+`test/planner/live-agent.test.ts` pin this:
+
+- an `--approvals` file and a `--recorded` proposal that exist but are not JSON: the answer is
+  the 5b message, not that file's parse error;
+- a `--plan`, an `--approvals` file and a `--recorded` proposal that do not exist, one at a
+  time: the answer is exactly the 5b message, not that file's read error. A control hands in a
+  desktop with the same arguments and shows each read error does appear once the file is read.
+  (A read whose error was swallowed would not show here.)
+- the real entry: `scripts/myco-plan.ts` spawned with node and the repo's tsx loader, a plan
+  and a secrets file that do not exist, and only `PATH` and a temp `HOME` in its environment.
+  It must exit 3 with exactly the 5b message and the usage text, print nothing on stdout, and
+  write no trace. A desktop wired into the entry script fails this test.
+
+There is no stub desktop an operator could select. Slice 5b adds the real desktop channel; it
+needs a ruling first (which guest, and how its `execute` is policed; see #1224).
+
+**The `execute` tripwire.** Until then, `test/policy/actuators.test.ts` counts every `execute`
+member in `src/` and `scripts/` (every .ts .mts .cts .tsx .js .mjs .cjs .jsx file), parsed with
+the TypeScript compiler, against a reviewed per-file table. It counts:
+
+- a method or method signature;
+- a property, including an arrow or function value and a class field;
+- a constructor parameter property (`constructor(readonly execute: ...)`);
+- a shorthand property;
+- a getter or setter;
+- any of these with a quoted or computed string-literal name, or a private `#execute`;
+- an assignment to `x.execute` or `x["execute"]` with any assignment operator (`=`, `??=`, `||=`,
+  `&&=`, `+=` and the rest);
+- a module export named `execute` (`export function`, `export const`, `export class`, or an
+  export specifier, renamed or re-exported), so a module used as the desktop through
+  `import * as` is counted.
+
+It does not see:
+
+- a name built at run time (a variable key, string concatenation, a `Proxy`, `eval`);
+- `Object.defineProperty`, `Object.defineProperties` or `Reflect.set`;
+- a member copied in from elsewhere: a spread, a mixin, `Object.assign`, or a base class
+  declared outside the scan;
+- an `execute` declared outside `src/` and `scripts/` (a dependency, `test/`, another package)
+  and handed in from there;
+- an export by destructuring (`export const { execute } = other`);
+- a file with any other extension.
+
+A desktop written in one of those ways can pass the tripwire. The shell refusal does not rely on
+it: the spawned-entry test above holds that refusal end to end.
 
 **The model.** The live model is the baseline `createPlanner` from `src/baseline/planner.ts`,
 unchanged, on its paid path only. Its prompt is the C1 arm's prompt, and it is written for
@@ -440,8 +483,11 @@ $0.02024) and refuses the call, without making it, if the spend so far plus that
 would cross the cap. A refused call ends the step `AGENT_FAILED`. After each call the meter
 books the call's reported cost; a failed call that reports a known cost (a reply cut off at
 `max_tokens`) books that cost. A call whose cost is unknown (a failed call that reports none,
-or a usage without a cost) books the full reservation. So the cap holds even when the provider
-misbehaves. A cap below one reservation makes no call at all.
+or a usage without a cost) books the full reservation. So the cap holds when a call fails or
+reports no usable cost. A call that reports a valid usage books what that usage costs, so the
+meter is only as accurate as the usage the provider reports: a reply that under-reports its
+tokens books less than it cost. The 30-turn budget still bounds the number of calls. A cap below
+one reservation makes no call at all.
 
 **Flag errors** (each exits 3, writes no trace, reads no key and runs nothing):
 
@@ -467,8 +513,9 @@ to the gate, which never reads it.
 **No live call in tests.** The tests (`test/planner/live-agent.test.ts`) build the live model
 from a temp secrets file holding a dummy value with the shipped factory (`liveModelClient`),
 over a canned stand-in for the Messages API passed through the client seam, and act on a fake
-desktop that reports writes. A different dummy value sits in `ANTHROPIC_API_KEY` in one of
-them, and every request must carry the secrets file's value. The global
+desktop that reports writes. Some tests also put a different dummy value in
+`ANTHROPIC_API_KEY`; in the ones that make requests, every request must carry the secrets
+file's value. The global
 `fetch` is stubbed to throw and is checked never to have been called.
 
 ## The recorded-proposer seam
