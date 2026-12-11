@@ -1,18 +1,28 @@
+import { Check, CircleHelp, Minus, X } from "lucide-react";
 import { type FormEvent, useEffect, useMemo, useState } from "react";
 import planText from "../../../examples/planner/plan.json?raw";
 import recordingText from "../../../examples/planner/recorded-goal.json?raw";
+import runTraceText from "../../fixtures/plan/run-trace.json?raw";
 import { ensureGeneralSansStylesheet } from "../canvas/canvas-palette.ts";
 import { doneCheckText, type PlanGraph, readPlan, readRecordedGoal } from "../data/plan.ts";
+import { type PlanRun, type PlanRunRead, readPlanRun, verdictDisplay } from "../data/plan-run.ts";
 
 /** Where the recorded example lives on main; shown to the operator verbatim. */
 export const PLAN_SOURCE = "examples/planner/plan.json";
 export const RECORDING_SOURCE = "examples/planner/recorded-goal.json";
+/** The recorded run's trace, made offline by `myco plan run` (see the fixture's README). */
+export const RUN_TRACE_SOURCE = "viewer/fixtures/plan/run-trace.json";
 
 export interface PlanViewProps {
   /** The plan file's text; `undefined` when no plan file was found. */
   readonly planText: string | undefined;
   /** The `myco.planner.recording/1` file's text naming the goal the plan was recorded for. */
   readonly recordingText: string | undefined;
+  /**
+   * The `myco.planner.run-trace/1` text of a recorded run of this plan; `undefined` when no
+   * trace file was found, which shows an error and no verdicts.
+   */
+  readonly runText?: string | undefined;
   /** The goal the operator submitted. */
   readonly goal: string;
   /** The goal field's current text (defaults to `goal`). */
@@ -30,6 +40,7 @@ export interface PlanViewProps {
 export function PlanView({
   planText: text,
   recordingText: recording,
+  runText,
   goal,
   draft = goal,
   onDraft,
@@ -37,6 +48,10 @@ export function PlanView({
 }: PlanViewProps) {
   const recorded = useMemo(() => readRecordedGoal(recording), [recording]);
   const plan = useMemo(() => readPlan(text), [text]);
+  const run = useMemo(
+    () => (plan.ok ? readPlanRun(runText, plan.plan) : undefined),
+    [plan, runText],
+  );
   const submit = (event: FormEvent) => {
     event.preventDefault();
     onSubmit?.(draft);
@@ -69,6 +84,11 @@ export function PlanView({
             <span data-plan-strong>Recorded example.</span> No model is called here: the viewer
             shows the plan recorded in {PLAN_SOURCE} for the goal recorded in {RECORDING_SOURCE}.
           </p>
+          <p>
+            <span data-plan-strong>Recorded run.</span> Each step's verdict comes from the trace in{" "}
+            {RUN_TRACE_SOURCE}, recorded offline by myco plan run with the example's scripted agent.
+            The real gate decided each step against fixture state; nothing runs here.
+          </p>
           {recorded.ok ? (
             <p>
               <span data-plan-muted>Recorded goal </span>
@@ -80,6 +100,7 @@ export function PlanView({
           goal={goal}
           recorded={recorded}
           plan={plan}
+          run={run}
           onUseRecorded={recorded.ok ? () => onSubmit?.(recorded.goal) : undefined}
         />
       </main>
@@ -91,11 +112,13 @@ function PlanBody({
   goal,
   recorded,
   plan,
+  run,
   onUseRecorded,
 }: {
   goal: string;
   recorded: ReturnType<typeof readRecordedGoal>;
   plan: ReturnType<typeof readPlan>;
+  run: PlanRunRead | undefined;
   onUseRecorded: (() => void) | undefined;
 }) {
   if (!recorded.ok)
@@ -121,7 +144,41 @@ function PlanBody({
       </div>
     );
   if (!plan.ok) return <Problem title="Can't read this plan" detail={plan.problem} />;
-  return <PlanDag plan={plan.plan} />;
+  return (
+    <>
+      {run?.ok === false ? (
+        <Problem title="Can't read the recorded run" detail={run.problem} />
+      ) : null}
+      {run?.ok ? (
+        <p data-plan-muted data-plan-run-line>
+          Recorded run {run.run.runId}, exit {run.run.exitCode} {run.run.exitName}
+        </p>
+      ) : null}
+      <PlanDag plan={plan.plan} run={run?.ok ? run.run : undefined} />
+    </>
+  );
+}
+
+const VERDICT_GLYPHS = {
+  Verified: Check,
+  Refuted: X,
+  Uncertain: CircleHelp,
+  "Not accepted": CircleHelp,
+  "No verdict": Minus,
+} as const;
+
+/** A step's recorded verdict: glyph, word and colour together, never colour alone. */
+function StepVerdictLine({ display }: { display: ReturnType<typeof verdictDisplay> }) {
+  const Icon = VERDICT_GLYPHS[display.label];
+  return (
+    <div data-plan-verdict-block>
+      <p data-plan-verdict={display.label}>
+        <Icon aria-hidden="true" />
+        <span>{display.label}</span>
+      </p>
+      <p data-plan-verdict-detail>{display.detail}</p>
+    </div>
+  );
 }
 
 function Problem({ title, detail }: { title: string; detail: string }) {
@@ -133,7 +190,14 @@ function Problem({ title, detail }: { title: string; detail: string }) {
   );
 }
 
-function PlanDag({ plan }: { plan: PlanGraph }) {
+function PlanDag({
+  plan,
+  run,
+}: {
+  plan: PlanGraph;
+  /** The recorded run, only when its trace was read and matched this plan. */
+  run: PlanRun | undefined;
+}) {
   const columns = Math.max(...plan.layer.values()) + 1;
   // Steps in column order, keeping the file's order within a column.
   const placed = plan.steps
@@ -200,6 +264,7 @@ function PlanDag({ plan }: { plan: PlanGraph }) {
                 {step.dependsOn.length === 0 ? "Runs first" : `After ${step.dependsOn.join(", ")}`}
               </p>
               <p data-plan-done-check>{doneCheckText(step.doneCheck)}</p>
+              {run ? <StepVerdictLine display={verdictDisplay(run.verdicts.get(step.id))} /> : null}
             </li>
           ))}
         </ol>
@@ -221,6 +286,7 @@ export function PlanApp() {
     <PlanView
       planText={planText}
       recordingText={recordingText}
+      runText={runTraceText}
       goal={goal}
       draft={draft}
       onDraft={setDraft}
