@@ -381,12 +381,15 @@ static `ubuntu-latest` runner.
 
 The `ci hygiene (workflows)` job enforces the least-privilege, pinned-actions,
 hosted-runner and one-source-per-required-check rules below with
-`scripts/ci-hygiene-check.py`, plus no `pull_request_target` trigger and no write
-permission in a `workflow_run` workflow. A workflow change that breaks one fails that job,
+`scripts/ci-hygiene-check.py`, plus no `pull_request_target` trigger, no write
+permission in a `workflow_run` workflow, no secret read, no persisted credentials and no
+event data interpolated in `run:`. A workflow change that breaks one fails that job,
 but `ci hygiene (workflows)` is not a required check (job table above), so the red run
-does not by itself block the merge. The
-script does not check the no-persisted-credentials or no-untrusted-interpolation rules
-today. Rule list and rationale:
+does not by itself block the merge. Four of those rules (no `pull_request_target`, no
+secret read, no persisted credentials, no event data in `run:`) also run in the required
+`check` job, from `test/ci-workflow-guard.test.ts`, which reads the workflow text without a
+YAML parser and fails closed where the text is ambiguous. The job also runs actionlint
+1.7.7 (checksum pinned; shellcheck and pyflakes off). Rule list and rationale:
 [docs/security/public-release-safety.md](security/public-release-safety.md) (M2-14).
 
 - **Least privilege.** Each workflow sets `permissions: contents: read` at the top

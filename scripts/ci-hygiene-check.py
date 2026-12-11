@@ -68,6 +68,29 @@ Rules:
                         text after the name. A workflow holding a character only
                         YAML 1.1 reads as a line break (U+0085, U+2028, U+2029)
                         could report any name.
+  no-secrets            no workflow or local action reads a secret: no `${{ }}`
+                        expression anywhere (keys and values, at any depth) uses the
+                        `secrets` context (any letter case, `secrets.X`, `secrets['X']`,
+                        `toJSON(secrets)`), and no mapping key is `secrets` (a reusable
+                        call's `secrets: inherit` or mapping, `on.workflow_call.secrets`).
+                        An expression the script cannot read (an unterminated string or
+                        expression) fails. Not covered: `github.token`, which is the
+                        read-only workflow token, not a repository secret.
+  persist-credentials   every step that uses `actions/checkout` (owner and repo in any
+                        letter case) has `with: persist-credentials: false` (the YAML
+                        boolean, or the text `false`), read with the YAML 1.2-sure loader:
+                        a YAML 1.1-only spelling (`no`, `off`), an expression, a missing
+                        `with:` or key, a `with:` that is not a mapping, a step mapping
+                        with a duplicate key, and `steps:` that is not a list all fail.
+  run-interpolation     no `run:` script interpolates event data: every `${{ }}` in a
+                        `run:` value may read only the `runner` and `matrix` contexts
+                        (functions and literals allowed). `github`, `inputs`, `env`,
+                        `steps`, `needs`, `vars`, `job`, `strategy` and any other context
+                        fail, as does an expression the script cannot read and a `run:`
+                        that is not a string. Event data reaches a script through `env:`.
+                        Not covered: a matrix whose values come from an expression (its
+                        `matrix.*` values are then not literals), and inputs interpolated
+                        by actions (`actions/github-script`'s `script:`, say).
 
 Exit 0 with `CI HYGIENE OK: ...` when there is no violation, 1 with
 `CI HYGIENE FAILED: <n> violations` otherwise, and 2 when there is nothing to check
@@ -678,6 +701,177 @@ def check_steps(steps: object, where: str, res: Result) -> None:
             check_uses(step["uses"], f"{where} step {i}", res)
 
 
+# Secrets, persisted credentials and script interpolation (no-prose audit P2-7). The
+# step-level rules read a YAML 1.2-sure parse, so a YAML 1.1-only spelling or an explicit
+# tag is never trusted.
+SAFE_RUN_CONTEXTS = {"runner", "matrix"}
+EXPR_LITERALS = {"true", "false", "null", "nan", "infinity"}
+EXPR_IDENT = re.compile(r"[A-Za-z_][A-Za-z0-9_-]*")
+CHECKOUT = re.compile(r"^actions/checkout@", re.IGNORECASE)
+MISSING = object()
+
+
+def expression_bodies(text: str) -> list[str | None]:
+    """The body of each `${{ ... }}` in `text`. The scan for the closing `}}` skips
+    single-quoted strings (`''` is an escaped quote), as GitHub's does. An unterminated
+    expression gives None: the script cannot read it, and every caller fails closed on it."""
+    out: list[str | None] = []
+    pos = 0
+    while (start := text.find("${{", pos)) != -1:
+        i, quoted, end = start + 3, False, -1
+        while i < len(text):
+            if text[i] == "'":
+                if quoted and text.startswith("''", i):
+                    i += 2
+                    continue
+                quoted = not quoted
+            elif not quoted and text.startswith("}}", i):
+                end = i
+                break
+            i += 1
+        if end == -1:
+            out.append(None)
+            break
+        out.append(text[start + 3:end])
+        pos = end + 2
+    return out
+
+
+def context_roots(body: str) -> set[str] | None:
+    """The contexts an expression body reads, lower-cased (GitHub's context names ignore
+    letter case): each identifier that starts a property path and is neither a function
+    name nor a literal. String literals are skipped. None when a string is unterminated."""
+    kept: list[str] = []
+    i = 0
+    while i < len(body):
+        if body[i] != "'":
+            kept.append(body[i])
+            i += 1
+            continue
+        j = i + 1
+        while True:
+            k = body.find("'", j)
+            if k == -1:
+                return None
+            if body.startswith("''", k):
+                j = k + 2
+                continue
+            break
+        kept.append(" ")
+        i = k + 1
+    text = "".join(kept)
+    roots: set[str] = set()
+    for m in EXPR_IDENT.finditer(text):
+        prev = text[m.start() - 1] if m.start() else ""
+        if prev and (prev == "." or prev.isalnum() or prev in "_-"):
+            continue  # a property name, or the tail of a number such as 1e3
+        if text[m.end():].lstrip().startswith("("):
+            continue  # a function: its arguments are read on their own
+        word = m.group(0).lower()
+        if word not in EXPR_LITERALS:
+            roots.add(word)
+    return roots
+
+
+def walk_nodes(node: object, where: str):
+    """Every key and scalar in a parsed document, as (where, value, is_key)."""
+    if isinstance(node, dict):
+        for k, v in node.items():
+            yield where, k, True
+            yield from walk_nodes(v, f"{where}.{k}" if where else str(k))
+    elif isinstance(node, list):
+        for i, v in enumerate(node):
+            yield from walk_nodes(v, f"{where}[{i}]")
+    else:
+        yield where, node, False
+
+
+def check_no_secrets(doc: dict, rel: str, res: Result) -> None:
+    for where, value, is_key in walk_nodes(doc, ""):
+        at = f"{rel} {where}" if where else rel
+        if is_key and value == "secrets":
+            res.add("no-secrets", at, "a `secrets:` key passes or declares repository secrets")
+        text = value.text if isinstance(value, Unsure) else value
+        if not isinstance(text, str) or "${{" not in text:
+            continue
+        for body in expression_bodies(text):
+            roots = None if body is None else context_roots(body)
+            if roots is None:
+                res.add("no-secrets", at, "an expression the script cannot read (unterminated)")
+            elif "secrets" in roots:
+                res.add("no-secrets", at, "an expression reads the `secrets` context")
+
+
+def text_of(value: object) -> object:
+    return value.text if isinstance(value, Unsure) else value
+
+
+def check_step_security(steps: object, where: str, res: Result) -> None:
+    """persist-credentials and run-interpolation over one job's (or action's) steps."""
+    if steps is None:
+        return
+    if not isinstance(steps, list):
+        res.add("persist-credentials", where, "`steps` is not a list: no step can be checked")
+        res.add("run-interpolation", where, "`steps` is not a list: no step can be checked")
+        return
+    for i, step in enumerate(steps, 1):
+        at = f"{where} step {i}"
+        if not isinstance(step, dict):
+            res.add("persist-credentials", at, "step is not a mapping")
+            res.add("run-interpolation", at, "step is not a mapping")
+            continue
+        if any(isinstance(k, Unsure) for k in step):
+            res.add("persist-credentials", at, "step has a duplicate or unsure key: it cannot be read")
+        uses = text_of(step.get("uses"))
+        if isinstance(uses, str) and CHECKOUT.match(uses.strip()):
+            with_ = step.get("with")
+            if not isinstance(with_, dict):
+                res.add("persist-credentials", at, "`actions/checkout` without a `with:` mapping; set `persist-credentials: false`")
+            elif any(isinstance(k, Unsure) for k in with_):
+                res.add("persist-credentials", at, "`with:` has a duplicate or unsure key: it cannot be read")
+            else:
+                value = with_.get("persist-credentials", MISSING)
+                if not (value is False or value == "false"):
+                    shown = "missing" if value is MISSING else f"`{text_of(value)}`"
+                    res.add("persist-credentials", at, f"`persist-credentials` is {shown}; it must be `false`")
+        if "run" in step:
+            run = text_of(step["run"])
+            if not isinstance(run, str):
+                res.add("run-interpolation", at, "`run:` is not a string")
+                continue
+            for body in expression_bodies(run):
+                roots = None if body is None else context_roots(body)
+                if roots is None:
+                    res.add("run-interpolation", at, "`run:` holds an expression the script cannot read")
+                elif roots - SAFE_RUN_CONTEXTS:
+                    res.add(
+                        "run-interpolation", at,
+                        f"`run:` interpolates {sorted(roots - SAFE_RUN_CONTEXTS)}; pass event data through `env:`",
+                    )
+
+
+def sure_load(text: str, rel: str) -> object:
+    try:
+        return yaml.load(text, Loader=Yaml12SureLoader)  # noqa: S506 (a SafeLoader subclass)
+    except yaml.YAMLError as exc:
+        raise ValueError(f"{rel}: does not parse: {exc}") from exc
+
+
+def check_workflow_security(doc: dict, text: str, rel: str, res: Result) -> None:
+    check_no_secrets(doc, rel, res)
+    sure = sure_load(text, rel)
+    jobs = sure.get("jobs") if isinstance(sure, dict) else None
+    if jobs is None:
+        return
+    if not isinstance(jobs, dict):
+        res.add("persist-credentials", rel, "`jobs` is not a mapping: no step can be checked")
+        res.add("run-interpolation", rel, "`jobs` is not a mapping: no step can be checked")
+        return
+    for jid, job in jobs.items():
+        if isinstance(job, dict):
+            check_step_security(job.get("steps"), f"{rel} job {jid}", res)
+
+
 def load(path: str, rel: str) -> tuple[dict, str]:
     with open(path, encoding="utf-8") as fh:
         text = fh.read()
@@ -718,6 +912,7 @@ def check_workflow(path: str, rel: str, res: Result, runs: list[CheckRun]) -> No
             check_uses(job["uses"], where, res)
         check_steps(job.get("steps"), where, res)
     check_pin_comments(text, rel, res)
+    check_workflow_security(doc, text, rel, res)
     runs += workflow_check_runs(text, rel)
 
 
@@ -763,6 +958,11 @@ def check_action(path: str, rel: str, res: Result) -> None:
         if isinstance(image, str) and image.startswith("docker://"):
             check_uses(image, rel, res)
     check_pin_comments(text, rel, res)
+    check_no_secrets(doc, rel, res)
+    sure = sure_load(text, rel)
+    sure_runs = sure.get("runs") if isinstance(sure, dict) else None
+    if isinstance(sure_runs, dict):
+        check_step_security(sure_runs.get("steps"), rel, res)
 
 
 def discover(root: str) -> tuple[list[str], list[str]]:
