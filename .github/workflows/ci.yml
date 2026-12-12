@@ -100,7 +100,8 @@ jobs:
   # M2-14 (plan label, Linear pending): enforce the workflow rules in docs/ci.md and
   # docs/security/public-release-safety.md: no pull_request_target, GitHub-hosted runners
   # only, no write token on workflow_run, read-only top-level permissions, no job
-  # widening them, and every action pinned to a full SHA with a version comment.
+  # widening them, every action pinned to a full SHA with a version comment, no secret
+  # read, no persisted checkout credentials and no event data in `run:`; then actionlint.
   ci-hygiene:
     name: ci hygiene (workflows)
     runs-on: ubuntu-latest
@@ -119,6 +120,18 @@ jobs:
         run: python scripts/ci-hygiene-check.py
       - name: Test the checker and the history scan
         run: python -m unittest discover -s test/ci-hygiene -v
+      # Same host and pattern as the gitleaks install: a versioned release archive whose
+      # SHA-256 (from the release's actionlint_1.7.7_checksums.txt) is checked before it is
+      # unpacked. shellcheck and pyflakes are off: the runner's copies are not pinned, so
+      # their findings would change with the image, not with this repo.
+      - name: Install actionlint 1.7.7 (checksum pinned)
+        run: |
+          set -euo pipefail
+          curl -sSL -o /tmp/actionlint.tgz https://github.com/rhysd/actionlint/releases/download/v1.7.7/actionlint_1.7.7_linux_amd64.tar.gz
+          echo "023070a287cd8cccd71515fedc843f1985bf96c436b7effaecce67290e7e0757  /tmp/actionlint.tgz" | sha256sum -c -
+          tar -xzf /tmp/actionlint.tgz -C /tmp actionlint
+      - name: Lint workflows (actionlint)
+        run: /tmp/actionlint -shellcheck= -pyflakes=
 
   # `check (ubuntu-latest)`. The macOS side of the same required check is split in two
   # (#757): `check-macos-shard` does the work, `check-macos` reports `check (macos-latest)`.
@@ -222,6 +235,32 @@ jobs:
             echo "MODE=full" >> "$GITHUB_ENV"
           fi
           echo "docs-only diff check: $mode"
+      # #1280 (coordinator ruling 2026-12-11): the required enforcement of four workflow
+      # rules (no `pull_request_target`, no secret read, `persist-credentials: false`, no
+      # event data in `run:` or `shell:`) is the parser checker, run here in every mode,
+      # docs mode included (no `if:`). PyYAML is installed hash pinned, as in `ci hygiene
+      # (workflows)`, into a venv under RUNNER_TEMP; setup-python leaves PATH alone, so no
+      # later step's python3 changes. A missing PyYAML, a workflow that cannot be read or
+      # parsed, or a violation fails the step. test_ci_hygiene_probes.py runs every #1280
+      # verifier probe through the checker, so deleting a rule fails here too. Pinned by
+      # test/ci-workflow-guard.test.ts (safety set) and test/ci-hygiene/test_ci_plan.py.
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        id: hygiene-python
+        with:
+          python-version: "3.12"
+          update-environment: false
+      - name: Install PyYAML (hash pinned)
+        env:
+          HYGIENE_PYTHON: ${{ steps.hygiene-python.outputs.python-path }}
+        run: |
+          "$HYGIENE_PYTHON" -m venv "$RUNNER_TEMP/hygiene-venv"
+          export PATH="$RUNNER_TEMP/hygiene-venv/bin:$PATH"
+          python3 -m pip install --require-hashes --only-binary :all: --no-deps -r scripts/ci-hygiene-requirements.txt
+      - name: Workflow security rules (parser, every mode)
+        run: |
+          export PATH="$RUNNER_TEMP/hygiene-venv/bin:$PATH"
+          python3 -I scripts/ci-hygiene-check.py
+          python3 -I -m unittest discover -s test/ci-hygiene -p 'test_ci_hygiene_*.py'
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 24
@@ -399,6 +438,32 @@ jobs:
             echo "MODE=full" >> "$GITHUB_ENV"
           fi
           echo "docs-only diff check: $mode"
+      # #1280 (coordinator ruling 2026-12-11): the required enforcement of four workflow
+      # rules (no `pull_request_target`, no secret read, `persist-credentials: false`, no
+      # event data in `run:` or `shell:`) is the parser checker, run here in every mode,
+      # docs mode included (no `if:`). PyYAML is installed hash pinned, as in `ci hygiene
+      # (workflows)`, into a venv under RUNNER_TEMP; setup-python leaves PATH alone, so no
+      # later step's python3 changes. A missing PyYAML, a workflow that cannot be read or
+      # parsed, or a violation fails the step. test_ci_hygiene_probes.py runs every #1280
+      # verifier probe through the checker, so deleting a rule fails here too. Pinned by
+      # test/ci-workflow-guard.test.ts (safety set) and test/ci-hygiene/test_ci_plan.py.
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        id: hygiene-python
+        with:
+          python-version: "3.12"
+          update-environment: false
+      - name: Install PyYAML (hash pinned)
+        env:
+          HYGIENE_PYTHON: ${{ steps.hygiene-python.outputs.python-path }}
+        run: |
+          "$HYGIENE_PYTHON" -m venv "$RUNNER_TEMP/hygiene-venv"
+          export PATH="$RUNNER_TEMP/hygiene-venv/bin:$PATH"
+          python3 -m pip install --require-hashes --only-binary :all: --no-deps -r scripts/ci-hygiene-requirements.txt
+      - name: Workflow security rules (parser, every mode)
+        run: |
+          export PATH="$RUNNER_TEMP/hygiene-venv/bin:$PATH"
+          python3 -I scripts/ci-hygiene-check.py
+          python3 -I -m unittest discover -s test/ci-hygiene -p 'test_ci_hygiene_*.py'
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 24
