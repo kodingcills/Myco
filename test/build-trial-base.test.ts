@@ -581,6 +581,344 @@ describe("guest-maintenance.ps1 error mode and idle loop (exact)", () => {
   });
 });
 
+/**
+ * #571 (TIF-98, #494 round-3 verdict D4 and SPLITTABLE S-a/S-b/S-c). The round-3 pins stopped at the
+ * loop bodies, so edits next to them still defeated the contracts the loops carry:
+ *   - M1/M1b: `$PSDefaultParameterValues[...:ErrorAction] = 'SilentlyContinue'` turns a failed
+ *     Update-MpSignature into a non-terminating error that skips `catch`, so the stage exits 0 with
+ *     stale signatures; M2 (`trap { continue }`) swallows the rethrow of any other HRESULT.
+ *   - M5/M6/M15: `$quiet` starting at 3 or 2 (or set by an alias) lets the idle gate pass at once.
+ *   - M7/M8: RunningWindowsTasks changed or redefined to return nothing, so only the CPU is gated.
+ *   - M9: `$before = $null` makes the first wait look like a version move.
+ *   - M10/M11/M16: a deadline pushed out by a suffix or a later reassignment.
+ *   - M12/M13 (check), M3 (scan), M4 (disable), M14 (ngen): stages that were never pinned.
+ * Each stage runs as its own `powershell -File ... -Stage <name>` process and exits at its end, so
+ * only the code before the first stage runs for every stage; it is pinned exactly here too. #886
+ * round 1 D1: the read-only `state` stage is the first stage, so code placed in its region after an
+ * early closing brace would run for every later stage; it is pinned exactly as well. With the preamble
+ * and all seven stages pinned, every comment-stripped code line of the script is pinned.
+ * #886 round 2 D1: "code line" means a line as PowerShell splits them. A lone carriage return ends a
+ * line (and a `#` comment) in PowerShell, so `# text<CR>code` is a comment plus a line of code. The
+ * lines are split on CR, LF and CRLF here, and the script must be plain ASCII with LF line ends only,
+ * so nothing can hide behind a comment. A `#requires` comment is a directive, so it is banned too.
+ * What this proves: no code line can be added, removed or changed (beyond leading and trailing
+ * whitespace) without failing a test. Comment lines that start with `#` are still free text.
+ */
+describe("guest-maintenance.ps1 preambles, helpers and every build stage (exact, #571)", () => {
+  const ps = readFileSync(join(ROOT, "scripts", "trial-base", "guest-maintenance.ps1"), "utf8");
+  const code = ps
+    .split(/\r\n|\r|\n/)
+    .map((l) => l.trim())
+    .filter((l) => l && !l.startsWith("#"));
+  const isStage = (l: string) => l.startsWith("if ($Stage -eq");
+  /** The comment-stripped lines of one stage: its `if` line through the line before the next stage. */
+  const stageLines = (name: string): string[] => {
+    const start = code.indexOf(`if ($Stage -eq '${name}') {`);
+    expect(start).toBeGreaterThan(0);
+    const next = code.findIndex((l, i) => i > start && isStage(l));
+    return code.slice(start, next < 0 ? undefined : next);
+  };
+
+  const IDLE_LOOP = [
+    "while ($quiet -lt 3) {",
+    `if ((Get-Date) -gt $deadline) { "idle: not quiet after 60 min; running: $((RunningWindowsTasks) -join ', ')"; exit 1 }`,
+    "Start-Sleep -Seconds 30",
+    "$running = RunningWindowsTasks",
+    "$counted = @($running | Where-Object { $notCounted -notcontains $_ })",
+    "$cpu = [math]::Round((Get-CimInstance Win32_Processor | Measure-Object -Property LoadPercentage -Average).Average, 0)",
+    `"idle: $(Get-Date -Format HH:mm:ss) cpu=$cpu% running=$($running.Count) counted=$($counted.Count) $($running -join ', ')"`,
+    "if ($counted.Count -eq 0 -and $cpu -lt 15) { $quiet++ } else { $quiet = 0 }",
+    "}",
+  ];
+
+  it("the script is plain ASCII with LF line ends only and has no #requires directive (#886 round 2 D1)", () => {
+    // A lone CR is a PowerShell line terminator: `#<CR>code` would hide code from the `#` filter.
+    expect(ps).not.toMatch(/\r/);
+    // Only tab, LF and printable ASCII, so no other line or space character can hide code either.
+    expect(ps).not.toMatch(/[^\t\n\x20-\x7e]/);
+    const requires = ps
+      .split("\n")
+      .map((l) => l.trim())
+      .filter((l) => /^#\s*requires/i.test(l));
+    expect(requires).toEqual([]);
+  });
+
+  it("the stages are exactly the seven, in order, and each ends with its exit and closing brace", () => {
+    expect(code.filter(isStage)).toEqual(
+      ["state", "signatures", "ngen", "idle", "scan", "disable", "check"].map(
+        (s) => `if ($Stage -eq '${s}') {`,
+      ),
+    );
+    // Each stage region ends with its own exit and closing brace. This alone does not stop code from
+    // closing a stage early and sitting before that tail; the exact pin of each of the seven stages
+    // below does, so together with the preamble pin every code line of the script is pinned.
+    for (const name of ["state", "signatures", "idle", "scan", "disable", "check"]) {
+      expect(stageLines(name).slice(-2)).toEqual(["exit 0", "}"]);
+    }
+    expect(stageLines("ngen").slice(-2)).toEqual(["exit $rc", "}"]);
+  });
+
+  // D4 item 5 (M1, M1b, M2) together with everything else that runs for every stage.
+  it("before the first stage there is exactly: param, Stop, the paths, and the four helpers", () => {
+    expect(code.slice(0, code.findIndex(isStage))).toEqual([
+      "param([Parameter(Mandatory = $true)]",
+      "[ValidateSet('state', 'signatures', 'ngen', 'idle', 'scan', 'disable', 'check')] [string]$Stage)",
+      "$ErrorActionPreference = 'Stop'",
+      "$ProgressPreference = 'SilentlyContinue'",
+      String.raw`$maintKey = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Schedule\Maintenance'`,
+      String.raw`$wuPolicy = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate\AU'`,
+      "function Native([scriptblock]$b) {",
+      "$saved = $ErrorActionPreference; $ErrorActionPreference = 'Continue'",
+      "try { & $b } finally { $ErrorActionPreference = $saved }",
+      "}",
+      "function NgenExes {",
+      String.raw`Get-ChildItem 'C:\Windows\Microsoft.NET' -Directory -Filter 'Framework*' |`,
+      String.raw`ForEach-Object { Join-Path $_.FullName 'v4.0.30319\ngen.exe' } |`,
+      "Where-Object { Test-Path -LiteralPath $_ }",
+      "}",
+      "function RunningWindowsTasks {",
+      String.raw`@(Get-ScheduledTask -TaskPath '\Microsoft\Windows\*' -ErrorAction SilentlyContinue |`,
+      "Where-Object State -eq 'Running' | ForEach-Object { $_.TaskPath + $_.TaskName })",
+      "}",
+      "function Iso($d) { if ($d) { ([datetime]$d).ToUniversalTime().ToString('o') } else { $null } }",
+    ]);
+  });
+
+  it("D4.5: no code line mentions $PSDefaultParameterValues or sets a trap", () => {
+    expect(code.filter((l) => /PSDefaultParameterValues/i.test(l))).toEqual([]);
+    expect(code.filter((l) => /(^|[;{}(]\s*)trap\b/i.test(l))).toEqual([]);
+  });
+
+  // D4 item 4 (M7, M8): the helper that feeds the idle gate.
+  it("D4.4: RunningWindowsTasks has exactly its 3-line body and is defined exactly once, with no alias over it", () => {
+    const fn = code.indexOf("function RunningWindowsTasks {");
+    expect(fn).toBeGreaterThan(0);
+    expect(code.slice(fn + 1, fn + 4)).toEqual([
+      String.raw`@(Get-ScheduledTask -TaskPath '\Microsoft\Windows\*' -ErrorAction SilentlyContinue |`,
+      "Where-Object State -eq 'Running' | ForEach-Object { $_.TaskPath + $_.TaskName })",
+      "}",
+    ]);
+    expect(
+      code.filter((l) => /\b(function|filter|workflow)\s+(\w+:)?RunningWindowsTasks\b/i.test(l)),
+    ).toEqual(["function RunningWindowsTasks {"]);
+    // An alias wins over a function of the same name, and the function: drive redefines one.
+    expect(
+      code.filter((l) => /\b(Set|New)-Alias\b|(?<![\w$:-])(sal|nal)(?![\w-])/i.test(l)),
+    ).toEqual([]);
+    expect(code.filter((l) => /\b(function|alias|variable):/i.test(l))).toEqual([]);
+  });
+
+  // D4 item 1 (M9, M10, M16).
+  it("D4.1: the signatures preamble is exactly $before, the 25 min $deadline and $attempt = 0", () => {
+    const stage = stageLines("signatures");
+    expect(stage.slice(0, stage.indexOf("while ($true) {"))).toEqual([
+      "if ($Stage -eq 'signatures') {",
+      "$before = (Get-MpComputerStatus).AntivirusSignatureVersion",
+      "$deadline = (Get-Date).AddMinutes(25)",
+      "$attempt = 0",
+    ]);
+  });
+
+  // D4 item 2 (M5, M6, M11, M15).
+  it("D4.2: the idle preamble line is exactly $quiet = 0 and the 60 min $deadline, right before the loop", () => {
+    const stage = stageLines("idle");
+    const loop = stage.indexOf("while ($quiet -lt 3) {");
+    expect(loop).toBeGreaterThan(0);
+    expect(stage[loop - 1]).toBe("$quiet = 0; $deadline = (Get-Date).AddMinutes(60)");
+  });
+
+  // D4 item 3 (M5, M6, M9, M10, M11, M15, M16): the loop state has no other writer, under any spelling.
+  it("D4.3: $quiet, $deadline and $before are written only on their preamble lines and in the idle loop", () => {
+    const v = String.raw`\$(?:(?:script|local|global|private):)?\{?(?:quiet|deadline|before)\}?`;
+    const write = new RegExp(
+      String.raw`${v}\s*(?:\+\+|--|[-+*/%]?=(?!=))|(?:\+\+|--)\s*${v}(?!\w)`,
+      "i",
+    );
+    expect(code.filter((l) => write.test(l))).toEqual([
+      "$before = (Get-MpComputerStatus).AntivirusSignatureVersion",
+      "$deadline = (Get-Date).AddMinutes(25)",
+      "$quiet = 0; $deadline = (Get-Date).AddMinutes(60)",
+      "if ($counted.Count -eq 0 -and $cpu -lt 15) { $quiet++ } else { $quiet = 0 }",
+    ]);
+  });
+
+  // D4 item 3, aliases. N10: like the round-3 $counted test, this ban is deliberately script-wide (any
+  // variable): a variable cmdlet can name its target indirectly (`sv ('qu'+'iet') 3`), so a per-name ban
+  // would miss it. A future legitimate use has to update this pin on purpose.
+  it("D4.3: no variable cmdlet, alias or reflective write anywhere (sv, set, nv, clv, rv, gv, [ref], PSVariable)", () => {
+    const cmdlet = /\b(Set|New|Clear|Remove|Get)-Variable\b/i;
+    const alias = /(?<![\w$:.-])(sv|set|nv|clv|rv|gv)(?![\w-])/i;
+    const reflective = /\[ref\]|\bPSVariable\b|\$ExecutionContext\b|\b(Invoke-Expression|iex)\b/i;
+    expect(code.filter((l) => cmdlet.test(l) || alias.test(l) || reflective.test(l))).toEqual([]);
+  });
+
+  // #886 D1: the read-only diagnostics stage. It is the first stage, so a line added to its region (a
+  // function shadowing a cmdlet, `$Stage = ...`, an `if ($Stage -ne 'state') { exit 0 }`) would run for
+  // every later stage; pinning it exactly leaves no code line of the script unpinned.
+  it("state stage is exactly this (read-only diagnostics JSON)", () => {
+    expect(stageLines("state")).toEqual([
+      "if ($Stage -eq 'state') {",
+      "$mp = Get-MpComputerStatus",
+      "$pref = Get-MpPreference",
+      "$os = Get-CimInstance Win32_OperatingSystem",
+      String.raw`$tasks = @(Get-ScheduledTask -TaskPath '\Microsoft\Windows\*' -ErrorAction SilentlyContinue)`,
+      "$info = $tasks | ForEach-Object { $_ | Get-ScheduledTaskInfo -ErrorAction SilentlyContinue }",
+      "$neverRun = @($info | Where-Object { -not $_.LastRunTime -or $_.LastRunTime.Year -lt 2000 }).Count",
+      "$ngen = foreach ($n in NgenExes) {",
+      "$out = (Native { & $n queue status 2>&1 } | Out-String).Trim()",
+      "[ordered]@{ ngen = $n.Substring(11); queue_status = $out }",
+      "}",
+      "$mk = Get-ItemProperty -LiteralPath $maintKey -ErrorAction SilentlyContinue",
+      "$wp = Get-ItemProperty -LiteralPath $wuPolicy -ErrorAction SilentlyContinue",
+      "[ordered]@{",
+      "taken_utc = (Get-Date).ToUniversalTime().ToString('o')",
+      "uptime_s = [int]((Get-Date) - $os.LastBootUpTime).TotalSeconds",
+      "os_build = $os.BuildNumber",
+      "defender = [ordered]@{",
+      "am_service_enabled = $mp.AMServiceEnabled",
+      "realtime_protection_enabled = $mp.RealTimeProtectionEnabled",
+      "antivirus_enabled = $mp.AntivirusEnabled",
+      "signature_version = $mp.AntivirusSignatureVersion",
+      "signature_last_updated_utc = Iso $mp.AntivirusSignatureLastUpdated",
+      "quick_scan_end_utc = Iso $mp.QuickScanEndTime",
+      "full_scan_end_utc = Iso $mp.FullScanEndTime",
+      "disable_realtime_monitoring_pref = $pref.DisableRealtimeMonitoring",
+      "exclusion_path = @($pref.ExclusionPath | Where-Object { $_ })",
+      "exclusion_process = @($pref.ExclusionProcess | Where-Object { $_ })",
+      "exclusion_extension = @($pref.ExclusionExtension | Where-Object { $_ })",
+      "}",
+      "ngen = @($ngen)",
+      "scheduled_tasks = [ordered]@{",
+      "windows_tasks = $tasks.Count",
+      "running = RunningWindowsTasks",
+      "never_run = $neverRun",
+      "disabled = @($tasks | Where-Object State -eq 'Disabled').Count",
+      "}",
+      "automatic_maintenance = [ordered]@{",
+      "maintenance_disabled = $mk.MaintenanceDisabled",
+      "last_start_raw = if ($mk.LastStartTime) { $mk.LastStartTime } else { $null }",
+      "}",
+      "windows_update = [ordered]@{",
+      "wuauserv_start_type = (Get-Service wuauserv).StartType.ToString()",
+      "wuauserv_status = (Get-Service wuauserv).Status.ToString()",
+      "policy_no_auto_update = $wp.NoAutoUpdate",
+      "}",
+      "} | ConvertTo-Json -Depth 5",
+      "exit 0",
+      "}",
+    ]);
+  });
+
+  it("signatures stage is exactly this (preamble, retry loop, report)", () => {
+    expect(stageLines("signatures")).toEqual([
+      "if ($Stage -eq 'signatures') {",
+      "$before = (Get-MpComputerStatus).AntivirusSignatureVersion",
+      "$deadline = (Get-Date).AddMinutes(25)",
+      "$attempt = 0",
+      "while ($true) {",
+      "$attempt++",
+      "try { Update-MpSignature; break }",
+      "catch {",
+      "$busy = ($_.FullyQualifiedErrorId -like 'HRESULT 0x80070652,*') -or ($_.Exception.HResult -eq -2147023278)",
+      "if (-not $busy) { throw }",
+      // PowerShell's ${attempt}, split so it is not read as a JS template placeholder.
+      '"signatures: attempt $' + '{attempt}: another install is in progress (HRESULT 0x80070652)"',
+      "}",
+      'if ((Get-Date) -gt $deadline) { "signatures: FAIL still 0x80070652 after 25 min ($attempt attempts); version $before"; exit 1 }',
+      "Start-Sleep -Seconds 60",
+      "$now = (Get-MpComputerStatus).AntivirusSignatureVersion",
+      'if ($now -ne $before) { "signatures: the other install moved the version to $now"; break }',
+      "}",
+      "$after = Get-MpComputerStatus",
+      '"signatures: $before -> $($after.AntivirusSignatureVersion) (last updated $(Iso $after.AntivirusSignatureLastUpdated))"',
+      "exit 0",
+      "}",
+    ]);
+  });
+
+  it("idle stage is exactly this (not-counted set, maintenance start, preamble, loop)", () => {
+    expect(stageLines("idle")).toEqual([
+      "if ($Stage -eq 'idle') {",
+      String.raw`$notCounted = @('\Microsoft\Windows\Multimedia\SystemSoundsService', '\Microsoft\Windows\Wininet\CacheTask', '\Microsoft\Windows\WDI\ResolutionHost')`,
+      String.raw`$msched = "$env:windir\System32\MSchedExe.exe"`,
+      'if (Test-Path -LiteralPath $msched) { Native { & $msched Start }; "idle: Automatic Maintenance started" } else { "idle: MSchedExe.exe not present; idle tasks only" }',
+      String.raw`Native { & "$env:windir\System32\rundll32.exe" advapi32.dll,ProcessIdleTasks }`,
+      "$quiet = 0; $deadline = (Get-Date).AddMinutes(60)",
+      ...IDLE_LOOP,
+      '"idle: quiet for 3 samples"',
+      "exit 0",
+      "}",
+    ]);
+  });
+
+  // S-a (M12, M13): the last guard on the Defender ruling before the snapshot. The host test stubs this
+  // script, so these lines are the only pin on what the guest checks.
+  it("S-a: check stage is exactly this: real-time on and pref not disabling it, else exit 1; any exclusion, exit 1", () => {
+    expect(stageLines("check")).toEqual([
+      "if ($Stage -eq 'check') {",
+      "$mp = Get-MpComputerStatus",
+      "$pref = Get-MpPreference",
+      "$ex = @($pref.ExclusionPath) + @($pref.ExclusionProcess) + @($pref.ExclusionExtension) | Where-Object { $_ }",
+      'if (-not $mp.RealTimeProtectionEnabled -or $pref.DisableRealtimeMonitoring) { "check: FAIL Defender real-time protection is not on"; exit 1 }',
+      `if (@($ex).Count -gt 0) { "check: FAIL Defender has exclusions: $($ex -join ', ')"; exit 1 }`,
+      '"check: Defender real-time on, no exclusions"',
+      "exit 0",
+      "}",
+    ]);
+  });
+
+  // S-b (M3): a failed full scan is a terminating error under Stop, so the stage exits non-zero.
+  it("S-b: scan stage is exactly this: Start-MpScan with no error override", () => {
+    expect(stageLines("scan")).toEqual([
+      "if ($Stage -eq 'scan') {",
+      "$t = Get-Date",
+      "Start-MpScan -ScanType FullScan",
+      "$mp = Get-MpComputerStatus",
+      '"scan: full scan finished in $([int]((Get-Date) - $t).TotalSeconds)s; FullScanEndTime=$(Iso $mp.FullScanEndTime)"',
+      "$threats = @(Get-MpThreatDetection -ErrorAction SilentlyContinue)",
+      '"scan: threat detections on record: $($threats.Count)"',
+      "exit 0",
+      "}",
+    ]);
+  });
+
+  // S-b (M4): every write that disables maintenance and Windows Update fails closed; only the
+  // Stop-Service of an already-stopped service is tolerated.
+  it("S-b: disable stage is exactly this: the two policy writes and the service, failing closed", () => {
+    expect(stageLines("disable")).toEqual([
+      "if ($Stage -eq 'disable') {",
+      "New-Item -Path $maintKey -Force | Out-Null",
+      "Set-ItemProperty -LiteralPath $maintKey -Name MaintenanceDisabled -Value 1 -Type DWord",
+      "New-Item -Path $wuPolicy -Force | Out-Null",
+      "Set-ItemProperty -LiteralPath $wuPolicy -Name NoAutoUpdate -Value 1 -Type DWord",
+      "Stop-Service wuauserv -Force -ErrorAction SilentlyContinue",
+      "Set-Service wuauserv -StartupType Disabled",
+      '"disable: MaintenanceDisabled=1, AU NoAutoUpdate=1, wuauserv $((Get-Service wuauserv).StartType)"',
+      "exit 0",
+      "}",
+    ]);
+  });
+
+  // S-b (M14): any ngen.exe exit code other than 0 makes the stage exit 1.
+  it("S-b: ngen stage is exactly this: $rc starts at 0 and any non-zero ngen exit sets it to 1", () => {
+    expect(stageLines("ngen")).toEqual([
+      "if ($Stage -eq 'ngen') {",
+      "$rc = 0",
+      "foreach ($n in NgenExes) {",
+      '"== $n executeQueuedItems"',
+      "Native { & $n executeQueuedItems 2>&1 } | Out-String | Write-Output",
+      "$code = $LASTEXITCODE",
+      '"exit=$code"',
+      "if ($code -ne 0) { $rc = 1 }",
+      '"== $n queue status (after)"',
+      "Native { & $n queue status 2>&1 } | Out-String | Write-Output",
+      "}",
+      "exit $rc",
+      "}",
+    ]);
+  });
+});
+
 /** The stubbed test's explicit flag: short HCU timings and pins matching the fixture's files. */
 let fixturePins: { cu: string; provider: string } = { cu: "", provider: "" };
 const testFlag = () => ({
