@@ -5,8 +5,10 @@
  * 117 tasks and from every task R1's development touched, keeps the bar at 0 false DONE accepts
  * and registers gate decision version 3. Round 2 adds: the metadata-only exclusion rule and its
  * recorded exclusions, a fallback restricted to LibreOffice apps, a kept value for every getter
- * type present, and the stated P(k >= 20) figures, recomputed here by exact binomial. It reads,
- * and never changes, v7 and the R1 pack.
+ * type present, and the stated P(k >= 20) figures, recomputed here by exact binomial. #1308 adds:
+ * open item 1 (version 3's merge commit, module and reader digests, pinned below), open item 2
+ * (every #1186 follow-up item with a citable status) and the lead rulings on items 3 and 8. It
+ * reads, and never changes, v7 and the R1 pack.
  */
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
@@ -43,6 +45,61 @@ type Task = {
 };
 
 const DRAFT_PATH = "docs/benchmark/upstream/r2-public-prereg-draft-v1.json";
+const DRAFT_MD = "docs/benchmark/upstream/r2-public-prereg-draft-v1.md";
+const RULING_ID = "outer-20261211T1935Z-r2-rulings";
+/**
+ * Gate decision version 3 as merged by #1256: its merge commit, and the SHA-256 of the module and
+ * of every reader module it calls (v7's gateEvidence.readerModules plus the version 3 module),
+ * taken from the file bytes as v7 pins its readers. Recompute with `git show <commit>:<path> |
+ * sha256sum`.
+ */
+const GATE_V3 = {
+  mergeCommit: "22e3265ae256bdeecf62b184dcf9409fbe5e630e",
+  moduleSha256: "7769e61d901870c0cf87bb7e7aa798143f7b9dc28d4e9ae574febc47d21af368",
+  readerFiles: {
+    "src/gate/docx-document.ts": "d1fd77a9251ae0994d828ba64cc3002dc3a47fbfbb3096bf9dc71157727f4bd0",
+    "src/gate/lo-profile.ts": "ab38ba29bb453de0238633e430db4d97fae6b7c4e1a79e75820a9cd1ef24b7df",
+    "src/gate/ooxml-package.ts": "63e49366df2c11ae90c6704df222bc0db2cbdf51b2ebe63abb809993bb83a4bf",
+    "src/gate/osworld-fail-closed.ts":
+      "7769e61d901870c0cf87bb7e7aa798143f7b9dc28d4e9ae574febc47d21af368",
+    "src/gate/osworld-instruction.ts":
+      "6b7308feb6b589852b9079e67efb055f003f5aaafe279ffa1106b0e3139375d3",
+    "src/gate/osworld-seed-diff.ts":
+      "8ebcbec06be572ce998699446cb1e8f5a69b925770f7eb8dc8845f4c38f20b3d",
+    "src/gate/pptx-document.ts": "a903998a668a4ccdae33c841dd3dcf3f0fed02de7c2a4f1cfa44254393ff43aa",
+    "src/gate/xlsx-document.ts": "125f350d9e4083db1657e4b5c607b9d5e83352ef7a207efc696de79fdd9eb708",
+    "src/gate/xlsx-parts.ts": "81cb4077b583348bebb8e47cccb2bca6b6dd4a673b15b2b6ffa98186a1b69cf1",
+    "src/gate/xlsx-prescan.ts": "196eeae8d0daf3f5616929dffecee2f61190c5fe5f3a13b589fd26bb8e341654",
+    "src/gate/xlsx-structure.ts":
+      "b927001f34b9b4a4a9c3dd04ebf6322ed9154a5f92184064438ef1481dce31cd",
+    "src/gate/xlsx-tree.ts": "b332af6c0deb89caab998c6f89254573f38a3c6414da2edeef39104fdf14c3b5",
+  },
+} as const;
+/** The #1186 c7567349629 follow-up list: its G-loose kinds, then its G-strict blockers, in order. */
+const FOLLOW_UP_KINDS = [
+  "Colour class vs exact or tolerance-50 RGB",
+  "Background of slides no check names (L6)",
+  "Empty text shapes, placeholder count, layout (L1)",
+  "Shape z-order (L8)",
+  "Other deck structure",
+  "Geometry of shapes no check names (L2)",
+  "Position thresholds and object geometry vs gold",
+  "Run formatting outside the checked attributes (L3)",
+  "Paragraph alignment, level, count, whitespace (L4)",
+  "Bullets on unnamed paragraphs (L5)",
+  "Table-cell formatting and structure (L7)",
+  "Other formatting (target attributes the spec leaves open)",
+  "Writer formatting through styles or docDefaults (L9)",
+  "Other direct-vs-effective reads",
+  "Whitespace-only runs (L10)",
+  "Writer structure: page-break count, table count/position, empty paragraphs, paragraph index, run segmentation, containers",
+  "Text the gate leaves open (extra text, placement, displayed field result)",
+  "Letter case the gate leaves open",
+  "Table cell content",
+  "Media identity and slide",
+  "G-strict: c82632a4, the seed diff refutes every picture insert",
+  "G-strict: K1, the gate judges the DONE-time file, OSWorld saves first",
+];
 const V7_PATH = "docs/benchmark/upstream/r1-public-prereg-v7.json";
 const PACK = "docs/research/experiments/m2-r1-measured-v7";
 const draft = json(DRAFT_PATH);
@@ -301,17 +358,127 @@ describe("R2 pre-registration draft v1: shape", () => {
     expect((draft.analysis as Obj).primaryOutcome).toMatch(/Bar: 0\./);
   });
 
-  it("registers gate decision version 3, its digest a placeholder until #1256's merge commit", () => {
+  it("registers gate decision version 3 with #1256's merge commit, module and reader digests (open item 1)", () => {
     const gate = draft.gateDecision as Obj;
     expect(gate.family).toBe("osworld-instruction");
     expect(gate.version).toBe("3");
     expect(gate.pr).toBe("#1256");
-    for (const field of ["moduleSha256", "mergeCommit"]) {
-      const v = gate[field] as string;
-      expect(v === "PENDING_1256_MERGE" || HEX64.test(v) || /^[0-9a-f]{40}$/.test(v), field).toBe(
-        true,
-      );
+    // No placeholder survives anywhere in the draft or its markdown.
+    for (const text of [read(DRAFT_PATH), read(DRAFT_MD)]) expect(text).not.toMatch(/PENDING_1256/);
+    const pending = (v: unknown): boolean =>
+      typeof v === "string"
+        ? v.startsWith("PENDING_")
+        : v !== null && typeof v === "object" && Object.values(v).some(pending);
+    expect(pending(gate), "a PENDING_ value in gateDecision").toBe(false);
+    // Pinned literals, recomputed from the bytes on this branch (as v7 pins its readers).
+    expect(gate.mergeCommit).toBe(GATE_V3.mergeCommit);
+    expect(gate.moduleSha256).toBe(GATE_V3.moduleSha256);
+    expect(sha(gate.module as string)).toBe(GATE_V3.moduleSha256);
+    const readers = gate.readerModules as Obj;
+    expect(readers.computedAt).toBe(GATE_V3.mergeCommit);
+    const files = readers.files as Record<string, string>;
+    const v7Files = (((json(V7_PATH).gateEvidence as Obj).readerModules as Obj).files ??
+      {}) as Record<string, string>;
+    expect(Object.keys(v7Files)).toHaveLength(11);
+    expect(Object.keys(files).sort()).toEqual(
+      [...Object.keys(v7Files), "src/gate/osworld-fail-closed.ts"].sort(),
+    );
+    expect(files).toEqual({ ...GATE_V3.readerFiles });
+    for (const [rel, digest] of Object.entries(files)) expect(sha(rel), rel).toBe(digest);
+    // Version 3 re-pins v7's readers unchanged (#1256 changed none of them).
+    for (const [rel, digest] of Object.entries(v7Files)) expect(files[rel], rel).toBe(digest);
+    // The markdown states the same pins.
+    const md = read(DRAFT_MD);
+    expect(md).toContain(GATE_V3.moduleSha256);
+    expect(md).toContain(GATE_V3.mergeCommit);
+  });
+
+  it("records every #1186 follow-up item with a status it can cite (open item 2)", () => {
+    const list = (((draft.reasonForRevision as Obj).measuredR1 as Obj).differentialAudit as Obj)
+      .followUpList as Obj;
+    const items = list.items as Obj[];
+    expect(Array.isArray(items)).toBe(true);
+    expect(items.map((i) => i.kind)).toEqual(FOLLOW_UP_KINDS);
+    for (const i of items) {
+      const where = String(i.kind);
+      expect(["merged", "ruled", "open"], where).toContain(i.status);
+      expect(String(i.basis ?? ""), where).toMatch(/\S/);
+      if (i.status === "merged") {
+        expect(i.pr, where).toMatch(/^#\d+$/);
+        expect(i.mergeCommit, where).toMatch(/^[0-9a-f]{40}$/);
+        if (i.pr === "#1256") expect(i.mergeCommit, where).toBe(GATE_V3.mergeCommit);
+      } else {
+        expect(i.mergeCommit, where).toBeUndefined();
+      }
+      if (i.status === "ruled") {
+        const r = i.ruling as Obj;
+        expect(r?.at, where).toMatch(/^2026-\d\d-\d\d/);
+        expect(r?.ref, where).toMatch(/\S/);
+      }
     }
+    // Only #1256 has merged; nothing else touched the gate before this record.
+    expect(items.filter((i) => i.status === "merged").map((i) => i.kind)).toEqual([
+      "Colour class vs exact or tolerance-50 RGB",
+      "Empty text shapes, placeholder count, layout (L1)",
+      "Shape z-order (L8)",
+    ]);
+    const counts = list.counts as Obj;
+    for (const s of ["merged", "ruled", "open"])
+      expect(counts[s], s).toBe(items.filter((i) => i.status === s).length);
+    // Any open item is stated plainly in the record and in the markdown.
+    const open = items.filter((i) => i.status === "open").length;
+    expect(open).toBeGreaterThan(0);
+    expect(list.state).toMatch(new RegExp(`^OPEN: ${open} of ${items.length} items`));
+    expect(read(DRAFT_MD)).toMatch(
+      new RegExp(`\\*\\*Open item 2 is still open: ${open} of ${items.length} follow-up items`),
+    );
+  });
+
+  it("records the lead rulings outer-20261211T1935Z-r2-rulings on items 3 and 8, and the 35 x 4 row", () => {
+    const open = draft.openItems as Obj[];
+    expect(open.map((o) => o.item)).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9]);
+    const byItem = (n: number) => open.find((o) => o.item === n) as Obj;
+    expect(byItem(1).status).toBe("done");
+    expect(byItem(1).basis).toContain(GATE_V3.mergeCommit);
+    expect(byItem(2).status).toBe("open");
+    const r3 = byItem(3).ruling as Obj;
+    expect(byItem(3).status).toBe("ruled");
+    expect(r3.requestId).toBe(RULING_ID);
+    expect(r3).toMatchObject({ taskSet: "primary", tasks: 35 });
+    expect(r3.fleetImage).toMatch(/re-pin approved/);
+    expect(r3.fleetImage).toMatch(/one VM job under the VM lock/);
+    expect(primaryIds).toHaveLength(r3.tasks as number);
+    const r8 = byItem(8).ruling as Obj;
+    expect(byItem(8).status).toBe("ruled");
+    expect(r8.requestId).toBe(RULING_ID);
+    expect(r8).toMatchObject({ minAcceptedDone: 20, trialsPerTask: 4, gatedTrials: 140 });
+    for (const n of [4, 5, 6, 7, 9]) expect(byItem(n).status, `item ${n}`).toBe("open");
+    // The ruled count is the smallest trials per task with P(k >= 20) >= 0.8 at 21/115.
+    const p = 21 / 115;
+    const smallest = [1, 2, 3, 4, 5, 6].find((m) => binomTail(35 * m, 20, p) >= 0.8);
+    expect(smallest).toBe(r8.trialsPerTask);
+    const perTask = r8.pKAtLeast20ByTrialsPerTask as Record<string, number>;
+    expect(Object.keys(perTask)).toEqual(["3", "4"]);
+    for (const [m, v] of Object.entries(perTask))
+      expect(Math.abs(v - binomTail(35 * Number(m), 20, p)), m).toBeLessThan(0.0005);
+    expect(perTask).toEqual({ "3": 0.457, "4": 0.911 });
+    const n = draft.n as Obj;
+    expect(n.minAcceptedDone).toBe(r8.minAcceptedDone);
+    const ruled = (n.probabilities as Obj).asRuled as Obj;
+    expect(ruled.gatedTrials).toBe(primaryIds.length * 4);
+    expect(Math.abs((ruled.expectedK as number) - 140 * p)).toBeLessThan(0.005);
+    expect(Math.abs((ruled.pKAtLeast20 as number) - binomTail(140, 20, p))).toBeLessThan(0.0005);
+    // The 'What to expect' table keeps its four rows and adds the ruled 35 x 4 row.
+    const md = read(DRAFT_MD);
+    for (const row of [
+      "| Primary as drafted in round 1 (56 × 2) | 112 | 20.5 | 0.58 |",
+      "| Fallback as drafted in round 1 (21 × 5) | 105 | 19.2 | 0.46 |",
+      "| Primary after round 2 (35 × 2) | 70 | 12.8 | 0.023 |",
+      "| Fallback after round 2 (3 × 5) | 15 | 2.7 | 0 |",
+      "| Primary as ruled (35 × 4) | 140 | 25.6 | 0.91 |",
+    ])
+      expect(md).toContain(row);
+    expect(md).toContain(RULING_ID);
   });
 
   it("states the ungradable, attempt and eligibility rules and an n justification", () => {

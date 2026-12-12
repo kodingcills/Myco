@@ -1,7 +1,10 @@
-# scripts/ci-hygiene-check.py's only dependency, for CI's `ci hygiene (workflows)` job.
+# scripts/ci-hygiene-check.py's only dependency, for CI's `ci hygiene (workflows)` job and
+# the `Install PyYAML (hash pinned)` step of the required `check` job and its macOS shards.
 # Install with: pip install --require-hashes --only-binary :all: --no-deps -r scripts/ci-hygiene-requirements.txt
-# Hashes from https://pypi.org/pypi/PyYAML/6.0.3/json: the CPython 3.12 manylinux x86_64
-# wheel (what the job's ubuntu-latest + Python 3.12 installs) and the sdist.
+# Hashes from https://pypi.org/pypi/PyYAML/6.0.3/json: the CPython 3.12 wheels for manylinux
+# x86_64 (ubuntu-latest), macOS arm64 and macOS x86_64 (macos-latest), and the sdist.
 pyyaml==6.0.3 \
     --hash=sha256:ba1cc08a7ccde2d2ec775841541641e4548226580ab850948cbfda66a1befcdc \
+    --hash=sha256:fc09d0aa354569bc501d4e787133afc08552722d3ab34836a80547331bb5d4a0 \
+    --hash=sha256:7f047e29dcae44602496db43be01ad42fc6f1cc0d8cd6c83d342306c32270196 \
     --hash=sha256:d76623373421df22fb4cf8817020cbb7ef15c725b9d5e45f17e189bfc384190f
