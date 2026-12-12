@@ -77,7 +77,32 @@ The record is the `openItems` list in the JSON.
 2. **Open.** The differential audit's follow-up list merged, or each item ruled on. Status below.
 3. **Ruled: primary set** (35 tasks). Fleet-image re-pin approved, as one VM job under the VM lock.
    Lead ruling `outer-20261211T1935Z-r2-rulings`, relayed in #1308.
-4. Task set pinned: the pinned importer reproduces the chosen ids, hashes and exclusions exactly.
+4. **Done (#1320).** Task set pinned: the pinned importer reproduces the chosen ids, hashes and
+   exclusions exactly. `src/benchmark/upstream/r2-taskset.ts` at `0ad41bee` derives the 56
+   candidates, their 21 exclusions, the 35 primary tasks and the 3 fallback tasks. The JSON
+   record's `basis` lists exactly what is compared, what is pinned and what is out of scope; in
+   short:
+   - Compared: `test/benchmark/upstream-r2-taskset.test.ts` compares the derived data with
+     `taskSelection` and fails on a difference in the pin, the task list and each task's id,
+     file, hash, related apps, exclusion reasons and set memberships, each exclusion's first
+     reason, reasons and reason texts (clause by clause), `candidateRule.count`, the `count` and
+     `countBeforeExclusion` of `primaryRule` and `fallbackRule`, every number in
+     `exclusionRule.counts`, the numbers in `exclusionRule.counts.statement`'s
+     primary and fallback sentences, the three fallback ids with their hashes in
+     `fallbackRule.derivation`, and the count that `primaryRule.requires` (35), `provenance` (56)
+     and `disjointFromR1` (56) each restate.
+   - Pinned by exact text in the test, not derived: the statement's round-1 fallback history
+     (21, 17, 1 and 5 tasks), the rest of `fallbackRule.derivation` (its round-1 part, and its
+     last sentence on the three fallback tasks' setup steps, open types, download hosts and
+     result getter), `fallbackRule.roundOneCount` (21) and the three parenthesised notes in the
+     `NEEDS_LIVE_SITE` reason texts. Pinned by SHA-256: the rule wording.
+   - Out of item 4's scope and not compared: every other field of `taskSelection`, the
+     descriptive per-task fields `setupPrograms`, `setupOpens`, `resultGetters` and
+     `expectedGetters`, the orders and the update wording the `basis` names.
+
+   The test runs offline from a snapshot of OSWorld's git objects at the pin
+   (`benchmark/upstream/r2-taskset/osworld-0ad41bee-r2-inputs.json.gz`, SHA-256 `541c14d9…`), each
+   object verified by its git id back to the pinned commit.
 5. R2 gate specs written from the instructions alone, by authors who did not read the #700 rows, digested, and arm (b)'s split measured.
 6. Parity plan pinned: a seeded sample, scripts by a non-spec author, and a setup check on every R2 task.
 7. G1 (every getter type in the chosen set), G2, G4 (and G6 if needed) implemented and pinned.
