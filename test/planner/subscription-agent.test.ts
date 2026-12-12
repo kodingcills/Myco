@@ -28,7 +28,7 @@ import {
   PLANNER_FIXED_ENV,
 } from "../../src/baseline/hcu-shell-live/planner.ts";
 import type { Action } from "../../src/baseline/index.ts";
-import { createPlanner, PROMPT, SONNET } from "../../src/baseline/planner.ts";
+import { createPlanner, MAX_OUTPUT, PROMPT, SONNET } from "../../src/baseline/planner.ts";
 import { readSecretFromFile, resolveAnthropicKey } from "../../src/baseline/secret-file.ts";
 import {
   API_CREDENTIAL_NAMES,
@@ -904,6 +904,166 @@ describe("B1: a reply cut off at the output ceiling halts (planner-output-trunca
     const claude = fakeClaude([...EDIT, ...LOG].map(atCeiling));
     const r = await subRun(ws, claude);
     expect(r.code).toBe(PLAN_RUN_EXIT.ALL_VERIFIED);
+  });
+});
+
+describe("round 3 B1: a reply flagged as cut off halts even when its text decodes to a decision (as src/baseline/planner.ts throws)", () => {
+  // The step's first reply is a valid decision; only its end says it was cut off.
+  const decided = reply.click;
+
+  it.each([
+    [
+      "Q1: max_tokens on the assistant and the result event, 1024 output tokens",
+      stream(
+        init(),
+        assistant("max_tokens"),
+        result(decided, { usage: usage(OUTPUT_CEILING), stop_reason: "max_tokens" }),
+      ),
+    ],
+    [
+      "max_tokens on the result event alone",
+      stream(init(), result(decided, { stop_reason: "max_tokens" })),
+    ],
+    [
+      "Q15: max_tokens on an assistant event alone, 20 output tokens",
+      stream(init(), assistant("max_tokens"), result(decided, { usage: usage(20) })),
+    ],
+    [
+      "max_tokens on an assistant event alone, the result ended end_turn",
+      stream(init(), assistant("max_tokens"), result(decided, { stop_reason: "end_turn" })),
+    ],
+    [
+      "1025 output tokens, one above the ceiling, no stop reason",
+      stream(init(), result(decided, { usage: usage(OUTPUT_CEILING + 1) })),
+    ],
+    [
+      "Q14: 5000 output tokens, no stop reason",
+      stream(init(), result(decided, { usage: usage(5000) })),
+    ],
+    [
+      "1025 output tokens with end_turn",
+      stream(
+        init(),
+        result(decided, { usage: usage(OUTPUT_CEILING + 1), stop_reason: "end_turn" }),
+      ),
+    ],
+    [
+      "max_tokens with no usage",
+      stream(init(), result(decided, { usage: undefined, stop_reason: "max_tokens" })),
+    ],
+  ])("%s: exit 11 planner-output-truncated, no outcome, no desktop action", async (_l, stdout) => {
+    // The reply really does decode: only the cut-off flag stops it.
+    expect(subscriptionReplyDecision(decided)).toEqual({
+      tool: "click",
+      arguments: { x: 480, y: 120 },
+    });
+    const r = await expectHalt({ stdout }, "planner-output-truncated");
+    expect(r.trace.verified).toEqual([]);
+    expect(r.trace.rounds).toEqual([]);
+  });
+
+  it("a cut-off decided reply on step 2 halts there; step 1's verified work stays", async () => {
+    const ws = workspace();
+    const cut = {
+      stdout: stream(
+        init(),
+        assistant("max_tokens"),
+        result(LOG[0] ?? reply.done, { stop_reason: "max_tokens" }),
+      ),
+    };
+    const claude = fakeClaude([...ok(EDIT), cut, ...ok(LOG)]);
+    const r = await subRun(ws, claude);
+    expect(r.code).toBe(PLAN_RUN_EXIT.HARNESS_HALT);
+    expect(r.trace.outcome).toBeNull();
+    expect(r.trace.refusal).toMatchObject({ code: "planner-output-truncated", stepId: "log-done" });
+    expect(r.trace.verified).toEqual(["title-note"]);
+    // Step 1's four actions only: the cut-off ctrl+s of step 2 was never executed.
+    expect(r.desk.actions).toHaveLength(4);
+    expect(claude.calls).toHaveLength(EDIT.length + 1);
+  });
+
+  it.each([
+    ["pause_turn", "pause_turn"],
+    ["an unknown stop reason (V23)", "tool_use"],
+    ["an unknown string", "something_new"],
+    // The reference compares stop_reason === "max_tokens"; a wrapped value is not it.
+    ["array-wrapped max_tokens (not max_tokens, as in the reference)", ["max_tokens"]],
+    ["end_turn", "end_turn"],
+    ["stop_sequence", "stop_sequence"],
+  ])(
+    "a decided reply ended %s stays the agent's decision: ALL_VERIFIED, no halt",
+    async (_l, stop) => {
+      const ws = workspace();
+      const claude = fakeClaude(
+        [...EDIT, ...LOG].map((t) => ({
+          stdout: stream(init(), assistant(stop), result(t, { stop_reason: stop })),
+        })),
+      );
+      const r = await subRun(ws, claude);
+      expect(r.code).toBe(PLAN_RUN_EXIT.ALL_VERIFIED);
+      expect(r.trace.agent.subscription.halt).toBeNull();
+      expect(r.desk.actions).toHaveLength(5);
+    },
+  );
+
+  it("a decided reply at exactly the ceiling ended end_turn stays the agent's (not flagged)", async () => {
+    const ws = workspace();
+    const claude = fakeClaude(
+      [...EDIT, ...LOG].map((t) => ({
+        stdout: stream(
+          init(),
+          assistant("end_turn"),
+          result(t, { usage: usage(OUTPUT_CEILING), stop_reason: "end_turn" }),
+        ),
+      })),
+    );
+    const r = await subRun(ws, claude);
+    expect(r.code).toBe(PLAN_RUN_EXIT.ALL_VERIFIED);
+    expect(r.trace.agent.subscription.halt).toBeNull();
+  });
+
+  it("the ceiling is the reference planner's: OUTPUT_CEILING is MAX_OUTPUT, 1024", () => {
+    expect(OUTPUT_CEILING).toBe(MAX_OUTPUT);
+    expect(OUTPUT_CEILING).toBe(1024);
+  });
+});
+
+describe("round 3 B2: a spawn failure halts planner-spawn-failed (a harness fault, never AGENT_FAILED)", () => {
+  it("a seam whose spawn throws: exit 11, no outcome, no desktop action, every working directory removed", async () => {
+    const ws = workspace();
+    const claude = fakeClaude(ok([...EDIT, ...LOG]));
+    const dirs = workdirs();
+    let spawns = 0;
+    const r = await subRun(ws, claude, {
+      dirs,
+      seam: {
+        spawn: () => {
+          spawns += 1;
+          throw new Error("spawn claude ENOENT");
+        },
+      },
+    });
+    expect(r.code).toBe(PLAN_RUN_EXIT.HARNESS_HALT);
+    expect(r.trace.exit).toEqual({ code: 11, name: "HARNESS_HALT" });
+    expect(r.trace.outcome).toBeNull();
+    expect(r.trace.refusal).toEqual({
+      stage: "model-route",
+      code: "planner-spawn-failed",
+      stepId: "title-note",
+      detail: expect.any(String),
+    });
+    expect(r.trace.agent.subscription.halt).toEqual({
+      code: "planner-spawn-failed",
+      detail: expect.any(String),
+    });
+    expect(r.desk.actions).toEqual([]);
+    expect(r.seen.gate).toEqual([]);
+    expect(spawns).toBe(1);
+    expect(claude.calls).toEqual([]);
+    expect(dirs.made).toHaveLength(1);
+    expect(dirs.removed).toEqual(dirs.made);
+    for (const dir of dirs.made) expect(existsSync(dir)).toBe(false);
+    noKeyRead();
   });
 });
 

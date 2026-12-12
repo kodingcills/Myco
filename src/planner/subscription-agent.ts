@@ -34,10 +34,13 @@
  * The one in-task relaunch is that transient retry: the SAME turn (same screenshot, same
  * instruction) is sent again after a backoff, at most `MAX_TRANSIENT_RETRIES` times per run; it
  * spends no turn of the step budget and is counted in the run's record. A refusal
- * (`stop_reason: "refusal"`) halts `planner-refusal`. Only a clean, complete call is the agent's
- * turn: a reply that decodes to no decision ends the step `AGENT_FAILED`, as on the API route,
- * unless it may be cut off: `stop_reason: "max_tokens"` on its result or any assistant event, or
- * output tokens at or above `OUTPUT_CEILING`, halts `planner-output-truncated`; an unreadable
+ * (`stop_reason: "refusal"`) halts `planner-refusal`. A reply the CLI flags as cut off
+ * (`stop_reason: "max_tokens"` on its result or any assistant event, or output tokens above
+ * `OUTPUT_CEILING`) halts `planner-output-truncated` whatever its text decodes to, as the API
+ * route's planner throws on it. Only a clean, complete call is the agent's turn: a decided reply
+ * at exactly the ceiling, with no usage, or with any other stop reason is the agent's decision; a
+ * reply that decodes to no decision ends the step `AGENT_FAILED`, as on the API route, unless it
+ * may be cut off: output tokens at the ceiling halt `planner-output-truncated`; an unreadable
  * output-token count halts `planner-output-unmeasured`; any stop reason other than `end_turn` or
  * `stop_sequence` halts `planner-stop-reason-unknown`.
  *
@@ -106,7 +109,8 @@ export const SUBSCRIPTION_ROUTE_DIFFERENCES: readonly string[] = [
   "transport: one headless Claude Code call per turn on the Claude subscription (claude -p --input-format stream-json --output-format stream-json --verbose, the hcu+shell arm's PLANNER_ARGV), where the API route makes POST /v1/messages calls with a key from --secrets-file",
   "prompt: the user message is the API route's, byte for byte (the C1 PROMPT, then the step instruction as Task:); but Claude Code adds its own default system prompt, which the API route does not send",
   "model id: both request claude-sonnet-5-5; this route also checks the model the CLI reports on its system/init event on every call (planner-model-mismatch halts), which the API route does not read back",
-  "output ceiling: 1024 tokens on both, set here by CLAUDE_CODE_MAX_OUTPUT_TOKENS in the child's environment, on the API route by max_tokens. A reply cut off at the ceiling is a harness fault on both, but they end differently in plan run: the API route's planner throws on stop_reason max_tokens, and plan run ends that step AGENT_FAILED (exit 8), its bucket for every failed call; this route halts planner-output-truncated (exit 11, no outcome) when a reply that decodes to no decision carries stop_reason max_tokens on its result or any assistant event, or reports output tokens at or above the ceiling. What the real CLI emits at the ceiling is unverified until the first real run records a fixture",
+  "output ceiling: 1024 tokens on both, set here by CLAUDE_CODE_MAX_OUTPUT_TOKENS in the child's environment, on the API route by max_tokens. A reply flagged as cut off is a harness fault on both, whatever its text decodes to, but they end differently in plan run: the API route's planner throws on stop_reason max_tokens and on output tokens above the ceiling, and plan run ends that step AGENT_FAILED (exit 8), its bucket for every failed call; this route halts planner-output-truncated (exit 11, no outcome) when a reply carries stop_reason max_tokens on its result or any assistant event, or reports output tokens above the ceiling, before any decision is executed. A decided reply at exactly the ceiling without max_tokens is the agent's decision on both; a reply with no decision at exactly the ceiling also halts here (the API route's planner returns it as no decision). What the real CLI emits at the ceiling is unverified until the first real run records a fixture",
+  "stop reasons on a decided reply: a reply that decodes to a decision and ends with any stop reason other than refusal or max_tokens (pause_turn, or one this route does not know) is the agent's decision, as on the API route, whose planner has no rule for them; only a reply with no decision halts planner-stop-reason-unknown",
   "model refusal: on stop_reason refusal the API route's planner throws, and plan run ends that step AGENT_FAILED (exit 8); this route halts planner-refusal (exit 11, no outcome), whatever the reply decodes to, because the repo's planner treats a refusal as a failed call, not an agent decision (CLAUDE.md section 6)",
   "unreadable end of a reply: a reply that decodes to no decision and whose output-token count cannot be read halts planner-output-unmeasured, and one whose stop reason is anything but end_turn or stop_sequence halts planner-stop-reason-unknown (exit 11), since a cut-off cannot be ruled out; the API route has no such case (its planner refuses a response without verified usage)",
   "input ceiling: the API route counts tokens first (count_tokens) and refuses a turn over 4000 input tokens before the call; this route makes no pre-count (Claude Code's own system prompt alone is larger) and records the prompt tokens the CLI reports, cache reads and writes included",
@@ -384,19 +388,28 @@ export function openSubscriptionModel(opts: SubscriptionModelOptions): Subscript
               "the model refused the request (stop_reason refusal); not an agent decision",
             );
           const call = { model: SUBSCRIPTION_MODEL, usage: read.usage };
-          const decision = subscriptionReplyDecision(read.text);
-          if (decision !== undefined) return { calls: [call], decision };
-          // A reply with no decision is the agent's turn only when it is known to be complete.
-          // A cut-off at the output ceiling is a harness fault (src/baseline/planner.ts): halt.
           const completion = read.usage.completion;
-          if (
-            stops.includes("max_tokens") ||
-            (completion !== undefined && completion >= OUTPUT_CEILING)
-          )
-            return stop(
+          const truncated = (): never =>
+            stop(
               "planner-output-truncated",
               `the reply was cut off at the ${OUTPUT_CEILING}-token output ceiling; a partial reply is not an agent decision`,
             );
+          // A reply the CLI flags as cut off is a harness fault whatever its text decodes to, as
+          // in the API route's planner (src/baseline/planner.ts throws on stop_reason max_tokens
+          // and on output tokens above the ceiling; CLAUDE.md section 6): halt, before any
+          // decision is returned. Exactly at the ceiling without max_tokens is not flagged.
+          if (
+            stops.includes("max_tokens") ||
+            (completion !== undefined && completion > OUTPUT_CEILING)
+          )
+            return truncated();
+          const decision = subscriptionReplyDecision(read.text);
+          // Any other stop reason on a decided reply (pause_turn, an unknown one) leaves it the
+          // agent's, as in the API route's planner, which has no rule for them.
+          if (decision !== undefined) return { calls: [call], decision };
+          // A reply with no decision is the agent's turn only when it is known to be complete:
+          // one at the ceiling may be cut off, so it halts too.
+          if (completion !== undefined && completion >= OUTPUT_CEILING) return truncated();
           if (completion === undefined)
             return stop(
               "planner-output-unmeasured",
