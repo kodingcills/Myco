@@ -256,7 +256,7 @@ describe("fleet image definition: the a11y stack and OSWorld's action interface 
     const body = run?.[1] ?? "";
     expect(body.trimEnd().endsWith("> /etc/xdg/mimeapps.list")).toBe(true);
     const entries = Object.fromEntries(
-      [...body.matchAll(/'([a-z0-9.+-]+\/[a-z0-9.+-]+)=([a-z0-9-]+\.desktop)'/g)].map((m) => [
+      [...body.matchAll(/'([a-z0-9.+-]+\/[a-z0-9.+-]+)=([A-Za-z0-9.-]+\.desktop)'/g)].map((m) => [
         m[1],
         m[2],
       ]),
@@ -271,6 +271,14 @@ describe("fleet image definition: the a11y stack and OSWorld's action interface 
       "application/vnd.openxmlformats-officedocument.presentationml.presentation":
         "libreoffice-impress.desktop",
       "application/vnd.oasis.opendocument.presentation": "libreoffice-impress.desktop",
+      // #1315: the R2 primary set's viewers, editor and file manager.
+      "application/pdf": "org.gnome.Evince.desktop",
+      "image/png": "org.gnome.eog.desktop",
+      "image/jpeg": "org.gnome.eog.desktop",
+      "application/json": "org.gnome.gedit.desktop",
+      "text/plain": "org.gnome.gedit.desktop",
+      "inode/directory": "org.gnome.Nautilus.desktop",
+      "video/mp4": "vlc.desktop",
     });
     // Written before the image drops to the guest user (root owns /etc/xdg).
     expect(stage.indexOf("> /etc/xdg/mimeapps.list")).toBeLessThan(stage.indexOf("\nUSER user"));
