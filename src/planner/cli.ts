@@ -64,6 +64,12 @@
  * metered against `--spend-cap-usd`. Its only output is a `myco.planner.recording/1` file at
  * `--out` and a `myco.planner.propose-result/1` document on stdout; nothing is approved,
  * registered, sealed or run, and `run` is unchanged by it.
+ *
+ * `myco plan preflight` (`planPreflightMain`) checks the guest end of `run --live` on its own:
+ * `--guest-vm` as `run` checks it, then the run's own once-per-run guest set-up through the
+ * `PlanRunLive.preflight` seam (`c1ShellGuest(...).preflight`), then the tunnel closed. It reads
+ * no key, plan, approvals or policy config, writes nothing on the host or the guest, and runs no
+ * step. Exit 0 ready, 8 when the set-up fails (the stage named), 3 usage.
  */
 import {
   existsSync,
@@ -74,8 +80,10 @@ import {
   writeFileSync,
 } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { PlannerHalt } from "../baseline/hcu-shell-live/planner.ts";
 import { isSafeId } from "../gate/api.ts";
 import { fileEvidenceReader, type TaskRegistry } from "../gate/gate.ts";
+import type { SpawnFn } from "../pilot/claude-cli.ts";
 import { loadPolicyConfig } from "../policy/config.ts";
 import type { PolicyRecord } from "../policy/guard.ts";
 import { type AgentScript, AgentScriptRefused, loadAgentScript, scriptedAgent } from "./agents.ts";
@@ -86,7 +94,7 @@ import {
   c1PlanRefusal,
   isC1DoneCheckKind,
 } from "./c1-desktop.ts";
-import { guestVmProblem } from "./c1-guest.ts";
+import { type C1GuestPreflight, guestVmProblem } from "./c1-guest.ts";
 import { type RunEventsIo, type RunEventsWriter, runEventsWriter } from "./events.ts";
 import {
   LIVE_MODEL,
@@ -129,6 +137,19 @@ import {
   type StepGate,
 } from "./run.ts";
 import { agentWriteProblem, sealReferences, sealRefusal } from "./seal.ts";
+import {
+  MODEL_ROUTE_FLAG_VALUE,
+  openSubscriptionModel,
+  SUBSCRIPTION_MODEL,
+  SUBSCRIPTION_ROUTE,
+  type SubscriptionEnv,
+  type SubscriptionModel,
+  type SubscriptionRouteRecord,
+  SubscriptionSeamRefused,
+  type SubscriptionWorkdir,
+  subscriptionBackend,
+  subscriptionEnvRefusal,
+} from "./subscription-agent.ts";
 
 /** One exit code per outcome; each is distinct. Documented in docs/planner/plan-run.md. */
 export const PLAN_RUN_EXIT = {
@@ -143,6 +164,13 @@ export const PLAN_RUN_EXIT = {
   AGENT_FAILED: 8,
   FAILED: 9,
   PROPOSAL_REFUSED: 10,
+  /**
+   * The subscription route's transport halted the run (#1224): auth, billing, usage quota, an
+   * API-key or unknown auth source, a model mismatch, a timeout, a transport or spawn failure,
+   * an error result, retries spent on a transient limit, a model refusal, and a reply with no
+   * decision that may be cut off at the output ceiling. A harness fault, never an agent outcome.
+   */
+  HARNESS_HALT: 11,
 } as const;
 
 export type PlanRunExitName = keyof typeof PLAN_RUN_EXIT;
@@ -164,6 +192,14 @@ export const LIVE_DESKTOP_UNAVAILABLE =
   "--live: no desktop or guest connection was handed in; no plan, approvals, proposal, policy config or key was read, and nothing ran";
 
 /**
+ * Why `--model-route subscription` refuses when `planRunMain` is called without the
+ * `PlanRunLive.subscription` seam: there is no headless Claude Code to spawn. Refused with the
+ * agent flags, before any input file is read.
+ */
+export const SUBSCRIPTION_SPAWN_UNAVAILABLE =
+  "--model-route subscription: no headless Claude Code spawn was handed in; no plan, approvals, proposal or policy config was read, and nothing ran";
+
+/**
  * What a run whose seal is refused tells the operator (#1266 N1). It stopped before the worker
  * acted; the run directory now carries the marker, so the way on is a fresh set-up under a new
  * `--run`, never this run directory again with `--first-run`. Fixed text: it quotes no path.
@@ -178,7 +214,9 @@ export const PLAN_RUN_USAGE = `usage:
                  | --agent real --agent-kind <kind> --model <id> --replay <trace>
                  | --agent real --agent-kind <kind> --model ${LIVE_MODEL} --live
                    --secrets-file <path> --spend-cap-usd <n> --policy-config <file>
-                   --guest-vm <dir>)
+                   --guest-vm <dir>
+                 | --agent real --agent-kind <kind> --model ${SUBSCRIPTION_MODEL} --live
+                   --model-route ${MODEL_ROUTE_FLAG_VALUE} --policy-config <file> --guest-vm <dir>)
                 (--approve-all | --approvals <file>) --trace <file> [--max-rounds <n>]
                 [--first-run] [--events <file>]
 
@@ -194,9 +232,14 @@ Runs a plan through operator approval, then the real gate. Approval is never imp
 --guest-vm: with --live, the absolute path of the C1 VM folder holding scripts/vssh and
         ssh_config (host myco-win11), as the C1 sweep's ~/VMs/myco-win11. The guest is used
         as it is: never reset. The agent token is read from the guest and kept in memory.
+--model-route ${MODEL_ROUTE_FLAG_VALUE}: with --live, drive the model through headless Claude Code
+        on the Claude subscription instead of the Messages API: no key is read, and
+        --secrets-file and --spend-cap-usd are refused. Refused if an API-key variable is
+        set. The run is labelled ${SUBSCRIPTION_ROUTE} and is not like-for-like
+        with the C1 API arm. A transport fault halts the run (exit 11).
 exit: 0 all verified, 1 step refuted, 2 step uncertain, 3 usage, 4 no progress,
       5 round limit, 6 approval rejected, 7 invalid plan, 8 agent failed, 9 failed,
-      10 proposal refused
+      10 proposal refused, 11 harness halt (subscription route)
 `;
 
 export interface PlanRunIO {
@@ -231,6 +274,32 @@ export interface PlanRunLive {
   readonly guest?: C1GuestConnector;
   /** Builds the model client from the key read from `--secrets-file`. Default: `liveModelClient`. */
   readonly client?: LiveClientFactory;
+  /**
+   * `myco plan preflight`'s guest check: the real one from the shell (`c1ShellGuest(...)
+   * .preflight`), a fake in tests. Only `preflight` uses it; `run` never calls it.
+   */
+  readonly preflight?: C1GuestPreflight;
+  /**
+   * The subscription route's headless Claude Code (#1224): the real `spawn` from the shell, a
+   * fake in tests. Used only with `--live --model-route subscription`; without it that route is
+   * refused at the arguments. The API route never reads it.
+   */
+  readonly subscription?: SubscriptionSeam;
+}
+
+/**
+ * What the subscription route needs to run headless Claude Code. No key: there is none. Of the
+ * parent environment only its NAMES (`envNames`, checked by the preflight) and the child
+ * allowlist's values (`childEnv`) cross in; anything else in `childEnv` refuses the route.
+ */
+export interface SubscriptionSeam extends SubscriptionEnv {
+  readonly spawn: SpawnFn;
+  /** The `claude` executable. */
+  readonly command: string;
+  /** Each call's working directory: a fresh empty directory, removed after the call. */
+  readonly workdir: SubscriptionWorkdir;
+  /** Waits before a transient retry. Default: a real timer. */
+  readonly sleep?: (ms: number) => Promise<void>;
 }
 
 // ---------------------------------------------------------------------------
@@ -255,6 +324,7 @@ const VALUE_FLAGS = [
   "--policy-config",
   "--guest-vm",
   "--events",
+  "--model-route",
 ];
 const BOOL_FLAGS = ["--approve-all", "--first-run", "--live"];
 
@@ -283,9 +353,18 @@ type AgentChoice =
       readonly kind: "live";
       readonly agentKind: RealAgentKind;
       readonly model: string;
-      /** Read only when the live backend opens, after approval and before anything is sealed. */
-      readonly secretsFile: string;
-      readonly spendCapMicros: number;
+      /**
+       * The API route (`--live` alone): the secrets file, read only when the live backend opens,
+       * after approval and before anything is sealed, and the spend cap. The subscription route
+       * (`--model-route subscription`) has neither: it reads no key and meters no spend.
+       */
+      readonly route:
+        | {
+            readonly kind: "api-messages";
+            readonly secretsFile: string;
+            readonly spendCapMicros: number;
+          }
+        | { readonly kind: "subscription" };
       /** `--policy-config`, absolute; checked once at stage 1, read again by each step's guard. */
       readonly policyConfig: string;
       /** The checked config's digest; empty until it is checked (after the seam refusal). */
@@ -493,6 +572,44 @@ function parseAgentChoice(
   const capText = values.get("--spend-cap-usd");
   const policyConfig = values.get("--policy-config");
   const guestVm = values.get("--guest-vm");
+  const routeText = values.get("--model-route");
+  // The route is chosen only by this explicit flag, only with --live, and only by its one value.
+  if (!live && routeText !== undefined) throw new Usage("--model-route goes only with --live");
+  if (routeText !== undefined && routeText !== MODEL_ROUTE_FLAG_VALUE)
+    throw new Usage(
+      `--model-route must be ${MODEL_ROUTE_FLAG_VALUE}; the API route is --live without --model-route`,
+    );
+  if (live && routeText === MODEL_ROUTE_FLAG_VALUE) {
+    if (agentSpec !== "real") throw new Usage("--live goes only with --agent real");
+    if (replay !== undefined) throw new Usage("give one of --live and --replay, not both");
+    if (kind === undefined || model === undefined)
+      throw new Usage("--agent real --live needs --agent-kind and --model");
+    if (!REAL_AGENT_KINDS.includes(kind as RealAgentKind))
+      throw new Usage(`--agent-kind must be one of: ${REAL_AGENT_KINDS.join(", ")}`);
+    if (model !== SUBSCRIPTION_MODEL)
+      throw new Usage(
+        `--model-route ${MODEL_ROUTE_FLAG_VALUE} drives only the subscription transport's model: --model ${SUBSCRIPTION_MODEL}`,
+      );
+    if (secretsFile !== undefined)
+      throw new Usage(
+        `--model-route ${MODEL_ROUTE_FLAG_VALUE} reads no key: --secrets-file is refused`,
+      );
+    if (capText !== undefined)
+      throw new Usage(
+        `--model-route ${MODEL_ROUTE_FLAG_VALUE} meters no per-call spend: --spend-cap-usd is refused`,
+      );
+    if (policyConfig === undefined)
+      throw new Usage("--live needs --policy-config <file>; every live action is policed");
+    return {
+      kind: "live",
+      agentKind: kind as RealAgentKind,
+      model,
+      route: { kind: "subscription" },
+      policyConfig: resolve(policyConfig),
+      policySha256: "",
+      guestVm: guestVm ?? "",
+    };
+  }
   if (
     !live &&
     (secretsFile !== undefined ||
@@ -526,8 +643,7 @@ function parseAgentChoice(
       kind: "live",
       agentKind: kind as RealAgentKind,
       model,
-      secretsFile,
-      spendCapMicros,
+      route: { kind: "api-messages", secretsFile, spendCapMicros },
       policyConfig: resolve(policyConfig),
       policySha256: "",
       // Kept as given; checked (and refused unless absolute) once the seam is known.
@@ -594,9 +710,13 @@ type LiveSeam = "none" | "desktop" | "guest";
  * key is read. With a guest, `--guest-vm` is required and checked next, still before any input
  * file is read; with the 5a test desktop it is refused.
  */
-function parseArgs(argv: readonly string[], seam: LiveSeam): Invocation {
+function parseArgs(
+  argv: readonly string[],
+  seam: LiveSeam,
+  subscription: SubscriptionSeam | undefined,
+): Invocation {
   const [command, ...rest] = argv;
-  if (command !== "run") throw new Usage("the subcommands are: run, propose");
+  if (command !== "run") throw new Usage("the subcommands are: run, propose, preflight");
   const values = new Map<string, string>();
   const flags = new Set<string>();
   for (let i = 0; i < rest.length; i += 1) {
@@ -669,6 +789,15 @@ function parseArgs(argv: readonly string[], seam: LiveSeam): Invocation {
   let agent = parseAgentChoice(values, flags);
   // `--live` with nothing to act on: refused before any input file is read.
   if (agent.kind === "live" && seam === "none") throw new Usage(LIVE_DESKTOP_UNAVAILABLE);
+  // The subscription route with no headless Claude Code to spawn: refused just as early.
+  if (agent.kind === "live" && agent.route.kind === "subscription") {
+    if (subscription === undefined) throw new Usage(SUBSCRIPTION_SPAWN_UNAVAILABLE);
+    // The transport's preflight, asked now by name, so an API-path variable refuses before any
+    // input file is read; the transport asks it again when it is built (stage 4).
+    const refusal = subscriptionEnvRefusal(subscription);
+    if (refusal !== undefined)
+      throw new Usage(`--model-route ${MODEL_ROUTE_FLAG_VALUE} refused: ${refusal}`);
+  }
   if (agent.kind === "live" && seam === "desktop" && agent.guestVm !== "")
     throw new Usage("--guest-vm goes only with the C1 guest connection");
   if (agent.kind === "live" && seam === "guest") {
@@ -793,6 +922,21 @@ interface TraceDocument {
          * steps opened. Closed values only (`PolicyGuard.record`).
          */
         readonly policy?: readonly PolicyRecord[];
+      }
+    | {
+        /**
+         * The subscription route (#1224): labelled with its route and never like-for-like with
+         * the C1 API arm. No `spend`: no key, no meter. `subscription` is what the route measured
+         * (served models, calls, retries, tokens, the halt), null if it never opened.
+         */
+        readonly adapter: "real";
+        readonly kind: RealAgentKind;
+        readonly model: string;
+        readonly mode: "live";
+        readonly route: typeof SUBSCRIPTION_ROUTE;
+        readonly likeForLikeWithC1ApiArm: false;
+        readonly subscription: SubscriptionRouteRecord | null;
+        readonly policy?: readonly PolicyRecord[];
       };
   readonly exit: { readonly code: number; readonly name: PlanRunExitName };
   readonly outcome: RunOutcome | null;
@@ -875,6 +1019,7 @@ export async function planRunMain(
   eventsIo?: RunEventsIo,
 ): Promise<number> {
   if (argv[0] === "propose") return planProposeMain(argv.slice(1), io, propose);
+  if (argv[0] === "preflight") return planPreflightMain(argv.slice(1), io, live?.preflight);
   if (argv.length === 1 && (argv[0] === "--help" || argv[0] === "-h")) {
     io.out(PLAN_RUN_USAGE);
     return PLAN_RUN_EXIT.USAGE;
@@ -887,6 +1032,7 @@ export async function planRunMain(
     inv = parseArgs(
       argv,
       live === undefined ? "none" : live.guest !== undefined ? "guest" : "desktop",
+      live?.subscription,
     );
   } catch (error) {
     if (!(error instanceof Usage)) throw error;
@@ -919,6 +1065,8 @@ async function runInvocation(
 ): Promise<number> {
   /** The live backend, once it opens (after approval); its meter is reported in the trace. */
   let backend: ReturnType<typeof liveBackend> | undefined;
+  /** The subscription route's backend, once it opens (after approval); its record is traced. */
+  let subBackend: ReturnType<typeof subscriptionBackend> | undefined;
   /** The C1 desktop's per-step policy logs, once it is built (slice 5b-1). */
   let policyRecords: (() => readonly PolicyRecord[]) | undefined;
 
@@ -941,7 +1089,7 @@ async function runInvocation(
             },
           }
         : {}),
-      ...(inv.agent.kind === "live"
+      ...(inv.agent.kind === "live" && inv.agent.route.kind === "api-messages"
         ? {
             agent: {
               adapter: "real",
@@ -949,9 +1097,23 @@ async function runInvocation(
               model: inv.agent.model,
               mode: "live",
               spend: backend?.spend() ?? {
-                capMicros: inv.agent.spendCapMicros,
+                capMicros: inv.agent.route.spendCapMicros,
                 spentMicros: 0,
               },
+              ...(policyRecords === undefined ? {} : { policy: policyRecords() }),
+            },
+          }
+        : {}),
+      ...(inv.agent.kind === "live" && inv.agent.route.kind === "subscription"
+        ? {
+            agent: {
+              adapter: "real",
+              kind: inv.agent.agentKind,
+              model: inv.agent.model,
+              mode: "live",
+              route: SUBSCRIPTION_ROUTE,
+              likeForLikeWithC1ApiArm: false,
+              subscription: subBackend?.record() ?? null,
               ...(policyRecords === undefined ? {} : { policy: policyRecords() }),
             },
           }
@@ -978,6 +1140,12 @@ async function runInvocation(
     }
     io.out(text);
     io.err(`myco plan run: ${name} (exit ${PLAN_RUN_EXIT[name]})\n`);
+    if (inv.agent.kind === "live" && inv.agent.route.kind === "subscription") {
+      const served = subBackend?.record().servedModels ?? [];
+      io.err(
+        `myco plan run: model route ${SUBSCRIPTION_ROUTE}, model ${served.length === 0 ? `${inv.agent.model} (no call served)` : served.join(", ")}; not like-for-like with the C1 API arm\n`,
+      );
+    }
     return PLAN_RUN_EXIT[name];
   };
   const refused = (name: PlanRunExitName, refusal: Refusal) =>
@@ -1055,14 +1223,40 @@ async function runInvocation(
   // The live backend opens here, at the point of use: the key is read from the secrets file
   // only now, after approval and before anything is registered or sealed. A secrets file that
   // cannot be read or holds no key is a bad invocation (exit 3, no trace): there is no fallback.
+  // The subscription route reads no key: its transport's preflight runs here instead, and an
+  // API-path variable named in the environment refuses the same way (exit 3, no trace).
   if (inv.agent.kind === "live" && live !== undefined) {
-    let client: ReturnType<typeof openLiveModel>;
-    try {
-      client = openLiveModel(inv.agent.secretsFile, live.client);
-    } catch (error) {
-      if (!(error instanceof LiveKeyUnavailable)) throw error;
-      io.err(`myco plan run: ${error.message}\n${PLAN_RUN_USAGE}`);
-      return PLAN_RUN_EXIT.USAGE;
+    const route = inv.agent.route;
+    let client: ReturnType<typeof openLiveModel> | undefined;
+    let subscription: SubscriptionModel | undefined;
+    if (route.kind === "api-messages") {
+      try {
+        client = openLiveModel(route.secretsFile, live.client);
+      } catch (error) {
+        if (!(error instanceof LiveKeyUnavailable)) throw error;
+        io.err(`myco plan run: ${error.message}\n${PLAN_RUN_USAGE}`);
+        return PLAN_RUN_EXIT.USAGE;
+      }
+    } else {
+      const seam = live.subscription;
+      if (seam === undefined) throw new Error("the subscription seam was checked at the arguments");
+      try {
+        subscription = openSubscriptionModel({
+          spawn: seam.spawn,
+          command: seam.command,
+          envNames: seam.envNames,
+          childEnv: seam.childEnv,
+          workdir: seam.workdir,
+          ...(seam.sleep === undefined ? {} : { sleep: seam.sleep }),
+        });
+      } catch (error) {
+        if (!(error instanceof PlannerHalt) && !(error instanceof SubscriptionSeamRefused))
+          throw error;
+        io.err(
+          `myco plan run: --model-route subscription refused: ${error.message}\n${PLAN_RUN_USAGE}`,
+        );
+        return PLAN_RUN_EXIT.USAGE;
+      }
     }
     let desktop: LiveDesktopFactory;
     if (live.guest !== undefined) {
@@ -1080,13 +1274,21 @@ async function runInvocation(
       policyRecords = c1.records;
     } else if (live.desktop !== undefined) desktop = live.desktop;
     else throw new Error("PlanRunLive takes exactly one of desktop and guest");
-    backend = liveBackend({
-      kind: inv.agent.agentKind,
-      model: inv.agent.model,
-      client,
-      desktop,
-      spendCapMicros: inv.agent.spendCapMicros,
-    });
+    if (route.kind === "api-messages" && client !== undefined)
+      backend = liveBackend({
+        kind: inv.agent.agentKind,
+        model: inv.agent.model,
+        client,
+        desktop,
+        spendCapMicros: route.spendCapMicros,
+      });
+    else if (subscription !== undefined)
+      subBackend = subscriptionBackend({
+        kind: inv.agent.agentKind,
+        model: inv.agent.model,
+        client: subscription,
+        desktop,
+      });
   }
 
   const tasks: TaskRegistry = approval.tasks;
@@ -1115,8 +1317,9 @@ async function runInvocation(
   // Every adapter lands its writes through `landWrites` under the same guard; none seals.
   let agent: StepAgent;
   if (inv.agent.kind === "live") {
-    if (backend === undefined) throw new Error("the live backend did not open");
-    agent = realAgent(backend, inv.evidenceRoot, inv.runId, { guard });
+    const opened = inv.agent.route.kind === "subscription" ? subBackend : backend;
+    if (opened === undefined) throw new Error("the live backend did not open");
+    agent = realAgent(opened, inv.evidenceRoot, inv.runId, { guard });
   } else if (inv.agent.kind === "real")
     agent = realAgent(replayBackend(inv.agent.trace), inv.evidenceRoot, inv.runId, { guard });
   else agent = scriptedAgent(inv.agent.script, inv.evidenceRoot, inv.runId, { guard });
@@ -1129,6 +1332,22 @@ async function runInvocation(
     runId: inv.runId,
     ...(events === undefined ? {} : { observer: eventsObserver(events) }),
   });
+  // A subscription-route halt ends the step by throwing, which `runPlan` records as
+  // AGENT_FAILED. It is a harness fault, never an agent outcome (CLAUDE.md section 6): the run
+  // exits HARNESS_HALT with no outcome, the halt as its refusal, and the rounds before it.
+  const halt = subBackend?.halted();
+  if (halt !== undefined)
+    return finish("HARNESS_HALT", {
+      outcome: null,
+      refusal: {
+        stage: "model-route",
+        code: halt.code,
+        ...(run.outcome.kind === "AGENT_FAILED" ? { stepId: run.outcome.stepId } : {}),
+        detail: halt.message,
+      },
+      verified: run.verified,
+      rounds: run.trace,
+    });
   return finish(OUTCOME_EXIT[run.outcome.kind], {
     outcome: run.outcome,
     refusal: null,
@@ -1308,6 +1527,112 @@ export async function planProposeMain(
   const checked = await proposePlan(new RecordedProposer(recordingText), inv.goal);
   if (!checked.ok) return finish("PLAN_INVALID", checked, null);
   return finish("PROPOSED", null, checked.plan.steps.length);
+}
+
+// ---------------------------------------------------------------------------
+// myco plan preflight
+// ---------------------------------------------------------------------------
+
+export const PREFLIGHT_RESULT_SCHEMA = "myco.planner.preflight-result/1";
+
+/**
+ * `preflight`'s exit codes: the same numbers as `run`'s for the same meaning. A guest whose
+ * set-up fails here is one on which `run --live` would end its first step `AGENT_FAILED`.
+ */
+export const PLAN_PREFLIGHT_EXIT = {
+  READY: 0,
+  USAGE: PLAN_RUN_EXIT.USAGE,
+  GUEST_NOT_READY: PLAN_RUN_EXIT.AGENT_FAILED,
+} as const;
+
+export type PlanPreflightExitName = keyof typeof PLAN_PREFLIGHT_EXIT;
+
+export const PLAN_PREFLIGHT_USAGE = `usage:
+  myco plan preflight --guest-vm <dir> --evidence-root <dir>
+
+Checks the C1 guest for myco plan run --live without running anything: --guest-vm as run
+checks it, then run's own guest set-up (the Cua driver, myco-agent started in Session 1, the
+agent token read and kept in memory, the ssh tunnel, the agent ping), then the tunnel closed.
+No key, plan, approvals or policy config is read; nothing is staged, launched or written; the
+VM is never reset. Prints one myco.planner.preflight-result/1 document.
+exit: 0 ready, 3 usage, 8 guest not ready (the failed stage is named), 9 failed
+`;
+
+const PREFLIGHT_FLAGS = ["--guest-vm", "--evidence-root"];
+
+/** Both flags required, once each; every `run` and `propose` flag refused. Reads no file. */
+function parsePreflightArgs(argv: readonly string[]): { guestVm: string } {
+  const values = new Map<string, string>();
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i] as string;
+    if (!PREFLIGHT_FLAGS.includes(arg)) {
+      if (VALUE_FLAGS.includes(arg) || BOOL_FLAGS.includes(arg) || PROPOSE_FLAGS.includes(arg))
+        throw new Usage(`${arg} does not go with myco plan preflight`);
+      throw new Usage("an unknown option or argument was given");
+    }
+    const value = argv[i + 1];
+    if (value === undefined || value === "" || value.startsWith("--"))
+      throw new Usage(`${arg} needs a value`);
+    if (values.has(arg)) throw new Usage(`${arg} given twice`);
+    values.set(arg, value);
+    i += 1;
+  }
+  const missing = PREFLIGHT_FLAGS.find((flag) => !values.has(flag));
+  if (missing !== undefined) throw new Usage(`${missing} is required`);
+  const evidenceRoot = values.get("--evidence-root") as string;
+  let isDir = false;
+  try {
+    isDir = statSync(evidenceRoot).isDirectory();
+  } catch {
+    isDir = false;
+  }
+  if (!isDir) throw new Usage("--evidence-root is not a directory");
+  const guestVm = values.get("--guest-vm") as string;
+  const problem = guestVmProblem(guestVm, evidenceRoot);
+  if (problem !== undefined) throw new Usage(problem);
+  return { guestVm: resolve(guestVm) };
+}
+
+/**
+ * `myco plan preflight`: arguments (exit 3, no guest call), then the seam's guest check. Prints
+ * one `myco.planner.preflight-result/1` document: the stages that passed and the first that
+ * failed, by name only. Never quotes an error, a path or the agent token.
+ */
+export async function planPreflightMain(
+  argv: readonly string[],
+  io: PlanRunIO,
+  preflight: C1GuestPreflight | undefined,
+): Promise<number> {
+  if (argv.length === 1 && (argv[0] === "--help" || argv[0] === "-h")) {
+    io.out(PLAN_PREFLIGHT_USAGE);
+    return PLAN_PREFLIGHT_EXIT.USAGE;
+  }
+  let guestVm: string;
+  try {
+    if (preflight === undefined)
+      throw new Usage("no guest connection was handed in; nothing was checked");
+    ({ guestVm } = parsePreflightArgs(argv));
+  } catch (error) {
+    if (!(error instanceof Usage)) throw error;
+    io.err(`myco plan preflight: ${error.message}\n${PLAN_PREFLIGHT_USAGE}`);
+    return PLAN_PREFLIGHT_EXIT.USAGE;
+  }
+  const report = await preflight(guestVm);
+  const name: PlanPreflightExitName = report.failed === null ? "READY" : "GUEST_NOT_READY";
+  const code = PLAN_PREFLIGHT_EXIT[name];
+  const doc = {
+    schema: PREFLIGHT_RESULT_SCHEMA,
+    exit: { code, name },
+    passed: [...report.passed],
+    failed: report.failed,
+  };
+  io.out(`${JSON.stringify(doc, null, 2)}\n`);
+  io.err(
+    report.failed === null
+      ? `myco plan preflight: ${name} (exit ${code})\n`
+      : `myco plan preflight: ${name} at ${report.failed} (exit ${code})\n`,
+  );
+  return code;
 }
 
 /**

@@ -216,6 +216,15 @@ export const DEFAULT_CALL_TIMEOUT_MS = 180_000;
 export function plannerInput(turn: Parameters<HcuShellPlanner["act"]>[0]): string {
   const history = renderShellHistory(turn.shellHistory);
   const text = `${HCU_SHELL_PROMPT}\nTask: ${turn.instruction}${history ? `\n${history}` : ""}`;
+  return streamJsonUserMessage(turn.screenshot, text);
+}
+
+/**
+ * One stream-json user message: the screenshot as a base64 image block, then `text`. Shared with
+ * the plan-run subscription route (`src/planner/subscription-agent.ts`, #1224), which sends the
+ * C1 prompt in place of the hcu+shell one.
+ */
+export function streamJsonUserMessage(screenshot: Screenshot, text: string): string {
   return `${JSON.stringify({
     type: "user",
     message: {
@@ -225,8 +234,8 @@ export function plannerInput(turn: Parameters<HcuShellPlanner["act"]>[0]): strin
           type: "image",
           source: {
             type: "base64",
-            media_type: turn.screenshot.mimeType,
-            data: turn.screenshot.data,
+            media_type: screenshot.mimeType,
+            data: screenshot.data,
           },
         },
         { type: "text", text },
@@ -254,15 +263,24 @@ export function parseStream(stdout: string): Record<string, unknown>[] | null {
   return out;
 }
 
+/** This arm's "the reply holds a decision": the hcu+shell decision parser. */
+const hcuShellDecides = (text: string): boolean => parseHcuShellDecision(text.trim()) !== undefined;
+
 /**
  * Read one finished call. Throws `PlannerHalt` for anything that must stop the run, and
  * `SubscriptionPlannerFailure` for a per-trial fault. Pure: the tests drive it directly.
+ *
+ * `decides` says whether a clean result's text holds a valid decision, so the one fail-closed
+ * exception below (a clean, undecided result naming a quota / billing / auth fault halts) is
+ * asked of the caller's own decoder. This arm's is the hcu+shell parser (the default); the
+ * plan-run subscription route (#1224) passes the C1 decoder. Every other rule is the same.
  */
 export function readPlannerCall(
   stdout: string,
   stderr: string,
   code: number | null,
   price: (tokens: TokenUsage) => number | null,
+  decides: (text: string) => boolean = hcuShellDecides,
 ): { text: string; usage: Usage } {
   const messages = parseStream(stdout);
   const all = messages ?? [];
@@ -299,7 +317,7 @@ export function readPlannerCall(
   // counted, no further call). The broad vocabulary (bare 401 / 403 / 429, "billing", "quota")
   // is never applied here, so task data cannot trigger it, and a result WITH a valid decision
   // (this arm's counterpart of the myco-gate arm's claim line) is never reclassified.
-  if (parseHcuShellDecision(text.trim()) === undefined) {
+  if (!decides(text)) {
     const undecided = undecidedCleanCallClass(text, stderr);
     if (undecided !== null)
       throw new PlannerHalt(
@@ -342,6 +360,45 @@ export function readPlannerCall(
  * convention as the myco-gate pilot. Nothing is billed per token on the subscription.
  */
 export function createSubscriptionPlanner(opts: SubscriptionPlannerOptions): CancellablePlanner {
+  const transport = openSubscriptionTransport(opts);
+  return {
+    paid: true,
+    cancel: transport.cancel,
+    async act(turn) {
+      const ran = await transport.call(plannerInput(turn));
+      const { text, usage } = readPlannerCall(ran.stdout, ran.stderr, ran.code, opts.price);
+      const calls = [{ model: HCU_PLANNER_MODEL, usage }];
+      const decision: HcuShellDecision | undefined = parseHcuShellDecision(text.trim());
+      return decision === undefined ? { calls } : { calls, decision };
+    },
+  };
+}
+
+/** One finished headless call: its raw stdout, stderr and exit code. */
+export interface SubscriptionCallResult {
+  readonly stdout: string;
+  readonly stderr: string;
+  readonly code: number | null;
+}
+
+/** The headless Claude Code transport: one call per stream-json input, cancellable. */
+export interface SubscriptionTransport {
+  /** Run `claude` with `PLANNER_ARGV`, `input` on stdin. Rejects only with a per-trial failure. */
+  call(input: string): Promise<SubscriptionCallResult>;
+  /** Stop every in-flight call now (SIGTERM, then SIGKILL after the grace); idempotent. */
+  cancel(): void;
+}
+
+/**
+ * The transport under `createSubscriptionPlanner`, shared with the plan-run subscription route
+ * (#1224). Construction is the preflight: any API-path or other-provider variable set in
+ * `opts.env` (by NAME, `subscriptionPreflight`) throws `PlannerHalt` `api-key-path-configured`
+ * and no transport is returned. The child gets only `CHILD_ENV_ALLOWLIST` names plus
+ * `PLANNER_FIXED_ENV`; a call past `callTimeoutMs` is killed and rejects `planner-timeout`.
+ */
+export function openSubscriptionTransport(
+  opts: Omit<SubscriptionPlannerOptions, "price">,
+): SubscriptionTransport {
   const pre = subscriptionPreflight(Object.keys(opts.env));
   if (!pre.ok)
     throw new PlannerHalt(
@@ -353,9 +410,7 @@ export function createSubscriptionPlanner(opts: SubscriptionPlannerOptions): Can
   // The in-flight calls' expiry, so the runner's trial deadline can stop them (`cancel`).
   const inFlight = new Set<() => void>();
 
-  async function call(
-    input: string,
-  ): Promise<{ stdout: string; stderr: string; code: number | null }> {
+  async function call(input: string): Promise<SubscriptionCallResult> {
     return new Promise((resolve, reject) => {
       let child: ChildProcess;
       try {
@@ -415,16 +470,9 @@ export function createSubscriptionPlanner(opts: SubscriptionPlannerOptions): Can
   }
 
   return {
-    paid: true,
+    call,
     cancel() {
       for (const expire of [...inFlight]) expire();
-    },
-    async act(turn) {
-      const ran = await call(plannerInput(turn));
-      const { text, usage } = readPlannerCall(ran.stdout, ran.stderr, ran.code, opts.price);
-      const calls = [{ model: HCU_PLANNER_MODEL, usage }];
-      const decision: HcuShellDecision | undefined = parseHcuShellDecision(text.trim());
-      return decision === undefined ? { calls } : { calls, decision };
     },
   };
 }

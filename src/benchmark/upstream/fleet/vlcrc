@@ -1,0 +1,5 @@
+# VLC profile of the Myco fleet desktop (#1315): no first-start "Privacy and Network Access
+# Policy" dialog, so `vlc <file>` (the R2 vlc tasks' launch step) plays the file at once instead of
+# waiting for that dialog to be dismissed. The same idea as registrymodifications.xcu for LibreOffice.
+[qt]
+qt-privacy-ask=0

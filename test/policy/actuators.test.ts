@@ -137,6 +137,8 @@ const REVIEWED_NON_ACTUATORS: Record<string, string> = {
     "replayed Planner.act returns a recorded decision for myco plan run (#1224); actuates nothing",
   "src/planner/live-agent.ts":
     "spend meter around the baseline Planner.act for myco plan run --live (#1224 5a): it asks a model for a decision and actuates nothing; the desktop (PlanDesktop.execute) is a separate seam, policed as plan-desktop.execute (5b-1)",
+  "src/planner/subscription-agent.ts":
+    "the subscription route's Planner.act for myco plan run --live --model-route subscription (#1224): one headless Claude Code call for a decision; actuates nothing. The desktop (PlanDesktop.execute) is the same separate seam, policed as plan-desktop.execute",
   "src/foundry/baseline/executor.ts":
     "Foundry baseline-arm harness (TIF-58): external baseline arms, audited by the Foundry scorer; not O's B / B+O agent (follow-up)",
   "src/foundry/baseline/recorder.ts": "records a delivered action; actuates nothing",

@@ -254,6 +254,16 @@ container's cookie. A container that exits fails the test at once, with its log.
 or OSWorld VM image is involved. Locally the test skips unless `MYCO_FLEET_SMOKE_IMAGE` names an
 image.
 
+The same job then runs `test/benchmark/osworld-fleet-apps.test.ts` (#1315) against that image:
+for every program the R2 primary set needs (the draft's `related_apps`, setup programs and
+setup-opened file types, mapped to probes in `test/benchmark/fleet-apps-check.ts`), a fresh
+container starts it through OSWorld's own `/setup` routes and must show a window of that app,
+with a live process, within the probe's bound. LibreOffice Calc, Writer and Impress are probes
+too, so an R1 regression fails here. The `shell-*` probes send every `execute` and `command`
+step of those tasks' setup configs and postconfigs in the task's own form (for example
+`tar -xJvf`, `unzip -q … -d`, `killall gnome-terminal-server`), fail on any non-zero
+`returncode` even when the route answers HTTP 200, and then check the files the steps made.
+
 See what the planner would do for your branch:
 
 ```sh
