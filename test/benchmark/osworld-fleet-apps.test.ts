@@ -6,7 +6,7 @@
  * missing image or docker a failure, never a skip. Without an image (local `pnpm test`) it skips.
  * Nothing live: no model, no task file, no network; one fresh container per probe, removed after.
  *
- * Claims proved, per probe of src/benchmark/upstream/fleet-apps.ts (the needs come from the R2
+ * Claims proved, per probe of test/benchmark/fleet-apps-check.ts (the needs come from the R2
  * draft's primary set: related_apps, setup programs, setup-opened file types):
  *  - started as OSWorld's tasks start it, through the controller's own /setup routes, a window
  *    of that app appears within the probe's bound, and its process is alive and named as the app;
@@ -27,7 +27,7 @@ import {
   primarySetNeeds,
   R2_APP_PROBES,
   runProbe,
-} from "../../src/benchmark/upstream/fleet-apps.ts";
+} from "./fleet-apps-check.ts";
 
 const ROOT = resolve(import.meta.dirname, "..", "..");
 const IMAGE = process.env.MYCO_FLEET_SMOKE_IMAGE ?? "";

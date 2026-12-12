@@ -256,7 +256,7 @@ image.
 
 The same job then runs `test/benchmark/osworld-fleet-apps.test.ts` (#1315) against that image:
 for every program the R2 primary set needs (the draft's `related_apps`, setup programs and
-setup-opened file types, mapped to probes in `src/benchmark/upstream/fleet-apps.ts`), a fresh
+setup-opened file types, mapped to probes in `test/benchmark/fleet-apps-check.ts`), a fresh
 container starts it through OSWorld's own `/setup` routes and must show a window of that app,
 with a live process, within the probe's bound. LibreOffice Calc, Writer and Impress are probes
 too, so an R1 regression fails here.

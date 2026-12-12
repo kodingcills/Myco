@@ -13,6 +13,9 @@
  * controller error, a request that never answers and a window that never appears are all
  * failures with a code. Nothing here runs docker; the caller supplies the desktop (a fresh
  * container per probe in test/benchmark/osworld-fleet-apps.test.ts).
+ *
+ * It lives in test/: it is CI's image check, never an agent's desktop. Its DesktopIO drives a
+ * throwaway CI container, not a PlanDesktop (test/policy/actuators.test.ts guards those in src/).
  */
 
 /** Where one need comes from in the draft: a related_apps entry, a setup program, a setup-opened file type. */

@@ -1,5 +1,5 @@
 /**
- * #1315: the R2 fleet app launch check (src/benchmark/upstream/fleet-apps.ts) against fakes. MOCK,
+ * #1315: the R2 fleet app launch check (test/benchmark/fleet-apps-check.ts) against fakes. MOCK,
  * plumbing only: no docker, no image. osworld-fleet-apps.test.ts runs the same probes against the
  * built image.
  *
@@ -25,7 +25,7 @@ import {
   primarySetNeeds,
   R2_APP_PROBES,
   runProbe,
-} from "../../src/benchmark/upstream/fleet-apps.ts";
+} from "./fleet-apps-check.ts";
 
 const ROOT = resolve(import.meta.dirname, "..", "..");
 const DRAFT = JSON.parse(
