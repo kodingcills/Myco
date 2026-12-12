@@ -1,0 +1,44 @@
+{
+  "schema": "myco.planner.run-trace/1",
+  "runId": "operator-run",
+  "source": "plan-file",
+  "approval": "approve-all",
+  "exit": {
+    "code": 0,
+    "name": "ALL_VERIFIED"
+  },
+  "outcome": {
+    "kind": "ALL_VERIFIED"
+  },
+  "refusal": null,
+  "verified": ["milk", "bread", "eggs"],
+  "rounds": [
+    {
+      "round": 1,
+      "stepId": "milk",
+      "claim": "done",
+      "verdict": "verified",
+      "accepted": true,
+      "reasonCodes": ["ORACLE_PASS", "CLAIM_RECORDED"],
+      "unlocked": true
+    },
+    {
+      "round": 2,
+      "stepId": "bread",
+      "claim": "done",
+      "verdict": "verified",
+      "accepted": true,
+      "reasonCodes": ["ORACLE_PASS", "CLAIM_RECORDED"],
+      "unlocked": true
+    },
+    {
+      "round": 3,
+      "stepId": "eggs",
+      "claim": "done",
+      "verdict": "verified",
+      "accepted": true,
+      "reasonCodes": ["ORACLE_PASS", "CLAIM_RECORDED"],
+      "unlocked": true
+    }
+  ]
+}
