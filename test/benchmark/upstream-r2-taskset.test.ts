@@ -32,6 +32,7 @@ import {
 import { ImportError } from "../../src/benchmark/upstream/import.ts";
 import { OSWORLD_PIN } from "../../src/benchmark/upstream/pins.ts";
 import {
+  countsStatementProblems,
   deriveR2TaskSet,
   R2_SNAPSHOT_PATH,
   type R2TaskSet,
@@ -72,6 +73,17 @@ const NOTES: Record<string, string> = {
 /** The statement's round-1 history after its fallback sentence (out of item 4's scope). */
 const STATEMENT_TAIL =
   "The round-1 fallback had 21 tasks: 17 drop because related_apps lists os or terminal and 1 (5bc63fb9) because its setup opens a .json file; 5 of those 21 had a non-HF host only in the source field, which this rule does not read.";
+/**
+ * fallbackRule.derivation around its "Remaining: id (hash), …." list (the list is compared with the
+ * derived set by the importer). The head restates the round-1 rule's drops; the tail describes the
+ * three current fallback tasks' setup steps, open types, download hosts and result getter. Neither
+ * is derived: both are pinned here by exact text, as is fallbackRule.roundOneCount.
+ */
+const DERIVATION_HEAD =
+  "Re-derived from upstream OSWorld at 0ad41bee: of the round-1 fallback's 21 tasks, 4 list terminal (2b9493d7, 3680a5ee, ee9a3c83, f7dfbef3), 13 list os (00fa164e, 02ce9a50, 1f18aa87, 2373b66a, 3a93cae4, 5df7b33a, 7e287123, 81c425f5, 869de13e, 881deb30, 8df7e444, b5062e3e, bb83cab4; 5df7b33a and b5062e3e also launch nautilus) and 5bc63fb9 opens a .json file the image maps to no application. ";
+const DERIVATION_TAIL =
+  "Each has only download and open setup steps, a .pptx or .xlsx open, huggingface.co downloads only, and a vm_file result getter.";
+const ROUND_ONE_COUNT = 21;
 
 /** The numbers exclusionRule.counts.statement restates. */
 interface StatementNumbers {
@@ -151,6 +163,19 @@ const pinnedTextDrift = (d: Obj): string[] => {
   const m = typeof s === "string" ? /\. Fallback: [^.]*\(\d+ before, \d+ after\)\. /.exec(s) : null;
   if (m === null || (s as string).slice(m.index + m[0].length) !== STATEMENT_TAIL)
     p.push("STATEMENT_TAIL_DIFFERS");
+  const fb = isObj(sel(d)) ? (sel(d).fallbackRule as unknown) : undefined;
+  const dv = isObj(fb) ? fb.derivation : undefined;
+  const head = `${DERIVATION_HEAD}Remaining: `;
+  const tail = `. ${DERIVATION_TAIL}`;
+  if (
+    typeof dv !== "string" ||
+    !dv.startsWith(head) ||
+    !dv.endsWith(tail) ||
+    dv.length < head.length + tail.length ||
+    dv.slice(head.length, dv.length - tail.length).includes(".")
+  )
+    p.push("DERIVATION_TEXT_DIFFERS");
+  if (!isObj(fb) || fb.roundOneCount !== ROUND_ONE_COUNT) p.push("ROUND_ONE_COUNT_DIFFERS");
   return p;
 };
 /** Everything that differs: the importer's comparison plus the pinned free words. */
@@ -232,7 +257,54 @@ const countCases = (numbers: StatementNumbers): Case[] => {
       ["fallback before", (n, v) => ({ ...n, fbBefore: v }), numbers.fbBefore],
       ["fallback after", (n, v) => ({ ...n, fbAfter: v }), numbers.fbAfter],
     ];
+  // Free texts that restate a count once: [name, container, key, the words around the number].
+  const restated: [string, (d: Obj) => Obj, string, (n: number) => string, number][] = [
+    [
+      "primaryRule.requires",
+      (d) => sel(d).primaryRule as Obj,
+      "requires",
+      (n) => `these ${n} tasks'`,
+      numbers.after,
+    ],
+    ["provenance", sel, "provenance", (n) => `The ${n} candidate ids `, numbers.before],
+    [
+      "disjointFromR1",
+      sel,
+      "disjointFromR1",
+      (n) => `0 of the ${n} candidate ids `,
+      numbers.before,
+    ],
+  ];
   const cases: Case[] = [];
+  // A deleted, null or wrongly typed number is drift, never a pass.
+  for (const [name, at, key, code] of fields)
+    for (const [how, change] of [
+      ["deleted", (o: Obj) => delete o[key]],
+      ["null", (o: Obj) => (o[key] = null)],
+      ["as a string", (o: Obj) => (o[key] = String(o[key]))],
+      ["array-wrapped", (o: Obj) => (o[key] = [o[key]])],
+    ] as const)
+      cases.push([`${name} ${how}`, (d) => change(at(d)), () => [`COUNT_DIFFERS ${code}`]]);
+  for (const [name, at, key, words, n] of restated) {
+    const code = (c: string) => () => [`RESTATED_COUNT_${c} ${name}`];
+    const swap = (to: string) => (d: Obj) => {
+      const s = at(d)[key] as string;
+      if (!s.includes(words(n))) throw new Error(`${name} lacks ${words(n)}`);
+      at(d)[key] = s.replace(words(n), to);
+    };
+    cases.push(
+      [`${name} deleted`, (d) => delete at(d)[key], code("UNREADABLE")],
+      [`${name} not a string`, (d) => (at(d)[key] = [at(d)[key]]), code("UNREADABLE")],
+      [`${name}: its count unreadable`, swap(words(n).replace(`${n}`, "many")), code("UNREADABLE")],
+      [`${name}: its count stated twice`, swap(`${words(n)}${words(n)}`), code("UNREADABLE")],
+    );
+    for (const delta of [-1, 1])
+      cases.push([
+        `${name}: its count ${delta > 0 ? "+1" : "-1"}`,
+        swap(words(n + delta)),
+        code("DIFFERS"),
+      ]);
+  }
   for (const delta of [-1, 1]) {
     for (const [name, at, key, code] of fields)
       cases.push([
@@ -867,12 +939,257 @@ describe("R2 task set pinned (draft open item 4)", () => {
       [
         "derivation: no Remaining list",
         (d) => derivation(d, "Remaining: ", "Kept: "),
-        () => ["FALLBACK_DERIVATION_UNREADABLE fallbackRule.derivation"],
+        () => ["FALLBACK_DERIVATION_UNREADABLE fallbackRule.derivation", "DERIVATION_TEXT_DIFFERS"],
       ],
       [
         "derivation: not a string",
         (d) => ((sel(d).fallbackRule as Obj).derivation = ["x"]),
+        () => ["FALLBACK_DERIVATION_UNREADABLE fallbackRule.derivation", "DERIVATION_TEXT_DIFFERS"],
+      ],
+      // A field deleted, one case per per-task and per-exclusion comparison (B12).
+      [
+        "taskFileSha256 deleted",
+        (d) => delete task(d, "00fa164e").taskFileSha256,
+        () => [`HASH_DIFFERS ${id("00fa164e")}`],
+      ],
+      [
+        "taskFile deleted",
+        (d) => delete task(d, "00fa164e").taskFile,
+        () => [`TASK_FILE_DIFFERS ${id("00fa164e")}`],
+      ],
+      [
+        "relatedApps deleted",
+        (d) => delete task(d, "00fa164e").relatedApps,
+        () => [`RELATED_APPS_DIFFER ${id("00fa164e")}`],
+      ],
+      [
+        "excluded deleted",
+        (d) => delete task(d, "00fa164e").excluded,
+        () => [`EXCLUDED_DIFFERS ${id("00fa164e")}`],
+      ],
+      [
+        "inPrimarySet deleted (primary task)",
+        (d) => delete task(d, "00fa164e").inPrimarySet,
+        () => [`PRIMARY_MEMBERSHIP_DIFFERS ${id("00fa164e")}`],
+      ],
+      [
+        "inPrimarySet deleted (excluded task)",
+        (d) => delete task(d, "2373b66a").inPrimarySet,
+        () => [`PRIMARY_MEMBERSHIP_DIFFERS ${id("2373b66a")}`],
+      ],
+      [
+        "inFallbackSet deleted (fallback task)",
+        (d) => delete task(d, "51f5801c").inFallbackSet,
+        () => [`FALLBACK_MEMBERSHIP_DIFFERS ${id("51f5801c")}`],
+      ],
+      [
+        "inFallbackSet deleted (other task)",
+        (d) => delete task(d, "00fa164e").inFallbackSet,
+        () => [`FALLBACK_MEMBERSHIP_DIFFERS ${id("00fa164e")}`],
+      ],
+      [
+        "inFallbackSet: not a boolean",
+        (d) => (task(d, "51f5801c").inFallbackSet = "true"),
+        () => [`FALLBACK_MEMBERSHIP_DIFFERS ${id("51f5801c")}`],
+      ],
+      [
+        "a task's taskId deleted",
+        (d) => delete task(d, "00fa164e").taskId,
+        () => ["MALFORMED_TASK", `TASK_NOT_RECORDED ${id("00fa164e")}`, "TASK_ORDER_DIFFERS"],
+      ],
+      [
+        "a task's taskId not a string",
+        (d) => (task(d, "00fa164e").taskId = 7),
+        () => ["MALFORMED_TASK", `TASK_NOT_RECORDED ${id("00fa164e")}`, "TASK_ORDER_DIFFERS"],
+      ],
+      [
+        "firstReason deleted",
+        (d) => delete excl(d, "0c825995").firstReason,
+        () => [`FIRST_REASON_DIFFERS ${id("0c825995")}`],
+      ],
+      [
+        "firstReason changed where it is NEEDS_LIVE_SITE",
+        (d) => (excl(d, "2373b66a").firstReason = "NEEDS_PROXY"),
+        () => [`FIRST_REASON_DIFFERS ${id("2373b66a")}`],
+      ],
+      [
+        "firstReason changed where it is NEEDS_PROXY",
+        (d) => (excl(d, "da52d699").firstReason = "NEEDS_LIVE_SITE"),
+        () => [`FIRST_REASON_DIFFERS ${id("da52d699")}`],
+      ],
+      [
+        "an exclusion's reasons deleted",
+        (d) => delete excl(d, "2373b66a").reasons,
+        () => ["MALFORMED_EXCLUSION", `EXCLUSION_NOT_RECORDED ${id("2373b66a")}`],
+      ],
+      [
+        "an exclusion's taskId deleted",
+        (d) => delete excl(d, "2373b66a").taskId,
+        () => ["MALFORMED_EXCLUSION", `EXCLUSION_NOT_RECORDED ${id("2373b66a")}`],
+      ],
+      [
+        "an exclusion's taskId not a string",
+        (d) => (excl(d, "2373b66a").taskId = 7),
+        () => ["MALFORMED_EXCLUSION", `EXCLUSION_NOT_RECORDED ${id("2373b66a")}`],
+      ],
+      [
+        "upstream.commit deleted",
+        (d) => delete (sel(d).upstream as Obj).commit,
+        () => ["UPSTREAM_PIN_DIFFERS"],
+      ],
+      [
+        "upstream.repo deleted",
+        (d) => delete (sel(d).upstream as Obj).repo,
+        () => ["UPSTREAM_PIN_DIFFERS"],
+      ],
+      [
+        "upstream.commit: a prefix of the pin",
+        (d) => ((sel(d).upstream as Obj).commit = "0ad41bee"),
+        () => ["UPSTREAM_PIN_DIFFERS"],
+      ],
+      // The by-reason count objects as wholes (their entries are held one by one below).
+      ...(["byFirstReason", "byAnyReason"] as const).flatMap((k): Case[] => [
+        [
+          `exclusionRule.counts.${k} deleted`,
+          (d) => delete counts(d)[k],
+          () => [`COUNT_DIFFERS exclusionRule.${k}`],
+        ],
+        [
+          `exclusionRule.counts.${k} array-wrapped`,
+          (d) => (counts(d)[k] = [counts(d)[k]]),
+          () => [`COUNT_DIFFERS exclusionRule.${k}`],
+        ],
+        [
+          `exclusionRule.counts.${k}: an extra reason key`,
+          (d) => ((counts(d)[k] as Obj).NEEDS_GPU = 0),
+          () => [`COUNT_DIFFERS exclusionRule.${k}`],
+        ],
+        [
+          `exclusionRule.counts.${k}: keys in another order (the draft states no order)`,
+          (d) => {
+            const o = counts(d)[k] as Obj;
+            counts(d)[k] = Object.fromEntries(Object.entries(o).reverse());
+          },
+          () => [],
+        ],
+      ]),
+      [
+        "exclusionRule.counts deleted",
+        (d) => delete (sel(d).exclusionRule as Obj).counts,
+        () => [
+          ...[
+            "candidates",
+            "excluded",
+            "primaryAfterExclusion",
+            "byFirstReason",
+            "byAnyReason",
+            "fallbackBeforeExclusion",
+            "fallbackAfterExclusion",
+          ].map((k) => `COUNT_DIFFERS exclusionRule.${k}`),
+          stmt("not a string"),
+          "STATEMENT_TAIL_DIFFERS",
+        ],
+      ],
+      [
+        "candidateRule deleted",
+        (d) => delete sel(d).candidateRule,
+        () => ["COUNT_DIFFERS candidateRule.count"],
+      ],
+      [
+        "primaryRule deleted",
+        (d) => delete sel(d).primaryRule,
+        () => [
+          "COUNT_DIFFERS primaryRule.count",
+          "COUNT_DIFFERS primaryRule.countBeforeExclusion",
+          "RESTATED_COUNT_UNREADABLE primaryRule.requires",
+        ],
+      ],
+      [
+        "fallbackRule deleted",
+        (d) => delete sel(d).fallbackRule,
+        () => [
+          "COUNT_DIFFERS fallbackRule.count",
+          "COUNT_DIFFERS fallbackRule.countBeforeExclusion",
+          "FALLBACK_DERIVATION_UNREADABLE fallbackRule.derivation",
+          "DERIVATION_TEXT_DIFFERS",
+          "ROUND_ONE_COUNT_DIFFERS",
+        ],
+      ],
+      [
+        "statement deleted",
+        (d) => delete counts(d).statement,
+        () => [stmt("not a string"), "STATEMENT_TAIL_DIFFERS"],
+      ],
+      [
+        "statement: no space after the primary sentence",
+        (d) => restate(d, "by first reason). Fallback", "by first reason).Fallback"),
+        () => [
+          stmt("primary sentence unreadable"),
+          stmt("fallback sentence unreadable"),
+          "STATEMENT_TAIL_DIFFERS",
+        ],
+      ],
+      [
+        "statement: removes 0, where the record writes none",
+        (d) => restate(d, "removes none", "removes 0"),
+        () => [stmt("fallback sentence unreadable")],
+      ],
+      // Updates: a stated update must be one the config runs, whatever else is stated (B12).
+      [
+        "updates: two stated updates, the first not run (round-3 repro)",
+        live("2373b66a", "config runs apt update and apt-get update and apt-get install sysstat"),
+        liveText("2373b66a", "updates"),
+      ],
+      [
+        "updates: two stated updates, the second not run",
+        live("2373b66a", "config runs apt-get update and apt update and apt-get install sysstat"),
+        liveText("2373b66a", "updates"),
+      ],
+      // fallbackRule.derivation: its pairs' format (read by the importer) and the rest (pinned).
+      [
+        "derivation: Remaining not at a sentence start",
+        (d) => derivation(d, "application. Remaining: ", "application. See Remaining: "),
+        () => ["FALLBACK_DERIVATION_UNREADABLE fallbackRule.derivation", "DERIVATION_TEXT_DIFFERS"],
+      ],
+      [
+        "derivation: the first pair's taskFileSha256 label dropped",
+        (d) => derivation(d, "51f5801c (taskFileSha256 ", "51f5801c ("),
         () => ["FALLBACK_DERIVATION_UNREADABLE fallbackRule.derivation"],
+      ],
+      [
+        "derivation: a taskFileSha256 label on a later pair",
+        (d) => derivation(d, "bc2b57f3 (", "bc2b57f3 (taskFileSha256 "),
+        () => ["FALLBACK_DERIVATION_UNREADABLE fallbackRule.derivation"],
+      ],
+      [
+        "derivation: its last sentence changed (round-3 repro)",
+        (d) => derivation(d, "a vm_file result getter", "a cloud_file result getter"),
+        () => ["DERIVATION_TEXT_DIFFERS"],
+      ],
+      [
+        "derivation: its round-1 part changed",
+        (d) => derivation(d, "4 list terminal", "3 list terminal"),
+        () => ["DERIVATION_TEXT_DIFFERS"],
+      ],
+      [
+        "derivation: a sentence added after the pairs",
+        (d) => derivation(d, "c833). Each", "c833). All pass. Each"),
+        () => ["DERIVATION_TEXT_DIFFERS"],
+      ],
+      [
+        "derivation deleted",
+        (d) => delete (sel(d).fallbackRule as Obj).derivation,
+        () => ["FALLBACK_DERIVATION_UNREADABLE fallbackRule.derivation", "DERIVATION_TEXT_DIFFERS"],
+      ],
+      [
+        "fallbackRule.roundOneCount changed",
+        (d) => ((sel(d).fallbackRule as Obj).roundOneCount = 99),
+        () => ["ROUND_ONE_COUNT_DIFFERS"],
+      ],
+      [
+        "fallbackRule.roundOneCount deleted",
+        (d) => delete (sel(d).fallbackRule as Obj).roundOneCount,
+        () => ["ROUND_ONE_COUNT_DIFFERS"],
       ],
       // Every number, both ways.
       ...countCases(PIN_NUMBERS),
@@ -902,6 +1219,29 @@ describe("R2 task set pinned (draft open item 4)", () => {
             `REASON_TEXT_NOT_A_STRING ${id("da52d699")} ${r}`,
           ]);
         }
+    });
+
+    it("the statement lists only the reasons with a non-zero first-reason count", () => {
+      // No reason has a zero first-reason count at the pin, so this is checked on its own.
+      const want = {
+        candidates: 56,
+        primaryAfterExclusion: 39,
+        byFirstReason: {
+          SETUP_NEEDS_CREDENTIALS: 4,
+          NEEDS_SOCAT: 10,
+          NEEDS_PROXY: 0,
+          NEEDS_LIVE_SITE: 3,
+        },
+        fallbackBeforeExclusion: 3,
+        fallbackAfterExclusion: 3,
+      };
+      const n = { ...PIN_NUMBERS, after: 39, first: [4, 10, 0, 3] };
+      expect(countsStatementProblems(statementText(n), want)).toEqual([]);
+      const listed = statementText(n).replace(
+        "-10 NEEDS_SOCAT, -3",
+        "-10 NEEDS_SOCAT, -0 NEEDS_PROXY, -3",
+      );
+      expect(countsStatementProblems(listed, want)).toEqual(["by first reason"]);
     });
 
     it("the draft's selection rules are worded as the importer implements them", () => {
@@ -967,7 +1307,9 @@ describe("R2 task set pinned (draft open item 4)", () => {
       (c.byFirstReason as Obj).NEEDS_PROXY = 3;
       (c.byAnyReason as Obj).NEEDS_PROXY = 13;
       c.statement = statementText(NUMBERS);
-      (sel(d).primaryRule as Obj).count = 34;
+      const prim = sel(d).primaryRule as Obj;
+      prim.count = 34;
+      prim.requires = (prim.requires as string).replace("these 35 tasks'", "these 34 tasks'");
       (sel(d).fallbackRule as Obj).count = 2;
       return d;
     };
@@ -990,6 +1332,7 @@ describe("R2 task set pinned (draft open item 4)", () => {
         stmt("fallback after"),
         "COUNT_DIFFERS primaryRule.count",
         "COUNT_DIFFERS fallbackRule.count",
+        "RESTATED_COUNT_DIFFERS primaryRule.requires",
       ]);
     });
 
@@ -1134,6 +1477,12 @@ describe("R2 task set pinned (draft open item 4)", () => {
         },
         { ...app, id: "k-post", evaluator: { postconfig: [{ type: "login", parameters: {} }] } },
         { ...app, id: "k-other", config: [{ type: "Login", parameters: {} }] },
+        {
+          ...app,
+          id: "k-second-step",
+          config: [{ type: "open", parameters: { path: "/a.xlsx" } }, { type: "login" }],
+        },
+        { ...app, id: "k-twice", config: [{ type: "login" }, { type: "login" }] },
       ]);
       expect(excludedBy(set)).toEqual({
         "k-both": ["SETUP_NEEDS_CREDENTIALS"],
@@ -1141,7 +1490,17 @@ describe("R2 task set pinned (draft open item 4)", () => {
         "k-login": ["SETUP_NEEDS_CREDENTIALS"],
         "k-other": [],
         "k-post": [],
+        "k-second-step": ["SETUP_NEEDS_CREDENTIALS"],
+        "k-twice": ["SETUP_NEEDS_CREDENTIALS"],
       });
+      // Each step type is stated once, however often the config has it.
+      expect(
+        reasonTextProblems(
+          "SETUP_NEEDS_CREDENTIALS",
+          "config steps login",
+          evidenceOf(set, "k-twice"),
+        ),
+      ).toEqual([]);
       const r = "SETUP_NEEDS_CREDENTIALS";
       expect(
         reasonTextProblems(r, "config steps googledrive, login", evidenceOf(set, "k-both")),
@@ -1164,6 +1523,12 @@ describe("R2 task set pinned (draft open item 4)", () => {
         { ...app, id: "s-substring", config: [cmd("socatx a; nosocat b; my_socat c")] },
         { ...app, id: "s-not-a-command", config: [open("/home/user/socat.xlsx")] },
         { ...app, id: "s-evaluator-not-postconfig", evaluator: { result: cmd("socat a") } },
+        { ...app, id: "s-second-step", config: [open("/a.xlsx"), cmd("socat a b")] },
+        {
+          ...app,
+          id: "s-post-second-step",
+          evaluator: { postconfig: [cmd("sleep 1"), cmd("socat a b")] },
+        },
       ]);
       expect(excludedBy(set)).toEqual({
         "s-both": ["NEEDS_SOCAT"],
@@ -1173,8 +1538,17 @@ describe("R2 task set pinned (draft open item 4)", () => {
         "s-not-a-command": [],
         "s-path": ["NEEDS_SOCAT"],
         "s-post": ["NEEDS_SOCAT"],
+        "s-post-second-step": ["NEEDS_SOCAT"],
+        "s-second-step": ["NEEDS_SOCAT"],
         "s-substring": [],
       });
+      expect(
+        reasonTextProblems(
+          "NEEDS_SOCAT",
+          "socat in postconfig and config",
+          evidenceOf(set, "s-both"),
+        ),
+      ).toEqual(["socat location"]);
       const r = "NEEDS_SOCAT";
       expect(
         reasonTextProblems(r, "socat in config and postconfig", evidenceOf(set, "s-both")),
@@ -1230,11 +1604,35 @@ describe("R2 task set pinned (draft open item 4)", () => {
         { ...app, id: "h-no-scheme", config: [download("example.org/a.xlsx")] },
         { ...app, id: "h-ftp", config: [download("ftp://example.org/a.xlsx")] },
         { ...app, id: "h-source", source: "https://example.org/forum" },
+        // Any evaluator key and any config step, not only `expected` or the first step (B11).
+        {
+          ...app,
+          id: "h-evaluator-result",
+          evaluator: { result: { type: "cloud_file", path: "https://example.org/r.xlsx" } },
+        },
+        {
+          ...app,
+          id: "h-evaluator-postconfig",
+          evaluator: { postconfig: [download("https://example.org/p.xlsx")] },
+        },
+        {
+          ...app,
+          id: "h-config-second-step",
+          config: [open("/a.xlsx"), download("https://example.org/a.xlsx")],
+        },
       ]);
+      for (const x of ["h-evaluator-result", "h-evaluator-postconfig", "h-config-second-step"])
+        expect(
+          reasonTextProblems("NEEDS_LIVE_SITE", "host example.org", evidenceOf(set, x)),
+          x,
+        ).toEqual([]);
       expect(excludedBy(set)).toEqual({
         "h-config-http": ["NEEDS_LIVE_SITE"],
         "h-config-https": ["NEEDS_LIVE_SITE"],
+        "h-config-second-step": ["NEEDS_LIVE_SITE"],
         "h-evaluator": ["NEEDS_LIVE_SITE"],
+        "h-evaluator-postconfig": ["NEEDS_LIVE_SITE"],
+        "h-evaluator-result": ["NEEDS_LIVE_SITE"],
         "h-ftp": [],
         "h-hf": [],
         "h-hf-subdomain": ["NEEDS_LIVE_SITE"],
@@ -1292,13 +1690,29 @@ describe("R2 task set pinned (draft open item 4)", () => {
         { ...app, id: "a-4", config: [cmd("sudo apt install x")] },
         { ...app, id: "a-5", config: [cmd("pip install x && echo done; ls")] },
         { ...app, id: "a-6", config: [cmd(["pip", "install", "x", "y"], "execute")] },
-        // By the draft's wording only: other program words, or a flag before install, are not
-        // the stated forms.
-        { ...app, id: "a-pip3", config: [cmd("pip3 install x")] },
-        { ...app, id: "a-flag", config: [cmd("apt-get -y install x")] },
+        // The program word and `install` are whole words. (Whether `pip3 install` or
+        // `apt-get -y install` are the stated forms is an open reading for the freeze step, by
+        // the coordinator's ruling; this test asserts neither way.)
         { ...app, id: "a-word", config: [cmd("myapt install x; apt-getter install y")] },
-        // Installs are read in the config only.
+        { ...app, id: "a-x-pip", config: [cmd("x-pip install y")] },
+        { ...app, id: "a-installer", config: [cmd("pip installer x")] },
+        { ...app, id: "a-install-dash", config: [cmd("apt-get install-x")] },
+        // Installs are read in the config only, in every config step (B11).
         { ...app, id: "a-post", evaluator: { postconfig: [cmd("pip install x")] } },
+        { ...app, id: "a-second-step", config: [open("/a.xlsx"), cmd("pip install y")] },
+        // Two installs across two steps (B12).
+        {
+          ...app,
+          id: "a-two",
+          config: [cmd("apt-get update && apt-get install -y a"), cmd("pip install b")],
+        },
+        // An install's arguments end where its shell command ends.
+        { ...app, id: "a-semi", config: [cmd("pip install x; ls")] },
+        { ...app, id: "a-pipe", config: [cmd("pip install x | tee log")] },
+        { ...app, id: "a-newline", config: [cmd("pip install x\nls")] },
+        { ...app, id: "a-or", config: [cmd("pip install x || true")] },
+        // `updatex` is no update.
+        { ...app, id: "a-updatex", config: [cmd("apt-get updatex && apt-get install y")] },
       ]);
       expect(excludedBy(set)).toEqual({
         "a-1": [],
@@ -1307,11 +1721,38 @@ describe("R2 task set pinned (draft open item 4)", () => {
         "a-4": ["NEEDS_LIVE_SITE"],
         "a-5": ["NEEDS_LIVE_SITE"],
         "a-6": ["NEEDS_LIVE_SITE"],
-        "a-flag": [],
-        "a-pip3": [],
+        "a-install-dash": [],
+        "a-installer": [],
+        "a-newline": ["NEEDS_LIVE_SITE"],
+        "a-or": ["NEEDS_LIVE_SITE"],
+        "a-pipe": ["NEEDS_LIVE_SITE"],
         "a-post": [],
+        "a-second-step": ["NEEDS_LIVE_SITE"],
+        "a-semi": ["NEEDS_LIVE_SITE"],
+        "a-two": ["NEEDS_LIVE_SITE"],
+        "a-updatex": ["NEEDS_LIVE_SITE"],
         "a-word": [],
+        "a-x-pip": [],
       });
+      const rt = (t: string, x: string) =>
+        reasonTextProblems("NEEDS_LIVE_SITE", t, evidenceOf(set, x));
+      expect(rt("config runs pip install y", "a-second-step")).toEqual([]);
+      // Every install, in the order the config runs them, each with its arguments.
+      expect(
+        rt("config runs apt-get update and apt-get install -y a and pip install b", "a-two"),
+      ).toEqual([]);
+      expect(rt("config runs apt-get install -y a and pip install b", "a-two")).toEqual([]);
+      expect(rt("config runs pip install b and apt-get install -y a", "a-two")).toEqual([
+        "installs",
+      ]);
+      expect(rt("config runs apt-get install -y a", "a-two")).toEqual(["installs"]);
+      expect(rt("config runs pip install b", "a-two")).toEqual(["installs"]);
+      for (const x of ["a-semi", "a-pipe", "a-newline", "a-or"])
+        expect(rt("config runs pip install x", x), x).toEqual([]);
+      expect(rt("config runs apt-get install y", "a-updatex")).toEqual([]);
+      expect(rt("config runs apt-get update and apt-get install y", "a-updatex")).toEqual([
+        "updates",
+      ]);
       const r = "NEEDS_LIVE_SITE";
       const ev = (x: string) => evidenceOf(set, x);
       expect(
@@ -1361,6 +1802,9 @@ describe("R2 task set pinned (draft open item 4)", () => {
         apps("f-terminal", "calc", "terminal"),
         // No launch step and no command naming one of the draft's programs (whole names).
         { ...ok, id: "f-launch", config: [cmd(["libreoffice"], "launch")] },
+        // In any config step, not only the first (B11).
+        { ...ok, id: "f-launch-second", config: [open("/a.xlsx"), cmd(["libreoffice"], "launch")] },
+        { ...ok, id: "f-cmd-second", config: [open("/a.xlsx"), cmd("nautilus /home/user")] },
         ...DRAFT_FALLBACK_PROGRAMS.map((prog) => ({
           ...ok,
           id: `f-cmd-${prog}`,

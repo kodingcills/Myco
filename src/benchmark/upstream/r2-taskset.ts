@@ -47,11 +47,15 @@ export const LIBREOFFICE_APP = /libreoffice|\bcalc\b|writer|impress/;
 const CREDENTIAL_STEPS = new Set(["googledrive", "login"]);
 /**
  * Commands that install packages from a live repository (NEEDS_LIVE_SITE: "apt-get, apt or pip
- * install"), read by the draft's wording only: the program word `apt-get`, `apt` or `pip`, then
- * `install`, then its arguments up to the end of that shell command (`&&`, `||`, `;`, `|` or a
- * newline). So `pip3 install` and `apt-get -y install` are not these forms. Only an install
- * triggers it, as the draft states; an `apt-get update` or `apt update` is no trigger, and is read
- * only so a reason text may name it.
+ * install"): the program word `apt-get`, `apt` or `pip` (whole), then `install` (whole), then its
+ * arguments up to the end of that shell command (`&&`, `||`, `;`, `|` or a newline). Only an
+ * install triggers it, as the draft states; an `apt-get update` or `apt update` is no trigger, and
+ * is read only so a reason text may name it.
+ *
+ * Open reading, for the freeze step: whether `pip3 install x` or `apt-get -y install x` are "apt-get,
+ * apt or pip install" the draft's wording does not settle. This reading does not match them; no
+ * test asserts either way, and no task at the pin has either form, so the derived set is the same
+ * under both readings.
  */
 const LIVE_INSTALL = /(?<![\w-])(apt-get|apt|pip)\s+install(?![\w-])([^&|;\n]*)/g;
 const APT_UPDATE = /(?<![\w-])(apt-get|apt)\s+update(?![\w-])/g;
@@ -329,8 +333,10 @@ const sortedJson = (xs: readonly string[]) => JSON.stringify([...xs].sort());
  * (`taskSelection`): added, removed or reordered tasks; a changed task file, hash or
  * related_apps; a changed exclusion (added, dropped, reasons, first reason, or a reason text that
  * is not a string or does not state the metadata); a changed primary or fallback membership; and
- * counts, including the numbers `exclusionRule.counts.statement` restates and the fallback
- * counts, that no longer restate the derived sets. Empty means the draft
+ * counts, including the numbers `exclusionRule.counts.statement` restates, the fallback counts,
+ * the three fallback ids and hashes `fallbackRule.derivation` restates, and the counts
+ * `primaryRule.requires`, `provenance` and `disjointFromR1` restate, that no longer restate the
+ * derived sets. Empty means the draft
  * is exactly what the pinned importer derives. Fails closed: a missing, empty or malformed
  * record is a difference, never a pass.
  */
@@ -431,7 +437,7 @@ export function r2DraftDrift(derived: R2TaskSet, draft: unknown): string[] {
   };
   const counts = isObject(rule.counts) ? rule.counts : {};
   for (const [k, v] of Object.entries(want))
-    if (JSON.stringify(counts[k]) !== JSON.stringify(v)) p.push(`COUNT_DIFFERS exclusionRule.${k}`);
+    if (!sameCount(counts[k], v)) p.push(`COUNT_DIFFERS exclusionRule.${k}`);
   for (const what of countsStatementProblems(counts.statement, want))
     p.push(`STATEMENT_DIFFERS exclusionRule.counts.statement: ${what}`);
   const cand = isObject(sel.candidateRule) ? sel.candidateRule : {};
@@ -445,6 +451,48 @@ export function r2DraftDrift(derived: R2TaskSet, draft: unknown): string[] {
   if (fb.countBeforeExclusion !== want.fallbackBeforeExclusion)
     p.push("COUNT_DIFFERS fallbackRule.countBeforeExclusion");
   p.push(...fallbackDerivationProblems(fb.derivation, derived));
+  p.push(...restatedCountProblems(sel, want.candidates, want.primaryAfterExclusion));
+  return p;
+}
+
+/**
+ * A recorded count equals the derived one: a number exactly, or a by-reason object with exactly
+ * the derived keys, each with exactly the derived number (the draft states no key order).
+ */
+function sameCount(recorded: unknown, want: number | Record<string, number>): boolean {
+  if (typeof want === "number") return recorded === want;
+  if (!isObject(recorded)) return false;
+  return (
+    sortedJson(Object.keys(recorded)) === sortedJson(Object.keys(want)) &&
+    Object.entries(want).every(([k, v]) => recorded[k] === v)
+  );
+}
+
+/**
+ * Three free-text fields of `taskSelection` restate a derived count, each exactly once:
+ * `primaryRule.requires` ("these <primary> tasks'"), `provenance` ("The <candidates> candidate
+ * ids ") and `disjointFromR1` ("<n> of the <candidates> candidate ids "). Each must restate the
+ * derived number; a missing, repeated or unreadable restatement is drift. The rest of those
+ * texts is not derived here.
+ */
+function restatedCountProblems(
+  sel: Record<string, unknown>,
+  candidates: number,
+  primary: number,
+): string[] {
+  const prim = isObject(sel.primaryRule) ? sel.primaryRule : {};
+  const fields: [string, unknown, RegExp, number][] = [
+    ["primaryRule.requires", prim.requires, /\bthese (\d+) tasks'/g, primary],
+    ["provenance", sel.provenance, /\bThe (\d+) candidate ids /g, candidates],
+    ["disjointFromR1", sel.disjointFromR1, /\b\d+ of the (\d+) candidate ids /g, candidates],
+  ];
+  const p: string[] = [];
+  for (const [name, value, re, want] of fields) {
+    const found = typeof value === "string" ? [...value.matchAll(re)] : [];
+    if (found.length !== 1) p.push(`RESTATED_COUNT_UNREADABLE ${name}`);
+    else if (Number((found[0] as RegExpMatchArray)[1]) !== want)
+      p.push(`RESTATED_COUNT_DIFFERS ${name}`);
+  }
   return p;
 }
 
@@ -480,7 +528,7 @@ function fallbackDerivationProblems(derivation: unknown, derived: R2TaskSet): st
  * "Primary: <candidates> candidates before, <primary> after (-<n> <REASON>, …, by first reason)."
  * listing every reason with a non-zero first-reason count, in precedence order, then directly
  * "Fallback: the narrowed rule gives <n> tasks, and exclusion removes <none|n> of them
- * (<before> before, <after> after)." Its later sentences, on the round-1 fallback, restate history
+ * (<before> before, <after> after)." (none for zero, as the record writes it; n is never 0). Its later sentences, on the round-1 fallback, restate history
  * from a rule this draft no longer states; they are not derived here (out of item 4's scope), and
  * the test pins them by exact text.
  */
@@ -513,7 +561,7 @@ export function countsStatementProblems(
   // The fallback sentence follows the primary sentence directly; if that is unreadable, it is
   // looked for as any sentence.
   const fallbackSentence =
-    "Fallback: the narrowed rule gives (\\d+) tasks?, and exclusion removes (none|\\d+) of them \\((\\d+) before, (\\d+) after\\)\\.";
+    "Fallback: the narrowed rule gives (\\d+) tasks?, and exclusion removes (none|[1-9]\\d*) of them \\((\\d+) before, (\\d+) after\\)\\.";
   const fb =
     prim === null
       ? new RegExp(`(?:^|\\. )${fallbackSentence}`).exec(statement)
