@@ -91,6 +91,18 @@ export interface RunDeps {
    * differs is `uncertain` (GATE_RESULT_WRONG_RUN), like a result about another step.
    */
   readonly runId?: string;
+  /**
+   * Told about each round as it happens (#1311): `stepStarted` before the agent acts,
+   * `roundDecided` with the round's trace entry once the gate has decided it. It only watches:
+   * it decides nothing, and the round it is given is the one the trace records.
+   */
+  readonly observer?: RunObserver;
+}
+
+/** Watches a run round by round (the `--events` file). Called synchronously, in order. */
+export interface RunObserver {
+  stepStarted(round: number, stepId: string): void;
+  roundDecided(round: RoundTrace): void;
 }
 
 // ---------------------------------------------------------------------------
@@ -221,6 +233,7 @@ export async function runPlan(plan: Plan, deps: RunDeps): Promise<RunResult> {
         remaining: remaining(verified),
       });
 
+    deps.observer?.stepStarted(round, step.id);
     let report: AgentReport;
     try {
       report = await deps.agent.performStep({ id: step.id, instruction: step.instruction });
@@ -238,7 +251,7 @@ export async function runPlan(plan: Plan, deps: RunDeps): Promise<RunResult> {
     results.set(step.id, result);
     const unlocked = verifiedSteps(results).has(step.id);
     if (unlocked) order.push(step.id);
-    trace.push({
+    const decidedRound: RoundTrace = {
       round,
       stepId: step.id,
       claim,
@@ -246,7 +259,9 @@ export async function runPlan(plan: Plan, deps: RunDeps): Promise<RunResult> {
       accepted: result.accepted,
       reasonCodes: [...result.reasonCodes],
       unlocked,
-    });
+    };
+    trace.push(decidedRound);
+    deps.observer?.roundDecided(decidedRound);
     if (unlocked) continue;
     return finish(
       result.verdict === "refuted"

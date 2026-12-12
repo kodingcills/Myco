@@ -65,8 +65,15 @@
  * `--out` and a `myco.planner.propose-result/1` document on stdout; nothing is approved,
  * registered, sealed or run, and `run` is unchanged by it.
  */
-import { existsSync, lstatSync, readFileSync, statSync, writeFileSync } from "node:fs";
-import { dirname, resolve } from "node:path";
+import {
+  existsSync,
+  lstatSync,
+  readFileSync,
+  realpathSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
+import { dirname, isAbsolute, relative, resolve } from "node:path";
 import { isSafeId } from "../gate/api.ts";
 import { fileEvidenceReader, type TaskRegistry } from "../gate/gate.ts";
 import { loadPolicyConfig } from "../policy/config.ts";
@@ -80,6 +87,7 @@ import {
   isC1DoneCheckKind,
 } from "./c1-desktop.ts";
 import { guestVmProblem } from "./c1-guest.ts";
+import { type RunEventsIo, type RunEventsWriter, runEventsWriter } from "./events.ts";
 import {
   LIVE_MODEL,
   type LiveClientFactory,
@@ -114,6 +122,7 @@ import {
   type DoneCheckApprover,
   planGate,
   type RoundTrace,
+  type RunObserver,
   type RunOutcome,
   runPlan,
   type StepAgent,
@@ -171,10 +180,12 @@ export const PLAN_RUN_USAGE = `usage:
                    --secrets-file <path> --spend-cap-usd <n> --policy-config <file>
                    --guest-vm <dir>)
                 (--approve-all | --approvals <file>) --trace <file> [--max-rounds <n>]
-                [--first-run]
+                [--first-run] [--events <file>]
 
 Runs a plan through operator approval, then the real gate. Approval is never implicit.
 --first-run: the run directory is fresh from set-up; seal its reference files now.
+--events: a new file, outside the evidence root, that gets one line per event as the run
+        happens (myco.planner.run-events/1), so the run can be followed live.
 --agent real: replay a recorded real-agent trace (kind: ${REAL_AGENT_KINDS.join(", ")}); no live call.
 --live: drive the live model instead (the key is read from --secrets-file, never env; every
         call is refused before it is made if it could cross --spend-cap-usd, in dollars),
@@ -243,6 +254,7 @@ const VALUE_FLAGS = [
   "--spend-cap-usd",
   "--policy-config",
   "--guest-vm",
+  "--events",
 ];
 const BOOL_FLAGS = ["--approve-all", "--first-run", "--live"];
 
@@ -289,9 +301,50 @@ interface Invocation {
   readonly agent: AgentChoice;
   readonly approval: ApprovalMode;
   readonly traceFile: string;
+  /** `--events`, when given: the live events file (`events.ts`), created at its first event. */
+  readonly eventsFile: string | undefined;
   readonly maxRounds: number | undefined;
   /** `--first-run`: the operator asks for the run directory's first seal. */
   readonly firstRun: boolean;
+}
+
+/** True when `path` is `root` or lies under it. Both must already be real paths. */
+function isWithin(path: string, root: string): boolean {
+  const rel = relative(root, path);
+  return rel === "" || (!rel.startsWith("..") && !isAbsolute(rel));
+}
+
+/**
+ * `--events`: a new file (never overwritten or extended), not the `--trace` file, in a folder
+ * that exists and is outside the evidence root, so the agent being gated can never write it.
+ */
+function eventsFileProblem(
+  eventsFile: string,
+  traceFile: string,
+  evidenceRoot: string,
+): string | undefined {
+  if (lstatExists(eventsFile)) return "--events already exists; it is never overwritten";
+  if (resolve(eventsFile) === resolve(traceFile)) return "--events must not be the --trace file";
+  let folder: string;
+  let root: string;
+  try {
+    folder = realpathSync(dirname(resolve(eventsFile)));
+    if (!statSync(folder).isDirectory()) return "--events must be in an existing folder";
+    root = realpathSync(evidenceRoot);
+  } catch {
+    return "--events must be in an existing folder";
+  }
+  if (isWithin(folder, root)) return "--events must be outside the evidence root";
+  return undefined;
+}
+
+function lstatExists(path: string): boolean {
+  try {
+    lstatSync(path);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 class Usage extends Error {}
@@ -528,6 +581,12 @@ function parseArgs(argv: readonly string[], seam: LiveSeam): Invocation {
   if (traceFile === undefined) throw new Usage("--trace is required");
   if (existsSync(traceFile)) throw new Usage("--trace already exists; it is never overwritten");
 
+  const eventsFile = values.get("--events");
+  if (eventsFile !== undefined) {
+    const problem = eventsFileProblem(eventsFile, traceFile, evidenceRoot);
+    if (problem !== undefined) throw new Usage(problem);
+  }
+
   const maxText = values.get("--max-rounds");
   let maxRounds: number | undefined;
   if (maxText !== undefined) {
@@ -582,6 +641,7 @@ function parseArgs(argv: readonly string[], seam: LiveSeam): Invocation {
     agent,
     approval,
     traceFile,
+    eventsFile,
     maxRounds,
     firstRun: flags.has("--first-run"),
   };
@@ -708,6 +768,29 @@ function observedGate(gate: StepGate, hooks: PlanRunHooks): StepGate {
   };
 }
 
+/** The approved plan's step ids in its order (the order `runPlan` takes them in). */
+function runOrder(plan: Plan): string[] {
+  const valid = validatePlan(plan);
+  return valid.ok ? [...valid.order] : plan.steps.map((step) => step.id);
+}
+
+/** Each round into the events file, as it happens. The claim stays in the trace only. */
+function eventsObserver(events: RunEventsWriter): RunObserver {
+  return {
+    stepStarted: (round, stepId) => events.emit({ kind: "step-started", round, stepId }),
+    roundDecided: ({ round, stepId, verdict, accepted, reasonCodes, unlocked }) =>
+      events.emit({
+        kind: "step-decided",
+        round,
+        stepId,
+        verdict,
+        accepted,
+        reasonCodes,
+        unlocked,
+      }),
+  };
+}
+
 /**
  * Run the command. Returns the exit code; throws only on an unexpected failure. `propose`
  * (slice 6) goes to `planProposeMain` with `propose`'s seams; `run` never reads them.
@@ -718,6 +801,7 @@ export async function planRunMain(
   hooks: PlanRunHooks = {},
   live?: PlanRunLive,
   propose?: PlanProposeSeams,
+  eventsIo?: RunEventsIo,
 ): Promise<number> {
   if (argv[0] === "propose") return planProposeMain(argv.slice(1), io, propose);
   if (argv.length === 1 && (argv[0] === "--help" || argv[0] === "-h")) {
@@ -738,6 +822,30 @@ export async function planRunMain(
     io.err(`myco plan run: ${error.message}\n${PLAN_RUN_USAGE}`);
     return PLAN_RUN_EXIT.USAGE;
   }
+  // The events file is created at its first event: a run refused before it reaches the gate or
+  // writes a trace leaves none.
+  const events =
+    inv.eventsFile === undefined
+      ? undefined
+      : runEventsWriter(inv.eventsFile, inv.runId, eventsIo, {
+          source: inv.source.kind,
+          approval: inv.approval.kind,
+        });
+  try {
+    return await runInvocation(inv, io, hooks, live, events);
+  } finally {
+    events?.close();
+  }
+}
+
+/** Stages 2 to 4 of `run`, for a checked invocation. */
+async function runInvocation(
+  inv: Invocation,
+  io: PlanRunIO,
+  hooks: PlanRunHooks,
+  live: PlanRunLive | undefined,
+  events: RunEventsWriter | undefined,
+): Promise<number> {
   /** The live backend, once it opens (after approval); its meter is reported in the trace. */
   let backend: ReturnType<typeof liveBackend> | undefined;
   /** The C1 desktop's per-step policy logs, once it is built (slice 5b-1). */
@@ -782,6 +890,21 @@ export async function planRunMain(
     };
     const text = `${JSON.stringify(doc, null, 2)}\n`;
     writeFileSync(inv.traceFile, text, { flag: "wx" });
+    // After the trace: a follower that sees run-ended can read it.
+    if (events !== undefined) {
+      events.emit({
+        kind: "run-ended",
+        exit: doc.exit,
+        outcome: doc.outcome,
+        refusal: doc.refusal,
+        verified: doc.verified,
+      });
+      const stopped = events.stoppedAt();
+      if (stopped !== undefined)
+        io.err(
+          `myco plan run: the events file stopped at seq ${stopped}; the trace is the record\n`,
+        );
+    }
     io.out(text);
     io.err(`myco plan run: ${name} (exit ${PLAN_RUN_EXIT[name]})\n`);
     return PLAN_RUN_EXIT[name];
@@ -927,11 +1050,13 @@ export async function planRunMain(
     agent = realAgent(replayBackend(inv.agent.trace), inv.evidenceRoot, inv.runId, { guard });
   else agent = scriptedAgent(inv.agent.script, inv.evidenceRoot, inv.runId, { guard });
   const gate = planGate({ tasks, reader, runId: inv.runId, references });
+  events?.emit({ kind: "plan-approved", steps: runOrder(approval.plan) });
   const run = await runPlan(approval.plan, {
     agent: observedAgent(agent, hooks),
     gate: observedGate(gate, hooks),
     maxRounds: inv.maxRounds ?? approval.plan.steps.length,
     runId: inv.runId,
+    ...(events === undefined ? {} : { observer: eventsObserver(events) }),
   });
   return finish(OUTCOME_EXIT[run.outcome.kind], {
     outcome: run.outcome,
