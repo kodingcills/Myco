@@ -73,7 +73,7 @@ import {
   statSync,
   writeFileSync,
 } from "node:fs";
-import { basename, dirname, isAbsolute, relative, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { isSafeId } from "../gate/api.ts";
 import { fileEvidenceReader, type TaskRegistry } from "../gate/gate.ts";
 import { loadPolicyConfig } from "../policy/config.ts";
@@ -315,52 +315,74 @@ function isWithin(path: string, root: string): boolean {
 }
 
 /**
+ * The real path of a folder taken the way the system takes it: the C library's `realpath` on
+ * the path exactly as given, so a symlink is followed before any `..` after it goes up. Never
+ * `resolve` first, and never Node's JavaScript `realpathSync`, which itself `resolve`s first:
+ * both drop `alias/..` as text and name another folder. Throws when it does not exist.
+ */
+function systemRealPath(path: string): string {
+  return realpathSync.native(path);
+}
+
+/** The real folder a path's file lands in (`systemRealPath` of its folder part, as given). */
+function realFolderOf(path: string): string {
+  return systemRealPath(dirname(path));
+}
+
+/**
  * `--events`: a new file (never overwritten or extended), not the `--trace` file, in a folder
  * that exists and is outside the evidence root, so the agent being gated can never write it.
+ * Returns the refusal, or the path to open: the real folder that was checked plus the name, so
+ * what is checked is what is opened.
  */
 function eventsFileProblem(
   eventsFile: string,
   traceFile: string,
   evidenceRoot: string,
-): string | undefined {
-  if (lstatExists(eventsFile)) return "--events already exists; it is never overwritten";
-  if (resolve(eventsFile) === resolve(traceFile)) return "--events must not be the --trace file";
+): { readonly problem: string } | { readonly open: string } {
+  if (lstatExists(eventsFile))
+    return { problem: "--events already exists; it is never overwritten" };
+  const name = basename(eventsFile);
+  if (name === "" || name === "." || name === "..")
+    return { problem: "--events must name a file in an existing folder" };
   let folder: string;
   let root: string;
   try {
-    folder = realpathSync(dirname(resolve(eventsFile)));
-    if (!statSync(folder).isDirectory()) return "--events must be in an existing folder";
-    root = realpathSync(evidenceRoot);
+    folder = realFolderOf(eventsFile);
+    if (!statSync(folder).isDirectory())
+      return { problem: "--events must be in an existing folder" };
+    root = systemRealPath(evidenceRoot);
   } catch {
-    return "--events must be in an existing folder";
+    return { problem: "--events must be in an existing folder" };
   }
-  if (sameFileSpelledTwice(eventsFile, folder, traceFile))
-    return "--events must not be the --trace file";
-  if (isWithin(folder, root)) return "--events must be outside the evidence root";
-  return undefined;
+  if (sameFileSpelledTwice(name, folder, traceFile))
+    return { problem: "--events must not be the --trace file" };
+  if (isWithin(folder, root)) return { problem: "--events must be outside the evidence root" };
+  return { open: join(folder, name) };
 }
 
 /** A file name compared as a case-insensitive, normalising volume (macOS's default) would. */
-function foldedName(path: string): string {
-  return basename(resolve(path)).normalize("NFC").toLowerCase();
+function foldedName(name: string): string {
+  return name.normalize("NFC").toLowerCase();
 }
 
 /**
  * True when `--events` and `--trace` can name one file through different spellings: a
- * symlinked folder, `..`, or names that differ only in case or Unicode form. The folders are
- * compared by their real identity, the names case-folded. Two names that differ only in case
- * are refused even on a case-sensitive volume: the operator picks another name, and nothing is
- * ever lost to a volume this check guessed wrong about.
+ * symlinked folder, `..` (after a symlink or not), `.`, or names that differ only in case or
+ * Unicode form. The folders are compared by their real identity, each taken as the system takes
+ * it (`realFolderOf`), the names case-folded. Two names that differ only in case are refused
+ * even on a case-sensitive volume: the operator picks another name, and nothing is ever lost to
+ * a volume this check guessed wrong about.
  */
 function sameFileSpelledTwice(
-  eventsFile: string,
+  eventsName: string,
   eventsFolder: string,
   traceFile: string,
 ): boolean {
-  if (foldedName(eventsFile) !== foldedName(traceFile)) return false;
+  if (foldedName(eventsName) !== foldedName(basename(traceFile))) return false;
   let traceFolder: string;
   try {
-    traceFolder = realpathSync(dirname(resolve(traceFile)));
+    traceFolder = realFolderOf(traceFile);
   } catch {
     // No such folder: the trace cannot land in the events file's (existing) folder.
     return false;
@@ -618,10 +640,12 @@ function parseArgs(argv: readonly string[], seam: LiveSeam): Invocation {
   if (traceFile === undefined) throw new Usage("--trace is required");
   if (existsSync(traceFile)) throw new Usage("--trace already exists; it is never overwritten");
 
-  const eventsFile = values.get("--events");
-  if (eventsFile !== undefined) {
-    const problem = eventsFileProblem(eventsFile, traceFile, evidenceRoot);
-    if (problem !== undefined) throw new Usage(problem);
+  const eventsArg = values.get("--events");
+  let eventsFile: string | undefined;
+  if (eventsArg !== undefined) {
+    const checked = eventsFileProblem(eventsArg, traceFile, evidenceRoot);
+    if ("problem" in checked) throw new Usage(checked.problem);
+    eventsFile = checked.open;
   }
 
   const maxText = values.get("--max-rounds");

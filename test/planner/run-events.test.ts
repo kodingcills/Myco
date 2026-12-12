@@ -568,6 +568,102 @@ describe("#1311 A: --events naming the --trace file through another spelling is 
     await expectRefusedAtArgs(argv, [out]);
   });
 
+  // `..` and `.` are written into the strings by hand: `join` would drop them as text, which is
+  // exactly the reading these tests rule out. The system follows `alias` first, then goes up.
+
+  it("(a) --events is `alias/..` (alias a symlinked folder) for the --trace file: exit 3, nothing acts", async () => {
+    const base = tempDir("myco-plan-events-dotdot-");
+    const deep = join(base, "deep");
+    mkdirSync(join(deep, "out"), { recursive: true });
+    symlinkSync(join(deep, "out"), join(base, "alias"), "dir");
+    const root = seededRoot();
+    const argv = args({
+      "--evidence-root": root,
+      "--trace": join(deep, "trace.json"),
+      "--events": `${base}/alias/../trace.json`,
+    });
+    await expectRefusedAtArgs(argv, [base, deep, join(deep, "out"), root, join(root, RUN_ID)]);
+  });
+
+  it("(b) --trace is `alias/..` (alias a symlinked folder) for the --events file: exit 3, nothing acts", async () => {
+    const base = tempDir("myco-plan-events-dotdot-");
+    const deep = join(base, "deep");
+    mkdirSync(join(deep, "out"), { recursive: true });
+    symlinkSync(join(deep, "out"), join(base, "alias"), "dir");
+    const root = seededRoot();
+    const argv = args({
+      "--evidence-root": root,
+      "--trace": `${base}/alias/../trace.json`,
+      "--events": join(deep, "trace.json"),
+    });
+    await expectRefusedAtArgs(argv, [base, deep, join(deep, "out"), root, join(root, RUN_ID)]);
+  });
+
+  it("(c) --events is `alias/..` where alias is a symlink to a folder inside the evidence root: exit 3, the root gains nothing", async () => {
+    const root = seededRoot();
+    mkdirSync(join(root, "sub"));
+    const base = tempDir("myco-plan-events-dotdot-");
+    symlinkSync(join(root, "sub"), join(base, "alias"), "dir");
+    const argv = args({ "--evidence-root": root, "--events": `${base}/alias/../events.jsonl` });
+    await expectRefusedAtArgs(argv, [base, root, join(root, "sub"), join(root, RUN_ID)]);
+    const r = await follow(argv);
+    expect(r.err).toContain("--events must be outside the evidence root");
+  });
+
+  it("`..` and `.` with no symlink: the --trace file through them is refused (exit 3)", async () => {
+    const base = tempDir("myco-plan-events-dotdot-");
+    const out = join(base, "out");
+    mkdirSync(join(out, "sub"), { recursive: true });
+    const trace = join(out, "trace.json");
+    for (const events of [
+      `${out}/sub/../trace.json`,
+      `${out}/./trace.json`,
+      `${base}/./out/sub/.././trace.json`,
+    ])
+      await expectRefusedAtArgs(args({ "--trace": trace, "--events": events }), [out]);
+    const other = args({ "--trace": `${out}/sub/../trace.json`, "--events": trace });
+    await expectRefusedAtArgs(other, [out]);
+  });
+
+  it("--evidence-root spelled `alias/..` is taken as the system takes it: --events inside the real root is refused (exit 3)", async () => {
+    const root = seededRoot();
+    mkdirSync(join(root, "sub"));
+    const base = tempDir("myco-plan-events-dotdot-");
+    symlinkSync(join(root, "sub"), join(base, "alias"), "dir");
+    const argv = args({
+      "--evidence-root": `${base}/alias/..`,
+      "--events": join(root, "events.jsonl"),
+    });
+    await expectRefusedAtArgs(argv, [base, root, join(root, "sub"), join(root, RUN_ID)]);
+  });
+
+  it("`..` and `.` naming a distinct file still run, and the events land where the system resolves them", async () => {
+    const base = tempDir("myco-plan-events-dotdot-");
+    const out = join(base, "out");
+    mkdirSync(join(out, "sub"), { recursive: true });
+    const trace = join(out, "trace.json");
+    for (const [events, lands] of [
+      [`${out}/sub/../events.jsonl`, join(out, "events.jsonl")],
+      [`${out}/./sub/./events.jsonl`, join(out, "sub", "events.jsonl")],
+    ] as const) {
+      rmSync(trace, { force: true });
+      const argv = args({ "--trace": trace, "--events": events });
+      const r = await follow(argv);
+      expect(r.code).toBe(PLAN_RUN_EXIT.ALL_VERIFIED);
+      const written = readEvents(lands);
+      expectWellFormed(written);
+      expect(written.at(-1)).toMatchObject({ kind: "run-ended" });
+    }
+    // After a symlinked folder, `..` goes up from where the link points, not from the link.
+    const deep = join(base, "deep");
+    mkdirSync(join(deep, "target"), { recursive: true });
+    symlinkSync(join(deep, "target"), join(base, "alias"), "dir");
+    const argv = args({ "--trace": join(out, "t2.json"), "--events": `${base}/alias/../e2.jsonl` });
+    expect((await follow(argv)).code).toBe(PLAN_RUN_EXIT.ALL_VERIFIED);
+    expect(readEvents(join(deep, "e2.jsonl")).at(-1)).toMatchObject({ kind: "run-ended" });
+    expect(existsSync(join(base, "e2.jsonl"))).toBe(false);
+  });
+
   it.skipIf(!CASE_INSENSITIVE_TMP)(
     "a case-only difference on a case-insensitive volume: exit 3 (skipped where the temp volume is case-sensitive, as on Linux CI, since the two names are then two files)",
     async () => {
