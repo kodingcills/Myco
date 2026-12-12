@@ -820,8 +820,15 @@ const assistant = (stopReason: unknown) => ({
   message: { role: "assistant", content: [], stop_reason: stopReason },
 });
 
-/** The step's first call returns `bad`; expect a halt with `code` and nothing sealed as an outcome. */
-async function expectHalt(bad: { stdout: string; stderr?: string }, code: string) {
+/**
+ * The step's first call returns `bad`; expect a halt with `code` and nothing sealed as an outcome.
+ * With `tokens`, the halted call's reported tokens must be in the run's record (#1319 F2).
+ */
+async function expectHalt(
+  bad: { stdout: string; stderr?: string },
+  code: string,
+  tokens?: { readonly promptTokens: number; readonly completionTokens: number },
+) {
   const ws = workspace();
   const claude = fakeClaude([bad, ...ok([...EDIT, ...LOG])]);
   const r = await subRun(ws, claude);
@@ -838,6 +845,11 @@ async function expectHalt(bad: { stdout: string; stderr?: string }, code: string
   expect(r.seen.gate).toEqual([]);
   expect(r.desk.actions).toEqual([]);
   expect(claude.calls).toHaveLength(1);
+  if (tokens !== undefined) {
+    expect(r.trace.agent.subscription.promptTokens).toBe(tokens.promptTokens);
+    expect(r.trace.agent.subscription.completionTokens).toBe(tokens.completionTokens);
+    expect(r.trace.agent.subscription.calls).toBe(1);
+  }
   noKeyRead();
   return r;
 }
@@ -910,6 +922,74 @@ describe("B1: a reply cut off at the output ceiling halts (planner-output-trunca
 describe("round 3 B1: a reply flagged as cut off halts even when its text decodes to a decision (as src/baseline/planner.ts throws)", () => {
   // The step's first reply is a valid decision; only its end says it was cut off.
   const decided = reply.click;
+  const failure = JSON.stringify({ claim: "failure" });
+
+  // #1319 F1: a reply that decodes to a CLAIM is flagged the same way (mutant W5: a claim
+  // returned before the cut-off check). For a claim, "no desktop action" checks nothing; the
+  // halt, the null outcome and no gate check are what matter.
+  const claimRows: [string, string, string, unknown][] = [
+    ["done", reply.done, "done"],
+    ["failure", failure, "failure"],
+  ].flatMap(([name, text, claim]) => [
+    [
+      `claim ${name}: max_tokens on the result event`,
+      text,
+      stream(init(), result(text, { stop_reason: "max_tokens" })),
+      claim,
+    ],
+    [
+      `claim ${name}: max_tokens on an assistant event, the result ended end_turn`,
+      text,
+      stream(init(), assistant("max_tokens"), result(text, { stop_reason: "end_turn" })),
+      claim,
+    ],
+    [
+      `claim ${name}: 1025 output tokens, one above the ceiling`,
+      text,
+      stream(init(), result(text, { usage: usage(OUTPUT_CEILING + 1) })),
+      claim,
+    ],
+    [
+      `claim ${name}: 5000 output tokens with end_turn`,
+      text,
+      stream(init(), result(text, { usage: usage(5000), stop_reason: "end_turn" })),
+      claim,
+    ],
+  ]) as [string, string, string, unknown][];
+
+  it.each(claimRows)(
+    "%s: exit 11 planner-output-truncated, no outcome, no gate check",
+    async (_l, text, stdout, claim) => {
+      // The reply really does decode to the claim: only the cut-off flag stops it.
+      expect(subscriptionReplyDecision(text)).toBe(claim);
+      const r = await expectHalt({ stdout }, "planner-output-truncated");
+      expect(r.trace.verified).toEqual([]);
+      expect(r.trace.rounds).toEqual([]);
+    },
+  );
+
+  // #1319 F2 (mutant W13): a call that halts after a clean read adds the tokens it reported.
+  it("Q1 cut-off halt records the halted call's tokens (1000 prompt, 1024 completion)", async () => {
+    await expectHalt(
+      {
+        stdout: stream(
+          init(),
+          assistant("max_tokens"),
+          result(decided, { usage: usage(OUTPUT_CEILING), stop_reason: "max_tokens" }),
+        ),
+      },
+      "planner-output-truncated",
+      { promptTokens: 1000, completionTokens: OUTPUT_CEILING },
+    );
+  });
+
+  it("Q14 above-ceiling halt records the halted call's tokens (1000 prompt, 5000 completion)", async () => {
+    await expectHalt(
+      { stdout: stream(init(), result(decided, { usage: usage(5000) })) },
+      "planner-output-truncated",
+      { promptTokens: 1000, completionTokens: 5000 },
+    );
+  });
 
   it.each([
     [
@@ -1079,6 +1159,108 @@ describe("N5: a model refusal halts planner-refusal (as the API route's planner 
     ],
   ])("%s", async (_l, stdout) => {
     await expectHalt({ stdout }, "planner-refusal");
+  });
+
+  // #1319 F2 (mutant W13): the refused call's reported tokens are in the run's record.
+  it("a refusal halt records the refused call's tokens (1000 prompt, 20 completion)", async () => {
+    await expectHalt(
+      { stdout: stream(init(), result(reply.click, { stop_reason: "refusal" })) },
+      "planner-refusal",
+      { promptTokens: 1000, completionTokens: 20 },
+    );
+  });
+
+  // #1319 round-3 N1 (mutant W14): refusal is checked before the cut-off, as in the reference
+  // planner, so a reply that carries both halts planner-refusal.
+  it.each([
+    [
+      "refusal on the result, max_tokens on an assistant event",
+      stream(init(), assistant("max_tokens"), result(reply.click, { stop_reason: "refusal" })),
+    ],
+    [
+      "refusal on an assistant event, max_tokens on the result, 5000 output tokens",
+      stream(
+        init(),
+        assistant("refusal"),
+        result(reply.done, { usage: usage(5000), stop_reason: "max_tokens" }),
+      ),
+    ],
+  ])("both refusal and max_tokens (%s): planner-refusal", async (_l, stdout) => {
+    await expectHalt({ stdout }, "planner-refusal");
+  });
+});
+
+describe("#1319 F3: the output-token count is read on its own for the above-ceiling check", () => {
+  const over = (siblings: Record<string, unknown>) => ({
+    usage: { ...usage(5000), ...siblings },
+  });
+
+  it.each([
+    ["input_tokens a string", over({ input_tokens: "1000" })],
+    ["input_tokens missing", { usage: { output_tokens: 5000 } }],
+    ["input_tokens null", over({ input_tokens: null })],
+    ["a cache field a string", over({ cache_read_input_tokens: "0" })],
+    ["a cache field fractional", over({ cache_creation_input_tokens: 0.5 })],
+    ["1025 output tokens, input_tokens negative", { usage: { ...usage(1025), input_tokens: -1 } }],
+  ])(
+    "a decided reply above the ceiling with %s: planner-output-truncated, never executed",
+    async (_l, extra) => {
+      expect(subscriptionReplyDecision(reply.click)).toBeDefined();
+      const r = await expectHalt(
+        { stdout: stream(init(), result(reply.click, extra)) },
+        "planner-output-truncated",
+      );
+      expect(r.trace.verified).toEqual([]);
+    },
+  );
+
+  it("a claim above the ceiling with an unreadable sibling halts too", async () => {
+    await expectHalt(
+      { stdout: stream(init(), result(reply.done, over({ input_tokens: "x" }))) },
+      "planner-output-truncated",
+    );
+  });
+
+  it.each([
+    ["output tokens a string", { usage: usage("5000") }],
+    ["output tokens fractional", { usage: usage(1025.5) }],
+    ["usage array-wrapped", { usage: [usage(5000)] }],
+    ["usage empty", { usage: {} }],
+    ["usage null", { usage: null }],
+  ])(
+    "a decided reply with no readable output count (%s) stays the agent's: the listed difference",
+    async (_l, extra) => {
+      const ws = workspace();
+      const claude = fakeClaude(
+        [...EDIT, ...LOG].map((t) => ({ stdout: stream(init(), result(t, extra)) })),
+      );
+      const r = await subRun(ws, claude);
+      expect(r.code).toBe(PLAN_RUN_EXIT.ALL_VERIFIED);
+      expect(r.trace.agent.subscription.halt).toBeNull();
+    },
+  );
+
+  it.each([
+    ["usage empty", { usage: {} }],
+    ["output tokens fractional", { usage: usage(20.5) }],
+    ["input_tokens a string, 20 output tokens", { usage: { ...usage(20), input_tokens: "x" } }],
+  ])("an undecided reply with %s halts planner-output-unmeasured (fails closed)", async (_l, extra) => {
+    await expectHalt(
+      { stdout: stream(init(), result("I clicked it.", extra)) },
+      "planner-output-unmeasured",
+    );
+  });
+
+  it("a decided reply under the ceiling with an unreadable sibling stays the agent's", async () => {
+    const ws = workspace();
+    const claude = fakeClaude(
+      [...EDIT, ...LOG].map((t) => ({
+        stdout: stream(init(), result(t, { usage: { ...usage(20), input_tokens: "x" } })),
+      })),
+    );
+    const r = await subRun(ws, claude);
+    expect(r.code).toBe(PLAN_RUN_EXIT.ALL_VERIFIED);
+    expect(r.trace.agent.subscription.halt).toBeNull();
   });
 });
 
