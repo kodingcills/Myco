@@ -6,7 +6,7 @@ Agents can already touch desktop software. The unsolved problem is *trust* — k
 
 **Where this is going:** Myco is solving desktop use for agents broadly: letting AI agents operate real desktop software reliably, recoverably and at scale. Verified completion, the gate that checks whether a task really persisted, is the first proven piece, not the whole product. See the roadmap in [docs/product/vision.md](docs/product/vision.md).
 
-**Status: Milestone 2 in progress.** M1 (verified, recoverable `calc-record-edit` execution on real LibreOffice Calc in Windows 11 ARM64) was signed off on 2026-11-25; [docs/m1-scorecard.md](docs/m1-scorecard.md) is its record. M2 is building a planner on top of the gate: a goal becomes a plan, and each step of the plan is checked on a desktop. None of M2's eight acceptance rows is DONE yet. [docs/m2-scorecard.md](docs/m2-scorecard.md) is the status of record, not this page. What runs today, and what does not run yet, is in [What runs today](#what-runs-today).
+**Status: Milestone 2 in progress.** M1 (verified, recoverable `calc-record-edit` execution on real LibreOffice Calc in Windows 11 ARM64) was signed off on 2026-11-25; [docs/m1-scorecard.md](docs/m1-scorecard.md) is its record. M2 is building a planner on top of the gate: a goal becomes a plan, and each step of the plan is checked on a desktop. None of M2's eight acceptance rows is DONE yet. [docs/m2-scorecard.md](docs/m2-scorecard.md) is the status of record, not this page. The first measured row, R1, **missed its pre-registered bar**: see [M2 status](#m2-status). What runs today, and what does not run yet, is in [What runs today](#what-runs-today).
 
 ---
 
@@ -67,6 +67,107 @@ also re-verifies demo runs with `myco verify`, replays a recorded run, and expor
 
 ---
 
+## The M2 planner path: plan, then run
+
+The planner has two subcommands on main, `myco plan propose` and `myco plan run`. A plan is a
+JSON file of steps, and each step names a done-check: the saved state the gate must find before
+the step counts as done. The order is: get a plan, approve its done-checks, run it.
+
+**1. Get a plan.** Three ways, and the first two need no model:
+
+- Write or reuse a plan file. [examples/planner/plan.json](examples/planner/plan.json) is the
+  three-step milk / eggs / bread plan the quickstart runs.
+- Use a recording of a model's reply to a goal
+  ([examples/planner/recorded-goal.json](examples/planner/recorded-goal.json)).
+- Ask the live model with `myco plan propose`. It makes **one metered call**, needs a key file
+  and a spend cap, and writes a recording for `myco plan run --recorded`. It is not part of the
+  quickstart, and it has not been called live yet. Its usage, which makes no call:
+
+```sh
+pnpm myco plan propose --help    # prints the usage and exits 3; no model call
+```
+
+**2. Run it.** `myco plan run` puts every done-check in front of the operator (`--approve-all`,
+or `--approvals <file>` to approve each one by name), then runs the plan step by step against
+the real gate. This line is the quickstart's first plan run, but it keeps the trace where you
+can find it:
+
+```sh
+TRACE="$(mktemp -d)/trace.json"
+pnpm myco plan run --plan examples/planner/plan.json --agent scripted:examples/planner/agent.json --approve-all --evidence-root "$(mktemp -d)" --run my-run --trace "$TRACE" > /dev/null
+echo "$TRACE"
+```
+
+It prints `myco plan run: ALL_VERIFIED (exit 0)`, then the path of the trace. No VM, no model,
+no key and no network: a scripted agent writes fixture state, and the gate reads each step's
+saved file. It is a rehearsal, not evidence. Every flag, exit code and the trace format are in
+[docs/planner/plan-run.md](docs/planner/plan-run.md).
+
+**3. Look at it.** Build the viewer and open its `#/plan` screen:
+
+```sh
+pnpm --filter viewer build    # writes viewer/dist/myco-viewer.html, one offline file
+```
+
+Open `viewer/dist/myco-viewer.html#/plan` in a browser. Today the screen shows:
+
+- the recorded example plan as a graph, one node per step with its done-check, when you type
+  the recorded goal (`Put milk, eggs and bread on the shopping list, milk first.`);
+- each step's verdict from a recorded run of that plan;
+- your own run: **Open plan** takes a plan file (`examples/planner/plan.json`) and **Open
+  trace** takes the trace from step 2.
+
+The viewer calls no model and has no planner of its own. It reads files.
+
+**A pre-run check** (`myco plan preflight`, [#1310](https://github.com/kodingcills/Myco/pull/1310))
+is not on main yet, so it is not described here.
+
+**On Linux.** Everything above runs on Linux as written. Linux also runs the verify loop against
+a real headless LibreOffice Calc (`pnpm myco-linux --demo`, in the quickstart), with no VM and
+no model; public CI runs it on every pull request.
+[docs/product/linux-path.md](docs/product/linux-path.md) has the install lines and the expected
+output. Driving a desktop from a plan (`myco plan run --live`) is Windows-guest only today: it
+needs the Windows VM, a key and a spend cap, and has not been run on a real guest yet.
+
+---
+
+## M2 status
+
+[docs/m2-scorecard.md](docs/m2-scorecard.md) is the record: 0 of 8 rows DONE, 7 PENDING, 1 NOT
+DONE. The numbers below are copied from it.
+
+**R1, the false-done gate, missed its pre-registered bar.** The bar was 0 false DONE accepted.
+The measured run on the public OSWorld subset, under the frozen pre-registration v7, went like
+this in the `gate-before-done` arm:
+
+| | |
+|---|---|
+| Graded trials | 115 of 117 registered (2 ungraded) |
+| Claimed DONE | 104 |
+| DONE accepted by the gate | 27 |
+| **False DONE accepted** | **3, against a bar of 0** |
+| False-accept rate | 3/27 (Wilson 95% 0.039–0.281) |
+| False DONE caught | 15 of 18 |
+
+The row is **NOT DONE**. The v7 analysis also refused the pack (parity was not supplied to it,
+and two registered trials have no row), and the run did not record the fields that five process
+checks need, so R1 could not pass on this pack whatever the count. The evidence pack, with its
+own account of what was not recorded, is
+[docs/research/experiments/m2-r1-measured-v7/](docs/research/experiments/m2-r1-measured-v7/README.md).
+
+**The re-measurement is drafted, not frozen and not run.** A second pre-registration for the
+false-done gate (called R2 in its own file; it is not the scorecard's row R2, the head-to-head)
+is a draft:
+[docs/benchmark/upstream/r2-public-prereg-draft-v1.md](docs/benchmark/upstream/r2-public-prereg-draft-v1.md).
+It lists nine open items before it can be frozen. No trial has run under it, and none may until
+it is frozen as a new file. The draft itself expects too few accepted DONEs to reach its
+proposed floor on either task set, so its likely verdict as drafted is insufficient evidence.
+
+Rows R2 to R8 are PENDING with no evidence. The quickstart and the planner path above are
+rehearsals against fixture state, never M2 evidence.
+
+---
+
 ## M1 results
 
 M1 was signed off on 2026-11-25 ([#444](https://github.com/kodingcills/Myco/pull/444)). All 8
@@ -113,7 +214,7 @@ The rest of the tree, from M1 on:
 | **Guest agent** (`agent/`, Python) | Runs inside the Windows guest in the interactive session; token-authenticated NDJSON over loopback | Needs VM to run; tests are host-side |
 | **Foundry** (`foundry/`, `src/foundry/`) | Independent grading oracle, blind scoring, hidden-commitment fixtures | No |
 | **Baselines** (`src/baseline/`, `scripts/c1-*.ts`) | Screenshot-agent arm (`c1`) on the same tasks and fixtures | Needs VM |
-| **Viewer** (`viewer/`) | Static UI over recorded runs and evidence. The `#/plan` route shows the recorded milk / eggs / bread planner example as a DAG, each step with its done-check; no model call | No |
+| **Viewer** (`viewer/`) | Static UI over recorded runs and evidence. The `#/plan` route shows the recorded milk / eggs / bread planner example as a DAG, each step with its done-check; each step's verdict from a recorded run of it; and your own plan file and run trace, opened with the file pickers. No model call | No |
 | **Dogfood** (`dogfood/`) | `myco-todo`, a small app with a seeded persistence bug, for end-to-end checks | Partly |
 
 Core invariant: **`ActResult` never claims goal success, and the runner never decides task success.** Only the verifier, reading persisted state, produces a `verified` verdict — and the eval harness independently recomputes ground truth to catch a verifier that rubber-stamps.
@@ -219,6 +320,9 @@ docs/             see below
 | Path | Contents |
 |---|---|
 | [docs/m2-scorecard.md](docs/m2-scorecard.md) | **M2 acceptance rows and evidence — the authoritative M2 status** |
+| [docs/research/experiments/m2-r1-measured-v7/](docs/research/experiments/m2-r1-measured-v7/README.md) | The measured R1 run's evidence pack: a miss against the pre-registered bar |
+| [docs/benchmark/upstream/r2-public-prereg-draft-v1.md](docs/benchmark/upstream/r2-public-prereg-draft-v1.md) | The draft pre-registration for re-measuring the false-done gate: not frozen, not run |
+| [docs/product/linux-path.md](docs/product/linux-path.md) | The Linux path: the verify loop on a real headless Calc, no VM and no model |
 | [docs/m1-scorecard.md](docs/m1-scorecard.md) | **Acceptance criteria and evidence — the authoritative M1 status** |
 | [docs/planner/plan-run.md](docs/planner/plan-run.md) | `myco plan run`: a plan through operator approval, then the gate, step by step |
 | [docs/product/setup.md](docs/product/setup.md) | `myco init`: one-command setup of the gate's MCP config in your project |
