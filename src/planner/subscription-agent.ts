@@ -272,9 +272,7 @@ function reportedOutputTokens(events: readonly Record<string, unknown>[]): numbe
   const usage = results[results.length - 1]?.usage;
   if (!isPlainObject(usage)) return undefined;
   const count = usage.output_tokens;
-  return typeof count === "number" && Number.isSafeInteger(count) && count >= 0
-    ? count
-    : undefined;
+  return typeof count === "number" && Number.isSafeInteger(count) && count >= 0 ? count : undefined;
 }
 
 export interface SubscriptionModel {

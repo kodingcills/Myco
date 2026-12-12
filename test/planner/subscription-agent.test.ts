@@ -927,10 +927,11 @@ describe("round 3 B1: a reply flagged as cut off halts even when its text decode
   // #1319 F1: a reply that decodes to a CLAIM is flagged the same way (mutant W5: a claim
   // returned before the cut-off check). For a claim, "no desktop action" checks nothing; the
   // halt, the null outcome and no gate check are what matter.
-  const claimRows: [string, string, string, unknown][] = [
+  const claims: readonly (readonly [string, string, string])[] = [
     ["done", reply.done, "done"],
     ["failure", failure, "failure"],
-  ].flatMap(([name, text, claim]) => [
+  ];
+  const claimRows: [string, string, string, unknown][] = claims.flatMap(([name, text, claim]) => [
     [
       `claim ${name}: max_tokens on the result event`,
       text,
@@ -1244,12 +1245,15 @@ describe("#1319 F3: the output-token count is read on its own for the above-ceil
     ["usage empty", { usage: {} }],
     ["output tokens fractional", { usage: usage(20.5) }],
     ["input_tokens a string, 20 output tokens", { usage: { ...usage(20), input_tokens: "x" } }],
-  ])("an undecided reply with %s halts planner-output-unmeasured (fails closed)", async (_l, extra) => {
-    await expectHalt(
-      { stdout: stream(init(), result("I clicked it.", extra)) },
-      "planner-output-unmeasured",
-    );
-  });
+  ])(
+    "an undecided reply with %s halts planner-output-unmeasured (fails closed)",
+    async (_l, extra) => {
+      await expectHalt(
+        { stdout: stream(init(), result("I clicked it.", extra)) },
+        "planner-output-unmeasured",
+      );
+    },
+  );
 
   it("a decided reply under the ceiling with an unreadable sibling stays the agent's", async () => {
     const ws = workspace();
