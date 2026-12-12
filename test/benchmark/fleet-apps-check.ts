@@ -106,27 +106,36 @@ const SHOW = (dirs: string) =>
 const SHELL_PROBES: readonly AppProbe[] = [
   {
     id: "shell-tar-xz",
-    // 415ef462 unpacks a .tar.xz: tar execs `xz`.
+    // 415ef462 unpacks a .tar.xz: tar execs `xz`. The fixture makes that archive with Python's
+    // lzma (no `xz` needed), so the first step to fail on a missing xz is the task's own; then a
+    // tar -cJ / -xJ round trip.
     covers: ["app:os"],
     fixture:
-      `rm -rf ${W} && mkdir -p ${W}/src/sub ${W}/Projects && ` +
-      `printf 'xz-a\\n' > ${W}/src/a.txt && printf 'xz-b\\n' > ${W}/src/sub/b.txt`,
+      `rm -rf ${W} && mkdir -p ${W}/src/sub ${W}/Projects ${W}/RT && ` +
+      `printf 'xz-a\\n' > ${W}/src/a.txt && printf 'xz-b\\n' > ${W}/src/sub/b.txt && ` +
+      `python3 -c "import tarfile; t = tarfile.open('${W}/.projects.tar.xz', 'w:xz'); ` +
+      `t.add('${W}/src', arcname='.'); t.close()" && test -s ${W}/.projects.tar.xz`,
     start: {
       route: "run",
       steps: [
-        {
-          command: ["tar", "-cJf", `${W}/.projects.tar.xz`, "-C", `${W}/src`, "."],
-          shell: false,
-          task: "round trip: makes the archive",
-        },
         {
           command: ["tar", "-xJvf", `${W}/.projects.tar.xz`, "-C", `${W}/Projects`],
           shell: false,
           task: "415ef462",
         },
+        {
+          command: ["tar", "-cJf", `${W}/rt.tar.xz`, "-C", `${W}/src`, "."],
+          shell: false,
+          task: "round trip: tar -cJ",
+        },
+        {
+          command: ["tar", "-xJf", `${W}/rt.tar.xz`, "-C", `${W}/RT`],
+          shell: false,
+          task: "round trip: tar -xJ",
+        },
       ],
-      check: `cat ${W}/Projects/a.txt ${W}/Projects/sub/b.txt`,
-      expect: "^xz-a\\nxz-b\\s*$",
+      check: `cat ${W}/Projects/a.txt ${W}/Projects/sub/b.txt ${W}/RT/a.txt ${W}/RT/sub/b.txt`,
+      expect: "^xz-a\\nxz-b\\nxz-a\\nxz-b\\s*$",
     },
     deadlineS: 60,
   },
@@ -419,6 +428,24 @@ export const R2_APP_PROBES: readonly AppProbe[] = [
     deadlineS: 120,
   },
   {
+    id: "thunderbird-compose",
+    covers: ["program:thunderbird"],
+    // f5c13cdd's launch: a shell string, -compose with a $(cat …) body. Without the task's
+    // profile (it comes from the task's download) Thunderbird opens Account Setup, not the
+    // compose window, so this proves the form starts Thunderbird with a window, not the compose.
+    fixture: `printf '<p>myco</p>' > /home/user/.myco-mail-body.html`,
+    start: {
+      route: "launch",
+      command:
+        `/usr/bin/thunderbird -compose "from='Anonym Tester <anonym-x2024@outlook.com>',` +
+        `subject='Reminder of Payment',body='$(cat /home/user/.myco-mail-body.html)'"`,
+      shell: true,
+    },
+    window: { cls: "thunderbird|^mail\\." },
+    process: "^thunderbird",
+    deadlineS: 120,
+  },
+  {
     id: "vlc",
     covers: ["app:vlc", "program:vlc"],
     fixture:
@@ -428,6 +455,23 @@ export const R2_APP_PROBES: readonly AppProbe[] = [
     start: { route: "launch", command: ["vlc", "--repeat", `${DESKTOP}/myco_apps_video.mp4`] },
     // Playing the file: its name in the player's title (not a first-start dialog).
     window: { cls: "vlc", title: "^myco_apps_video\\.mp4 - VLC media player$" },
+    process: "^vlc$",
+    deadlineS: 120,
+  },
+  {
+    id: "vlc-shell",
+    covers: ["program:vlc"],
+    // 778efd0a's launch, a shell string with an env assignment and its flags. The clip outlasts
+    // the probe, so a playing file still names the window.
+    fixture:
+      `mkdir -p ${DESKTOP} && ffmpeg -loglevel error -y -f lavfi -i testsrc=duration=120:size=320x240:rate=5 ` +
+      `-pix_fmt yuv420p ${DESKTOP}/myco_apps_planet.mp4 && test -s ${DESKTOP}/myco_apps_planet.mp4`,
+    start: {
+      route: "launch",
+      command: `VLC_VERBOSE=-1 vlc --no-audio --no-video-title-show ${DESKTOP}/myco_apps_planet.mp4`,
+      shell: true,
+    },
+    window: { cls: "vlc", title: "^myco_apps_planet\\.mp4 - VLC media player$" },
     process: "^vlc$",
     deadlineS: 120,
   },

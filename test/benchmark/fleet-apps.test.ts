@@ -156,8 +156,8 @@ describe("needs: read from the draft's primary set, every one covered", () => {
       "UNCOVERED:app:chrome",
       "NO_PROBES",
     ]);
-    // Removing the vlc probe leaves app:vlc and program:vlc uncovered.
-    const without = R2_APP_PROBES.filter((p) => p.id !== "vlc");
+    // Removing the two vlc probes leaves app:vlc and program:vlc uncovered.
+    const without = R2_APP_PROBES.filter((p) => p.id !== "vlc" && p.id !== "vlc-shell");
     expect(coverage(primarySetNeeds(DRAFT), without).uncovered).toEqual(["app:vlc", "program:vlc"]);
     expect(coverage(["app:vlc"], []).problems).toEqual(["UNCOVERED:app:vlc", "NO_PROBES"]);
   });
@@ -308,7 +308,7 @@ const ok = (output: string): ExecReply => ({ status: 200, returncode: 0, output,
 const XZ_STEP = ["tar", "-xJvf", "/tmp/myco_sh/.projects.tar.xz", "-C", "/tmp/myco_sh/Projects"];
 /** What each shell probe's check prints on a desktop where every step did its work. */
 const GOOD: Record<string, string> = {
-  "shell-tar-xz": "xz-a\nxz-b\n",
+  "shell-tar-xz": "xz-a\nxz-b\nxz-a\nxz-b\n",
   "shell-tar-gz": "o1:gz-a gz-b \no2:gz-a gz-b \no3:gz-a gz-b \no4:gz-a gz-b \nremoved\n",
   "shell-zip": "z1:zip-a zip-b \nz2:zip-a zip-b \nDesktop:zip-a zip-b \nz4:zip-a zip-b \nremoved\n",
   "shell-os-steps": "3\n1\nkilled\n",
