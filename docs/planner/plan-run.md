@@ -330,6 +330,7 @@ Each outcome has its own code.
 | 8 | `AGENT_FAILED` | The agent failed on a step. That step never went to the gate, and the earlier rounds stay in the trace. |
 | 9 | `FAILED` | An unexpected failure. Fixed text, no stack trace, nothing claimed. |
 | 10 | `PROPOSAL_REFUSED` | The proposer refused, for example a recording made for another goal (`RECORDING_GOAL_MISMATCH`). Nothing ran. `myco plan propose` adds two codes: `PROPOSAL_MODEL_FAILED` (the live call failed or gave no usable reply) and `PROPOSAL_SPEND_CAP` (the call could cross the cap, so it was not made). |
+| 11 | `HARNESS_HALT` | Subscription route only ([The subscription route](#the-subscription-route)): the headless Claude Code transport halted the run (auth, billing, usage quota, an API-key or unknown auth source, a model mismatch, a timeout, a spawn or transport failure, an error result, or transient limits that outlasted the retries). A harness fault, never an agent outcome: the trace has no outcome, the halt as its refusal (`stage: "model-route"`), and the rounds before it. |
 
 ## Approval
 
@@ -635,6 +636,158 @@ desktop that reports writes. Some tests also put a different dummy value in
 `ANTHROPIC_API_KEY`; in the ones that make requests, every request must carry the secrets
 file's value. The global
 `fetch` is stubbed to throw and is checked never to have been called.
+
+### The subscription route
+
+`--agent real --agent-kind computer-use --model claude-sonnet-5-5 --live --model-route
+subscription --policy-config <file> --guest-vm <dir>` (`src/planner/subscription-agent.ts`,
+#1224; lead ruling outer-20261212T0535Z-trackv-A) runs the same turn loop as the API route on
+the operator's Claude subscription, at $0 Anthropic API: one headless Claude Code call per turn.
+Everything after the model's reply is the same code as above: decoding (`decisionFromReply`,
+with `createPlanner`'s 4096-character limit; a test checks the two decoders agree on a set of
+replies), the 30-turn budget, the refused-action rule, the write landing and its guard, the C1
+desktop and its policy, and the gate.
+
+**Chosen only by the flag.** `--model-route subscription` is the one value. The route is never a
+default and never inferred from the environment: `--live` without the flag is the API route
+above, byte for byte (its flags, refusals, trace and tests are unchanged).
+
+**The transport** is the TIF-268 hcu+shell arm's (`src/baseline/hcu-shell-live/planner.ts`),
+imported, not copied: `openSubscriptionTransport` (the preflight, the child environment, the
+spawn, the deadline) and `readPlannerCall` (the `apiKeySource` check, the model check, and the
+myco-gate arm's one classifier in `subscription-faults.ts`). Only the prompt and the decoder are
+this route's: the user message is the C1 prompt with the step's instruction as `Task:`, exactly
+what `createPlanner` sends, and the transport's "a clean result with no decision that names a
+quota, billing or auth fault halts" rule is asked of the C1 decoder.
+
+**No key.**
+
+- No key is read, from a file or the environment. `--secrets-file` is refused (exit 3) with
+  `--model-route subscription reads no key: --secrets-file is refused`, before the file is
+  opened.
+- Any API-key or other-provider variable set in the environment (`API_CREDENTIAL_NAMES` in
+  `src/pilot/claude-cli.ts`: `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_BASE_URL`,
+  the Bedrock, Vertex and Foundry switches, `MYCO_ANTHROPIC_KEY_FILE` and the rest) refuses the
+  route by NAME (`subscriptionPreflight`; no value is read), at the arguments, before the plan,
+  approvals or policy config is read: exit 3, `--model-route subscription refused:
+  api-key-path-configured: API-path variable(s) configured: <names> (names checked, values never
+  read)`. The transport asks the same check again when it is built.
+- The child `claude` gets only the allowlisted names (`HOME`, `PATH`, `USER`, `LOGNAME`, `LANG`,
+  `TERM`, `TMPDIR`) plus `CLAUDE_CODE_MAX_OUTPUT_TOKENS=1024`, and runs in a fresh empty working
+  directory. The shell builds this seam in `scripts/myco-plan-subscription.ts` and hands it in
+  only when `--model-route` is given; the guest path (`scripts/myco-plan.ts`,
+  `src/planner/cli.ts`) still never reads the environment, so the guest's agent token is never
+  read from it.
+- Every call must report `apiKeySource: "none"` on the CLI's own `system/init` event, and the
+  model it ran must be `claude-sonnet-5-5`; otherwise the run halts.
+
+**No spend meter.** `--spend-cap-usd` is refused (exit 3) with `--model-route subscription
+meters no per-call spend: --spend-cap-usd is refused`: nothing is billed per token on the
+subscription, and a cap that meters nothing would read as a bound it is not. The 30-turn budget
+still bounds the calls per step; the trace records calls and tokens.
+
+**Flag errors** (each exits 3, writes no trace, reads no key and spawns nothing):
+
+- `--model-route` with any value other than `subscription` (another route name, a different
+  case, padding, an array-wrapped or JSON value such as `[subscription]`), or empty, or twice;
+- `--model-route` without `--live` (with `--replay`, with a scripted agent);
+- `--secrets-file` or `--spend-cap-usd` with the route;
+- a `--model` other than `claude-sonnet-5-5`, an unknown `--agent-kind`, no `--policy-config`;
+- `planRunMain` called without the `PlanRunLive.subscription` seam:
+  `--model-route subscription: no headless Claude Code spawn was handed in; ...`, before any
+  input file is read (and with no seam at all, the `--live` no-desktop refusal above);
+- an API-path variable in the environment (above).
+
+**Halts are harness faults.** Every route fault halts the run with its own code and exit 11
+(`HARNESS_HALT`), never an agent outcome (CLAUDE.md section 6): the trace's `outcome` is null,
+its `refusal` is `{"stage": "model-route", "code", "stepId", "detail"}`, and the rounds and
+verified steps before the halt stay. A halted model makes no further call. The codes:
+`planner-api-key-path`, `planner-auth-source-unknown`, `planner-model-mismatch`, `planner-auth`,
+`planner-billing`, `planner-usage-limit`, `planner-fault-unknown` (the transport's halts);
+`planner-timeout` (a call past 180 s, killed), `planner-spawn-failed`, `planner-error-result`,
+`planner-transport-error` (per-call failures, which the hcu+shell arm counts per trial and this
+route halts on); and `planner-rate-limit` (below). Only a clean call is the agent's turn: a
+reply that decodes to no decision ends the step `AGENT_FAILED` (exit 8), as on the API route.
+
+**In-task relaunches.** One: a transient 429, 529 or overload is retried on the SAME turn (the
+same screenshot and instruction) after 30, 60 and 120 seconds, at most 3 retries in the whole
+run; then the run halts `planner-rate-limit`. A retry spends no turn of the step budget and adds
+a call; the trace counts both (`calls`, `transientRetries`), so a run with retries is visible as
+one. Nothing else is retried, and a halted run is never resumed: a re-run is a new run under
+[The first seal](#the-first-seal).
+
+**The run trace.** A subscription-route trace holds `"agent": {"adapter": "real", "kind",
+"model", "mode": "live", "route": "subscription-headless-claude-code", "likeForLikeWithC1ApiArm":
+false, "subscription": {"requestedModel", "servedModels", "apiKeySource": "none", "calls",
+"transientRetries", "promptTokens", "completionTokens", "halt"}}` (plus `"policy"` on the C1
+desktop), and no `spend`. `servedModels` is every model the CLI reported on a call that was read
+cleanly. stderr adds one line after the exit line: `myco plan run: model route
+subscription-headless-claude-code, model <served model>; not like-for-like with the C1 API arm`.
+An API-route trace is unchanged and carries no `route`: `traceModelRoute` reads a live trace
+without one as `api-messages`.
+
+**Not like-for-like with the C1 API arm.** `comparableWithC1ApiArm(trace)` answers comparable
+only for an API-route live trace; a subscription-route trace, a replay, a scripted run and
+anything malformed or with an unknown route are refused with the reason. Anything that sets a
+plan run beside the C1 API arm must ask it first. Today nothing in the repo does:
+`scripts/c1-arm-report.ts` reads only the C1 sweep's own ledger and rows (`BaselineRow`), never
+a `myco.planner.run-trace/1`, and no other script or module reads a plan-run trace except the
+planner's own tests.
+
+**Differences from the API route** (`SUBSCRIPTION_ROUTE_DIFFERENCES`; a test checks each line
+below is that constant's text):
+
+- transport: one headless Claude Code call per turn on the Claude subscription (claude -p --input-format stream-json --output-format stream-json --verbose, the hcu+shell arm's PLANNER_ARGV), where the API route makes POST /v1/messages calls with a key from --secrets-file
+- prompt: the user message is the API route's, byte for byte (the C1 PROMPT, then the step instruction as Task:); but Claude Code adds its own default system prompt, which the API route does not send
+- model id: both request claude-sonnet-5-5; this route also checks the model the CLI reports on its system/init event on every call (planner-model-mismatch halts), which the API route does not read back
+- output ceiling: 1024 tokens on both, set here by CLAUDE_CODE_MAX_OUTPUT_TOKENS in the child's environment, on the API route by max_tokens; the API route refuses a reply cut off at max_tokens as a harness fault, this route does not read a stop reason, so a cut-off reply decodes to no decision and ends the step AGENT_FAILED
+- input ceiling: the API route counts tokens first (count_tokens) and refuses a turn over 4000 input tokens before the call; this route makes no pre-count (Claude Code's own system prompt alone is larger) and records the prompt tokens the CLI reports, cache reads and writes included
+- image handling: the same screenshot as the same base64 image block before the same text block, sent as one stream-json user message on stdin rather than as a Messages request body
+- timeouts: 180 s per call (SIGTERM, then SIGKILL 10 s later), where the API route allows 60 s per HTTP request
+- spend: no key, no per-call spend and no --spend-cap-usd (refused); the trace records calls and tokens, no cost. The API route meters every call against --spend-cap-usd
+- tools and settings: --tools "", --max-turns 1, --setting-sources "", --strict-mcp-config and --permission-mode dontAsk, run in a fresh empty working directory; the API route sends no tools
+- faults: auth, billing, usage quota, an API-key or unknown auth source, a model mismatch, a timeout, a spawn or transport failure, an error result and an unknown fault each halt the run with their own code (exit 11, HARNESS_HALT), never an agent outcome; on the API route a failed call ends the step AGENT_FAILED
+- retries: a transient 429 / 529 / overload is retried on the same turn after 30, 60 and 120 s, at most 3 times per run, then halts planner-rate-limit; the API route never retries
+- credentials: construction refuses when any API-key or other-provider variable is set in the environment (by name, subscriptionPreflight), the child gets only allowlisted variable names, and every call must report apiKeySource none; the API route reads its key from --secrets-file only
+
+**Entry points.** `planRunMain` / `planRunProcess` (`myco plan run`) is the only one the route
+covers; `scripts/myco-plan.ts` reaches it with the guest and subscription seams.
+`myco plan preflight` checks the guest only and makes no model call on either route.
+`myco plan propose` stays API-only (`LiveProposer`, its own text-only Messages client); the
+route flag is not one of its flags and is refused there.
+
+**The real C1 run** (an operator step, not a test; it is the measurement this route exists for).
+On the host that holds the C1 VM, with Claude Code logged in on the subscription (`claude`
+on `PATH`; `claude /login` once if needed) and no API-path variable set (the run refuses
+otherwise, naming it):
+
+```bash
+# 1. The VM must be free; this must print "free".
+lsof /tmp/myco-win11.vm.lock || echo free
+# 2. The guest, checked on its own (no key, no step).
+pnpm myco-plan preflight --guest-vm ~/VMs/myco-win11 --evidence-root "$EVIDENCE_ROOT"
+# 3. The run: under the VM lock (vm-session.sh holds it for the whole run), detached, with a
+#    watchdog (timeout kills it after 2 h; gtimeout from coreutils on macOS), and progress files:
+#    the trace on stdout, guest progress and the exit and route lines on stderr.
+OUT="$HOME/myco-runs/trackv-sub-$(date -u +%Y%m%dT%H%M%SZ)"; mkdir -p "$OUT"
+nohup scripts/vm-session.sh -- timeout --kill-after=60s 2h \
+  pnpm myco-plan run --plan "$PLAN" --evidence-root "$EVIDENCE_ROOT" --run "$RUN_ID" \
+    --agent real --agent-kind computer-use --model claude-sonnet-5-5 \
+    --live --model-route subscription \
+    --policy-config "$POLICY" --guest-vm ~/VMs/myco-win11 \
+    --approvals "$APPROVALS" --trace "$OUT/trace.json" --first-run \
+  > "$OUT/stdout.json" 2> "$OUT/progress.log" < /dev/null &
+echo $! > "$OUT/pid"
+# 4. Watch it; it ends with "myco plan run: <NAME> (exit <n>)" and the route line.
+tail -f "$OUT/progress.log"
+```
+
+`$PLAN` is a Calc plan (Calc done-checks only), `$POLICY` the host policy config outside the
+evidence root, `$APPROVALS` the operator's approvals file, and `$RUN_ID` a fresh set-up run
+directory under `$EVIDENCE_ROOT` (hence `--first-run`). Exit 11 means the subscription stopped
+the run (quota, auth, billing, rate limit): report the halt code from `trace.json`'s `refusal`;
+it is not an agent result. A watchdog kill leaves no trace file: the run is void, not a
+failure of the agent.
 
 ### The C1 desktop
 
