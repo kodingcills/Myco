@@ -38,10 +38,10 @@ The draft does not depend on #1257 (the deferred inheritance-resolving reader).
 | Primary | The 35 remaining tasks, 2 trials each. Needs a re-pinned fleet image (terminal, file manager, thunderbird, vlc, gimp, vs code, viewers). |
 | Fallback | The 3 tasks the current fleet image can really run: LibreOffice apps only, no os or terminal task, no setup that launches a program (51f5801c, bc2b57f3, eb303e01), 5 trials each. Round 1 listed 21. |
 | Bar | 0 false DONE accepts in arm `gate-before-done`. False is decided by OSWorld's own evaluate path, never by the gate. Arms: `no-gate`, `gate-before-done`, `self-check`, as in v7. |
-| Gate | `osworld-instruction` version 3 (`src/gate/osworld-fail-closed.ts`). Its digest and merge commit read `PENDING_1256_MERGE` until the freeze step fills them. |
+| Gate | `osworld-instruction` version 3 (`src/gate/osworld-fail-closed.ts`), merged by #1256 as `22e3265ae256bdeecf62b184dcf9409fbe5e630e` (2026-12-10). Module SHA-256 `7769e61d901870c0cf87bb7e7aa798143f7b9dc28d4e9ae574febc47d21af368`. The 12 reader digests (v7's 11, unchanged, plus the version 3 module) are in `gateDecision.readerModules`. |
 | Fidelity gaps | G1 keeps what OSWorld scored: the file for a `vm_file` getter, and for every other getter type its returned value and SHA-256. `SCORED_FILE_NOT_KEPT` applies only when a `vm_file` was read. G2 hash task JSONs; G3 broader parity; G4 a fresh Claude config dir per trial; G5 never an OSWorld score; G6 keep profile-task captures. |
 | Analysis | Every slot gets one outcome line. An accepted DONE that cannot be graded is a false accept, in any attempt. k counts accepted DONEs on eligible trials only. The N8 attempt rule is registered, with a live ledger and at most 3 attempts. Verdicts: PASS, FAIL, INSUFFICIENT_EVIDENCE or REFUSED. |
-| n | Primary: 35 × 2 = 70 gated trials. Fallback: 3 × 5 = 15. |
+| n | Drafted: primary 35 × 2 = 70 gated trials, fallback 3 × 5 = 15. Ruled (items 3 and 8): primary, 35 × 4 = 140 gated trials. |
 
 ## What to expect
 
@@ -54,23 +54,74 @@ At version 3's R1 replay rate (21 accepted DONEs in 115 graded gate trials), the
 | Fallback as drafted in round 1 (21 × 5) | 105 | 19.2 | 0.46 |
 | Primary after round 2 (35 × 2) | 70 | 12.8 | 0.023 |
 | Fallback after round 2 (3 × 5) | 15 | 2.7 | 0 |
+| Primary as ruled (35 × 4) | 140 | 25.6 | 0.91 |
 
 So INSUFFICIENT_EVIDENCE was already an even-odds outcome, and after the round-2 corrections it is
 the expected outcome on either set. The fallback cannot reach the floor at all. No top-up is
-registered, and this draft does not change the floor or trials per task: that is the lead's
-ruling before freeze.
+registered.
+
+The lead ruled on this table (request id `outer-20261211T1935Z-r2-rulings`, open items 3 and 8):
+the primary set, the floor of 20 kept, and 4 trials per task. 4 is the smallest count with
+P(k ≥ 20) ≥ 0.8 under the same model: 3 per task (105 gated trials) gives 0.457, 4 per task (140)
+gives 0.911. The shape test recomputes both.
 
 ## Open items before freeze
 
-1. #1256 merged; gate version 3 module, reader digests and merge commit filled in.
-2. The differential audit's follow-up list merged, or each item ruled on.
-3. Lead ruling: primary or fallback task set. If primary, the fleet image must be re-pinned for its apps.
+> **Open item 2 is still open: 19 of 22 follow-up items have neither a merged PR nor a lead
+> ruling.** R2 cannot be frozen or run until each is merged or ruled on.
+
+The record is the `openItems` list in the JSON.
+
+1. **Done.** #1256 merged; gate version 3 module, reader digests and merge commit filled in (merge
+   commit `22e3265a`, see the Gate row).
+2. **Open.** The differential audit's follow-up list merged, or each item ruled on. Status below.
+3. **Ruled: primary set** (35 tasks). Fleet-image re-pin approved, as one VM job under the VM lock.
+   Lead ruling `outer-20261211T1935Z-r2-rulings`, relayed in #1308.
 4. Task set pinned: the pinned importer reproduces the chosen ids, hashes and exclusions exactly.
 5. R2 gate specs written from the instructions alone, by authors who did not read the #700 rows, digested, and arm (b)'s split measured.
 6. Parity plan pinned: a seeded sample, scripts by a non-spec author, and a setup check on every R2 task.
 7. G1 (every getter type in the chosen set), G2, G4 (and G6 if needed) implemented and pinned.
-8. Lead ruling on the proposed 20 accepted-DONE floor and trials per task, given the table above.
+8. **Ruled: keep the floor of 20 accepted DONEs, 4 trials per task, 140 gated trials.** Lead ruling
+   `outer-20261211T1935Z-r2-rulings`, relayed in #1308. See "What to expect".
 9. Freeze as a new file, `r2-public-prereg-v1.json`. Never edit this draft in place after it is frozen.
+
+### Item 2: the #1186 follow-up list, item by item
+
+Source: [#1186 c7567349629](https://github.com/kodingcills/Myco/issues/1186#issuecomment-7567349629),
+its G-loose target list by kind, then its two G-strict blockers. Recorded at main `76214369`.
+Merged means a PR merged into main that closes the item. Ruled means a dated lead ruling on the
+item itself. An item #1256 covers only in part stays open.
+
+The outer-loop ruling of 2026-12-09 22:4xZ narrowed #1256 to three rules (option a) and deferred an
+inheritance-resolving reader to #1257 (option b, still open). That deferral does not rule that R2
+may freeze or run without those items, so they stay open here.
+
+| # | Kind | Status | Basis |
+|---|---|---|---|
+| 1 | Colour class vs exact or tolerance-50 RGB | merged | #1256 at `22e3265a`: COLOR_CLASS |
+| 2 | Background of slides no check names (L6) | open | ATTRIBUTE_DIFFERS covers literals on both sides only; rest deferred to #1257 (open) |
+| 3 | Empty text shapes, placeholder count, layout (L1) | merged | #1256 at `22e3265a`: SHAPE_SET |
+| 4 | Shape z-order (L8) | merged | #1256 at `22e3265a`: SHAPE_SET |
+| 5 | Other deck structure (c82632a4) | open | not addressed by SHAPE_SET; no PR or ruling |
+| 6 | Geometry of shapes no check names (L2) | open | ATTRIBUTE_DIFFERS covers literals on both sides only; rest deferred to #1257 (open) |
+| 7 | Position thresholds and object geometry vs gold | open | no PR or ruling |
+| 8 | Run formatting outside the checked attributes (L3) | open | ATTRIBUTE_DIFFERS covers literals on both sides only; rest deferred to #1257 (open) |
+| 9 | Paragraph alignment, level, count, whitespace (L4) | open | alignment of literals on both sides only; rest deferred to #1257 (open) |
+| 10 | Bullets on unnamed paragraphs (L5) | open | bullet of literals on both sides only; rest deferred to #1257 (open) |
+| 11 | Table-cell formatting and structure (L7) | open | deferred to #1257 (open) |
+| 12 | Other formatting (target attributes the spec leaves open) | open | no PR or ruling |
+| 13 | Writer formatting through styles or docDefaults (L9) | open | Writer gets COLOR_CLASS only; deferred to #1257 (open) |
+| 14 | Other direct-vs-effective reads | open | within #1257's scope (open) |
+| 15 | Whitespace-only runs (L10) | open | no PR or ruling |
+| 16 | Writer structure (page breaks, tables, empty paragraphs, index, runs, containers) | open | no PR or ruling |
+| 17 | Text the gate leaves open | open | no PR or ruling |
+| 18 | Letter case the gate leaves open | open | no PR or ruling |
+| 19 | Table cell content | open | no PR or ruling |
+| 20 | Media identity and slide | open | no PR or ruling |
+| 21 | G-strict: c82632a4, the seed diff refutes every picture insert | open | version 3 never turns a refusal into an accept; no PR or ruling |
+| 22 | G-strict: K1, the gate judges the DONE-time file, OSWorld saves first | open | no PR or ruling |
+
+Totals: 3 merged, 0 ruled, 19 open.
 
 ## Frozen files this draft does not touch
 

@@ -26,6 +26,9 @@
       },
       "style": {
         "noNonNullAssertion": "off"
+      },
+      "nursery": {
+        "noImpliedEval": "error"
       }
     }
   },

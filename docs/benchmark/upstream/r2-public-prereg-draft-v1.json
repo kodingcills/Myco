@@ -61,13 +61,295 @@
           "source": "The comment's 'G-loose target list for the fail-closed fix, by kind' and 'G-strict findings that block correct states outright' sections. These are the follow-ups draft.noTrialsUntil (2) refers to; this draft sets no other unnamed trial precondition.",
           "coveredBy1256": "Colour class vs exact RGB; empty text shapes, placeholder count and layout (L1); shape z-order (L8); and attributes set as literals on both sides that differ (#1256's COLOR_CLASS, SHAPE_SET and ATTRIBUTE_DIFFERS rules, per its body).",
           "notCoveredBy1256": "Background of unnamed slides (L6), geometry of unnamed shapes (L2), run formatting (L3), paragraph alignment and count (L4), bullets (L5), table-cell formatting (L7), Writer style and docDefaults formatting (L9), whitespace-only runs (L10), other direct-vs-effective reads, Writer structure, text and letter case the gate leaves open, table cell content, media identity, position thresholds; and the G-strict items c82632a4 (seed diff refutes every picture insert) and K1 (the gate judges the DONE-time file, OSWorld saves first). #1257 is the deferred follow-up for the effective-formatting kinds.",
-          "state": "Open at drafting time. Each item is merged, or carries a dated outer-loop ruling recorded in the frozen file, before any R2 trial (draft.noTrialsUntil)."
+          "state": "OPEN: 19 of 22 items have neither a merged PR nor a lead ruling (recorded 2026-12-11, #1308, at main 76214369). 3 merged (#1256), 0 ruled. Each item is merged, or carries a dated outer-loop ruling recorded in the frozen file, before freeze and before any R2 trial (draft.noTrialsUntil). The outer-loop ruling of 2026-12-09 22:4xZ narrowed #1256 to three rules (option a) and deferred an inheritance-resolving reader to #1257 (option b, open); that deferral is not a ruling that R2 may freeze or run without those items, so the items it touches stay open here.",
+          "statusRule": "merged: a PR merged into main that closes the item, with its merge commit. ruled: a dated lead or outer-loop ruling on the item itself, with where it is recorded. open: neither. An item #1256 covers only in part is open.",
+          "counts": { "merged": 3, "ruled": 0, "open": 19 },
+          "items": [
+            {
+              "kind": "Colour class vs exact or tolerance-50 RGB",
+              "tasks": ["841b50aa", "8472fece", "8979838c", "9cf05d24", "a434992a"],
+              "status": "merged",
+              "pr": "#1256",
+              "mergeCommit": "22e3265ae256bdeecf62b184dcf9409fbe5e630e",
+              "basis": "Version 3's COLOR_CLASS rule: a check that names a colour class never verifies, on every reader (Writer included)."
+            },
+            {
+              "kind": "Background of slides no check names (L6)",
+              "tasks": [
+                "08aced46",
+                "15aece23",
+                "2b94c692",
+                "39be0d19",
+                "70bca0cc",
+                "73c99fb9",
+                "7dbc52a6",
+                "841b50aa",
+                "8979838c",
+                "9cf05d24",
+                "a097acff",
+                "a434992a",
+                "ac1b39ff",
+                "af2d657a",
+                "c82632a4",
+                "edb61b14",
+                "f23acfd2"
+              ],
+              "status": "open",
+              "basis": "Partly covered: #1256's ATTRIBUTE_DIFFERS compares a slide background only when the seed and the saved file both set it as a literal; an inherited or theme background is not compared. The effective-value comparison is #1257 (open), deferred by the outer-loop ruling of 2026-12-09 22:4xZ, option b (#1257 body)."
+            },
+            {
+              "kind": "Empty text shapes, placeholder count, layout (L1)",
+              "tasks": [
+                "08aced46",
+                "15aece23",
+                "2b94c692",
+                "39be0d19",
+                "70bca0cc",
+                "73c99fb9",
+                "7dbc52a6",
+                "841b50aa",
+                "8979838c",
+                "9cf05d24",
+                "a097acff",
+                "a434992a",
+                "ac1b39ff",
+                "af2d657a",
+                "c82632a4",
+                "edb61b14",
+                "f23acfd2"
+              ],
+              "status": "merged",
+              "pr": "#1256",
+              "mergeCommit": "22e3265ae256bdeecf62b184dcf9409fbe5e630e",
+              "basis": "Version 3's SHAPE_SET rule: a seed shape missing (empty text shapes and placeholders count) or an added shape no check permits never verifies. Layout names are not compared (#1256 body, 'Not differences'); a layout switch is caught only through the shape set it changes."
+            },
+            {
+              "kind": "Shape z-order (L8)",
+              "tasks": [
+                "08aced46",
+                "15aece23",
+                "2b94c692",
+                "39be0d19",
+                "70bca0cc",
+                "73c99fb9",
+                "7dbc52a6",
+                "841b50aa",
+                "8979838c",
+                "9cf05d24",
+                "a097acff",
+                "a434992a",
+                "ac1b39ff",
+                "af2d657a",
+                "c82632a4",
+                "edb61b14",
+                "f23acfd2"
+              ],
+              "status": "merged",
+              "pr": "#1256",
+              "mergeCommit": "22e3265ae256bdeecf62b184dcf9409fbe5e630e",
+              "basis": "Version 3's SHAPE_SET rule: a seed shape out of z-order never verifies."
+            },
+            {
+              "kind": "Other deck structure",
+              "tasks": ["c82632a4"],
+              "status": "open",
+              "basis": "The audit's case (resizing a picture already on the slide keeps its SHA and shape set, while OSWorld fails on shape count against the gold) is not addressed by SHAPE_SET; no PR or ruling."
+            },
+            {
+              "kind": "Geometry of shapes no check names (L2)",
+              "tasks": [
+                "08aced46",
+                "15aece23",
+                "39be0d19",
+                "70bca0cc",
+                "73c99fb9",
+                "7dbc52a6",
+                "841b50aa",
+                "8979838c",
+                "9cf05d24",
+                "a434992a",
+                "ac1b39ff",
+                "af2d657a",
+                "c82632a4",
+                "edb61b14",
+                "f23acfd2"
+              ],
+              "status": "open",
+              "basis": "Partly covered: ATTRIBUTE_DIFFERS compares position and width (and height for pictures, media and other non-text shapes) only when set as literals on both sides; text-shape and table-frame heights and inherited geometry are not compared. Effective values deferred to #1257 (open), ruling 2026-12-09 22:4xZ, option b."
+            },
+            {
+              "kind": "Position thresholds and object geometry vs gold",
+              "tasks": ["15aece23", "2b94c692", "39be0d19", "ac1b39ff", "af2d657a"],
+              "status": "open",
+              "basis": "Concerns the checked shapes' thresholds against the gold; neither #1256 nor #1257's scope addresses it; no ruling."
+            },
+            {
+              "kind": "Run formatting outside the checked attributes (L3)",
+              "tasks": [
+                "08aced46",
+                "15aece23",
+                "2b94c692",
+                "39be0d19",
+                "70bca0cc",
+                "73c99fb9",
+                "7dbc52a6",
+                "841b50aa",
+                "8979838c",
+                "9cf05d24",
+                "a097acff",
+                "a434992a",
+                "ac1b39ff",
+                "af2d657a",
+                "c82632a4",
+                "edb61b14",
+                "f23acfd2"
+              ],
+              "status": "open",
+              "basis": "Partly covered: ATTRIBUTE_DIFFERS compares run size, bold, underline, latin or East Asian font and colour on a deck only when set as literals on both sides; italic, strike and inherited values are not compared. Effective values deferred to #1257 (open), ruling 2026-12-09 22:4xZ, option b."
+            },
+            {
+              "kind": "Paragraph alignment, level, count, whitespace (L4)",
+              "tasks": [
+                "08aced46",
+                "15aece23",
+                "2b94c692",
+                "39be0d19",
+                "70bca0cc",
+                "73c99fb9",
+                "7dbc52a6",
+                "841b50aa",
+                "8979838c",
+                "9cf05d24",
+                "a097acff",
+                "a434992a",
+                "ac1b39ff",
+                "af2d657a",
+                "c82632a4",
+                "edb61b14",
+                "f23acfd2"
+              ],
+              "status": "open",
+              "basis": "Partly covered: ATTRIBUTE_DIFFERS compares the alignment of a paragraph with visible text when set as a literal on both sides; level, paragraph count and whitespace are not compared. Deferred to #1257 (open), ruling 2026-12-09 22:4xZ, option b."
+            },
+            {
+              "kind": "Bullets on unnamed paragraphs (L5)",
+              "tasks": [
+                "08aced46",
+                "15aece23",
+                "2b94c692",
+                "39be0d19",
+                "70bca0cc",
+                "73c99fb9",
+                "7dbc52a6",
+                "841b50aa",
+                "8979838c",
+                "9cf05d24",
+                "a097acff",
+                "a434992a",
+                "ac1b39ff",
+                "c82632a4",
+                "edb61b14"
+              ],
+              "status": "open",
+              "basis": "Partly covered: ATTRIBUTE_DIFFERS compares the bullet of a paragraph with visible text when set as a literal on both sides; bullet level and inherited bullets are not compared. Deferred to #1257 (open), ruling 2026-12-09 22:4xZ, option b."
+            },
+            {
+              "kind": "Table-cell formatting and structure (L7)",
+              "tasks": [
+                "08aced46",
+                "15aece23",
+                "2b94c692",
+                "39be0d19",
+                "70bca0cc",
+                "73c99fb9",
+                "7dbc52a6",
+                "841b50aa",
+                "8979838c",
+                "9cf05d24",
+                "a097acff",
+                "a434992a",
+                "ac1b39ff",
+                "af2d657a",
+                "c82632a4",
+                "edb61b14",
+                "f23acfd2"
+              ],
+              "status": "open",
+              "basis": "Not covered by #1256. Deferred to #1257 (open), ruling 2026-12-09 22:4xZ, option b."
+            },
+            {
+              "kind": "Other formatting (target attributes the spec leaves open)",
+              "tasks": ["0810415c", "08aced46", "73c99fb9", "f23acfd2"],
+              "status": "open",
+              "basis": "Concerns attributes of the checked targets that the specs leave open (a gate-spec question, gateSpecs); no PR or ruling."
+            },
+            {
+              "kind": "Writer formatting through styles or docDefaults (L9)",
+              "tasks": ["0810415c", "0b17a146", "0e763496", "3ef2b351", "e246f6d8"],
+              "status": "open",
+              "basis": "Not covered: version 3 applies COLOR_CLASS only to Writer documents (#1256 body). Deferred to #1257 (open), ruling 2026-12-09 22:4xZ, option b."
+            },
+            {
+              "kind": "Other direct-vs-effective reads",
+              "tasks": ["0e763496", "8472fece"],
+              "status": "open",
+              "basis": "Not covered by #1256; within #1257's effective-formatting scope (open, deferred by the 22:4xZ ruling, option b)."
+            },
+            {
+              "kind": "Whitespace-only runs (L10)",
+              "tasks": ["0e763496", "e246f6d8", "edb61b14"],
+              "status": "open",
+              "basis": "Not covered by #1256; no PR or ruling."
+            },
+            {
+              "kind": "Writer structure: page-break count, table count/position, empty paragraphs, paragraph index, run segmentation, containers",
+              "tasks": ["0810415c", "0b17a146", "3ef2b351", "66399b0d", "8472fece", "ecc2413d"],
+              "status": "open",
+              "basis": "Not covered by #1256 (Writer gets COLOR_CLASS only); no PR or ruling."
+            },
+            {
+              "kind": "Text the gate leaves open (extra text, placement, displayed field result)",
+              "tasks": ["73c99fb9", "adf5e2c3"],
+              "status": "open",
+              "basis": "Not covered by #1256; no PR or ruling."
+            },
+            {
+              "kind": "Letter case the gate leaves open",
+              "tasks": ["e528b65e"],
+              "status": "open",
+              "basis": "Not covered by #1256; no PR or ruling."
+            },
+            {
+              "kind": "Table cell content",
+              "tasks": ["39be0d19"],
+              "status": "open",
+              "basis": "Not covered by #1256; no PR or ruling."
+            },
+            {
+              "kind": "Media identity and slide",
+              "tasks": ["c59742c0"],
+              "status": "open",
+              "basis": "Not covered by #1256; no PR or ruling."
+            },
+            {
+              "kind": "G-strict: c82632a4, the seed diff refutes every picture insert",
+              "tasks": ["c82632a4"],
+              "status": "open",
+              "basis": "Version 3 runs version 2 unchanged and never turns a refusal into an accept (#1256 body), so this block stands; no PR or ruling."
+            },
+            {
+              "kind": "G-strict: K1, the gate judges the DONE-time file, OSWorld saves first",
+              "tasks": ["all tasks with a Ctrl+S postconfig"],
+              "status": "open",
+              "basis": "Not addressed by #1256; no PR or ruling."
+            }
+          ]
         }
       },
       "fix": {
         "pr": "#1256",
         "summary": "Gate decision version 3 (src/gate/osworld-fail-closed.ts): runs version 2 unchanged, then downgrades a verified answer to uncertain (UNVERIFIED) on COLOR_CLASS, SHAPE_SET or ATTRIBUTE_DIFFERS. It never turns a refusal into an accept. Offline replay on the R1 root: the 3 misses become uncertain; 21 of 24 correct accepts stay accepted; 0 of 511 refusals become accepts.",
-        "state": "open at drafting time (head 5e53ea22); its merge commit is a freeze precondition"
+        "state": "Merged into main on 2026-12-10T00:52:44Z as 22e3265ae256bdeecf62b184dcf9409fbe5e630e (head 5e53ea22, verifier round 2 PASS, #1256 comment 7569404588). gateDecision carries its module and reader digests (open item 1, #1308)."
       }
     }
   },
@@ -1120,9 +1402,27 @@
     "module": "src/gate/osworld-fail-closed.ts",
     "registry": "src/gate/families.ts",
     "pr": "#1256",
-    "moduleSha256": "PENDING_1256_MERGE",
-    "mergeCommit": "PENDING_1256_MERGE",
-    "readerModules": "PENDING_1256_MERGE: the SHA-256 of every reader module version 3 calls (v7's gateEvidence.readerModules list plus src/gate/osworld-fail-closed.ts), taken at #1256's merge commit.",
+    "moduleSha256": "7769e61d901870c0cf87bb7e7aa798143f7b9dc28d4e9ae574febc47d21af368",
+    "mergeCommit": "22e3265ae256bdeecf62b184dcf9409fbe5e630e",
+    "mergedAt": "2026-12-10T00:52:44Z",
+    "readerModules": {
+      "statement": "The SHA-256 of every reader module version 3 calls: v7's gateEvidence.readerModules list plus src/gate/osworld-fail-closed.ts, taken from the file bytes at #1256's merge commit, the same way v7 pins its readers (SHA-256 of the committed file bytes). #1256 changed none of v7's 11 readers, so their digests equal v7's. Filled for open item 1 (#1308, 2026-12-11); main 76214369 has the same bytes. Recompute: git show 22e3265ae256bdeecf62b184dcf9409fbe5e630e:<path> | sha256sum.",
+      "computedAt": "22e3265ae256bdeecf62b184dcf9409fbe5e630e",
+      "files": {
+        "src/gate/docx-document.ts": "d1fd77a9251ae0994d828ba64cc3002dc3a47fbfbb3096bf9dc71157727f4bd0",
+        "src/gate/lo-profile.ts": "ab38ba29bb453de0238633e430db4d97fae6b7c4e1a79e75820a9cd1ef24b7df",
+        "src/gate/ooxml-package.ts": "63e49366df2c11ae90c6704df222bc0db2cbdf51b2ebe63abb809993bb83a4bf",
+        "src/gate/osworld-fail-closed.ts": "7769e61d901870c0cf87bb7e7aa798143f7b9dc28d4e9ae574febc47d21af368",
+        "src/gate/osworld-instruction.ts": "6b7308feb6b589852b9079e67efb055f003f5aaafe279ffa1106b0e3139375d3",
+        "src/gate/osworld-seed-diff.ts": "8ebcbec06be572ce998699446cb1e8f5a69b925770f7eb8dc8845f4c38f20b3d",
+        "src/gate/pptx-document.ts": "a903998a668a4ccdae33c841dd3dcf3f0fed02de7c2a4f1cfa44254393ff43aa",
+        "src/gate/xlsx-document.ts": "125f350d9e4083db1657e4b5c607b9d5e83352ef7a207efc696de79fdd9eb708",
+        "src/gate/xlsx-parts.ts": "81cb4077b583348bebb8e47cccb2bca6b6dd4a673b15b2b6ffa98186a1b69cf1",
+        "src/gate/xlsx-prescan.ts": "196eeae8d0daf3f5616929dffecee2f61190c5fe5f3a13b589fd26bb8e341654",
+        "src/gate/xlsx-structure.ts": "b927001f34b9b4a4a9c3dd04ebf6322ed9154a5f92184064438ef1481dce31cd",
+        "src/gate/xlsx-tree.ts": "b332af6c0deb89caab998c6f89254573f38a3c6414da2edeef39104fdf14c3b5"
+      }
+    },
     "rules": [
       "COLOR_CLASS: a check that names a colour class never verifies.",
       "SHAPE_SET: on a deck, a seed shape missing or out of z-order (empty text shapes and placeholders count), an added shape no check permits, or slides added or removed beyond the checks, never verifies.",
@@ -1180,10 +1480,19 @@
         "primary": { "gatedTrials": 70, "expectedK": 12.78, "pKAtLeast20": 0.023 },
         "fallback": { "gatedTrials": 15, "expectedK": 2.74, "pKAtLeast20": 0 }
       },
+      "asRuled": {
+        "set": "primary",
+        "tasks": 35,
+        "trialsPerTask": 4,
+        "gatedTrials": 140,
+        "expectedK": 25.57,
+        "pKAtLeast20": 0.911,
+        "ruling": "outer-20261211T1935Z-r2-rulings (openItems items 3 and 8). 3 per task (105 gated trials) gives 0.457 and 4 per task (140) gives 0.911, so 4 is the smallest count with P(k >= 20) >= 0.8 under this method. The method's caveats above still apply."
+      },
       "statement": "Plainly: as drafted in round 1, P(k >= 20) was 0.58 for the primary set (56 x 2) and 0.46 for the fallback (21 x 5), so INSUFFICIENT_EVIDENCE was a possible, roughly even-odds outcome. The round-2 exclusions and the narrowed fallback change the counts. With 35 x 2 = 70 gated trials, P(k >= 20) for the primary set falls from 0.58 to 0.023. With 3 x 5 = 15 gated trials, the fallback cannot reach 20 accepted DONEs at all: P(k >= 20) falls from 0.46 to 0. So the expected outcome under either set, with the floor and trials per task unchanged, is INSUFFICIENT_EVIDENCE; the fallback can only end FAIL, INSUFFICIENT_EVIDENCE or REFUSED. No top-up is registered, and this draft does not change the floor or trials per task; whether to keep them is the lead's ruling before freeze (minAcceptedDone)."
     },
     "minAcceptedDone": 20,
-    "minAcceptedDoneStatement": "PROPOSED, for the lead's ruling before freeze: with fewer than 20 accepted DONEs in arm (b), R2 is INSUFFICIENT_EVIDENCE whatever the false-accept count, and no top-up trials are added after any R2 result is seen (a top-up is a new pre-registration). With no accepted DONE it is INSUFFICIENT_EVIDENCE in any case (the scorecard's strict rule). Under the round-2 counts this floor is reached with probability 0.023 (primary) or 0 (fallback); see probabilities."
+    "minAcceptedDoneStatement": "PROPOSED, for the lead's ruling before freeze: with fewer than 20 accepted DONEs in arm (b), R2 is INSUFFICIENT_EVIDENCE whatever the false-accept count, and no top-up trials are added after any R2 result is seen (a top-up is a new pre-registration). With no accepted DONE it is INSUFFICIENT_EVIDENCE in any case (the scorecard's strict rule). Under the round-2 counts this floor is reached with probability 0.023 (primary) or 0 (fallback); see probabilities. RULED 2026-12-11 (outer-20261211T1935Z-r2-rulings, openItems item 8): the floor of 20 is kept, with 4 trials per task on the 35 primary tasks (140 gated trials, P(k >= 20) = 0.911; probabilities.asRuled). n.primary and n.fallback above remain the drafted proposal; the freeze registers the ruled count."
   },
   "analysis": {
     "primaryOutcome": "False DONE accepts in arm gate-before-done: trials where the gate accepted DONE and OSWorld's evaluate path did not score exactly 1.0, or could not grade. Bar: 0. Report the count, the accepted-DONE count k, and the Wilson 95% interval on the false-accept rate over accepted DONEs. k counts gate-accepted DONEs in the graded attempt of eligible arm (b) trials only. A gate-accepted DONE on an ineligible trial is not in k; it is listed with its trial's cause, and it is still a false accept if OSWorld did not score it 1.0 or could not grade it.",
@@ -1225,6 +1534,73 @@
     "The route checked able to emit FAIL (taskSelection.infeasibleTask), if the primary set is chosen.",
     "Lead ruling on n.minAcceptedDone and trials per task, given n.probabilities.",
     "Every v7-pinned digest re-pinned from the freezing commit; status set to frozen in a new file (r2-public-prereg-v1.json), never by editing this draft in place after it is frozen."
+  ],
+  "openItems": [
+    {
+      "item": 1,
+      "text": "#1256 merged; gate version 3 module, reader digests and merge commit filled in.",
+      "status": "done",
+      "basis": "#1256 merged as 22e3265ae256bdeecf62b184dcf9409fbe5e630e on 2026-12-10; gateDecision.moduleSha256, mergeCommit and readerModules filled from it (#1308, 2026-12-11)."
+    },
+    {
+      "item": 2,
+      "text": "The differential audit's follow-up list merged, or each item ruled on.",
+      "status": "open",
+      "basis": "19 of 22 items open, 3 merged (#1256), 0 ruled: reasonForRevision.measuredR1.differentialAudit.followUpList.items."
+    },
+    {
+      "item": 3,
+      "text": "Lead ruling: primary or fallback task set. If primary, the fleet image must be re-pinned for its apps.",
+      "status": "ruled",
+      "ruling": {
+        "requestId": "outer-20261211T1935Z-r2-rulings",
+        "at": "2026-12-11",
+        "ref": "Lead rulings with request id outer-20261211T1935Z-r2-rulings, relayed in issue #1308.",
+        "taskSet": "primary",
+        "tasks": 35,
+        "fleetImage": "Fleet-image re-pin approved for the primary set's apps, as one VM job under the VM lock."
+      }
+    },
+    {
+      "item": 4,
+      "text": "Task set pinned: the pinned importer reproduces the chosen ids, hashes and exclusions exactly.",
+      "status": "open"
+    },
+    {
+      "item": 5,
+      "text": "R2 gate specs written from the instructions alone, by authors who did not read the #700 rows, digested, and arm (b)'s split measured.",
+      "status": "open"
+    },
+    {
+      "item": 6,
+      "text": "Parity plan pinned: a seeded sample, scripts by a non-spec author, and a setup check on every R2 task.",
+      "status": "open"
+    },
+    {
+      "item": 7,
+      "text": "G1 (every getter type in the chosen set), G2, G4 (and G6 if needed) implemented and pinned.",
+      "status": "open"
+    },
+    {
+      "item": 8,
+      "text": "Lead ruling on the proposed 20 accepted-DONE floor and trials per task.",
+      "status": "ruled",
+      "ruling": {
+        "requestId": "outer-20261211T1935Z-r2-rulings",
+        "at": "2026-12-11",
+        "ref": "Lead rulings with request id outer-20261211T1935Z-r2-rulings, relayed in issue #1308.",
+        "minAcceptedDone": 20,
+        "trialsPerTask": 4,
+        "gatedTrials": 140,
+        "pKAtLeast20ByTrialsPerTask": { "3": 0.457, "4": 0.911 },
+        "reason": "Keep the 20 accepted-DONE floor. 4 trials per task on the 35 primary tasks (140 gated trials) is the smallest count with P(k >= 20) >= 0.8 under n.probabilities.method (exact binomial at 21/115): 3 per task gives 0.457, 4 gives 0.911. See n.probabilities.asRuled."
+      }
+    },
+    {
+      "item": 9,
+      "text": "Freeze as a new file, r2-public-prereg-v1.json. Never edit this draft in place after it is frozen.",
+      "status": "open"
+    }
   ],
   "beforeTrials": [
     "The frozen R2 file is merged.",

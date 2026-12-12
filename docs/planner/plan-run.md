@@ -57,6 +57,7 @@ The files are in [`examples/planner/`](../../examples/planner/):
 | `agent.json` | A `myco.planner.agent-script/1` script. For each step, the scripted agent copies a file from `state/` into the run and claims `done`. |
 | `approvals.json` | A `myco.planner.approvals/1` file that approves each of the plan's done-checks by name and content. |
 | `recorded-goal.json` | A `myco.planner.recording/1` recording: a goal, and the raw model reply recorded for it, which is the same plan. |
+| `agent-eggs-slips.json` | The same script, except that the `eggs` step slips: it claims `done` but copies `state/eggs-slipped.json`, a list without eggs. See [A refused step, then a re-run](#a-refused-step-then-a-re-run). |
 
 - The first command approves every done-check with `--approve-all`.
 - The second approves each done-check from `approvals.json`. Change a done-check in the plan,
@@ -76,6 +77,32 @@ evidence.
 `ALL_VERIFIED` with every step verified, and checks that the block is the same as the README's
 Getting started lines. CI's `newcomer path (ubuntu-latest)` job runs the README's block on a
 fresh clone.
+
+### A refused step, then a re-run
+
+This rehearses a step the gate refuses and a re-run that verifies (#1301). Both runs use the
+same evidence root and `--run`:
+
+```sh
+root="$(mktemp -d)"
+pnpm myco plan run --plan examples/planner/plan.json --agent scripted:examples/planner/agent-eggs-slips.json --approve-all --evidence-root "$root" --run rehearsal --trace "$(mktemp -d)/trace.json" > /dev/null
+pnpm myco plan run --plan examples/planner/plan.json --agent scripted:examples/planner/agent.json --approve-all --evidence-root "$root" --run rehearsal --trace "$(mktemp -d)/trace.json" > /dev/null
+```
+
+- **Run 1 exits 1** with `STEP_REFUTED`. The plan's order is `milk`, `bread`, `eggs`: `bread`
+  and `eggs` both need only `milk`, and ties go by step id. `milk` and `bread` are verified.
+  The `eggs` step claims `done`, but the gate reads its saved list, finds no eggs, and refutes
+  it (`ORACLE_FAIL`).
+- **Run 2 exits 0** with `ALL_VERIFIED`. The agent performs every step again, and the gate
+  decides every step again from the state the agent leaves. Nothing of run 1's verdict carries
+  over: each run writes its own trace, and run 2's trace has no refuted round.
+- **Neither run passes `--first-run`.** The plan reads no reference file, so neither run is
+  tied to a first seal. Run 1 still leaves the `.myco-plan-sealed` marker, so a later
+  `--first-run` on this run directory is refused (exit 2), as for any used run directory. See
+  [The first seal](#the-first-seal).
+
+`test/planner/rehearsal.test.ts` checks both runs' exit codes, each step's verdict in each
+trace, and the refused `--first-run`.
 
 ## What it does, in order
 
