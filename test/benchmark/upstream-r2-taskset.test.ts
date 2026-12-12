@@ -2010,4 +2010,1082 @@ describe("R2 task set pinned (draft open item 4)", () => {
       expect(() => deriveR2TaskSet(reader, pin)).toThrow(ImportError);
     });
   });
+
+  /**
+   * Generated matrix 1. Axes, written out:
+   * - fields: every field r2DraftDrift compares (FIELDS below, one row per field and its code),
+   *   plus the test's own pins (roundOneCount, the statement, the derivation);
+   * - value shapes: SHAPES (changed up, changed down, deleted, null, string, number, boolean,
+   *   array-wrapped, every entry array-wrapped, object);
+   * - positions: for the task fields the first, a middle and the last task, plus the first
+   *   excluded and the first fallback task; for the exclusion fields the first, a middle and the
+   *   last exclusion; for a reason text the first, a middle and the last exclusion that states that
+   *   reason. Single-valued fields have one position.
+   * Every cell is generated, and asserts its exact codes. Positions, values and ids come from the
+   * draft; the shapes and the codes are written here. A shape is "n/a" only where it is the field's
+   * own type (a boolean as a boolean) or there is nothing to change (an empty list made shorter);
+   * those cells are listed and counted below too.
+   */
+  describe("generated matrix 1: every compared field × every value shape × every position", () => {
+    const SHAPES = [
+      "changed up",
+      "changed down",
+      "deleted",
+      "null",
+      "string",
+      "number",
+      "boolean",
+      "array-wrapped",
+      "entries array-wrapped",
+      "object",
+    ] as const;
+    type Shape = (typeof SHAPES)[number];
+    /** string, boolean, number, list (of strings), object (of values), text (a reason text), free text. */
+    type Kind = "string" | "boolean" | "number" | "list" | "object" | "text" | "free";
+    const DELETE = Symbol("deleted");
+    const NA = Symbol("n/a");
+    const bump = (s: string, by: number) =>
+      `${s.slice(0, -1)}${String.fromCharCode(s.charCodeAt(s.length - 1) + by)}`;
+    /** How each reason's text is changed so that exactly one clause code results. */
+    const textChange = (r: string, v: string, up: boolean) =>
+      r === "NEEDS_LIVE_SITE" ? (up ? `x; ${v}` : `; ${v}`) : up ? `${v} x` : `x ${v}`;
+    /** The draft's wording, by reason, for a changed text (written here, not the importer's). */
+    const TEXT_CODE: Record<string, string> = {
+      SETUP_NEEDS_CREDENTIALS: "credential steps",
+      NEEDS_SOCAT: "socat location",
+      NEEDS_PROXY: "proxy",
+      NEEDS_LIVE_SITE: "unreadable clause",
+    };
+    /** The value a shape gives. `extra` is a new entry (a list) or [key, value] (an object). */
+    const shaped = (kind: Kind, shape: Shape, v: unknown, extra?: unknown): unknown => {
+      if (shape === "deleted") return DELETE;
+      if (shape === "null") return null;
+      if (shape === "array-wrapped") return [v];
+      if (shape === "object") return { value: v };
+      if (shape === "boolean") return kind === "boolean" ? NA : true;
+      const table: Record<Kind, () => unknown> = {
+        string: () => {
+          const s = v as string;
+          return {
+            "changed up": bump(s, 1),
+            "changed down": bump(s, -1),
+            string: `${s} `,
+            number: s.length,
+            "entries array-wrapped": NA,
+          }[shape];
+        },
+        boolean: () =>
+          ({
+            "changed up": v === true ? NA : true,
+            "changed down": v === false ? NA : false,
+            string: String(v),
+            number: Number(v),
+            "entries array-wrapped": NA,
+          })[shape],
+        number: () => {
+          const n = v as number;
+          return {
+            "changed up": n + 1,
+            "changed down": n - 1,
+            string: String(n),
+            number: n + 0.5,
+            "entries array-wrapped": NA,
+          }[shape];
+        },
+        list: () => {
+          const xs = v as string[];
+          return {
+            "changed up": extra === undefined ? NA : [...xs, extra],
+            "changed down": xs.length === 0 ? NA : xs.slice(0, -1),
+            string: xs.join(", "),
+            number: xs.length,
+            "entries array-wrapped": xs.length === 0 ? NA : xs.map((x) => [x]),
+          }[shape];
+        },
+        object: () => {
+          const o = v as Obj;
+          const keys = Object.keys(o);
+          return {
+            "changed up":
+              extra === undefined
+                ? NA
+                : { ...o, [(extra as [string, unknown])[0]]: (extra as [string, unknown])[1] },
+            "changed down":
+              keys.length === 0 ? NA : Object.fromEntries(keys.slice(0, -1).map((k) => [k, o[k]])),
+            string: JSON.stringify(o),
+            number: keys.length,
+            "entries array-wrapped":
+              keys.length === 0 ? NA : Object.fromEntries(keys.map((k) => [k, [o[k]]])),
+          }[shape];
+        },
+        text: () => {
+          const [r, s] = [extra as string, v as string];
+          return {
+            "changed up": textChange(r, s, true),
+            "changed down": textChange(r, s, false),
+            string: NA,
+            number: s.length,
+            "entries array-wrapped": NA,
+          }[shape];
+        },
+        // A free text: a trailing word, a leading word.
+        free: () =>
+          ({
+            "changed up": `${v as string} x`,
+            "changed down": `x ${v as string}`,
+            string: NA,
+            number: 1,
+            "entries array-wrapped": NA,
+          })[shape],
+      };
+      return table[kind]();
+    };
+
+    const draft0 = freshDraft();
+    const tasks0 = tasksOf(draft0);
+    const excl0 = exclusionsOf(draft0);
+    const at = (label: string, i: number): [string, number] => [`${label} (#${i + 1})`, i];
+    const firstWhere = (xs: Obj[], f: (x: Obj) => boolean) => xs.findIndex(f);
+    const TASK_POSITIONS: [string, number][] = [
+      at("first task", 0),
+      at("a middle task", Math.floor((tasks0.length - 1) / 2)),
+      at("last task", tasks0.length - 1),
+      at(
+        "first excluded task",
+        firstWhere(tasks0, (t) => t.inPrimarySet === false),
+      ),
+      at(
+        "first fallback task",
+        firstWhere(tasks0, (t) => t.inFallbackSet === true),
+      ),
+    ];
+    const EXCLUSION_POSITIONS: [string, number][] = [
+      at("first exclusion", 0),
+      at("a middle exclusion", Math.floor((excl0.length - 1) / 2)),
+      at("last exclusion", excl0.length - 1),
+    ];
+    const reasonPositions = (r: string): [string, number][] => {
+      const with_ = excl0.flatMap((e, i) => (Object.hasOwn(e.reasons as Obj, r) ? [i] : []));
+      const picks: [string, number][] = [
+        [`first ${r} exclusion`, with_[0] as number],
+        [`a middle ${r} exclusion`, with_[Math.floor((with_.length - 1) / 2)] as number],
+        [`last ${r} exclusion`, with_.at(-1) as number],
+      ];
+      return picks.map(([l, i]) => at(l, i));
+    };
+    const notesOf = (reasons: unknown) =>
+      isObj(reasons)
+        ? Object.values(reasons).flatMap((t) =>
+            typeof t === "string" ? (t.match(/\([^)]*\)/g) ?? []) : [],
+          )
+        : [];
+    /** NOTE_DIFFERS when a still well-formed exclusion's notes change (the test's own pin). */
+    const noteLost = (e: Obj, reasonsAfter: unknown) =>
+      isObj(reasonsAfter) &&
+      JSON.stringify(notesOf(reasonsAfter)) !== JSON.stringify(notesOf(e.reasons))
+        ? [`NOTE_DIFFERS ${e.taskId}`]
+        : [];
+    const isString = (v: unknown) => typeof v === "string";
+
+    interface Field {
+      name: string;
+      kind: Kind;
+      key: string;
+      positions: [string, number][];
+      holder: (d: Obj, i: number) => Obj;
+      extra?: (holder: Obj) => unknown;
+      /** The codes for `value` at position index `i` (an index into the draft's list). */
+      want: (holder: Obj, value: unknown, i: number, shape: Shape) => string[];
+    }
+    const taskField = (
+      key: string,
+      kind: Kind,
+      code: string,
+      extra?: (h: Obj) => unknown,
+    ): Field => ({
+      name: `tasks[].${key}`,
+      kind,
+      key,
+      positions: TASK_POSITIONS,
+      holder: (d, i) => tasksOf(d)[i] as Obj,
+      extra,
+      want: (h) => [`${code} ${h.taskId}`],
+    });
+    const single = (
+      name: string,
+      kind: Kind,
+      holder: (d: Obj) => Obj,
+      key: string,
+      want: string[],
+      byShape: Partial<Record<Shape, string[]>> = {},
+    ): Field => ({
+      name,
+      kind,
+      key,
+      positions: [["the record", 0]],
+      holder: (d) => holder(d),
+      want: (_h, _v, _i, shape) => byShape[shape] ?? want,
+    });
+    const COUNT_FIELDS: [string, (d: Obj) => Obj, string, string][] = [
+      ["candidateRule.count", (d) => sel(d).candidateRule as Obj, "count", "candidateRule.count"],
+      ["primaryRule.count", (d) => sel(d).primaryRule as Obj, "count", "primaryRule.count"],
+      [
+        "primaryRule.countBeforeExclusion",
+        (d) => sel(d).primaryRule as Obj,
+        "countBeforeExclusion",
+        "primaryRule.countBeforeExclusion",
+      ],
+      ["fallbackRule.count", (d) => sel(d).fallbackRule as Obj, "count", "fallbackRule.count"],
+      [
+        "fallbackRule.countBeforeExclusion",
+        (d) => sel(d).fallbackRule as Obj,
+        "countBeforeExclusion",
+        "fallbackRule.countBeforeExclusion",
+      ],
+      ...[
+        "candidates",
+        "excluded",
+        "primaryAfterExclusion",
+        "fallbackBeforeExclusion",
+        "fallbackAfterExclusion",
+      ].map((k): [string, (d: Obj) => Obj, string, string] => [
+        `exclusionRule.counts.${k}`,
+        counts,
+        k,
+        `exclusionRule.${k}`,
+      ]),
+      ...["byFirstReason", "byAnyReason"].flatMap((k) =>
+        REASONS.map((r): [string, (d: Obj) => Obj, string, string] => [
+          `exclusionRule.counts.${k}.${r}`,
+          (d) => counts(d)[k] as Obj,
+          r,
+          `exclusionRule.${k}`,
+        ]),
+      ),
+    ];
+
+    const FIELDS: Field[] = [
+      single("upstream.repo", "string", (d) => sel(d).upstream as Obj, "repo", [
+        "UPSTREAM_PIN_DIFFERS",
+      ]),
+      single("upstream.commit", "string", (d) => sel(d).upstream as Obj, "commit", [
+        "UPSTREAM_PIN_DIFFERS",
+      ]),
+      {
+        name: "tasks[].taskId",
+        kind: "string",
+        key: "taskId",
+        positions: TASK_POSITIONS,
+        holder: (d, i) => tasksOf(d)[i] as Obj,
+        want: (h, v) => [
+          isString(v) ? `TASK_NOT_DERIVED ${v}` : "MALFORMED_TASK",
+          `TASK_NOT_RECORDED ${h.taskId}`,
+          "TASK_ORDER_DIFFERS",
+        ],
+      },
+      taskField("taskFile", "string", "TASK_FILE_DIFFERS"),
+      taskField("taskFileSha256", "string", "HASH_DIFFERS"),
+      taskField("relatedApps", "list", "RELATED_APPS_DIFFER", () => "x"),
+      taskField("excluded", "list", "EXCLUDED_DIFFERS", (h) =>
+        REASONS.find((r) => !(h.excluded as string[]).includes(r)),
+      ),
+      taskField("inPrimarySet", "boolean", "PRIMARY_MEMBERSHIP_DIFFERS"),
+      taskField("inFallbackSet", "boolean", "FALLBACK_MEMBERSHIP_DIFFERS"),
+      {
+        name: "exclusions[].taskId",
+        kind: "string",
+        key: "taskId",
+        positions: EXCLUSION_POSITIONS,
+        holder: (d, i) => exclusionsOf(d)[i] as Obj,
+        want: (h, v) =>
+          isString(v)
+            ? [`EXCLUSION_NOT_A_CANDIDATE ${v}`, `EXCLUSION_NOT_RECORDED ${h.taskId}`]
+            : ["MALFORMED_EXCLUSION", `EXCLUSION_NOT_RECORDED ${h.taskId}`],
+      },
+      {
+        name: "exclusions[].firstReason",
+        kind: "string",
+        key: "firstReason",
+        positions: EXCLUSION_POSITIONS,
+        holder: (d, i) => exclusionsOf(d)[i] as Obj,
+        want: (h) => [`FIRST_REASON_DIFFERS ${h.taskId}`],
+      },
+      {
+        name: "exclusions[].reasons",
+        kind: "object",
+        key: "reasons",
+        positions: EXCLUSION_POSITIONS,
+        holder: (d, i) => exclusionsOf(d)[i] as Obj,
+        extra: (h) => {
+          const r = REASONS.find((x) => !Object.hasOwn(h.reasons as Obj, x));
+          return r === undefined ? undefined : [r, "proxy: true"];
+        },
+        want: (h, v) => {
+          if (!isObj(v)) return ["MALFORMED_EXCLUSION", `EXCLUSION_NOT_RECORDED ${h.taskId}`];
+          const keys = Object.keys(h.reasons as Obj);
+          const sameKeys =
+            JSON.stringify(Object.keys(v).sort()) === JSON.stringify([...keys].sort());
+          return [
+            ...(sameKeys
+              ? keys.map((r) => `REASON_TEXT_NOT_A_STRING ${h.taskId} ${r}`)
+              : [`REASONS_DIFFER ${h.taskId}`]),
+            ...noteLost(h, v),
+          ];
+        },
+      },
+      ...REASONS.map(
+        (r): Field => ({
+          name: `exclusions[].reasons.${r}`,
+          kind: "text",
+          key: r,
+          positions: reasonPositions(r),
+          holder: (d, i) => (exclusionsOf(d)[i] as Obj).reasons as Obj,
+          extra: () => r,
+          want: (h, v, i) => {
+            const e = excl0[i] as Obj;
+            const after = { ...h };
+            if (v === DELETE) delete after[r];
+            else after[r] = v;
+            return [
+              v === DELETE
+                ? `REASONS_DIFFER ${e.taskId}`
+                : isString(v)
+                  ? `REASON_TEXT_DIFFERS ${e.taskId} ${r}: ${TEXT_CODE[r]}`
+                  : `REASON_TEXT_NOT_A_STRING ${e.taskId} ${r}`,
+              ...noteLost(e, after),
+            ];
+          },
+        }),
+      ),
+      ...COUNT_FIELDS.map(([name, holder, key, code]) =>
+        single(name, "number", holder, key, [`COUNT_DIFFERS ${code}`]),
+      ),
+      ...["byFirstReason", "byAnyReason"].map(
+        (k): Field => ({
+          ...single(`exclusionRule.counts.${k}`, "object", counts, k, [
+            `COUNT_DIFFERS exclusionRule.${k}`,
+          ]),
+          extra: () => ["NEEDS_NOTHING", 0],
+        }),
+      ),
+      // Free texts: a trailing or leading word. The statement must open with its primary
+      // sentence and end with the pinned tail; the derivation is pinned around its list; the
+      // rest of the three restating texts is out of item 4's scope, so a word there is no drift.
+      single(
+        "exclusionRule.counts.statement",
+        "free",
+        counts,
+        "statement",
+        [stmt("not a string"), "STATEMENT_TAIL_DIFFERS"],
+        {
+          "changed up": ["STATEMENT_TAIL_DIFFERS"],
+          "changed down": [stmt("primary sentence unreadable")],
+        },
+      ),
+      single(
+        "fallbackRule.derivation",
+        "free",
+        (d) => sel(d).fallbackRule as Obj,
+        "derivation",
+        ["FALLBACK_DERIVATION_UNREADABLE fallbackRule.derivation", "DERIVATION_TEXT_DIFFERS"],
+        { "changed up": ["DERIVATION_TEXT_DIFFERS"], "changed down": ["DERIVATION_TEXT_DIFFERS"] },
+      ),
+      single(
+        "fallbackRule.roundOneCount",
+        "number",
+        (d) => sel(d).fallbackRule as Obj,
+        "roundOneCount",
+        ["ROUND_ONE_COUNT_DIFFERS"],
+      ),
+      single(
+        "primaryRule.requires",
+        "free",
+        (d) => sel(d).primaryRule as Obj,
+        "requires",
+        ["RESTATED_COUNT_UNREADABLE primaryRule.requires"],
+        { "changed up": [], "changed down": [] },
+      ),
+      single("provenance", "free", sel, "provenance", ["RESTATED_COUNT_UNREADABLE provenance"], {
+        "changed up": [],
+        "changed down": [],
+      }),
+      single(
+        "disjointFromR1",
+        "free",
+        sel,
+        "disjointFromR1",
+        ["RESTATED_COUNT_UNREADABLE disjointFromR1"],
+        { "changed up": [], "changed down": [] },
+      ),
+    ];
+    /**
+     * The words around each restated count, as the importer's comparison reads them, each changed
+     * by one word: the count is then unreadable, never read from elsewhere in the text.
+     */
+    const RESTATED_WORDS: [string, (d: Obj) => Obj, string, string, string[]][] = [
+      [
+        "primaryRule.requires",
+        (d) => sel(d).primaryRule as Obj,
+        "requires",
+        "these 35 tasks'",
+        ["the 35 tasks'", "these 35 task'", "these 35 tasks "],
+      ],
+      [
+        "provenance",
+        sel,
+        "provenance",
+        "The 56 candidate ids ",
+        ["The 56 candidates ids ", "The 56 candidate tasks ", "56 candidate ids "],
+      ],
+      [
+        "disjointFromR1",
+        sel,
+        "disjointFromR1",
+        "0 of the 56 candidate ids ",
+        ["0 of 56 candidate ids ", "0 of the 56 candidate tasks ", "0 among the 56 candidate ids "],
+      ],
+    ];
+    const wordCells: Case[] = RESTATED_WORDS.flatMap(([name, holder, key, words, variants]) =>
+      variants.map(
+        (to): Case => [
+          `${name} | words changed: ${JSON.stringify(words)} → ${JSON.stringify(to)} | the record`,
+          (d) => {
+            const s = holder(d)[key] as string;
+            if (!s.includes(words)) throw new Error(`${name} lacks ${words}`);
+            holder(d)[key] = s.replace(words, to);
+          },
+          () => [`RESTATED_COUNT_UNREADABLE ${name}`],
+        ],
+      ),
+    );
+    it.each(wordCells)("%s", (_name, mutate, want) => {
+      const d = freshDraft();
+      mutate(d);
+      expect(drift(d)).toEqual(want());
+    });
+
+    const cells: Case[] = [];
+    const notApplicable: string[] = [];
+    for (const f of FIELDS)
+      for (const [pos, i] of f.positions)
+        for (const shape of SHAPES) {
+          const h = f.holder(freshDraft(), i);
+          const value = shaped(f.kind, shape, h[f.key], f.extra?.(h));
+          const name = `${f.name} | ${shape} | ${pos}`;
+          if (value === NA) {
+            notApplicable.push(name);
+            continue;
+          }
+          const want = f.want(h, value, i, shape);
+          cells.push([
+            name,
+            (d) => {
+              const target = f.holder(d, i);
+              if (value === DELETE) delete target[f.key];
+              else target[f.key] = structuredClone(value);
+            },
+            () => want,
+          ]);
+        }
+
+    it.each(cells)("%s", (_name, mutate, want) => {
+      const d = freshDraft();
+      mutate(d);
+      expect([...drift(d)].sort()).toEqual([...want()].sort());
+    });
+
+    it("the axes are complete: every field has every shape at every position, n/a only by type", () => {
+      const fieldCount = FIELDS.length;
+      const positionCells = FIELDS.reduce((n, f) => n + f.positions.length, 0);
+      expect(cells.length + notApplicable.length).toBe(positionCells * SHAPES.length);
+      // n/a only where the shape is the field's own type, a list or object has nothing to drop or
+      // add, or a text or free-text field's change is held by its own cases (countCases, the
+      // derivation and statement cases above).
+      for (const name of notApplicable) {
+        const [field, shape] = name.split(" | ") as [string, Shape];
+        const f = FIELDS.find((x) => x.name === field) as Field;
+        const byType: Record<Kind, Shape[]> = {
+          string: ["entries array-wrapped"],
+          boolean: ["changed up", "changed down", "boolean", "entries array-wrapped"],
+          number: ["entries array-wrapped"],
+          list: ["changed up", "changed down", "entries array-wrapped"],
+          object: ["changed up", "changed down", "entries array-wrapped"],
+          text: ["string", "entries array-wrapped"],
+          free: ["string", "entries array-wrapped"],
+        };
+        expect(byType[f.kind], name).toContain(shape);
+      }
+      // A boolean has exactly one of "changed up" / "changed down": the value it does not hold.
+      for (const f of FIELDS.filter((x) => x.kind === "boolean"))
+        for (const [pos] of f.positions)
+          expect(
+            ["changed up", "changed down"].filter((s) =>
+              notApplicable.includes(`${f.name} | ${s} | ${pos}`),
+            ),
+            `${f.name} ${pos}`,
+          ).toHaveLength(1);
+      expect(fieldCount).toBe(2 + 7 + 3 + 4 + COUNT_FIELDS.length + 2 + 6);
+    });
+  });
+
+  /**
+   * Generated matrix 2: every stated rule clause × every position it can sit in, each a synthetic
+   * upstream task asserting the derived result. Axes, written out:
+   * - placements: PLACEMENTS (first, second and last of three config steps; first and last of two
+   *   postconfig steps; the evaluator keys expected, result and options; the instruction);
+   * - within one command: alone, first of two, second of two (installs and updates);
+   * - related_apps positions: first, second and last of three entries;
+   * - clauses: candidateRule (listed, normalised, pattern), the four exclusion reasons and their
+   *   reason-text clauses (credential steps, socat location, proxy, hosts and host location,
+   *   installs, updates, chrome), precedence (every non-empty set of reasons), and fallbackRule
+   *   (related_apps, no launch step, no command naming a program, every config open step's type).
+   * Whether a clause applies at a placement is written here from the draft's wording ("The config
+   * has…", "A config or postconfig command…", "in its config, evaluator or instruction", "a config
+   * command that installs…", "whose config launches no program…", "every config open step…").
+   */
+  describe("generated matrix 2: every stated rule clause × every position (synthetic upstream)", () => {
+    const LICENSE = OSWORLD_PIN.licenseFile;
+    const derive2 = (tasks: Obj[], unlisted: Obj[] = [], otherDomain: Obj[] = []) => {
+      const files = new Map<string, string>([
+        [LICENSE, ""],
+        [
+          "evaluation_examples/test_all.json",
+          JSON.stringify({
+            chrome: otherDomain.map((t) => t.id),
+            multi_apps: tasks.map((t) => t.id),
+          }),
+        ],
+      ]);
+      for (const t of [...tasks, ...unlisted, ...otherDomain])
+        files.set(`evaluation_examples/examples/multi_apps/${t.id}.json`, JSON.stringify(t));
+      const reader = {
+        readFile: (rel: string) => {
+          const f = files.get(rel);
+          if (f === undefined) throw new Error(`missing ${rel}`);
+          return new TextEncoder().encode(f);
+        },
+        listDir: () => [],
+        exists: (rel: string) => files.has(rel),
+      };
+      return deriveR2TaskSet(reader, {
+        ...OSWORLD_PIN,
+        licenseFile: LICENSE,
+        licenseSha256: createHash("sha256").update("").digest("hex"),
+      });
+    };
+    const cmd = (command: unknown, type = "command"): Obj => ({ type, parameters: { command } });
+    const open = (path: string): Obj => ({ type: "open", parameters: { path } });
+    const download = (url: string): Obj => ({
+      type: "download",
+      parameters: { files: [{ url, path: "/home/user/d.xlsx" }] },
+    });
+    /** Neutral steps: meet every fallback condition and trigger no reason. */
+    const F = open("/home/user/f.xlsx");
+    const P: Obj = { type: "sleep", parameters: { seconds: 1 } };
+    const PLACEMENTS = [
+      "config step 1 of 3",
+      "config step 2 of 3",
+      "config step 3 of 3",
+      "postconfig step 1 of 2",
+      "postconfig step 2 of 2",
+      "evaluator.expected",
+      "evaluator.result",
+      "evaluator.options",
+      "instruction",
+    ] as const;
+    type Placement = (typeof PLACEMENTS)[number];
+    const CONFIG_PLACEMENTS = PLACEMENTS.filter((p) => p.startsWith("config"));
+    const inConfig = (p: Placement) => p.startsWith("config");
+    const inPostconfig = (p: Placement) => p.startsWith("postconfig");
+    const place = (p: Placement, step: Obj, words: string): Obj => {
+      const k = Number(/step (\d)/.exec(p)?.[1] ?? 0) - 1;
+      if (inConfig(p)) return { config: [F, F, F].map((s, i) => (i === k ? step : s)) };
+      if (inPostconfig(p))
+        return {
+          config: [F],
+          evaluator: { postconfig: [P, P].map((s, i) => (i === k ? step : s)) },
+        };
+      if (p === "instruction") return { config: [F], instruction: words };
+      return { config: [F], evaluator: { [p.slice("evaluator.".length)]: step } };
+    };
+    const APPS_AT = [
+      "related_apps entry 1 of 3",
+      "related_apps entry 2 of 3",
+      "related_apps entry 3 of 3",
+    ];
+    const appsWith = (k: number, entry: unknown, fill: [string, string]) => {
+      const xs: unknown[] = [...fill];
+      xs.splice(k, 0, entry);
+      return xs;
+    };
+
+    type Check = (set: R2TaskSet, id: string) => void;
+    const cells: {
+      name: string;
+      task: Obj;
+      check: Check;
+      listing?: "unlisted" | "other domain";
+    }[] = [];
+    const add = (name: string, task: Obj, check: Check, listing?: "unlisted" | "other domain") =>
+      cells.push({ name, task, check, listing });
+    const cand = (set: R2TaskSet, id: string) => {
+      const c = set.candidates.find((x) => x.taskId === id);
+      if (c === undefined) throw new Error(`no candidate ${id}`);
+      return c;
+    };
+    const excludedIs =
+      (want: string[]): Check =>
+      (set, id) =>
+        expect(cand(set, id).excluded).toEqual(want);
+    const textIs =
+      (r: string, t: string, want: string[]): Check =>
+      (set, id) =>
+        expect(reasonTextProblems(r as never, t, cand(set, id).evidence), t).toEqual(want);
+    const both =
+      (...cs: Check[]): Check =>
+      (set, id) => {
+        for (const c of cs) c(set, id);
+      };
+    const LIVE = "NEEDS_LIVE_SITE";
+
+    // Exclusion reasons × placements. [reason, clause, step, instruction words, applies, the
+    // reason text that states it there ("" for none)].
+    const hostText = (p: Placement) =>
+      p === "instruction" ? "host example.org in the instruction" : "host example.org";
+    const REASON_CLAUSES: [
+      string,
+      string,
+      Obj,
+      string,
+      (p: Placement) => boolean,
+      (p: Placement) => string,
+    ][] = [
+      [
+        "SETUP_NEEDS_CREDENTIALS",
+        "a googledrive step",
+        { type: "googledrive", parameters: {} },
+        "googledrive",
+        inConfig,
+        () => "config steps googledrive",
+      ],
+      [
+        "SETUP_NEEDS_CREDENTIALS",
+        "a login step",
+        { type: "login", parameters: {} },
+        "login",
+        inConfig,
+        () => "config steps login",
+      ],
+      [
+        "NEEDS_SOCAT",
+        "SOCAT in upper case (a command name is case-sensitive: not socat)",
+        cmd("SOCAT tcp-listen:9222,fork tcp:localhost:1337"),
+        "SOCAT tcp-listen:9222,fork tcp:localhost:1337",
+        () => false,
+        () => "",
+      ],
+      [
+        "NEEDS_SOCAT",
+        "a command running socat",
+        cmd("socat tcp-listen:9222,fork tcp:localhost:1337"),
+        "socat tcp-listen:9222,fork tcp:localhost:1337",
+        (p) => inConfig(p) || inPostconfig(p),
+        (p) => `socat in ${inConfig(p) ? "config" : "postconfig"}`,
+      ],
+      [
+        "NEEDS_SOCAT",
+        "a launch step running socat (argument list)",
+        cmd(["socat", "a", "b"], "launch"),
+        "socat a b",
+        (p) => inConfig(p) || inPostconfig(p),
+        (p) => `socat in ${inConfig(p) ? "config" : "postconfig"}`,
+      ],
+      [
+        LIVE,
+        "an http URL",
+        download("http://example.org/a.xlsx"),
+        "Read http://example.org/a.xlsx first.",
+        () => true,
+        hostText,
+      ],
+      [
+        LIVE,
+        "an https URL",
+        download("https://example.org/a.xlsx"),
+        "Read https://example.org/a.xlsx first.",
+        () => true,
+        hostText,
+      ],
+      [
+        LIVE,
+        "apt-get install",
+        cmd("sudo apt-get install -y x"),
+        "sudo apt-get install -y x",
+        inConfig,
+        () => "config runs apt-get install -y x",
+      ],
+      [
+        LIVE,
+        "apt install",
+        cmd("apt install x"),
+        "apt install x",
+        inConfig,
+        () => "config runs apt install x",
+      ],
+      [
+        LIVE,
+        "pip install",
+        cmd(["pip", "install", "x"], "execute"),
+        "pip install x",
+        inConfig,
+        () => "config runs pip install x",
+      ],
+    ];
+    for (const [r, clause, step, words, applies, stated] of REASON_CLAUSES)
+      for (const p of PLACEMENTS)
+        add(
+          `${r}: ${clause} | ${p} | ${applies(p) ? "applies" : "does not apply"}`,
+          { related_apps: ["calc"], ...place(p, step, words) },
+          both(
+            excludedIs(applies(p) ? [r] : []),
+            ...(applies(p) ? [textIs(r, stated(p), [])] : []),
+            // Where it does not apply, nothing of it is evidence either.
+            ...(!applies(p) && r === LIVE && stated(p).startsWith("config runs")
+              ? [textIs(r, stated(p), ["installs"])]
+              : []),
+          ),
+        );
+
+    // updates ("a stated update must be one the config runs"; an update alone is no trigger).
+    for (const [u, words] of [
+      ["apt-get update", "sudo apt-get update"],
+      ["apt update", "apt update"],
+    ] as const)
+      for (const p of PLACEMENTS)
+        add(
+          `updates: ${u} | ${p} | ${inConfig(p) ? "a config update" : "not a config update"}`,
+          { related_apps: ["calc"], ...place(p, cmd(words), words) },
+          both(excludedIs([]), textIs(LIVE, `config runs ${u}`, inConfig(p) ? [] : ["updates"])),
+        );
+
+    // Within one command: alone, first of two, second of two; in every config step.
+    const WITHIN = [
+      "alone",
+      "first of two in one command",
+      "second of two in one command",
+    ] as const;
+    const within = (w: (typeof WITHIN)[number], x: string, y: string) =>
+      w === "alone" ? x : w === "first of two in one command" ? `${x} && ${y}` : `${y} && ${x}`;
+    for (const p of CONFIG_PLACEMENTS)
+      for (const w of WITHIN) {
+        const c = within(w, "pip install x", "apt install y");
+        const all =
+          w === "alone"
+            ? ["pip install x"]
+            : w.startsWith("first")
+              ? ["pip install x", "apt install y"]
+              : ["apt install y", "pip install x"];
+        add(
+          `installs: pip install x, ${w} | ${p}`,
+          { related_apps: ["calc"], ...place(p, cmd(c), c) },
+          both(
+            excludedIs([LIVE]),
+            textIs(LIVE, `config runs ${all.join(" and ")}`, []),
+            ...(all.length === 2
+              ? [textIs(LIVE, `config runs ${[...all].reverse().join(" and ")}`, ["installs"])]
+              : []),
+            ...(all.length === 2 ? [textIs(LIVE, "config runs pip install x", ["installs"])] : []),
+          ),
+        );
+        const uc = within(w, "apt-get update", "apt update");
+        add(
+          `updates: apt-get update, ${w} | ${p}`,
+          { related_apps: ["calc"], ...place(p, cmd(uc), uc) },
+          both(
+            excludedIs([]),
+            textIs(LIVE, "config runs apt-get update", []),
+            ...(w === "alone" ? [] : [textIs(LIVE, "config runs apt update", [])]),
+          ),
+        );
+      }
+
+    // Step type × command form: a command is read from a command, execute or launch step, as a
+    // string or as an argument list, in every config and postconfig step.
+    const STEP_TYPES = ["command", "execute", "launch"] as const;
+    const FORMS = ["a string", "an argument list"] as const;
+    const STEP_PLACEMENTS = PLACEMENTS.filter((p) => inConfig(p) || inPostconfig(p));
+    const COMMANDS: [string, string, (p: Placement) => Check][] = [
+      [
+        "socat",
+        "socat a b",
+        (p) =>
+          both(
+            excludedIs(["NEEDS_SOCAT"]),
+            textIs("NEEDS_SOCAT", `socat in ${inConfig(p) ? "config" : "postconfig"}`, []),
+          ),
+      ],
+      [
+        "apt-get install",
+        "sudo apt-get install -y x",
+        (p) =>
+          inConfig(p)
+            ? both(excludedIs([LIVE]), textIs(LIVE, "config runs apt-get install -y x", []))
+            : both(excludedIs([]), textIs(LIVE, "config runs apt-get install -y x", ["installs"])),
+      ],
+      [
+        "pip install",
+        "pip install x",
+        (p) =>
+          inConfig(p)
+            ? both(excludedIs([LIVE]), textIs(LIVE, "config runs pip install x", []))
+            : both(excludedIs([]), textIs(LIVE, "config runs pip install x", ["installs"])),
+      ],
+      [
+        "apt-get update",
+        "sudo apt-get update",
+        (p) =>
+          both(
+            excludedIs([]),
+            textIs(LIVE, "config runs apt-get update", inConfig(p) ? [] : ["updates"]),
+          ),
+      ],
+      ...DRAFT_FALLBACK_PROGRAMS.map((prog): [string, string, (p: Placement) => Check] => [
+        `fallbackRule, a command naming ${prog}`,
+        `${prog} /home/user`,
+        (p) => (set, id) => expect(set.fallback.includes(id)).toBe(!inConfig(p)),
+      ]),
+    ];
+    for (const [what, words, check] of COMMANDS)
+      for (const type of STEP_TYPES)
+        for (const form of FORMS)
+          for (const p of STEP_PLACEMENTS)
+            add(
+              `${what}: a ${type} step, ${form} | ${p}`,
+              {
+                related_apps: ["calc"],
+                ...place(p, cmd(form === "a string" ? words : words.split(" "), type), words),
+              },
+              check(p),
+            );
+
+    // NEEDS_PROXY: proxy is exactly true. Value shapes.
+    for (const [shape, v] of [
+      ["true", true],
+      ["the string true", "true"],
+      ["1", 1],
+      ["false", false],
+      ["null", null],
+      ["array-wrapped true", [true]],
+      ["object", { value: true }],
+    ] as const)
+      add(
+        `NEEDS_PROXY: proxy ${shape}`,
+        { related_apps: ["calc"], proxy: v },
+        both(
+          excludedIs(v === true ? ["NEEDS_PROXY"] : []),
+          ...(v === true ? [textIs("NEEDS_PROXY", "proxy: true", [])] : []),
+        ),
+      );
+
+    // Precedence: every non-empty set of reasons gives them in the draft's order.
+    const TRIGGER: Record<string, Obj> = {
+      SETUP_NEEDS_CREDENTIALS: { config: [{ type: "login", parameters: {} }] },
+      NEEDS_SOCAT: { config: [cmd("socat a b")] },
+      NEEDS_PROXY: { proxy: true },
+      NEEDS_LIVE_SITE: { config: [download("https://example.org/a.xlsx")] },
+    };
+    for (let mask = 1; mask < 1 << REASONS.length; mask++) {
+      const on = REASONS.filter((_r, i) => mask & (1 << i));
+      const t: Obj = { related_apps: ["calc"], config: [] as Obj[] };
+      for (const r of [...on].reverse()) {
+        const trig = TRIGGER[r] as Obj;
+        if (trig.config !== undefined) (t.config as Obj[]).push(...(trig.config as Obj[]));
+        else Object.assign(t, trig);
+      }
+      add(`precedence: ${on.join(" + ")}`, t, excludedIs(on));
+    }
+
+    // related_apps × entry position. [clause, entry, fillers, expectation].
+    const CANDIDATE_ENTRIES: [string, boolean][] = [
+      ["libreoffice", true],
+      ["LibreOffice", true],
+      ["mylibreofficex", true],
+      ["libreoffice_impress", true],
+      ["calc", true],
+      ["Calc", true],
+      ["my-calc", true],
+      ["gnome_calc", true],
+      ["x\tcalc", true],
+      ["writer", true],
+      ["typewriter", true],
+      ["impress", true],
+      ["impressive", true],
+      ["calculator", false],
+      ["excalc", false],
+      ["calc2", false],
+      ["libre office", false],
+      ["libre_office", false],
+      ["office", false],
+    ];
+    for (const [entry, yes] of CANDIDATE_ENTRIES)
+      for (const [k, where] of APPS_AT.entries())
+        add(
+          `candidateRule: ${JSON.stringify(entry)} | ${where} | ${yes ? "candidate" : "not a candidate"}`,
+          { related_apps: appsWith(k, entry, ["os", "terminal"]) },
+          (set, id) => expect(set.candidates.some((c) => c.taskId === id)).toBe(yes),
+        );
+    // A non-string entry cannot be "normalised as above" and match: it is not every entry.
+    const FALLBACK_ENTRIES: [unknown, boolean][] = [
+      ["libreoffice", true],
+      ["LibreOffice_Calc", true],
+      ["libreoffice\tcalc", true],
+      ["libreoffice\ncalc", true],
+      [1, false],
+      [null, false],
+      [["calc"], false],
+      [{ calc: true }, false],
+      ["libreoffice_ calc", true],
+      ["LIBREOFFICE__WRITER", true],
+      ["libreoffice \t impress", true],
+      ["Impress", true],
+      ["libreoffice_base", false],
+      [" calc", false],
+      ["calc ", false],
+      ["os", false],
+      ["terminal", false],
+      ["libreoffice calc extra", false],
+      ["mylibreoffice", false],
+    ];
+    for (const [entry, yes] of FALLBACK_ENTRIES)
+      for (const [k, where] of APPS_AT.entries())
+        add(
+          `fallbackRule related_apps: ${JSON.stringify(entry)} | ${where} | ${yes ? "in" : "out"}`,
+          { related_apps: appsWith(k, entry, ["calc", "writer"]), config: [F] },
+          (set, id) => expect(set.fallback.includes(id)).toBe(yes),
+        );
+    const CHROME_ENTRIES: [string, boolean][] = [
+      ["chrome", true],
+      ["Chrome", true],
+      ["chrome ", false],
+      ["google_chrome", false],
+      ["chromium", false],
+    ];
+    for (const [entry, yes] of CHROME_ENTRIES)
+      for (const [k, where] of APPS_AT.entries())
+        add(
+          `NEEDS_LIVE_SITE chrome: ${JSON.stringify(entry)} | ${where} | ${yes ? "applies" : "does not apply"}`,
+          { related_apps: appsWith(k, entry, ["calc", "writer"]) },
+          both(
+            excludedIs(yes ? [LIVE] : []),
+            textIs(LIVE, "chrome in related_apps", yes ? [] : ["chrome"]),
+          ),
+        );
+
+    // candidateRule: listed under multi_apps, and only there.
+    add(
+      "candidateRule: listed under multi_apps | candidate",
+      { related_apps: ["calc"] },
+      (set, id) => expect(set.candidates.some((c) => c.taskId === id)).toBe(true),
+    );
+    add(
+      "candidateRule: a task file, not listed | not a candidate",
+      { related_apps: ["calc"] },
+      (set, id) => expect(set.candidates.some((c) => c.taskId === id)).toBe(false),
+      "unlisted",
+    );
+    add(
+      "candidateRule: listed under another domain only | not a candidate",
+      { related_apps: ["calc"] },
+      (set, id) => expect(set.candidates.some((c) => c.taskId === id)).toBe(false),
+      "other domain",
+    );
+
+    // fallbackRule × placements. [clause, step, instruction words, disqualifies there].
+    const FALLBACK_CLAUSES: [string, Obj, string, (p: Placement) => boolean][] = [
+      [
+        "a launch step",
+        cmd(["libreoffice", "--calc"], "launch"),
+        "launch libreoffice --calc",
+        inConfig,
+      ],
+      ["a launch step with no command", { type: "launch", parameters: {} }, "launch", inConfig],
+      [
+        "GIMP in upper case (a command name is case-sensitive: not gimp)",
+        cmd("GIMP /home/user"),
+        "GIMP /home/user",
+        () => false,
+      ],
+      ...DRAFT_FALLBACK_PROGRAMS.map((prog): [string, Obj, string, (p: Placement) => boolean] => [
+        `a command naming ${prog}`,
+        cmd(`${prog} /home/user`),
+        `${prog} /home/user`,
+        inConfig,
+      ]),
+      [
+        "an open of a type the rule does not list (.json)",
+        open("/home/user/a.json"),
+        "open /home/user/a.json",
+        inConfig,
+      ],
+      ["an open with no path", { type: "open", parameters: {} }, "open", inConfig],
+      [
+        "a program named in an open path (not a command)",
+        open("/home/user/gimp.xlsx"),
+        "open /home/user/gimp.xlsx",
+        () => false,
+      ],
+      [
+        "a program named in a download URL (not a command)",
+        download("https://huggingface.co/x/nautilus.xlsx"),
+        "get https://huggingface.co/x/nautilus.xlsx",
+        () => false,
+      ],
+      [
+        "an execute step naming no program",
+        cmd("python -c pass", "execute"),
+        "python -c pass",
+        () => false,
+      ],
+    ];
+    for (const [clause, step, words, out] of FALLBACK_CLAUSES)
+      for (const p of PLACEMENTS)
+        add(
+          `fallbackRule: ${clause} | ${p} | ${out(p) ? "out" : "in"}`,
+          { related_apps: ["calc"], ...place(p, step, words) },
+          (set, id) => expect(set.fallback.includes(id)).toBe(!out(p)),
+        );
+
+    const ids = cells.map((_c, i) => `m2-${i}`);
+    const listed = cells.flatMap((c, i) =>
+      c.listing === undefined ? [{ ...c.task, id: ids[i] }] : [],
+    );
+    const unlisted = cells.flatMap((c, i) =>
+      c.listing === "unlisted" ? [{ ...c.task, id: ids[i] }] : [],
+    );
+    const other = cells.flatMap((c, i) =>
+      c.listing === "other domain" ? [{ ...c.task, id: ids[i] }] : [],
+    );
+    const set = derive2(listed, unlisted, other);
+
+    it.each(cells.map((c, i) => [c.name, i] as const))("%s", (_name, i) => {
+      (cells[i] as (typeof cells)[number]).check(set, ids[i] as string);
+    });
+
+    it("the axes are complete", () => {
+      expect(cells).toHaveLength(
+        REASON_CLAUSES.length * PLACEMENTS.length +
+          2 * PLACEMENTS.length +
+          CONFIG_PLACEMENTS.length * WITHIN.length * 2 +
+          COMMANDS.length * STEP_TYPES.length * FORMS.length * STEP_PLACEMENTS.length +
+          7 +
+          (2 ** REASONS.length - 1) +
+          (CANDIDATE_ENTRIES.length + FALLBACK_ENTRIES.length + CHROME_ENTRIES.length) *
+            APPS_AT.length +
+          3 +
+          FALLBACK_CLAUSES.length * PLACEMENTS.length,
+      );
+      expect(CONFIG_PLACEMENTS).toHaveLength(3);
+      expect(new Set(cells.map((c) => c.name)).size).toBe(cells.length);
+    });
+  });
 });
