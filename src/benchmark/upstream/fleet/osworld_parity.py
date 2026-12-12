@@ -80,6 +80,9 @@ HARNESS_FILES = (
 FLEET_FILES = {
     "myco-fleet": (
         "src/benchmark/upstream/fleet/Dockerfile",
+        "src/benchmark/upstream/fleet/run-user-bus.conf",
+        "src/benchmark/upstream/fleet/vlcrc",
+        "src/benchmark/upstream/fleet/code-no-sandbox.sh",
         "src/benchmark/upstream/fleet/start.sh",
         "src/benchmark/upstream/fleet/registrymodifications.xcu",
         "src/benchmark/upstream/fleet/requirements-fleet.txt",

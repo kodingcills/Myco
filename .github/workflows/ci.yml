@@ -1123,7 +1123,8 @@ jobs:
     needs: plan
     if: ${{ !cancelled() && (needs.plan.result != 'success' || needs.plan.outputs.mode != 'docs') }}
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    # #1315: the R2 app probes add a fresh container per program (a failing probe waits out its bound).
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -1142,3 +1143,11 @@ jobs:
           MYCO_FLEET_SMOKE_IMAGE: myco-osworld-desktop:ci
           MYCO_FLEET_SMOKE_REQUIRED: "1"
         run: pnpm exec vitest run test/benchmark/osworld-fleet-image.test.ts
+      # #1315: every program the R2 primary set needs (the draft's related_apps, setup programs and
+      # setup-opened types) launches in this image: a fresh container per probe, started through
+      # OSWorld's own /setup routes, a window of that app with a live process within the bound.
+      - name: R2 primary-set apps launch in the image (must not skip)
+        env:
+          MYCO_FLEET_SMOKE_IMAGE: myco-osworld-desktop:ci
+          MYCO_FLEET_SMOKE_REQUIRED: "1"
+        run: pnpm exec vitest run test/benchmark/osworld-fleet-apps.test.ts
