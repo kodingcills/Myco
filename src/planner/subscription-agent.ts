@@ -114,7 +114,7 @@ export const SUBSCRIPTION_ROUTE_DIFFERENCES: readonly string[] = [
   "stop reasons on a decided reply: a reply that decodes to a decision and ends with any stop reason other than refusal or max_tokens (pause_turn, or one this route does not know) is the agent's decision, as on the API route, whose planner has no rule for them; only a reply with no decision halts planner-stop-reason-unknown",
   "model refusal: on stop_reason refusal the API route's planner throws, and plan run ends that step AGENT_FAILED (exit 8); this route halts planner-refusal (exit 11, no outcome), whatever the reply decodes to, because the repo's planner treats a refusal as a failed call, not an agent decision (CLAUDE.md section 6)",
   "unreadable end of a reply: a reply that decodes to no decision and whose output-token count cannot be read halts planner-output-unmeasured, and one whose stop reason is anything but end_turn or stop_sequence halts planner-stop-reason-unknown (exit 11), since a cut-off cannot be ruled out; the API route has no such case (its planner refuses a response without verified usage)",
-  "usage on a decided reply: a decided reply with no readable usage is the agent's here; the API route refuses it, because its spend cannot be verified. The output-token count is read on its own, so a count above the ceiling halts planner-output-truncated even when another usage field (input_tokens, a cache field) cannot be read; a decided reply with no readable output-token count is not flagged as cut off unless it carries stop_reason max_tokens",
+  "usage on a decided reply: a decided reply with no readable usage is the agent's here; the API route refuses it, because its spend cannot be verified. The output-token count is read on its own, from the last result event's usage, so a count above the ceiling halts planner-output-truncated even when another usage field (input_tokens, a cache field) cannot be read; any number above the ceiling counts, including a fraction, one past the safe integers (2^53, 1e21) and Infinity, on which the API route throws too; a decided reply whose output-token count is non-numeric, negative or NaN, or absent, is not flagged as cut off unless it carries stop_reason max_tokens",
   "input ceiling: the API route counts tokens first (count_tokens) and refuses a turn over 4000 input tokens before the call; this route makes no pre-count (Claude Code's own system prompt alone is larger) and records the prompt tokens the CLI reports, cache reads and writes included",
   "image handling: the same screenshot as the same base64 image block before the same text block, sent as one stream-json user message on stdin rather than as a Messages request body",
   "timeouts: 180 s per call (SIGTERM, then SIGKILL 10 s later), where the API route allows 60 s per HTTP request",
@@ -262,17 +262,23 @@ function stopReasons(events: readonly Record<string, unknown>[]): unknown[] {
 }
 
 /**
- * The output-token count of the last `result` event's usage, read on its own: a non-negative
- * safe integer under a plain-object `usage`, else undefined (fails closed: an absent, null,
- * array-wrapped, string or fractional count is no count). Read apart from the sibling fields, so
- * an unreadable `input_tokens` or cache field cannot hide a count above the ceiling.
+ * The output-token count of the last `result` event's `usage` (never an assistant event's or a
+ * nested `message.usage`), read on its own for the above-ceiling check: any non-negative number
+ * under a plain-object `usage`, else undefined. Any number above the ceiling counts, including a
+ * fraction (1025.5), one past the safe integers (2^53, 1e21) and Infinity (1e999), since the API
+ * route's planner throws on each of them. A non-numeric, negative or NaN count is no count, and a
+ * decided reply with no count is executed (a listed difference); the undecided path does not use
+ * this read. Read apart from the sibling fields, so an unreadable `input_tokens` or cache field
+ * cannot hide a count above the ceiling.
  */
-function reportedOutputTokens(events: readonly Record<string, unknown>[]): number | undefined {
+export function reportedOutputTokens(
+  events: readonly Record<string, unknown>[],
+): number | undefined {
   const results = events.filter((event) => event.type === "result");
   const usage = results[results.length - 1]?.usage;
   if (!isPlainObject(usage)) return undefined;
   const count = usage.output_tokens;
-  return typeof count === "number" && Number.isSafeInteger(count) && count >= 0 ? count : undefined;
+  return typeof count === "number" && count >= 0 ? count : undefined;
 }
 
 export interface SubscriptionModel {
@@ -415,8 +421,9 @@ export function openSubscriptionModel(opts: SubscriptionModelOptions): Subscript
           // and on output tokens above the ceiling; CLAUDE.md section 6): halt, before any
           // decision is returned. Exactly at the ceiling without max_tokens is not flagged. The
           // output count is read on its own here, so an unreadable sibling field (input_tokens,
-          // a cache field) cannot hide a count above the ceiling.
-          const output = completion ?? reportedOutputTokens(events);
+          // a cache field) cannot hide a count above the ceiling, and any number above the
+          // ceiling counts (a fraction, 2^53, 1e21, Infinity), as the API route throws on each.
+          const output = reportedOutputTokens(events);
           if (stops.includes("max_tokens") || (output !== undefined && output > OUTPUT_CEILING))
             return truncated();
           const decision = subscriptionReplyDecision(read.text);
