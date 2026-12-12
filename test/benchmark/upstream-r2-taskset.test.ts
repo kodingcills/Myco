@@ -2142,8 +2142,17 @@ describe("R2 task set pinned (draft open item 4)", () => {
     };
 
     const draft0 = freshDraft();
-    const tasks0 = tasksOf(draft0);
-    const excl0 = exclusionsOf(draft0);
+    // Read defensively: a malformed draft gives failing cells, not a suite that does not load.
+    const listOr = (f: () => unknown): Obj[] => {
+      try {
+        const xs = f();
+        return Array.isArray(xs) ? (xs as Obj[]) : [];
+      } catch {
+        return [];
+      }
+    };
+    const tasks0 = listOr(() => tasksOf(draft0));
+    const excl0 = listOr(() => exclusionsOf(draft0));
     const at = (label: string, i: number): [string, number] => [`${label} (#${i + 1})`, i];
     const firstWhere = (xs: Obj[], f: (x: Obj) => boolean) => xs.findIndex(f);
     const TASK_POSITIONS: [string, number][] = [
@@ -2165,7 +2174,9 @@ describe("R2 task set pinned (draft open item 4)", () => {
       at("last exclusion", excl0.length - 1),
     ];
     const reasonPositions = (r: string): [string, number][] => {
-      const with_ = excl0.flatMap((e, i) => (Object.hasOwn(e.reasons as Obj, r) ? [i] : []));
+      const with_ = excl0.flatMap((e, i) =>
+        isObj(e) && isObj(e.reasons) && Object.hasOwn(e.reasons, r) ? [i] : [],
+      );
       const picks: [string, number][] = [
         [`first ${r} exclusion`, with_[0] as number],
         [`a middle ${r} exclusion`, with_[Math.floor((with_.length - 1) / 2)] as number],
@@ -2469,14 +2480,30 @@ describe("R2 task set pinned (draft open item 4)", () => {
     for (const f of FIELDS)
       for (const [pos, i] of f.positions)
         for (const shape of SHAPES) {
-          const h = f.holder(freshDraft(), i);
-          const value = shaped(f.kind, shape, h[f.key], f.extra?.(h));
           const name = `${f.name} | ${shape} | ${pos}`;
+          let h: Obj;
+          let value: unknown;
+          let want: string[];
+          try {
+            h = f.holder(freshDraft(), i);
+            value = shaped(f.kind, shape, h[f.key], f.extra?.(h));
+            want = value === NA ? [] : f.want(h, value, i, shape);
+          } catch (err) {
+            // A draft this matrix cannot read at this position is a failing cell, never a
+            // suite that does not load (and never a skipped cell).
+            cells.push([
+              name,
+              () => {
+                throw new Error(`the draft has no readable value here: ${String(err)}`);
+              },
+              () => [],
+            ]);
+            continue;
+          }
           if (value === NA) {
             notApplicable.push(name);
             continue;
           }
-          const want = f.want(h, value, i, shape);
           cells.push([
             name,
             (d) => {
