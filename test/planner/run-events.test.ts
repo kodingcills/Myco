@@ -384,10 +384,25 @@ describe("#1311 A: the events file follows a running plan, in order, while it ru
 
   it("run-ended is written only after the trace file exists", async () => {
     const argv = args();
-    await follow(argv);
+    const trace = flagValue(argv, "--trace");
+    const traceAtEnd: boolean[] = [];
+    const code = await planRunMain(
+      argv,
+      { out: () => {}, err: () => {} },
+      {},
+      undefined,
+      undefined,
+      {
+        append: (fd, line) => {
+          if ((JSON.parse(line) as Event).kind === "run-ended") traceAtEnd.push(existsSync(trace));
+          writeFileSync(fd, line);
+        },
+      },
+    );
+    expect(code).toBe(PLAN_RUN_EXIT.ALL_VERIFIED);
+    expect(traceAtEnd).toEqual([true]);
     const events = readEvents(flagValue(argv, "--events"));
     expect(events.filter((e) => e.kind === "run-ended")).toHaveLength(1);
-    expect(existsSync(flagValue(argv, "--trace"))).toBe(true);
   });
 
   it("a refusal that writes a trace also ends the events file, with no step events", async () => {
