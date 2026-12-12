@@ -28,8 +28,17 @@ export type ProbeStart =
   | { route: "execute"; command: string; shell: true }
   /** OSWorld's `open` setup step (/setup/open_file: xdg-open, then waits for a window naming the file). */
   | { route: "open_file"; path: string }
-  /** A command-line program a setup step or postconfig runs: exit status 0 is its behaviour. */
-  | { route: "run"; command: string };
+  /**
+   * The command lines the setup steps and postconfigs run, each sent to /setup/execute in the
+   * task's own form (argv with shell false, or a string with shell true). Every step must answer
+   * HTTP 200 with returncode 0 (OSWorld's setup does not stop on a non-zero returncode, so this
+   * check does), and then `check` (a guest shell command) must print output matching `expect`:
+   * the files the steps should have made, with their content.
+   */
+  | { route: "run"; steps: RunStep[]; check: string; expect: string };
+
+/** One execute or command step, as a task config sends it; `task` names a config that uses this form. */
+export type RunStep = { command: string[] | string; shell: boolean; task: string };
 
 export type AppProbe = {
   id: string;
@@ -74,6 +83,266 @@ const PPTX_FIXTURE =
   `try: d.terminate()\n` +
   `except Exception: pass\n` +
   `" && sleep 2 && test -s ${DESKTOP}/myco_apps_impress.pptx`;
+
+// The shell probes' scratch directory (one fresh container per probe).
+const W = "/tmp/myco_sh";
+const TGZ = `${W}/pdfs/pdf.tar.gz`;
+/**
+ * The stand-in gnome-terminal-server (its pid in ${W}/pid) is running: its /proc state exists and
+ * is not Z (the container's init does not reap, so a killed process stays a zombie).
+ */
+const STAND_IN_ALIVE = `s=$(cut -d' ' -f3 /proc/$(cat ${W}/pid)/stat 2>/dev/null); [ -n "$s" ] && [ "$s" != Z ]`;
+/** Prints `<dir>:<a.pdf> <b.pdf>` per directory: the extracted files and their content. */
+const SHOW = (dirs: string) =>
+  `for o in ${dirs}; do printf '%s:' $o; cat ${W}/$o/a.pdf ${W}/$o/b.pdf | tr '\\n' ' '; echo; done`;
+
+/**
+ * Every execute and command step of the primary set's setup configs and postconfigs (at the
+ * OSWorld pin), sent in its task's own form; the check reads back what the step should have
+ * made. A missing or broken tool fails its step (non-zero returncode) or the check (wrong or
+ * missing files): never only `--version`. The gnome-terminal start step is the gnome-terminal
+ * probe; the launch steps are the app probes.
+ */
+const SHELL_PROBES: readonly AppProbe[] = [
+  {
+    id: "shell-tar-xz",
+    // 415ef462 unpacks a .tar.xz: tar execs `xz`.
+    covers: ["app:os"],
+    fixture:
+      `rm -rf ${W} && mkdir -p ${W}/src/sub ${W}/Projects && ` +
+      `printf 'xz-a\\n' > ${W}/src/a.txt && printf 'xz-b\\n' > ${W}/src/sub/b.txt`,
+    start: {
+      route: "run",
+      steps: [
+        {
+          command: ["tar", "-cJf", `${W}/.projects.tar.xz`, "-C", `${W}/src`, "."],
+          shell: false,
+          task: "round trip: makes the archive",
+        },
+        {
+          command: ["tar", "-xJvf", `${W}/.projects.tar.xz`, "-C", `${W}/Projects`],
+          shell: false,
+          task: "415ef462",
+        },
+      ],
+      check: `cat ${W}/Projects/a.txt ${W}/Projects/sub/b.txt`,
+      expect: "^xz-a\\nxz-b\\s*$",
+    },
+    deadlineS: 60,
+  },
+  {
+    id: "shell-tar-gz",
+    // The thunderbird tasks unpack a profile .tar.gz over ~ (--recursive-unlink); f7dfbef3 packs
+    // and unpacks .tar.gz. o1-o3 hold a directory where a file lands, as --recursive-unlink is for.
+    covers: ["app:os"],
+    fixture:
+      `rm -rf ${W} && mkdir -p ${W}/pdfs ${W}/o1/a.pdf/old ${W}/o2/a.pdf/old ${W}/o3/a.pdf/old ${W}/o4 && ` +
+      `printf 'gz-a\\n' > ${W}/pdfs/a.pdf && printf 'gz-b\\n' > ${W}/pdfs/b.pdf`,
+    start: {
+      route: "run",
+      steps: [
+        {
+          command: ["/bin/bash", "-c", `cd ${W}/pdfs && tar -zcf pdf.tar.gz *.pdf`],
+          shell: false,
+          task: "f7dfbef3 postconfig",
+        },
+        {
+          command: ["tar", "-xzv", "--recursive-unlink", "-f", TGZ, "-C", `${W}/o1/`],
+          shell: false,
+          task: "415ef462, f5c13cdd",
+        },
+        {
+          command: ["tar", "--recursive-unlink", "-xz", "-f", TGZ, "-C", `${W}/o2/`],
+          shell: false,
+          task: "c867c42d",
+        },
+        {
+          command: ["tar", "-xz", "--recursive-unlink", "-f", TGZ, "-C", `${W}/o3/`],
+          shell: false,
+          task: "d9b7c649",
+        },
+        {
+          command: ["/bin/bash", "-c", `tar -zxf ${TGZ} -C ${W}/o4/ && rm ${TGZ}`],
+          shell: false,
+          task: "f7dfbef3",
+        },
+      ],
+      check: `${SHOW("o1 o2 o3 o4")}; test -e ${TGZ} || echo removed`,
+      expect: "^o1:gz-a gz-b \\no2:gz-a gz-b \\no3:gz-a gz-b \\no4:gz-a gz-b \\nremoved\\s*$",
+    },
+    deadlineS: 60,
+  },
+  {
+    id: "shell-zip",
+    // zip -qr (5df7b33a postconfig) and the four unzip forms of 20236825, 5df7b33a, 869de13e, 98e8e339.
+    covers: ["app:os"],
+    fixture:
+      `rm -rf ${W} && mkdir -p ${W}/book ${W}/Desktop ${W}/z1 && ` +
+      `printf 'zip-a\\n' > ${W}/book/a.pdf && printf 'zip-b\\n' > ${W}/book/b.pdf`,
+    start: {
+      route: "run",
+      steps: [
+        {
+          command: ["/bin/bash", "-c", `cd ${W}/book && zip -qr book.zip *.pdf`],
+          shell: false,
+          task: "5df7b33a postconfig",
+        },
+        {
+          command: [
+            "/bin/bash",
+            "-c",
+            `for z in ${W}/bubbleSort.zip ${W}/b.zip ${W}/Desktop/assign1.zip ${W}/doc_proc.zip; ` +
+              `do cp ${W}/book/book.zip $z; done`,
+          ],
+          shell: false,
+          task: "round trip: one copy per unzip form",
+        },
+        {
+          command: [
+            "/bin/bash",
+            "-c",
+            `unzip ${W}/bubbleSort.zip -d ${W}/z1/ && rm -rf ${W}/bubbleSort.zip`,
+          ],
+          shell: false,
+          task: "20236825",
+        },
+        {
+          command: ["/bin/bash", "-c", `unzip -q ${W}/b.zip -d ${W}/z2 && rm ${W}/b.zip`],
+          shell: false,
+          task: "5df7b33a",
+        },
+        {
+          command: [
+            "/bin/bash",
+            "-c",
+            `cd ${W}/Desktop && unzip -q assign1.zip && rm -rf assign1.zip && rm -rf __MACOSX`,
+          ],
+          shell: false,
+          task: "869de13e",
+        },
+        {
+          command: `mkdir -p ${W}/z4/; unzip ${W}/doc_proc.zip -d ${W}/z4/`,
+          shell: true,
+          task: "98e8e339",
+        },
+      ],
+      check:
+        `${SHOW("z1 z2 Desktop z4")}; ` +
+        `test -e ${W}/bubbleSort.zip || test -e ${W}/b.zip || test -e ${W}/Desktop/assign1.zip || echo removed`,
+      expect:
+        "^z1:zip-a zip-b \\nz2:zip-a zip-b \\nDesktop:zip-a zip-b \\nz4:zip-a zip-b \\nremoved\\s*$",
+    },
+    deadlineS: 60,
+  },
+  {
+    id: "shell-os-steps",
+    // mkdir -p with spaces (1f18aa87, 3a93cae4; the other tasks' mkdir -p are the plain form),
+    // the terminal tasks' history reset and their `killall gnome-terminal-server` postconfig,
+    // and 415ef462's `diff` postconfig. A stand-in process named gnome-terminal-server is the
+    // one killall must end.
+    covers: ["app:os", "app:terminal"],
+    fixture:
+      `rm -rf ${W} && mkdir -p ${W}/bin && cp /bin/sleep ${W}/bin/gnome-terminal-server && ` +
+      `(${W}/bin/gnome-terminal-server 600 >/dev/null 2>&1 & echo $! > ${W}/pid) && ` +
+      `printf 'same\\n' > ${W}/d1.pdf && cp ${W}/d1.pdf ${W}/d2.pdf && ` +
+      `printf 'old\\n' > $HOME/.bash_history && sleep 1 && ${STAND_IN_ALIVE}`,
+    start: {
+      route: "run",
+      steps: [
+        {
+          command: ["mkdir", "-p", `${W}/students work/`, `${W}/Lec powerpoint/`, `${W}/FDI/`],
+          shell: false,
+          task: "1f18aa87, 3a93cae4",
+        },
+        {
+          command: ["/bin/bash", "-c", "history -c && echo > ~/.bash_history && sleep 3"],
+          shell: false,
+          task: "2b9493d7, ee9a3c83, f7dfbef3",
+        },
+        {
+          command: ["/bin/bash", "-c", "killall gnome-terminal-server"],
+          shell: false,
+          task: "2b9493d7, ee9a3c83, f7dfbef3 postconfig",
+        },
+        {
+          command: ["diff", `${W}/d1.pdf`, `${W}/d2.pdf`],
+          shell: false,
+          task: "415ef462 postconfig",
+        },
+      ],
+      check:
+        `sleep 1; ls -d "${W}/students work" "${W}/Lec powerpoint" ${W}/FDI | wc -l; ` +
+        `wc -c < $HOME/.bash_history; ` +
+        `if ${STAND_IN_ALIVE}; then echo alive; else echo killed; fi`,
+      expect: "^3\\n1\\nkilled\\s*$",
+    },
+    deadlineS: 60,
+  },
+  {
+    id: "shell-pyautogui",
+    // The postconfigs' `python -c "import pyautogui; ... hotkey('ctrl', 's')"` (most tasks) and
+    // 02ce9a50's setup step (OSWorld fills SCREEN_WIDTH_HALF and SCREEN_HEIGHT_HALF: 960, 540).
+    covers: ["app:os"],
+    start: {
+      route: "run",
+      steps: [
+        {
+          command: [
+            "python",
+            "-c",
+            "import pyautogui; import time; pyautogui.hotkey('ctrl', 's'); time.sleep(0.5);",
+          ],
+          shell: false,
+          task: "postconfigs of 1f18aa87, 227d2f97, 47f7c0ce and others",
+        },
+        {
+          command: [
+            "python",
+            "-c",
+            "import pyautogui; import time; pyautogui.hotkey('f11'); time.sleep(0.5); " +
+              "pyautogui.click(960, 540); time.sleep(0.5); pyautogui.scroll(-20)",
+          ],
+          shell: false,
+          task: "02ce9a50",
+        },
+      ],
+      // The click moved the pointer: the step drove the display.
+      check: `python -c "import pyautogui; print(tuple(pyautogui.position()))"`,
+      expect: "^\\(960, 540\\)\\s*$",
+    },
+    deadlineS: 60,
+  },
+  {
+    id: "shell-lo-convert",
+    // 7e287123 and b5062e3e postconfigs: libreoffice --convert-to csv with OSWorld's filter string.
+    covers: ["app:libreoffice_calc", "app:os"],
+    fixture:
+      `rm -rf ${W} && mkdir -p ${W}/out && printf 'a,b\\n1,2\\n' > ${W}/GRF.csv && ` +
+      `soffice --headless --convert-to xlsx --outdir ${W} ${W}/GRF.csv >/dev/null 2>&1 && ` +
+      `rm ${W}/GRF.csv && test -s ${W}/GRF.xlsx`,
+    start: {
+      route: "run",
+      steps: [
+        {
+          command: [
+            "libreoffice",
+            "--convert-to",
+            "csv:Text - txt - csv (StarCalc):44,34,UTF-8,,,,false,true,true,false,false,1",
+            "--outdir",
+            `${W}/out`,
+            `${W}/GRF.xlsx`,
+          ],
+          shell: false,
+          task: "7e287123, b5062e3e postconfig",
+        },
+      ],
+      // The filter's last token (sheet 1) names the output <file>-<sheet>.csv.
+      check: `cat ${W}/out/GRF-GRF.csv`,
+      expect: '^"?a"?,"?b"?\\r?\\n1,2\\s*$',
+    },
+    deadlineS: 120,
+  },
+];
 
 /**
  * One probe per program. The launch commands are the ones the primary set's task configs use
@@ -216,18 +485,7 @@ export const R2_APP_PROBES: readonly AppProbe[] = [
     process: "^nautilus$",
     deadlineS: 120,
   },
-  {
-    id: "shell-tools",
-    // The os and terminal tasks' setup steps and postconfigs: unzip, zip, tar, killall, diff.
-    covers: ["app:os"],
-    start: {
-      route: "run",
-      command:
-        "unzip -v >/dev/null && zip -v >/dev/null && tar --version >/dev/null && " +
-        "killall --version >/dev/null 2>&1 && diff --version >/dev/null && bash --version >/dev/null",
-    },
-    deadlineS: 60,
-  },
+  ...SHELL_PROBES,
   {
     id: "open-pdf",
     covers: ["app:pdf", "opens:.pdf"],
@@ -305,8 +563,9 @@ export function coverage(needs: readonly NeedKey[], probes: readonly AppProbe[])
   if (needs.length > 0 && chosen.length === 0) problems.push("NO_PROBES");
   for (const p of chosen) {
     const observes =
-      p.start.route === "run" ||
-      (p.window !== undefined && (p.window.cls !== undefined || p.window.title !== undefined));
+      p.start.route === "run"
+        ? p.start.steps.length > 0 && p.start.check !== "" && p.start.expect !== ""
+        : p.window !== undefined && (p.window.cls !== undefined || p.window.title !== undefined);
     if (!observes) problems.push(`NO_OBSERVATION:${p.id}`);
     if ((p.start.route === "launch" || p.start.route === "execute") && !p.process)
       problems.push(`NO_PROCESS_PATTERN:${p.id}`);
@@ -377,10 +636,14 @@ export function matchingWindow(
 export type DesktopIO = {
   /** POST /setup/launch; resolves to the HTTP status, or null when the request failed or timed out. */
   launch(command: string[] | string, shell: boolean, timeoutMs: number): Promise<number | null>;
-  /** POST /setup/execute or /execute; null when the request failed or timed out. */
+  /**
+   * POST /setup/execute with this command and shell flag (shell defaults to true: a guest shell
+   * command line); null when the request failed or timed out.
+   */
   execute(
-    command: string,
+    command: string[] | string,
     timeoutMs: number,
+    shell?: boolean,
   ): Promise<{ status: number; returncode: unknown; output: string; error: string } | null>;
   /** POST /setup/open_file; the HTTP status, or null when the request failed or timed out. */
   openFile(path: string, timeoutMs: number): Promise<number | null>;
@@ -391,7 +654,10 @@ export type DesktopIO = {
 export type ProbeResult = {
   id: string;
   ok: boolean;
-  /** OK, or why not: FIXTURE_FAILED, START_FAILED, START_TIMEOUT, NO_WINDOW, RUN_FAILED, NO_OBSERVATION. */
+  /**
+   * OK, or why not: FIXTURE_FAILED, START_FAILED, START_TIMEOUT, NO_WINDOW, RUN_FAILED,
+   * WRONG_OUTPUT, NO_OBSERVATION.
+   */
   code: string;
   seconds: number;
   window?: WindowRow;
@@ -423,11 +689,30 @@ export async function runProbe(probe: AppProbe, io: DesktopIO): Promise<ProbeRes
   }
   const start = probe.start;
   if (start.route === "run") {
-    const r = await io.execute(start.command, Math.max(1, left()));
-    if (r === null) return done("START_TIMEOUT");
-    return r.status === 200 && r.returncode === 0
+    if (start.steps.length === 0 || start.check === "" || start.expect === "")
+      return done("NO_OBSERVATION");
+    // Each step as its task sends it. HTTP 200 alone is not success: OSWorld's /setup/execute
+    // answers 200 with the command's returncode, and a non-zero one fails here.
+    for (const [i, step] of start.steps.entries()) {
+      const r = await io.execute(step.command, Math.max(1, left()), step.shell);
+      if (r === null) return done("START_TIMEOUT", { detail: `step ${i} (${step.task})` });
+      if (r.status !== 200 || r.returncode !== 0)
+        return done("RUN_FAILED", {
+          detail: `step ${i} (${step.task}): HTTP ${r.status} rc ${r.returncode} ${r.error}`.slice(
+            0,
+            300,
+          ),
+        });
+    }
+    const c = await io.execute(start.check, Math.max(1, left()), true);
+    if (c === null) return done("START_TIMEOUT", { detail: "check" });
+    if (c.status !== 200 || c.returncode !== 0)
+      return done("RUN_FAILED", {
+        detail: `check: HTTP ${c.status} rc ${c.returncode} ${c.error}`.slice(0, 300),
+      });
+    return new RegExp(start.expect).test(c.output)
       ? done("OK")
-      : done("RUN_FAILED", { detail: `${r.returncode} ${r.error}`.slice(0, 300) });
+      : done("WRONG_OUTPUT", { detail: c.output.slice(0, 300) });
   }
   if (!probe.window || (probe.window.cls === undefined && probe.window.title === undefined))
     return done("NO_OBSERVATION");

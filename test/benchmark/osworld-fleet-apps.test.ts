@@ -12,7 +12,9 @@
  *    of that app appears within the probe's bound, and its process is alive and named as the app;
  *  - LibreOffice Calc, Writer and Impress still launch, and xdg-open still opens .xlsx, .ods,
  *    .docx and .pptx in them (no regression from the R1 image);
- *  - the shell tools the setup steps and postconfigs run (unzip, zip, tar, killall, diff) work.
+ *  - every execute and command step of the primary set's setup configs and postconfigs, sent in
+ *    its task's own form (tar -cJ/-xJ, tar -z, zip -qr, unzip, mkdir -p, history, killall, diff,
+ *    python -c pyautogui, libreoffice --convert-to), returns 0 and makes the expected files.
  * The fail-closed cases (missing app, hung launch, empty need list) are in fleet-apps.test.ts.
  */
 import { spawnSync } from "node:child_process";
@@ -83,8 +85,8 @@ const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 const desktopIO = (base: string): DesktopIO => ({
   launch: async (command, shell, timeoutMs) =>
     (await call(`${base}/setup/launch`, "POST", { command, shell }, timeoutMs))?.status ?? null,
-  execute: async (command, timeoutMs) => {
-    const r = await call(`${base}/setup/execute`, "POST", { command, shell: true }, timeoutMs);
+  execute: async (command, timeoutMs, shell = true) => {
+    const r = await call(`${base}/setup/execute`, "POST", { command, shell }, timeoutMs);
     if (r === null) return null;
     try {
       const j = JSON.parse(r.body) as { returncode?: unknown; output?: unknown; error?: unknown };
@@ -116,7 +118,11 @@ describe.runIf(Boolean(IMAGE) || REQUIRED)(
   () => {
     for (const probe of COVERAGE.probes) {
       it(
-        `${probe.id} (${probe.covers.join(", ")}): window and live process within ${probe.deadlineS} s`,
+        `${probe.id} (${probe.covers.join(", ")}): ${
+          probe.start.route === "run"
+            ? "each step in its task's form returns 0 and makes the expected files"
+            : "window and live process"
+        } within ${probe.deadlineS} s`,
         async () => {
           expect(IMAGE, "MYCO_FLEET_SMOKE_IMAGE must name the image CI just built").not.toBe("");
           const name = `myco-fleet-apps-${probe.id}-${randomBytes(4).toString("hex")}`;

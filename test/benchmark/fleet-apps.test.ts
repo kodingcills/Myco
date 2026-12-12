@@ -44,7 +44,10 @@ type Fake = {
   fixture?: { returncode: number } | null;
   /** The poll output per call (last one repeats). */
   polls?: string[];
+  /** A run probe's steps and check: the reply to each non-poll execute, in order (overrides fixture/startExec). */
+  exec?: (command: string[] | string, shell: boolean | undefined) => ExecReply | null | "hang";
 };
+type ExecReply = { status: number; returncode: unknown; output: string; error: string };
 
 /** A desktop on a fake clock: a "hang" consumes the whole request timeout, then answers null. */
 const fakeDesktop = (f: Fake) => {
@@ -72,15 +75,24 @@ const fakeDesktop = (f: Fake) => {
       }
       return f.open === undefined ? 200 : f.open;
     },
-    execute: async (command) => {
-      if (command.startsWith("wmctrl -lpx")) {
+    execute: async (command, timeoutMs, shell) => {
+      if (typeof command === "string" && command.startsWith("wmctrl -lpx")) {
         const out = f.polls ?? [""];
         const o = out[Math.min(polls, out.length - 1)] ?? "";
         polls += 1;
         return { status: 200, returncode: 0, output: o, error: "" };
       }
+      if (f.exec) {
+        calls.push(`execute ${shell === false ? "argv" : "shell"} ${JSON.stringify(command)}`);
+        const r = f.exec(command, shell);
+        if (r === "hang") {
+          t += timeoutMs;
+          return null;
+        }
+        return r;
+      }
       const isFixture = calls.length === 0;
-      calls.push(`execute ${command.split("\n")[0]}`);
+      calls.push(`execute ${String(command).split("\n")[0]}`);
       const r = isFixture ? f.fixture : f.startExec;
       if (r === null) return null;
       return { status: 200, returncode: r?.returncode ?? 0, output: "", error: "" };
@@ -265,19 +277,146 @@ describe("runProbe: every failure is a code, within the bound", () => {
     );
   });
 
-  it("terminal: the execute step failing -> START_FAILED; a shell tool missing -> RUN_FAILED", async () => {
+  it("terminal: the execute step failing (HTTP 200, returncode 1) -> START_FAILED", async () => {
     // The terminal probe has no fixture, so its first execute is the start.
     const term = fakeDesktop({ fixture: { returncode: 1 } });
     expect((await runProbe(probe("gnome-terminal"), term.io)).code).toBe("START_FAILED");
-    const tools = fakeDesktop({ fixture: { returncode: 127 } });
-    expect((await runProbe(probe("shell-tools"), tools.io)).code).toBe("RUN_FAILED");
-    const ok = fakeDesktop({ fixture: { returncode: 0 } });
-    expect((await runProbe(probe("shell-tools"), ok.io)).code).toBe("OK");
   });
 
   it("a probe that observes nothing never passes", async () => {
     const blind: AppProbe = { ...probe("thunderbird"), window: undefined };
     const d = fakeDesktop({ polls: [poll(TB_WINDOW, TB_PS)] });
     expect((await runProbe(blind, d.io)).code).toBe("NO_OBSERVATION");
+  });
+});
+
+/** Replies as a desktop whose tools all work: every step 0, and the check prints `checkOutput`. */
+const runDesktop = (
+  checkOutput: string,
+  step: (cmd: string[] | string) => ExecReply | null | "hang" = () => ok(""),
+) =>
+  fakeDesktop({
+    exec: (cmd, shell) => {
+      if (shell === false) return step(cmd);
+      if (R2_APP_PROBES.some((x) => x.fixture === cmd)) return ok("");
+      if (R2_APP_PROBES.some((x) => x.start.route === "run" && x.start.check === cmd))
+        return ok(checkOutput);
+      return step(cmd);
+    },
+  });
+const ok = (output: string): ExecReply => ({ status: 200, returncode: 0, output, error: "" });
+const XZ_STEP = ["tar", "-xJvf", "/tmp/myco_sh/.projects.tar.xz", "-C", "/tmp/myco_sh/Projects"];
+/** What each shell probe's check prints on a desktop where every step did its work. */
+const GOOD: Record<string, string> = {
+  "shell-tar-xz": "xz-a\nxz-b\n",
+  "shell-tar-gz": "o1:gz-a gz-b \no2:gz-a gz-b \no3:gz-a gz-b \no4:gz-a gz-b \nremoved\n",
+  "shell-zip": "z1:zip-a zip-b \nz2:zip-a zip-b \nDesktop:zip-a zip-b \nz4:zip-a zip-b \nremoved\n",
+  "shell-os-steps": "3\n1\nkilled\n",
+  "shell-pyautogui": "(960, 540)\n",
+  "shell-lo-convert": "a,b\n1,2\n",
+};
+
+describe("run probes: the setup steps' own command forms, fail closed on any non-zero returncode (#1316 B1)", () => {
+  const shellProbes = R2_APP_PROBES.filter((p) => p.start.route === "run");
+
+  it("every shell probe is listed here, sends argv steps unshelled, and passes on its good output", async () => {
+    expect(shellProbes.map((p) => p.id).sort()).toEqual(Object.keys(GOOD).sort());
+    for (const p of shellProbes) {
+      const d = runDesktop(GOOD[p.id] ?? "");
+      expect((await runProbe(p, d.io)).code, p.id).toBe("OK");
+      if (p.start.route !== "run") continue;
+      for (const s of p.start.steps)
+        expect(typeof s.command === "string", `${p.id} ${s.task}`).toBe(s.shell);
+    }
+  });
+
+  it("415ef462's step is sent exactly as the task sends it: tar -xJvf, argv, shell false", async () => {
+    const d = runDesktop(GOOD["shell-tar-xz"] ?? "");
+    expect((await runProbe(probe("shell-tar-xz"), d.io)).code).toBe("OK");
+    expect(d.calls).toContain(`execute argv ${JSON.stringify(XZ_STEP)}`);
+  });
+
+  it("B1: HTTP 200 with returncode 2 (tar: xz: Cannot exec) -> RUN_FAILED, and the check never runs", async () => {
+    const d = runDesktop(GOOD["shell-tar-xz"] ?? "", (cmd) =>
+      JSON.stringify(cmd) === JSON.stringify(XZ_STEP)
+        ? {
+            status: 200,
+            returncode: 2,
+            output: "",
+            error: "tar (child): xz: Cannot exec: No such file or directory",
+          }
+        : ok(""),
+    );
+    const r = await runProbe(probe("shell-tar-xz"), d.io);
+    expect(r.code).toBe("RUN_FAILED");
+    expect(r.ok).toBe(false);
+    expect(r.detail).toContain("415ef462");
+    expect(r.detail).toContain("rc 2");
+    expect(d.calls.some((c) => c.includes("cat "))).toBe(false);
+  });
+
+  it("any step not answering 200 with returncode 0 fails: 1, 127, missing, null, a string, HTTP 500", async () => {
+    for (const bad of [
+      { status: 200, returncode: 1 },
+      { status: 200, returncode: 127 },
+      { status: 200, returncode: undefined },
+      { status: 200, returncode: null },
+      { status: 200, returncode: "0" },
+      { status: 500, returncode: undefined },
+    ]) {
+      for (const p of shellProbes) {
+        const d = runDesktop(GOOD[p.id] ?? "", () => ({ ...bad, output: "", error: "" }));
+        const r = await runProbe(p, d.io);
+        expect(r.code, `${p.id} ${JSON.stringify(bad)}`).toBe("RUN_FAILED");
+      }
+    }
+  });
+
+  it("the files are what is checked: right returncodes but wrong or missing content -> WRONG_OUTPUT", async () => {
+    for (const p of shellProbes) {
+      for (const out of ["", "xz-a\n", "o1: \no2: \no3: \no4: \n", "3\n1\nalive\n", "(0, 0)\n"]) {
+        const r = await runProbe(p, runDesktop(out).io);
+        expect(r.code, `${p.id} ${JSON.stringify(out)}`).toBe("WRONG_OUTPUT");
+      }
+    }
+  });
+
+  it("the check failing, a step hanging and an empty run probe fail closed", async () => {
+    const p = probe("shell-zip");
+    const checkFails = fakeDesktop({
+      exec: (cmd, shell) =>
+        p.start.route === "run" && cmd === p.start.check && shell !== false
+          ? {
+              status: 200,
+              returncode: 1,
+              output: GOOD["shell-zip"] ?? "",
+              error: "cat: No such file",
+            }
+          : ok(""),
+    });
+    expect((await runProbe(p, checkFails.io)).code).toBe("RUN_FAILED");
+    const hang = runDesktop(GOOD["shell-tar-xz"] ?? "", () => "hang");
+    const r = await runProbe(probe("shell-tar-xz"), hang.io);
+    expect(r.code).toBe("START_TIMEOUT");
+    expect(hang.elapsed()).toBeLessThanOrEqual(probe("shell-tar-xz").deadlineS * 1000);
+    if (p.start.route !== "run") throw new Error("run");
+    for (const empty of [
+      { ...p.start, steps: [] },
+      { ...p.start, check: "" },
+      { ...p.start, expect: "" },
+    ]) {
+      const e: AppProbe = { ...p, start: empty };
+      expect(coverage(["app:os"], [e]).problems).toContain(`NO_OBSERVATION:${p.id}`);
+      expect((await runProbe(e, runDesktop("anything").io)).code).toBe("NO_OBSERVATION");
+    }
+  });
+});
+
+describe("judge without a process pattern (round-1 note N1)", () => {
+  it("a window whose _NET_WM_PID is dead is refused even when the probe names no process", () => {
+    const p: AppProbe = { ...probe("open-json"), process: undefined };
+    const row = parseWmctrl("0x08 0 9 gedit.Gedit h myco_apps_data.json (~/Desktop) - gedit");
+    expect(matchingWindow(p, row, parsePs(" 9 gedit\n"))).not.toBeNull();
+    expect(matchingWindow(p, row, parsePs(" 1 sh\n"))).toBeNull();
   });
 });

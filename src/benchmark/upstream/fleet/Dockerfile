@@ -71,9 +71,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 #  - gnome-terminal (the terminal tasks' execute step), started over the bus at
 #    /run/user/1000/bus (run-user-bus.conf below);
 #  - evince (.pdf), eog (images), gedit (.json and text): what xdg-open opens them with;
-#  - unzip, zip, psmisc (killall): the setup steps' and postconfigs' shell tools.
+#  - unzip, zip, psmisc (killall), xz-utils (`xz`, which `tar -xJ` execs: 415ef462 unpacks a
+#    .tar.xz): the setup steps' and postconfigs' shell tools.
 RUN apt-get update && apt-get install -y --no-install-recommends \
-      thunderbird vlc gimp nautilus gvfs gnome-terminal evince eog gedit unzip zip psmisc \
+      thunderbird vlc gimp nautilus gvfs gnome-terminal evince eog gedit unzip zip psmisc xz-utils \
   && apt-get clean && rm -rf /var/lib/apt/lists/*
 # VS Code (the vs_code tasks' `code -g <dir>`): not in Ubuntu's archive, so Microsoft's .deb for
 # this build's architecture at one version, SHA-256-pinned like requirements-fleet.txt pins its

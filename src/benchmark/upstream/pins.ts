@@ -212,7 +212,7 @@ export const MYCO_FLEET = {
   image: "src/benchmark/upstream/fleet/Dockerfile",
   files: {
     "src/benchmark/upstream/fleet/Dockerfile":
-      "e55775f1b2f9afdc326e66b9fbd45de02e2fbdc42eaf61b659543151422db7a9",
+      "a62a362e9743624191f88d6bc928a80df160a8534621d0b2e4bd68b5aeb09036",
     // #1315: the R2 primary-set apps' image files.
     "src/benchmark/upstream/fleet/run-user-bus.conf":
       "9692d7283881a01be3d746105899d6a64be7fa37e5078f350caa23c221acd42c",
