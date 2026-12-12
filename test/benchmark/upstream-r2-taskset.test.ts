@@ -3585,6 +3585,12 @@ describe("R2 task set pinned (draft open item 4)", () => {
       expect(PLACEMENTS).toHaveLength(9);
       expect(CONFIG_PLACEMENTS).toHaveLength(3);
       expect(STEP_PLACEMENTS).toHaveLength(5);
+      // The placements put a marked step in nine distinct places, and entry positions are three.
+      const MARK: Obj = { type: "mark", parameters: {} };
+      expect(new Set(PLACEMENTS.map((p) => JSON.stringify(place(p, MARK, "mark")))).size).toBe(9);
+      expect(
+        new Set(APPS_AT.map((_w, k) => JSON.stringify(appsWith(k, "mark", ["a", "b"])))).size,
+      ).toBe(3);
       expect(new Set(cells.map((c) => c.name)).size).toBe(cells.length);
       // No cell names a program in a config launch step: the launch clause alone decides those.
       expect(
