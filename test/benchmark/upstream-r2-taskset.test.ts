@@ -664,6 +664,11 @@ describe("R2 task set pinned (draft open item 4)", () => {
         liveText("0c825995", "hosts"),
       ],
       [
+        "hosts: listed out of order",
+        live("22a4636f", "hosts x.com, www.deepl.com, news.google.com; chrome in related_apps"),
+        liveText("22a4636f", "hosts"),
+      ],
+      [
         "hosts: 'hosts' for one host",
         live("3e3fc409", "hosts www.imdb.com; chrome in related_apps"),
         liveText("3e3fc409", "hosts"),
@@ -1706,6 +1711,7 @@ describe("R2 task set pinned (draft open item 4)", () => {
           id: "a-two",
           config: [cmd("apt-get update && apt-get install -y a"), cmd("pip install b")],
         },
+        { ...app, id: "a-two-one-command", config: [cmd("pip install a && apt install b")] },
         // An install's arguments end where its shell command ends.
         { ...app, id: "a-semi", config: [cmd("pip install x; ls")] },
         { ...app, id: "a-pipe", config: [cmd("pip install x | tee log")] },
@@ -1730,6 +1736,7 @@ describe("R2 task set pinned (draft open item 4)", () => {
         "a-second-step": ["NEEDS_LIVE_SITE"],
         "a-semi": ["NEEDS_LIVE_SITE"],
         "a-two": ["NEEDS_LIVE_SITE"],
+        "a-two-one-command": ["NEEDS_LIVE_SITE"],
         "a-updatex": ["NEEDS_LIVE_SITE"],
         "a-word": [],
         "a-x-pip": [],
@@ -1747,6 +1754,8 @@ describe("R2 task set pinned (draft open item 4)", () => {
       ]);
       expect(rt("config runs apt-get install -y a", "a-two")).toEqual(["installs"]);
       expect(rt("config runs pip install b", "a-two")).toEqual(["installs"]);
+      expect(rt("config runs pip install a and apt install b", "a-two-one-command")).toEqual([]);
+      expect(rt("config runs pip install a", "a-two-one-command")).toEqual(["installs"]);
       for (const x of ["a-semi", "a-pipe", "a-newline", "a-or"])
         expect(rt("config runs pip install x", x), x).toEqual([]);
       expect(rt("config runs apt-get install y", "a-updatex")).toEqual([]);
