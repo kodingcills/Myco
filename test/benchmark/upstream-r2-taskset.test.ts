@@ -2016,17 +2016,91 @@ describe("R2 task set pinned (draft open item 4)", () => {
    * - fields: every field r2DraftDrift compares (FIELDS below, one row per field and its code),
    *   plus the test's own pins (roundOneCount, the statement, the derivation);
    * - value shapes: SHAPES (changed up, changed down, deleted, null, string, number, boolean,
-   *   array-wrapped, every entry array-wrapped, object);
+   *   array-wrapped, every entry array-wrapped, object; and, for a lenient comparison's axes,
+   *   leading space, case up, case down, normalised ('_' and space swapped), trailing slash, first
+   *   character dropped, last character dropped);
    * - positions: for the task fields the first, a middle and the last task, plus the first
    *   excluded and the first fallback task; for the exclusion fields the first, a middle and the
    *   last exclusion; for a reason text the first, a middle and the last exclusion that states that
    *   reason. Single-valued fields have one position.
    * Every cell is generated, and asserts its exact codes. Positions, values and ids come from the
    * draft; the shapes and the codes are written here. A shape is "n/a" only where it is the field's
-   * own type (a boolean as a boolean) or there is nothing to change (an empty list made shorter);
-   * those cells are listed and counted below too.
+   * own type or has no meaning for it (a boolean as a boolean, a number's letter case), or where it
+   * changes nothing (an empty list made shorter, an upper-case reason upper-cased); those cells are
+   * listed, kept apart, and counted as literal numbers below.
    */
   describe("generated matrix 1: every compared field × every value shape × every position", () => {
+    // Matrix 1's sizes, as literal numbers (checked by "the axes are complete" below).
+    // 84 positions × 17 shapes = 1428 = 1001 cells + 343 n/a by type + 84 n/a for no change.
+    const M1_POSITIONS = 84;
+    const M1_CELLS = 1001;
+    const M1_NA_BY_TYPE = 343;
+    const M1_NA_UNCHANGED = 84;
+    /** shape → [n/a by type, n/a for no change]. */
+    const M1_NA_BY_SHAPE: Record<string, [number, number]> = {
+      "changed up": [4, 0],
+      "changed down": [6, 3],
+      deleted: [0, 0],
+      null: [0, 0],
+      string: [17, 0],
+      number: [0, 0],
+      boolean: [10, 0],
+      "array-wrapped": [0, 0],
+      "entries array-wrapped": [69, 3],
+      object: [0, 0],
+      "leading space": [0, 3],
+      "case up": [19, 13],
+      "case down": [29, 38],
+      normalised: [46, 18],
+      "trailing slash": [61, 0],
+      "first char dropped": [41, 3],
+      "last char dropped": [41, 3],
+    };
+    /** field → its number of positions: tasks 5, exclusions 3, each reason's texts 3, else 1. */
+    const M1_FIELD_POSITIONS: Record<string, number> = {
+      "upstream.repo": 1,
+      "upstream.commit": 1,
+      "tasks[].taskId": 5,
+      "tasks[].taskFile": 5,
+      "tasks[].taskFileSha256": 5,
+      "tasks[].relatedApps": 5,
+      "tasks[].excluded": 5,
+      "tasks[].inPrimarySet": 5,
+      "tasks[].inFallbackSet": 5,
+      "exclusions[].taskId": 3,
+      "exclusions[].firstReason": 3,
+      "exclusions[].reasons": 3,
+      "exclusions[].reasons.SETUP_NEEDS_CREDENTIALS": 3,
+      "exclusions[].reasons.NEEDS_SOCAT": 3,
+      "exclusions[].reasons.NEEDS_PROXY": 3,
+      "exclusions[].reasons.NEEDS_LIVE_SITE": 3,
+      "candidateRule.count": 1,
+      "primaryRule.count": 1,
+      "primaryRule.countBeforeExclusion": 1,
+      "fallbackRule.count": 1,
+      "fallbackRule.countBeforeExclusion": 1,
+      "exclusionRule.counts.candidates": 1,
+      "exclusionRule.counts.excluded": 1,
+      "exclusionRule.counts.primaryAfterExclusion": 1,
+      "exclusionRule.counts.fallbackBeforeExclusion": 1,
+      "exclusionRule.counts.fallbackAfterExclusion": 1,
+      "exclusionRule.counts.byFirstReason.SETUP_NEEDS_CREDENTIALS": 1,
+      "exclusionRule.counts.byFirstReason.NEEDS_SOCAT": 1,
+      "exclusionRule.counts.byFirstReason.NEEDS_PROXY": 1,
+      "exclusionRule.counts.byFirstReason.NEEDS_LIVE_SITE": 1,
+      "exclusionRule.counts.byAnyReason.SETUP_NEEDS_CREDENTIALS": 1,
+      "exclusionRule.counts.byAnyReason.NEEDS_SOCAT": 1,
+      "exclusionRule.counts.byAnyReason.NEEDS_PROXY": 1,
+      "exclusionRule.counts.byAnyReason.NEEDS_LIVE_SITE": 1,
+      "exclusionRule.counts.byFirstReason": 1,
+      "exclusionRule.counts.byAnyReason": 1,
+      "exclusionRule.counts.statement": 1,
+      "fallbackRule.derivation": 1,
+      "fallbackRule.roundOneCount": 1,
+      "primaryRule.requires": 1,
+      provenance: 1,
+      disjointFromR1: 1,
+    };
     const SHAPES = [
       "changed up",
       "changed down",
@@ -2038,12 +2112,60 @@ describe("R2 task set pinned (draft open item 4)", () => {
       "array-wrapped",
       "entries array-wrapped",
       "object",
+      // A lenient comparison's own axes (round 3): trimming, case-folding, normalising, and
+      // prefix, suffix or substring matching. For a list they change its last entry (normalised:
+      // every entry); for an object, its last key; for a text or free text, the whole text.
+      "leading space",
+      "case up",
+      "case down",
+      "normalised",
+      "trailing slash",
+      "first char dropped",
+      "last char dropped",
     ] as const;
     type Shape = (typeof SHAPES)[number];
     /** string, boolean, number, list (of strings), object (of values), text (a reason text), free text. */
     type Kind = "string" | "boolean" | "number" | "list" | "object" | "text" | "free";
     const DELETE = Symbol("deleted");
+    /** n/a by type: the shape is the field's own type, or has no meaning for it (a number's case). */
     const NA = Symbol("n/a");
+    /** n/a, nothing to change: the shape leaves this value as it is (an empty list, a lower-case id). */
+    const SAME = Symbol("n/a: nothing to change");
+    /** A string change; SAME where it changes nothing. */
+    const STRING_CHANGES: Partial<Record<Shape, (s: string) => string>> = {
+      "leading space": (s) => ` ${s}`,
+      "case up": (s) => s.toUpperCase(),
+      "case down": (s) => s.toLowerCase(),
+      normalised: (s) =>
+        s.includes("_") ? s.replace(/_/g, " ") : s.includes(" ") ? s.replace(/ /g, "_") : s,
+      "trailing slash": (s) => `${s}/`,
+      "first char dropped": (s) => s.slice(1),
+      "last char dropped": (s) => s.slice(0, -1),
+    };
+    const ROUND3_SHAPES = Object.keys(STRING_CHANGES) as Shape[];
+    const changeString = (shape: Shape, s: string): string | typeof SAME => {
+      const out = (STRING_CHANGES[shape] as (s: string) => string)(s);
+      return out === s ? SAME : out;
+    };
+    /** The same change on the last entry of a list (normalised: on every entry). */
+    const changeList = (shape: Shape, xs: string[]): unknown => {
+      if (xs.length === 0) return SAME;
+      if (shape === "normalised") {
+        const any = xs.some((x) => x.includes("_"));
+        const out = xs.map((x) => (any ? x.replace(/_/g, " ") : x.replace(/ /g, "_")));
+        return JSON.stringify(out) === JSON.stringify(xs) ? SAME : out;
+      }
+      const last = changeString(shape, xs.at(-1) as string);
+      return last === SAME ? SAME : [...xs.slice(0, -1), last];
+    };
+    /** The same change on the last key of an object, its order and values kept. */
+    const changeKey = (shape: Shape, o: Obj): unknown => {
+      const keys = Object.keys(o);
+      if (keys.length === 0) return SAME;
+      const last = changeString(shape, keys.at(-1) as string);
+      if (last === SAME || keys.includes(last)) return SAME;
+      return Object.fromEntries(keys.map((k, j) => [j === keys.length - 1 ? last : k, o[k]]));
+    };
     const bump = (s: string, by: number) =>
       `${s.slice(0, -1)}${String.fromCharCode(s.charCodeAt(s.length - 1) + by)}`;
     /** How each reason's text is changed so that exactly one clause code results. */
@@ -2063,6 +2185,32 @@ describe("R2 task set pinned (draft open item 4)", () => {
       if (shape === "array-wrapped") return [v];
       if (shape === "object") return { value: v };
       if (shape === "boolean") return kind === "boolean" ? NA : true;
+      if (ROUND3_SHAPES.includes(shape)) {
+        const r3: Record<Kind, () => unknown> = {
+          string: () => changeString(shape, v as string),
+          list: () => (shape === "trailing slash" ? NA : changeList(shape, v as string[])),
+          object: () => (shape === "trailing slash" ? NA : changeKey(shape, v as Obj)),
+          // A number has no case, slash or characters to drop: only a leading space (a string).
+          number: () => (shape === "leading space" ? ` ${v as number}` : NA),
+          boolean: () =>
+            shape === "leading space"
+              ? ` ${String(v)}`
+              : shape === "case up"
+                ? String(v).toUpperCase()
+                : NA,
+          // A reason text: leading space and letter case (a character dropped or added is
+          // "changed up" and "changed down", which give exactly one clause code).
+          text: () =>
+            ["leading space", "case up", "case down"].includes(shape)
+              ? changeString(shape, v as string)
+              : NA,
+          free: () =>
+            ["normalised", "trailing slash"].includes(shape)
+              ? NA
+              : changeString(shape, v as string),
+        };
+        return r3[kind]();
+      }
       const table: Record<Kind, () => unknown> = {
         string: () => {
           const s = v as string;
@@ -2095,11 +2243,11 @@ describe("R2 task set pinned (draft open item 4)", () => {
         list: () => {
           const xs = v as string[];
           return {
-            "changed up": extra === undefined ? NA : [...xs, extra],
-            "changed down": xs.length === 0 ? NA : xs.slice(0, -1),
+            "changed up": extra === undefined ? SAME : [...xs, extra],
+            "changed down": xs.length === 0 ? SAME : xs.slice(0, -1),
             string: xs.join(", "),
             number: xs.length,
-            "entries array-wrapped": xs.length === 0 ? NA : xs.map((x) => [x]),
+            "entries array-wrapped": xs.length === 0 ? SAME : xs.map((x) => [x]),
           }[shape];
         },
         object: () => {
@@ -2108,14 +2256,16 @@ describe("R2 task set pinned (draft open item 4)", () => {
           return {
             "changed up":
               extra === undefined
-                ? NA
+                ? SAME
                 : { ...o, [(extra as [string, unknown])[0]]: (extra as [string, unknown])[1] },
             "changed down":
-              keys.length === 0 ? NA : Object.fromEntries(keys.slice(0, -1).map((k) => [k, o[k]])),
+              keys.length === 0
+                ? SAME
+                : Object.fromEntries(keys.slice(0, -1).map((k) => [k, o[k]])),
             string: JSON.stringify(o),
             number: keys.length,
             "entries array-wrapped":
-              keys.length === 0 ? NA : Object.fromEntries(keys.map((k) => [k, [o[k]]])),
+              keys.length === 0 ? SAME : Object.fromEntries(keys.map((k) => [k, [o[k]]])),
           }[shape];
         },
         text: () => {
@@ -2197,6 +2347,42 @@ describe("R2 task set pinned (draft open item 4)", () => {
         ? [`NOTE_DIFFERS ${e.taskId}`]
         : [];
     const isString = (v: unknown) => typeof v === "string";
+    /**
+     * A NEEDS_LIVE_SITE text's clauses, with its one parenthesised note at the end set aside (the
+     * reason-text grammar item 4's basis states: clauses joined by "; ", then at most one note).
+     */
+    const liveClauses = (t: string) => (/^(.*?)(?: \([^()]*\))?$/.exec(t)?.[1] ?? t).split("; ");
+    /**
+     * The clause codes a NEEDS_LIVE_SITE text gives after a leading space or a change of letter
+     * case. A clause the change touches is lost: what it stated (its hosts and where they are, its
+     * installs, chrome) is then missing. A leading space or upper case also makes the clause
+     * unreadable; lower case leaves its lower-case words readable, so only its values differ.
+     */
+    const liveTextCodes = (before: string, after: string, shape: Shape): string[] => {
+      const [a, b] = [liveClauses(before), liveClauses(after)];
+      if (a.length !== b.length) throw new Error(`clauses changed in number: ${after}`);
+      const codes = new Set<string>();
+      const readable = shape === "case down";
+      const installs = (c: string) =>
+        c
+          .slice("config runs ".length)
+          .split(" and ")
+          .some((part) => /^(apt-get|apt|pip) install /.test(part));
+      for (const [j, c] of a.entries()) {
+        if (b[j] === c) continue;
+        if (!readable) codes.add("unreadable clause");
+        if (/^hosts? /.test(c)) {
+          codes.add("hosts");
+          if (!readable && c.endsWith(" in the instruction")) codes.add("host location");
+        } else if (c.startsWith("config runs ")) {
+          // An unreadable clause states no update, and a missing update is no difference.
+          if (installs(c)) codes.add("installs");
+          else if (readable) codes.add("updates");
+        } else if (c === "chrome in related_apps") codes.add("chrome");
+        else throw new Error(`not a clause of the grammar: ${c}`);
+      }
+      return [...codes];
+    };
 
     interface Field {
       name: string;
@@ -2310,7 +2496,15 @@ describe("R2 task set pinned (draft open item 4)", () => {
         holder: (d, i) => exclusionsOf(d)[i] as Obj,
         want: (h, v) =>
           isString(v)
-            ? [`EXCLUSION_NOT_A_CANDIDATE ${v}`, `EXCLUSION_NOT_RECORDED ${h.taskId}`]
+            ? [
+                `EXCLUSION_NOT_A_CANDIDATE ${v}`,
+                `EXCLUSION_NOT_RECORDED ${h.taskId}`,
+                // The test pins each note to its task's id: under another id it is a new note.
+                ...(NOTES[(h.taskId as string).slice(0, 8)] !== undefined &&
+                v.slice(0, 8) !== (h.taskId as string).slice(0, 8)
+                  ? [`NOTE_DIFFERS ${v}`]
+                  : []),
+              ]
             : ["MALFORMED_EXCLUSION", `EXCLUSION_NOT_RECORDED ${h.taskId}`],
       },
       {
@@ -2352,11 +2546,18 @@ describe("R2 task set pinned (draft open item 4)", () => {
           positions: reasonPositions(r),
           holder: (d, i) => (exclusionsOf(d)[i] as Obj).reasons as Obj,
           extra: () => r,
-          want: (h, v, i) => {
+          want: (h, v, i, shape) => {
             const e = excl0[i] as Obj;
             const after = { ...h };
             if (v === DELETE) delete after[r];
             else after[r] = v;
+            if (r === "NEEDS_LIVE_SITE" && ROUND3_SHAPES.includes(shape))
+              return [
+                ...liveTextCodes(h[r] as string, v as string, shape).map(
+                  (c) => `REASON_TEXT_DIFFERS ${e.taskId} ${r}: ${c}`,
+                ),
+                ...noteLost(e, after),
+              ];
             return [
               v === DELETE
                 ? `REASONS_DIFFER ${e.taskId}`
@@ -2391,6 +2592,20 @@ describe("R2 task set pinned (draft open item 4)", () => {
         {
           "changed up": ["STATEMENT_TAIL_DIFFERS"],
           "changed down": [stmt("primary sentence unreadable")],
+          // It must open with "Primary: " and end with the pinned tail, by exact text.
+          "leading space": [stmt("primary sentence unreadable")],
+          "first char dropped": [stmt("primary sentence unreadable")],
+          "last char dropped": ["STATEMENT_TAIL_DIFFERS"],
+          "case up": [
+            stmt("primary sentence unreadable"),
+            stmt("fallback sentence unreadable"),
+            "STATEMENT_TAIL_DIFFERS",
+          ],
+          "case down": [
+            stmt("primary sentence unreadable"),
+            stmt("fallback sentence unreadable"),
+            "STATEMENT_TAIL_DIFFERS",
+          ],
         },
       ),
       single(
@@ -2399,7 +2614,22 @@ describe("R2 task set pinned (draft open item 4)", () => {
         (d) => sel(d).fallbackRule as Obj,
         "derivation",
         ["FALLBACK_DERIVATION_UNREADABLE fallbackRule.derivation", "DERIVATION_TEXT_DIFFERS"],
-        { "changed up": ["DERIVATION_TEXT_DIFFERS"], "changed down": ["DERIVATION_TEXT_DIFFERS"] },
+        {
+          "changed up": ["DERIVATION_TEXT_DIFFERS"],
+          "changed down": ["DERIVATION_TEXT_DIFFERS"],
+          // The pinned head and tail are exact text; "Remaining:" is read as written.
+          "leading space": ["DERIVATION_TEXT_DIFFERS"],
+          "first char dropped": ["DERIVATION_TEXT_DIFFERS"],
+          "last char dropped": ["DERIVATION_TEXT_DIFFERS"],
+          "case up": [
+            "FALLBACK_DERIVATION_UNREADABLE fallbackRule.derivation",
+            "DERIVATION_TEXT_DIFFERS",
+          ],
+          "case down": [
+            "FALLBACK_DERIVATION_UNREADABLE fallbackRule.derivation",
+            "DERIVATION_TEXT_DIFFERS",
+          ],
+        },
       ),
       single(
         "fallbackRule.roundOneCount",
@@ -2414,19 +2644,37 @@ describe("R2 task set pinned (draft open item 4)", () => {
         (d) => sel(d).primaryRule as Obj,
         "requires",
         ["RESTATED_COUNT_UNREADABLE primaryRule.requires"],
-        { "changed up": [], "changed down": [] },
+        // Its words "these 35 tasks'" are read as written; the rest is out of item 4's scope.
+        {
+          "changed up": [],
+          "changed down": [],
+          "leading space": [],
+          "first char dropped": [],
+          "last char dropped": [],
+          "case down": [],
+        },
       ),
+      // "The 56 candidate ids " opens the text, as written: its first letter is read.
       single("provenance", "free", sel, "provenance", ["RESTATED_COUNT_UNREADABLE provenance"], {
         "changed up": [],
         "changed down": [],
+        "leading space": [],
+        "last char dropped": [],
       }),
+      // "0 of the 56 candidate ids " opens the text: dropping its "0" leaves no count to read.
       single(
         "disjointFromR1",
         "free",
         sel,
         "disjointFromR1",
         ["RESTATED_COUNT_UNREADABLE disjointFromR1"],
-        { "changed up": [], "changed down": [] },
+        {
+          "changed up": [],
+          "changed down": [],
+          "leading space": [],
+          "last char dropped": [],
+          "case down": [],
+        },
       ),
     ];
     /**
@@ -2477,6 +2725,8 @@ describe("R2 task set pinned (draft open item 4)", () => {
 
     const cells: Case[] = [];
     const notApplicable: string[] = [];
+    /** n/a because the shape leaves this value as it is (counted apart from n/a by type). */
+    const unchanged: string[] = [];
     for (const f of FIELDS)
       for (const [pos, i] of f.positions)
         for (const shape of SHAPES) {
@@ -2487,7 +2737,7 @@ describe("R2 task set pinned (draft open item 4)", () => {
           try {
             h = f.holder(freshDraft(), i);
             value = shaped(f.kind, shape, h[f.key], f.extra?.(h));
-            want = value === NA ? [] : f.want(h, value, i, shape);
+            want = value === NA || value === SAME ? [] : f.want(h, value, i, shape);
           } catch (err) {
             // A draft this matrix cannot read at this position is a failing cell, never a
             // suite that does not load (and never a skipped cell).
@@ -2502,6 +2752,10 @@ describe("R2 task set pinned (draft open item 4)", () => {
           }
           if (value === NA) {
             notApplicable.push(name);
+            continue;
+          }
+          if (value === SAME) {
+            unchanged.push(name);
             continue;
           }
           cells.push([
@@ -2521,26 +2775,91 @@ describe("R2 task set pinned (draft open item 4)", () => {
       expect([...drift(d)].sort()).toEqual([...want()].sort());
     });
 
-    it("the axes are complete: every field has every shape at every position, n/a only by type", () => {
+    it("the axes are complete: literal sizes, distinct positions, n/a only by type or no change", () => {
       const fieldCount = FIELDS.length;
       const positionCells = FIELDS.reduce((n, f) => n + f.positions.length, 0);
-      expect(cells.length + notApplicable.length).toBe(positionCells * SHAPES.length);
-      // n/a only where the shape is the field's own type, a list or object has nothing to drop or
-      // add, or a text or free-text field's change is held by its own cases (countCases, the
-      // derivation and statement cases above).
+      // Literal sizes (cells + n/a = positions × shapes holds whatever is dropped, so it is not
+      // the check; these numbers are). Moving one shape of one field to n/a, or collapsing two
+      // positions, changes one of them.
+      expect(SHAPES).toHaveLength(17);
+      expect(fieldCount).toBe(42);
+      expect(positionCells).toBe(M1_POSITIONS);
+      expect(cells).toHaveLength(M1_CELLS);
+      expect(notApplicable).toHaveLength(M1_NA_BY_TYPE);
+      expect(unchanged).toHaveLength(M1_NA_UNCHANGED);
+      expect(cells.length + notApplicable.length + unchanged.length).toBe(
+        positionCells * SHAPES.length,
+      );
+      const naByShape = Object.fromEntries(
+        SHAPES.map((s) => [
+          s,
+          [notApplicable, unchanged].map((xs) => xs.filter((x) => x.split(" | ")[1] === s).length),
+        ]),
+      );
+      expect(naByShape).toEqual(M1_NA_BY_SHAPE);
+      // Positions, field by field, as literal numbers, and distinct within a field.
+      expect(Object.fromEntries(FIELDS.map((f) => [f.name, f.positions.length]))).toEqual(
+        M1_FIELD_POSITIONS,
+      );
+      for (const f of FIELDS) {
+        expect(new Set(f.positions.map(([, i]) => i)).size, f.name).toBe(f.positions.length);
+        expect(new Set(f.positions.map(([l]) => l)).size, f.name).toBe(f.positions.length);
+      }
+      // n/a by type only where the shape is the field's own type or has no meaning for it.
+      const byType: Record<Kind, Shape[]> = {
+        string: ["entries array-wrapped"],
+        boolean: [
+          "changed up",
+          "changed down",
+          "boolean",
+          "entries array-wrapped",
+          "case down",
+          "normalised",
+          "trailing slash",
+          "first char dropped",
+          "last char dropped",
+        ],
+        number: [
+          "entries array-wrapped",
+          "case up",
+          "case down",
+          "normalised",
+          "trailing slash",
+          "first char dropped",
+          "last char dropped",
+        ],
+        list: ["trailing slash"],
+        object: ["trailing slash"],
+        text: [
+          "string",
+          "entries array-wrapped",
+          "normalised",
+          "trailing slash",
+          "first char dropped",
+          "last char dropped",
+        ],
+        free: ["string", "entries array-wrapped", "normalised", "trailing slash"],
+      };
       for (const name of notApplicable) {
         const [field, shape] = name.split(" | ") as [string, Shape];
         const f = FIELDS.find((x) => x.name === field) as Field;
-        const byType: Record<Kind, Shape[]> = {
-          string: ["entries array-wrapped"],
-          boolean: ["changed up", "changed down", "boolean", "entries array-wrapped"],
-          number: ["entries array-wrapped"],
-          list: ["changed up", "changed down", "entries array-wrapped"],
-          object: ["changed up", "changed down", "entries array-wrapped"],
-          text: ["string", "entries array-wrapped"],
-          free: ["string", "entries array-wrapped"],
-        };
         expect(byType[f.kind], name).toContain(shape);
+      }
+      // n/a for no change only where the shape can leave a value as it is: a letter case it
+      // already has, nothing to normalise, nothing in a list or object to drop, add or change.
+      const canBeUnchanged: Record<Kind, Shape[]> = {
+        string: ["case up", "case down", "normalised"],
+        boolean: [],
+        number: [],
+        list: ["changed up", "changed down", "entries array-wrapped", ...ROUND3_SHAPES],
+        object: ["changed up", "changed down", "entries array-wrapped", ...ROUND3_SHAPES],
+        text: ["case up", "case down"],
+        free: ["case up", "case down"],
+      };
+      for (const name of unchanged) {
+        const [field, shape] = name.split(" | ") as [string, Shape];
+        const f = FIELDS.find((x) => x.name === field) as Field;
+        expect(canBeUnchanged[f.kind], name).toContain(shape);
       }
       // A boolean has exactly one of "changed up" / "changed down": the value it does not hold.
       for (const f of FIELDS.filter((x) => x.kind === "boolean"))
@@ -2551,7 +2870,6 @@ describe("R2 task set pinned (draft open item 4)", () => {
             ),
             `${f.name} ${pos}`,
           ).toHaveLength(1);
-      expect(fieldCount).toBe(2 + 7 + 3 + 4 + COUNT_FIELDS.length + 2 + 6);
     });
   });
 
@@ -2565,7 +2883,10 @@ describe("R2 task set pinned (draft open item 4)", () => {
    * - clauses: candidateRule (listed, normalised, pattern), the four exclusion reasons and their
    *   reason-text clauses (credential steps, socat location, proxy, hosts and host location,
    *   installs, updates, chrome), precedence (every non-empty set of reasons), and fallbackRule
-   *   (related_apps, no launch step, no command naming a program, every config open step's type).
+   *   (related_apps, no launch step, no command naming a program, every config open step's type);
+   * - what a clause does not read or name: steps of an unlisted type (including types that only
+   *   contain, start with or end with a listed word), a URL under every other task key, hosts and
+   *   names that only contain, start with or end with the stated one.
    * Whether a clause applies at a placement is written here from the draft's wording ("The config
    * has…", "A config or postconfig command…", "in its config, evaluator or instruction", "a config
    * command that installs…", "whose config launches no program…", "every config open step…").
@@ -2652,9 +2973,12 @@ describe("R2 task set pinned (draft open item 4)", () => {
       task: Obj;
       check: Check;
       listing?: "unlisted" | "other domain";
+      /** The block of cells it is in, for the literal sizes below. */
+      block: string;
     }[] = [];
+    let block = "";
     const add = (name: string, task: Obj, check: Check, listing?: "unlisted" | "other domain") =>
-      cells.push({ name, task, check, listing });
+      cells.push({ name, task, check, listing, block });
     const cand = (set: R2TaskSet, id: string) => {
       const c = set.candidates.find((x) => x.taskId === id);
       if (c === undefined) throw new Error(`no candidate ${id}`);
@@ -2768,6 +3092,7 @@ describe("R2 task set pinned (draft open item 4)", () => {
         () => "config runs pip install x",
       ],
     ];
+    block = "reason clauses × placements";
     for (const [r, clause, step, words, applies, stated] of REASON_CLAUSES)
       for (const p of PLACEMENTS)
         add(
@@ -2784,6 +3109,7 @@ describe("R2 task set pinned (draft open item 4)", () => {
         );
 
     // updates ("a stated update must be one the config runs"; an update alone is no trigger).
+    block = "updates × placements";
     for (const [u, words] of [
       ["apt-get update", "sudo apt-get update"],
       ["apt update", "apt update"],
@@ -2796,6 +3122,7 @@ describe("R2 task set pinned (draft open item 4)", () => {
         );
 
     // Within one command: alone, first of two, second of two; in every config step.
+    block = "within one command";
     const WITHIN = [
       "alone",
       "first of two in one command",
@@ -2882,20 +3209,28 @@ describe("R2 task set pinned (draft open item 4)", () => {
         (p) => (set, id) => expect(set.fallback.includes(id)).toBe(!inConfig(p)),
       ]),
     ];
+    // A config launch step is out of the fallback by the launch clause alone, so "a command
+    // naming X" in one holds nothing of its own: those 48 cells are left out. The launch clause
+    // has its own cells below (a launch step naming no listed program, string and list).
+    block = "step type × command form";
+    const launchAlone = (what: string, type: string, p: Placement) =>
+      what.startsWith("fallbackRule, a command naming") && type === "launch" && inConfig(p);
     for (const [what, words, check] of COMMANDS)
       for (const type of STEP_TYPES)
         for (const form of FORMS)
           for (const p of STEP_PLACEMENTS)
-            add(
-              `${what}: a ${type} step, ${form} | ${p}`,
-              {
-                related_apps: ["calc"],
-                ...place(p, cmd(form === "a string" ? words : words.split(" "), type), words),
-              },
-              check(p),
-            );
+            if (!launchAlone(what, type, p))
+              add(
+                `${what}: a ${type} step, ${form} | ${p}`,
+                {
+                  related_apps: ["calc"],
+                  ...place(p, cmd(form === "a string" ? words : words.split(" "), type), words),
+                },
+                check(p),
+              );
 
     // NEEDS_PROXY: proxy is exactly true. Value shapes.
+    block = "proxy shapes";
     for (const [shape, v] of [
       ["true", true],
       ["the string true", "true"],
@@ -2915,6 +3250,7 @@ describe("R2 task set pinned (draft open item 4)", () => {
       );
 
     // Precedence: every non-empty set of reasons gives them in the draft's order.
+    block = "precedence";
     const TRIGGER: Record<string, Obj> = {
       SETUP_NEEDS_CREDENTIALS: { config: [{ type: "login", parameters: {} }] },
       NEEDS_SOCAT: { config: [cmd("socat a b")] },
@@ -2954,6 +3290,7 @@ describe("R2 task set pinned (draft open item 4)", () => {
       ["libre_office", false],
       ["office", false],
     ];
+    block = "candidateRule entries × entry position";
     for (const [entry, yes] of CANDIDATE_ENTRIES)
       for (const [k, where] of APPS_AT.entries())
         add(
@@ -2982,7 +3319,14 @@ describe("R2 task set pinned (draft open item 4)", () => {
       ["terminal", false],
       ["libreoffice calc extra", false],
       ["mylibreoffice", false],
+      // The whole entry is one of the names: a name that only starts or ends one is not.
+      ["calcx", false],
+      ["xcalc", false],
+      ["libreoffice_calcx", false],
+      ["impress2", false],
+      ["libreoffice_writer_x", false],
     ];
+    block = "fallbackRule entries × entry position";
     for (const [entry, yes] of FALLBACK_ENTRIES)
       for (const [k, where] of APPS_AT.entries())
         add(
@@ -2996,7 +3340,12 @@ describe("R2 task set pinned (draft open item 4)", () => {
       ["chrome ", false],
       ["google_chrome", false],
       ["chromium", false],
+      // Only the word chrome: one that starts or ends with it, or contains it, is not.
+      ["xchrome", false],
+      ["chromex", false],
+      ["chrome_beta", false],
     ];
+    block = "chrome entries × entry position";
     for (const [entry, yes] of CHROME_ENTRIES)
       for (const [k, where] of APPS_AT.entries())
         add(
@@ -3009,6 +3358,7 @@ describe("R2 task set pinned (draft open item 4)", () => {
         );
 
     // candidateRule: listed under multi_apps, and only there.
+    block = "candidateRule listing";
     add(
       "candidateRule: listed under multi_apps | candidate",
       { related_apps: ["calc"] },
@@ -3036,6 +3386,33 @@ describe("R2 task set pinned (draft open item 4)", () => {
         inConfig,
       ],
       ["a launch step with no command", { type: "launch", parameters: {} }, "launch", inConfig],
+      // "no launch step": any launch step, whatever its command names (round 3: a string
+      // command naming no listed program).
+      [
+        "a launch step, a string command naming no listed program",
+        cmd("libreoffice --calc /home/user/f.xlsx", "launch"),
+        "libreoffice --calc /home/user/f.xlsx",
+        inConfig,
+      ],
+      // "every config open step opens a file with one of" the listed types: a type that only
+      // starts with, ends with or contains a listed one is not one of them.
+      ...[".xlsxm", ".odtx", ".myxlsx", ".xodp", ".docxx", ".ods2", ".pptx2"].map(
+        (ext): [string, Obj, string, (p: Placement) => boolean] => [
+          `an open of a type that only contains a listed one (${ext})`,
+          open(`/home/user/a${ext}`),
+          `open /home/user/a${ext}`,
+          inConfig,
+        ],
+      ),
+      // "a command naming" a program: a word that only starts or ends with its name is not it.
+      ...["gimpx", "mygimp", "vlcx", "xnautilus", "codes", "socatx"].map(
+        (word): [string, Obj, string, (p: Placement) => boolean] => [
+          `a command naming ${word} (not a listed program)`,
+          cmd(`${word} /home/user`),
+          `${word} /home/user`,
+          () => false,
+        ],
+      ),
       [
         "GIMP in upper case (a command name is case-sensitive: not gimp)",
         cmd("GIMP /home/user"),
@@ -3074,12 +3451,95 @@ describe("R2 task set pinned (draft open item 4)", () => {
         () => false,
       ],
     ];
+    block = "fallbackRule clauses × placements";
     for (const [clause, step, words, out] of FALLBACK_CLAUSES)
       for (const p of PLACEMENTS)
         add(
           `fallbackRule: ${clause} | ${p} | ${out(p) ? "out" : "in"}`,
           { related_apps: ["calc"], ...place(p, step, words) },
           (set, id) => expect(set.fallback.includes(id)).toBe(!out(p)),
+        );
+
+    // Steps of a type no clause names, in every placement: in the fallback, and no reason. The
+    // rules name the googledrive, login, launch and open steps and the command a step runs; a
+    // type that only contains, starts with or ends with one of those words is not it.
+    const UNLISTED_TYPES = [
+      "sleep",
+      "frobnicate",
+      "login_check",
+      "pre_login",
+      "xloginx",
+      "googledrive_upload",
+      "my_googledrive",
+      "launcher",
+      "relaunch",
+      "launch_app",
+      "open_file",
+      "reopen",
+    ];
+    block = "unlisted step types × placements";
+    for (const type of UNLISTED_TYPES)
+      for (const p of PLACEMENTS)
+        add(
+          `unlisted step type: ${type} | ${p} | in, no reason`,
+          { related_apps: ["calc"], ...place(p, { type, parameters: {} }, type) },
+          both(excludedIs([]), (set, id) => expect(set.fallback.includes(id)).toBe(true)),
+        );
+
+    // NEEDS_LIVE_SITE reads a URL "in its config, evaluator or instruction" only: a URL under any
+    // other task key is no live site, as a string and inside an object.
+    const UNREAD_KEYS = [
+      "source",
+      "snapshot",
+      "related_apps",
+      "proxy",
+      "possibility_of_env_change",
+      "trajectory",
+      "notes",
+    ];
+    block = "URL under an unread key";
+    for (const key of UNREAD_KEYS)
+      for (const [form, url] of [
+        ["a string", "https://example.org/a.xlsx"],
+        ["in an object", { url: "https://example.org/a.xlsx" }],
+      ] as const)
+        add(
+          `NEEDS_LIVE_SITE: a URL under ${key}, ${form} | not read`,
+          {
+            config: [F],
+            ...(key === "related_apps"
+              ? { related_apps: ["calc", url] }
+              : { related_apps: ["calc"], [key]: url }),
+          },
+          both(excludedIs([]), textIs(LIVE, "host example.org", ["hosts"])),
+        );
+
+    // NEEDS_LIVE_SITE allows huggingface.co only: a host that contains it, starts with it or ends
+    // with it is another host.
+    const HOSTS: [string, boolean][] = [
+      ["huggingface.co", false],
+      ["nothuggingface.co", true],
+      ["huggingface.co.example.org", true],
+      ["huggingface.com", true],
+      ["xhuggingface.co", true],
+    ];
+    block = "hosts × placements";
+    for (const [host, live] of HOSTS)
+      for (const p of PLACEMENTS)
+        add(
+          `NEEDS_LIVE_SITE host: ${host} | ${p} | ${live ? "applies" : "does not apply"}`,
+          {
+            related_apps: ["calc"],
+            ...place(p, download(`https://${host}/a.xlsx`), `Read https://${host}/a.xlsx first.`),
+          },
+          both(
+            excludedIs(live ? [LIVE] : []),
+            textIs(
+              LIVE,
+              `host ${host}${p === "instruction" ? " in the instruction" : ""}`,
+              live ? [] : ["hosts", ...(p === "instruction" ? ["host location"] : [])],
+            ),
+          ),
         );
 
     const ids = cells.map((_c, i) => `m2-${i}`);
@@ -3098,21 +3558,40 @@ describe("R2 task set pinned (draft open item 4)", () => {
       (cells[i] as (typeof cells)[number]).check(set, ids[i] as string);
     });
 
-    it("the axes are complete", () => {
-      expect(cells).toHaveLength(
-        REASON_CLAUSES.length * PLACEMENTS.length +
-          2 * PLACEMENTS.length +
-          CONFIG_PLACEMENTS.length * WITHIN.length * 2 +
-          COMMANDS.length * STEP_TYPES.length * FORMS.length * STEP_PLACEMENTS.length +
-          7 +
-          (2 ** REASONS.length - 1) +
-          (CANDIDATE_ENTRIES.length + FALLBACK_ENTRIES.length + CHROME_ENTRIES.length) *
-            APPS_AT.length +
-          3 +
-          FALLBACK_CLAUSES.length * PLACEMENTS.length,
-      );
+    it("the axes are complete: literal sizes, block by block", () => {
+      // Literal numbers, each also written as its axes' product.
+      const M2_BLOCKS: Record<string, number> = {
+        "reason clauses × placements": 90, // 10 clauses × 9 placements
+        "updates × placements": 18, // 2 × 9
+        "within one command": 18, // 3 config steps × 3 within × 2
+        // 12 commands × 3 step types × 2 forms × 5 step placements = 360, less the 48 cells
+        // (8 programs × launch × 2 forms × 3 config steps) the launch clause alone decides.
+        "step type × command form": 312,
+        "proxy shapes": 7,
+        precedence: 15, // 2^4 - 1
+        "candidateRule entries × entry position": 57, // 19 × 3
+        "fallbackRule entries × entry position": 72, // 24 × 3
+        "chrome entries × entry position": 24, // 8 × 3
+        "candidateRule listing": 3,
+        "fallbackRule clauses × placements": 270, // 30 × 9
+        "unlisted step types × placements": 108, // 12 × 9
+        "URL under an unread key": 14, // 7 keys × 2 forms
+        "hosts × placements": 45, // 5 × 9
+      };
+      const byBlock: Record<string, number> = {};
+      for (const c of cells) byBlock[c.block] = (byBlock[c.block] ?? 0) + 1;
+      expect(byBlock).toEqual(M2_BLOCKS);
+      expect(cells).toHaveLength(1053);
+      expect(PLACEMENTS).toHaveLength(9);
       expect(CONFIG_PLACEMENTS).toHaveLength(3);
+      expect(STEP_PLACEMENTS).toHaveLength(5);
       expect(new Set(cells.map((c) => c.name)).size).toBe(cells.length);
+      // No cell names a program in a config launch step: the launch clause alone decides those.
+      expect(
+        cells.filter((c) =>
+          /^fallbackRule, a command naming .*: a launch step.*\| config/.test(c.name),
+        ),
+      ).toEqual([]);
     });
   });
 });
