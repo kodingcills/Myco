@@ -2142,7 +2142,16 @@ describe("R2 task set pinned (draft open item 4)", () => {
       "first char dropped": (s) => s.slice(1),
       "last char dropped": (s) => s.slice(0, -1),
     };
-    const ROUND3_SHAPES = Object.keys(STRING_CHANGES) as Shape[];
+    type Round3Shape =
+      | "leading space"
+      | "case up"
+      | "case down"
+      | "normalised"
+      | "trailing slash"
+      | "first char dropped"
+      | "last char dropped";
+    const ROUND3_SHAPES = Object.keys(STRING_CHANGES) as Round3Shape[];
+    const isRound3 = (s: Shape): s is Round3Shape => (ROUND3_SHAPES as Shape[]).includes(s);
     const changeString = (shape: Shape, s: string): string | typeof SAME => {
       const out = (STRING_CHANGES[shape] as (s: string) => string)(s);
       return out === s ? SAME : out;
@@ -2185,7 +2194,7 @@ describe("R2 task set pinned (draft open item 4)", () => {
       if (shape === "array-wrapped") return [v];
       if (shape === "object") return { value: v };
       if (shape === "boolean") return kind === "boolean" ? NA : true;
-      if (ROUND3_SHAPES.includes(shape)) {
+      if (isRound3(shape)) {
         const r3: Record<Kind, () => unknown> = {
           string: () => changeString(shape, v as string),
           list: () => (shape === "trailing slash" ? NA : changeList(shape, v as string[])),
@@ -2551,7 +2560,7 @@ describe("R2 task set pinned (draft open item 4)", () => {
             const after = { ...h };
             if (v === DELETE) delete after[r];
             else after[r] = v;
-            if (r === "NEEDS_LIVE_SITE" && ROUND3_SHAPES.includes(shape))
+            if (r === "NEEDS_LIVE_SITE" && isRound3(shape))
               return [
                 ...liveTextCodes(h[r] as string, v as string, shape).map(
                   (c) => `REASON_TEXT_DIFFERS ${e.taskId} ${r}: ${c}`,
