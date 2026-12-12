@@ -1,8 +1,9 @@
 /**
  * R2 task-set importer (R2 draft open item 4, #1308): derives the R2 candidate set, its
- * metadata-only exclusions and the primary set from a pinned OSWorld checkout, by the rules the
- * R2 pre-registration draft states (`docs/benchmark/upstream/r2-public-prereg-draft-v1.json`,
- * `taskSelection.candidateRule` and `taskSelection.exclusionRule`).
+ * metadata-only exclusions, the primary set and the fallback set from a pinned OSWorld checkout,
+ * by the rules the R2 pre-registration draft states
+ * (`docs/benchmark/upstream/r2-public-prereg-draft-v1.json`, `taskSelection.candidateRule`,
+ * `taskSelection.exclusionRule` and the task-metadata conditions of `taskSelection.fallbackRule`).
  *
  * Inputs, and nothing else: the license file (checked against the pin, as `importSubset` does),
  * `evaluation_examples/test_all.json` (its `multi_apps` list) and each listed task file under
@@ -45,8 +46,11 @@ export const LIBREOFFICE_APP = /libreoffice|\bcalc\b|writer|impress/;
 
 /** Config step types that need Google account credentials (SETUP_NEEDS_CREDENTIALS). */
 const CREDENTIAL_STEPS = new Set(["googledrive", "login"]);
-/** Commands that install packages from a live repository (NEEDS_LIVE_SITE). */
-const LIVE_INSTALL = /\b(apt-get|apt)\s+(update|install)\b|\bpip3?\s+install\b/g;
+/**
+ * Commands that install packages from a live repository (NEEDS_LIVE_SITE: "apt-get, apt or pip
+ * install"). Only an install triggers it, as the draft states; an `apt-get update` is no trigger.
+ */
+const LIVE_INSTALL = /\b(apt-get|apt)\s+install\b|\bpip3?\s+install\b/g;
 const URL_RE = /https?:\/\/[^\s"'<>\\)\]]+/g;
 const ALLOWED_HOST = "huggingface.co";
 
@@ -84,6 +88,56 @@ export interface R2TaskSet {
   readonly candidates: readonly R2Candidate[];
   /** Primary-set task ids (candidates with no exclusion reason), sorted. */
   readonly primary: readonly string[];
+  /**
+   * Candidate ids that meet the fallbackRule's metadata conditions, before exclusion, sorted. The
+   * fallback set after exclusion is these ids that are also in `primary`.
+   */
+  readonly fallback: readonly string[];
+}
+
+/**
+ * fallbackRule, as the draft states it: every related_apps entry, normalised, matches this; the
+ * config has no launch step and no command naming one of FALLBACK_PROGRAMS; every config open
+ * step opens a file with one of FALLBACK_OPEN_TYPES (the types the draft lists as the image's
+ * mimeapps.list mapping to LibreOffice). Task metadata only.
+ */
+export const FALLBACK_APP = /^(libreoffice( (calc|writer|impress))?|calc|writer|impress)$/;
+export const FALLBACK_PROGRAMS = [
+  "nautilus",
+  "gnome-terminal",
+  "google-chrome",
+  "socat",
+  "vlc",
+  "code",
+  "thunderbird",
+  "gimp",
+] as const;
+export const FALLBACK_OPEN_TYPES = [".xlsx", ".ods", ".docx", ".odt", ".pptx", ".odp"] as const;
+
+const escapeRe = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+const NAMES_PROGRAM = new RegExp(
+  `(?<![\\w-])(${FALLBACK_PROGRAMS.map(escapeRe).join("|")})(?![\\w-])`,
+);
+
+/** Does one task file's metadata meet the fallbackRule's conditions? */
+export function meetsFallbackRule(task: Record<string, unknown>): boolean {
+  const apps = asList(task.related_apps);
+  if (apps.length === 0) return false;
+  if (!apps.every((a) => typeof a === "string" && FALLBACK_APP.test(normaliseApp(a)))) return false;
+  for (const step of asList(task.config)) {
+    if (!isObject(step)) return false;
+    if (step.type === "launch") return false;
+    if (NAMES_PROGRAM.test(commandText(step))) return false;
+    if (step.type === "open") {
+      const path = isObject(step.parameters) ? step.parameters.path : undefined;
+      if (typeof path !== "string") return false;
+      const base = path.slice(path.lastIndexOf("/") + 1).toLowerCase();
+      const dot = base.lastIndexOf(".");
+      const type = dot > 0 ? base.slice(dot) : "";
+      if (!(FALLBACK_OPEN_TYPES as readonly string[]).includes(type)) return false;
+    }
+  }
+  return true;
 }
 
 const decoder = new TextDecoder("utf-8", { fatal: true });
@@ -182,7 +236,12 @@ export function exclusionReasons(e: R2ExclusionEvidence): R2ExclusionReason[] {
  * Does a recorded reason text state what the metadata shows? Checks only what the text claims
  * that the metadata decides: the credential steps, where socat runs, proxy, the live hosts (every
  * host the text names is one the metadata has, and the reverse), the install commands, and
- * whether chrome is in related_apps. Free words in parentheses are allowed.
+ * whether chrome is in related_apps.
+ *
+ * A NEEDS_LIVE_SITE text is clauses joined by "; ", each one of: "host <h>" or "hosts <h>, <h>"
+ * (with " in the instruction" when the hosts appear only there), "config runs <commands>",
+ * "chrome in related_apps". Free words are allowed only as one parenthesised note at the end. Any
+ * other clause (a negation, an extra claim) is "unreadable clause".
  */
 export function reasonTextProblems(
   reason: R2ExclusionReason,
@@ -201,16 +260,39 @@ export function reasonTextProblems(
       if (text !== "proxy: true") p.push("proxy");
       break;
     case "NEEDS_LIVE_SITE": {
-      const stated = [...new Set(text.match(/[a-z0-9-]+(?:\.[a-z0-9-]+)+/g) ?? [])].sort();
+      const body = /^(.*?)(?: \([^()]*\))?$/.exec(text)?.[1] ?? text;
+      let hostClause: { word: string; hosts: string[]; inInstruction: boolean } | undefined;
+      let runs: string | undefined;
+      let chrome = false;
+      let unreadable = false;
+      for (const clause of body.split("; ")) {
+        const h = /^(hosts?) (\S.*?)( in the instruction)?$/.exec(clause);
+        const r = /^config runs (\S.*)$/.exec(clause);
+        if (h !== null && hostClause === undefined)
+          hostClause = {
+            word: h[1] as string,
+            hosts: (h[2] as string).split(", "),
+            inInstruction: h[3] !== undefined,
+          };
+        else if (r !== null && runs === undefined) runs = r[1] as string;
+        else if (clause === "chrome in related_apps" && !chrome) chrome = true;
+        else unreadable = true;
+      }
+      if (unreadable) p.push("unreadable clause");
       const { config, evaluator, instruction } = e.liveHosts;
       const hosts = [...new Set([...config, ...evaluator, ...instruction])].sort();
-      if (JSON.stringify(stated) !== JSON.stringify(hosts)) p.push("hosts");
+      const stated = hostClause?.hosts ?? [];
+      if (
+        JSON.stringify(stated) !== JSON.stringify(hosts) ||
+        (hostClause !== undefined && hostClause.word !== (hosts.length === 1 ? "host" : "hosts"))
+      )
+        p.push("hosts");
       const instructionOnly = instruction.length > 0 && config.length + evaluator.length === 0;
-      if (text.includes("in the instruction") !== instructionOnly) p.push("host location");
-      if (text.includes("chrome in related_apps") !== e.chromeInRelatedApps) p.push("chrome");
-      const mentionsInstall = /\b(apt-get|apt|pip3?)\b/.test(text);
-      if (mentionsInstall !== e.liveInstalls.length > 0) p.push("installs");
-      for (const cmd of e.liveInstalls) if (!text.includes(cmd)) p.push(`install ${cmd}`);
+      if ((hostClause?.inInstruction ?? false) !== instructionOnly) p.push("host location");
+      if (chrome !== e.chromeInRelatedApps) p.push("chrome");
+      if ((runs !== undefined) !== e.liveInstalls.length > 0) p.push("installs");
+      for (const cmd of e.liveInstalls)
+        if (runs === undefined || !runs.includes(cmd)) p.push(`install ${cmd}`);
       break;
     }
   }
@@ -222,8 +304,10 @@ const sortedJson = (xs: readonly string[]) => JSON.stringify([...xs].sort());
 /**
  * Every difference between a derived R2 task set and the R2 draft's record of it
  * (`taskSelection`): added, removed or reordered tasks; a changed task file, hash or
- * related_apps; a changed exclusion (added, dropped, reasons, first reason or reason text); a
- * changed primary membership; and counts that no longer restate the list. Empty means the draft
+ * related_apps; a changed exclusion (added, dropped, reasons, first reason, or a reason text that
+ * is not a string or does not state the metadata); a changed primary or fallback membership; and
+ * counts, including the numbers `exclusionRule.counts.statement` restates and the fallback
+ * counts, that no longer restate the derived sets. Empty means the draft
  * is exactly what the pinned importer derives. Fails closed: a missing, empty or malformed
  * record is a difference, never a pass.
  */
@@ -241,6 +325,8 @@ export function r2DraftDrift(derived: R2TaskSet, draft: unknown): string[] {
   if (!isObject(rule) || !Array.isArray(rule.exclusions)) return [...p, "NO_EXCLUSIONS"];
 
   const byId = new Map(derived.candidates.map((c) => [c.taskId, c]));
+  const primarySet = new Set(derived.primary);
+  const fallbackAfter = new Set(derived.fallback.filter((id) => primarySet.has(id)));
   const recorded = new Map<string, Record<string, unknown>>();
   for (const t of tasks) {
     if (!isObject(t) || typeof t.taskId !== "string") {
@@ -265,6 +351,7 @@ export function r2DraftDrift(derived: R2TaskSet, draft: unknown): string[] {
     if (!Array.isArray(t.excluded) || sortedJson(t.excluded as string[]) !== sortedJson(c.excluded))
       p.push(`EXCLUDED_DIFFERS ${id}`);
     if (t.inPrimarySet !== (c.excluded.length === 0)) p.push(`PRIMARY_MEMBERSHIP_DIFFERS ${id}`);
+    if (t.inFallbackSet !== fallbackAfter.has(id)) p.push(`FALLBACK_MEMBERSHIP_DIFFERS ${id}`);
   }
 
   const exclusions = new Map<string, Record<string, unknown>>();
@@ -291,8 +378,13 @@ export function r2DraftDrift(derived: R2TaskSet, draft: unknown): string[] {
     if (sortedJson(Object.keys(reasons)) !== sortedJson(c.excluded))
       p.push(`REASONS_DIFFER ${c.taskId}`);
     for (const r of c.excluded) {
+      // A missing reason is REASONS_DIFFER above; a present one must be a string.
+      if (!Object.hasOwn(reasons, r)) continue;
       const text = reasons[r];
-      if (typeof text !== "string") continue;
+      if (typeof text !== "string") {
+        p.push(`REASON_TEXT_NOT_A_STRING ${c.taskId} ${r}`);
+        continue;
+      }
       for (const what of reasonTextProblems(r, text, c.evidence))
         p.push(`REASON_TEXT_DIFFERS ${c.taskId} ${r}: ${what}`);
     }
@@ -311,16 +403,74 @@ export function r2DraftDrift(derived: R2TaskSet, draft: unknown): string[] {
     byAnyReason: Object.fromEntries(
       R2_EXCLUSION_REASONS.map((r) => [r, count((c) => c.excluded.includes(r))]),
     ),
+    fallbackBeforeExclusion: derived.fallback.length,
+    fallbackAfterExclusion: fallbackAfter.size,
   };
   const counts = isObject(rule.counts) ? rule.counts : {};
   for (const [k, v] of Object.entries(want))
     if (JSON.stringify(counts[k]) !== JSON.stringify(v)) p.push(`COUNT_DIFFERS exclusionRule.${k}`);
+  for (const what of countsStatementProblems(counts.statement, want))
+    p.push(`STATEMENT_DIFFERS exclusionRule.counts.statement: ${what}`);
   const cand = isObject(sel.candidateRule) ? sel.candidateRule : {};
   if (cand.count !== want.candidates) p.push("COUNT_DIFFERS candidateRule.count");
   const prim = isObject(sel.primaryRule) ? sel.primaryRule : {};
   if (prim.count !== want.primaryAfterExclusion) p.push("COUNT_DIFFERS primaryRule.count");
   if (prim.countBeforeExclusion !== want.candidates)
     p.push("COUNT_DIFFERS primaryRule.countBeforeExclusion");
+  const fb = isObject(sel.fallbackRule) ? sel.fallbackRule : {};
+  if (fb.count !== want.fallbackAfterExclusion) p.push("COUNT_DIFFERS fallbackRule.count");
+  if (fb.countBeforeExclusion !== want.fallbackBeforeExclusion)
+    p.push("COUNT_DIFFERS fallbackRule.countBeforeExclusion");
+  return p;
+}
+
+/**
+ * Does `exclusionRule.counts.statement` restate the derived counts? It must open with
+ * "Primary: <candidates> candidates before, <primary> after (-<n> <REASON>, …, by first reason)."
+ * listing every reason with a non-zero first-reason count, in precedence order, then
+ * "Fallback: the narrowed rule gives <n> tasks, and exclusion removes <none|n> of them
+ * (<before> before, <after> after)." Its later sentences, on the round-1 fallback, restate history
+ * from a rule this draft no longer states; they are not derived here (out of item 4's scope).
+ */
+export function countsStatementProblems(
+  statement: unknown,
+  want: {
+    readonly candidates: number;
+    readonly primaryAfterExclusion: number;
+    readonly byFirstReason: Record<string, number>;
+    readonly fallbackBeforeExclusion: number;
+    readonly fallbackAfterExclusion: number;
+  },
+): string[] {
+  if (typeof statement !== "string") return ["not a string"];
+  const p: string[] = [];
+  const prim =
+    /^Primary: (\d+) candidates before, (\d+) after \(([^()]*), by first reason\)\. /.exec(
+      statement,
+    );
+  if (prim === null) p.push("primary sentence unreadable");
+  else {
+    if (Number(prim[1]) !== want.candidates) p.push("primary before");
+    if (Number(prim[2]) !== want.primaryAfterExclusion) p.push("primary after");
+    const listed = (prim[3] as string).split(", ");
+    const expected = R2_EXCLUSION_REASONS.filter((r) => (want.byFirstReason[r] ?? 0) > 0).map(
+      (r) => `-${want.byFirstReason[r]} ${r}`,
+    );
+    if (JSON.stringify(listed) !== JSON.stringify(expected)) p.push("by first reason");
+  }
+  const fb =
+    /(?:^|\. )Fallback: the narrowed rule gives (\d+) tasks?, and exclusion removes (none|\d+) of them \((\d+) before, (\d+) after\)\./.exec(
+      statement,
+    );
+  if (fb === null) p.push("fallback sentence unreadable");
+  else {
+    const removed = fb[2] === "none" ? 0 : Number(fb[2]);
+    if (Number(fb[1]) !== want.fallbackBeforeExclusion) p.push("fallback gives");
+    if (removed !== want.fallbackBeforeExclusion - want.fallbackAfterExclusion)
+      p.push("fallback removes");
+    if (Number(fb[3]) !== want.fallbackBeforeExclusion) p.push("fallback before");
+    if (Number(fb[4]) !== want.fallbackAfterExclusion) p.push("fallback after");
+  }
   return p;
 }
 
@@ -339,6 +489,7 @@ export function deriveR2TaskSet(reader: UpstreamReader, pin: UpstreamPin): R2Tas
     throw new ImportError(`DOMAIN_NOT_LISTED ${R2_DOMAIN}`);
   const seen = new Set<string>();
   const candidates: R2Candidate[] = [];
+  const fallback: string[] = [];
   for (const id of ids) {
     if (typeof id !== "string" || !/^[A-Za-z0-9-]+$/.test(id))
       throw new ImportError(`BAD_TASK_ID ${R2_DOMAIN}`);
@@ -353,6 +504,7 @@ export function deriveR2TaskSet(reader: UpstreamReader, pin: UpstreamPin): R2Tas
     const relatedApps = task.related_apps.filter((a): a is string => typeof a === "string");
     if (!relatedApps.some((a) => LIBREOFFICE_APP.test(normaliseApp(a)))) continue;
     const evidence = exclusionEvidence(task);
+    if (meetsFallbackRule(task)) fallback.push(id);
     candidates.push({
       taskId: id,
       taskFile,
@@ -367,5 +519,6 @@ export function deriveR2TaskSet(reader: UpstreamReader, pin: UpstreamPin): R2Tas
     upstream: { repo: pin.repo, commit: pin.commit },
     candidates,
     primary: candidates.filter((c) => c.excluded.length === 0).map((c) => c.taskId),
+    fallback: fallback.sort(),
   };
 }

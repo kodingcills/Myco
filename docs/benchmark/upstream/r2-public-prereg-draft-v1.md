@@ -79,8 +79,13 @@ The record is the `openItems` list in the JSON.
    Lead ruling `outer-20261211T1935Z-r2-rulings`, relayed in #1308.
 4. **Done (#1318).** Task set pinned: the pinned importer reproduces the chosen ids, hashes and
    exclusions exactly. `src/benchmark/upstream/r2-taskset.ts` at `0ad41bee` re-derives the 56
-   candidates, their task-file hashes, the 21 exclusions with their reasons and the 35 primary tasks;
-   `test/benchmark/upstream-r2-taskset.test.ts` fails on any drift from `taskSelection`. It runs
+   candidates, their task-file hashes, the 21 exclusions with their reasons, the 35 primary tasks
+   and the 3 fallback tasks, and every count in `taskSelection` (including the fallback counts and
+   the primary and fallback numbers that `exclusionRule.counts.statement` restates);
+   `test/benchmark/upstream-r2-taskset.test.ts` fails on any drift from `taskSelection`. Out of
+   item 4's scope and not compared: the statement's round-1 fallback history (21, 17, 1 and 5
+   tasks, from a rule this draft no longer states) and the descriptive per-task fields
+   `setupPrograms`, `setupOpens`, `resultGetters` and `expectedGetters`. It runs
    offline from a snapshot of OSWorld's git objects at the pin
    (`benchmark/upstream/r2-taskset/osworld-0ad41bee-r2-inputs.json.gz`, SHA-256 `541c14d9…`), each
    object verified by its git id back to the pinned commit.

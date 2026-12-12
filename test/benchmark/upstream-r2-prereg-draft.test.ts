@@ -464,6 +464,13 @@ describe("R2 pre-registration draft v1: shape", () => {
     expect(sha(snap.path as string)).toBe(snap.sha256);
     expect(i4.basis).toContain(snap.sha256 as string);
     expect(read(DRAFT_MD)).toContain(`**Done (${i4.pr}).** Task set pinned`);
+    // What item 4 does not re-derive is named as out of its scope, in both files.
+    expect(i4.basis).toContain(
+      "Out of item 4's scope and not compared: the statement's round-1 fallback history",
+    );
+    expect(read(DRAFT_MD).replace(/\s+/g, " ")).toContain(
+      "Out of item 4's scope and not compared: the statement's round-1 fallback history",
+    );
     // The ruled count is the smallest trials per task with P(k >= 20) >= 0.8 at 21/115.
     const p = 21 / 115;
     const smallest = [1, 2, 3, 4, 5, 6].find((m) => binomTail(35 * m, 20, p) >= 0.8);
