@@ -14,8 +14,10 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -468,6 +470,273 @@ describe("#1311 A: --events is checked before anything runs", () => {
     }
     expect(readFileSync(existing, "utf8")).toBe("");
     expect(existsSync(join(root, "events.jsonl"))).toBe(false);
+  });
+
+  it("a folder outside the evidence root that is a symlink into it is refused (exit 3) and the root gains nothing", async () => {
+    const root = seededRoot();
+    const link = join(tempDir("myco-plan-events-link-"), "into-root");
+    symlinkSync(join(root, RUN_ID), link, "dir");
+    const before = readdirSync(join(root, RUN_ID)).sort();
+    const argv = args({ "--evidence-root": root, "--events": join(link, "events.jsonl") });
+    const r = await follow(argv);
+    expect(r.code).toBe(PLAN_RUN_EXIT.USAGE);
+    expect(r.moments).toEqual([]);
+    expect(existsSync(flagValue(argv, "--trace"))).toBe(false);
+    expect(readdirSync(join(root, RUN_ID)).sort()).toEqual(before);
+  });
+
+  it("an empty value, a flag as the value, or --events given twice is usage (exit 3)", async () => {
+    const base = args();
+    const at = base.indexOf("--events");
+    const events = flagValue(base, "--events");
+    const variants = [
+      [...base.slice(0, at + 1), "", ...base.slice(at + 2)],
+      [...base.slice(0, at + 1), "--first-run", ...base.slice(at + 2)],
+      [...base, "--events", `${events}.2`],
+    ];
+    for (const argv of variants) {
+      const r = await follow(argv);
+      expect(r.code).toBe(PLAN_RUN_EXIT.USAGE);
+      expect(r.moments).toEqual([]);
+      expect(existsSync(events)).toBe(false);
+      expect(existsSync(flagValue(base, "--trace"))).toBe(false);
+    }
+  });
+});
+
+/** True when the temp volume treats names that differ only in case as one file. */
+function tmpIsCaseInsensitive(): boolean {
+  const dir = mkdtempSync(join(tmpdir(), "myco-plan-events-case-"));
+  try {
+    writeFileSync(join(dir, "Case-Probe"), "");
+    return existsSync(join(dir, "case-probe"));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+const CASE_INSENSITIVE_TMP = tmpIsCaseInsensitive();
+
+/** A refused invocation: exit 3, nothing ran, no trace, and nothing written to `untouched`. */
+async function expectRefusedAtArgs(argv: readonly string[], untouched: readonly string[]) {
+  const before = untouched.map((dir) => readdirSync(dir).sort());
+  const r = await follow(argv);
+  expect(r.code).toBe(PLAN_RUN_EXIT.USAGE);
+  expect(r.err).toContain("--events");
+  expect(r.moments).toEqual([]);
+  expect(existsSync(flagValue(argv, "--trace"))).toBe(false);
+  expect(untouched.map((dir) => readdirSync(dir).sort())).toEqual(before);
+}
+
+describe("#1311 A: --events naming the --trace file through another spelling is refused", () => {
+  it("through a symlinked folder: exit 3 before anything acts, and the trace folder stays empty", async () => {
+    const base = tempDir("myco-plan-events-alias-");
+    const out = join(base, "out");
+    mkdirSync(out);
+    symlinkSync(out, join(base, "alias"), "dir");
+    const root = seededRoot();
+    const argv = args({
+      "--evidence-root": root,
+      "--trace": join(out, "trace.json"),
+      "--events": join(base, "alias", "trace.json"),
+    });
+    await expectRefusedAtArgs(argv, [out, join(root, RUN_ID)]);
+    // The same files without the alias would run: the refusal is about the spelling only.
+    const fine = args({ "--evidence-root": root, "--trace": join(out, "trace.json") });
+    expect((await follow(fine)).code).toBe(PLAN_RUN_EXIT.ALL_VERIFIED);
+  });
+
+  it("through a symlinked folder the other way round (the --trace folder is the alias)", async () => {
+    const base = tempDir("myco-plan-events-alias-");
+    const out = join(base, "out");
+    mkdirSync(out);
+    symlinkSync(out, join(base, "alias"), "dir");
+    const argv = args({
+      "--trace": join(base, "alias", "trace.json"),
+      "--events": join(out, "trace.json"),
+    });
+    await expectRefusedAtArgs(argv, [out]);
+  });
+
+  it.skipIf(!CASE_INSENSITIVE_TMP)(
+    "a case-only difference on a case-insensitive volume: exit 3 (skipped where the temp volume is case-sensitive, as on Linux CI, since the two names are then two files)",
+    async () => {
+      const base = tempDir("myco-plan-events-case-");
+      const out = join(base, "out");
+      mkdirSync(out);
+      for (const events of [join(out, "TRACE.json"), join(base, "OUT", "trace.json")]) {
+        const argv = args({ "--trace": join(out, "trace.json"), "--events": events });
+        await expectRefusedAtArgs(argv, [out]);
+      }
+    },
+  );
+});
+
+describe("#1311 A: the events file says what the trace says, field by field", () => {
+  /** Compare every step event with the trace: each round's started and decided lines, in order. */
+  function expectStepEventsEqualTrace(events: readonly Event[], trace: { rounds: unknown[] }) {
+    const steps = events.filter((e) => e.kind === "step-started" || e.kind === "step-decided");
+    const expected = (trace.rounds as Array<Record<string, unknown>>).flatMap((r) => [
+      { kind: "step-started", round: r.round, stepId: r.stepId },
+      {
+        kind: "step-decided",
+        round: r.round,
+        stepId: r.stepId,
+        verdict: r.verdict,
+        accepted: r.accepted,
+        reasonCodes: r.reasonCodes,
+        unlocked: r.unlocked,
+      },
+    ]);
+    const strip = ({ seq: _s, runId: _r, ...rest }: Event) => rest;
+    // A run that ends AGENT_FAILED has one more step-started, with no trace round.
+    expect(steps.map(strip).slice(0, expected.length)).toEqual(expected);
+    expect(steps.length).toBe(expected.length);
+  }
+
+  /** An agent script, in its own folder, whose `zLeft` write lands corrupt state. */
+  function corruptZLeftAgent(): string {
+    const dir = tempDir("myco-plan-events-agent-");
+    mkdirSync(join(dir, "state"));
+    for (const id of ["root", "m-right", "sink"])
+      copyFileSync(join(FIX, "state", `${id}.done.json`), join(dir, "state", `${id}.done.json`));
+    writeFileSync(join(dir, "state", "z-left.corrupt.json"), "{ not json");
+    const write = (id: string, from: string) => ({
+      claim: "done",
+      writes: [{ to: `${id}.json`, from: `state/${from}` }],
+    });
+    const file = join(dir, "agent.json");
+    writeFileSync(
+      file,
+      JSON.stringify({
+        schema: "myco.planner.agent-script/1",
+        steps: {
+          root: write("root", "root.done.json"),
+          "m-right": write("m-right", "m-right.done.json"),
+          "z-left": write("z-left", "z-left.corrupt.json"),
+          sink: write("sink", "sink.done.json"),
+        },
+      }),
+    );
+    return file;
+  }
+
+  it("an uncertain step (corrupt state) is shown uncertain, never verified, and the run ends STEP_UNCERTAIN", async () => {
+    const argv = args({ "--agent": `scripted:${corruptZLeftAgent()}` });
+    const r = await follow(argv);
+    expect(r.code).toBe(PLAN_RUN_EXIT.STEP_UNCERTAIN);
+    const events = readEvents(flagValue(argv, "--events"));
+    expectWellFormed(events);
+    const trace = readTrace(argv);
+    expectStepEventsEqualTrace(events, trace);
+    const zLeft = events.filter((e) => e.kind === "step-decided" && e.stepId === "z-left");
+    expect(zLeft).toHaveLength(1);
+    expect(zLeft[0]).toMatchObject({ verdict: "uncertain", accepted: false, unlocked: false });
+    expect(zLeft[0]?.reasonCodes).toContain("STATE_CORRUPT");
+    expect(events.at(-1)).toMatchObject({
+      kind: "run-ended",
+      exit: { code: PLAN_RUN_EXIT.STEP_UNCERTAIN, name: "STEP_UNCERTAIN" },
+      outcome: trace.outcome,
+      verified: trace.verified,
+    });
+  });
+
+  it("an uncertain step (the gate adapter throws) is shown uncertain, never verified", async () => {
+    const argv = args();
+    let err = "";
+    const code = await planRunMain(
+      argv,
+      { out: () => {}, err: (t) => (err += t) },
+      {
+        onGateCheck: (id) => {
+          if (id === "m-right") throw new Error("the gate adapter broke");
+        },
+      },
+    );
+    expect(code).toBe(PLAN_RUN_EXIT.STEP_UNCERTAIN);
+    const events = readEvents(flagValue(argv, "--events"));
+    const trace = readTrace(argv);
+    expectStepEventsEqualTrace(events, trace);
+    expect(events.find((e) => e.kind === "step-decided" && e.stepId === "m-right")).toMatchObject({
+      verdict: "uncertain",
+      accepted: false,
+      unlocked: false,
+    });
+    expect(err).not.toContain("stopped at seq");
+  });
+
+  it("every step event carries the round and step id of its trace round, across each ending", async () => {
+    const runs = [
+      args(),
+      args({ "--agent": `scripted:${join(FIX, "agent-claim-only-m-right.json")}` }),
+      args({ "--max-rounds": "2" }),
+      args({ "--approve-all": null, "--approvals": join(FIX, "approvals-all.json") }),
+    ];
+    const codes = [];
+    for (const argv of runs) {
+      codes.push((await follow(argv)).code);
+      const events = readEvents(flagValue(argv, "--events"));
+      expectWellFormed(events);
+      expectStepEventsEqualTrace(events, readTrace(argv));
+      expect(events.at(-1)?.kind).toBe("run-ended");
+    }
+    expect(codes).toEqual([
+      PLAN_RUN_EXIT.ALL_VERIFIED,
+      PLAN_RUN_EXIT.STEP_REFUTED,
+      PLAN_RUN_EXIT.ROUND_LIMIT,
+      PLAN_RUN_EXIT.ALL_VERIFIED,
+    ]);
+  });
+
+  it("ROUND_LIMIT: run-ended carries the trace's outcome and exit", async () => {
+    const argv = args({ "--max-rounds": "2" });
+    expect((await follow(argv)).code).toBe(PLAN_RUN_EXIT.ROUND_LIMIT);
+    const events = readEvents(flagValue(argv, "--events"));
+    const trace = readTrace(argv);
+    expect(events.at(-1)).toEqual({
+      seq: events.length - 1,
+      runId: RUN_ID,
+      kind: "run-ended",
+      exit: trace.exit,
+      outcome: trace.outcome,
+      refusal: trace.refusal,
+      verified: trace.verified,
+    });
+    expect(trace.outcome).toMatchObject({ kind: "ROUND_LIMIT", maxRounds: 2 });
+  });
+
+  it("PLAN_INVALID with a trace (a cycle): run-started and run-ended only, equal to the trace", async () => {
+    const argv = args({ "--plan": join(FIX, "cycle.plan.json") });
+    expect((await follow(argv)).code).toBe(PLAN_RUN_EXIT.PLAN_INVALID);
+    const events = readEvents(flagValue(argv, "--events"));
+    expectWellFormed(events);
+    const trace = readTrace(argv);
+    expect(kindsOf(events)).toEqual(["run-started", "run-ended"]);
+    expect(events[1]).toMatchObject({
+      exit: trace.exit,
+      outcome: null,
+      refusal: trace.refusal,
+      verified: [],
+    });
+  });
+
+  it("--recorded and --approvals: run-started names the source and approval, and the run is followed to its end", async () => {
+    const recorded = join(FIX, "recorded-valid.json");
+    const goal = JSON.parse(readFileSync(recorded, "utf8")).goal as string;
+    const argv = args({
+      "--plan": null,
+      "--recorded": recorded,
+      "--goal": goal,
+      "--approve-all": null,
+      "--approvals": join(FIX, "approvals-all.json"),
+    });
+    expect((await follow(argv)).code).toBe(PLAN_RUN_EXIT.ALL_VERIFIED);
+    const events = readEvents(flagValue(argv, "--events"));
+    expectWellFormed(events);
+    const trace = readTrace(argv);
+    expect(events[0]).toMatchObject({ source: trace.source, approval: "approvals-file" });
+    expect(trace.source).toBe("recorded-proposer");
+    expectStepEventsEqualTrace(events, trace);
   });
 });
 

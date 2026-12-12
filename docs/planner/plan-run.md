@@ -926,7 +926,13 @@ Rules:
 - **Never overwritten.** `--events` must not exist yet, must not be the `--trace` file, and
   must be in an existing folder outside the evidence root. The agent being gated writes only
   under the evidence root, so it cannot write an event. Each of these is refused at the
-  arguments (exit 3).
+  arguments (exit 3). Both checks compare real paths, so another spelling of the same place
+  is refused too: a symlinked folder, `..`, or a folder that is a symlink into the evidence
+  root. A file name that differs from the `--trace` name only in case, in the same folder, is
+  refused on every volume, since on a case-insensitive one it is the same file.
+- **The run never depends on its followers.** If writing the events fails, or the code that
+  watches the run throws, the run goes on exactly as without `--events`: the same verdicts,
+  unlocks, outcome and trace.
 - **Each line lands whole before the run moves on.** It is written and fsynced
   synchronously. A run that is interrupted (killed, crashed, stopped) has no `run-ended`
   line. A follower shows it as interrupted, never as finished.

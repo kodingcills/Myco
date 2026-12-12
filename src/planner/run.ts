@@ -93,16 +93,40 @@ export interface RunDeps {
   readonly runId?: string;
   /**
    * Told about each round as it happens (#1311): `stepStarted` before the agent acts,
-   * `roundDecided` with the round's trace entry once the gate has decided it. It only watches:
-   * it decides nothing, and the round it is given is the one the trace records.
+   * `roundDecided` with a frozen copy of the round's trace entry once the gate has decided it.
+   * It only watches: a throw or a rejected promise from it is ignored, it is never awaited, and
+   * it cannot change a verdict, an unlock, the outcome or the trace.
    */
   readonly observer?: RunObserver;
 }
 
 /** Watches a run round by round (the `--events` file). Called synchronously, in order. */
 export interface RunObserver {
-  stepStarted(round: number, stepId: string): void;
-  roundDecided(round: RoundTrace): void;
+  stepStarted(round: number, stepId: string): void | Promise<void>;
+  roundDecided(round: RoundTrace): void | Promise<void>;
+}
+
+/**
+ * Tell the observer, never letting it reach the run: a sync throw is caught, and a returned
+ * promise's rejection is handled (so it is never an unhandled rejection) and never awaited.
+ */
+function tell(call: () => unknown): void {
+  try {
+    const returned = call();
+    if (
+      returned !== null &&
+      (typeof returned === "object" || typeof returned === "function") &&
+      typeof (returned as { then?: unknown }).then === "function"
+    )
+      (returned as PromiseLike<unknown>).then(undefined, () => {});
+  } catch {
+    // The observer only watches: its failure is not the run's.
+  }
+}
+
+/** A deep-frozen copy of a round, so the observer cannot edit the trace through it. */
+function frozenRound(round: RoundTrace): RoundTrace {
+  return Object.freeze({ ...round, reasonCodes: Object.freeze([...round.reasonCodes]) });
 }
 
 // ---------------------------------------------------------------------------
@@ -233,7 +257,9 @@ export async function runPlan(plan: Plan, deps: RunDeps): Promise<RunResult> {
         remaining: remaining(verified),
       });
 
-    deps.observer?.stepStarted(round, step.id);
+    const observer = deps.observer;
+    const stepId = step.id;
+    if (observer !== undefined) tell(() => observer.stepStarted(round, stepId));
     let report: AgentReport;
     try {
       report = await deps.agent.performStep({ id: step.id, instruction: step.instruction });
@@ -261,7 +287,10 @@ export async function runPlan(plan: Plan, deps: RunDeps): Promise<RunResult> {
       unlocked,
     };
     trace.push(decidedRound);
-    deps.observer?.roundDecided(decidedRound);
+    if (observer !== undefined) {
+      const seen = frozenRound(decidedRound);
+      tell(() => observer.roundDecided(seen));
+    }
     if (unlocked) continue;
     return finish(
       result.verdict === "refuted"

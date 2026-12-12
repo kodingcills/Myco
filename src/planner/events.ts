@@ -81,8 +81,8 @@ export function runEventsWriter(
 
   const write = (fields: Readonly<Record<string, unknown>>): boolean => {
     if (stopped !== undefined) return false;
-    const line = `${JSON.stringify({ ...(seq === 0 ? { schema: RUN_EVENTS_SCHEMA } : {}), seq, runId, ...fields })}\n`;
     try {
+      const line = `${JSON.stringify({ ...(seq === 0 ? { schema: RUN_EVENTS_SCHEMA } : {}), seq, runId, ...fields })}\n`;
       if (fd === undefined) fd = openSync(path, "wx");
       append(fd, line);
     } catch {

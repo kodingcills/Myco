@@ -73,7 +73,7 @@ import {
   statSync,
   writeFileSync,
 } from "node:fs";
-import { dirname, isAbsolute, relative, resolve } from "node:path";
+import { basename, dirname, isAbsolute, relative, resolve } from "node:path";
 import { isSafeId } from "../gate/api.ts";
 import { fileEvidenceReader, type TaskRegistry } from "../gate/gate.ts";
 import { loadPolicyConfig } from "../policy/config.ts";
@@ -334,8 +334,45 @@ function eventsFileProblem(
   } catch {
     return "--events must be in an existing folder";
   }
+  if (sameFileSpelledTwice(eventsFile, folder, traceFile))
+    return "--events must not be the --trace file";
   if (isWithin(folder, root)) return "--events must be outside the evidence root";
   return undefined;
+}
+
+/** A file name compared as a case-insensitive, normalising volume (macOS's default) would. */
+function foldedName(path: string): string {
+  return basename(resolve(path)).normalize("NFC").toLowerCase();
+}
+
+/**
+ * True when `--events` and `--trace` can name one file through different spellings: a
+ * symlinked folder, `..`, or names that differ only in case or Unicode form. The folders are
+ * compared by their real identity, the names case-folded. Two names that differ only in case
+ * are refused even on a case-sensitive volume: the operator picks another name, and nothing is
+ * ever lost to a volume this check guessed wrong about.
+ */
+function sameFileSpelledTwice(
+  eventsFile: string,
+  eventsFolder: string,
+  traceFile: string,
+): boolean {
+  if (foldedName(eventsFile) !== foldedName(traceFile)) return false;
+  let traceFolder: string;
+  try {
+    traceFolder = realpathSync(dirname(resolve(traceFile)));
+  } catch {
+    // No such folder: the trace cannot land in the events file's (existing) folder.
+    return false;
+  }
+  if (traceFolder === eventsFolder) return true;
+  try {
+    const a = statSync(eventsFolder);
+    const b = statSync(traceFolder);
+    return a.dev === b.dev && a.ino === b.ino;
+  } catch {
+    return true;
+  }
 }
 
 function lstatExists(path: string): boolean {
