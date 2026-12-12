@@ -36,21 +36,25 @@ export const R2_EXCLUSION_REASONS = [
 ] as const;
 export type R2ExclusionReason = (typeof R2_EXCLUSION_REASONS)[number];
 
-/** related_apps normalisation (candidateRule): lower-case, runs of '_' and whitespace to one space. */
-export const normaliseApp = (a: string) =>
-  a
-    .toLowerCase()
-    .replace(/[_\s]+/g, " ")
-    .trim();
+/**
+ * related_apps normalisation (candidateRule): lower-case, runs of '_' and whitespace to one space.
+ * Nothing else (no trim): the draft states nothing else.
+ */
+export const normaliseApp = (a: string) => a.toLowerCase().replace(/[_\s]+/g, " ");
 export const LIBREOFFICE_APP = /libreoffice|\bcalc\b|writer|impress/;
 
 /** Config step types that need Google account credentials (SETUP_NEEDS_CREDENTIALS). */
 const CREDENTIAL_STEPS = new Set(["googledrive", "login"]);
 /**
  * Commands that install packages from a live repository (NEEDS_LIVE_SITE: "apt-get, apt or pip
- * install"). Only an install triggers it, as the draft states; an `apt-get update` is no trigger.
+ * install"), read by the draft's wording only: the program word `apt-get`, `apt` or `pip`, then
+ * `install`, then its arguments up to the end of that shell command (`&&`, `||`, `;`, `|` or a
+ * newline). So `pip3 install` and `apt-get -y install` are not these forms. Only an install
+ * triggers it, as the draft states; an `apt-get update` or `apt update` is no trigger, and is read
+ * only so a reason text may name it.
  */
-const LIVE_INSTALL = /\b(apt-get|apt)\s+install\b|\bpip3?\s+install\b/g;
+const LIVE_INSTALL = /(?<![\w-])(apt-get|apt|pip)\s+install(?![\w-])([^&|;\n]*)/g;
+const APT_UPDATE = /(?<![\w-])(apt-get|apt)\s+update(?![\w-])/g;
 const URL_RE = /https?:\/\/[^\s"'<>\\)\]]+/g;
 const ALLOWED_HOST = "huggingface.co";
 
@@ -67,8 +71,13 @@ export interface R2ExclusionEvidence {
     readonly evaluator: readonly string[];
     readonly instruction: readonly string[];
   };
-  /** Live-repository install commands in the config, in order (e.g. "apt-get install"). */
+  /**
+   * Live-repository install commands in the config, in order, each with its arguments and with
+   * runs of whitespace as one space (e.g. "apt-get install sysstat").
+   */
   readonly liveInstalls: readonly string[];
+  /** `apt-get update` / `apt update` commands in the config, in order (no trigger; see above). */
+  readonly aptUpdates: readonly string[];
   readonly chromeInRelatedApps: boolean;
 }
 
@@ -198,9 +207,13 @@ export function exclusionEvidence(task: Record<string, unknown>): R2ExclusionEvi
     ...(runsSocat(postconfig) ? ["postconfig"] : []),
   ];
   const liveInstalls: string[] = [];
-  for (const s of config)
-    for (const m of commandText(s).matchAll(LIVE_INSTALL))
-      liveInstalls.push(m[0].replace(/\s+/g, " "));
+  const aptUpdates: string[] = [];
+  for (const s of config) {
+    const cmd = commandText(s);
+    for (const m of cmd.matchAll(LIVE_INSTALL))
+      liveInstalls.push(`${m[1]} install ${m[2] as string}`.replace(/\s+/g, " ").trim());
+    for (const m of cmd.matchAll(APT_UPDATE)) aptUpdates.push(`${m[1]} update`);
+  }
   const apps = asList(task.related_apps).filter((a): a is string => typeof a === "string");
   return {
     credentialSteps,
@@ -212,6 +225,7 @@ export function exclusionEvidence(task: Record<string, unknown>): R2ExclusionEvi
       instruction: hostsIn(typeof task.instruction === "string" ? task.instruction : ""),
     },
     liveInstalls,
+    aptUpdates,
     chromeInRelatedApps: apps.some((a) => normaliseApp(a) === "chrome"),
   };
 }
@@ -238,10 +252,13 @@ export function exclusionReasons(e: R2ExclusionEvidence): R2ExclusionReason[] {
  * host the text names is one the metadata has, and the reverse), the install commands, and
  * whether chrome is in related_apps.
  *
- * A NEEDS_LIVE_SITE text is clauses joined by "; ", each one of: "host <h>" or "hosts <h>, <h>"
- * (with " in the instruction" when the hosts appear only there), "config runs <commands>",
- * "chrome in related_apps". Free words are allowed only as one parenthesised note at the end. Any
- * other clause (a negation, an extra claim) is "unreadable clause".
+ * A NEEDS_LIVE_SITE text is clauses joined by "; ", each at most once and each one of:
+ * "host <h>" or "hosts <h>, <h>" (with " in the instruction" when the hosts appear only there),
+ * "config runs <part> and <part> …", "chrome in related_apps". Each part of "config runs" is one
+ * install command with its arguments, or an `apt-get update` / `apt update` the config runs; the
+ * install commands stated must be exactly the ones derived, in order. Free words are allowed only
+ * as one parenthesised note at the end (the test pins the notes by exact text). Any other clause
+ * or part (a negation, an extra claim, a repeated clause) is "unreadable clause".
  */
 export function reasonTextProblems(
   reason: R2ExclusionReason,
@@ -278,6 +295,13 @@ export function reasonTextProblems(
         else if (clause === "chrome in related_apps" && !chrome) chrome = true;
         else unreadable = true;
       }
+      const statedInstalls: string[] = [];
+      let updates = true;
+      for (const part of runs === undefined ? [] : runs.split(" and ")) {
+        if (/^(apt-get|apt) update$/.test(part)) updates &&= e.aptUpdates.includes(part);
+        else if (/^(apt-get|apt|pip) install \S/.test(part)) statedInstalls.push(part);
+        else unreadable = true;
+      }
       if (unreadable) p.push("unreadable clause");
       const { config, evaluator, instruction } = e.liveHosts;
       const hosts = [...new Set([...config, ...evaluator, ...instruction])].sort();
@@ -290,9 +314,8 @@ export function reasonTextProblems(
       const instructionOnly = instruction.length > 0 && config.length + evaluator.length === 0;
       if ((hostClause?.inInstruction ?? false) !== instructionOnly) p.push("host location");
       if (chrome !== e.chromeInRelatedApps) p.push("chrome");
-      if ((runs !== undefined) !== e.liveInstalls.length > 0) p.push("installs");
-      for (const cmd of e.liveInstalls)
-        if (runs === undefined || !runs.includes(cmd)) p.push(`install ${cmd}`);
+      if (JSON.stringify(statedInstalls) !== JSON.stringify(e.liveInstalls)) p.push("installs");
+      if (!updates) p.push("updates");
       break;
     }
   }
@@ -421,16 +444,45 @@ export function r2DraftDrift(derived: R2TaskSet, draft: unknown): string[] {
   if (fb.count !== want.fallbackAfterExclusion) p.push("COUNT_DIFFERS fallbackRule.count");
   if (fb.countBeforeExclusion !== want.fallbackBeforeExclusion)
     p.push("COUNT_DIFFERS fallbackRule.countBeforeExclusion");
+  p.push(...fallbackDerivationProblems(fb.derivation, derived));
   return p;
+}
+
+/**
+ * `fallbackRule.derivation` restates the fallback tasks (before exclusion) with their task-file
+ * hashes: "Remaining: <id8> (taskFileSha256 <hash>), <id8> (<hash>), …." Those pairs must be the
+ * derived ones, in id order. Its round-1 part (which of the round-1 rule's tasks drop, and why)
+ * restates a rule this draft no longer states and is out of item 4's scope, as is
+ * `fallbackRule.roundOneCount`.
+ */
+function fallbackDerivationProblems(derivation: unknown, derived: R2TaskSet): string[] {
+  const unreadable = ["FALLBACK_DERIVATION_UNREADABLE fallbackRule.derivation"];
+  if (typeof derivation !== "string") return unreadable;
+  const m = /(?:^|\. )Remaining: (.*?)\.(?: |$)/s.exec(derivation);
+  if (m === null) return unreadable;
+  const stated: string[] = [];
+  for (const [i, entry] of (m[1] as string).split(", ").entries()) {
+    const e = new RegExp(
+      `^([0-9a-f]{8}) \\(${i === 0 ? "taskFileSha256 " : ""}([0-9a-f]{64})\\)$`,
+    ).exec(entry);
+    if (e === null) return unreadable;
+    stated.push(`${e[1]} ${e[2]}`);
+  }
+  const hash = new Map(derived.candidates.map((c) => [c.taskId, c.taskFileSha256]));
+  const want = derived.fallback.map((id) => `${id.slice(0, 8)} ${hash.get(id)}`);
+  return JSON.stringify(stated) === JSON.stringify(want)
+    ? []
+    : ["FALLBACK_DERIVATION_DIFFERS fallbackRule.derivation"];
 }
 
 /**
  * Does `exclusionRule.counts.statement` restate the derived counts? It must open with
  * "Primary: <candidates> candidates before, <primary> after (-<n> <REASON>, …, by first reason)."
- * listing every reason with a non-zero first-reason count, in precedence order, then
+ * listing every reason with a non-zero first-reason count, in precedence order, then directly
  * "Fallback: the narrowed rule gives <n> tasks, and exclusion removes <none|n> of them
  * (<before> before, <after> after)." Its later sentences, on the round-1 fallback, restate history
- * from a rule this draft no longer states; they are not derived here (out of item 4's scope).
+ * from a rule this draft no longer states; they are not derived here (out of item 4's scope), and
+ * the test pins them by exact text.
  */
 export function countsStatementProblems(
   statement: unknown,
@@ -458,10 +510,14 @@ export function countsStatementProblems(
     );
     if (JSON.stringify(listed) !== JSON.stringify(expected)) p.push("by first reason");
   }
+  // The fallback sentence follows the primary sentence directly; if that is unreadable, it is
+  // looked for as any sentence.
+  const fallbackSentence =
+    "Fallback: the narrowed rule gives (\\d+) tasks?, and exclusion removes (none|\\d+) of them \\((\\d+) before, (\\d+) after\\)\\.";
   const fb =
-    /(?:^|\. )Fallback: the narrowed rule gives (\d+) tasks?, and exclusion removes (none|\d+) of them \((\d+) before, (\d+) after\)\./.exec(
-      statement,
-    );
+    prim === null
+      ? new RegExp(`(?:^|\\. )${fallbackSentence}`).exec(statement)
+      : new RegExp(`^${fallbackSentence}`).exec(statement.slice(prim[0].length));
   if (fb === null) p.push("fallback sentence unreadable");
   else {
     const removed = fb[2] === "none" ? 0 : Number(fb[2]);

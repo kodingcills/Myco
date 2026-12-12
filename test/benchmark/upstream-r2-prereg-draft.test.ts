@@ -471,6 +471,12 @@ describe("R2 pre-registration draft v1: shape", () => {
     expect(read(DRAFT_MD).replace(/\s+/g, " ")).toContain(
       "Out of item 4's scope and not compared: the statement's round-1 fallback history",
     );
+    for (const text of [i4.basis as string, read(DRAFT_MD).replace(/\s+/g, " ")]) {
+      expect(text).toMatch(
+        /fallbackRule\.roundOneCount`? \(21\) and the rest of `?fallbackRule\.derivation/,
+      );
+      expect(text).toContain("the three fallback");
+    }
     // The ruled count is the smallest trials per task with P(k >= 20) >= 0.8 at 21/115.
     const p = 21 / 115;
     const smallest = [1, 2, 3, 4, 5, 6].find((m) => binomTail(35 * m, 20, p) >= 0.8);
