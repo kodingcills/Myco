@@ -5,11 +5,16 @@
  * Grading goes through `gradeMeasuredR1Root` with its `gradeRun` seam faked (no run stamp, no
  * VM). The real root is never touched.
  */
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { describe, expect, it } from "vitest";
+import { loadV7Registration, renderStoryboard } from "../../scripts/r1-false-done-demo.ts";
 import {
   buildFalseDoneDemo,
+  type DemoPair,
+  type DemoTask,
   type FalseDoneDemo,
   GATE_ARM,
   missDiscrepancy,
@@ -195,6 +200,15 @@ function demoOf(trials: Trial[]): FalseDoneDemo {
   const { r } = build(trials);
   if (!r.ok) throw new Error(r.codes.join(" "));
   return r.demo;
+}
+
+/** A synthetic registration: every task in the trial table, with a plain instruction. */
+function regOf(trials: Trial[]): { tasks: ReadonlyMap<string, DemoTask> } {
+  return {
+    tasks: new Map(
+      trials.map((t) => [t.task, { domain: "libreoffice_calc", instruction: `Do ${t.task}.` }]),
+    ),
+  };
 }
 
 describe("false-done demo: selection", () => {
@@ -385,7 +399,7 @@ describe("false-done storyboard page", () => {
   ] as const) {
     it(`always states the misses against the bar and never claims full coverage (${name})`, () => {
       const d = demoOf(mutate(scenario()));
-      const html = renderFalseDoneStoryboard(d);
+      const html = renderFalseDoneStoryboard(d, regOf(scenario()));
       expect(html).toContain(missSentence(d));
       expect(missSentence(d)).toMatch(
         new RegExp(`the gate missed ${d.counts.misses} false DONEs?`),
@@ -398,7 +412,7 @@ describe("false-done storyboard page", () => {
   it("is static: no script, no external fetch, no host path", () => {
     const { root, r } = build(scenario());
     if (!r.ok) throw new Error(r.codes.join(" "));
-    const html = renderFalseDoneStoryboard(r.demo);
+    const html = renderFalseDoneStoryboard(r.demo, regOf(scenario()));
     expect(html).not.toMatch(/<script|<iframe|<img|<link|src=|@import|url\(/i);
     expect(html).toContain("default-src 'none'");
     expect(html).not.toContain(root);
@@ -413,14 +427,14 @@ describe("false-done storyboard page", () => {
   it("escapes text from the data", () => {
     const d = demoOf(scenario());
     const evil = { ...d, root: "<b>x</b>" };
-    expect(renderFalseDoneStoryboard(evil)).not.toContain("<b>x</b>");
+    expect(renderFalseDoneStoryboard(evil, regOf(scenario()))).not.toContain("<b>x</b>");
   });
 
   it("the committed page and data match each other and keep the miss sentence", () => {
     const dir = join(REPO, "docs/product/demo-false-done-r1");
     const demo = JSON.parse(readFileSync(join(dir, "demo.json"), "utf8")) as FalseDoneDemo;
     const html = readFileSync(join(dir, "storyboard.html"), "utf8");
-    expect(html).toBe(renderFalseDoneStoryboard(demo));
+    expect(html).toBe(renderFalseDoneStoryboard(demo, loadV7Registration()));
     expect(demo.counts.misses).toBe(3);
     expect(html).toContain("the gate missed 3 false DONEs");
     for (const re of FORBIDDEN) expect(html, String(re)).not.toMatch(re);
@@ -428,7 +442,7 @@ describe("false-done storyboard page", () => {
 
   it("states the refused-but-passed and refused-then-accepted counts in the strip and in words, above the lists", () => {
     const d = demoOf(scenario());
-    const html = renderFalseDoneStoryboard(d);
+    const html = renderFalseDoneStoryboard(d, regOf(scenario()));
     const strip = html.indexOf('<ul class="counts">');
     const lists = html.indexOf('<div class="cols">');
     for (const s of [
@@ -448,7 +462,7 @@ describe("false-done storyboard page", () => {
 
   it("scopes the counts in the lede: a gate false-accept measurement, not an OSWorld score", () => {
     const d = demoOf(scenario());
-    const html = renderFalseDoneStoryboard(d);
+    const html = renderFalseDoneStoryboard(d, regOf(scenario()));
     expect(scopeSentence(d)).toBe(
       "These counts measure gate false accepts on 11 LibreOffice tasks from OSWorld, with one agent, one budget and one environment. They are not an OSWorld score.",
     );
@@ -494,5 +508,308 @@ describe("false-done storyboard page", () => {
     expect(html).toContain(
       "2 catches scored above 0 but below a pass, near-passes: 4bcb1253 (0.9977) and 455d3c66 (0.9588).",
     );
+  });
+
+  // #1294: the "Refused, then verified" list, read from the HTML a viewer sees.
+  const DIR = join(REPO, "docs/product/demo-false-done-r1");
+  const DEMO_JSON_SHA256 = "048dab3b2ff517429c4e351e8fa42c3ab40f8ea715c3cadbbef3f868a5fa96eb";
+  const committed = () => ({
+    demo: JSON.parse(readFileSync(join(DIR, "demo.json"), "utf8")) as FalseDoneDemo,
+    html: readFileSync(join(DIR, "storyboard.html"), "utf8"),
+  });
+  /** The committed page and a fresh render of the committed data: each must hold on its own. */
+  const pages = (): [string, FalseDoneDemo, string][] => {
+    const { demo, html } = committed();
+    return [
+      ["committed", demo, html],
+      ["rendered", demo, renderFalseDoneStoryboard(demo, loadV7Registration())],
+    ];
+  };
+  const esc = (s: string) =>
+    s
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;");
+  function cards(html: string) {
+    return [...html.matchAll(/<article class="card recovered">([\s\S]*?)<\/article>/g)].map((m) => {
+      const body = m[1] ?? "";
+      return {
+        runId: /<code class="run">([^<]*)<\/code>/.exec(body)?.[1] ?? "",
+        instr: /<p class="instr">([\s\S]*?)<\/p>/.exec(body)?.[1] ?? "",
+        decisions: [...body.matchAll(/<li class="(?:acc|ref)">([\s\S]*?)<\/li>/g)].map(
+          (x) => x[1] ?? "",
+        ),
+        grade: /<p class="grade">([\s\S]*?)<\/p>/.exec(body)?.[1] ?? "",
+      };
+    });
+  }
+  const shown = (d: { seq: number; verdict: string; accepted: boolean; reasonCodes: string[] }) =>
+    `DONE claim ${d.seq}: gate <b>${d.verdict}</b> (${d.accepted ? "accepted" : "refused"})<span class="codes">${d.reasonCodes.join(", ")}</span>`;
+  /** Gate arm, accepted, passed, with at least one refusal: computed here, not by the module. */
+  const expectedRecovered = (demo: FalseDoneDemo) =>
+    demo.pairs
+      .filter(
+        (p) =>
+          p.arm === GATE_ARM &&
+          p.gateAccepted === true &&
+          p.grader.status === "pass" &&
+          (p.hookDecisions ?? []).some((d) => !d.accepted),
+      )
+      .map((p) => p.runId);
+  function section(html: string): string {
+    const start = html.indexOf('<section class="recovered">');
+    const end = html.indexOf("</section>", start);
+    expect(start).toBeGreaterThan(0);
+    expect(end).toBeGreaterThan(start);
+    return html.slice(start, end);
+  }
+
+  it("T1: the page lists exactly the 20 refused-then-verified gate-arm trials (committed and rendered)", () => {
+    for (const [which, demo, html] of pages()) {
+      const list = cards(html).map((c) => c.runId);
+      expect(list, which).toHaveLength(20);
+      expect(list, which).toEqual(expectedRecovered(demo));
+      expect(list.length, which).toBe(demo.counts.gateArmRefusedThenAcceptedPassed);
+      expect(
+        list.filter((r) => /^mr1v7b-(2cd43775|ac1b39ff)-/.test(r)),
+        which,
+      ).toHaveLength(2);
+      const listed = new Set([...demo.catches, ...demo.misses].map((t) => t.runId));
+      const refusedButPassed = demo.pairs
+        .filter(
+          (p) =>
+            p.arm === GATE_ARM &&
+            (p.doneClaims ?? 0) > 0 &&
+            p.gateAccepted === false &&
+            p.grader.status === "pass",
+        )
+        .map((p) => p.runId);
+      expect(listed.size).toBe(18);
+      expect(refusedButPassed).toHaveLength(62);
+      for (const r of [...listed, ...refusedButPassed]) expect(list, which).not.toContain(r);
+    }
+  });
+
+  it("T2: each card lists that pair's hook decisions in seq order, none hidden, the accepted verified one last", () => {
+    for (const [which, demo, html] of pages()) {
+      const byRun = new Map(demo.pairs.map((p) => [p.runId, p]));
+      let threeClaims = 0;
+      for (const c of cards(html)) {
+        const at = `${which} ${c.runId}`;
+        const ds = [...(byRun.get(c.runId)?.hookDecisions ?? [])].sort((a, b) => a.seq - b.seq);
+        expect(ds.length, at).toBeGreaterThan(1);
+        expect(c.decisions, at).toEqual(
+          ds.map((d) => shown({ ...d, reasonCodes: [...d.reasonCodes] })),
+        );
+        expect(c.decisions.at(-1), at).toMatch(/gate <b>verified<\/b> \(accepted\)/);
+        expect(
+          c.decisions.slice(0, -1).every((x) => x.includes("(refused)")),
+          at,
+        ).toBe(true);
+        expect(c.grade, at).toBe("OSWorld evaluator: <b>pass</b> (score 1)");
+        if (ds.length === 3) threeClaims++;
+      }
+      expect(threeClaims, which).toBe(2);
+    }
+  });
+
+  it("T3: framed honestly: the caveat sits beside the section, no catch wording in it, catches and misses unchanged", () => {
+    for (const [which, demo, html] of pages()) {
+      const caveat = /<p class="caveat">([^<]*)<\/p>\s*<section class="recovered">/.exec(html)?.[1];
+      expect(caveat, which).toContain("cannot confirm the earlier");
+      expect(caveat, which).toContain("These are not catches");
+      expect(caveat, which).toContain("the evaluator grades only the final state");
+      const s = section(html);
+      expect(s, which).toContain("Refused, then verified: 20");
+      expect(s, which).not.toMatch(/caught|catch|recovery rate|%|fixed/i);
+      for (const re of FORBIDDEN) expect(html, `${which} ${re}`).not.toMatch(re);
+      expect(html, which).toContain("<li>catches: 15</li>");
+      expect(html, which).toContain("Caught: 15");
+      expect(html.match(/class="card catch"/g), which).toHaveLength(15);
+      expect(html, which).toContain(`<p class="bar"><b>${missSentence(demo)}</b></p>`);
+      expect(html, which).not.toContain("Not shown in either list");
+    }
+  });
+
+  describe("T4: fails closed on malformed data", () => {
+    const reg = regOf(scenario());
+    const SEL = "mr1v7b-p2000000";
+    const dec = (seq: number, verdict: string, accepted: boolean) => ({
+      seq,
+      verdict,
+      accepted,
+      reasonCodes: [accepted ? "ORACLE_PASS" : "ORACLE_FAIL", "CLAIM_RECORDED"],
+    });
+    const withPair = (patch: Record<string, unknown>): FalseDoneDemo => {
+      const d = demoOf(scenario());
+      return {
+        ...d,
+        pairs: d.pairs.map((p) => (p.runId === SEL ? ({ ...p, ...patch } as DemoPair) : p)),
+      };
+    };
+    const base = demoOf(scenario());
+    const cases: [string, FalseDoneDemo, ReturnType<typeof regOf>, RegExp][] = [
+      [
+        "a derived count that differs from counts",
+        { ...base, counts: { ...base.counts, gateArmRefusedThenAcceptedPassed: 2 } },
+        reg,
+        /RECOVERED_COUNT_MISMATCH/,
+      ],
+      ["null hookDecisions", withPair({ hookDecisions: null }), reg, /DECISIONS_MALFORMED/],
+      ["empty hookDecisions", withPair({ hookDecisions: [] }), reg, /DECISIONS_MALFORMED/],
+      [
+        "array-wrapped hookDecisions",
+        withPair({ hookDecisions: [[dec(1, "refuted", false), dec(2, "verified", true)]] }),
+        reg,
+        /DECISIONS_MALFORMED/,
+      ],
+      [
+        "an accepted decision that is not last",
+        withPair({ hookDecisions: [dec(1, "verified", true), dec(2, "refuted", false)] }),
+        reg,
+        /ACCEPT_NOT_LAST/,
+      ],
+      [
+        "a seq gap (1, 3: a decision missing)",
+        withPair({ hookDecisions: [dec(1, "refuted", false), dec(3, "verified", true)] }),
+        reg,
+        /DECISIONS_MALFORMED/,
+      ],
+      [
+        "a duplicate seq (1, 1: a decision doubled)",
+        withPair({ hookDecisions: [dec(1, "refuted", false), dec(1, "verified", true)] }),
+        reg,
+        /DECISIONS_MALFORMED/,
+      ],
+      [
+        "an unregistered task",
+        base,
+        { tasks: new Map([...reg.tasks].filter(([k]) => k !== "p2000000")) },
+        /TASK_UNREGISTERED/,
+      ],
+    ];
+
+    it("the well-formed fixture renders one card", () => {
+      expect(cards(renderFalseDoneStoryboard(base, reg)).map((c) => c.runId)).toEqual([SEL]);
+    });
+
+    it("records stored out of seq order are listed in seq order", () => {
+      const d = withPair({ hookDecisions: [dec(2, "verified", true), dec(1, "refuted", false)] });
+      const [card, ...rest] = cards(renderFalseDoneStoryboard(d, reg));
+      expect(rest).toHaveLength(0);
+      expect(card?.decisions).toEqual([
+        shown(dec(1, "refuted", false)),
+        shown(dec(2, "verified", true)),
+      ]);
+    });
+
+    for (const [name, demo, r, code] of cases) {
+      it(`throws and the script refuses (exit 3, no page) on ${name}`, () => {
+        expect(() => renderFalseDoneStoryboard(demo, r)).toThrow(code);
+        const run = renderStoryboard(demo, r);
+        expect(run.exit).toBe(3);
+        expect(run).not.toHaveProperty("html");
+        if (run.exit === 3) expect(run.lines.join("\n")).toMatch(code);
+      });
+    }
+
+    it("the script's --rerender writes nothing and exits 3 on a count mismatch", () => {
+      const dir = tempDir("r1-false-done-rerender-");
+      const demo = committed().demo;
+      const bad = { ...demo, counts: { ...demo.counts, gateArmRefusedThenAcceptedPassed: 21 } };
+      writeFileSync(join(dir, "demo.json"), `${JSON.stringify(bad, null, 2)}\n`);
+      const r = spawnSync(
+        process.execPath,
+        ["--import", "tsx", "scripts/r1-false-done-demo.ts", "--rerender", "--out", dir],
+        { cwd: REPO, encoding: "utf8", timeout: 60_000 },
+      );
+      expect(r.status).toBe(3);
+      expect(r.stdout).toContain("REFUSED RECOVERED_COUNT_MISMATCH");
+      expect(existsSync(join(dir, "storyboard.html"))).toBe(false);
+    }, 60_000);
+  });
+
+  it("T5: excludes accepted-first-try, refused-then-accepted but failed or ungradable, and the self-check arm", () => {
+    const trials: Trial[] = [
+      ...scenario(),
+      { task: "q1000000", arm: GATE_ARM, decisions: [REFUTED, VERIFIED], status: "ungradable" },
+      { task: "q1000000", arm: NO_GATE_ARM, status: "fail", lastAction: "DONE" },
+      {
+        task: "q1000000",
+        arm: SELF_CHECK_ARM,
+        decisions: [{ verdict: "reverify", accepted: false }],
+        status: "fail",
+      },
+    ];
+    const d0 = demoOf(trials);
+    const sel = d0.pairs.find((p) => p.runId === "mr1v7b-p2000000");
+    // The self-check arm with the selected trial's history, accepted and passed.
+    const d: FalseDoneDemo = {
+      ...d0,
+      pairs: d0.pairs.map((p) =>
+        p.runId === "mr1v7c-p1000000" && sel
+          ? {
+              ...p,
+              hookDecisions: sel.hookDecisions,
+              doneClaims: sel.doneClaims,
+              gateAccepted: true,
+              grader: sel.grader,
+            }
+          : p,
+      ),
+    };
+    expect(d.pairs.find((p) => p.runId === "mr1v7b-08aced46")?.grader.status).toBe("fail");
+    expect(d.pairs.find((p) => p.runId === "mr1v7b-q1000000")?.gateAccepted).toBe(true);
+    expect(d.pairs.find((p) => p.runId === "mr1v7b-p1000000")?.doneClaims).toBe(1);
+    const list = cards(renderFalseDoneStoryboard(d, regOf(trials))).map((c) => c.runId);
+    expect(list).toEqual(["mr1v7b-p2000000"]);
+  });
+
+  it("T6: nothing re-graded: demo.json pinned, the committed page is its render, renders are stable", () => {
+    const digest = createHash("sha256")
+      .update(readFileSync(join(DIR, "demo.json")))
+      .digest("hex");
+    expect(digest).toBe(DEMO_JSON_SHA256);
+    const { demo, html } = committed();
+    const a = renderFalseDoneStoryboard(demo, loadV7Registration());
+    expect(html).toBe(a);
+    expect(renderFalseDoneStoryboard(demo, loadV7Registration())).toBe(a);
+  });
+
+  it("T7: static and leak-free with the new section; instruction text is escaped", () => {
+    const { html } = committed();
+    expect(html).not.toMatch(/<script|<iframe|<img|<link|src=|@import|url\(/i);
+    expect(html).toContain(
+      `content="default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'"`,
+    );
+    expect(html).not.toMatch(/\/Users\/|\/home\/|\/private\/|\/tmp\/|MycoRuns/);
+    const reg = regOf(scenario());
+    const evil = {
+      tasks: new Map(reg.tasks).set("p2000000", {
+        domain: "libreoffice_calc",
+        instruction: `<script>alert("x")</script> & 'y'`,
+      }),
+    };
+    const out = renderFalseDoneStoryboard(demoOf(scenario()), evil);
+    expect(out).not.toContain("<script>");
+    expect(cards(out)[0]?.instr).toBe(esc(`<script>alert("x")</script> & 'y'`));
+  });
+
+  it("each committed card shows its registered instruction, or says why it is withheld", () => {
+    const reg = loadV7Registration();
+    const withheld: string[] = [];
+    for (const c of cards(committed().html)) {
+      const taskId = c.runId.replace(/^mr1v7b-(r\d+-)?/, "");
+      const instr = reg.tasks.get(taskId)?.instruction;
+      expect(instr, c.runId).toBeTypeOf("string");
+      if (FORBIDDEN.some((re) => re.test(instr ?? ""))) {
+        withheld.push(taskId.slice(0, 8));
+        expect(c.instr).toMatch(/^Instruction not shown here: /);
+        expect(c.instr).toContain(`task ${taskId}`);
+      } else expect(c.instr, c.runId).toBe(esc(instr ?? ""));
+    }
+    expect(withheld).toEqual(["2cd43775"]);
   });
 });
