@@ -2726,6 +2726,26 @@ describe("R2 task set pinned (draft open item 4)", () => {
         ],
       ),
     );
+    // fallbackRule.derivation's list is read at "Remaining: " and its first label as written: a
+    // word in another letter case leaves the list unreadable ("Remaining: " also ends the pinned
+    // head; the label is inside the list, which only the importer reads).
+    for (const [from, to, head] of [
+      ["Remaining: ", "remaining: ", true],
+      ["(taskFileSha256 ", "(taskfilesha256 ", false],
+    ] as const)
+      wordCells.push([
+        `fallbackRule.derivation | words changed: ${JSON.stringify(from)} → ${JSON.stringify(to)} | the record`,
+        (d) => {
+          const fb = sel(d).fallbackRule as Obj;
+          const s = fb.derivation as string;
+          if (s.split(from).length !== 2) throw new Error(`derivation lacks one ${from}`);
+          fb.derivation = s.replace(from, to);
+        },
+        () => [
+          "FALLBACK_DERIVATION_UNREADABLE fallbackRule.derivation",
+          ...(head ? ["DERIVATION_TEXT_DIFFERS"] : []),
+        ],
+      ]);
     it.each(wordCells)("%s", (_name, mutate, want) => {
       const d = freshDraft();
       mutate(d);
