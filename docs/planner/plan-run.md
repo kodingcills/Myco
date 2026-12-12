@@ -933,11 +933,9 @@ Rules:
   symlink or not), or a folder that is a symlink into the evidence root. The events file is
   then opened as that checked real folder plus its name. Only `..` itself goes up: a folder
   under the evidence root whose name merely starts with `..` (`..x`, `...`) is inside it and
-  refused. The folders are also compared by device and inode, so the evidence root is found
-  under `--events` even where the text of the two real paths differs (another case on a
-  case-insensitive volume, a bind mount). A file name that differs from the `--trace` name
-  only in case, in the same folder, is refused on every volume, since on a case-insensitive
-  one it is the same file; names are folded fully, so `ſ` matches `s` and `ß` matches `ss`.
+  refused. A file name that differs from the `--trace` name only in case, in the same folder,
+  is refused on every volume, since on a case-insensitive one it is the same file; names are
+  folded fully, so `ſ` matches `s` and `ß` matches `ss`.
 - **The run never depends on its followers.** If writing the events fails, or the code that
   watches the run throws, the run goes on exactly as without `--events`: the same verdicts,
   unlocks, outcome and trace.

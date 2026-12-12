@@ -311,31 +311,13 @@ interface Invocation {
 /**
  * True when `path` is `root` or lies under it. Both must already be real paths. Only `..`
  * itself or a leading `..` path segment goes up, so a folder under the root named `..x` or
- * `...` is under it; a `rel` that is absolute (another drive or root) is outside. As the
- * same-file check does, the folders are also compared by identity: `path` is within when the
- * root's device and inode are those of `path` or of any folder above it, so a root the text
- * comparison misses (another case on a case-insensitive volume, a bind mount) is still found.
- * A folder that cannot be looked at counts as within: the check fails closed.
+ * `...` is under it; a `rel` that is absolute (another drive or root) is outside. The same
+ * form as `--guest-vm`'s and `--policy-config`'s checks (`c1-guest.ts`, `policy/config.ts`).
  */
 function isWithin(path: string, root: string): boolean {
   const rel = relative(root, path);
   const goesUp = rel === ".." || rel.startsWith(`..${sep}`);
-  if (rel === "" || (!goesUp && !isAbsolute(rel))) return true;
-  return rootIsAtOrAbove(path, root);
-}
-
-/** True when `root` is, by device and inode, `path` or a folder above it (or either cannot be looked at). */
-function rootIsAtOrAbove(path: string, root: string): boolean {
-  try {
-    const target = statSync(root);
-    for (let at = path; ; at = dirname(at)) {
-      const here = statSync(at);
-      if (here.dev === target.dev && here.ino === target.ino) return true;
-      if (dirname(at) === at) return false;
-    }
-  } catch {
-    return true;
-  }
+  return rel === "" || (!goesUp && !isAbsolute(rel));
 }
 
 /**
