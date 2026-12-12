@@ -73,7 +73,7 @@ import {
   statSync,
   writeFileSync,
 } from "node:fs";
-import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { isSafeId } from "../gate/api.ts";
 import { fileEvidenceReader, type TaskRegistry } from "../gate/gate.ts";
 import { loadPolicyConfig } from "../policy/config.ts";
@@ -308,10 +308,34 @@ interface Invocation {
   readonly firstRun: boolean;
 }
 
-/** True when `path` is `root` or lies under it. Both must already be real paths. */
+/**
+ * True when `path` is `root` or lies under it. Both must already be real paths. Only `..`
+ * itself or a leading `..` path segment goes up, so a folder under the root named `..x` or
+ * `...` is under it; a `rel` that is absolute (another drive or root) is outside. As the
+ * same-file check does, the folders are also compared by identity: `path` is within when the
+ * root's device and inode are those of `path` or of any folder above it, so a root the text
+ * comparison misses (another case on a case-insensitive volume, a bind mount) is still found.
+ * A folder that cannot be looked at counts as within: the check fails closed.
+ */
 function isWithin(path: string, root: string): boolean {
   const rel = relative(root, path);
-  return rel === "" || (!rel.startsWith("..") && !isAbsolute(rel));
+  const goesUp = rel === ".." || rel.startsWith(`..${sep}`);
+  if (rel === "" || (!goesUp && !isAbsolute(rel))) return true;
+  return rootIsAtOrAbove(path, root);
+}
+
+/** True when `root` is, by device and inode, `path` or a folder above it (or either cannot be looked at). */
+function rootIsAtOrAbove(path: string, root: string): boolean {
+  try {
+    const target = statSync(root);
+    for (let at = path; ; at = dirname(at)) {
+      const here = statSync(at);
+      if (here.dev === target.dev && here.ino === target.ino) return true;
+      if (dirname(at) === at) return false;
+    }
+  } catch {
+    return true;
+  }
 }
 
 /**
@@ -361,9 +385,13 @@ function eventsFileProblem(
   return { open: join(folder, name) };
 }
 
-/** A file name compared as a case-insensitive, normalising volume (macOS's default) would. */
+/**
+ * A file name compared as a case-insensitive, normalising volume (macOS's default) would, or
+ * more broadly: upper case then lower case, so letters `toLowerCase` alone leaves apart (`ſ`
+ * and `s`, `ß` and `ss`) fold together. Folding too much only refuses a name; never too little.
+ */
 function foldedName(name: string): string {
-  return name.normalize("NFC").toLowerCase();
+  return name.normalize("NFC").toUpperCase().toLowerCase().normalize("NFC");
 }
 
 /**

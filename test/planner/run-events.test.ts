@@ -495,6 +495,38 @@ describe("#1311 A: --events is checked before anything runs", () => {
     expect(readdirSync(join(root, RUN_ID)).sort()).toEqual(before);
   });
 
+  it("a folder under the evidence root whose name starts with `..` (`..x`, `..x/y`, `...`) is inside it: exit 3, nothing acts, the root gains nothing", async () => {
+    for (const sub of ["..x", "..x/y", "..."]) {
+      const root = seededRoot();
+      const folder = join(root, ...sub.split("/"));
+      mkdirSync(folder, { recursive: true });
+      const argv = args({ "--evidence-root": root, "--events": join(folder, "events.jsonl") });
+      await expectRefusedAtArgs(argv, [root, folder, join(root, RUN_ID)]);
+      const r = await follow(argv);
+      expect(r.err).toContain("--events must be outside the evidence root");
+      expect(existsSync(join(folder, "events.jsonl"))).toBe(false);
+    }
+  });
+
+  it("a folder named `..x` or `...` next to the evidence root (outside it) still runs, and the events land there", async () => {
+    for (const name of ["..x", "..."]) {
+      const base = tempDir("myco-plan-events-dots-");
+      const root = join(base, "root");
+      mkdirSync(join(root, RUN_ID), { recursive: true });
+      for (const id of DIAMOND_ORDER)
+        copyFileSync(join(FIX, "state", "empty.json"), join(root, RUN_ID, `${id}.json`));
+      mkdirSync(join(base, name));
+      const events = join(base, name, "events.jsonl");
+      const argv = args({ "--evidence-root": root, "--events": events });
+      const r = await follow(argv);
+      expect(r.code).toBe(PLAN_RUN_EXIT.ALL_VERIFIED);
+      const written = readEvents(events);
+      expectWellFormed(written);
+      expect(written.at(-1)).toMatchObject({ kind: "run-ended" });
+      expect(readdirSync(root).sort()).toEqual([RUN_ID]);
+    }
+  });
+
   it("an empty value, a flag as the value, or --events given twice is usage (exit 3)", async () => {
     const base = args();
     const at = base.indexOf("--events");
@@ -676,6 +708,37 @@ describe("#1311 A: --events naming the --trace file through another spelling is 
       }
     },
   );
+
+  it.skipIf(!CASE_INSENSITIVE_TMP)(
+    "--evidence-root spelled in another case on a case-insensitive volume: --events inside the real root is refused (exit 3) (skipped where the temp volume is case-sensitive)",
+    async () => {
+      const base = tempDir("myco-plan-events-case-");
+      const root = join(base, "root");
+      mkdirSync(join(root, RUN_ID), { recursive: true });
+      for (const id of DIAMOND_ORDER)
+        copyFileSync(join(FIX, "state", "empty.json"), join(root, RUN_ID, `${id}.json`));
+      mkdirSync(join(root, "sub"));
+      const argv = args({
+        "--evidence-root": join(base, "ROOT"),
+        "--events": join(root, "sub", "events.jsonl"),
+      });
+      await expectRefusedAtArgs(argv, [root, join(root, "sub"), join(root, RUN_ID)]);
+    },
+  );
+
+  it("names that only full case folding equates (`ſ` and `s`, `ß` and `ss`) in the same folder are refused (exit 3) on any volume", async () => {
+    const base = tempDir("myco-plan-events-fold-");
+    const out = join(base, "out");
+    mkdirSync(out);
+    for (const [trace, events] of [
+      ["trace.json", "trace.jſon"],
+      ["straße.json", "STRASSE.json"],
+    ] as const) {
+      const argv = args({ "--trace": join(out, trace), "--events": join(out, events) });
+      await expectRefusedAtArgs(argv, [out]);
+      expect((await follow(argv)).err).toContain("--events must not be the --trace file");
+    }
+  });
 });
 
 describe("#1311 A: the events file says what the trace says, field by field", () => {
