@@ -1,5 +1,5 @@
-import { Check, CircleHelp, Minus, X } from "lucide-react";
-import { type FormEvent, useEffect, useMemo, useState } from "react";
+import { Check, CircleHelp, FolderOpen, Minus, X } from "lucide-react";
+import { type ChangeEvent, type FormEvent, useEffect, useMemo, useRef, useState } from "react";
 import planText from "../../../examples/planner/plan.json?raw";
 import recordingText from "../../../examples/planner/recorded-goal.json?raw";
 import runTraceText from "../../fixtures/plan/run-trace.json?raw";
@@ -12,6 +12,20 @@ export const PLAN_SOURCE = "examples/planner/plan.json";
 export const RECORDING_SOURCE = "examples/planner/recorded-goal.json";
 /** The recorded run's trace, made offline by `myco plan run` (see the fixture's README). */
 export const RUN_TRACE_SOURCE = "viewer/fixtures/plan/run-trace.json";
+
+/** A file the operator opened in this browser. `text` is `undefined` when it could not be read. */
+export interface OpenedFile {
+  readonly name: string;
+  readonly text: string | undefined;
+}
+
+/** The operator's own plan and run trace; either may be missing while the other is open. */
+export interface OpenedRun {
+  readonly plan?: OpenedFile | undefined;
+  readonly trace?: OpenedFile | undefined;
+}
+
+export type OpenKind = "plan" | "trace";
 
 export interface PlanViewProps {
   /** The plan file's text; `undefined` when no plan file was found. */
@@ -29,13 +43,24 @@ export interface PlanViewProps {
   readonly draft?: string;
   readonly onDraft?: (draft: string) => void;
   readonly onSubmit?: (goal: string) => void;
+  /**
+   * The plan and trace the operator opened. When set, the screen shows only these files and
+   * nothing from the bundled example; when `undefined`, the bundled example is shown.
+   */
+  readonly opened?: OpenedRun | undefined;
+  /** A file the operator picked; the caller reads it in the browser and sets `opened`. */
+  readonly onOpen?: (kind: OpenKind, file: File) => void;
+  /** Leaves the opened files and goes back to the bundled example. */
+  readonly onShowExample?: () => void;
 }
 
 /**
- * The planned-DAG screen: a goal field, and the recorded plan for the recorded goal. There is
- * no live planner behind it. The only plan it can show is the one recorded on main, and only
- * for the exact goal it was recorded for, the same rule the CLI's recorded proposer applies
- * (`RecordedProposer` in `src/planner/propose.ts`).
+ * The planned-DAG screen. By default: a goal field, and the recorded plan for the recorded goal.
+ * There is no live planner behind it. The only plan it can show by default is the one recorded
+ * on main, and only for the exact goal it was recorded for, the same rule the CLI's recorded
+ * proposer applies (`RecordedProposer` in `src/planner/propose.ts`). The operator can instead
+ * open their own plan file and the run trace `myco plan run` wrote for it; the files are
+ * read in the browser and never leave it.
  */
 export function PlanView({
   planText: text,
@@ -45,6 +70,9 @@ export function PlanView({
   draft = goal,
   onDraft,
   onSubmit,
+  opened,
+  onOpen,
+  onShowExample,
 }: PlanViewProps) {
   const recorded = useMemo(() => readRecordedGoal(recording), [recording]);
   const plan = useMemo(() => readPlan(text), [text]);
@@ -56,6 +84,19 @@ export function PlanView({
     event.preventDefault();
     onSubmit?.(draft);
   };
+  if (opened)
+    return (
+      <div data-canvas-app data-plan-app>
+        <header data-canvas-header>
+          <span data-plan-brand>myco</span>
+          <h1 data-plan-title>Your plan run</h1>
+        </header>
+        <main data-plan-main>
+          <RunOpener opened={opened} onOpen={onOpen} onShowExample={onShowExample} />
+          <OpenedRunBody opened={opened} />
+        </main>
+      </div>
+    );
   return (
     <div data-canvas-app data-plan-app>
       <header data-canvas-header>
@@ -63,6 +104,7 @@ export function PlanView({
         <h1 data-plan-title>Plan a goal</h1>
       </header>
       <main data-plan-main>
+        <RunOpener opened={undefined} onOpen={onOpen} onShowExample={onShowExample} />
         <form data-plan-goal onSubmit={submit}>
           <label data-plan-label htmlFor="plan-goal">
             Goal
@@ -105,6 +147,127 @@ export function PlanView({
         />
       </main>
     </div>
+  );
+}
+
+/**
+ * Opens the operator's own plan and run trace. The picked file goes to `onOpen` and is read in
+ * the browser: nothing is uploaded.
+ */
+function RunOpener({
+  opened,
+  onOpen,
+  onShowExample,
+}: {
+  opened: OpenedRun | undefined;
+  onOpen: ((kind: OpenKind, file: File) => void) | undefined;
+  onShowExample: (() => void) | undefined;
+}) {
+  const planInput = useRef<HTMLInputElement>(null);
+  const traceInput = useRef<HTMLInputElement>(null);
+  const picked = (kind: OpenKind) => (event: ChangeEvent<HTMLInputElement>) => {
+    const file = event.currentTarget.files?.[0];
+    // Clear the input so picking the same file again still reads it afresh.
+    event.currentTarget.value = "";
+    if (file) onOpen?.(kind, file);
+  };
+  return (
+    <section data-plan-open aria-label="Open your own run">
+      <p>
+        <span data-plan-strong>Open your own run.</span> Open a plan file and the run trace that
+        myco plan run wrote for it. The files are read in this browser only: nothing is uploaded and
+        no model call is made.
+      </p>
+      <div data-plan-open-actions>
+        <button data-canvas-btn type="button" onClick={() => planInput.current?.click()}>
+          <FolderOpen aria-hidden="true" />
+          Open plan
+        </button>
+        <button data-canvas-btn type="button" onClick={() => traceInput.current?.click()}>
+          <FolderOpen aria-hidden="true" />
+          Open run trace
+        </button>
+        {opened ? (
+          <button data-canvas-btn data-ghost="true" type="button" onClick={onShowExample}>
+            Show the recorded example
+          </button>
+        ) : null}
+      </div>
+      {opened?.plan ? (
+        <p data-plan-opened-file>
+          <span data-plan-muted>Plan file </span>
+          <span data-plan-strong>{opened.plan.name}</span>
+        </p>
+      ) : null}
+      {opened?.trace ? (
+        <p data-plan-opened-file>
+          <span data-plan-muted>Run trace </span>
+          <span data-plan-strong>{opened.trace.name}</span>
+        </p>
+      ) : null}
+      <input
+        ref={planInput}
+        hidden
+        type="file"
+        accept=".json,application/json"
+        aria-label="Plan file to open"
+        onChange={picked("plan")}
+      />
+      <input
+        ref={traceInput}
+        hidden
+        type="file"
+        accept=".json,application/json"
+        aria-label="Run trace to open"
+        onChange={picked("trace")}
+      />
+    </section>
+  );
+}
+
+/**
+ * The operator's opened plan, with the verdicts of the opened trace. Only the opened files are
+ * read here, with the same readers as the bundled example, so nothing is shown as verified
+ * unless the opened trace verifies it for this plan.
+ */
+function OpenedRunBody({ opened }: { opened: OpenedRun }) {
+  const { plan: planFile, trace: traceFile } = opened;
+  const plan = useMemo(() => {
+    if (planFile === undefined) return undefined;
+    if (planFile.text === undefined)
+      return { ok: false as const, problem: `${planFile.name} could not be read` };
+    return readPlan(planFile.text);
+  }, [planFile]);
+  const run = useMemo((): PlanRunRead | undefined => {
+    if (plan?.ok !== true || traceFile === undefined) return undefined;
+    if (traceFile.text === undefined)
+      return { ok: false, problem: `${traceFile.name} could not be read` };
+    return readPlanRun(traceFile.text, plan.plan);
+  }, [plan, traceFile]);
+  if (plan === undefined)
+    return (
+      <p data-plan-status role="status">
+        Open the plan file this run trace was written for.
+      </p>
+    );
+  if (!plan.ok) return <Problem title="Can't read this plan" detail={plan.problem} />;
+  return (
+    <>
+      {traceFile === undefined ? (
+        <p data-plan-status role="status">
+          No run trace is open, so no step shows a verdict.
+        </p>
+      ) : null}
+      {run?.ok === false ? (
+        <Problem title="Can't read this run trace" detail={run.problem} />
+      ) : null}
+      {run?.ok ? (
+        <p data-plan-muted data-plan-run-line>
+          Run {run.run.runId}, exit {run.run.exitCode} {run.run.exitName}
+        </p>
+      ) : null}
+      <PlanDag plan={plan.plan} run={run?.ok ? run.run : undefined} />
+    </>
   );
 }
 
@@ -273,15 +436,33 @@ function PlanDag({
   );
 }
 
-/** `#/plan`: the planned-DAG screen for the recorded example on main. */
+/**
+ * `#/plan`: the planned-DAG screen for the recorded example on main, or for a plan and run trace
+ * the operator opens. Opened files are read with `File.text()` in the browser; nothing is sent
+ * anywhere.
+ */
 export function PlanApp() {
   const recorded = useMemo(() => readRecordedGoal(recordingText), []);
   const initial = recorded.ok ? recorded.goal : "";
   const [goal, setGoal] = useState(initial);
   const [draft, setDraft] = useState(initial);
+  const [opened, setOpened] = useState<OpenedRun | undefined>(undefined);
+  // The latest pick of each kind wins, even if an earlier, slower read finishes after it.
+  const picks = useRef({ plan: 0, trace: 0 });
   useEffect(() => {
     ensureGeneralSansStylesheet();
   }, []);
+  const open = (kind: OpenKind, file: File) => {
+    const pick = ++picks.current[kind];
+    file.text().then(
+      (text) => settle(text),
+      () => settle(undefined),
+    );
+    function settle(text: string | undefined) {
+      if (picks.current[kind] !== pick) return;
+      setOpened((previous) => ({ ...previous, [kind]: { name: file.name, text } }));
+    }
+  };
   return (
     <PlanView
       planText={planText}
@@ -293,6 +474,13 @@ export function PlanApp() {
       onSubmit={(next) => {
         setDraft(next);
         setGoal(next);
+      }}
+      opened={opened}
+      onOpen={open}
+      onShowExample={() => {
+        picks.current.plan++;
+        picks.current.trace++;
+        setOpened(undefined);
       }}
     />
   );

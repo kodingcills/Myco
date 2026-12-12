@@ -1706,6 +1706,24 @@
   color: var(--color-text-primary);
 }
 
+[data-plan-open-actions] {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--spacing-2);
+}
+
+[data-plan-open-actions] svg {
+  flex: none;
+  width: var(--icon-size);
+  height: var(--icon-size);
+}
+
+[data-plan-opened-file] {
+  overflow-wrap: anywhere;
+}
+
+[data-plan-open],
 [data-plan-note],
 [data-plan-status] {
   display: flex;

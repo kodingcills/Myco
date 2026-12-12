@@ -6,7 +6,8 @@
  * The reader fails closed. Anything it does not recognise, any round about a step the plan does
  * not have, a step decided twice, or a round that disagrees with itself (for example `unlocked`
  * on a refuted round, or a `verified` list that is not exactly the unlocked rounds) refuses the
- * whole trace, and the screen shows no verdict at all. A step is shown as verified only when its
+ * whole trace, and the screen shows no verdict at all. So does an `ALL_VERIFIED` trace that never
+ * ran one of the plan's steps: it was written for another plan. A step is shown as verified only when its
  * round says `verified`, `accepted` and `unlocked`, and the trace lists it as verified: the same
  * rule the runner applies (`verifiedSteps` in `src/planner/plan.ts`).
  */
@@ -160,6 +161,15 @@ export function readPlanRun(text: string | undefined, plan: PlanGraph): PlanRunR
       verified.some((id, index) => id !== unlockedOrder[index])
     )
       throw new Refused("The run trace's verified list does not match its rounds");
+    // A run ends ALL_VERIFIED only when every step of its own plan is verified (`run.ts`), so a
+    // finished trace that leaves any of this plan's steps unverified was written for another plan.
+    if (exit.name === "ALL_VERIFIED") {
+      const missing = plan.steps.map((step) => step.id).filter((id) => !verified.includes(id));
+      if (missing.length > 0)
+        throw new Refused(
+          `The run trace does not match this plan: it verified every step of its own plan but never ran ${missing.join(", ")}`,
+        );
+    }
     return {
       ok: true,
       run: { runId, exitName: exit.name, exitCode: exit.code as number, verdicts },
