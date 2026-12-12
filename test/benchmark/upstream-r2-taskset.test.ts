@@ -208,6 +208,8 @@ describe("R2 task set pinned (draft open item 4)", () => {
         (d) => (sel(d).upstream = [sel(d).upstream]),
         () => ["UPSTREAM_PIN_DIFFERS"],
       ],
+      ["upstream missing", (d) => delete sel(d).upstream, () => ["UPSTREAM_PIN_DIFFERS"]],
+      ["upstream null", (d) => (sel(d).upstream = null), () => ["UPSTREAM_PIN_DIFFERS"]],
       // The task list.
       [
         "two tasks swapped",
