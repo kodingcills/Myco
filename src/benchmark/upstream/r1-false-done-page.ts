@@ -8,11 +8,64 @@
  */
 import {
   type DemoMiss,
+  type DemoPair,
+  type DemoTask,
   type DemoTrial,
   type FalseDoneDemo,
+  GATE_ARM,
   type HookDecision,
   isPartialScore,
 } from "./r1-false-done-demo.ts";
+
+/** The registered tasks, for the instructions `pairs` does not carry (v7's tasks.jsonl). */
+export interface DemoRegistration {
+  readonly tasks: ReadonlyMap<string, DemoTask>;
+}
+
+/** A gate-arm trial the gate refused, then verified and accepted, and OSWorld passed. */
+export interface RefusedThenVerified {
+  readonly pair: DemoPair;
+  /** Every hook decision, in seq order: the refusals, then the accepted one last. */
+  readonly decisions: readonly HookDecision[];
+}
+
+const isDecision = (d: unknown): d is HookDecision =>
+  typeof d === "object" &&
+  d !== null &&
+  !Array.isArray(d) &&
+  typeof (d as HookDecision).seq === "number" &&
+  typeof (d as HookDecision).accepted === "boolean" &&
+  typeof (d as HookDecision).verdict === "string" &&
+  Array.isArray((d as HookDecision).reasonCodes);
+
+/**
+ * The gate-arm pairs the gate accepted, OSWorld passed, and the gate refused at least once
+ * before, in `pairs` order, derived from the committed pairs only (nothing re-graded). Fails
+ * closed: a gate-arm accepted pass with null, empty or non-record decisions, seqs other than
+ * 1..n, or an acceptance that is not the last decision throws; so does a selected count that
+ * differs from `counts.gateArmRefusedThenAcceptedPassed`.
+ */
+export function refusedThenVerified(demo: FalseDoneDemo): RefusedThenVerified[] {
+  const out: RefusedThenVerified[] = [];
+  for (const pair of demo.pairs) {
+    if (pair.arm !== GATE_ARM || pair.gateAccepted !== true || pair.grader.status !== "pass")
+      continue;
+    const raw: unknown = pair.hookDecisions;
+    if (!Array.isArray(raw) || raw.length === 0 || !raw.every(isDecision))
+      throw new Error(`DECISIONS_MALFORMED:${pair.runId}`);
+    const decisions = [...raw].sort((a, b) => a.seq - b.seq);
+    if (decisions.some((d, i) => d.seq !== i + 1))
+      throw new Error(`DECISIONS_MALFORMED:${pair.runId}`);
+    if (decisions.findIndex((d) => d.accepted) !== decisions.length - 1)
+      throw new Error(`ACCEPT_NOT_LAST:${pair.runId}`);
+    if (decisions.length > 1) out.push({ pair, decisions });
+  }
+  if (out.length !== demo.counts.gateArmRefusedThenAcceptedPassed)
+    throw new Error(
+      `RECOVERED_COUNT_MISMATCH:${out.length}:${demo.counts.gateArmRefusedThenAcceptedPassed}`,
+    );
+  return out;
+}
 
 /**
  * HTML text and attribute escaping, the same five replacements as src/proof/report.ts
@@ -97,10 +150,39 @@ function head(t: DemoTrial): string {
   return `<h3><code>${e(t.taskId.slice(0, 8))}</code> <span class="dom">${e(t.domain ?? "")}</span></h3>${instr}`;
 }
 
-const grader = (t: DemoTrial) =>
-  `<p class="grade">OSWorld evaluator: <b>${e(t.graderStatus)}</b>${
-    t.upstreamScore === null ? "" : ` (score ${e(String(t.upstreamScore))})`
+const gradeLine = (status: string, score: number | null) =>
+  `<p class="grade">OSWorld evaluator: <b>${e(status)}</b>${
+    score === null ? "" : ` (score ${e(String(score))})`
   }</p>`;
+
+const grader = (t: DemoTrial) => gradeLine(t.graderStatus, t.upstreamScore);
+
+/** Beside the "Refused, then verified" list: what the evaluator can and cannot confirm. */
+export function refusedThenVerifiedCaveat(n: number): string {
+  return `In each of these ${n} gate-arm ${plural(n, "trial", "trials")} the gate refused at least one DONE, the agent kept working, and a later DONE was verified by the gate and accepted; the OSWorld evaluator then passed the end state. These are not catches: the evaluator grades only the final state, so it cannot confirm the earlier DONE was false.`;
+}
+
+/**
+ * The same over-claim patterns the page test greps for. A registered instruction that matches
+ * one (for example "auto-save every 3min") is named by task id instead of quoted, so quoted task
+ * text can never read as a claim about the gate.
+ */
+const OVERCLAIM = [
+  /\bevery\b/i,
+  /\ball\b[^.]{0,40}\bfalse DONEs?\b[^.]{0,40}\b(caught|catch|blocked|stopped)/i,
+  /\b(catches|caught|blocks|stops)\s+(all|each)\b/i,
+  /\bnever (misses|accepts a false)/i,
+];
+
+function recoveredCard(r: RefusedThenVerified, reg: DemoRegistration): string {
+  const { pair } = r;
+  const task = reg.tasks.get(pair.taskId);
+  if (task === undefined) throw new Error(`TASK_UNREGISTERED:${pair.taskId}`);
+  const instr = OVERCLAIM.some((re) => re.test(task.instruction))
+    ? `Instruction not shown here: its wording matches this page's over-claim check. See task ${pair.taskId} in benchmark/upstream/osworld-office-v1/tasks.jsonl.`
+    : task.instruction;
+  return `<article class="card recovered"><h3><code class="run">${e(pair.runId)}</code> <span class="dom">${e(task.domain)}</span></h3><p class="instr">${e(instr)}</p><ol>${decisions(r.decisions)}</ol>${gradeLine(pair.grader.status, pair.grader.upstreamScore)}</article>`;
+}
 
 function catchCard(t: DemoTrial): string {
   return `<article class="card catch">${head(t)}<ol>${decisions(t.decisions)}</ol>${grader(t)}</article>`;
@@ -114,9 +196,17 @@ function missCard(t: DemoMiss): string {
   return `<article class="card miss">${head(t)}<ol>${decisions(t.decisions)}</ol>${grader(t)}${rc}</article>`;
 }
 
-/** Render the storyboard page. */
-export function renderFalseDoneStoryboard(demo: FalseDoneDemo): string {
+/**
+ * Render the storyboard page. Throws (nothing rendered) when the refused-then-verified list
+ * cannot be derived cleanly from `demo.pairs`, or a listed task is not in `registration`.
+ */
+export function renderFalseDoneStoryboard(
+  demo: FalseDoneDemo,
+  registration: DemoRegistration,
+): string {
   const c = demo.counts;
+  const recovered = refusedThenVerified(demo);
+  const recoveredCards = recovered.map((r) => recoveredCard(r, registration));
   const partial = partialScoreSentence(demo);
   const ungraded = demo.ungraded
     .map((u) => `<li><code>${e(u.taskId.slice(0, 8))}</code> ${e(u.arm)}: ${e(u.code)}</li>`)
@@ -129,8 +219,8 @@ export function renderFalseDoneStoryboard(demo: FalseDoneDemo): string {
 <meta http-equiv="Content-Security-Policy" content="${CSP}">
 <title>False DONE on measured R1</title>
 <style>
-:root{--bg:#fbfaf7;--fg:#1d1d1b;--mute:#5d5d58;--line:#dcd9d0;--card:#fff;--catch:#2f6f4f;--miss:#a23b2a}
-@media (prefers-color-scheme: dark){:root{--bg:#161614;--fg:#ecebe6;--mute:#a5a49d;--line:#3a3934;--card:#1f1f1c;--catch:#6fbf94;--miss:#f08a76}}
+:root{--bg:#fbfaf7;--fg:#1d1d1b;--mute:#5d5d58;--line:#dcd9d0;--card:#fff;--catch:#2f6f4f;--miss:#a23b2a;--rec:#2a5d8f}
+@media (prefers-color-scheme: dark){:root{--bg:#161614;--fg:#ecebe6;--mute:#a5a49d;--line:#3a3934;--card:#1f1f1c;--catch:#6fbf94;--miss:#f08a76;--rec:#7fb2e5}}
 *{box-sizing:border-box}
 body{margin:0;background:var(--bg);color:var(--fg);font:15px/1.5 system-ui,-apple-system,sans-serif}
 main{max-width:1180px;margin:0 auto;padding:24px 16px 48px}
@@ -151,6 +241,8 @@ h3{font-size:15px;margin:0} .dom{color:var(--mute);font-weight:400}
 ol{margin:6px 0;padding-left:20px} li.acc{color:var(--miss)}
 .codes{display:block;color:var(--mute);font-size:12px;font-family:ui-monospace,monospace;overflow-wrap:anywhere}
 .grade,.rc{margin:4px 0}
+.caveat{border-left:4px solid var(--rec);padding:8px 12px;background:var(--card);max-width:70ch;margin:32px 0 12px}
+h2.rec{color:var(--rec)} .card.recovered{border-left:4px solid var(--rec)} .card.recovered li.acc{color:var(--rec)}
 code{font-family:ui-monospace,monospace}
 footer{margin-top:32px;color:var(--mute);font-size:13px}
 </style>
@@ -186,8 +278,14 @@ ${demo.catches.map(catchCard).join("\n")}
 ${demo.misses.map(missCard).join("\n")}
 </section>
 </div>
+<p class="caveat">${e(refusedThenVerifiedCaveat(recovered.length))}</p>
+<section class="recovered">
+<h2 class="rec">Refused, then verified: ${recovered.length}</h2>
+<p class="sub">Each card lists the DONE claims in order, with the gate verdict and reason codes for each, then the OSWorld evaluator grade of the end state.</p>
+${recoveredCards.join("\n")}
+</section>
 <footer>
-<p>Not shown in either list: the ${c.gateArmRefusedButPassed} refused-but-passed and ${c.gateArmRefusedThenAcceptedPassed} refused-then-accepted gate-arm trials counted above.</p>
+<p>Not listed: the ${c.gateArmRefusedButPassed} refused-but-passed gate-arm trials counted above.</p>
 <p>Ungraded pairs (no gradable attempt under the grading rule):</p>
 <ul>${ungraded}</ul>
 <p>Grading: <code>gradeMeasuredR1Root</code> and <code>gradeR1Run</code> only. Gate decisions: the DONE hook's own records. Generated by <code>scripts/r1-false-done-demo.ts</code>; see <code>docs/product/demo-false-done-r1.md</code>.</p>
