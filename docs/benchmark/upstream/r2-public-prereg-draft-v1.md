@@ -77,7 +77,13 @@ The record is the `openItems` list in the JSON.
 2. **Open.** The differential audit's follow-up list merged, or each item ruled on. Status below.
 3. **Ruled: primary set** (35 tasks). Fleet-image re-pin approved, as one VM job under the VM lock.
    Lead ruling `outer-20261211T1935Z-r2-rulings`, relayed in #1308.
-4. Task set pinned: the pinned importer reproduces the chosen ids, hashes and exclusions exactly.
+4. **Done (#1318).** Task set pinned: the pinned importer reproduces the chosen ids, hashes and
+   exclusions exactly. `src/benchmark/upstream/r2-taskset.ts` at `0ad41bee` re-derives the 56
+   candidates, their task-file hashes, the 21 exclusions with their reasons and the 35 primary tasks;
+   `test/benchmark/upstream-r2-taskset.test.ts` fails on any drift from `taskSelection`. It runs
+   offline from a snapshot of OSWorld's git objects at the pin
+   (`benchmark/upstream/r2-taskset/osworld-0ad41bee-r2-inputs.json.gz`, SHA-256 `541c14d9…`), each
+   object verified by its git id back to the pinned commit.
 5. R2 gate specs written from the instructions alone, by authors who did not read the #700 rows, digested, and arm (b)'s split measured.
 6. Parity plan pinned: a seeded sample, scripts by a non-spec author, and a setup check on every R2 task.
 7. G1 (every getter type in the chosen set), G2, G4 (and G6 if needed) implemented and pinned.

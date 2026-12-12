@@ -1564,7 +1564,15 @@
     {
       "item": 4,
       "text": "Task set pinned: the pinned importer reproduces the chosen ids, hashes and exclusions exactly.",
-      "status": "open"
+      "status": "done",
+      "basis": "#1318: src/benchmark/upstream/r2-taskset.ts, run on OSWorld at 0ad41bee56565efe7bb3c3a5ebc67590a1b8276f, re-derives all 56 candidates (ids, taskFile, taskFileSha256, relatedApps), all 21 exclusions (reasons, firstReason, and the metadata each reason text states) and the 35-task primary set, matching taskSelection exactly. test/benchmark/upstream-r2-taskset.test.ts compares the derived data with this record and fails on any drift. It runs offline from benchmark/upstream/r2-taskset/osworld-0ad41bee-r2-inputs.json.gz (SHA-256 541c14d9034c47ae9965f70dd728216c5388d38caabbab089d2bb8085490d553): 108 raw git objects of OSWorld at the pin, each verified by its git object id from the pinned commit id down as it is read (src/benchmark/upstream/git-snapshot.ts). Rebuild or check it against a clone with scripts/r2-taskset-snapshot.ts.",
+      "test": "test/benchmark/upstream-r2-taskset.test.ts",
+      "pr": "#1318",
+      "snapshot": {
+        "path": "benchmark/upstream/r2-taskset/osworld-0ad41bee-r2-inputs.json.gz",
+        "sha256": "541c14d9034c47ae9965f70dd728216c5388d38caabbab089d2bb8085490d553",
+        "objects": 108
+      }
     },
     {
       "item": 5,
