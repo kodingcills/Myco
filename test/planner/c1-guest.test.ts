@@ -608,6 +608,9 @@ describe("the agent token stays in memory (ruling 3(b))", () => {
   it("the repo has no --guest-token-file flag and no token env read on the plan path", () => {
     for (const rel of [
       "src/planner/cli.ts",
+      // #1224 round 2 (verifier N1): the subscription route's module reads no environment
+      // either; only the shell seam (scripts/myco-plan-subscription.ts) does.
+      "src/planner/subscription-agent.ts",
       "src/planner/c1-guest.ts",
       "src/baseline/c1-guest.ts",
       "scripts/myco-plan.ts",
