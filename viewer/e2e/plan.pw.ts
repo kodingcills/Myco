@@ -1,5 +1,6 @@
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { expect, test } from "@playwright/test";
 import { checkOffline, html, screenshotDir } from "./support.ts";
 
@@ -137,6 +138,71 @@ test("each planned step shows the verdict the recorded run gives it, at 1440", a
     }
   }
   await page.screenshot({ path: join(screenshotDir, "plan-verdicts-1440.png") });
+  offline();
+});
+
+test("an operator opens their own plan and run trace and sees each step's verdict, at 1440", async ({
+  page,
+}) => {
+  // #1305. The opened files were made on main by `myco plan run` (viewer/fixtures/plan/README.md).
+  const opened = new URL("../fixtures/plan/opened/", import.meta.url);
+  const planPath = fileURLToPath(new URL("two-step-plan.json", opened));
+  const tracePath = fileURLToPath(new URL("two-step-trace.json", opened));
+  const otherTracePath = fileURLToPath(new URL("operator-trace.json", opened));
+  const plan = JSON.parse(await readFile(planPath, "utf8")) as PlanFile;
+  const trace = JSON.parse(await readFile(tracePath, "utf8")) as {
+    runId: string;
+    exit: { code: number; name: string };
+    rounds: { round: number; stepId: string; verdict: string; reasonCodes: string[] }[];
+  };
+  const offline = checkOffline(page);
+  await page.goto(`${html.href}#/plan`);
+  // The bundled example is the default.
+  await expect(page.getByText("Recorded example.")).toBeVisible();
+  await expect(page.getByRole("listitem")).toHaveCount(3);
+
+  await page.getByLabel("Plan file to open").setInputFiles(planPath);
+  await page.getByLabel("Run trace to open").setInputFiles(tracePath);
+  await expect(
+    page.getByText(`Run ${trace.runId}, exit ${trace.exit.code} ${trace.exit.name}`),
+  ).toBeVisible();
+  await expect(page.getByText("Recorded example.")).toHaveCount(0);
+  await expect(page.getByRole("alert")).toHaveCount(0);
+  await expect(page.getByRole("listitem")).toHaveCount(plan.steps.length);
+  for (const step of plan.steps) {
+    const round = trace.rounds.find((r) => r.stepId === step.id)!;
+    const node = page.getByRole("listitem", { name: `Step ${step.id}` });
+    await expect(node).toContainText(step.instruction);
+    await expect(node.locator("[data-plan-verdict]")).toHaveText("Verified");
+    await expect(node.locator("[data-plan-verdict-detail]")).toHaveText(
+      `Round ${round.round}, gate verdict ${round.verdict}: ${round.reasonCodes.join(", ")}`,
+    );
+  }
+  // No all-caps and no monospace on the opened run either.
+  const styles = await page
+    .locator("[data-plan-app] *")
+    .evaluateAll((elements) =>
+      elements.map((element) => [
+        getComputedStyle(element).textTransform,
+        getComputedStyle(element).fontFamily,
+      ]),
+    );
+  for (const [transform, family] of styles) {
+    expect(transform).not.toBe("uppercase");
+    expect(family).not.toMatch(/mono/i);
+  }
+  await page.screenshot({ path: join(screenshotDir, "plan-opened-run-1440.png") });
+
+  // A trace written for another plan: an error, and no step carries a verdict.
+  await page.getByLabel("Run trace to open").setInputFiles(otherTracePath);
+  await expect(page.getByRole("alert")).toContainText("does not match this plan");
+  await expect(page.locator("[data-plan-verdict]")).toHaveCount(0);
+  await page.screenshot({ path: join(screenshotDir, "plan-opened-mismatch-1440.png") });
+
+  // Back to the bundled example.
+  await page.getByRole("button", { name: "Show the recorded example" }).click();
+  await expect(page.getByText("Recorded example.")).toBeVisible();
+  await expect(page.locator("[data-plan-verdict]")).toHaveCount(3);
   offline();
 });
 
