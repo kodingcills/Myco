@@ -115,7 +115,7 @@ Open `viewer/dist/myco-viewer.html#/plan` in a browser. Today the screen shows:
   the recorded goal (`Put milk, eggs and bread on the shopping list, milk first.`);
 - each step's verdict from a recorded run of that plan;
 - your own run: **Open plan** takes a plan file (`examples/planner/plan.json`) and **Open
-  trace** takes the trace from step 2.
+  run trace** takes the trace from step 2.
 
 The viewer calls no model and has no planner of its own. It reads files.
 
