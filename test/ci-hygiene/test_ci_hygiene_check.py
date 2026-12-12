@@ -67,6 +67,9 @@ jobs:
       - run: echo guard
 """
 
+# The action CLEAN's `uses: ./.github/actions/local` names; write_tree seeds it by default.
+LOCAL_ACTION = "name: Local\ndescription: d\nruns:\n  using: composite\n  steps:\n    - run: echo hi\n      shell: bash\n"
+
 # The required-check list write_tree seeds by default (#836). CLEAN reports each of these,
 # plus `attribution guard`, exactly once.
 FIXTURE_REQUIRED = ["check (ubuntu-latest)", "lint"]
@@ -94,7 +97,10 @@ def write_tree(
     required: object = FIXTURE_REQUIRED,
 ) -> None:
     """Seed a repo tree. `required` is the `required` list of scripts/ci-required-checks.json
-    (a str is written verbatim as the file; None writes no file)."""
+    (a str is written verbatim as the file; None writes no file). CLEAN's step
+    `uses: ./.github/actions/local` must name an action the checker read (#1285 F1), so a
+    clean `local` action is seeded unless `actions` gives its own."""
+    actions = {"local": LOCAL_ACTION, **(actions or {})}
     if required is not None:
         os.makedirs(os.path.join(root, "scripts"), exist_ok=True)
         with open(os.path.join(root, "scripts", "ci-required-checks.json"), "w", encoding="utf-8") as fh:
@@ -104,7 +110,7 @@ def write_tree(
     for name, text in workflows.items():
         with open(os.path.join(wf, name), "w", encoding="utf-8") as fh:
             fh.write(textwrap.dedent(text))
-    for name, text in (actions or {}).items():
+    for name, text in actions.items():
         d = os.path.join(root, ".github", "actions", name)
         os.makedirs(d, exist_ok=True)
         with open(os.path.join(d, "action.yml"), "w", encoding="utf-8") as fh:

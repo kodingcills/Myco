@@ -1111,6 +1111,27 @@ SMOKE_STEP = "Test (core smoke, safety set, directory-scanning tests and doc tes
 # the `viewer verdict budget` job's (test_vitest_jobs_install_chromium_before_any_test_step).
 CACHE_BROWSERS_STEP = "Cache Playwright browsers"
 INSTALL_CHROMIUM_STEP = "Install Chromium (headless shell)"
+# #1280 (coordinator ruling 2026-12-11): the parser checker, scripts/ci-hygiene-check.py, is
+# the required enforcement of the four workflow security rules. It runs in every mode of
+# `check` and each macOS shard (no `if:`), with PyYAML installed hash pinned into a venv
+# (test_the_parser_security_step_runs_in_every_mode).
+HYGIENE_PYTHON_STEP = {
+    "uses": "actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065",
+    "id": "hygiene-python",
+    "with": {"python-version": "3.12", "update-environment": False},
+}
+HYGIENE_INSTALL_STEP = "Install PyYAML (hash pinned)"
+HYGIENE_INSTALL_RUN = (
+    '"$HYGIENE_PYTHON" -m venv "$RUNNER_TEMP/hygiene-venv"\n'
+    'export PATH="$RUNNER_TEMP/hygiene-venv/bin:$PATH"\n'
+    "python3 -m pip install --require-hashes --only-binary :all: --no-deps -r scripts/ci-hygiene-requirements.txt\n"
+)
+HYGIENE_CHECK_STEP = "Workflow security rules (parser, every mode)"
+HYGIENE_CHECK_RUN = (
+    'export PATH="$RUNNER_TEMP/hygiene-venv/bin:$PATH"\n'
+    "python3 -I scripts/ci-hygiene-check.py\n"
+    "python3 -I -m unittest discover -s test/ci-hygiene -p 'test_ci_hygiene_*.py'\n"
+)
 INSTALL_CHROMIUM_RUN = (
     "pnpm exec playwright install --only-shell ${{ runner.os == 'Linux' && '--with-deps' || '' }} chromium"
 )
@@ -1239,6 +1260,13 @@ CHECK_STEPS = [
         },
     },
     DOCS_GUARD_STEP,
+    HYGIENE_PYTHON_STEP,
+    {
+        "name": HYGIENE_INSTALL_STEP,
+        "env": {"HYGIENE_PYTHON": "${{ steps.hygiene-python.outputs.python-path }}"},
+        "run": HYGIENE_INSTALL_RUN,
+    },
+    {"name": HYGIENE_CHECK_STEP, "run": HYGIENE_CHECK_RUN},
     {"uses": "actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020", "with": {"node-version": 24}},
     {"name": "Install pnpm", "run": "npm install -g pnpm@10"},
     {"name": "Install dependencies", "run": "pnpm install --frozen-lockfile"},
@@ -1359,7 +1387,10 @@ def plan_job_pin_diffs(job):
 
 
 # The external commands the steps above call. Stubbed by test_a_failing_command_fails_its_step.
-STUBBED_COMMANDS = ("pnpm", "npm", "sudo")
+STUBBED_COMMANDS = ("pnpm", "npm", "sudo", "python3")
+# Step env values the stubbed run gives in place of the generic placeholder: the setup-python
+# output names the interpreter (stubbed as python3), and RUNNER_TEMP is set on every runner.
+STUBBED_ENV = {"HYGIENE_PYTHON": "python3"}
 
 # #835 (round-3 verifier D1 of #768). Code that runs inside the pinned `pnpm install
 # --frozen-lockfile` step can write an `.npmrc` with `script-shell` after every on-disk check
@@ -1834,6 +1865,9 @@ class Workflow(unittest.TestCase):
         common = {
             "CI plan",
             "actions/checkout",
+            "actions/setup-python",
+            HYGIENE_INSTALL_STEP,
+            HYGIENE_CHECK_STEP,
             "actions/setup-node",
             "Install pnpm",
             "Install dependencies",
@@ -1873,6 +1907,47 @@ class Workflow(unittest.TestCase):
                 self.steps_that_run(key, self.check_env("success", "full")),
                 key,
             )
+
+    def test_the_parser_security_step_runs_in_every_mode(self):
+        # #1280 (coordinator ruling 2026-12-11): the four workflow security rules are
+        # enforced by scripts/ci-hygiene-check.py in the required `check` job and each macOS
+        # shard, in every mode, docs mode and a failed plan included.
+        for key in ("check", "check-macos-shard"):
+            steps = self.jobs[key]["steps"]
+            names = [s.get("name") or s.get("uses", "").split("@")[0] for s in steps]
+            at = {n: names.index(n) for n in ("actions/setup-python", HYGIENE_INSTALL_STEP, HYGIENE_CHECK_STEP)}
+            self.assertLess(at["actions/setup-python"], at[HYGIENE_INSTALL_STEP], key)
+            self.assertLess(at[HYGIENE_INSTALL_STEP], at[HYGIENE_CHECK_STEP], key)
+            for n in at:
+                step = steps[at[n]]
+                self.assertEqual(set(step) & {"if", "continue-on-error", "shell", "timeout-minutes"}, set(), (key, n))
+            for result, mode in (("success", "full"), ("success", "targeted"), ("success", "docs"),
+                                 ("failure", "docs"), ("success", "garbled")):
+                ran = self.steps_that_run(key, self.check_env(result, mode))
+                for n in at:
+                    self.assertIn(n, ran, (key, result, mode, n))
+            run = steps[at[HYGIENE_CHECK_STEP]]["run"]
+            self.assertIn("\npython3 -I scripts/ci-hygiene-check.py\n", run)
+            self.assertNotRegex(run, r"\|\||\||;|&|set \+e|trap", key)
+            install = steps[at[HYGIENE_INSTALL_STEP]]["run"]
+            self.assertNotRegex(install, r"\|\||\||;|&|set \+e|trap", key)
+        # The same hash-pinned install as `ci hygiene (workflows)`.
+        hygiene = next(s for s in self.jobs["ci-hygiene"]["steps"] if s.get("name") == HYGIENE_INSTALL_STEP)
+        self.assertIn(
+            "pip install --require-hashes --only-binary :all: --no-deps -r scripts/ci-hygiene-requirements.txt",
+            hygiene["run"],
+        )
+        self.assertIn(hygiene["run"].strip(), HYGIENE_INSTALL_RUN)
+
+    def test_the_parser_security_step_fails_without_pyyaml(self):
+        # Executed: the step's own text under the runner's shell, in a venv with no PyYAML.
+        # `import yaml` fails, so the step fails; it never passes for want of the parser.
+        step = next(s for s in self.jobs["check"]["steps"] if s.get("name") == HYGIENE_CHECK_STEP)
+        with tempfile.TemporaryDirectory() as d:
+            subprocess.run([sys.executable, "-m", "venv", "--without-pip", os.path.join(d, "hygiene-venv")], check=True)
+            with self.assertRaises(subprocess.CalledProcessError) as caught:
+                self.run_job_step("check", step, {"RUNNER_TEMP": d}, cwd=REPO_ROOT)
+        self.assertIn("No module named 'yaml'", caught.exception.stderr.decode())
 
     # --- #757: macOS `check` split over two shards, reported as `check (macos-latest)` ---
 
@@ -2067,6 +2142,7 @@ class Workflow(unittest.TestCase):
                 os.chmod(stub, 0o755)
             env = env | {
                 "PATH": f"{d}:{os.environ.get('PATH', '/usr/bin:/bin')}",
+                "RUNNER_TEMP": d,  # set on every runner; no venv here, so python3 is the stub
                 "STUB_COUNT": count,
                 "STUB_FAIL_AT": str(fail_at),
             }
@@ -2109,6 +2185,8 @@ class Workflow(unittest.TestCase):
             "Install pnpm": 1,
             "Install dependencies": 1,
             INSTALL_CHROMIUM_STEP: 1,
+            HYGIENE_INSTALL_STEP: 2,  # the venv, then pip
+            HYGIENE_CHECK_STEP: 2,  # the checker, then its probe and rule tests
             "Typecheck": 1,
             "Lint": 1,
             "Test": 1,
@@ -2127,7 +2205,7 @@ class Workflow(unittest.TestCase):
                         continue
                     name = step["name"]
                     step = render_run(step, CHECK_RUNNER_OS[key])
-                    env = {k: "x.test.ts" for k in step.get("env", {})}
+                    env = {k: STUBBED_ENV.get(k, "x.test.ts") for k in step.get("env", {})}
                     if shard is not None:
                         env |= {"SHARD": str(shard), "SHARDS": str(MACOS_SHARDS)}
                     calls = self.stubbed_step(key, step, env, 0)
