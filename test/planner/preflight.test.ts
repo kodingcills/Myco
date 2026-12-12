@@ -1,0 +1,430 @@
+/**
+ * `myco plan preflight` (#1224, the slice after slice 6): the operator's check that the real C1
+ * guest is reachable and set up for `myco plan run --live`, before any plan, approval, key or
+ * step. It runs the run's own once-per-run guest set-up (`c1ShellGuest`, src/planner/c1-guest.ts)
+ * and stops after the agent ping.
+ *
+ * `c1ShellGuest` runs its real code here over a fake shell (its `vssh` answers) and a fake
+ * transport (tunnel and agent client in memory). No network, no ssh, no VM, no key:
+ * test/setup/no-network.ts and test/setup/no-ssh.ts guard this file, `fetch` is stubbed to
+ * throw, and the spawned entry-script test gives the child an `ssh` and a `vssh` that only
+ * leave a marker file, which must stay absent.
+ */
+import { spawnSync } from "node:child_process";
+import { chmodSync, existsSync, mkdirSync, readdirSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { afterAll, describe, expect, it, vi } from "vitest";
+import {
+  C1_PREFLIGHT_STAGES,
+  type C1GuestTransport,
+  type C1PlanAgent,
+  c1ShellGuest,
+} from "../../src/planner/c1-guest.ts";
+import {
+  PLAN_PREFLIGHT_EXIT,
+  PLAN_PREFLIGHT_USAGE,
+  PLAN_RUN_EXIT,
+  PLAN_RUN_FAILED_TEXT,
+  type PlanRunLive,
+  PREFLIGHT_RESULT_SCHEMA,
+  planRunMain,
+  planRunProcess,
+} from "../../src/planner/cli.ts";
+import { tempDir } from "../helpers/tmp.ts";
+
+const network = vi.fn(() => {
+  throw new Error("network access in a preflight test");
+});
+vi.stubGlobal("fetch", network);
+for (const name of ["ANTHROPIC_API_KEY", "MYCO_ANTHROPIC_KEY_FILE", "MYCO_AGENT_TOKEN"])
+  delete process.env[name];
+
+afterAll(() => {
+  expect(network).not.toHaveBeenCalled();
+  vi.unstubAllGlobals();
+});
+
+const REPO = join(import.meta.dirname, "..", "..");
+/** The guest's agent token, as the fake `vssh Get-Content` returns it. Never real. */
+const TOKEN = "guest-agent-token-not-real-preflight-0123456789";
+
+const DRIVER = "C:\\myco\\bin\\cua-driver.exe status";
+const TOKEN_READ = "Get-Content C:\\ProgramData\\Myco\\agent.token";
+
+function put(root: string, rel: string, content: string): string {
+  const path = join(root, rel);
+  mkdirSync(dirname(path), { recursive: true });
+  writeFileSync(path, content);
+  return path;
+}
+
+function workspace() {
+  const work = tempDir("myco-plan-preflight-");
+  const evidenceRoot = tempDir("myco-plan-preflight-evidence-");
+  put(evidenceRoot, "keep/readme.txt", "untouched");
+  const marker = join(work, "ran-a-guest-command");
+  put(work, "vm/scripts/vssh", `#!/bin/sh\necho vssh >> "${marker}"\nexit 99\n`);
+  chmodSync(join(work, "vm", "scripts", "vssh"), 0o755);
+  put(work, "vm/ssh_config", "Host myco-win11\n");
+  put(work, "secrets/anthropic.env", "ANTHROPIC_API_KEY=dummy-value-for-tests-only\n");
+  return { work, evidenceRoot, marker, vmDir: join(work, "vm") };
+}
+type Workspace = ReturnType<typeof workspace>;
+
+type FailAt = "driver" | "agent-start" | "token" | "tunnel" | "ping";
+
+/** A fake guest. `failAt` makes that stage fail the way a real guest would. */
+function fakeGuest(vmDir: string, failAt?: FailAt) {
+  const vssh = join(vmDir, "scripts", "vssh");
+  const log: unknown[][] = [];
+  const logLines: string[] = [];
+  const tokens: string[] = [];
+  const shell = {
+    execFileSync(...args: unknown[]) {
+      log.push(["execFileSync", ...args]);
+      const [file, argv] = args as [string, string[]];
+      if (file !== vssh) throw new Error("only vssh is answered");
+      const command = argv[0] ?? "";
+      if (command === DRIVER)
+        return failAt === "driver" ? "not running\n" : "Cua Driver daemon is running\n";
+      if (command.startsWith("& powershell")) {
+        if (failAt === "agent-start") throw new Error(`agent start failed ${TOKEN}`);
+        return Buffer.from("");
+      }
+      if (command === TOKEN_READ) return failAt === "token" ? "" : `${TOKEN}\r\n`;
+      throw new Error("unexpected guest command");
+    },
+    spawn(...args: unknown[]) {
+      log.push(["spawn", ...args]);
+      throw new Error("the preflight opens no Cua channel");
+    },
+    async sleep(ms: number) {
+      log.push(["sleep", ms]);
+    },
+    log: (...args: unknown[]) => logLines.push(args.map(String).join(" ")),
+  };
+  const refuse = (name: string) => async () => {
+    log.push([name]);
+    throw new Error(`the preflight never calls ${name}`);
+  };
+  const client = {
+    async ping() {
+      log.push(["ping"]);
+      if (failAt === "ping") throw new Error(`no pong ${TOKEN}`);
+      return { backend: "windows" };
+    },
+    launch: refuse("launch"),
+    unoEval: refuse("unoEval"),
+    kill: refuse("kill"),
+    writeFile: refuse("writeFile"),
+    readFile: refuse("readFile"),
+  } as unknown as C1PlanAgent;
+  const transport: C1GuestTransport = {
+    newTunnel(opts) {
+      log.push(["newTunnel", { ...opts }]);
+      return {
+        async start() {
+          log.push(["tunnel.start"]);
+          if (failAt === "tunnel") throw new Error("tunnel refused");
+        },
+        async stop() {
+          log.push(["tunnel.stop"]);
+        },
+      } as never;
+    },
+    overTunnel(_tunnel, config) {
+      tokens.push(config.token);
+      log.push(["overTunnel"]);
+      return client;
+    },
+  };
+  const guest = c1ShellGuest({ shell, transport });
+  return { guest, log, logLines, tokens, vssh };
+}
+
+async function preflight(_ws: Workspace, args: readonly string[], live?: PlanRunLive) {
+  let out = "";
+  let err = "";
+  const code = await planRunMain(
+    ["preflight", ...args],
+    { out: (t) => (out += t), err: (t) => (err += t) },
+    {},
+    live,
+  );
+  return { code, out, err, doc: out.startsWith("{") ? JSON.parse(out) : null };
+}
+
+const okArgs = (ws: Workspace) => ["--guest-vm", ws.vmDir, "--evidence-root", ws.evidenceRoot];
+
+/** The full guest call sequence of a set-up that reaches the ping. */
+function readySequence(vssh: string, sshConfig: string): unknown[][] {
+  return [
+    ["sleep", 2000],
+    ["execFileSync", vssh, [DRIVER], { encoding: "utf8", timeout: 150_000 }],
+    ["execFileSync", vssh, [expect.stringMatching(/^& powershell /)], expect.any(Object)],
+    ["sleep", 1000],
+    ["execFileSync", vssh, [TOKEN_READ], { encoding: "utf8", timeout: 150_000 }],
+    ["newTunnel", { configFile: sshConfig }],
+    ["tunnel.start"],
+    ["overTunnel"],
+    ["ping"],
+    ["tunnel.stop"],
+  ];
+}
+
+describe("myco plan preflight: the guest end of plan run --live, with no plan, key or step", () => {
+  it("a ready guest: exit 0, every stage passed, the run's set-up call for call, then the tunnel closed", async () => {
+    const ws = workspace();
+    const host = fakeGuest(ws.vmDir);
+    const r = await preflight(ws, okArgs(ws), { preflight: host.guest.preflight });
+    expect(r.code).toBe(PLAN_PREFLIGHT_EXIT.READY);
+    expect(r.code).toBe(0);
+    expect(r.doc).toEqual({
+      schema: PREFLIGHT_RESULT_SCHEMA,
+      exit: { code: 0, name: "READY" },
+      passed: [...C1_PREFLIGHT_STAGES],
+      failed: null,
+    });
+    expect(C1_PREFLIGHT_STAGES).toEqual(["driver", "agent-start", "token", "tunnel", "ping"]);
+    expect(r.err).toBe("myco plan preflight: READY (exit 0)\n");
+    expect(host.log).toEqual(readySequence(host.vssh, join(ws.vmDir, "ssh_config")));
+    // The token went to the agent client only.
+    expect(host.tokens).toEqual([TOKEN]);
+  });
+
+  it("runs the run's own set-up, call for call: the run's first connect makes the same calls up to the ping", async () => {
+    const ws = workspace();
+    const viaPreflight = fakeGuest(ws.vmDir);
+    await viaPreflight.guest.preflight(ws.vmDir);
+    const viaRun = fakeGuest(ws.vmDir);
+    // A step whose working copy is missing on the host: the run opens the agent, then refuses.
+    await expect(
+      viaRun.guest.connect({
+        runId: "r",
+        stepId: "s",
+        guestDir: "C:\\myco\\plan-runs\\r\\",
+        guestStateFile: "C:\\myco\\plan-runs\\r\\a.csv",
+        stateFile: "a.csv",
+        hostStateFile: join(ws.work, "missing.csv"),
+        guestVm: ws.vmDir,
+      }),
+    ).rejects.toThrow("working copy");
+    await viaRun.guest.close();
+    expect(viaPreflight.log).toEqual(viaRun.log);
+    expect(viaPreflight.logLines).toEqual(viaRun.logLines);
+  });
+
+  for (const [at, index] of C1_PREFLIGHT_STAGES.map((s, i) => [s, i] as const)) {
+    it(`a failed stage ends the preflight; no later stage runs (${at}): exit 8, the stage named`, async () => {
+      const ws = workspace();
+      const host = fakeGuest(ws.vmDir, at);
+      const r = await preflight(ws, okArgs(ws), { preflight: host.guest.preflight });
+      expect(r.code).toBe(PLAN_PREFLIGHT_EXIT.GUEST_NOT_READY);
+      expect(r.code).toBe(PLAN_RUN_EXIT.AGENT_FAILED);
+      expect(r.doc).toEqual({
+        schema: PREFLIGHT_RESULT_SCHEMA,
+        exit: { code: 8, name: "GUEST_NOT_READY" },
+        passed: C1_PREFLIGHT_STAGES.slice(0, index),
+        failed: at,
+      });
+      // Reports the stage, never the error text.
+      expect(r.err).toBe(`myco plan preflight: GUEST_NOT_READY at ${at} (exit 8)\n`);
+      const calls = host.log.map((c) => c[0]);
+      if (index < 3) expect(calls).not.toContain("newTunnel");
+      if (index < 4) expect(calls).not.toContain("ping");
+      if (index < 2) expect(host.log.some((c) => String(c[2]).includes("Get-Content"))).toBe(false);
+      if (index < 1)
+        expect(host.log.some((c) => String(c[2]).includes("& powershell"))).toBe(false);
+      // Closes the tunnel it opened, ready or not.
+      expect(calls.filter((c) => c === "tunnel.stop")).toHaveLength(index >= 3 ? 1 : 0);
+      if (index >= 3) expect(calls.at(-1)).toBe("tunnel.stop");
+    });
+  }
+
+  it("the token is never printed: not on stdout, stderr or a guest log line, ready or failing", async () => {
+    for (const at of [undefined, "agent-start", "ping"] as const) {
+      const ws = workspace();
+      const host = fakeGuest(ws.vmDir, at);
+      const r = await preflight(ws, okArgs(ws), { preflight: host.guest.preflight });
+      for (const text of [r.out, r.err, ...host.logLines]) expect(text).not.toContain(TOKEN);
+    }
+  });
+
+  it("touches no guest file and opens no Cua channel, and leaves the evidence root as it was", async () => {
+    const ws = workspace();
+    const before = readdirSync(ws.evidenceRoot, { recursive: true }).sort();
+    const host = fakeGuest(ws.vmDir);
+    const r = await preflight(ws, okArgs(ws), { preflight: host.guest.preflight });
+    expect(r.code).toBe(0);
+    const calls = host.log.map((c) => c[0]);
+    for (const never of ["spawn", "launch", "unoEval", "kill", "writeFile", "readFile"])
+      expect(calls).not.toContain(never);
+    expect(readdirSync(ws.evidenceRoot, { recursive: true }).sort()).toEqual(before);
+  });
+});
+
+describe("myco plan preflight: usage (exit 3) reaches no guest", () => {
+  const cases: [string, (ws: Workspace) => string[], string][] = [
+    ["no --guest-vm", (ws) => ["--evidence-root", ws.evidenceRoot], "--guest-vm is required"],
+    ["no --evidence-root", (ws) => ["--guest-vm", ws.vmDir], "--evidence-root is required"],
+    ["--guest-vm twice", (ws) => [...okArgs(ws), "--guest-vm", ws.vmDir], "--guest-vm given twice"],
+    [
+      "a relative --guest-vm",
+      (ws) => ["--guest-vm", "vm", "--evidence-root", ws.evidenceRoot],
+      "--guest-vm must be an absolute path",
+    ],
+    [
+      "an array-wrapped --guest-vm",
+      (ws) => ["--guest-vm", `["${ws.vmDir}"]`, "--evidence-root", ws.evidenceRoot],
+      "--guest-vm must be one plain absolute path, not an array, object or quoted value",
+    ],
+    [
+      "a --guest-vm without ssh_config",
+      (ws) => ["--guest-vm", join(ws.vmDir, "scripts"), "--evidence-root", ws.evidenceRoot],
+      "--guest-vm must hold scripts/vssh and ssh_config as regular files",
+    ],
+    [
+      "a --guest-vm inside the evidence root",
+      (ws) => ["--guest-vm", ws.evidenceRoot, "--evidence-root", ws.evidenceRoot],
+      "--guest-vm must be outside the evidence root",
+    ],
+    [
+      "an --evidence-root that is not a directory",
+      (ws) => ["--guest-vm", ws.vmDir, "--evidence-root", join(ws.vmDir, "ssh_config")],
+      "--evidence-root is not a directory",
+    ],
+    [
+      "an unknown argument",
+      (ws) => [...okArgs(ws), "extra"],
+      "an unknown option or argument was given",
+    ],
+    [
+      "a flag with no value",
+      (ws) => [...okArgs(ws).slice(0, 3), "--evidence-root"],
+      "--evidence-root needs a value",
+    ],
+  ];
+  for (const [name, args, message] of cases) {
+    it(`${name}: exit 3 with the usage text, no guest call`, async () => {
+      const ws = workspace();
+      const host = fakeGuest(ws.vmDir);
+      const r = await preflight(ws, args(ws), { preflight: host.guest.preflight });
+      expect(r.code).toBe(PLAN_PREFLIGHT_EXIT.USAGE);
+      expect(r.out).toBe("");
+      expect(r.err).toBe(`myco plan preflight: ${message}\n${PLAN_PREFLIGHT_USAGE}`);
+      expect(host.log).toEqual([]);
+    });
+  }
+
+  it("refuses every run and propose flag: no key, plan, approval or policy is ever read", async () => {
+    const ws = workspace();
+    const secrets = join(ws.work, "secrets", "anthropic.env");
+    const flags: [string, string | null][] = [
+      ["--secrets-file", secrets],
+      ["--spend-cap-usd", "1"],
+      ["--policy-config", secrets],
+      ["--live", null],
+      ["--plan", secrets],
+      ["--recorded", secrets],
+      ["--approve-all", null],
+      ["--approvals", secrets],
+      ["--run", "r"],
+      ["--trace", join(ws.work, "t.json")],
+      ["--first-run", null],
+      ["--agent", "real"],
+      ["--model", "claude-sonnet-5-5"],
+      ["--goal", "g"],
+      ["--out", join(ws.work, "o.json")],
+    ];
+    for (const [flag, value] of flags) {
+      const host = fakeGuest(ws.vmDir);
+      const r = await preflight(ws, [...okArgs(ws), flag, ...(value === null ? [] : [value])], {
+        preflight: host.guest.preflight,
+      });
+      expect(r.code).toBe(3);
+      expect(r.err).toBe(
+        `myco plan preflight: ${flag} does not go with myco plan preflight\n${PLAN_PREFLIGHT_USAGE}`,
+      );
+      expect(host.log).toEqual([]);
+    }
+  });
+
+  it("--help prints the usage on stdout and exits 3", async () => {
+    const ws = workspace();
+    const r = await preflight(ws, ["--help"]);
+    expect(r.code).toBe(3);
+    expect(r.out).toBe(PLAN_PREFLIGHT_USAGE);
+    expect(r.err).toBe("");
+  });
+
+  it("no guest connection handed in: exit 3, nothing reached", async () => {
+    const ws = workspace();
+    const r = await preflight(ws, okArgs(ws));
+    expect(r.code).toBe(3);
+    expect(r.err).toBe(
+      `myco plan preflight: no guest connection was handed in; nothing was checked\n${PLAN_PREFLIGHT_USAGE}`,
+    );
+  });
+
+  it("run's usage names the third subcommand", async () => {
+    let err = "";
+    const code = await planRunMain(["nope"], { out: () => {}, err: (t) => (err += t) });
+    expect(code).toBe(3);
+    expect(err.split("\n")[0]).toBe("myco plan run: the subcommands are: run, propose, preflight");
+  });
+});
+
+describe("myco plan preflight from the process entry", () => {
+  it("a seam that throws unexpectedly: exit 9 with fixed text through planRunProcess", async () => {
+    const ws = workspace();
+    let stderr = "";
+    const proc: Parameters<typeof planRunProcess>[1] = {
+      stdout: { write: () => true } as unknown as NodeJS.WritableStream,
+      stderr: {
+        write(t: string) {
+          stderr += t;
+          return true;
+        },
+      } as unknown as NodeJS.WritableStream,
+    };
+    await planRunProcess(["preflight", ...okArgs(ws)], proc, {
+      preflight: async () => {
+        throw new Error(`boom ${TOKEN}`);
+      },
+    });
+    expect(proc.exitCode).toBe(PLAN_RUN_EXIT.FAILED);
+    expect(stderr).toBe(PLAN_RUN_FAILED_TEXT);
+  });
+
+  it("the spawned entry script with a refused --guest-vm: exit 3, no ssh or vssh ever ran", () => {
+    const ws = workspace();
+    const bin = join(ws.work, "bin");
+    put(bin, "ssh", `#!/bin/sh\necho ssh >> "${ws.marker}"\nexit 99\n`);
+    chmodSync(join(bin, "ssh"), 0o755);
+    const child = spawnSync(
+      process.execPath,
+      [
+        "--import",
+        "tsx",
+        join(REPO, "scripts", "myco-plan.ts"),
+        "preflight",
+        "--guest-vm",
+        ws.evidenceRoot,
+        "--evidence-root",
+        ws.evidenceRoot,
+      ],
+      {
+        cwd: REPO,
+        encoding: "utf8",
+        timeout: 30_000,
+        env: { PATH: `${bin}:${process.env.PATH ?? ""}`, HOME: ws.work },
+      },
+    );
+    expect(child.error).toBeUndefined();
+    expect(child.status).toBe(3);
+    expect(child.stderr).toBe(
+      `myco plan preflight: --guest-vm must be outside the evidence root\n${PLAN_PREFLIGHT_USAGE}`,
+    );
+    expect(existsSync(ws.marker)).toBe(false);
+  }, 30_000);
+});

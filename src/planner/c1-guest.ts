@@ -123,12 +123,71 @@ function hostWorkingCopy(path: string): Buffer {
 }
 
 /**
- * The real guest connector and its `close`. One VM folder per run: a step whose target names
- * another folder is refused. A failed run set-up is not retried; every later step fails the
- * same way (the plan run has already ended on the first).
+ * The once-per-run guest set-up's stages, in order (`myco plan preflight` reports them). Each
+ * is a fixed name: a failure is reported by its stage, never by its error text.
+ */
+export const C1_PREFLIGHT_STAGES = ["driver", "agent-start", "token", "tunnel", "ping"] as const;
+export type C1PreflightStage = (typeof C1_PREFLIGHT_STAGES)[number];
+
+/** What `preflight` found: the stages that passed, and the first that failed (or null). */
+export interface C1PreflightReport {
+  readonly passed: readonly C1PreflightStage[];
+  readonly failed: C1PreflightStage | null;
+}
+
+/** The run's preflight seam: the once-per-run set-up on `vmDir`, then the tunnel closed. */
+export type C1GuestPreflight = (vmDir: string) => Promise<C1PreflightReport>;
+
+/**
+ * The once-per-run guest set-up, shared by a run's first `connect` and by `preflight`, so the
+ * preflight checks exactly what the run will do: the Cua driver check, myco-agent started in
+ * Session 1, the agent token read, the ssh tunnel, and the agent ping. `onTunnel` receives the
+ * tunnel before it starts, so the caller can close it whatever happens next; `onStage` is told
+ * each stage as it begins.
+ */
+async function openGuestAgent(
+  shell: C1GuestShell,
+  transport: C1GuestTransport,
+  dir: string,
+  onTunnel: (tunnel: Pick<SshTunnel, "start" | "stop">) => void,
+  onStage: (stage: C1PreflightStage) => void = () => {},
+): Promise<C1PlanAgent> {
+  const label = C1_PLAN_LOG_LABEL;
+  const vm = c1GuestVm(dir);
+  onStage("driver");
+  shell.log(`${label} Checking the Cua driver on the guest...`);
+  if (!(await cuaDriverPipeReachable(shell, vm)))
+    throw new RealAgentRefused("the Cua driver on the guest did not answer");
+  onStage("agent-start");
+  shell.log(`${label} Starting myco-agent in Session 1...`);
+  startMycoAgent(shell, vm);
+  onStage("token");
+  // Held here and handed to the client only (ruling 3(b)).
+  const token = await readAgentToken(shell, vm);
+  onStage("tunnel");
+  shell.log(`${label} Opening SSH tunnel for myco-agent...`);
+  const tunnel = transport.newTunnel({ configFile: vm.sshConfig });
+  onTunnel(tunnel);
+  await tunnel.start();
+  onStage("ping");
+  const client = transport.overTunnel(tunnel, { token });
+  await pingAgent(client, shell, label);
+  return client;
+}
+
+/**
+ * The real guest connector, its `close`, and the operator's `preflight`. One VM folder per run:
+ * a step whose target names another folder is refused. A failed run set-up is not retried;
+ * every later step fails the same way (the plan run has already ended on the first).
+ *
+ * `preflight(vmDir)` runs the same once-per-run set-up and stops after the ping: it stages no
+ * file, launches no Calc and opens no Cua channel. It closes the tunnel it opened, ready or
+ * not, and never throws for a guest that is not ready: the first stage that failed is reported
+ * by name. It shares no state with `connect`.
  */
 export function c1ShellGuest(options: C1ShellGuestOptions): {
   readonly connect: C1GuestConnector;
+  readonly preflight: C1GuestPreflight;
   close(): Promise<void>;
 } {
   const { shell, transport } = options;
@@ -139,21 +198,36 @@ export function c1ShellGuest(options: C1ShellGuestOptions): {
   let tunnel: Pick<SshTunnel, "start" | "stop"> | undefined;
   let channel: { closeTransport(): Promise<void> } | undefined;
 
-  async function openAgent(dir: string): Promise<C1PlanAgent> {
-    const vm = c1GuestVm(dir);
-    shell.log(`${label} Checking the Cua driver on the guest...`);
-    if (!(await cuaDriverPipeReachable(shell, vm)))
-      throw new RealAgentRefused("the Cua driver on the guest did not answer");
-    shell.log(`${label} Starting myco-agent in Session 1...`);
-    startMycoAgent(shell, vm);
-    // Held here and handed to the client only (ruling 3(b)).
-    const token = await readAgentToken(shell, vm);
-    shell.log(`${label} Opening SSH tunnel for myco-agent...`);
-    tunnel = transport.newTunnel({ configFile: vm.sshConfig });
-    await tunnel.start();
-    const client = transport.overTunnel(tunnel, { token });
-    await pingAgent(client, shell, label);
-    return client;
+  function openAgent(dir: string): Promise<C1PlanAgent> {
+    return openGuestAgent(shell, transport, dir, (opened) => {
+      tunnel = opened;
+    });
+  }
+
+  async function preflight(dir: string): Promise<C1PreflightReport> {
+    const passed: C1PreflightStage[] = [];
+    let current: C1PreflightStage | undefined;
+    let opened: Pick<SshTunnel, "start" | "stop"> | undefined;
+    try {
+      await openGuestAgent(
+        shell,
+        transport,
+        dir,
+        (t) => {
+          opened = t;
+        },
+        (stage) => {
+          if (current !== undefined) passed.push(current);
+          current = stage;
+        },
+      );
+      if (current !== undefined) passed.push(current);
+      return { passed, failed: null };
+    } catch {
+      return { passed, failed: current ?? "driver" };
+    } finally {
+      if (opened !== undefined) await opened.stop().catch(() => {});
+    }
   }
 
   async function closeChannel(): Promise<void> {
@@ -196,6 +270,7 @@ export function c1ShellGuest(options: C1ShellGuestOptions): {
 
   return {
     connect,
+    preflight,
     async close() {
       await closeChannel();
       const open = tunnel;
