@@ -66,6 +66,8 @@ function plan(base: string): AgentLaunchPlan {
     argv: [
       "-p",
       "simulated dry run",
+      "--setting-sources",
+      "",
       "--strict-mcp-config",
       "--tools",
       "",

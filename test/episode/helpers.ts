@@ -53,6 +53,8 @@ export function plan(base: string, env: Record<string, string> = {}): AgentLaunc
     argv: [
       "-p",
       "episode test",
+      "--setting-sources",
+      "",
       "--strict-mcp-config",
       "--tools",
       "",

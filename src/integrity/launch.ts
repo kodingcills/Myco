@@ -39,10 +39,15 @@
  *   (`MYCO_RT_SESSION_ID` must equal `rtSessionIdFor(runId)`, so an empty or other value
  *   leaves `create` rejected; #470 N3) instead of taking the caller's word.
  *
- * What it does not see: permission rules loaded from Claude Code settings files (the real
- * driver must launch the agent with those sources off; see the PR's follow-ups), and the bytes
- * at `plan.mcpConfigPath`: the transport must write `mcpConfigJson(plan)` there itself, after
- * the audit and before the launch, replacing whatever is there.
+ * - pins Claude Code's settings sources off (#941): the argv must carry `--setting-sources ""`
+ *   (or `--setting-sources=`), and every `--setting-sources` value must be empty. Without it
+ *   Claude Code loads user, project and local settings files, whose permission rules, hooks
+ *   and MCP servers the argv does not show, so arm parity would be unproven. Claude Code adds
+ *   a repeated flag's values together, so one non-empty value anywhere is refused.
+ *
+ * What it does not see: the bytes at `plan.mcpConfigPath`: the transport must write
+ * `mcpConfigJson(plan)` there itself, after the audit and before the launch, replacing
+ * whatever is there.
  */
 
 import { dirname, isAbsolute, join, normalize } from "node:path";
@@ -190,6 +195,8 @@ export interface ParsedAgentArgv {
   readonly mcpConfigs: string[];
   /** True when the bare `--strict-mcp-config` flag was given. */
   readonly strictMcpConfig: boolean;
+  /** Every `--setting-sources` value, in argv order (`""` = no settings files). */
+  readonly settingSources: string[];
   readonly violations: SurfaceViolation[];
 }
 
@@ -208,6 +215,7 @@ export function parseAgentArgv(argv: readonly string[]): ParsedAgentArgv {
   const builtins: string[] = [];
   const mcpConfigs: string[] = [];
   let strictMcpConfig = false;
+  const settingSources: string[] = [];
   const violations: SurfaceViolation[] = [];
   const flagViolation = (flag: string, detail: string) =>
     violations.push({ tool: flag, reach: "unknown", detail });
@@ -223,6 +231,7 @@ export function parseAgentArgv(argv: readonly string[]): ParsedAgentArgv {
         else builtins.push(tool);
       }
     } else if (role === "mcp-config") mcpConfigs.push(value);
+    else if (flag === "--setting-sources") settingSources.push(value);
     else if (flag === "--permission-mode" && !SAFE_PERMISSION_MODES.has(value))
       flagViolation(flag, `permission mode ${JSON.stringify(value)} can grant unlisted tools`);
   };
@@ -274,6 +283,7 @@ export function parseAgentArgv(argv: readonly string[]): ParsedAgentArgv {
     builtins: !toolsGiven || toolsDefault ? "all" : builtins,
     mcpConfigs,
     strictMcpConfig,
+    settingSources,
     violations,
   };
 }
@@ -339,6 +349,29 @@ function mcpConfigViolations(
         value.trimStart().startsWith("{")
           ? "inline JSON MCP config: only the plan's mcpConfigPath may load"
           : "MCP config is not the plan's mcpConfigPath: only that file may load",
+      );
+  return out;
+}
+
+/**
+ * Claude Code must load no settings file (#941): at least one `--setting-sources` value, and
+ * every value exactly empty. Claude Code adds a repeated flag's values together, so a later
+ * non-empty value re-enables those sources and is refused like a lone one.
+ */
+function settingSourcesViolations(settingSources: readonly string[]): SurfaceViolation[] {
+  const out: SurfaceViolation[] = [];
+  const violation = (detail: string) =>
+    out.push({ tool: "--setting-sources", reach: "unknown", detail });
+  if (settingSources.length === 0)
+    violation(
+      'missing: without --setting-sources "" Claude Code loads user, project and local settings ' +
+        "(permission rules, hooks, MCP servers) the argv does not show",
+    );
+  for (const value of settingSources)
+    if (value !== "")
+      violation(
+        `settings source ${JSON.stringify(value)} loads settings the argv does not show: ` +
+          'only --setting-sources "" may launch',
       );
   return out;
 }
@@ -444,10 +477,10 @@ function actuatorBindingViolations(plan: AgentLaunchPlan): SurfaceViolation[] {
  * those servers is classified.
  */
 export function auditAgentLaunch(plan: AgentLaunchPlan, opts: LaunchAuditOptions): LaunchAudit {
-  const { granted, disallowed, builtins, mcpConfigs, strictMcpConfig, violations } = parseAgentArgv(
-    plan.argv,
-  );
+  const { granted, disallowed, builtins, mcpConfigs, strictMcpConfig, settingSources, violations } =
+    parseAgentArgv(plan.argv);
   violations.push(...mcpConfigViolations(plan, mcpConfigs, strictMcpConfig));
+  violations.push(...settingSourcesViolations(settingSources));
   const servers: Readonly<Record<string, Readonly<Record<string, ToolClass>>>> = {
     ...MCP_SERVERS,
     ...opts.extraServers,

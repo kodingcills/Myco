@@ -39,8 +39,20 @@ function auditRaw(argv: string[], servers: AgentLaunchPlan["mcpServers"] = SERVE
   return auditBare([...MCP_LOCK, ...argv], servers);
 }
 
-/** Audit `argv` exactly as given, against a plan whose config path is `mcpConfigPath`. */
+/** Settings files off (#941): every audited launch must carry this. */
+const SETTINGS_OFF = ["--setting-sources", ""];
+
+/** Audit `argv` with settings files off and nothing else added. */
 function auditBare(
+  argv: string[],
+  servers: AgentLaunchPlan["mcpServers"] = SERVERS,
+  mcpConfigPath = MCP_PATH,
+) {
+  return auditExact([...SETTINGS_OFF, ...argv], servers, mcpConfigPath);
+}
+
+/** Audit `argv` exactly as given, against a plan whose config path is `mcpConfigPath`. */
+function auditExact(
   argv: string[],
   servers: AgentLaunchPlan["mcpServers"] = SERVERS,
   mcpConfigPath = MCP_PATH,
@@ -518,6 +530,100 @@ describe("boolean flags in the equals form are refused (#497 nit 2)", () => {
       "--strict-mcp-config",
       "--strict-mcp-config",
     ]);
+  });
+});
+
+// #941: Claude Code must load no settings file (user / project / local), whose permission
+// rules, hooks and MCP servers the argv does not show. The audit requires
+// `--setting-sources ""` and refuses any non-empty value, including a later repeat.
+describe('the launch audit pins --setting-sources "" (#941)', () => {
+  /** A launch that is clean apart from its settings flags. */
+  const clean = (settings: string[]) => [
+    "-p",
+    "do it",
+    ...settings,
+    "--tools",
+    "",
+    ...MCP_LOCK,
+    "--permission-mode",
+    "dontAsk",
+    "--allowedTools",
+    TOOLS,
+  ];
+  const settingTools = (a: ReturnType<typeof auditExact>) =>
+    a.violations.filter((v) => v.tool === "--setting-sources");
+
+  it.each([
+    ['--setting-sources ""', ["--setting-sources", ""]],
+    ["--setting-sources=", ["--setting-sources="]],
+    ["the empty value twice", ["--setting-sources", "", "--setting-sources="]],
+  ])("%s passes", (_, settings) => {
+    const a = auditExact(clean(settings));
+    expect(a.violations).toEqual([]);
+    expect(a.ok).toBe(true);
+  });
+
+  it("a launch without the flag is refused", () => {
+    const a = auditExact(clean([]));
+    expect(a.ok).toBe(false);
+    expect(a.violations.map((v) => v.tool)).toEqual(["--setting-sources"]);
+    expect(a.violations[0]?.detail).toMatch(/^missing: /);
+    expect(a.hostRoots).toEqual(["/"]);
+  });
+
+  it.each([["user"], ["project"], ["local"], ["user,project,local"], [" "], [","], ["''"]])(
+    "a non-empty value %j is refused, in both spellings",
+    (value) => {
+      for (const settings of [["--setting-sources", value], [`--setting-sources=${value}`]]) {
+        const a = auditExact(clean(settings));
+        expect(a.ok).toBe(false);
+        expect(a.violations.map((v) => v.tool)).toEqual(["--setting-sources"]);
+        expect(a.violations[0]?.detail).toContain(JSON.stringify(value));
+        expect(a.hostRoots).toEqual(["/"]);
+      }
+    },
+  );
+
+  it.each([
+    ["a later non-empty value", ["--setting-sources", "", "--setting-sources", "user"]],
+    ["a later equals-form value", ["--setting-sources", "", "--setting-sources=project"]],
+    ["an earlier non-empty value", ["--setting-sources", "local", "--setting-sources", ""]],
+  ])("a repeated flag with %s is refused (Claude Code adds them together)", (_, settings) => {
+    const a = auditExact(clean(settings));
+    expect(a.ok).toBe(false);
+    expect(a.violations.map((v) => v.tool)).toEqual(["--setting-sources"]);
+    expect(a.violations[0]?.detail).toMatch(/^settings source /);
+  });
+
+  it("a repeat far from the first, after other flags, is still refused", () => {
+    const a = auditExact([...clean(["--setting-sources", ""]), "--setting-sources", "user"]);
+    expect(settingTools(a).length).toBe(1);
+    expect(a.ok).toBe(false);
+  });
+
+  it("a flag-like value is not taken as empty", () => {
+    const a = auditExact(clean(["--setting-sources", "--verbose"]));
+    expect(a.ok).toBe(false);
+    expect(settingTools(a).map((v) => v.detail)).toEqual([
+      'value "--verbose" looks like a flag: fail closed',
+      'settings source "--verbose" loads settings the argv does not show: only --setting-sources "" may launch',
+    ]);
+  });
+
+  it("the flag at the end, without a value, is refused", () => {
+    const a = auditExact([...clean([]), "--setting-sources"]);
+    expect(a.ok).toBe(false);
+    expect(settingTools(a).map((v) => v.detail)).toEqual([
+      "flag without a value",
+      expect.stringMatching(/^missing: /),
+    ]);
+  });
+
+  it("parseAgentArgv reports every value in argv order", () => {
+    expect(
+      parseAgentArgv(["--setting-sources", "", "--setting-sources=user", "-p", "x"]).settingSources,
+    ).toEqual(["", "user"]);
+    expect(parseAgentArgv(["-p", "x"]).settingSources).toEqual([]);
   });
 });
 

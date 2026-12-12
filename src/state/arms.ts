@@ -170,6 +170,8 @@ export function capabilityArmPlan(input: CapabilityArmPlanInput): AgentLaunchPla
     argv: [
       "-p",
       input.instruction,
+      "--setting-sources",
+      "",
       "--strict-mcp-config",
       "--tools",
       "",
