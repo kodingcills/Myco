@@ -65,8 +65,15 @@
  * `--out` and a `myco.planner.propose-result/1` document on stdout; nothing is approved,
  * registered, sealed or run, and `run` is unchanged by it.
  */
-import { existsSync, lstatSync, readFileSync, statSync, writeFileSync } from "node:fs";
-import { dirname, resolve } from "node:path";
+import {
+  existsSync,
+  lstatSync,
+  readFileSync,
+  realpathSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { isSafeId } from "../gate/api.ts";
 import { fileEvidenceReader, type TaskRegistry } from "../gate/gate.ts";
 import { loadPolicyConfig } from "../policy/config.ts";
@@ -80,6 +87,7 @@ import {
   isC1DoneCheckKind,
 } from "./c1-desktop.ts";
 import { guestVmProblem } from "./c1-guest.ts";
+import { type RunEventsIo, type RunEventsWriter, runEventsWriter } from "./events.ts";
 import {
   LIVE_MODEL,
   type LiveClientFactory,
@@ -114,6 +122,7 @@ import {
   type DoneCheckApprover,
   planGate,
   type RoundTrace,
+  type RunObserver,
   type RunOutcome,
   runPlan,
   type StepAgent,
@@ -171,10 +180,12 @@ export const PLAN_RUN_USAGE = `usage:
                    --secrets-file <path> --spend-cap-usd <n> --policy-config <file>
                    --guest-vm <dir>)
                 (--approve-all | --approvals <file>) --trace <file> [--max-rounds <n>]
-                [--first-run]
+                [--first-run] [--events <file>]
 
 Runs a plan through operator approval, then the real gate. Approval is never implicit.
 --first-run: the run directory is fresh from set-up; seal its reference files now.
+--events: a new file, outside the evidence root, that gets one line per event as the run
+        happens (myco.planner.run-events/1), so the run can be followed live.
 --agent real: replay a recorded real-agent trace (kind: ${REAL_AGENT_KINDS.join(", ")}); no live call.
 --live: drive the live model instead (the key is read from --secrets-file, never env; every
         call is refused before it is made if it could cross --spend-cap-usd, in dollars),
@@ -243,6 +254,7 @@ const VALUE_FLAGS = [
   "--spend-cap-usd",
   "--policy-config",
   "--guest-vm",
+  "--events",
 ];
 const BOOL_FLAGS = ["--approve-all", "--first-run", "--live"];
 
@@ -289,9 +301,119 @@ interface Invocation {
   readonly agent: AgentChoice;
   readonly approval: ApprovalMode;
   readonly traceFile: string;
+  /** `--events`, when given: the live events file (`events.ts`), created at its first event. */
+  readonly eventsFile: string | undefined;
   readonly maxRounds: number | undefined;
   /** `--first-run`: the operator asks for the run directory's first seal. */
   readonly firstRun: boolean;
+}
+
+/**
+ * True when `path` is `root` or lies under it. Both must already be real paths. Only `..`
+ * itself or a leading `..` path segment goes up, so a folder under the root named `..x` or
+ * `...` is under it; a `rel` that is absolute (another drive or root) is outside. The same
+ * form as `--guest-vm`'s and `--policy-config`'s checks (`c1-guest.ts`, `policy/config.ts`).
+ */
+function isWithin(path: string, root: string): boolean {
+  const rel = relative(root, path);
+  const goesUp = rel === ".." || rel.startsWith(`..${sep}`);
+  return rel === "" || (!goesUp && !isAbsolute(rel));
+}
+
+/**
+ * The real path of a folder taken the way the system takes it: the C library's `realpath` on
+ * the path exactly as given, so a symlink is followed before any `..` after it goes up. Never
+ * `resolve` first, and never Node's JavaScript `realpathSync`, which itself `resolve`s first:
+ * both drop `alias/..` as text and name another folder. Throws when it does not exist.
+ */
+function systemRealPath(path: string): string {
+  return realpathSync.native(path);
+}
+
+/** The real folder a path's file lands in (`systemRealPath` of its folder part, as given). */
+function realFolderOf(path: string): string {
+  return systemRealPath(dirname(path));
+}
+
+/**
+ * `--events`: a new file (never overwritten or extended), not the `--trace` file, in a folder
+ * that exists and is outside the evidence root, so the agent being gated can never write it.
+ * Returns the refusal, or the path to open: the real folder that was checked plus the name, so
+ * what is checked is what is opened.
+ */
+function eventsFileProblem(
+  eventsFile: string,
+  traceFile: string,
+  evidenceRoot: string,
+): { readonly problem: string } | { readonly open: string } {
+  if (lstatExists(eventsFile))
+    return { problem: "--events already exists; it is never overwritten" };
+  const name = basename(eventsFile);
+  if (name === "" || name === "." || name === "..")
+    return { problem: "--events must name a file in an existing folder" };
+  let folder: string;
+  let root: string;
+  try {
+    folder = realFolderOf(eventsFile);
+    if (!statSync(folder).isDirectory())
+      return { problem: "--events must be in an existing folder" };
+    root = systemRealPath(evidenceRoot);
+  } catch {
+    return { problem: "--events must be in an existing folder" };
+  }
+  if (sameFileSpelledTwice(name, folder, traceFile))
+    return { problem: "--events must not be the --trace file" };
+  if (isWithin(folder, root)) return { problem: "--events must be outside the evidence root" };
+  return { open: join(folder, name) };
+}
+
+/**
+ * A file name compared as a case-insensitive, normalising volume (macOS's default) would, or
+ * more broadly: upper case then lower case, so letters `toLowerCase` alone leaves apart (`ſ`
+ * and `s`, `ß` and `ss`) fold together. Folding too much only refuses a name; never too little.
+ */
+function foldedName(name: string): string {
+  return name.normalize("NFC").toUpperCase().toLowerCase().normalize("NFC");
+}
+
+/**
+ * True when `--events` and `--trace` can name one file through different spellings: a
+ * symlinked folder, `..` (after a symlink or not), `.`, or names that differ only in case or
+ * Unicode form. The folders are compared by their real identity, each taken as the system takes
+ * it (`realFolderOf`), the names case-folded. Two names that differ only in case are refused
+ * even on a case-sensitive volume: the operator picks another name, and nothing is ever lost to
+ * a volume this check guessed wrong about.
+ */
+function sameFileSpelledTwice(
+  eventsName: string,
+  eventsFolder: string,
+  traceFile: string,
+): boolean {
+  if (foldedName(eventsName) !== foldedName(basename(traceFile))) return false;
+  let traceFolder: string;
+  try {
+    traceFolder = realFolderOf(traceFile);
+  } catch {
+    // No such folder: the trace cannot land in the events file's (existing) folder.
+    return false;
+  }
+  if (traceFolder === eventsFolder) return true;
+  try {
+    const a = statSync(eventsFolder);
+    const b = statSync(traceFolder);
+    return a.dev === b.dev && a.ino === b.ino;
+  } catch {
+    return true;
+  }
+}
+
+function lstatExists(path: string): boolean {
+  try {
+    lstatSync(path);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 class Usage extends Error {}
@@ -528,6 +650,14 @@ function parseArgs(argv: readonly string[], seam: LiveSeam): Invocation {
   if (traceFile === undefined) throw new Usage("--trace is required");
   if (existsSync(traceFile)) throw new Usage("--trace already exists; it is never overwritten");
 
+  const eventsArg = values.get("--events");
+  let eventsFile: string | undefined;
+  if (eventsArg !== undefined) {
+    const checked = eventsFileProblem(eventsArg, traceFile, evidenceRoot);
+    if ("problem" in checked) throw new Usage(checked.problem);
+    eventsFile = checked.open;
+  }
+
   const maxText = values.get("--max-rounds");
   let maxRounds: number | undefined;
   if (maxText !== undefined) {
@@ -582,6 +712,7 @@ function parseArgs(argv: readonly string[], seam: LiveSeam): Invocation {
     agent,
     approval,
     traceFile,
+    eventsFile,
     maxRounds,
     firstRun: flags.has("--first-run"),
   };
@@ -708,6 +839,29 @@ function observedGate(gate: StepGate, hooks: PlanRunHooks): StepGate {
   };
 }
 
+/** The approved plan's step ids in its order (the order `runPlan` takes them in). */
+function runOrder(plan: Plan): string[] {
+  const valid = validatePlan(plan);
+  return valid.ok ? [...valid.order] : plan.steps.map((step) => step.id);
+}
+
+/** Each round into the events file, as it happens. The claim stays in the trace only. */
+function eventsObserver(events: RunEventsWriter): RunObserver {
+  return {
+    stepStarted: (round, stepId) => events.emit({ kind: "step-started", round, stepId }),
+    roundDecided: ({ round, stepId, verdict, accepted, reasonCodes, unlocked }) =>
+      events.emit({
+        kind: "step-decided",
+        round,
+        stepId,
+        verdict,
+        accepted,
+        reasonCodes,
+        unlocked,
+      }),
+  };
+}
+
 /**
  * Run the command. Returns the exit code; throws only on an unexpected failure. `propose`
  * (slice 6) goes to `planProposeMain` with `propose`'s seams; `run` never reads them.
@@ -718,6 +872,7 @@ export async function planRunMain(
   hooks: PlanRunHooks = {},
   live?: PlanRunLive,
   propose?: PlanProposeSeams,
+  eventsIo?: RunEventsIo,
 ): Promise<number> {
   if (argv[0] === "propose") return planProposeMain(argv.slice(1), io, propose);
   if (argv.length === 1 && (argv[0] === "--help" || argv[0] === "-h")) {
@@ -738,6 +893,30 @@ export async function planRunMain(
     io.err(`myco plan run: ${error.message}\n${PLAN_RUN_USAGE}`);
     return PLAN_RUN_EXIT.USAGE;
   }
+  // The events file is created at its first event: a run refused before it reaches the gate or
+  // writes a trace leaves none.
+  const events =
+    inv.eventsFile === undefined
+      ? undefined
+      : runEventsWriter(inv.eventsFile, inv.runId, eventsIo, {
+          source: inv.source.kind,
+          approval: inv.approval.kind,
+        });
+  try {
+    return await runInvocation(inv, io, hooks, live, events);
+  } finally {
+    events?.close();
+  }
+}
+
+/** Stages 2 to 4 of `run`, for a checked invocation. */
+async function runInvocation(
+  inv: Invocation,
+  io: PlanRunIO,
+  hooks: PlanRunHooks,
+  live: PlanRunLive | undefined,
+  events: RunEventsWriter | undefined,
+): Promise<number> {
   /** The live backend, once it opens (after approval); its meter is reported in the trace. */
   let backend: ReturnType<typeof liveBackend> | undefined;
   /** The C1 desktop's per-step policy logs, once it is built (slice 5b-1). */
@@ -782,6 +961,21 @@ export async function planRunMain(
     };
     const text = `${JSON.stringify(doc, null, 2)}\n`;
     writeFileSync(inv.traceFile, text, { flag: "wx" });
+    // After the trace: a follower that sees run-ended can read it.
+    if (events !== undefined) {
+      events.emit({
+        kind: "run-ended",
+        exit: doc.exit,
+        outcome: doc.outcome,
+        refusal: doc.refusal,
+        verified: doc.verified,
+      });
+      const stopped = events.stoppedAt();
+      if (stopped !== undefined)
+        io.err(
+          `myco plan run: the events file stopped at seq ${stopped}; the trace is the record\n`,
+        );
+    }
     io.out(text);
     io.err(`myco plan run: ${name} (exit ${PLAN_RUN_EXIT[name]})\n`);
     return PLAN_RUN_EXIT[name];
@@ -927,11 +1121,13 @@ export async function planRunMain(
     agent = realAgent(replayBackend(inv.agent.trace), inv.evidenceRoot, inv.runId, { guard });
   else agent = scriptedAgent(inv.agent.script, inv.evidenceRoot, inv.runId, { guard });
   const gate = planGate({ tasks, reader, runId: inv.runId, references });
+  events?.emit({ kind: "plan-approved", steps: runOrder(approval.plan) });
   const run = await runPlan(approval.plan, {
     agent: observedAgent(agent, hooks),
     gate: observedGate(gate, hooks),
     maxRounds: inv.maxRounds ?? approval.plan.steps.length,
     runId: inv.runId,
+    ...(events === undefined ? {} : { observer: eventsObserver(events) }),
   });
   return finish(OUTCOME_EXIT[run.outcome.kind], {
     outcome: run.outcome,

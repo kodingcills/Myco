@@ -17,8 +17,11 @@ myco plan run (--plan <file> | --recorded <file> --goal <text>)
                  --secrets-file <path> --spend-cap-usd <n> --policy-config <file>
                  --guest-vm <dir>)
               (--approve-all | --approvals <file>) --trace <file> [--max-rounds <n>]
-              [--first-run]
+              [--first-run] [--events <file>]
 ```
+
+`--events` writes the run's events to a new file while the run happens, so it can be
+followed live. See [The events file](#the-events-file).
 
 `--agent real` replays a recorded real-agent trace through the real-agent adapter. It is never
 the default. See [The real-agent adapter](#the-real-agent-adapter).
@@ -885,3 +888,65 @@ writes the same bytes to `--trace`. The document holds:
 
 It holds no timestamp and no host path. The same plan, approvals, agent script and starting
 state give a byte-identical trace file.
+
+## The events file
+
+#1311, part A. The trace is written once, when the run ends. To follow a run while it
+happens, pass `--events <file>`. The command then appends one JSON object per line to that
+file as the run goes. The code is `src/planner/events.ts`. Without `--events`, nothing
+changes: the trace is byte-identical.
+
+The format is `myco.planner.run-events/1`. Every line has:
+
+- `seq`: 0, 1, 2 and so on, with no gap;
+- `runId`;
+- `kind`.
+
+The first line also has `schema`. The kinds, in order:
+
+1. `run-started` (`seq` 0): `source` and `approval`.
+2. `plan-approved`: `steps`, the approved plan's step ids in the order the run takes them.
+   Written after approval and the seal, just before the first step.
+3. For each round:
+   - `step-started` (`round`, `stepId`), before the agent acts on the step;
+   - `step-decided` (`round`, `stepId`, `verdict`, `accepted`, `reasonCodes`, `unlocked`),
+     after the gate has decided the step. These are the same values as that round in the
+     trace. The agent's claim stays in the trace only.
+4. `run-ended`: `exit` (code and name), `outcome`, `refusal` and `verified`, as in the
+   trace. Written after the trace file, so a follower that sees it can read the trace.
+
+The events file holds no timestamp and no host path. The trace stays the record. The events
+file is how to watch the run, and it never decides anything.
+
+Rules:
+
+- **When the file is created.** At the first event. A run refused before it writes a trace
+  (exit 3) leaves no events file. A refusal that writes a trace (for example exit 6) leaves
+  `run-started` and `run-ended` only.
+- **Never overwritten.** `--events` must not exist yet, must not be the `--trace` file, and
+  must be in an existing folder outside the evidence root. The agent being gated writes only
+  under the evidence root, so it cannot write an event. Each of these is refused at the
+  arguments (exit 3). Both checks compare real folders, each taken as the system takes it:
+  the real path of the folder part of `--events`, of `--trace` and of `--evidence-root`
+  exactly as given, so a symlink is followed before a `..` after it goes up. Another spelling
+  of the same place is therefore refused too: a symlinked folder, `..` or `.` (after a
+  symlink or not), or a folder that is a symlink into the evidence root. The events file is
+  then opened as that checked real folder plus its name. Only `..` itself goes up: a folder
+  under the evidence root whose name merely starts with `..` (`..x`, `...`) is inside it and
+  refused. A file name that differs from the `--trace` name only in case, in the same folder,
+  is refused on every volume, since on a case-insensitive one it is the same file; names are
+  folded fully, so `ſ` matches `s` and `ß` matches `ss`.
+- **The run never depends on its followers.** If writing the events fails, or the code that
+  watches the run throws, the run goes on exactly as without `--events`: the same verdicts,
+  unlocks, outcome and trace.
+- **Each line lands whole before the run moves on.** It is written and fsynced
+  synchronously. A run that is interrupted (killed, crashed, stopped) has no `run-ended`
+  line. A follower shows it as interrupted, never as finished.
+- **A failed write is never swallowed.** If a line cannot be written, the file stops at that
+  `seq`, and nothing after it is written. A follower never sees a gap or an end that did not
+  happen. The command prints `myco plan run: the events file stopped at seq <n>; the trace
+  is the record` to stderr. The run itself goes on and writes its trace as usual.
+- **A retry gets a new file.** Retrying the same run directory takes a new `--events`
+  path, as it takes a new `--trace`.
+
+Part B of #1311 is the viewer's `#/plan` following this file live.
