@@ -1229,6 +1229,11 @@ describe("#1319 F3: the output-token count is read on its own for the above-ceil
     ["usage array-wrapped", { usage: [usage(5000)] }],
     ["usage empty", { usage: {} }],
     ["usage null", { usage: null }],
+    // #1322 round 2 C3 (mutants V2, V3, V4, V5): no other shape is unwrapped or coerced.
+    ["usage a JSON string of a usage object", { usage: JSON.stringify(usage(5000)) }],
+    ["usage a number", { usage: 5000 }],
+    ["usage nested under usage", { usage: { usage: { output_tokens: 5000 } } }],
+    ["output tokens array-wrapped", { usage: usage([5000]) }],
   ])(
     "a decided reply with no readable output count (%s) stays the agent's: the listed difference",
     async (_l, extra) => {
@@ -1251,6 +1256,13 @@ describe("#1319 F3: the output-token count is read on its own for the above-ceil
     ["1e21", "1e21"],
     ["1e999 (parses to Infinity)", "1e999"],
     ["1025.5 (fractional)", "1025.5"],
+    // #1322 round 2 C1 (mutants V7a, V7b, V7c): a fraction between 1024 and 1025 is above.
+    ["1024.5 (between 1024 and 1025)", "1024.5"],
+    ["1024.0000001 (just above 1024)", "1024.0000001"],
+    ["1024.4 (rounds down to 1024)", "1024.4"],
+    // #1322 round 2 V26: finite counts far past 1e21 are still above the ceiling.
+    ["1e22", "1e22"],
+    ["1e300", "1e300"],
   ])(
     "a decided reply reporting %s output tokens halts planner-output-truncated, never executed",
     async (_l, raw) => {
@@ -1332,7 +1344,7 @@ describe("#1319 F3: the output-token count is read on its own for the above-ceil
     expect(r.trace.verified).toEqual([]);
   });
 
-  it.each([
+  it.each<readonly [string, (t: string) => unknown[]]>([
     [
       "two results: 5000 with an unreadable sibling, then 20 with one",
       (t: string) => [
@@ -1344,6 +1356,23 @@ describe("#1319 F3: the output-token count is read on its own for the above-ceil
       "two results: 5000 with an unreadable sibling, then one with no usage",
       (t: string) => [result(t, over({ input_tokens: "x" })), result(t, { usage: undefined })],
     ],
+    // #1322 round 2 C4 (mutant V1b): an unreadable count on the last result is not skipped.
+    ...(
+      [
+        ['"5000" (a string)', "5000"],
+        ["-5", -5],
+        ["null", null],
+      ] as const
+    ).map(
+      ([name, value]) =>
+        [
+          `two results: 5000 with an unreadable sibling, then output_tokens ${name}`,
+          (t: string) => [
+            result(t, over({ input_tokens: "x" })),
+            result(t, { usage: usage(value) }),
+          ],
+        ] as const,
+    ),
     [
       "usage only on an assistant event's message.usage",
       (t: string) => [
@@ -1406,6 +1435,599 @@ describe("#1319 F3: the output-token count is read on its own for the above-ceil
     const r = await subRun(ws, claude);
     expect(r.code).toBe(PLAN_RUN_EXIT.ALL_VERIFIED);
     expect(r.trace.agent.subscription.halt).toBeNull();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// #1322 round 3: the count read, end to end and as a matrix of explicit axes
+// ---------------------------------------------------------------------------
+
+/** A number written into a stream, then swapped for raw JSON text (`1e999`, `-0`, `1024.0`). */
+const PLACEHOLDER = 987654321;
+const withRaw = (stdout: string, raw: string) => {
+  expect(stdout.split(String(PLACEHOLDER))).toHaveLength(2);
+  return stdout.replace(String(PLACEHOLDER), raw);
+};
+/** A usage whose input_tokens cannot be read, beside `output`. */
+const unreadable = (output: unknown) => ({ ...usage(output), input_tokens: "x" });
+
+describe("#1322 round 2 C2, C5, C6, V9b: the count read beside cache counts, on a later call, with a refusal", () => {
+  // C2 (mutants V8, V8b): the cache fields are prompt tokens, never output tokens.
+  it.each([
+    ["30000 read, 12000 created", 30000, 12000],
+    ["5000 read", 5000, 0],
+    ["5000 created", 0, 5000],
+  ])(
+    "decided replies with 20 output tokens and large cache counts (%s) are the agent's: ALL_VERIFIED, every prompt token recorded",
+    async (_l, read, created) => {
+      const ws = workspace();
+      const cached = {
+        input_tokens: 1000,
+        output_tokens: 20,
+        cache_read_input_tokens: read,
+        cache_creation_input_tokens: created,
+      };
+      const claude = fakeClaude(
+        [...EDIT, ...LOG].map((t) => ({ stdout: stream(init(), result(t, { usage: cached })) })),
+      );
+      const r = await subRun(ws, claude);
+      expect(r.code).toBe(PLAN_RUN_EXIT.ALL_VERIFIED);
+      expect(r.trace.agent.subscription.halt).toBeNull();
+      expect(r.desk.actions).toHaveLength(5);
+      expect(r.trace.agent.subscription).toMatchObject({
+        calls: 7,
+        promptTokens: 7 * (1000 + read + created),
+        completionTokens: 7 * 20,
+      });
+    },
+  );
+
+  it.each([
+    ["a cache_creation count", { input_tokens: 1000, cache_creation_input_tokens: 5000 }],
+    ["a cache_read count", { input_tokens: 1000, cache_read_input_tokens: 5000 }],
+    ["both cache counts", { cache_read_input_tokens: 30000, cache_creation_input_tokens: 12000 }],
+  ])(
+    "decided replies with %s and no output_tokens stay the agent's: ALL_VERIFIED, 0 / 0 recorded",
+    async (_l, cached) => {
+      const ws = workspace();
+      const claude = fakeClaude(
+        [...EDIT, ...LOG].map((t) => ({ stdout: stream(init(), result(t, { usage: cached })) })),
+      );
+      const r = await subRun(ws, claude);
+      expect(r.code).toBe(PLAN_RUN_EXIT.ALL_VERIFIED);
+      expect(r.trace.agent.subscription.halt).toBeNull();
+      expect(r.trace.agent.subscription).toMatchObject({ promptTokens: 0, completionTokens: 0 });
+    },
+  );
+
+  // C5 (mutant V18): the count is read on every call of the run, not only the first.
+  it.each([
+    [
+      "5000, clean usage",
+      (t: string) => stream(init(), result(t, { usage: usage(5000) })),
+      { promptTokens: 2000, completionTokens: 5020 },
+    ],
+    [
+      "5000 with an unreadable sibling",
+      (t: string) => stream(init(), result(t, { usage: unreadable(5000) })),
+      { promptTokens: 1000, completionTokens: 20 },
+    ],
+    [
+      "5000 with an unreadable sibling, ended end_turn",
+      (t: string) =>
+        stream(init(), result(t, { usage: unreadable(5000), stop_reason: "end_turn" })),
+      { promptTokens: 1000, completionTokens: 20 },
+    ],
+    [
+      "1024.5",
+      (t: string) => withRaw(stream(init(), result(t, { usage: usage(PLACEHOLDER) })), "1024.5"),
+      { promptTokens: 1000, completionTokens: 20 },
+    ],
+  ])(
+    "a decided reply on the run's second call reporting %s halts on call 2: 1 action, no gate check",
+    async (_l, second, tokens) => {
+      const ws = workspace();
+      const [first = reply.click, next = reply.done, ...rest] = EDIT;
+      expect(subscriptionReplyDecision(next)).toBeDefined();
+      const claude = fakeClaude([
+        okReply(first),
+        { stdout: second(next) },
+        ...ok([...rest, ...LOG]),
+      ]);
+      const r = await subRun(ws, claude);
+      expect(r.code).toBe(PLAN_RUN_EXIT.HARNESS_HALT);
+      expect(r.trace.exit).toEqual({ code: 11, name: "HARNESS_HALT" });
+      expect(r.trace.outcome).toBeNull();
+      expect(r.trace.refusal).toEqual({
+        stage: "model-route",
+        code: "planner-output-truncated",
+        stepId: "title-note",
+        detail: expect.any(String),
+      });
+      expect(r.desk.actions).toEqual([
+        { stepId: "title-note", action: subscriptionReplyDecision(first) },
+      ]);
+      expect(r.seen.gate).toEqual([]);
+      expect(r.trace.verified).toEqual([]);
+      expect(claude.calls).toHaveLength(2);
+      expect(r.trace.agent.subscription).toMatchObject({ calls: 2, ...tokens });
+    },
+  );
+
+  // C6 (mutants V10, V11): the refusal is checked first, and its tokens recorded as read.
+  it.each([
+    [
+      "5000 with an unreadable sibling",
+      stream(init(), result(reply.click, { usage: unreadable(5000), stop_reason: "refusal" })),
+    ],
+    [
+      "1e999 with an unreadable sibling",
+      withRaw(
+        stream(
+          init(),
+          result(reply.click, { usage: unreadable(PLACEHOLDER), stop_reason: "refusal" }),
+        ),
+        "1e999",
+      ),
+    ],
+    [
+      "1025.5 with an unreadable sibling",
+      withRaw(
+        stream(
+          init(),
+          result(reply.click, { usage: unreadable(PLACEHOLDER), stop_reason: "refusal" }),
+        ),
+        "1025.5",
+      ),
+    ],
+    [
+      "1025.5, clean siblings",
+      withRaw(
+        stream(init(), result(reply.click, { usage: usage(PLACEHOLDER), stop_reason: "refusal" })),
+        "1025.5",
+      ),
+    ],
+  ])(
+    "a refusal beside an above-ceiling count (%s) halts planner-refusal, 0 / 0 recorded",
+    async (_l, stdout) => {
+      await expectHalt({ stdout }, "planner-refusal", { promptTokens: 0, completionTokens: 0 });
+    },
+  );
+
+  it.each([
+    [
+      "on the result event",
+      stream(init(), result(reply.click, { usage: usage(5000), stop_reason: "refusal" })),
+    ],
+    [
+      "on an assistant event",
+      stream(init(), assistant("refusal"), result(reply.click, { usage: usage(5000) })),
+    ],
+  ])(
+    "a refusal %s with a clean 5000 halts planner-refusal and records 1000 / 5000",
+    async (_l, stdout) => {
+      await expectHalt({ stdout }, "planner-refusal", {
+        promptTokens: 1000,
+        completionTokens: 5000,
+      });
+    },
+  );
+
+  // V9b: max_tokens halts whatever the readable count, 0 included.
+  it.each([
+    ["0, clean usage", usage(0), { promptTokens: 1000, completionTokens: 0 }],
+    ["0 with an unreadable sibling", unreadable(0), { promptTokens: 0, completionTokens: 0 }],
+    ["1, clean usage", usage(1), { promptTokens: 1000, completionTokens: 1 }],
+  ])(
+    "a decided reply ended max_tokens with output_tokens %s halts planner-output-truncated",
+    async (_l, u, tokens) => {
+      const r = await expectHalt(
+        { stdout: stream(init(), result(reply.click, { usage: u, stop_reason: "max_tokens" })) },
+        "planner-output-truncated",
+        tokens,
+      );
+      expect(r.trace.verified).toEqual([]);
+    },
+  );
+});
+
+/*
+ * The count read as a matrix. Each axis is written out below; every cell runs the route's model
+ * (`openSubscriptionModel`, the fake CLI) and asserts the exact outcome: the halt code or the
+ * returned decision, the number of calls, and the recorded prompt / completion tokens.
+ *
+ * The expected outcome of a cell follows the stated rules (CLAUDE.md section 6, the B4 ruling,
+ * SUBSCRIPTION_ROUTE_DIFFERENCES), with each value's reading labelled by hand:
+ *  1. stop_reason refusal halts planner-refusal; then max_tokens halts planner-output-truncated;
+ *  2. a number above the ceiling as the last result's usage.output_tokens halts
+ *     planner-output-truncated, whatever the siblings and the claim;
+ *  3. a decided reply (an action, done, failure) is then the agent's decision;
+ *  4. an undecided reply: a fully readable usage at or above the ceiling halts
+ *     planner-output-truncated; no fully readable usage halts planner-output-unmeasured; a stop
+ *     reason other than end_turn halts planner-stop-reason-unknown; else the agent's turn;
+ *  5. a call's tokens are recorded only when its last result's usage is fully readable (every
+ *     field a non-negative safe integer): input plus both cache counts, and output.
+ */
+
+/** One value of `output_tokens`, as raw JSON text, and how the route must read it. */
+interface CountValue {
+  /** Raw JSON text; undefined means the key is missing. */
+  readonly raw: string | undefined;
+  /** "above": a number above the ceiling; "within": a number at or under it; "none": no count. */
+  readonly count: "above" | "within" | "none";
+  /** The count when the whole usage can be read (a non-negative safe integer), else absent. */
+  readonly whole?: number;
+}
+
+const COUNT_VALUES: readonly CountValue[] = [
+  { raw: "1025", count: "above", whole: 1025 },
+  { raw: "5000", count: "above", whole: 5000 },
+  { raw: "5000.0", count: "above", whole: 5000 },
+  { raw: "1.025e3", count: "above", whole: 1025 },
+  { raw: "9007199254740991", count: "above", whole: 9007199254740991 },
+  { raw: "1024.0000001", count: "above" },
+  { raw: "1024.4", count: "above" },
+  { raw: "1024.5", count: "above" },
+  { raw: "1024.9999", count: "above" },
+  { raw: "1025.5", count: "above" },
+  { raw: "9007199254740992", count: "above" },
+  { raw: "9007199254740993", count: "above" },
+  { raw: "1e21", count: "above" },
+  { raw: "1e22", count: "above" },
+  { raw: "1e300", count: "above" },
+  { raw: "1.7976931348623157e308", count: "above" },
+  { raw: "1e999", count: "above" },
+  { raw: "0", count: "within", whole: 0 },
+  { raw: "1", count: "within", whole: 1 },
+  { raw: "20", count: "within", whole: 20 },
+  { raw: "1023", count: "within", whole: 1023 },
+  { raw: "1024", count: "within", whole: 1024 },
+  { raw: "1024.0", count: "within", whole: 1024 },
+  { raw: "1.024e3", count: "within", whole: 1024 },
+  { raw: "-0", count: "within", whole: 0 },
+  { raw: "1023.5", count: "within" },
+  { raw: "1023.9999999", count: "within" },
+  { raw: "0.5", count: "within" },
+  { raw: "1e-7", count: "within" },
+  { raw: "5e-324", count: "within" },
+  { raw: "-1", count: "none" },
+  { raw: "-5", count: "none" },
+  { raw: "-5000", count: "none" },
+  { raw: "-5000.5", count: "none" },
+  { raw: "-1e999", count: "none" },
+  { raw: '"5000"', count: "none" },
+  { raw: '"20"', count: "none" },
+  { raw: '""', count: "none" },
+  { raw: '"1e999"', count: "none" },
+  { raw: "null", count: "none" },
+  { raw: "true", count: "none" },
+  { raw: "false", count: "none" },
+  { raw: "[5000]", count: "none" },
+  { raw: "[]", count: "none" },
+  { raw: '{"output_tokens":5000}', count: "none" },
+  { raw: undefined, count: "none" },
+];
+
+/** Where the count sits. Only the last result event's own `usage.output_tokens` is read. */
+const COUNT_PLACES = [
+  "the only result's usage",
+  "the last of two results (the first a clean 20)",
+  "an earlier result (the last has no usage)",
+  "an assistant event's message.usage",
+  "result.message.usage",
+  "usage nested under usage",
+  "a sibling key (outputTokens)",
+  "the result event's top level",
+] as const;
+type CountPlace = (typeof COUNT_PLACES)[number];
+const PLACE_IS_READ: Record<CountPlace, boolean> = {
+  "the only result's usage": true,
+  "the last of two results (the first a clean 20)": true,
+  "an earlier result (the last has no usage)": false,
+  "an assistant event's message.usage": false,
+  "result.message.usage": false,
+  "usage nested under usage": false,
+  "a sibling key (outputTokens)": false,
+  "the result event's top level": false,
+};
+
+/** The other usage fields beside the count, and the prompt tokens they add when readable. */
+const SIBLINGS = {
+  clean: { fields: { input_tokens: 1000 }, prompt: 1000 },
+  "large cache counts": {
+    fields: {
+      input_tokens: 1000,
+      cache_read_input_tokens: 30000,
+      cache_creation_input_tokens: 12000,
+    },
+    prompt: 43000,
+  },
+  "input_tokens unreadable": { fields: { input_tokens: "x" }, prompt: undefined },
+  "a cache count unreadable": {
+    fields: { input_tokens: 1000, cache_creation_input_tokens: -1 },
+    prompt: undefined,
+  },
+} as const;
+type SiblingKind = keyof typeof SIBLINGS;
+const SIBLING_KINDS = Object.keys(SIBLINGS) as SiblingKind[];
+
+const STOP_REASONS = [undefined, "end_turn", "pause_turn", "max_tokens", "refusal"] as const;
+type StopReason = (typeof STOP_REASONS)[number];
+
+const CALLS_OF_RUN = ["first", "later"] as const;
+type CallOfRun = (typeof CALLS_OF_RUN)[number];
+
+/** The reply text: an action, the two claims, and prose that decodes to no decision. */
+const CLAIMS = {
+  click: reply.click,
+  done: reply.done,
+  failure: JSON.stringify({ claim: "failure" }),
+  "no decision": "I clicked it.",
+} as const;
+type ClaimKind = keyof typeof CLAIMS;
+const CLAIM_KINDS = Object.keys(CLAIMS) as ClaimKind[];
+
+interface CountCell {
+  readonly value: CountValue;
+  readonly place: CountPlace;
+  readonly siblings: SiblingKind;
+  readonly stop: StopReason;
+  readonly call: CallOfRun;
+  readonly claim: ClaimKind;
+}
+
+/** The cell's stream: the count placed per its axis, written as raw JSON text. */
+function cellStream(cell: CountCell): string {
+  const text = CLAIMS[cell.claim];
+  const stop = cell.stop === undefined ? {} : { stop_reason: cell.stop };
+  const countKey = cell.place === "a sibling key (outputTokens)" ? "outputTokens" : "output_tokens";
+  const u: Record<string, unknown> = { ...SIBLINGS[cell.siblings].fields };
+  if (cell.value.raw !== undefined) u[countKey] = PLACEHOLDER;
+  const events: unknown[] = (() => {
+    switch (cell.place) {
+      case "the only result's usage":
+      case "a sibling key (outputTokens)":
+        return [result(text, { usage: u, ...stop })];
+      case "the last of two results (the first a clean 20)":
+        return [result(text), result(text, { usage: u, ...stop })];
+      case "an earlier result (the last has no usage)":
+        return [result(text, { usage: u }), result(text, { usage: undefined, ...stop })];
+      case "an assistant event's message.usage":
+        return [
+          { type: "assistant", message: { role: "assistant", content: [], usage: u } },
+          result(text, { usage: undefined, ...stop }),
+        ];
+      case "result.message.usage":
+        return [result(text, { usage: undefined, message: { usage: u }, ...stop })];
+      case "usage nested under usage":
+        return [result(text, { usage: { usage: u }, ...stop })];
+      case "the result event's top level":
+        return [result(text, { usage: undefined, ...u, ...stop })];
+    }
+  })();
+  const out = stream(init(), ...events);
+  return cell.value.raw === undefined ? out : withRaw(out, cell.value.raw);
+}
+
+interface CellOutcome {
+  /** The halt code, or null when the call returned. */
+  readonly halt: string | null;
+  /** The decision returned (an action, "done", "failure"), or undefined. */
+  readonly decision: unknown;
+  readonly calls: number;
+  readonly promptTokens: number;
+  readonly completionTokens: number;
+}
+
+/** The first call of a "later" cell: a clean click, 1000 prompt and 20 completion tokens. */
+const FIRST_CALL = { promptTokens: 1000, completionTokens: 20 };
+
+/** What the stated rules say the cell must do (see the block comment above). */
+function expectedCell(cell: CountCell): CellOutcome {
+  const read = PLACE_IS_READ[cell.place];
+  const prompt = SIBLINGS[cell.siblings].prompt;
+  const whole = read && prompt !== undefined ? cell.value.whole : undefined;
+  const before = cell.call === "later" ? FIRST_CALL : { promptTokens: 0, completionTokens: 0 };
+  const decided = cell.claim !== "no decision";
+  const halt = ((): string | null => {
+    if (cell.stop === "refusal") return "planner-refusal";
+    if (cell.stop === "max_tokens") return "planner-output-truncated";
+    if (read && cell.value.count === "above") return "planner-output-truncated";
+    if (decided) return null;
+    if (whole !== undefined && whole >= OUTPUT_CEILING) return "planner-output-truncated";
+    if (whole === undefined) return "planner-output-unmeasured";
+    if (cell.stop === "pause_turn") return "planner-stop-reason-unknown";
+    return null;
+  })();
+  return {
+    halt,
+    decision: halt === null && decided ? subscriptionReplyDecision(CLAIMS[cell.claim]) : undefined,
+    calls: cell.call === "later" ? 2 : 1,
+    promptTokens: before.promptTokens + (whole === undefined ? 0 : (prompt ?? 0)),
+    completionTokens: before.completionTokens + (whole ?? 0),
+  };
+}
+
+/**
+ * Run one call's stream through the route's model with the fake CLI (nothing else is faked); on
+ * a "later" call, a clean click comes first.
+ */
+async function runStream(stdout: string, call: CallOfRun): Promise<CellOutcome> {
+  const replies = [...(call === "later" ? [okReply(reply.click)] : []), { stdout }];
+  const claude = fakeClaude(replies);
+  const route = openSubscriptionModel({
+    spawn: claude.spawn,
+    command: "claude",
+    ...seamEnv(CLEAN_ENV),
+    workdir: { make: () => "/nonexistent/myco-plan-sub-cwd", remove: () => {} },
+    sleep: async () => {},
+  });
+  if (call === "later") {
+    const first = await route.model.act(INSTRUCTION, SHOT);
+    expect(first.decision).toEqual(subscriptionReplyDecision(reply.click));
+  }
+  let decision: unknown;
+  try {
+    decision = (await route.model.act(INSTRUCTION, SHOT)).decision;
+  } catch (error) {
+    if (route.halted() !== error) throw error;
+  }
+  const record = route.record();
+  expect(record.transientRetries).toBe(0);
+  expect(claude.calls).toHaveLength(record.calls);
+  return {
+    halt: record.halt?.code ?? null,
+    decision,
+    calls: record.calls,
+    promptTokens: record.promptTokens,
+    completionTokens: record.completionTokens,
+  };
+}
+const runCell = (cell: CountCell) => runStream(cellStream(cell), cell.call);
+
+/** The cells whose outcome differs from the rules, labelled (empty when all hold). */
+async function wrongCells<T>(
+  cells: readonly T[],
+  run: (cell: T) => Promise<CellOutcome>,
+  want: (cell: T) => CellOutcome,
+  label: (cell: T) => unknown,
+) {
+  const got = await Promise.all(cells.map(run));
+  return cells.flatMap((cell, i) => {
+    const expected = want(cell);
+    const actual = got[i];
+    const same =
+      actual !== undefined &&
+      JSON.stringify(actual) === JSON.stringify(expected) &&
+      Object.is(actual.completionTokens, expected.completionTokens);
+    return same ? [] : [{ cell: label(cell), want: expected, got: actual }];
+  });
+}
+
+const stopName = (stop: StopReason) => stop ?? "no stop reason";
+
+describe("#1322 round 3: the count read, every cell of the axes asserts its exact outcome", () => {
+  it("the axes and the size of the matrix", () => {
+    expect({
+      values: COUNT_VALUES.length,
+      places: COUNT_PLACES.length,
+      siblings: SIBLING_KINDS.length,
+      stops: STOP_REASONS.length,
+      calls: CALLS_OF_RUN.length,
+      claims: CLAIM_KINDS.length,
+    }).toEqual({ values: 46, places: 8, siblings: 4, stops: 5, calls: 2, claims: 4 });
+    // Every value kind of the round-2 verdict's table 2 is on the value axis.
+    const raws = COUNT_VALUES.map((v) => v.raw);
+    for (const raw of ["1024.0000001", "1024.4", "1024.5", "1e22", "1e300", "1e999", "-0"])
+      expect(raws).toContain(raw);
+    // Each hand label agrees with how JSON parses the raw text.
+    for (const v of COUNT_VALUES) {
+      if (v.raw === undefined) continue;
+      const parsed: unknown = JSON.parse(v.raw);
+      if (v.count === "above")
+        expect(typeof parsed === "number" && parsed > 1024, v.raw).toBe(true);
+      if (v.count === "within")
+        expect(typeof parsed === "number" && parsed >= 0 && parsed <= 1024, v.raw).toBe(true);
+      const safe = typeof parsed === "number" && Number.isSafeInteger(parsed) && parsed >= 0;
+      expect(safe, v.raw).toBe(v.whole !== undefined);
+      if (v.whole !== undefined) expect(parsed === v.whole, v.raw).toBe(true);
+    }
+    // The matrix reaches every outcome the rules allow.
+    const reached = new Set<string>();
+    for (const value of COUNT_VALUES)
+      for (const place of COUNT_PLACES)
+        for (const siblings of SIBLING_KINDS)
+          for (const stop of STOP_REASONS)
+            for (const call of CALLS_OF_RUN)
+              for (const claim of CLAIM_KINDS) {
+                const want = expectedCell({ value, place, siblings, stop, call, claim });
+                reached.add(
+                  want.halt ?? (want.decision === undefined ? "no decision" : "decision"),
+                );
+              }
+    expect([...reached].sort()).toEqual([
+      "decision",
+      "no decision",
+      "planner-output-truncated",
+      "planner-output-unmeasured",
+      "planner-refusal",
+      "planner-stop-reason-unknown",
+    ]);
+  });
+
+  it.each(
+    COUNT_PLACES.flatMap((place) =>
+      STOP_REASONS.map((stop) => [place, stopName(stop), stop] as const),
+    ),
+  )(
+    "count in %s, %s: every value, sibling kind, call of the run and claim",
+    async (place, _s, stop) => {
+      const cells: CountCell[] = [];
+      for (const value of COUNT_VALUES)
+        for (const siblings of SIBLING_KINDS)
+          for (const call of CALLS_OF_RUN)
+            for (const claim of CLAIM_KINDS)
+              cells.push({ value, place, siblings, stop, call, claim });
+      expect(cells).toHaveLength(46 * 4 * 2 * 4);
+      const wrong = await wrongCells(cells, runCell, expectedCell, (cell) => ({
+        ...cell,
+        value: cell.value.raw ?? "(missing)",
+        stop: stopName(cell.stop),
+      }));
+      expect(wrong).toEqual([]);
+    },
+  );
+
+  // The `usage` value itself, each shape holding 5000 where it can: none is a readable count.
+  const USAGE_SHAPES: readonly (readonly [string, unknown])[] = [
+    ["absent", undefined],
+    ["null", null],
+    ["an empty array", []],
+    ["array-wrapped", [usage(5000)]],
+    ["a string", "5000"],
+    ["a JSON string of a usage object", JSON.stringify(usage(5000))],
+    ["a number", 5000],
+    ["true", true],
+    ["an empty object", {}],
+    ["nested under usage", { usage: usage(5000) }],
+    ["under modelUsage", { modelUsage: { [MODEL]: { outputTokens: 5000 } } }],
+    ["camelCase outputTokens", { inputTokens: 1000, outputTokens: 5000 }],
+  ];
+
+  it("usage of each other shape is no count: every stop reason, call of the run and claim", async () => {
+    const cells = USAGE_SHAPES.flatMap(([shape, value]) =>
+      STOP_REASONS.flatMap((stop) =>
+        CALLS_OF_RUN.flatMap((call) =>
+          CLAIM_KINDS.map((claim) => ({ shape, value, stop, call, claim })),
+        ),
+      ),
+    );
+    expect(cells).toHaveLength(12 * 5 * 2 * 4);
+    const wrong = await wrongCells(
+      cells,
+      (cell) => {
+        const stop = cell.stop === undefined ? {} : { stop_reason: cell.stop };
+        const text = CLAIMS[cell.claim];
+        return runStream(stream(init(), result(text, { usage: cell.value, ...stop })), cell.call);
+      },
+      // The same outcome as a count that is missing from a readable place.
+      (cell) =>
+        expectedCell({
+          value: { raw: undefined, count: "none" },
+          place: "the only result's usage",
+          siblings: "clean",
+          stop: cell.stop,
+          call: cell.call,
+          claim: cell.claim,
+        }),
+      (cell) => ({
+        shape: cell.shape,
+        stop: stopName(cell.stop),
+        call: cell.call,
+        claim: cell.claim,
+      }),
+    );
+    expect(wrong).toEqual([]);
   });
 });
 
