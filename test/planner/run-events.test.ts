@@ -363,6 +363,16 @@ describe("#1311 A: the events file follows a running plan, in order, while it ru
     expect(atKill?.traceExists).toBe(false);
   });
 
+  it("a crash (the command throws, exit 9 at the shell) leaves whole lines and no run-ended", async () => {
+    // The trace cannot be written (its folder is missing), so the command fails after the run.
+    const argv = args({ "--trace": join(tempDir("myco-plan-events-x-"), "missing", "trace.json") });
+    await expect(follow(argv)).rejects.toThrow();
+    const events = readEvents(flagValue(argv, "--events"));
+    expectWellFormed(events);
+    expect(kindsOf(events).at(-1)).toBe("step-decided:sink");
+    expect(kindsOf(events)).not.toContain("run-ended");
+  });
+
   it("an agent that fails is an end, not an interruption: run-ended says AGENT_FAILED", async () => {
     const argv = args();
     const r = await follow(argv, "m-right");
