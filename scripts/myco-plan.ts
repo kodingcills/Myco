@@ -14,6 +14,13 @@
  * approval and the key read; the tunnel and the Cua channel are closed when the run ends. The
  * VM is never reset. Guest set-up progress goes to stderr; the agent token never does.
  *
+ * `--live --model-route subscription` (#1224) drives the model through headless Claude Code on
+ * the Claude subscription instead of the Messages API: no `--secrets-file`, no
+ * `--spend-cap-usd`. Only then does this entry also hand in the subscription seam
+ * (`scripts/myco-plan-subscription.ts`: Node's `spawn`, `claude`, and the parent environment,
+ * whose names the transport's preflight checks and of which only allowlisted names reach the
+ * child). Every other run gets exactly the guest seam, as before.
+ *
  *   pnpm myco-plan propose --goal <text> --out <file> --model <id> --secrets-file <path>
  *     --spend-cap-usd <n>
  *
@@ -36,6 +43,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { c1ShellGuest } from "../src/planner/c1-guest.ts";
 import { planRunProcess } from "../src/planner/cli.ts";
 import { AgentClient, SshTunnel } from "../src/win/agent-client.ts";
+import { shellSubscriptionSeam } from "./myco-plan-subscription.ts";
 
 const guest = c1ShellGuest({
   shell: {
@@ -54,6 +62,13 @@ try {
   // `preflight` gets the guest check only; every other subcommand gets the guest connection.
   if (process.argv[2] === "preflight")
     await planRunProcess(process.argv.slice(2), process, { preflight: guest.preflight });
+  // The subscription seam is handed in only when the route flag is given, so the API route's
+  // call is unchanged; the flag's value is still checked by the command itself.
+  else if (process.argv.includes("--model-route"))
+    await planRunProcess(process.argv.slice(2), process, {
+      guest: guest.connect,
+      subscription: shellSubscriptionSeam(),
+    });
   else await planRunProcess(process.argv.slice(2), process, { guest: guest.connect });
 } finally {
   await guest.close().catch(() => {});

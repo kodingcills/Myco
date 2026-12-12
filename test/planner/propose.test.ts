@@ -234,6 +234,10 @@ describe("no live model call anywhere", () => {
       "src/planner/real-agent.ts",
       "src/planner/run.ts",
       "src/planner/seal.ts",
+      // #1224 subscription route: its headless Claude Code spawn is injected (the transport is
+      // src/baseline/hcu-shell-live/planner.ts; scripts/myco-plan-subscription.ts passes the
+      // real spawn), so it reaches none itself.
+      "src/planner/subscription-agent.ts",
     ]);
     const network =
       /\bfetch\s*\(|node:https?\b|node:net\b|node:tls\b|["']https?["']|undici|WebSocket|@anthropic-ai|anthropic|openai|child_process/;
