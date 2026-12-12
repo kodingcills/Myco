@@ -133,8 +133,11 @@ import {
   openSubscriptionModel,
   SUBSCRIPTION_MODEL,
   SUBSCRIPTION_ROUTE,
+  type SubscriptionEnv,
   type SubscriptionModel,
   type SubscriptionRouteRecord,
+  SubscriptionSeamRefused,
+  type SubscriptionWorkdir,
   subscriptionBackend,
   subscriptionEnvRefusal,
 } from "./subscription-agent.ts";
@@ -155,7 +158,8 @@ export const PLAN_RUN_EXIT = {
   /**
    * The subscription route's transport halted the run (#1224): auth, billing, usage quota, an
    * API-key or unknown auth source, a model mismatch, a timeout, a transport or spawn failure,
-   * an error result, retries spent on a transient limit. A harness fault, never an agent outcome.
+   * an error result, retries spent on a transient limit, a model refusal, and a reply with no
+   * decision that may be cut off at the output ceiling. A harness fault, never an agent outcome.
    */
   HARNESS_HALT: 11,
 } as const;
@@ -272,15 +276,17 @@ export interface PlanRunLive {
   readonly subscription?: SubscriptionSeam;
 }
 
-/** What the subscription route needs to run headless Claude Code. No key: there is none. */
-export interface SubscriptionSeam {
+/**
+ * What the subscription route needs to run headless Claude Code. No key: there is none. Of the
+ * parent environment only its NAMES (`envNames`, checked by the preflight) and the child
+ * allowlist's values (`childEnv`) cross in; anything else in `childEnv` refuses the route.
+ */
+export interface SubscriptionSeam extends SubscriptionEnv {
   readonly spawn: SpawnFn;
   /** The `claude` executable. */
   readonly command: string;
-  /** The parent environment: its NAMES are checked, and only allowlisted names are passed. */
-  readonly env: Readonly<Record<string, string | undefined>>;
-  /** The child's working directory: a fresh empty directory from the shell. */
-  readonly cwd: () => string;
+  /** Each call's working directory: a fresh empty directory, removed after the call. */
+  readonly workdir: SubscriptionWorkdir;
   /** Waits before a transient retry. Default: a real timer. */
   readonly sleep?: (ms: number) => Promise<void>;
 }
@@ -658,7 +664,7 @@ function parseArgs(
     if (subscription === undefined) throw new Usage(SUBSCRIPTION_SPAWN_UNAVAILABLE);
     // The transport's preflight, asked now by name, so an API-path variable refuses before any
     // input file is read; the transport asks it again when it is built (stage 4).
-    const refusal = subscriptionEnvRefusal(subscription.env);
+    const refusal = subscriptionEnvRefusal(subscription);
     if (refusal !== undefined)
       throw new Usage(`--model-route ${MODEL_ROUTE_FLAG_VALUE} refused: ${refusal}`);
   }
@@ -1044,12 +1050,14 @@ export async function planRunMain(
         subscription = openSubscriptionModel({
           spawn: seam.spawn,
           command: seam.command,
-          env: seam.env,
-          cwd: seam.cwd(),
+          envNames: seam.envNames,
+          childEnv: seam.childEnv,
+          workdir: seam.workdir,
           ...(seam.sleep === undefined ? {} : { sleep: seam.sleep }),
         });
       } catch (error) {
-        if (!(error instanceof PlannerHalt)) throw error;
+        if (!(error instanceof PlannerHalt) && !(error instanceof SubscriptionSeamRefused))
+          throw error;
         io.err(
           `myco plan run: --model-route subscription refused: ${error.message}\n${PLAN_RUN_USAGE}`,
         );

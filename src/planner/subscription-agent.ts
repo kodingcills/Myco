@@ -33,9 +33,16 @@
  * its bounded retries are spent (`planner-rate-limit`). A halted model makes no further call.
  * The one in-task relaunch is that transient retry: the SAME turn (same screenshot, same
  * instruction) is sent again after a backoff, at most `MAX_TRANSIENT_RETRIES` times per run; it
- * spends no turn of the step budget and is counted in the run's record. Only a clean call is the
- * agent's turn: a reply that decodes to no decision ends the step `AGENT_FAILED`, as on the API
- * route.
+ * spends no turn of the step budget and is counted in the run's record. A refusal
+ * (`stop_reason: "refusal"`) halts `planner-refusal`. Only a clean, complete call is the agent's
+ * turn: a reply that decodes to no decision ends the step `AGENT_FAILED`, as on the API route,
+ * unless it may be cut off: `stop_reason: "max_tokens"` on its result or any assistant event, or
+ * output tokens at or above `OUTPUT_CEILING`, halts `planner-output-truncated`; an unreadable
+ * output-token count halts `planner-output-unmeasured`; any stop reason other than `end_turn` or
+ * `stop_sequence` halts `planner-stop-reason-unknown`.
+ *
+ * Only the parent environment's NAMES and the allowlisted names' values cross into this module
+ * (`SubscriptionEnv`); each call runs in its own fresh working directory, removed after it.
  *
  * Every difference from the API route is listed in `SUBSCRIPTION_ROUTE_DIFFERENCES` and in
  * docs/planner/plan-run.md ("The subscription route"). A subscription-route run is labelled with
@@ -43,6 +50,7 @@
  * (`comparableWithC1ApiArm`).
  */
 import { setTimeout as sleepMs } from "node:timers/promises";
+import { OUTPUT_CEILING } from "../baseline/hcu-shell/decision.ts";
 import {
   DEFAULT_CALL_TIMEOUT_MS,
   HCU_PLANNER_MODEL,
@@ -57,7 +65,7 @@ import {
 } from "../baseline/hcu-shell-live/planner.ts";
 import type { Action, Claim } from "../baseline/index.ts";
 import { PROMPT, SONNET } from "../baseline/planner.ts";
-import { type SpawnFn, subscriptionPreflight } from "../pilot/claude-cli.ts";
+import { CHILD_ENV_ALLOWLIST, type SpawnFn, subscriptionPreflight } from "../pilot/claude-cli.ts";
 import type { LiveDesktopFactory } from "./live-agent.ts";
 import {
   type ComputerUseModel,
@@ -98,16 +106,24 @@ export const SUBSCRIPTION_ROUTE_DIFFERENCES: readonly string[] = [
   "transport: one headless Claude Code call per turn on the Claude subscription (claude -p --input-format stream-json --output-format stream-json --verbose, the hcu+shell arm's PLANNER_ARGV), where the API route makes POST /v1/messages calls with a key from --secrets-file",
   "prompt: the user message is the API route's, byte for byte (the C1 PROMPT, then the step instruction as Task:); but Claude Code adds its own default system prompt, which the API route does not send",
   "model id: both request claude-sonnet-5-5; this route also checks the model the CLI reports on its system/init event on every call (planner-model-mismatch halts), which the API route does not read back",
-  "output ceiling: 1024 tokens on both, set here by CLAUDE_CODE_MAX_OUTPUT_TOKENS in the child's environment, on the API route by max_tokens; the API route refuses a reply cut off at max_tokens as a harness fault, this route does not read a stop reason, so a cut-off reply decodes to no decision and ends the step AGENT_FAILED",
+  "output ceiling: 1024 tokens on both, set here by CLAUDE_CODE_MAX_OUTPUT_TOKENS in the child's environment, on the API route by max_tokens. A reply cut off at the ceiling is a harness fault on both, but they end differently in plan run: the API route's planner throws on stop_reason max_tokens, and plan run ends that step AGENT_FAILED (exit 8), its bucket for every failed call; this route halts planner-output-truncated (exit 11, no outcome) when a reply that decodes to no decision carries stop_reason max_tokens on its result or any assistant event, or reports output tokens at or above the ceiling. What the real CLI emits at the ceiling is unverified until the first real run records a fixture",
+  "model refusal: on stop_reason refusal the API route's planner throws, and plan run ends that step AGENT_FAILED (exit 8); this route halts planner-refusal (exit 11, no outcome), whatever the reply decodes to, because the repo's planner treats a refusal as a failed call, not an agent decision (CLAUDE.md section 6)",
+  "unreadable end of a reply: a reply that decodes to no decision and whose output-token count cannot be read halts planner-output-unmeasured, and one whose stop reason is anything but end_turn or stop_sequence halts planner-stop-reason-unknown (exit 11), since a cut-off cannot be ruled out; the API route has no such case (its planner refuses a response without verified usage)",
   "input ceiling: the API route counts tokens first (count_tokens) and refuses a turn over 4000 input tokens before the call; this route makes no pre-count (Claude Code's own system prompt alone is larger) and records the prompt tokens the CLI reports, cache reads and writes included",
   "image handling: the same screenshot as the same base64 image block before the same text block, sent as one stream-json user message on stdin rather than as a Messages request body",
   "timeouts: 180 s per call (SIGTERM, then SIGKILL 10 s later), where the API route allows 60 s per HTTP request",
   "spend: no key, no per-call spend and no --spend-cap-usd (refused); the trace records calls and tokens, no cost. The API route meters every call against --spend-cap-usd",
-  'tools and settings: --tools "", --max-turns 1, --setting-sources "", --strict-mcp-config and --permission-mode dontAsk, run in a fresh empty working directory; the API route sends no tools',
-  "faults: auth, billing, usage quota, an API-key or unknown auth source, a model mismatch, a timeout, a spawn or transport failure, an error result and an unknown fault each halt the run with their own code (exit 11, HARNESS_HALT), never an agent outcome; on the API route a failed call ends the step AGENT_FAILED",
+  'tools and settings: --tools "", --max-turns 1, --setting-sources "", --strict-mcp-config and --permission-mode dontAsk, each call run in its own fresh empty working directory, removed after the call; the API route sends no tools',
+  "faults: auth, billing, usage quota, an API-key or unknown auth source, a model mismatch, a timeout, a spawn or transport failure, an error result, a cut-off, a refusal, an unreadable end of an undecided reply and an unknown fault each halt the run with their own code (exit 11, HARNESS_HALT), never an agent outcome; on the API route a failed call ends the step AGENT_FAILED",
   "retries: a transient 429 / 529 / overload is retried on the same turn after 30, 60 and 120 s, at most 3 times per run, then halts planner-rate-limit; the API route never retries",
-  "credentials: construction refuses when any API-key or other-provider variable is set in the environment (by name, subscriptionPreflight), the child gets only allowlisted variable names, and every call must report apiKeySource none; the API route reads its key from --secrets-file only",
+  "credentials: construction refuses when any API-key or other-provider variable is set in the environment (by name, subscriptionPreflight), only the environment's names and the allowlisted variables' values cross into src/planner, the child gets only those allowlisted variables, and every call must report apiKeySource none; the API route reads its key from --secrets-file only",
 ];
+
+/** The stop reasons that end a complete reply. Any other one on an undecided reply halts. */
+const COMPLETE_STOP_REASONS: readonly unknown[] = ["end_turn", "stop_sequence"];
+
+/** What the trace may record as a served model id: a short id, never free text. */
+const MODEL_ID = /^[A-Za-z0-9][A-Za-z0-9._:@[\]-]{0,127}$/;
 
 /** The halt codes this route can end a run with. */
 export type SubscriptionHaltCode = PlannerHalt["code"] | "planner-rate-limit" | string;
@@ -135,7 +151,10 @@ export function subscriptionReplyDecision(text: string): Action | Claim | undefi
 /** What the route measured over the run. Closed values only: no reply text, no environment. */
 export interface SubscriptionRouteRecord {
   readonly requestedModel: string;
-  /** Each distinct model the CLI reported on a call that was read cleanly. */
+  /**
+   * Each distinct model the CLI's `system/init` event reported on a call that passed the
+   * subscription auth check: a clean call, or the call that halted `planner-model-mismatch`.
+   */
   readonly servedModels: readonly string[];
   /** The only auth source a call is accepted on. */
   readonly apiKeySource: typeof SUBSCRIPTION_KEY_SOURCE;
@@ -149,31 +168,91 @@ export interface SubscriptionRouteRecord {
 }
 
 /**
- * The construction preflight, asked early: the refusal text when `env` names any API-key or
- * other-provider variable (`subscriptionPreflight`, by NAME; no value is read), else undefined.
- * The same text `openSubscriptionTransport` throws with.
+ * What crosses from the shell into `src/planner` about the parent environment: its NAMES, and
+ * the VALUES of the child allowlist's names only (`CHILD_ENV_ALLOWLIST`). No other value.
  */
-export function subscriptionEnvRefusal(
-  env: Readonly<Record<string, string | undefined>>,
-): string | undefined {
-  const pre = subscriptionPreflight(Object.keys(env));
+export interface SubscriptionEnv {
+  /** Every name set in the parent environment; checked by the preflight, by name only. */
+  readonly envNames: readonly string[];
+  /** The allowlisted names' values; any other name here is refused. */
+  readonly childEnv: Readonly<Record<string, string>>;
+}
+
+/** The preflight's refusal text (the one `openSubscriptionTransport` throws with). */
+function preflightRefusal(envNames: readonly string[]): PlannerHalt | undefined {
+  const pre = subscriptionPreflight(envNames);
   if (pre.ok) return undefined;
   return new PlannerHalt(
     "api-key-path-configured",
     `API-path variable(s) configured: ${pre.configured.join(", ")} (names checked, values never read)`,
-  ).message;
+  );
 }
 
-export interface SubscriptionModelOptions {
+/**
+ * The seam's malformed-input refusal, or undefined when `env` has the closed shape: `envNames`
+ * an array of strings, `childEnv` a plain object whose every name is allowlisted, also in
+ * `envNames`, and holds a string. Fixed text: it quotes no name and no value.
+ */
+function seamShapeProblem(env: SubscriptionEnv): string | undefined {
+  const bad =
+    "the subscription seam passed an environment that is not names plus allowlisted values; nothing ran";
+  if (!Array.isArray(env.envNames) || !env.envNames.every((n) => typeof n === "string")) return bad;
+  const child: unknown = env.childEnv;
+  if (typeof child !== "object" || child === null || Array.isArray(child)) return bad;
+  const names = new Set(env.envNames);
+  for (const [name, value] of Object.entries(child))
+    if (!CHILD_ENV_ALLOWLIST.includes(name) || !names.has(name) || typeof value !== "string")
+      return bad;
+  return undefined;
+}
+
+/**
+ * The construction checks, asked early: the refusal text when the seam's environment is
+ * malformed, or names any API-key or other-provider variable (`subscriptionPreflight`, by NAME;
+ * no value is read), else undefined.
+ */
+export function subscriptionEnvRefusal(env: SubscriptionEnv): string | undefined {
+  return seamShapeProblem(env) ?? preflightRefusal(env.envNames)?.message;
+}
+
+/**
+ * The environment the transport is built with: every name, with a value only for the
+ * allowlisted ones. The transport checks the names again and passes only allowlisted values.
+ */
+function transportEnv(env: SubscriptionEnv): Record<string, string | undefined> {
+  const out: Record<string, string | undefined> = {};
+  for (const name of env.envNames) out[name] = undefined;
+  for (const [name, value] of Object.entries(env.childEnv))
+    if (CHILD_ENV_ALLOWLIST.includes(name)) out[name] = value;
+  return out;
+}
+
+/** Each call's working directory: made fresh and empty for the call, removed after it. */
+export interface SubscriptionWorkdir {
+  make(): string;
+  remove(dir: string): void;
+}
+
+export interface SubscriptionModelOptions extends SubscriptionEnv {
   readonly spawn: SpawnFn;
   /** The `claude` executable. */
   readonly command: string;
-  /** The parent environment: its NAMES are checked, and only allowlisted names are passed. */
-  readonly env: Readonly<Record<string, string | undefined>>;
-  readonly cwd: string;
+  readonly workdir: SubscriptionWorkdir;
   /** Waits before a transient retry. Default: a real timer. */
   readonly sleep?: (ms: number) => Promise<void>;
   readonly callTimeoutMs?: number;
+}
+
+/** Every stop reason the `result` and `assistant` events report, as given (any type). */
+function stopReasons(events: readonly Record<string, unknown>[]): unknown[] {
+  const out: unknown[] = [];
+  for (const event of events) {
+    if (event.type !== "result" && event.type !== "assistant") continue;
+    for (const holder of [event, event.message])
+      if (isPlainObject(holder) && holder.stop_reason !== undefined && holder.stop_reason !== null)
+        out.push(holder.stop_reason);
+  }
+  return out;
 }
 
 export interface SubscriptionModel {
@@ -183,23 +262,61 @@ export interface SubscriptionModel {
   halted(): SubscriptionRouteHalt | undefined;
 }
 
+/** A malformed subscription seam: refused at construction, nothing spawned. */
+export class SubscriptionSeamRefused extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "SubscriptionSeamRefused";
+  }
+}
+
 /**
- * Build the route's model. Throws `PlannerHalt` (`api-key-path-configured`) when the
- * environment names an API-path variable: no transport is built and nothing is spawned.
+ * Build the route's model. Throws `SubscriptionSeamRefused` when the seam's environment is not
+ * names plus allowlisted values, and `PlannerHalt` (`api-key-path-configured`) when it names an
+ * API-path variable: no transport is built and nothing is spawned.
  */
 export function openSubscriptionModel(opts: SubscriptionModelOptions): SubscriptionModel {
   if (HCU_PLANNER_MODEL !== SUBSCRIPTION_MODEL)
     throw new Error("the subscription transport's model is not the API route's model");
-  const transport = openSubscriptionTransport({
-    spawn: opts.spawn,
-    command: opts.command,
-    env: opts.env,
-    cwd: opts.cwd,
-    callTimeoutMs: opts.callTimeoutMs ?? DEFAULT_CALL_TIMEOUT_MS,
-  });
+  const shape = seamShapeProblem(opts);
+  if (shape !== undefined) throw new SubscriptionSeamRefused(shape);
+  const refused = preflightRefusal(opts.envNames);
+  if (refused !== undefined) throw refused;
+  const env = transportEnv(opts);
+  const callTimeoutMs = opts.callTimeoutMs ?? DEFAULT_CALL_TIMEOUT_MS;
+  /** One headless call in its own fresh working directory, which is removed after the call. */
+  const callInFreshDir = async (input: string) => {
+    const cwd = opts.workdir.make();
+    try {
+      return await openSubscriptionTransport({
+        spawn: opts.spawn,
+        command: opts.command,
+        env,
+        cwd,
+        callTimeoutMs,
+      }).call(input);
+    } finally {
+      // A directory that cannot be removed is left empty in the temp dir: the call has no
+      // tools, so it wrote nothing there. It is never a reason to end the run.
+      try {
+        opts.workdir.remove(cwd);
+      } catch {}
+    }
+  };
   const sleep = opts.sleep ?? ((ms: number) => sleepMs(ms).then(() => undefined));
   const decides = (text: string) => subscriptionReplyDecision(text) !== undefined;
   const servedModels = new Set<string>();
+  /** Record the model a call's init event names (closed: a short id only). */
+  const noteServedModel = (events: readonly Record<string, unknown>[]) => {
+    for (const event of events)
+      if (
+        event.type === "system" &&
+        event.subtype === "init" &&
+        typeof event.model === "string" &&
+        MODEL_ID.test(event.model)
+      )
+        servedModels.add(event.model);
+  };
   let calls = 0;
   let transientRetries = 0;
   let promptTokens = 0;
@@ -230,13 +347,16 @@ export function openSubscriptionModel(opts: SubscriptionModelOptions): Subscript
         const input = streamJsonUserMessage(screenshot, `${PROMPT}\nTask: ${instruction}`);
         for (;;) {
           let read: ReturnType<typeof readPlannerCall>;
-          let stdout: string;
+          let events: Record<string, unknown>[] = [];
           try {
             calls += 1;
-            const ran = await transport.call(input);
-            stdout = ran.stdout;
+            const ran = await callInFreshDir(input);
+            events = parseStream(ran.stdout) ?? [];
             read = readPlannerCall(ran.stdout, ran.stderr, ran.code, () => null, decides);
           } catch (error) {
+            // The call passed the subscription auth check and ran another model: record it.
+            if (error instanceof PlannerHalt && error.code === "planner-model-mismatch")
+              noteServedModel(events);
             if (error instanceof PlannerTransient) {
               if (transientRetries >= MAX_TRANSIENT_RETRIES)
                 return stop(
@@ -252,18 +372,42 @@ export function openSubscriptionModel(opts: SubscriptionModelOptions): Subscript
             return stop("planner-fault-unknown", "the headless call failed unexpectedly");
           }
           // `readPlannerCall` accepted the call, so its init event names the requested model.
-          for (const event of parseStream(stdout) ?? [])
-            if (
-              event.type === "system" &&
-              event.subtype === "init" &&
-              typeof event.model === "string"
-            )
-              servedModels.add(event.model);
+          noteServedModel(events);
           promptTokens += read.usage.prompt ?? 0;
           completionTokens += read.usage.completion ?? 0;
+          const stops = stopReasons(events);
+          // A refusal is a failed call, never the agent's decision, whatever the text holds
+          // (the API route's planner throws on it too; CLAUDE.md section 6).
+          if (stops.includes("refusal"))
+            return stop(
+              "planner-refusal",
+              "the model refused the request (stop_reason refusal); not an agent decision",
+            );
           const call = { model: SUBSCRIPTION_MODEL, usage: read.usage };
           const decision = subscriptionReplyDecision(read.text);
-          return decision === undefined ? { calls: [call] } : { calls: [call], decision };
+          if (decision !== undefined) return { calls: [call], decision };
+          // A reply with no decision is the agent's turn only when it is known to be complete.
+          // A cut-off at the output ceiling is a harness fault (src/baseline/planner.ts): halt.
+          const completion = read.usage.completion;
+          if (
+            stops.includes("max_tokens") ||
+            (completion !== undefined && completion >= OUTPUT_CEILING)
+          )
+            return stop(
+              "planner-output-truncated",
+              `the reply was cut off at the ${OUTPUT_CEILING}-token output ceiling; a partial reply is not an agent decision`,
+            );
+          if (completion === undefined)
+            return stop(
+              "planner-output-unmeasured",
+              "a reply with no decision reported no readable output-token count, so a cut-off cannot be ruled out",
+            );
+          if (stops.some((reason) => !COMPLETE_STOP_REASONS.includes(reason)))
+            return stop(
+              "planner-stop-reason-unknown",
+              "a reply with no decision ended with a stop reason other than end_turn or stop_sequence",
+            );
+          return { calls: [call] };
         }
       },
     },

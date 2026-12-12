@@ -15,11 +15,13 @@
  */
 
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { shellSubscriptionSeam } from "../../scripts/myco-plan-subscription.ts";
 import type { Screenshot } from "../../src/baseline/c1.ts";
+import { OUTPUT_CEILING, parseHcuShellDecision } from "../../src/baseline/hcu-shell/decision.ts";
 import {
   HCU_PLANNER_MODEL,
   PLANNER_ARGV,
@@ -28,7 +30,12 @@ import {
 import type { Action } from "../../src/baseline/index.ts";
 import { createPlanner, PROMPT, SONNET } from "../../src/baseline/planner.ts";
 import { readSecretFromFile, resolveAnthropicKey } from "../../src/baseline/secret-file.ts";
-import { API_CREDENTIAL_NAMES, CHILD_ENV_ALLOWLIST } from "../../src/pilot/claude-cli.ts";
+import {
+  API_CREDENTIAL_NAMES,
+  CHILD_ENV_ALLOWLIST,
+  childEnv,
+  type SpawnFn,
+} from "../../src/pilot/claude-cli.ts";
 import {
   PLAN_RUN_EXIT,
   PLAN_RUN_USAGE,
@@ -48,6 +55,7 @@ import {
   SUBSCRIPTION_MODEL,
   SUBSCRIPTION_ROUTE,
   SUBSCRIPTION_ROUTE_DIFFERENCES,
+  SubscriptionSeamRefused,
   subscriptionReplyDecision,
   TRANSIENT_BACKOFF_MS,
   traceModelRoute,
@@ -224,16 +232,44 @@ const CLEAN_ENV = {
   SOME_OTHER_SECRET: DUMMY,
 };
 
+/** What the shell's seam passes for `env`: every name, and the allowlisted values only. */
+const seamEnv = (env: Record<string, string | undefined>) => ({
+  envNames: Object.keys(env),
+  childEnv: childEnv(env, CHILD_ENV_ALLOWLIST),
+});
+
+/** Each call's working directory, made and removed through the seam; the test sees both. */
+function workdirs() {
+  const made: string[] = [];
+  const removed: string[] = [];
+  return {
+    made,
+    removed,
+    workdir: {
+      make: () => {
+        const dir = tempDir("myco-plan-sub-cwd-");
+        made.push(dir);
+        return dir;
+      },
+      remove: (dir: string) => {
+        removed.push(dir);
+        rmSync(dir, { recursive: true, force: true });
+      },
+    },
+  };
+}
+
 function seam(
   claude: ReturnType<typeof fakeClaude>,
   env: Record<string, string | undefined> = CLEAN_ENV,
   sleeps: number[] = [],
+  dirs = workdirs(),
 ): SubscriptionSeam {
   return {
     spawn: claude.spawn,
     command: "claude",
-    env,
-    cwd: () => tempDir("myco-plan-sub-cwd-"),
+    ...seamEnv(env),
+    workdir: dirs.workdir,
     sleep: async (ms) => {
       sleeps.push(ms);
     },
@@ -279,12 +315,18 @@ async function run(ws: Workspace, agentArgs: readonly string[], live: PlanRunLiv
 async function subRun(
   ws: Workspace,
   claude: ReturnType<typeof fakeClaude>,
-  opts: { env?: Record<string, string | undefined>; sleeps?: number[]; extra?: string[] } = {},
+  opts: {
+    env?: Record<string, string | undefined>;
+    sleeps?: number[];
+    extra?: string[];
+    dirs?: ReturnType<typeof workdirs>;
+    seam?: Partial<SubscriptionSeam>;
+  } = {},
 ) {
   const desk = fakeDesktop();
   const r = await run(ws, subArgs(ws, opts.extra), {
     desktop: desk.desktop,
-    subscription: seam(claude, opts.env, opts.sleeps),
+    subscription: { ...seam(claude, opts.env, opts.sleeps, opts.dirs), ...opts.seam },
   });
   return { ...r, desk };
 }
@@ -533,8 +575,8 @@ describe("no key: construction refuses on an API-path variable, and the child ne
         openSubscriptionModel({
           spawn: claude.spawn,
           command: "claude",
-          env: { ...CLEAN_ENV, [name]: DUMMY },
-          cwd: tempDir("myco-plan-sub-cwd-"),
+          ...seamEnv({ ...CLEAN_ENV, [name]: DUMMY }),
+          workdir: workdirs().workdir,
         }),
       ).toThrow(expect.objectContaining({ code: "api-key-path-configured" }));
     expect(claude.calls).toEqual([]);
@@ -730,8 +772,8 @@ describe("route faults halt the run with their own code (HARNESS_HALT, 11), neve
     const sub = openSubscriptionModel({
       spawn: claude.spawn,
       command: "claude",
-      env: CLEAN_ENV,
-      cwd: tempDir("myco-plan-sub-cwd-"),
+      ...seamEnv(CLEAN_ENV),
+      workdir: workdirs().workdir,
       callTimeoutMs: 5,
     });
     await expect(sub.model.act(INSTRUCTION, SHOT)).rejects.toMatchObject({
@@ -758,6 +800,341 @@ describe("route faults halt the run with their own code (HARNESS_HALT, 11), neve
       expect(r.trace.outcome).toEqual({ kind: "AGENT_FAILED", stepId: "title-note" });
       expect(r.trace.agent.subscription.halt).toBeNull();
     }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Round 2 (verifier B1, N1-N3, N5): every way a call can end without a decision
+// ---------------------------------------------------------------------------
+
+/** A partial reply, as a cut-off at the ceiling leaves it: JSON that never closes. */
+const PARTIAL = `{"tool":"type_text","arguments":{"x":480,"y":120,"text":"${"a".repeat(3000)}`;
+const usage = (output: unknown) => ({
+  input_tokens: 1000,
+  output_tokens: output,
+  cache_read_input_tokens: 0,
+  cache_creation_input_tokens: 0,
+});
+const assistant = (stopReason: unknown) => ({
+  type: "assistant",
+  message: { role: "assistant", content: [], stop_reason: stopReason },
+});
+
+/** The step's first call returns `bad`; expect a halt with `code` and nothing sealed as an outcome. */
+async function expectHalt(bad: { stdout: string; stderr?: string }, code: string) {
+  const ws = workspace();
+  const claude = fakeClaude([bad, ...ok([...EDIT, ...LOG])]);
+  const r = await subRun(ws, claude);
+  expect(r.code).toBe(PLAN_RUN_EXIT.HARNESS_HALT);
+  expect(r.trace.exit).toEqual({ code: 11, name: "HARNESS_HALT" });
+  expect(r.trace.outcome).toBeNull();
+  expect(r.trace.refusal).toEqual({
+    stage: "model-route",
+    code,
+    stepId: "title-note",
+    detail: expect.any(String),
+  });
+  expect(r.trace.agent.subscription.halt).toEqual({ code, detail: expect.any(String) });
+  expect(r.seen.gate).toEqual([]);
+  expect(r.desk.actions).toEqual([]);
+  expect(claude.calls).toHaveLength(1);
+  noKeyRead();
+  return r;
+}
+
+/** The step's first call returns `reply`; the run goes on as the agent's turn. */
+async function expectAgentTurn(reply: { stdout: string }) {
+  const ws = workspace();
+  const claude = fakeClaude([reply]);
+  const r = await subRun(ws, claude);
+  expect(r.code).toBe(PLAN_RUN_EXIT.AGENT_FAILED);
+  expect(r.trace.outcome).toEqual({ kind: "AGENT_FAILED", stepId: "title-note" });
+  expect(r.trace.agent.subscription.halt).toBeNull();
+  return r;
+}
+
+describe("B1: a reply cut off at the output ceiling halts (planner-output-truncated), never AGENT_FAILED", () => {
+  it("P1, variant 1: partial JSON with output tokens at the ceiling and no stop reason", async () => {
+    await expectHalt(
+      { stdout: stream(init(), result(PARTIAL, { usage: usage(OUTPUT_CEILING) })) },
+      "planner-output-truncated",
+    );
+  });
+
+  it("P1, variant 2: stop_reason max_tokens on both the assistant and the result event", async () => {
+    await expectHalt(
+      {
+        stdout: stream(
+          init(),
+          assistant("max_tokens"),
+          result(PARTIAL, { usage: usage(OUTPUT_CEILING), stop_reason: "max_tokens" }),
+        ),
+      },
+      "planner-output-truncated",
+    );
+  });
+
+  it.each([
+    ["the result event alone", stream(init(), result(PARTIAL, { stop_reason: "max_tokens" }))],
+    ["an assistant event alone", stream(init(), assistant("max_tokens"), result(PARTIAL))],
+    [
+      "output tokens above the ceiling",
+      stream(init(), result(PARTIAL, { usage: usage(OUTPUT_CEILING + 1) })),
+    ],
+  ])("max_tokens or the ceiling on %s: halt, with few reported tokens too", async (_l, stdout) => {
+    await expectHalt({ stdout }, "planner-output-truncated");
+  });
+
+  it("just under the ceiling, ended end_turn, no decision: the agent's turn (AGENT_FAILED)", async () => {
+    for (const stop of ["end_turn", "stop_sequence"])
+      await expectAgentTurn({
+        stdout: stream(
+          init(),
+          assistant(stop),
+          result(PARTIAL, { usage: usage(OUTPUT_CEILING - 1), stop_reason: stop }),
+        ),
+      });
+  });
+
+  it("a reply that decodes to a decision is the agent's, even at the ceiling", async () => {
+    const ws = workspace();
+    const atCeiling = (text: string) => ({
+      stdout: stream(init(), result(text, { usage: usage(OUTPUT_CEILING) })),
+    });
+    const claude = fakeClaude([...EDIT, ...LOG].map(atCeiling));
+    const r = await subRun(ws, claude);
+    expect(r.code).toBe(PLAN_RUN_EXIT.ALL_VERIFIED);
+  });
+});
+
+describe("N5: a model refusal halts planner-refusal (as the API route's planner throws), whatever the reply decodes to", () => {
+  it.each([
+    [
+      "on the result event, with a valid decision",
+      stream(init(), result(reply.done, { stop_reason: "refusal" })),
+    ],
+    [
+      "on an assistant event, with no decision",
+      stream(init(), assistant("refusal"), result("I can't help with that.")),
+    ],
+  ])("%s", async (_l, stdout) => {
+    await expectHalt({ stdout }, "planner-refusal");
+  });
+});
+
+describe("an undecided reply whose end cannot be read halts (fails closed)", () => {
+  it.each([
+    ["no usage", { usage: undefined }],
+    ["usage null", { usage: null }],
+    ["usage array-wrapped", { usage: [usage(20)] }],
+    ["output tokens a string", { usage: usage("20") }],
+  ])("%s: planner-output-unmeasured", async (_l, extra) => {
+    await expectHalt(
+      { stdout: stream(init(), result("I clicked it.", extra)) },
+      "planner-output-unmeasured",
+    );
+  });
+
+  it.each([
+    ["pause_turn", "pause_turn"],
+    ["tool_use", "tool_use"],
+    ["array-wrapped max_tokens", ["max_tokens"]],
+    ["a number", 5],
+    ["an empty string", ""],
+  ])("stop reason %s: planner-stop-reason-unknown", async (_l, stop) => {
+    await expectHalt(
+      { stdout: stream(init(), result("I clicked it.", { stop_reason: stop })) },
+      "planner-stop-reason-unknown",
+    );
+  });
+
+  it("a decided reply with no usage is still the agent's decision", async () => {
+    const ws = workspace();
+    const claude = fakeClaude(
+      [...EDIT, ...LOG].map((t) => ({ stdout: stream(init(), result(t, { usage: undefined })) })),
+    );
+    const r = await subRun(ws, claude);
+    expect(r.code).toBe(PLAN_RUN_EXIT.ALL_VERIFIED);
+    expect(r.trace.agent.subscription).toMatchObject({ promptTokens: 0, completionTokens: 0 });
+  });
+});
+
+describe("N2: the catch-all fault, the decoder the quota rule asks, the served model", () => {
+  it("an unexpected failure (the call's working directory cannot be made) halts planner-fault-unknown", async () => {
+    const ws = workspace();
+    const claude = fakeClaude(ok([...EDIT, ...LOG]));
+    const r = await subRun(ws, claude, {
+      seam: {
+        workdir: {
+          make: () => {
+            throw new Error("ENOSPC");
+          },
+          remove: () => {},
+        },
+      },
+    });
+    expect(r.code).toBe(PLAN_RUN_EXIT.HARNESS_HALT);
+    expect(r.trace.outcome).toBeNull();
+    expect(r.trace.refusal).toMatchObject({ stage: "model-route", code: "planner-fault-unknown" });
+    expect(r.trace.agent.subscription.halt).toMatchObject({ code: "planner-fault-unknown" });
+    expect(r.err).not.toContain("ENOSPC");
+    expect(claude.calls).toEqual([]);
+  });
+
+  it("the quota rule asks the C1 decoder, not the hcu+shell one: they disagree on a shell request", async () => {
+    const shellRequest = JSON.stringify({ shell: "cat", path: "doc.csv" });
+    // The two decoders disagree on this reply: hcu+shell decides, C1 does not.
+    expect(parseHcuShellDecision(shellRequest)).toEqual({ shell: "cat", path: "doc.csv" });
+    expect(subscriptionReplyDecision(shellRequest)).toBeUndefined();
+    // So on this route it is a clean reply with no decision, and the quota text on stderr halts.
+    await expectHalt(
+      { stdout: stream(init(), result(shellRequest)), stderr: "5-hour limit reached ∙ resets 3pm" },
+      "planner-usage-limit",
+    );
+  });
+
+  it("servedModels comes from the init event: a model mismatch records the model the CLI ran", async () => {
+    const r = await expectHalt(
+      { stdout: stream(init({ model: "claude-opus-5-5" }), result(reply.click)) },
+      "planner-model-mismatch",
+    );
+    expect(r.trace.agent.subscription.requestedModel).toBe(MODEL);
+    expect(r.trace.agent.subscription.servedModels).toEqual(["claude-opus-5-5"]);
+    expect(r.err).toContain("model claude-opus-5-5; not like-for-like with the C1 API arm");
+  });
+
+  it("a served model that is not a short id is never recorded", async () => {
+    const r = await expectHalt(
+      { stdout: stream(init({ model: "free text, with spaces" }), result(reply.click)) },
+      "planner-model-mismatch",
+    );
+    expect(r.trace.agent.subscription.servedModels).toEqual([]);
+  });
+});
+
+describe("N3: each call runs in its own fresh working directory, removed after the call", () => {
+  /** A spawn that records each call's cwd and whether it existed then. */
+  function cwdSpy(claude: ReturnType<typeof fakeClaude>) {
+    const seen: { cwd: string; existed: boolean }[] = [];
+    const spawn: SpawnFn = (command, args, options) => {
+      const cwd = String(options.cwd);
+      seen.push({ cwd, existed: existsSync(cwd) });
+      return claude.spawn(command, args, options);
+    };
+    return { seen, spawn };
+  }
+
+  it("a full run: one directory per call, each removed, none left", async () => {
+    const ws = workspace();
+    const claude = fakeClaude(ok([...EDIT, ...LOG]));
+    const spy = cwdSpy(claude);
+    const dirs = workdirs();
+    const r = await subRun(ws, claude, { dirs, seam: { spawn: spy.spawn } });
+    expect(r.code).toBe(PLAN_RUN_EXIT.ALL_VERIFIED);
+    expect(spy.seen.map((s) => s.cwd)).toEqual(dirs.made);
+    expect(spy.seen.every((s) => s.existed)).toBe(true);
+    expect(new Set(dirs.made).size).toBe(claude.calls.length);
+    expect(dirs.removed).toEqual(dirs.made);
+    for (const dir of dirs.made) expect(existsSync(dir)).toBe(false);
+  });
+
+  it("removed on a halt, on a transient retry and on a timeout too", async () => {
+    const ws = workspace();
+    const transient = {
+      stdout: stream(
+        init(),
+        result("", { is_error: true, subtype: "error_during_execution", api_error_status: 529 }),
+      ),
+      code: 1,
+    };
+    const claude = fakeClaude([
+      transient,
+      { stdout: stream(init({ apiKeySource: "user" }), result(reply.done)) },
+    ]);
+    const dirs = workdirs();
+    const r = await subRun(ws, claude, { dirs });
+    expect(r.code).toBe(PLAN_RUN_EXIT.HARNESS_HALT);
+    expect(dirs.made).toHaveLength(2);
+    expect(dirs.removed).toEqual(dirs.made);
+
+    const hang = fakeClaude([{ stdout: "", hang: true }]);
+    const timed = workdirs();
+    const sub = openSubscriptionModel({
+      spawn: hang.spawn,
+      command: "claude",
+      ...seamEnv(CLEAN_ENV),
+      workdir: timed.workdir,
+      callTimeoutMs: 5,
+    });
+    await expect(sub.model.act(INSTRUCTION, SHOT)).rejects.toMatchObject({
+      code: "planner-timeout",
+    });
+    expect(timed.removed).toEqual(timed.made);
+    expect(timed.made).toHaveLength(1);
+  });
+
+  it("the shell's workdir makes an empty directory and removes it", () => {
+    const { workdir } = shellSubscriptionSeam({ HOME: "/home/operator" });
+    const dir = workdir.make();
+    try {
+      expect(readdirSync(dir)).toEqual([]);
+    } finally {
+      workdir.remove(dir);
+    }
+    expect(existsSync(dir)).toBe(false);
+  });
+});
+
+describe("N1: only names and allowlisted values cross into src/planner", () => {
+  it("the shell's seam carries every name, but only the allowlisted values", () => {
+    const env = { ...CLEAN_ENV, USER: "operator", TERM: "xterm", ANOTHER: DUMMY };
+    const s = shellSubscriptionSeam(env);
+    expect(s.envNames).toEqual(Object.keys(env));
+    expect(s.childEnv).toEqual({
+      HOME: env.HOME,
+      PATH: env.PATH,
+      LANG: env.LANG,
+      USER: "operator",
+      TERM: "xterm",
+    });
+    const carried = JSON.stringify({ envNames: s.envNames, childEnv: s.childEnv });
+    expect(carried).not.toContain(DUMMY);
+    expect(carried).not.toContain(CLEAN_ENV.MYCO_AGENT_TOKEN);
+  });
+
+  it.each([
+    [
+      "a non-allowlisted value",
+      { childEnv: { HOME: "/h", MYCO_AGENT_TOKEN: "guest-token-dummy" } },
+    ],
+    ["a value whose name is not in envNames", { envNames: ["PATH"], childEnv: { HOME: "/h" } }],
+    ["a non-string value", { childEnv: { HOME: 1 } }],
+    ["an array-wrapped childEnv", { childEnv: [{ HOME: "/h" }] }],
+    ["a null childEnv", { childEnv: null }],
+    ["envNames not an array", { envNames: "HOME,PATH" }],
+    ["a non-string name", { envNames: ["HOME", 7] }],
+  ])("%s refuses the route (exit 3), nothing spawned, no trace", async (_l, bad) => {
+    const ws = workspace();
+    rmSync(ws.planFile);
+    const claude = fakeClaude(ok([reply.done]));
+    const r = await subRun(ws, claude, { seam: bad as unknown as Partial<SubscriptionSeam> });
+    expect(r.code).toBe(PLAN_RUN_EXIT.USAGE);
+    expect(r.err).toBe(
+      `myco plan run: --model-route subscription refused: the subscription seam passed an environment that is not names plus allowlisted values; nothing ran\n${PLAN_RUN_USAGE}`,
+    );
+    expect(r.err).not.toContain("guest-token-dummy");
+    expect(existsSync(r.traceFile)).toBe(false);
+    expect(claude.calls).toEqual([]);
+    // Construction refuses the same way when called directly.
+    expect(() =>
+      openSubscriptionModel({
+        spawn: claude.spawn,
+        command: "claude",
+        ...seamEnv(CLEAN_ENV),
+        ...(bad as object),
+        workdir: workdirs().workdir,
+      }),
+    ).toThrow(SubscriptionSeamRefused);
   });
 });
 
