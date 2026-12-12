@@ -66,6 +66,93 @@ class WidgetCenterTest(unittest.TestCase):
         self.assertIsNone(myco_todo.TodoApp.widget_center(Broken()))
 
 
+class AtomicPublishTest(unittest.TestCase):
+    """Headless: `publish_state` replaces the state file atomically (docs/architecture/runtime.md,
+    ADR-0016: "write-tmp-then-rename, so `observe` never reads torn JSON mid-mutation").
+
+    Behavioural, without a display: a fake app object stands in for the Tk widgets.
+    - The published file is a new file renamed over the old one (its inode changes), never
+      the old file rewritten in place, which a concurrent reader could see half-written.
+    - When writing the new state fails part way, the old state is still there, whole, and
+      no staged file is left beside it.
+
+    Not covered: that the staged file is fsynced (the publisher does not fsync; a crash of
+    the guest, not of the app, can still lose the newest state), and readers other than
+    `observe`.
+    """
+
+    class FakeTk:
+        END = "end"
+
+    class FakeListbox:
+        def __init__(self, rows):
+            self.rows = rows
+
+        def get(self, first, last=None):
+            return tuple(self.rows) if last is not None else self.rows[first]
+
+        def curselection(self):
+            return ()
+
+    class FakeLabel:
+        def __init__(self, text):
+            self.text = text
+
+        def cget(self, key):
+            return self.text
+
+    class FakeVar:
+        def get(self):
+            return ""
+
+    def fake_app(self, state_file, status_text):
+        app = object.__new__(myco_todo.TodoApp)
+        app.state_file = state_file
+        app.listbox = self.FakeListbox(["buy milk"])
+        app.status = self.FakeLabel(status_text)
+        app.entry_text = self.FakeVar()
+        app.entry = None
+        app.save_button = None
+        return app
+
+    def setUp(self):
+        patcher = patch.object(myco_todo, "tk", self.FakeTk, create=True)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.dir = Path(temp.name)
+        self.state = self.dir / "widgets.json"
+        self.old = '{"status_text": "old"}'
+        self.state.write_text(self.old, encoding="utf-8")
+
+    def test_publish_renames_a_new_file_over_the_old_one(self):
+        before = os.stat(self.state).st_ino
+        # Hold the old file open, as a reader mid-read would: its content must not change.
+        with open(self.state, encoding="utf-8") as reader:
+            myco_todo.TodoApp.publish_state(self.fake_app(self.state, "added: buy milk"))
+            self.assertEqual(reader.read(), self.old, "the old file was rewritten in place")
+        self.assertNotEqual(os.stat(self.state).st_ino, before, "not replaced by a rename")
+        published = json.loads(self.state.read_text(encoding="utf-8"))
+        self.assertEqual(published["status_text"], "added: buy milk")
+        self.assertEqual(published["listbox_rows"], ["buy milk"])
+        self.assertEqual(sorted(p.name for p in self.dir.iterdir()), ["widgets.json"])
+
+    def test_a_failed_write_leaves_the_old_state_whole_and_no_staged_file(self):
+        class Unserialisable:
+            pass
+
+        # json.dump writes the keys before status_text, then raises on this value.
+        with self.assertRaises(TypeError):
+            myco_todo.TodoApp.publish_state(self.fake_app(self.state, Unserialisable()))
+        self.assertEqual(self.state.read_text(encoding="utf-8"), self.old)
+        self.assertEqual(sorted(p.name for p in self.dir.iterdir()), ["widgets.json"])
+
+    def test_no_state_file_publishes_nothing(self):
+        myco_todo.TodoApp.publish_state(self.fake_app(None, "x"))
+        self.assertEqual(self.state.read_text(encoding="utf-8"), self.old)
+
+
 class TodoGuiTest(unittest.TestCase):
     def test_entry_save_and_publication(self):
         try:

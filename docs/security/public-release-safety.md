@@ -135,9 +135,13 @@ recreated.
 
 `scripts/ci-hygiene-check.py` enforces these rules. CI runs it in the
 `ci hygiene (workflows)` job (`.github/workflows/ci.yml`) on every push to `main` and
-every PR, together with its tests (`test/ci-hygiene/`). It reads every workflow under
-`.github/workflows/` and every local action under `.github/actions/`. Any violation
-fails the job, with a `VIOLATION <rule> <file> [job] [step]: ...` line.
+every PR, together with its tests (`test/ci-hygiene/`). Since #1280 the required `check`
+job and its macOS shards also run it in every mode, in the step `Workflow security rules
+(parser, every mode)`, with `test/ci-hygiene/test_ci_hygiene_*.py`, so a violation it
+reads fails a required check. It reads every workflow under `.github/workflows/` and
+(#1285) every local action (`action.yml` or `action.yaml`) anywhere in the repo outside
+`.git/` and `node_modules/`; a local `uses: ./...` that names an action it did not read
+fails. Any violation fails the job, with a `VIOLATION <rule> <file> [job] [step]: ...` line.
 
 | Rule id | Rule | Why |
 | --- | --- | --- |
@@ -161,7 +165,7 @@ Proof (`test/ci-hygiene/test_ci_hygiene_check.py`):
 - The clean fixture and this repo's real workflows must pass.
 - Disabling any single rule in the script turns at least one test red.
 
-PyYAML is the checker's only dependency. The job installs it with `--require-hashes`
+PyYAML is the checker's only dependency. Both jobs install it with `--require-hashes`
 from `scripts/ci-hygiene-requirements.txt`.
 
 ## Admin action for Tiffany: first-time-contributor approval

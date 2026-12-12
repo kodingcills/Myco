@@ -379,14 +379,34 @@ static `ubuntu-latest` runner.
 
 ## Security posture
 
-The `ci hygiene (workflows)` job enforces the least-privilege, pinned-actions,
-hosted-runner and one-source-per-required-check rules below with
-`scripts/ci-hygiene-check.py`, plus no `pull_request_target` trigger and no write
-permission in a `workflow_run` workflow. A workflow change that breaks one fails that job,
-but `ci hygiene (workflows)` is not a required check (job table above), so the red run
-does not by itself block the merge. The
-script does not check the no-persisted-credentials or no-untrusted-interpolation rules
-today. Rule list and rationale:
+`scripts/ci-hygiene-check.py` enforces the least-privilege, pinned-actions,
+hosted-runner and one-source-per-required-check rules below, plus no
+`pull_request_target` trigger, no write permission in a `workflow_run` workflow, no
+secret read, no persisted credentials and no event data interpolated in `run:` or
+`shell:`. It reads each workflow, and each local action (`action.yml` or `action.yaml`)
+anywhere in the repo outside `.git/` and `node_modules/`, through a YAML parser (PyYAML,
+hash pinned). The required `check` job and its macOS shards run it in every mode, docs
+mode included, in the step `Workflow security rules (parser, every mode)` (#1280, #1285),
+so a workflow change that breaks one of these rules in a form PyYAML reads fails a
+required check. The secret rule reads every key and value before the document is built,
+so a YAML 1.1 key collision (`yes` and `on`) or a `<<` merge cannot hide one. Where the
+step rules cannot be sure of their reading they fail closed: a local `uses: ./...` naming
+an action the checker did not read, an explicit tag, a duplicate or merge key, or a plain
+scalar YAML 1.1 and 1.2 read differently (other than the top-level `on`). Not covered:
+`github.token`, a matrix whose values come from an expression, inputs that an action
+interpolates itself (`actions/github-script`'s `script:`), and any difference between
+GitHub's YAML reader and PyYAML's that no verifier has found. That step also runs the checker's tests
+and `test/ci-hygiene/test_ci_hygiene_probes.py`, which feeds it every evasion the #1280
+verifiers found (escapes, explicit `?` keys, anchors and tags, bare CR, U+00A0, flow
+collections over two lines, comment-wrapped expressions), so deleting a rule fails it too.
+A missing PyYAML or a workflow it cannot read or parse fails the step. `ci hygiene
+(workflows)` runs the same checker and the whole Python suite, and actionlint 1.7.7
+(checksum pinned; shellcheck and pyflakes off); it is not a required check.
+`test/ci-workflow-guard.test.ts` runs the four security rules a second time, from the
+workflow text without a parser. It is defence in depth only: it catches ordinary
+spellings, and the #1280 verifiers found forms it misses. It also refuses some ordinary
+text, such as a backslash in a double-quoted scalar (a Windows path, a regex); write
+such a value in single quotes. Rule list and rationale:
 [docs/security/public-release-safety.md](security/public-release-safety.md) (M2-14).
 
 - **Least privilege.** Each workflow sets `permissions: contents: read` at the top
