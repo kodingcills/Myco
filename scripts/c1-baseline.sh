@@ -31,7 +31,21 @@ case "$OUT" in
 esac
 shift || true
 PROGRESS="$OUT/progress.log"
-if ! printf '%s\n' "$@" | grep -qx -- '--coordinator-go'; then
+# Decided IN THE SHELL, never through a pipe (#935). This was
+#     printf '%s\n' "$@" | grep -qx -- '--coordinator-go'
+# and under `pipefail` that pipeline lies: `grep -q` exits on its first match, and
+# `printf` writes one line per argument, so a write after grep has gone dies of SIGPIPE
+# (141). pipefail reports the 141, the `!` reads it as "flag absent", and a launch that
+# HAD the GO exited 1 here, before any later check could run. Under CI load this misfired
+# about 1 call in 3,000; with enough arguments it misfires every time. An exact match per
+# argument has no second process to race.
+coordinator_go=0
+for arg in "$@"; do
+  case "$arg" in
+    --coordinator-go) coordinator_go=1 ;;
+  esac
+done
+if [ "$coordinator_go" != 1 ]; then
   echo "Coordinator GO required" >&2
   exit 1
 fi
