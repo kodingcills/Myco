@@ -212,7 +212,14 @@ export const MYCO_FLEET = {
   image: "src/benchmark/upstream/fleet/Dockerfile",
   files: {
     "src/benchmark/upstream/fleet/Dockerfile":
-      "23906fa8fb363b683b42c03add0dbeb27c7093d7ca7d51519a2fb72ee821dcec",
+      "a62a362e9743624191f88d6bc928a80df160a8534621d0b2e4bd68b5aeb09036",
+    // #1315: the R2 primary-set apps' image files.
+    "src/benchmark/upstream/fleet/run-user-bus.conf":
+      "9692d7283881a01be3d746105899d6a64be7fa37e5078f350caa23c221acd42c",
+    "src/benchmark/upstream/fleet/vlcrc":
+      "8e6d0fe8895ce09af484df26151e4224079551f498de24ffd4aab02e235d7478",
+    "src/benchmark/upstream/fleet/code-no-sandbox.sh":
+      "fc69105d6159ee6b1e2da229ba8831945d0fb5dbf5db66bf686b506f4eacfcf8",
     "src/benchmark/upstream/fleet/start.sh":
       "34118797ba24b2b04b60a716514f461a7c20ce1cb1bda800304d13c9e4bc514d",
     "src/benchmark/upstream/fleet/registrymodifications.xcu":

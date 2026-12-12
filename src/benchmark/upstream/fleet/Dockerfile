@@ -64,6 +64,39 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
       fonts-dejavu-core fonts-liberation fonts-liberation2 fonts-crosextra-carlito fonts-crosextra-caladea \
       libxfixes3 procps curl ca-certificates \
   && apt-get clean && rm -rf /var/lib/apt/lists/*
+# R2's primary set (#1315): every program its 35 tasks' related_apps, setup steps and
+# postconfigs need beyond LibreOffice, from Ubuntu's archive like the packages above:
+#  - thunderbird (a deb in 22.04, at /usr/bin/thunderbird as the tasks launch it), vlc, gimp;
+#  - nautilus (the os tasks' `nautilus <dir>` and xdg-open of a directory), gvfs for its trash;
+#  - gnome-terminal (the terminal tasks' execute step), started over the bus at
+#    /run/user/1000/bus (run-user-bus.conf below);
+#  - evince (.pdf), eog (images), gedit (.json and text): what xdg-open opens them with;
+#  - unzip, zip, psmisc (killall), xz-utils (`xz`, which `tar -xJ` execs: 415ef462 unpacks a
+#    .tar.xz): the setup steps' and postconfigs' shell tools.
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      thunderbird vlc gimp nautilus gvfs gnome-terminal evince eog gedit unzip zip psmisc xz-utils \
+  && apt-get clean && rm -rf /var/lib/apt/lists/*
+# VS Code (the vs_code tasks' `code -g <dir>`): not in Ubuntu's archive, so Microsoft's .deb for
+# this build's architecture at one version, SHA-256-pinned like requirements-fleet.txt pins its
+# wheels. Its postinst is told not to add Microsoft's apt source, so no later apt-get reaches it.
+ARG TARGETARCH
+RUN case "$TARGETARCH" in \
+      amd64) deb=code_1.91.1-1720564633_amd64.deb; \
+             sum=31a13c05295f3349d3dc168d9c67dda4fcf30823fe3c34f215f0324d197f5479 ;; \
+      arm64) deb=code_1.91.1-1720562813_arm64.deb; \
+             sum=4021f51ae1dfdb11953a0d0814c82e1dbf4569f14fc9ddea70dc4f4b74cd7765 ;; \
+      *) echo "MYCO_FLEET_NO_VSCODE_FOR_ARCH: $TARGETARCH" >&2; exit 1 ;; \
+    esac \
+  && curl -fsSL -o /tmp/code.deb "https://packages.microsoft.com/repos/code/pool/main/c/code/$deb" \
+  && echo "$sum  /tmp/code.deb" | sha256sum -c - \
+  && echo 'code code/add-microsoft-repo boolean false' | debconf-set-selections \
+  && apt-get update && apt-get install -y --no-install-recommends /tmp/code.deb \
+  && rm -f /tmp/code.deb /etc/apt/sources.list.d/vscode.list \
+  && apt-get clean && rm -rf /var/lib/apt/lists/*
+# `code` runs VS Code without Chromium's sandbox, which cannot start in an unprivileged container
+# (code-no-sandbox.sh says why); /usr/local/bin comes before /usr/bin on PATH.
+COPY code-no-sandbox.sh /usr/local/bin/code
+RUN chmod 0755 /usr/local/bin/code
 # OSWorld's action interface: PyAutoGUI and python3-xlib at the versions upstream pins, hash-pinned.
 COPY requirements-fleet.txt /tmp/requirements-fleet.txt
 RUN pip install --no-cache-dir --require-hashes --no-deps --no-build-isolation -r /tmp/requirements-fleet.txt \
@@ -78,7 +111,17 @@ RUN printf '%s\n' '[Default Applications]' \
       'application/vnd.oasis.opendocument.text=libreoffice-writer.desktop' \
       'application/vnd.openxmlformats-officedocument.presentationml.presentation=libreoffice-impress.desktop' \
       'application/vnd.oasis.opendocument.presentation=libreoffice-impress.desktop' \
+      'application/pdf=org.gnome.Evince.desktop' \
+      'image/png=org.gnome.eog.desktop' \
+      'image/jpeg=org.gnome.eog.desktop' \
+      'application/json=org.gnome.gedit.desktop' \
+      'text/plain=org.gnome.gedit.desktop' \
+      'inode/directory=org.gnome.Nautilus.desktop' \
+      'video/mp4=vlc.desktop' \
       > /etc/xdg/mimeapps.list
+# The session bus also at OSWorld's /run/user/1000/bus (#1315; run-user-bus.conf): the directory
+# belongs to `user`, private, as logind makes it on OSWorld's guest.
+COPY run-user-bus.conf /etc/dbus-1/session.d/myco-run-user-bus.conf
 # OSWorld's guest user. "password" is DesktopEnv's own default client password for non-AWS
 # providers (desktop_env/desktop_env.py at the pin); setup steps that use sudo send it.
 #
@@ -90,10 +133,14 @@ RUN useradd -m -u 1000 -s /bin/bash user \
   && echo 'user:password' | chpasswd \
   && usermod -aG sudo user \
   && install -o user -g user -m 0600 /dev/null /home/user/.Xauthority
+# The session bus's second address (run-user-bus.conf) lives here, as on OSWorld's guest.
+RUN install -d -o user -g user -m 0700 /run/user/1000
 COPY --from=osworld-server --chown=user:user /osworld/desktop_env/server/ /home/user/server/
 # LibreOffice profile: no first-start wizard, no tip of the day, and no "keep current format"
 # prompt on Ctrl+S, because OSWorld's task postconfigs save .xlsx/.docx/.pptx with a bare Ctrl+S.
 COPY --chown=user:user registrymodifications.xcu /home/user/.config/libreoffice/4/user/registrymodifications.xcu
+# VLC profile (#1315): no first-start privacy dialog, so a launched video plays at once.
+COPY --chown=user:user vlcrc /home/user/.config/vlc/vlcrc
 COPY start.sh /usr/local/bin/myco-fleet-start
 RUN chmod 0755 /usr/local/bin/myco-fleet-start && mkdir -p /home/user/Desktop && chown user:user /home/user/Desktop
 # XAUTHORITY: the same file for start.sh, the controller, everything it starts, and docker exec.
