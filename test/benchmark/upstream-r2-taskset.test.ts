@@ -595,6 +595,16 @@ describe("R2 task set pinned (draft open item 4)", () => {
         () => [`EXCLUSION_NOT_RECORDED ${id("2373b66a")}`],
       ],
       [
+        "the exclusions list in another order (the draft states no order)",
+        (d) => exclusionsOf(d).reverse(),
+        () => [],
+      ],
+      [
+        "a task's excluded list in another order (compared as a set)",
+        (d) => (task(d, "22a4636f").excluded as string[]).reverse(),
+        () => [],
+      ],
+      [
         "a reason dropped",
         (d) => delete reasons(d, "0c825995").NEEDS_LIVE_SITE,
         () => [`REASONS_DIFFER ${id("0c825995")}`],
@@ -1169,6 +1179,11 @@ describe("R2 task set pinned (draft open item 4)", () => {
       [
         "derivation: its last sentence changed (round-3 repro)",
         (d) => derivation(d, "a vm_file result getter", "a cloud_file result getter"),
+        () => ["DERIVATION_TEXT_DIFFERS"],
+      ],
+      [
+        "derivation: its last sentence changed, same length",
+        (d) => derivation(d, "a vm_file result getter", "a vm_path result getter"),
         () => ["DERIVATION_TEXT_DIFFERS"],
       ],
       [
