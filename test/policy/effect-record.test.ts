@@ -409,6 +409,34 @@ describe("#1334: decisions and the budget", () => {
     expect(r.entries.reduce((n, e) => n + e.destructive, 0)).toBe(1);
   });
 
+  it("a routed write over two existing files spends 2: the engine's charge, not a per-action 1", () => {
+    const f = fixture();
+    const g = guardFor(f, BUDGET(5));
+    const a = join(f.docDir, "a.csv");
+    const b = join(f.docDir, "b.csv");
+    writeFileSync(a, "a");
+    writeFileSync(b, "b");
+    const inner: ActionPolicy = {
+      id: "pass",
+      check: () => ({ allow: true, code: "ALLOWED", reads: [], writes: [a, b] }) as never,
+    };
+    guardedActionPolicy(inner, g).check({
+      route: "api",
+      kind: "x",
+      reads: [],
+      writes: [],
+    } as never);
+    expect(rows(g)).toEqual([["action-router.policy", "write", 2, "allow", "POLICY_ALLOWED"]]);
+  });
+
+  it("a Save whose working copy is the sealed original is still `save`, 1", async () => {
+    const f = fixture();
+    const g = guardFor(f, BUDGET(5));
+    const p = policedPlanDesktop(planDesktop(), g, { ...planOpts(f), workingCopy: f.original });
+    await swallow(p.execute({ tool: "press_key", arguments: { x: 1, y: 1, key: "ctrl+s" } }));
+    expect(rows(g)).toEqual([["plan-desktop.execute", "save", 1, "allow", "POLICY_ALLOWED"]]);
+  });
+
   it("the count is what the budget was charged at forwarding, not proof the action landed", async () => {
     const f = fixture();
     const g = guardFor(f, BUDGET(5));
