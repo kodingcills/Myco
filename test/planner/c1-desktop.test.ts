@@ -1582,6 +1582,27 @@ describe("#1334: the plan-run policy log records each action's class and destruc
     ]);
   });
 
+  it("every chord the guest parses as Save is `save` on the plan-run path: meta+s, CTRL++s, then cmd+s denied (M32)", async () => {
+    const ws = workspace(PLAN, SAVE_BUDGET);
+    const guest = fakeGuest();
+    const r = await live(
+      ws,
+      canned([reply.key("meta+s"), reply.key("CTRL++s"), reply.key("cmd+s"), ...EDIT]),
+      guest,
+    );
+    expect(r.code).toBe(PLAN_RUN_EXIT.AGENT_FAILED);
+    expect(step(r.trace)?.slice(0, 3)).toEqual([
+      [1, "save", 1, "allow", "POLICY_ALLOWED"],
+      [2, "save", 1, "allow", "POLICY_ALLOWED"],
+      [3, "save", 0, "deny", "POLICY_DESTRUCTIVE_LIMIT"],
+    ]);
+    const keys = guest.actions
+      .filter((a) => a.action.tool === "press_key")
+      .map((a) => (a.action.arguments as { key?: unknown }).key);
+    expect(keys.slice(0, 2)).toEqual(["meta+s", "CTRL++s"]);
+    expect(keys).not.toContain("cmd+s");
+  });
+
   it("the policy log is byte-identical for the same input", async () => {
     const a = await live(workspace(PLAN, SAVE_BUDGET), canned([...SCRIPT, ...EDIT]));
     const b = await live(workspace(PLAN, SAVE_BUDGET), canned([...SCRIPT, ...EDIT]));

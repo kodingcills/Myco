@@ -9,6 +9,8 @@
  *   `unknown`, never omitted; nothing beyond the closed set (no typed text, chord, coordinate or
  *   path) reaches the record.
  * - `record()` (`myco.policy.log/1`, the gate's run record and the episode) is unchanged.
+ * - Round 2 (verifier round 1, M15 and M38): facts the engine refuses are `unknown`; a hold
+ *   settled twice counts once, and a released hold counts 0 even if committed after.
  */
 import { mkdirSync, realpathSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -29,10 +31,11 @@ import {
   policedPlanDesktop,
 } from "../../src/policy/actuators.ts";
 import { ACTION_EFFECTS } from "../../src/policy/codes.ts";
-import type { ActionFacts } from "../../src/policy/engine.ts";
-import { POLICY_EFFECT_LOG_SCHEMA, type PolicyGuard } from "../../src/policy/guard.ts";
+import { parsePolicyConfig } from "../../src/policy/config.ts";
+import { type ActionFacts, createPolicyEngine } from "../../src/policy/engine.ts";
+import { POLICY_EFFECT_LOG_SCHEMA, PolicyGuard } from "../../src/policy/guard.ts";
 import { allStrings, flush } from "../handoff/helpers.ts";
-import { brokerSetup, type Fixture, fixture, guardFor, MARKER } from "./helpers.ts";
+import { brokerSetup, type Fixture, fixture, guardFor, MARKER, TRIAL } from "./helpers.ts";
 
 /** Only a Save budget: every action is judged, and only the limit can deny. */
 const BUDGET = (max: number) => ({
@@ -334,6 +337,92 @@ describe("#1334: decisions and the budget", () => {
     ]);
   });
 
+  it("facts the engine itself refuses as unrecognised are `unknown`, whatever class the reducer named (M15)", () => {
+    const f = fixture();
+    const g = guardFor(f, BUDGET(5));
+    const facts = { writes: [], deletes: [], launches: [], credentialInput: false, destructive: 0 };
+    // A negative count: the reducer named `save`, the engine's validInput refuses the facts.
+    g.decide("linux-actuator.act", () => ({ ...facts, destructive: -1, effect: "save" }));
+    // Through a real wrapper: a routed decision naming 65 writes (the engine takes at most 64).
+    const writes = Array.from({ length: 65 }, (_, i) => join(f.docDir, `w${i}.csv`));
+    const inner: ActionPolicy = {
+      id: "pass",
+      check: () => ({ allow: true, code: "ALLOWED", reads: [], writes }) as never,
+    };
+    guardedActionPolicy(inner, g).check({
+      route: "api",
+      kind: "x",
+      reads: [],
+      writes: [],
+    } as never);
+    expect(rows(g)).toEqual([
+      ["linux-actuator.act", "unknown", 0, "deny", "POLICY_ACTION_UNRECOGNISED"],
+      ["action-router.policy", "unknown", 0, "deny", "POLICY_ACTION_UNRECOGNISED"],
+    ]);
+  });
+
+  it("a hold settled twice counts once; released then committed counts 0 (M38)", () => {
+    const f = fixture();
+    const config = parsePolicyConfig(JSON.stringify(BUDGET(5)));
+    const engine = createPolicyEngine("a".repeat(64), config, {
+      originalDocument: f.original,
+      documentDir: f.docDir,
+    });
+    const g = new PolicyGuard(engine, null, 1000, TRIAL);
+    const save = (): ActionFacts => ({
+      writes: [f.original],
+      deletes: [],
+      launches: [],
+      credentialInput: false,
+      destructive: 1,
+      irreversible: "overwrite",
+      effect: "save",
+    });
+    const first = g.decide("linux-actuator.act", save);
+    first.hold.commit();
+    first.hold.commit();
+    first.hold.release();
+    expect(rows(g)).toEqual([["linux-actuator.act", "save", 1, "allow", "POLICY_ALLOWED"]]);
+    expect(engine.usage()).toEqual({ spent: 1, reserved: 0 });
+    const second = g.decide("linux-actuator.act", save);
+    second.hold.release();
+    second.hold.commit();
+    expect(rows(g).map((r) => r[2])).toEqual([1, 0]);
+    expect(engine.usage()).toEqual({ spent: 1, reserved: 0 });
+  });
+
+  it("past the entry cap the kept entries keep their own class and count; the dropped Save is not summed", () => {
+    const f = fixture();
+    const g = guardFor(f, BUDGET(5));
+    const facts = { writes: [], deletes: [], launches: [], credentialInput: false, destructive: 0 };
+    const save = { ...facts, writes: [f.original], destructive: 1, effect: "save" as const };
+    for (let i = 0; i < 999; i += 1)
+      g.decide("linux-actuator.act", () => ({ ...facts, effect: "type" }));
+    for (let i = 0; i < 2; i += 1) g.decide("linux-actuator.act", () => save).hold.commit();
+    const r = g.effectRecord();
+    expect(r.truncated).toBe(true);
+    expect(r.entries).toHaveLength(1000);
+    expect(r.decisions.allow).toBe(1001);
+    expect(r.entries[998]).toMatchObject({ actionSeq: 999, effect: "type", destructive: 0 });
+    expect(r.entries[999]).toMatchObject({ actionSeq: 1000, effect: "save", destructive: 1 });
+    // The engine spent 2; the kept entries sum to 1. `truncated` is the reader's signal.
+    expect(r.entries.reduce((n, e) => n + e.destructive, 0)).toBe(1);
+  });
+
+  it("the count is what the budget was charged at forwarding, not proof the action landed", async () => {
+    const f = fixture();
+    const g = guardFor(f, BUDGET(5));
+    const failing: GuardedPlanDesktop<string, string> = {
+      screenshot: async () => "shot",
+      execute: async () => {
+        throw new Error("guest lost");
+      },
+    };
+    const p = policedPlanDesktop(failing, g, planOpts(f));
+    await swallow(p.execute({ tool: "press_key", arguments: { x: 1, y: 1, key: "ctrl+s" } }));
+    expect(rows(g)).toEqual([["plan-desktop.execute", "save", 1, "allow", "POLICY_ALLOWED"]]);
+  });
+
   it("facts with no class, a class off the closed list, or a class that throws when read, are recorded as `unknown`", () => {
     const f = fixture();
     const g = guardFor(f, BUDGET(5));
@@ -370,6 +459,26 @@ describe("#1334: the record is closed, and record() is unchanged", () => {
     expect(restA).toEqual(restB);
     expect(ea.map(({ effect: _e, destructive: _d, ...e }) => e)).toEqual(eb);
     for (const e of ea) expect(ACTION_EFFECTS).toContain(e.effect);
+    // The trace's bytes depend on the field order: pinned, record and entry.
+    expect(Object.keys(effect)).toEqual([
+      "schema",
+      "runId",
+      "taskId",
+      "configSha256",
+      "truncated",
+      "decisions",
+      "entries",
+    ]);
+    for (const e of ea)
+      expect(Object.keys(e)).toEqual([
+        "actionSeq",
+        "actuator",
+        "policyId",
+        "decision",
+        "code",
+        "effect",
+        "destructive",
+      ]);
     // record() is the gate's and the episode's `/1`: exactly its five fields per entry.
     expect(base.schema).toBe("myco.policy.log/1");
     for (const e of eb)
