@@ -125,12 +125,17 @@ function hostPath(raw: unknown): string {
   return p;
 }
 
-/** A write over existing bytes is an irreversible `overwrite` (#905); a new file is not. */
-function writeFacts(paths: readonly string[]): ActionFacts {
+/**
+ * A write over existing bytes is an irreversible `overwrite` (#905); a new file is not. `effect`
+ * names the action's class for the log (#1334): the Linux actuator's save is `save`, every other
+ * file write is `write`.
+ */
+function writeFacts(paths: readonly string[], effect: "save" | "write"): ActionFacts {
   const writes = paths.map(hostPath);
   const destructive = writes.filter((p) => existsSync(p)).length;
   return {
     ...NO_FACTS,
+    effect,
     writes,
     destructive,
     irreversible: destructive > 0 ? "overwrite" : "none",
@@ -162,6 +167,7 @@ export function keyFacts(keys: unknown, scope: TrialScope, focus?: ActionSense):
   if (effect === "save")
     return {
       ...NO_FACTS,
+      effect: "save",
       writes: [scope.originalDocument],
       destructive: 1,
       irreversible: "overwrite",
@@ -171,6 +177,7 @@ export function keyFacts(keys: unknown, scope: TrialScope, focus?: ActionSense):
   if (chord === null) throw new UnrecognisedAction();
   return {
     ...NO_FACTS,
+    effect: "key",
     irreversible: classifyIrreversible({ kind: "key", chord }, focus ?? null),
   };
 }
@@ -195,7 +202,7 @@ function typedFacts(
 ): ActionFacts {
   if (typeof text !== "string" || CONTROL_CHAR.test(text)) throw new UnrecognisedAction();
   const irreversible: IrreversibleClassification = classifyIrreversible({ kind, text }, target());
-  return { ...NO_FACTS, credentialInput: credentialInput(), irreversible };
+  return { ...NO_FACTS, effect: "type", credentialInput: credentialInput(), irreversible };
 }
 
 /**
@@ -224,10 +231,11 @@ export function adapterFacts(
     sense(readRef === undefined ? undefined : () => readRef(ref), readers.app);
   switch (action.kind) {
     case "waitFor":
-      return NO_FACTS;
+      return { ...NO_FACTS, effect: "wait" };
     case "click":
       return {
         ...NO_FACTS,
+        effect: "click",
         irreversible: classifyIrreversible({ kind: "activate" }, at(action.ref)),
       };
     case "typeText":
@@ -527,7 +535,7 @@ export function launchFacts(
       v.length === args.length && v.every((x, k) => x === args[k]);
     if (!declared.some(same)) throw new UnrecognisedAction();
   }
-  return { ...NO_FACTS, launches: [entry.app] };
+  return { ...NO_FACTS, effect: "launch", launches: [entry.app] };
 }
 
 /**
@@ -621,7 +629,11 @@ export function desktopFacts(
       const describeAt = readers.describeAt;
       const { x, y } = action;
       const at = sense(describeAt === undefined ? undefined : () => describeAt(x, y), readers.app);
-      return { ...NO_FACTS, irreversible: classifyIrreversible({ kind: "activate" }, at) };
+      return {
+        ...NO_FACTS,
+        effect: "click",
+        irreversible: classifyIrreversible({ kind: "activate" }, at),
+      };
     }
     case "keyPress":
       return keyFacts(action.keys, scope, focus());
@@ -704,7 +716,7 @@ export function policedLinuxActuator<R extends GuardedActuatorReport>(
       // The cell and value are typed into a spreadsheet cell, never a credential field; the
       // only file effect is the save over `docPath`.
       const d = guard.decide("linux-actuator.act", () =>
-        save === false ? NO_FACTS : writeFacts([docPath]),
+        save === false ? { ...NO_FACTS, effect: "type" } : writeFacts([docPath], "save"),
       );
       if (!settle(d)) return { ok: false, error: refusalText(policedCode(d), d.policyId) };
       return inner.act(docPath, cell, value, save);
@@ -726,7 +738,7 @@ export function policedCrossAppActuator<T extends GuardedCrossAppActuator>(
   guard: PolicyGuard,
 ): GuardedCrossAppActuator {
   const step = (actuator: ActuatorId, path: string, forward: () => void): void => {
-    const d = guard.decide(actuator, () => writeFacts([path]));
+    const d = guard.decide(actuator, () => writeFacts([path], "write"));
     if (!settle(d)) throw new PolicyRefusal(policedCode(d), d.policyId);
     forward();
   };
@@ -886,7 +898,11 @@ export function planDesktopFacts(
   if (typeof action !== "object" || action === null) throw new UnrecognisedAction();
   switch (action.tool) {
     case "click":
-      return { ...NO_FACTS, irreversible: classifyIrreversible({ kind: "activate" }, UNREAD) };
+      return {
+        ...NO_FACTS,
+        effect: "click",
+        irreversible: classifyIrreversible({ kind: "activate" }, UNREAD),
+      };
     case "type_text":
       return typedFacts(action.arguments.text, focusIsCredential, () => UNREAD);
     case "press_key": {
@@ -899,6 +915,7 @@ export function planDesktopFacts(
       const sealed = win32PathKey(workingCopy) === win32PathKey(scope.originalDocument);
       return {
         ...NO_FACTS,
+        effect: "save",
         writes: [sealed ? scope.originalDocument : workingCopy],
         destructive: 1,
         irreversible: "overwrite",
@@ -971,7 +988,7 @@ export function guardedActionPolicy(inner: ActionPolicy, guard: PolicyGuard): Ac
       let copy: FrozenRouterDecision | null = null;
       const d = guard.decide("action-router.policy", () => {
         copy = frozenRouterDecision(base);
-        return writeFacts(copy.writes);
+        return writeFacts(copy.writes, "write");
       });
       const judged = copy as FrozenRouterDecision | null;
       if (!settle(d)) return { allow: false, code: policedCode(d) as PolicyAgentCode };

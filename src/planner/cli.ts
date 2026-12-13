@@ -85,7 +85,7 @@ import { isSafeId } from "../gate/api.ts";
 import { fileEvidenceReader, type TaskRegistry } from "../gate/gate.ts";
 import type { SpawnFn } from "../pilot/claude-cli.ts";
 import { loadPolicyConfig } from "../policy/config.ts";
-import type { PolicyRecord } from "../policy/guard.ts";
+import type { PolicyEffectRecord } from "../policy/guard.ts";
 import { type AgentScript, AgentScriptRefused, loadAgentScript, scriptedAgent } from "./agents.ts";
 import {
   C1_DONE_CHECK_KINDS,
@@ -924,9 +924,10 @@ interface TraceDocument {
         readonly spend: LiveSpend;
         /**
          * On the C1 desktop only (slice 5b-1): each step's policy decision log, in the order the
-         * steps opened. Closed values only (`PolicyGuard.record`).
+         * steps opened (`myco.policy.log/2`, #1334: each entry also names its action's class and
+         * the destructive operations it spent). Closed values only (`PolicyGuard.effectRecord`).
          */
-        readonly policy?: readonly PolicyRecord[];
+        readonly policy?: readonly PolicyEffectRecord[];
         /**
          * On the C1 desktop only (#1339): each step's guest log, in the same order. Closed
          * values only (`C1GuestLog`): per forwarded action its tool, chord class, delivery, the
@@ -947,7 +948,7 @@ interface TraceDocument {
         readonly route: typeof SUBSCRIPTION_ROUTE;
         readonly likeForLikeWithC1ApiArm: false;
         readonly subscription: SubscriptionRouteRecord | null;
-        readonly policy?: readonly PolicyRecord[];
+        readonly policy?: readonly PolicyEffectRecord[];
         readonly guest?: readonly C1GuestLog[];
       };
   readonly exit: { readonly code: number; readonly name: PlanRunExitName };
@@ -1088,7 +1089,7 @@ async function runInvocation(
   /** The subscription route's backend, once it opens (after approval); its record is traced. */
   let subBackend: ReturnType<typeof subscriptionBackend> | undefined;
   /** The C1 desktop's per-step policy logs, once it is built (slice 5b-1). */
-  let policyRecords: (() => readonly PolicyRecord[]) | undefined;
+  let policyRecords: (() => readonly PolicyEffectRecord[]) | undefined;
   /** The C1 desktop's per-step guest logs, once it is built (#1339). */
   let guestRecords: (() => readonly C1GuestLog[]) | undefined;
 

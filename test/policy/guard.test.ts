@@ -170,6 +170,8 @@ describe("policy guard: the host log and the agent surface", () => {
         "constructor",
         "decide",
         "decideAsync",
+        // #1334: a read-only snapshot like `record`, each entry with its class and spent count.
+        "effectRecord",
         "handoffPolicy",
         "log",
         // #600: a read-only snapshot of the host log for the run record and the episode.

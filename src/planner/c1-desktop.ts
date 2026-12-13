@@ -86,7 +86,7 @@ import type { GateTask, TaskRegistry } from "../gate/gate.ts";
 import { NO_APPROVALS, policedPlanDesktop } from "../policy/actuators.ts";
 import { chordEffect, type GuestChord, parseGuestChord } from "../policy/chord.ts";
 import type { TrialScope } from "../policy/engine.ts";
-import { type PolicyGuard, type PolicyRecord, startPolicy } from "../policy/guard.ts";
+import { type PolicyEffectRecord, type PolicyGuard, startPolicy } from "../policy/guard.ts";
 import { win32PathKey, win32SegmentProblem } from "../policy/win32-name.ts";
 import { isSafeRelative } from "./agents.ts";
 import { type DesktopEffect, type PlanDesktop, RealAgentRefused } from "./real-agent.ts";
@@ -597,19 +597,20 @@ function seedBytes(path: string): Uint8Array | undefined {
 /**
  * The live desktop factory for the C1 guest: per step, the watch list, a policy guard and the
  * guest connection, and the policed desktop over them. `records()` is each started guard's
- * decision log, in step order, for the run trace; `guestRecords()` is each step's guest log
- * (#1339), in the same order.
+ * decision log, in step order, for the run trace: `myco.policy.log/2`, each entry with its
+ * action's class and the destructive operations it spent (#1334). `guestRecords()` is each
+ * step's guest log (#1339), in the same order.
  */
 export function c1DesktopFactory(options: C1DesktopOptions): {
   desktop(step: AgentStep): PlanDesktop;
-  records(): readonly PolicyRecord[];
+  records(): readonly PolicyEffectRecord[];
   guestRecords(): readonly C1GuestLog[];
 } {
   const { tasks, evidenceRoot, runId, policyConfig, policySha256, guestVm, connect } = options;
   const guards: PolicyGuard[] = [];
   const logs: { readonly stepId: string; readonly actions: C1GuestActionRecord[] }[] = [];
   return {
-    records: () => guards.map((guard) => guard.record()),
+    records: () => guards.map((guard) => guard.effectRecord()),
     guestRecords: () =>
       logs.map((l) =>
         Object.freeze({
