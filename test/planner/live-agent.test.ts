@@ -1264,4 +1264,18 @@ describe("#1311 A: --live --model-route api-messages with --events", () => {
     expect(model.urls).toEqual([]);
     expect(r.desk.actions).toEqual([]);
   });
+
+  it("Q5: a client factory that throws something other than a missing key (the rethrow at the route's open): the command throws, no trace, no events file", async () => {
+    const ws = workspace();
+    const eventsFile = join(ws.out, "events-q5.jsonl");
+    const desk = fakeDesktop();
+    const broken = () => {
+      throw new Error("the client factory broke");
+    };
+    await expect(
+      run(ws, liveArgs(ws), { desktop: desk.desktop, client: broken }, ["--events", eventsFile]),
+    ).rejects.toThrow("the client factory broke");
+    expect(existsSync(eventsFile)).toBe(false);
+    expect(desk.actions).toEqual([]);
+  });
 });
