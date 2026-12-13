@@ -165,6 +165,8 @@ same value as `R2_FLEET_IMAGE_DIGEST`.
 | Platform | linux/arm64, unpinned apt; rebuild is not byte-reproducible |
 | Tarball | `myco-osworld-desktop-c9d4de84-linux-arm64.tar`, 737783808 bytes, SHA-256 `87662d882bbdac8ceacf79f6d9961cda6cefa046381bbf05550f0ae518a025dc`, kept on the R2 host |
 | Build commit | `7b2a861731c0f3f5c4fd68d3ec9eaa15015f7c68` (#1316's merge), attributed from timing, inputs established; build context tree `5028c113` |
+| Image store | containerd (`io.containerd.snapshotter.v1`); the R2 host must keep it |
+| Restore drill | Passed on the R2 host, 2026-12-13 (#1332 comment 7669961112): the loaded ID equals the image ID, linux/arm64 |
 
 The build's inputs are established: the build context's git tree is the same at 7b2a8617 and at
 #1316's last four branch commits (318cb075, the merge e08e5baf, 3262f19e and 9723edb2), and the
@@ -174,9 +176,14 @@ from timing, not proven: the coordinator's worktree moved to 7b2a8617 at 2026-12
 2026-12-12T05:38:25Z; the image records no commit. No comment on #1316 reports the build or the
 image tests (post-merge steps 1 and 2) for this image.
 
-The tarball has not been loaded back. The image ID is a manifest digest, so a load reproduces it
-only on a containerd image store. If issue 1330's fix changes the image, its ID changes, and this
-pin and steps 3 to 6 must be redone.
+The tarball has been loaded back once, in a restore drill the coordinator ran on the R2 host
+(#1332 comment 7669961112, 2026-12-13T09:42:34Z to 2026-12-13T09:43:08Z). `docker load` into a
+scratch colima profile on the containerd image store (`io.containerd.snapshotter.v1`) gave the
+loaded ID `sha256:c9d4de84517320cf9f13062349f2684075ec9cd7f839e5ba8c602346c8c20157`, equal to the
+pin, linux/arm64. The image ID is a manifest digest, so a load reproduces it only on a containerd
+image store; on the classic store the loaded ID would be the config digest. The R2 host must keep
+the containerd image store. If issue 1330's fix changes the image, its ID changes, and this pin and
+steps 3 to 6 must be redone.
 
 ## Frozen files this draft does not touch
 
