@@ -174,14 +174,36 @@ export async function pingAgent(
  */
 export const C1_CSV_INFILTER = "--infilter=CSV:44,34,76,1";
 
-/** The argv `launchCalc` starts: a `.csv` document (any case) gets `C1_CSV_INFILTER`. */
-export function calcLaunchArgv(document: string, unoSocket: string = C1_UNO_SOCKET): string[] {
+/** Where Calc keeps its user profile for one launch. Only the plan run names one. */
+export interface CalcLaunchOptions {
+  /**
+   * A guest folder (`C:\...`) Calc uses as its user profile, passed as
+   * `-env:UserInstallation=file:///C:/...`. Absent: the guest image's own profile, as the C1
+   * sweep (the API arm) has always launched it.
+   */
+  readonly userInstallation?: string;
+}
+
+/**
+ * The argv `launchCalc` starts: a `.csv` document (any case) gets `C1_CSV_INFILTER`; a named
+ * user profile goes in as `-env:UserInstallation`, before the filter.
+ */
+export function calcLaunchArgv(
+  document: string,
+  unoSocket: string = C1_UNO_SOCKET,
+  options: CalcLaunchOptions = {},
+): string[] {
   const csv = /\.csv$/i.test(document) ? [C1_CSV_INFILTER] : [];
+  const profile =
+    options.userInstallation === undefined
+      ? []
+      : [`-env:UserInstallation=file:///${options.userInstallation.split("\\").join("/")}`];
   return [
     "C:\\Program Files\\LibreOffice\\program\\soffice.exe",
     `--accept=socket,host=127.0.0.1,port=${unoSocket};urp;`,
     "--norestore",
     "--nologo",
+    ...profile,
     ...csv,
     document,
   ];
@@ -189,14 +211,16 @@ export function calcLaunchArgv(document: string, unoSocket: string = C1_UNO_SOCK
 
 /**
  * Step 7: launch Calc on a guest document with the UNO accept socket. A `.csv` document opens
- * with the CSV import filter (`calcLaunchArgv`); the sweep's `.xlsx` argv is unchanged.
+ * with the CSV import filter (`calcLaunchArgv`); the sweep's `.xlsx` argv is unchanged, and so
+ * is any argv that names no user profile.
  */
 export async function launchCalc(
   client: Pick<C1GuestAgent, "launch">,
   document: string,
   unoSocket: string = C1_UNO_SOCKET,
+  options: CalcLaunchOptions = {},
 ): Promise<void> {
-  await client.launch(calcLaunchArgv(document, unoSocket));
+  await client.launch(calcLaunchArgv(document, unoSocket, options));
 }
 
 interface CuaWindow {

@@ -81,3 +81,53 @@ describe("launchCalc opens a .csv without the Text Import dialog", () => {
     expect(plan).toEqual([...r1]);
   });
 });
+
+// #1224 run c1-live-001-r5: the plan run launches Calc on its own user profile (format warning
+// off). Only the plan run passes one; the C1 sweep (the API arm) and the R1 capture path don't.
+describe("a Calc user profile goes on the argv only when the caller names one", () => {
+  const PROFILE = "C:\\myco\\plan-profiles\\c1-live-001-r6";
+
+  it("with a profile: -env:UserInstallation as a file:/// URL, after --nologo and before the filter", async () => {
+    const seen: string[][] = [];
+    await launchCalc(
+      {
+        launch: async (argv: string[]) => {
+          seen.push(argv);
+          return 0;
+        },
+      },
+      CSV,
+      C1_UNO_SOCKET,
+      { userInstallation: PROFILE },
+    );
+    const expected = [
+      SOFFICE,
+      "--accept=socket,host=127.0.0.1,port=2002;urp;",
+      "--norestore",
+      "--nologo",
+      "-env:UserInstallation=file:///C:/myco/plan-profiles/c1-live-001-r6",
+      "--infilter=CSV:44,34,76,1",
+      CSV,
+    ];
+    expect(seen).toEqual([expected]);
+    expect(calcLaunchArgv(XLSX, C1_UNO_SOCKET, { userInstallation: PROFILE })).toEqual([
+      ...expected.slice(0, 5),
+      XLSX,
+    ]);
+  });
+
+  it("the sweep's argv (no profile) and the R1 capture argv carry no profile, unchanged", async () => {
+    for (const doc of [CSV, XLSX]) {
+      expect((await launched(doc)).some((a) => a.includes("UserInstallation"))).toBe(false);
+      expect(calcOpenArgv(doc).some((a) => a.includes("UserInstallation"))).toBe(false);
+    }
+    expect(calcOpenArgv(CSV)).toEqual([
+      SOFFICE,
+      "--accept=socket,host=127.0.0.1,port=2002;urp;",
+      "--norestore",
+      "--nologo",
+      "--infilter=CSV:44,34,76,1",
+      CSV,
+    ]);
+  });
+});

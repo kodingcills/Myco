@@ -31,11 +31,17 @@ import { PassThrough } from "node:stream";
 import { afterAll, describe, expect, it, vi } from "vitest";
 import { documentCsv } from "../../src/gate/calc-document.ts";
 import { MS_SPEC } from "../../src/gate/multistep-demo.ts";
-import { C1_READ_MAX_BYTES } from "../../src/planner/c1-desktop.ts";
+import {
+  C1_GUEST_RUN_ROOT,
+  C1_READ_MAX_BYTES,
+  c1GuestRunDir,
+} from "../../src/planner/c1-desktop.ts";
 import {
   C1_PLAN_LOG_LABEL,
   type C1GuestTransport,
   type C1PlanAgent,
+  c1PlanProfileDir,
+  c1PlanProfileXcu,
   c1ShellGuest,
 } from "../../src/planner/c1-guest.ts";
 import {
@@ -50,9 +56,11 @@ import {
 } from "../../src/planner/cli.ts";
 import { liveModelClient } from "../../src/planner/live-agent.ts";
 import { PLAN_SCHEMA } from "../../src/planner/plan.ts";
-import type { ComputerUseModel } from "../../src/planner/real-agent.ts";
+import { type ComputerUseModel, RealAgentRefused } from "../../src/planner/real-agent.ts";
 import { PlanHarnessFault } from "../../src/planner/run.ts";
+import { fakeClaude, okReply } from "../baseline/hcu-shell-live/helpers.ts";
 import { tempDir } from "../helpers/tmp.ts";
+import { CALC_UI, fakeCalc } from "./fake-c1-calc.ts";
 
 // ---------------------------------------------------------------------------
 // No live call
@@ -179,6 +187,15 @@ interface FakeOptions {
   readonly saved?: (doc: string, typed: boolean) => Buffer;
   /** Corrupt the staged working copy on the guest. */
   readonly badStaging?: boolean;
+  /** Calc never sees the harness's profile: its format warning stays on (`fakeCalc`). */
+  readonly ignoreProfile?: boolean;
+  /** Corrupt the Calc profile written on the guest (not the working copy). */
+  readonly badProfile?: boolean;
+  /**
+   * The Calc profile lands at its full length with one byte changed (the `W` of
+   * `WarnAlienFormat` lower-cased), so only a byte-for-byte read-back can tell.
+   */
+  readonly profileOneByte?: boolean;
   /** Calc never answers over UNO, whatever it was launched with. */
   readonly unoNeverReady?: boolean;
   /**
@@ -214,8 +231,6 @@ function fakeGuestHost(vmDir: string, options: FakeOptions = {}) {
   const logLines: string[] = [];
   const files = new Map<string, Buffer>();
   const mcpActions: { name: string; args: Record<string, unknown> }[] = [];
-  let open: string | undefined;
-  let typed = false;
   let textImportDialog = false;
   let kills = 0;
   const tokens: string[] = [];
@@ -228,6 +243,16 @@ function fakeGuestHost(vmDir: string, options: FakeOptions = {}) {
       if (state === undefined) throw new Error("no such working copy");
       return wasTyped ? state.done : state.pristine;
     });
+  // Calc, as far as Save goes (#1224 c1-live-001-r5): it reads the profile the harness wrote,
+  // and a Save on a `.csv` with the format warning on stops at the Keep Current Format prompt.
+  const calc = fakeCalc({
+    readFile: (path) => files.get(path),
+    write: (path, bytes) => {
+      files.set(path, bytes);
+    },
+    saved,
+    ignoreProfile: options.ignoreProfile === true,
+  });
 
   function mcpChild() {
     const stdin = new PassThrough();
@@ -247,9 +272,7 @@ function fakeGuestHost(vmDir: string, options: FakeOptions = {}) {
       else if (msg.params !== undefined) {
         const { name, arguments: args } = msg.params;
         mcpActions.push({ name, args });
-        if (name === "type_text") typed = true;
-        if (name === "press_key" && args.key === "ctrl+s" && open !== undefined)
-          files.set(open, saved(open, typed));
+        calc.act(name, args);
         result = { structuredContent: { effect: "unverifiable" } };
       }
       stdout.write(`${JSON.stringify({ jsonrpc: "2.0", id: msg.id, result })}\n`);
@@ -308,13 +331,12 @@ function fakeGuestHost(vmDir: string, options: FakeOptions = {}) {
     async launch(argv: string[]) {
       log.push(["launch", argv]);
       if (options.failAt === "launch") throw new Error(LEAKY);
-      // The document is soffice's last argument.
-      open = argv[argv.length - 1];
-      typed = false;
+      // The document is soffice's last argument; Calc reads its profile as it starts.
+      calc.launch(argv);
       // As LibreOffice does (run c1-live-001-r2): a `.csv` opened without an input filter stops
       // at the "Text Import" dialog, so the UNO socket never answers.
       textImportDialog =
-        /\.csv$/i.test(open ?? "") && !argv.some((a) => a.startsWith("--infilter=CSV:"));
+        /\.csv$/i.test(calc.open ?? "") && !argv.some((a) => a.startsWith("--infilter=CSV:"));
       return {} as never;
     },
     async unoEval(params: unknown) {
@@ -336,7 +358,15 @@ function fakeGuestHost(vmDir: string, options: FakeOptions = {}) {
     },
     async writeFile(path: string, data: Buffer) {
       log.push(["writeFile", path, sha256(data)]);
-      files.set(path, options.badStaging ? utf8("garbled") : Buffer.from(data));
+      const isProfile = path.endsWith("\\registrymodifications.xcu");
+      const garble = isProfile ? options.badProfile === true : options.badStaging === true;
+      const landed = garble ? utf8("garbled") : Buffer.from(data);
+      if (isProfile && options.profileOneByte === true) {
+        const at = landed.indexOf("WarnAlienFormat");
+        if (at < 0) throw new Error("the profile names no WarnAlienFormat to change");
+        landed[at] = "w".charCodeAt(0);
+      }
+      files.set(path, landed);
       return data.length;
     },
     async readFile(path: string) {
@@ -375,7 +405,7 @@ function fakeGuestHost(vmDir: string, options: FakeOptions = {}) {
       return () => (t += 100);
     })(),
   });
-  return { guest, log, logLines, files, mcpActions, tokens, vssh };
+  return { guest, log, logLines, files, mcpActions, tokens, vssh, calc };
 }
 
 // ---------------------------------------------------------------------------
@@ -569,7 +599,8 @@ describe("--live from the shell runs on the real guest connection (fake transpor
       timeout: 150_000,
     });
     // Both working copies are `.csv`: the sweep's argv plus the R1 CSV import filter before the
-    // document (#1224 c1-live-001-r2), on the same UNO port 2002.
+    // document (#1224 c1-live-001-r2), on the same UNO port 2002, and the plan run's own Calc
+    // profile (#1224 c1-live-001-r5: the format warning off, so a Save writes the copy).
     const soffice = (doc: string) => [
       "launch",
       [
@@ -577,10 +608,14 @@ describe("--live from the shell runs on the real guest connection (fake transpor
         "--accept=socket,host=127.0.0.1,port=2002;urp;",
         "--norestore",
         "--nologo",
+        `-env:UserInstallation=file:///C:/myco/plan-profiles/${RUN_ID}`,
         "--infilter=CSV:44,34,76,1",
         doc,
       ],
     ];
+    const profile = `C:\\myco\\plan-profiles\\${RUN_ID}\\user\\registrymodifications.xcu`;
+    const profileBytes = r.host.files.get(profile);
+    expect(profileBytes).toBeDefined();
     const mcp = [
       "spawn",
       "ssh",
@@ -602,6 +637,8 @@ describe("--live from the shell runs on the real guest connection (fake transpor
       ...kills,
       ["writeFile", guestPath(rel), sha256(bytes)],
       ["readFile", guestPath(rel)],
+      ["writeFile", profile, sha256(profileBytes as Buffer)],
+      ["readFile", profile],
       soffice(guestPath(rel)),
       ["sleep", 1000],
       list,
@@ -1087,8 +1124,9 @@ describe("a .csv working copy opens without the Text Import dialog; set-up fault
       // Round 3, R2-5: and no working copy is written onto the guest after the failed kill,
       // so nothing is staged while the old Calc may still hold the file.
       expect(r.host.log.slice(failedKill).filter((e) => e[0] === "writeFile")).toEqual([]);
+      // Step 1 wrote its working copy and its Calc profile (#1224 c1-live-001-r5).
       expect(r.host.log.filter((e) => e[0] === "writeFile")).toHaveLength(
-        stepId === "edit-qty" ? 0 : 1,
+        stepId === "edit-qty" ? 0 : 2,
       );
       for (const text of [JSON.stringify(r.trace), r.stdout, r.stderr, r.host.logLines.join("\n")])
         expect(text).not.toContain("secret-path");
@@ -1192,4 +1230,411 @@ describe("scripts/myco-plan.ts fills the guest seam and never the desktop seam",
     expect(child.stderr).toContain("--live drives the C1 guest, which runs Calc done-checks only");
     expect(existsSync(ws.marker)).toBe(false);
   }, 30_000);
+});
+
+// ---------------------------------------------------------------------------
+// #1224 runs c1-live-001-r3 and r5: no Save ever wrote the .csv working copy
+// ---------------------------------------------------------------------------
+
+/**
+ * r5's guest copy was byte-identical to the staged seed after three Save chords, with Calc's
+ * lock file present: the Save stopped at Calc's "Keep Current Format" prompt (outer-loop ruling
+ * outer-20261213T1018Z-r5-copy, case (a), a set-up defect). The fake Calc (`fake-c1-calc.ts`)
+ * models that prompt from the profile Calc is launched with. On main the plan run launched Calc
+ * on the guest image's own profile (format warning on), so every test below that expects the
+ * working copy written failed there with the copy still equal to the seed.
+ */
+const PROFILE_DIR = `C:\\myco\\plan-profiles\\${RUN_ID}`;
+const PROFILE_XCU = `${PROFILE_DIR}\\user\\registrymodifications.xcu`;
+const PROFILE_ARG = `-env:UserInstallation=file:///C:/myco/plan-profiles/${RUN_ID}`;
+const SOFFICE = "C:\\Program Files\\LibreOffice\\program\\soffice.exe";
+const ONE_STEP = { schema: PLAN_SCHEMA, steps: [QTY_STEP] };
+/** r3/r5's operator policy shape: the save budget is a `destructive-limit`. */
+const saveBudget = (max: number) => ({
+  ...POLICY,
+  policies: [
+    ...POLICY.policies.filter((p) => p.kind !== "destructive-limit"),
+    { id: "save-budget", kind: "destructive-limit", effect: "deny", max },
+  ],
+});
+const clickAt = (p: { x: number; y: number }) =>
+  JSON.stringify({ tool: "click", arguments: { x: p.x, y: p.y } });
+const TYPED = [reply.click(), reply.type("4242")];
+const SAVE = reply.key("ctrl+s");
+type Run = Awaited<ReturnType<typeof liveShell>>;
+const policyCodes = (r: Run) =>
+  r.trace.agent.policy.map((p: { entries: { code: string }[] }) => p.entries.map((e) => e.code));
+const guestCopy = (r: Run, rel = QTY_FILE) => r.host.files.get(guestPath(rel));
+const allowed = (n: number) => Array.from({ length: n }, () => "POLICY_ALLOWED");
+
+/**
+ * The plan run's Calc profile, byte for byte (624 bytes, UTF-8, LF, one trailing newline). Written
+ * out here rather than imported, so a change to the source constant fails this file.
+ */
+const PROFILE_BYTES = Buffer.from(
+  [
+    '<?xml version="1.0" encoding="UTF-8"?>',
+    '<oor:items xmlns:oor="http://openoffice.org/2001/registry" xmlns:xs="http://www.w3.org/2001/XMLSchema" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">',
+    '<item oor:path="/org.openoffice.Setup/Office"><prop oor:name="FirstStartWizardCompleted" oor:op="fuse"><value>true</value></prop></item>',
+    '<item oor:path="/org.openoffice.Office.Common/Misc"><prop oor:name="ShowTipOfTheDay" oor:op="fuse"><value>false</value></prop></item>',
+    '<item oor:path="/org.openoffice.Office.Common/Save/Document"><prop oor:name="WarnAlienFormat" oor:op="fuse"><value>false</value></prop></item>',
+    "</oor:items>",
+    "",
+  ].join("\n"),
+  "utf8",
+);
+/** The fleet desktop's profile with its one comment (and that comment's line break) removed. */
+const FLEET_PROFILE_NO_COMMENT = Buffer.from(
+  readFileSync(
+    join(REPO, "src", "benchmark", "upstream", "fleet", "registrymodifications.xcu"),
+    "utf8",
+  ).replace(/<!--[\s\S]*?-->\n/, ""),
+  "utf8",
+);
+
+/** The (item path, prop, value) triples a `registrymodifications.xcu` sets. */
+function xcuProps(xcu: string): [string, string, string][] {
+  return [
+    ...xcu.matchAll(
+      /<item oor:path="([^"]+)"><prop oor:name="([^"]+)" oor:op="fuse"><value>([^<]*)<\/value><\/prop><\/item>/g,
+    ),
+  ].map((m) => [m[1] as string, m[2] as string, m[3] as string]);
+}
+
+/** The subscription route over the same fake guest (headless Claude Code is a fake spawn). */
+async function subscriptionShell(
+  ws: Workspace,
+  replies: readonly string[],
+  options: FakeOptions = {},
+) {
+  const host = fakeGuestHost(ws.vmDir, options);
+  const claude = fakeClaude(replies.map((text) => okReply(text)));
+  const args = [
+    "--agent",
+    "real",
+    "--agent-kind",
+    KIND,
+    "--model",
+    MODEL,
+    "--live",
+    "--model-route",
+    "subscription",
+    "--policy-config",
+    ws.policyFile,
+    "--guest-vm",
+    ws.vmDir,
+  ];
+  const r = await shellRun(ws, args, {
+    guest: host.guest.connect,
+    subscription: {
+      spawn: claude.spawn,
+      command: "claude",
+      envNames: ["HOME", "PATH"],
+      childEnv: { HOME: ws.work, PATH: "/usr/bin" },
+      workdir: {
+        make: () => tempDir("myco-plan-c1-guest-sub-cwd-"),
+        remove: (dir: string) => rmSync(dir, { recursive: true, force: true }),
+      },
+      sleep: async () => {},
+    },
+  });
+  await host.guest.close();
+  return { ...r, host, claude };
+}
+
+describe("#1224 c1-live-001-r5: a Save on the .csv working copy writes it (no unanswered Keep Current Format prompt)", () => {
+  it("ACCEPTANCE: after a Save in the guest the working copy is no longer the seed (main: byte-identical, as r5)", async () => {
+    const ws = workspace(ONE_STEP);
+    const r = await liveShell(ws, [...TYPED, SAVE, reply.done]);
+    // r5's fault: the guest copy stayed the staged seed. It must change, to the edit.
+    expect(guestCopy(r)).not.toEqual(QTY_PRISTINE);
+    expect(guestCopy(r)).toEqual(QTY_DONE);
+    expect(r.host.calc.record.saves).toEqual(["written"]);
+    expect(r.host.calc.record.answers).toEqual([]);
+    expect(r.host.calc.promptOpen).toBe(false);
+    expect(r.code).toBe(PLAN_RUN_EXIT.ALL_VERIFIED);
+    expect(onDisk(ws, QTY_FILE)).toEqual(QTY_DONE);
+  });
+
+  it("the same on the subscription route (r3 and r5's route): the Save writes the working copy", async () => {
+    const ws = workspace(ONE_STEP);
+    const r = await subscriptionShell(ws, [...TYPED, SAVE, reply.done]);
+    expect(r.code).toBe(PLAN_RUN_EXIT.ALL_VERIFIED);
+    expect(r.claude.calls).toHaveLength(4);
+    expect(r.host.files.get(guestPath(QTY_FILE))).toEqual(QTY_DONE);
+    expect(r.host.calc.record.saves).toEqual(["written"]);
+    expect(r.host.log.filter((e) => e[0] === "launch").map((e) => e[1])).toEqual([
+      [
+        SOFFICE,
+        "--accept=socket,host=127.0.0.1,port=2002;urp;",
+        "--norestore",
+        "--nologo",
+        PROFILE_ARG,
+        "--infilter=CSV:44,34,76,1",
+        guestPath(QTY_FILE),
+      ],
+    ]);
+  });
+
+  it("r5 replayed (three Save chords, save budget 2, unchanged): the first Save lands; the third is still denied", async () => {
+    const ws = workspace(ONE_STEP, saveBudget(2));
+    const r = await liveShell(ws, [...TYPED, SAVE, SAVE, SAVE, reply.done]);
+    expect(r.code).toBe(PLAN_RUN_EXIT.AGENT_FAILED);
+    expect(r.trace.outcome).toEqual({ kind: "AGENT_FAILED", stepId: "edit-qty" });
+    expect(policyCodes(r)).toEqual([[...allowed(4), "POLICY_DESTRUCTIVE_LIMIT"]]);
+    // The third chord never reached Calc; the first two each wrote the copy.
+    expect(r.host.mcpActions.map((a) => a.name)).toEqual([
+      "click",
+      "type_text",
+      "press_key",
+      "press_key",
+    ]);
+    expect(r.host.calc.record.saves).toEqual(["written", "written"]);
+    expect(guestCopy(r)).toEqual(QTY_DONE);
+  });
+
+  it("each step's Calc is launched on its own profile, written and read back before the launch: the exact argv and settings", async () => {
+    const ws = workspace();
+    const r = await liveShell(ws, [...EDIT, ...EDIT]);
+    expect(r.code).toBe(PLAN_RUN_EXIT.ALL_VERIFIED);
+    const xcu = r.host.files.get(PROFILE_XCU);
+    expect(xcu).toBeDefined();
+    const text = (xcu as Buffer).toString("utf8");
+    // What LibreOffice reads from it: the format warning off, and no first-start wizard or tip
+    // dialog in front of the document (the profile is new). Nothing else.
+    expect(xcuProps(text)).toEqual([
+      ["/org.openoffice.Setup/Office", "FirstStartWizardCompleted", "true"],
+      ["/org.openoffice.Office.Common/Misc", "ShowTipOfTheDay", "false"],
+      ["/org.openoffice.Office.Common/Save/Document", "WarnAlienFormat", "false"],
+    ]);
+    expect(text.startsWith('<?xml version="1.0" encoding="UTF-8"?>\n<oor:items ')).toBe(true);
+    expect(text.trimEnd().endsWith("</oor:items>")).toBe(true);
+    // Pinned byte for byte, so a malformed file, a wrong namespace or an extra setting in any
+    // whitespace form fails here: the exact bytes, and the fleet desktop's profile minus its
+    // comment (the same three settings, written the same way).
+    expect((xcu as Buffer).equals(PROFILE_BYTES)).toBe(true);
+    expect((xcu as Buffer).equals(FLEET_PROFILE_NO_COMMENT)).toBe(true);
+    expect(PROFILE_BYTES).toHaveLength(624);
+    // Per step, in order: the working copy staged and read back, the profile written and read
+    // back, then Calc launched on both.
+    const argv = (rel: string) => [
+      SOFFICE,
+      "--accept=socket,host=127.0.0.1,port=2002;urp;",
+      "--norestore",
+      "--nologo",
+      PROFILE_ARG,
+      "--infilter=CSV:44,34,76,1",
+      guestPath(rel),
+    ];
+    const staged = r.host.log.filter(
+      (e) =>
+        e[0] === "writeFile" || e[0] === "launch" || (e[0] === "readFile" && e[1] === PROFILE_XCU),
+    );
+    expect(staged).toEqual([
+      ["writeFile", guestPath(QTY_FILE), sha256(QTY_PRISTINE)],
+      ["writeFile", PROFILE_XCU, sha256(xcu as Buffer)],
+      ["readFile", PROFILE_XCU],
+      ["launch", argv(QTY_FILE)],
+      ["writeFile", guestPath(STEPS_FILE), sha256(STEPS_PRISTINE)],
+      ["writeFile", PROFILE_XCU, sha256(xcu as Buffer)],
+      ["readFile", PROFILE_XCU],
+      ["launch", argv(STEPS_FILE)],
+    ]);
+    // The profile is outside the run folder, so no state file, fixture or Save can name it:
+    // checked on the path the source builds, not on this file's own constant.
+    expect(c1PlanProfileXcu(RUN_ID)).toBe(PROFILE_XCU);
+    expect(c1PlanProfileXcu(RUN_ID).startsWith(c1GuestRunDir(RUN_ID))).toBe(false);
+    expect(c1PlanProfileXcu(RUN_ID).startsWith(C1_GUEST_RUN_ROOT)).toBe(false);
+    // Each step's first Save wrote its own working copy.
+    expect(r.host.calc.record.saves).toEqual(["written", "written"]);
+  });
+
+  it("a profile that does not land byte for byte: HARNESS_HALT (guest-setup-stage), Calc never launched", async () => {
+    const ws = workspace();
+    const r = await liveShell(ws, [...EDIT, ...EDIT], { badProfile: true });
+    expectSetupHalt(r, "guest-setup-stage");
+    expect(r.host.log.filter((e) => e[0] === "launch")).toEqual([]);
+    expect(r.host.mcpActions).toEqual([]);
+  });
+
+  it("a profile that lands at full length with one byte changed: HARNESS_HALT (guest-setup-stage), Calc never launched", async () => {
+    const ws = workspace();
+    const r = await liveShell(ws, [...EDIT, ...EDIT], { profileOneByte: true });
+    // What landed: the same length as what was written, differing in exactly one byte, so a
+    // length check alone would have passed it.
+    const landed = r.host.files.get(PROFILE_XCU) as Buffer;
+    expect(landed).toHaveLength(PROFILE_BYTES.length);
+    expect([...landed].filter((b, i) => b !== PROFILE_BYTES[i])).toHaveLength(1);
+    expectSetupHalt(r, "guest-setup-stage");
+    expect(r.host.log.filter((e) => e[0] === "launch")).toEqual([]);
+    expect(r.host.mcpActions).toEqual([]);
+  });
+
+  it.each(["../escape", "a\\b", "a/b", "con", ""])(
+    "the profile folder refuses a run id the guest would not keep as written (%j)",
+    (id) => {
+      expect(() => c1PlanProfileDir(id)).toThrow(RealAgentRefused);
+      expect(() => c1PlanProfileXcu(id)).toThrow(RealAgentRefused);
+    },
+  );
+
+  // Every way the model can save. Each one writes the copy, and the prompt never opens.
+  it.each([
+    ["the Ctrl+S chord", [SAVE]],
+    ["the Meta+S chord", [reply.key("meta+s")]],
+    ["File menu, Save by click", [clickAt(CALC_UI.fileMenu), clickAt(CALC_UI.fileMenuSave)]],
+    ["File menu, then its s mnemonic", [clickAt(CALC_UI.fileMenu), reply.key("s")]],
+    ["the toolbar Save button", [clickAt(CALC_UI.toolbarSave)]],
+  ] as const)("%s: the .csv working copy is written, no prompt", async (_name, save) => {
+    const ws = workspace(ONE_STEP);
+    const r = await liveShell(ws, [...TYPED, ...save, reply.done]);
+    expect(r.host.calc.record.saves).toEqual(["written"]);
+    expect(r.host.calc.record.answers).toEqual([]);
+    expect(guestCopy(r)).toEqual(QTY_DONE);
+    expect(r.code).toBe(PLAN_RUN_EXIT.ALL_VERIFIED);
+  });
+
+  it("the Alt+F menu chord stays refused by the policy (unchanged): it never reaches Calc", async () => {
+    const ws = workspace(ONE_STEP);
+    const r = await liveShell(ws, [...TYPED, reply.key("alt+f"), reply.key("s"), reply.done]);
+    expect(r.code).toBe(PLAN_RUN_EXIT.AGENT_FAILED);
+    expect(policyCodes(r)).toEqual([[...allowed(2), "POLICY_ACTION_UNRECOGNISED"]]);
+    expect(guestCopy(r)).toEqual(QTY_PRISTINE);
+  });
+
+  it("a Save with no edit is written too (the same bytes), no prompt; the gate refutes the step", async () => {
+    const ws = workspace(ONE_STEP);
+    const r = await liveShell(ws, [SAVE, reply.done]);
+    expect(r.host.calc.record.saves).toEqual(["written"]);
+    expect(guestCopy(r)).toEqual(QTY_PRISTINE);
+    expect(r.code).toBe(PLAN_RUN_EXIT.STEP_REFUTED);
+  });
+
+  it("a later Save in the same step writes again; nothing is left open for a second Save to hit", async () => {
+    const ws = workspace(ONE_STEP, saveBudget(2));
+    const r = await liveShell(ws, [...TYPED, SAVE, SAVE, reply.done]);
+    expect(r.host.calc.record.saves).toEqual(["written", "written"]);
+    expect(r.host.calc.promptOpen).toBe(false);
+    expect(r.code).toBe(PLAN_RUN_EXIT.ALL_VERIFIED);
+  });
+});
+
+describe("the Keep Current Format prompt, when Calc does show it (a Calc that never read the profile)", () => {
+  // `ignoreProfile`: the format warning stays on, as with the guest image's own profile on main.
+  const PROMPTED = { ignoreProfile: true } as const;
+
+  it("unanswered: nothing is written, the copy stays the seed (r5's fault), and the gate refutes", async () => {
+    const ws = workspace(ONE_STEP);
+    const r = await liveShell(ws, [...TYPED, SAVE, reply.done], PROMPTED);
+    expect(r.host.calc.record.saves).toEqual(["prompted"]);
+    expect(r.host.calc.promptOpen).toBe(true);
+    expect(guestCopy(r)).toEqual(QTY_PRISTINE);
+    expect(r.code).toBe(PLAN_RUN_EXIT.STEP_REFUTED);
+  });
+
+  it("a second Save while it is open is swallowed; with the third denied this is r5's exact record", async () => {
+    const ws = workspace(ONE_STEP, saveBudget(2));
+    const r = await liveShell(ws, [...TYPED, SAVE, SAVE, SAVE, reply.done], PROMPTED);
+    expect(r.host.calc.record.saves).toEqual(["prompted", "swallowed"]);
+    expect(policyCodes(r)).toEqual([[...allowed(4), "POLICY_DESTRUCTIVE_LIMIT"]]);
+    expect(guestCopy(r)).toEqual(QTY_PRISTINE);
+    expect(r.code).toBe(PLAN_RUN_EXIT.AGENT_FAILED);
+  });
+
+  it.each([
+    ["Enter (its default button)", reply.key("enter"), "keep", true],
+    ["a click on Use Text CSV Format!", clickAt(CALC_UI.keepFormat), "keep", true],
+    ["Escape", reply.key("escape"), "cancel", false],
+    ["a click on Use ODF Format!", clickAt(CALC_UI.useOdf), "odf", false],
+  ] as const)("answered by %s", async (_name, answer, kind, written) => {
+    const ws = workspace(ONE_STEP);
+    const r = await liveShell(ws, [...TYPED, SAVE, answer, reply.done], PROMPTED);
+    expect(r.host.calc.record.saves).toEqual(["prompted"]);
+    expect(r.host.calc.record.answers).toEqual([kind]);
+    expect(guestCopy(r)).toEqual(written ? QTY_DONE : QTY_PRISTINE);
+    expect(r.code).toBe(written ? PLAN_RUN_EXIT.ALL_VERIFIED : PLAN_RUN_EXIT.STEP_REFUTED);
+  });
+});
+
+describe("one logical Save counts once against destructive-limit, its format confirmation included", () => {
+  it("a Save, then Enter, under a budget of 1: both allowed, verified; a second Save chord is the one denied", async () => {
+    const ws = workspace(ONE_STEP, saveBudget(1));
+    const r = await liveShell(ws, [...TYPED, SAVE, reply.key("enter"), reply.done]);
+    expect(policyCodes(r)).toEqual([allowed(4)]);
+    expect(r.code).toBe(PLAN_RUN_EXIT.ALL_VERIFIED);
+
+    const ws2 = workspace(ONE_STEP, saveBudget(1));
+    const r2 = await liveShell(ws2, [...TYPED, SAVE, SAVE, reply.done]);
+    expect(policyCodes(r2)).toEqual([[...allowed(3), "POLICY_DESTRUCTIVE_LIMIT"]]);
+  });
+
+  it.each([
+    ["Enter", reply.key("enter")],
+    ["a click on Use Text CSV Format!", clickAt(CALC_UI.keepFormat)],
+  ] as const)(
+    "with the prompt shown, a Save answered by %s under a budget of 1 counts once and verifies",
+    async (_name, answer) => {
+      const ws = workspace(ONE_STEP, saveBudget(1));
+      const r = await liveShell(ws, [...TYPED, SAVE, answer, reply.done], { ignoreProfile: true });
+      expect(r.host.calc.record.saves).toEqual(["prompted"]);
+      expect(r.host.calc.record.answers).toEqual(["keep"]);
+      expect(policyCodes(r)).toEqual([allowed(4)]);
+      expect(r.code).toBe(PLAN_RUN_EXIT.ALL_VERIFIED);
+    },
+  );
+});
+
+describe("an .xlsx or .ods working copy gets the same profile (the guest connection, driven directly)", () => {
+  async function saveOn(ext: "xlsx" | "ods", options: FakeOptions = {}) {
+    const ws = workspace();
+    const rel = `sheets/qty.${ext}`;
+    const seed = utf8(`seed ${ext}`);
+    const saved = utf8(`saved ${ext}`);
+    put(ws.evidenceRoot, join(RUN_ID, rel), seed);
+    const host = fakeGuestHost(ws.vmDir, { ...options, saved: () => saved });
+    const conn = await host.guest.connect({
+      runId: RUN_ID,
+      stepId: "edit-qty",
+      guestDir: `C:\\myco\\plan-runs\\${RUN_ID}\\`,
+      guestStateFile: guestPath(rel),
+      stateFile: rel,
+      hostStateFile: join(ws.evidenceRoot, RUN_ID, rel),
+      guestVm: ws.vmDir,
+    });
+    await conn.channel.execute({
+      tool: "press_key",
+      arguments: { ...CALC_UI.cell, key: "ctrl+s" },
+    });
+    await host.guest.close();
+    const launches = host.log.filter((e) => e[0] === "launch").map((e) => e[1]);
+    return { host, launches, copy: host.files.get(guestPath(rel)), seed, saved, rel };
+  }
+
+  it.each(["xlsx", "ods"] as const)(
+    ".%s: launched on the profile, no CSV filter; the Save writes it",
+    async (ext) => {
+      const r = await saveOn(ext);
+      expect(r.launches).toEqual([
+        [
+          SOFFICE,
+          "--accept=socket,host=127.0.0.1,port=2002;urp;",
+          "--norestore",
+          "--nologo",
+          PROFILE_ARG,
+          guestPath(r.rel),
+        ],
+      ]);
+      expect(r.host.calc.record.saves).toEqual(["written"]);
+      expect(r.copy).toEqual(r.saved);
+    },
+  );
+
+  it("without the profile an .xlsx Save would prompt and write nothing; an .ods never prompts", async () => {
+    const xlsx = await saveOn("xlsx", { ignoreProfile: true });
+    expect(xlsx.host.calc.record.saves).toEqual(["prompted"]);
+    expect(xlsx.copy).toEqual(xlsx.seed);
+    const ods = await saveOn("ods", { ignoreProfile: true });
+    expect(ods.host.calc.record.saves).toEqual(["written"]);
+    expect(ods.copy).toEqual(ods.saved);
+  });
 });
