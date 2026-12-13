@@ -32,11 +32,23 @@
  * - **The watch list** is the APPROVED step's state file (`c1WatchList`, from the registry the
  *   operator approved), never anything a model reply says. After each forwarded action that does
  *   not end the trial, the desktop reads exactly those files back from the guest, each capped at
- *   `C1_READ_MAX_BYTES`. A read that fails, answers anything but bytes, or is over the cap throws,
- *   so the step ends `AGENT_FAILED` and nothing of that action lands. The bytes are reported as
- *   the action's writes, and the adapter lands them through `landWrites` under the approved
- *   registry's write guard (`real-agent.ts`). The desktop never writes the evidence, never seals
- *   and never decides; the gate decides.
+ *   `C1_READ_MAX_BYTES`. A read that fails or answers anything but bytes is a harness fault
+ *   (`guest-readback`, below); a read over the cap is the agent's (its own actions made the file
+ *   that large), so the step ends `AGENT_FAILED`. Either way nothing of that action lands. The
+ *   bytes are reported as the action's writes, and the adapter lands them through `landWrites`
+ *   under the approved registry's write guard (`real-agent.ts`). The desktop never writes the
+ *   evidence, never seals and never decides; the gate decides.
+ * - **Harness faults are never agent outcomes** (CLAUDE.md section 6; #1224, run
+ *   `c1-live-001-r2`). The rule: a failure of the machinery under the agent (setting up the
+ *   step's desktop, opening the guest, observing it, delivering an action, reading a watched
+ *   file back) throws a `PlanHarnessFault` with a closed code (`C1_HARNESS_FAULT_CODES`), and the
+ *   run halts `HARNESS_HALT` (exit 11, no outcome). What the agent decided stays the agent's: a
+ *   model reply with no decision, the turn budget, a policy refusal of the model's action, an
+ *   outcome that ends the trial, a read-back over the cap, and a write the landing guard refuses
+ *   end the step `AGENT_FAILED`. The guest connection is opened when the step's desktop is made
+ *   and awaited by its first screenshot, so a set-up fault surfaces there with the stage it
+ *   failed at (`guest-setup-<stage>`, `C1_GUEST_SETUP_STAGES`), before any model call. No error
+ *   text, path or token is kept: the code is all the trace records.
  *
  * Known limits: nothing on the guest reads the control under a point or with focus, so every
  * click is `uncertain` (an `irreversible-action` rule holds it) and every typed text may be a
@@ -61,7 +73,7 @@ import { type PolicyGuard, type PolicyRecord, startPolicy } from "../policy/guar
 import { win32PathKey, win32SegmentProblem } from "../policy/win32-name.ts";
 import { isSafeRelative } from "./agents.ts";
 import { type DesktopEffect, type PlanDesktop, RealAgentRefused } from "./real-agent.ts";
-import type { AgentStep } from "./run.ts";
+import { type AgentStep, PlanHarnessFault } from "./run.ts";
 
 /** The done-check kinds a live step on the C1 guest may have: the Calc checks. */
 export const C1_DONE_CHECK_KINDS = ["calc-record-edit", "calc-multi-step"] as const;
@@ -219,6 +231,90 @@ const CUA_OUTCOMES: readonly string[] = [
   "save-failed",
 ];
 
+/**
+ * The stages of opening a step's guest connection, in order (`c1ShellGuest`'s `connect`): the
+ * one VM folder of the run; the once-per-run set-up (`C1_PREFLIGHT_STAGES`: the Cua driver,
+ * myco-agent started, the token read, the tunnel, the ping); then per step the host working
+ * copy, the previous Calc ended, the working copy staged and read back, Calc launched, its
+ * window found, UNO readiness, the Cua MCP channel, and the C1 channel opened over it
+ * (`channel`, in `c1-guest.ts`).
+ * `unclassified` is a connector that failed without naming a stage (any connector but
+ * `c1ShellGuest`).
+ */
+export const C1_GUEST_SETUP_STAGES = [
+  "vm",
+  "driver",
+  "agent-start",
+  "token",
+  "tunnel",
+  "ping",
+  "working-copy",
+  "cleanup",
+  "stage",
+  "launch",
+  "window",
+  "uno",
+  "mcp",
+  "channel",
+  "unclassified",
+] as const;
+export type C1GuestSetupStage = (typeof C1_GUEST_SETUP_STAGES)[number];
+
+/**
+ * Every harness fault the C1 desktop and guest connection halt a run with (closed):
+ *  - `desktop-setup-*`: making the step's desktop, before the guest is opened: the step's
+ *    done-check in the approved registry (`task`), the run directory (`run-dir`), the policy
+ *    scope's stand-in (`scope`), the step's policy guard or a config changed after it was
+ *    checked (`policy`), the guest paths (`target`);
+ *  - `guest-setup-<stage>`: opening the guest connection (`C1_GUEST_SETUP_STAGES`), and its
+ *    first screenshot (`guest-setup-screenshot`);
+ *  - `guest-screenshot`, `guest-execute`, `guest-readback`: a later screenshot, a forwarded
+ *    action the channel failed to deliver or answered with no known outcome, and a watched file
+ *    the guest failed to read back or answered with no bytes.
+ */
+export const C1_HARNESS_FAULT_CODES = [
+  "desktop-setup-task",
+  "desktop-setup-run-dir",
+  "desktop-setup-scope",
+  "desktop-setup-policy",
+  "desktop-setup-target",
+  ...C1_GUEST_SETUP_STAGES.map((stage) => `guest-setup-${stage}` as const),
+  "guest-setup-screenshot",
+  "guest-screenshot",
+  "guest-execute",
+  "guest-readback",
+] as const;
+export type C1HarnessFaultCode = (typeof C1_HARNESS_FAULT_CODES)[number];
+
+/** A C1 harness fault with one of the closed codes. */
+export function c1HarnessFault(code: C1HarnessFaultCode): PlanHarnessFault {
+  return new PlanHarnessFault(code);
+}
+
+/** The fault for a guest connection that failed at `stage`. */
+export function c1GuestSetupFault(stage: C1GuestSetupStage): PlanHarnessFault {
+  return c1HarnessFault(`guest-setup-${stage}`);
+}
+
+/** `error` if it is a C1 harness fault with a closed code, else the fault for `fallback`. */
+function asC1HarnessFault(error: unknown, fallback: C1HarnessFaultCode): PlanHarnessFault {
+  if (
+    error instanceof PlanHarnessFault &&
+    (C1_HARNESS_FAULT_CODES as readonly string[]).includes(error.code)
+  )
+    return error;
+  return c1HarnessFault(fallback);
+}
+
+/** `run()`, with any throw turned into the harness fault `code` (its error text dropped). */
+function atStage<T>(code: C1HarnessFaultCode, run: () => T): T {
+  try {
+    return run();
+  } catch {
+    throw c1HarnessFault(code);
+  }
+}
+
 async function readCapped(
   files: C1GuestFiles,
   path: string,
@@ -228,12 +324,11 @@ async function readCapped(
   try {
     bytes = await files.readFile(path);
   } catch {
-    throw new RealAgentRefused(
-      "a watched file could not be read back from the guest; the step ended",
-    );
+    // The guest's read failed: the harness's observation, not the agent's doing.
+    throw c1HarnessFault("guest-readback");
   }
-  if (!(bytes instanceof Uint8Array))
-    throw new RealAgentRefused("the guest answered a watched file with no bytes; the step ended");
+  if (!(bytes instanceof Uint8Array)) throw c1HarnessFault("guest-readback");
+  // The agent's own actions made the file this large: the agent's outcome.
   if (bytes.byteLength > maxBytes)
     throw new RealAgentRefused(
       "a watched file read back from the guest is over the size cap; the step ended",
@@ -241,33 +336,56 @@ async function readCapped(
   return new Uint8Array(bytes);
 }
 
+/** A watched file: its path relative to the run, and the same file on the guest. */
+interface WatchedFile {
+  readonly to: string;
+  readonly guestPath: string;
+}
+
 /**
  * The unpoliced desktop over one step's connection. Private: `c1DesktopFactory` hands it out
- * only inside `policedPlanDesktop`.
+ * only inside `policedPlanDesktop`. A connection that failed, a screenshot or a delivery the
+ * channel failed, and a read-back the guest failed throw `PlanHarnessFault`s.
  */
 function c1Desktop(
   connection: Promise<C1GuestConnection>,
-  runId: string,
-  watch: readonly string[],
+  watch: readonly WatchedFile[],
 ): PlanDesktop {
+  let screenshots = 0;
+  const opened = async (): Promise<C1GuestConnection> => {
+    try {
+      return await connection;
+    } catch (error) {
+      throw asC1HarnessFault(error, "guest-setup-unclassified");
+    }
+  };
   return {
     async screenshot() {
-      return (await connection).channel.screenshot();
+      const { channel } = await opened();
+      const first = screenshots === 0;
+      screenshots += 1;
+      try {
+        return await channel.screenshot();
+      } catch {
+        throw c1HarnessFault(first ? "guest-setup-screenshot" : "guest-screenshot");
+      }
     },
     async execute(action: Action): Promise<DesktopEffect> {
-      const { channel, files } = await connection;
-      const delivered = await channel.execute(action);
+      const { channel, files } = await opened();
+      let delivered: Awaited<ReturnType<C1Channel["execute"]>>;
+      try {
+        delivered = await channel.execute(action);
+      } catch {
+        throw c1HarnessFault("guest-execute");
+      }
       const outcome: unknown = delivered?.outcome;
       if (typeof outcome !== "string" || !CUA_OUTCOMES.includes(outcome))
-        throw new RealAgentRefused("the guest channel answered with no known outcome");
+        throw c1HarnessFault("guest-execute");
       // The step ends on this outcome before anything lands, so nothing is read back.
       if (outcomeEndsTrial(outcome)) return { outcome: outcome as CuaOutcome, writes: [] };
       const writes = [];
-      for (const to of watch)
-        writes.push({
-          to,
-          bytes: await readCapped(files, c1GuestPath(runId, to), C1_READ_MAX_BYTES),
-        });
+      for (const { to, guestPath } of watch)
+        writes.push({ to, bytes: await readCapped(files, guestPath, C1_READ_MAX_BYTES) });
       return { outcome: outcome as CuaOutcome, writes };
     },
   };
@@ -331,40 +449,54 @@ export function c1DesktopFactory(options: C1DesktopOptions): {
   const guards: PolicyGuard[] = [];
   return {
     records: () => guards.map((guard) => guard.record()),
+    // Every throw here is a harness fault (`desktop-setup-*`): the agent has not acted yet.
     desktop(step) {
-      const task = tasks.get(step.id);
-      if (task === undefined) throw new RealAgentRefused("the step has no registered done-check");
-      const watch = c1WatchList(task);
-      const runDir = realRunDir(evidenceRoot, runId);
-      const started = startPolicy({
-        configPath: policyConfig,
-        scope: planStepScope(runDir, task),
-        trial: { runId, taskId: step.id },
-        // The live model is given no tool; it acts only through this desktop.
-        grantedTools: [],
-        agentRoots: [evidenceRoot],
+      const { task, watch } = atStage("desktop-setup-task", () => {
+        const registered = tasks.get(step.id);
+        if (registered === undefined)
+          throw new RealAgentRefused("the step has no registered done-check");
+        return { task: registered, watch: c1WatchList(registered) };
       });
-      if (!started.ok)
-        throw new RealAgentRefused(
-          `the step's policy guard did not start (${started.code}); nothing ran`,
-        );
-      if (started.guard.configSha256 !== policySha256)
-        throw new RealAgentRefused("the policy config changed after it was checked; nothing ran");
-      guards.push(started.guard);
+      const runDir = atStage("desktop-setup-run-dir", () => realRunDir(evidenceRoot, runId));
+      const scope = atStage("desktop-setup-scope", () => planStepScope(runDir, task));
+      const guard = atStage("desktop-setup-policy", () => {
+        const started = startPolicy({
+          configPath: policyConfig,
+          scope,
+          trial: { runId, taskId: step.id },
+          // The live model is given no tool; it acts only through this desktop.
+          grantedTools: [],
+          agentRoots: [evidenceRoot],
+        });
+        if (!started.ok)
+          throw new RealAgentRefused(
+            `the step's policy guard did not start (${started.code}); nothing ran`,
+          );
+        if (started.guard.configSha256 !== policySha256)
+          throw new RealAgentRefused("the policy config changed after it was checked; nothing ran");
+        return started.guard;
+      });
+      guards.push(guard);
       const workingCopy = join(runDir, ...task.stateFile.split("/"));
-      const target: C1StepTarget = Object.freeze({
-        runId,
-        stepId: step.id,
-        guestDir: c1GuestRunDir(runId),
-        guestStateFile: c1GuestPath(runId, task.stateFile),
-        stateFile: task.stateFile,
-        hostStateFile: workingCopy,
-        guestVm,
-      });
+      const { target, watched } = atStage("desktop-setup-target", () => ({
+        target: Object.freeze({
+          runId,
+          stepId: step.id,
+          guestDir: c1GuestRunDir(runId),
+          guestStateFile: c1GuestPath(runId, task.stateFile),
+          stateFile: task.stateFile,
+          hostStateFile: workingCopy,
+          guestVm,
+        }) satisfies C1StepTarget,
+        watched: watch.map((to) => Object.freeze({ to, guestPath: c1GuestPath(runId, to) })),
+      }));
       const connection = Promise.resolve().then(() => connect(target));
-      // Awaited by the first screenshot; this only keeps a refusal from going unhandled.
+      // Awaited by the first screenshot, which turns a failure into its harness fault; this
+      // only keeps a refusal from going unhandled.
       connection.catch(() => {});
-      return policedPlanDesktop(c1Desktop(connection, runId, watch), started.guard, {
+      // `policedPlanDesktop` throws only for a working copy that is not an absolute, resolved
+      // path; this one is joined under the run directory's real path, so it cannot.
+      return policedPlanDesktop(c1Desktop(connection, watched), guard, {
         trigger: NO_APPROVALS,
         workingCopy,
         // Nothing on the guest reads what has focus, so a credential field cannot be ruled out:

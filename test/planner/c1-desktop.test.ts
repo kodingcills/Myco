@@ -45,11 +45,14 @@ import {
   c1DesktopFactory,
   c1GuestPath,
   c1GuestRunDir,
+  c1GuestSetupFault,
   c1PlanRefusal,
   c1WatchList,
   planStepScope,
 } from "../../src/planner/c1-desktop.ts";
 import {
+  HARNESS_FAULT_STAGE,
+  HARNESS_FAULT_TEXT,
   LIVE_DESKTOP_UNAVAILABLE,
   PLAN_RUN_EXIT,
   type PlanRunHooks,
@@ -59,6 +62,7 @@ import {
 import { liveModelClient } from "../../src/planner/live-agent.ts";
 import { PLAN_SCHEMA, plannerFamilies } from "../../src/planner/plan.ts";
 import { type ComputerUseModel, RealAgentRefused } from "../../src/planner/real-agent.ts";
+import { PlanHarnessFault } from "../../src/planner/run.ts";
 import { tempDir } from "../helpers/tmp.ts";
 
 vi.mock("../../src/baseline/secret-file.ts", async (importOriginal) => {
@@ -850,9 +854,17 @@ describe("a name the Windows guest would rewrite, or read as a device, is refuse
         guestVm: ws.vmDir,
         connect: guest.connect,
       });
-      expect(() => factory.desktop({ id: QTY_STEP.id, instruction: QTY_STEP.instruction })).toThrow(
-        /keeps as written/,
-      );
+      // #1224 c1-live-001-r2: building the desktop is harness set-up, so the refusal is the
+      // harness fault `desktop-setup-target` (was: a RealAgentRefused "keeps as written", which
+      // `runPlan` turned into AGENT_FAILED). The connector is still never called.
+      let thrown: unknown;
+      try {
+        factory.desktop({ id: QTY_STEP.id, instruction: QTY_STEP.instruction });
+      } catch (error) {
+        thrown = error;
+      }
+      expect(thrown).toBeInstanceOf(PlanHarnessFault);
+      expect((thrown as PlanHarnessFault).code).toBe("desktop-setup-target");
       expect(guest.targets).toEqual([]);
     },
   );
@@ -922,6 +934,83 @@ describe("a step whose state file is another step's sealed fixture is refused be
 // ---------------------------------------------------------------------------
 // N2: the desktop's own Calc check and the stand-in check fail closed
 // ---------------------------------------------------------------------------
+
+describe("making a step's desktop is harness set-up: each failure is its desktop-setup code", () => {
+  const factoryFor = (ws: Workspace, tasks: ReturnType<typeof buildRegistry>, root?: string) => {
+    const guest = fakeGuest();
+    const factory = c1DesktopFactory({
+      tasks,
+      evidenceRoot: root ?? ws.evidenceRoot,
+      runId: RUN_ID,
+      policyConfig: ws.policyFile,
+      policySha256: sha256(readFileSync(ws.policyFile)),
+      guestVm: ws.vmDir,
+      connect: guest.connect,
+    });
+    return { guest, factory };
+  };
+  const thrownBy = (run: () => unknown): unknown => {
+    try {
+      run();
+    } catch (error) {
+      return error;
+    }
+    return undefined;
+  };
+  const msRegistry = () =>
+    buildRegistry(
+      [{ id: STEPS_STEP.id, family: "calc-multi-step", stateFile: STEPS_FILE, spec: MS_SPEC }],
+      plannerFamilies(),
+    );
+
+  it.each([
+    ["a step with no registered done-check", "nope", msRegistry],
+    [
+      "a step whose done-check is not a Calc check",
+      "log-done",
+      () =>
+        buildRegistry(
+          [
+            {
+              id: "log-done",
+              family: "todo-items",
+              stateFile: "store.json",
+              spec: { items: ["x"] },
+            },
+          ],
+          plannerFamilies(),
+        ),
+    ],
+  ])("%s: desktop-setup-task, the connector never called", (_name, id, registry) => {
+    const ws = workspace();
+    const { guest, factory } = factoryFor(ws, registry());
+    const error = thrownBy(() => factory.desktop({ id, instruction: "x" }));
+    expect(error).toBeInstanceOf(PlanHarnessFault);
+    expect((error as PlanHarnessFault).code).toBe("desktop-setup-task");
+    expect(guest.targets).toEqual([]);
+  });
+
+  it("a run directory that cannot be made (a file in its place): desktop-setup-run-dir", () => {
+    const ws = workspace();
+    const root = tempDir("myco-plan-c1-rundir-");
+    writeFileSync(join(root, RUN_ID), "not a directory");
+    const { guest, factory } = factoryFor(ws, msRegistry(), root);
+    const error = thrownBy(() => factory.desktop({ id: STEPS_STEP.id, instruction: "x" }));
+    expect(error).toBeInstanceOf(PlanHarnessFault);
+    expect((error as PlanHarnessFault).code).toBe("desktop-setup-run-dir");
+    expect(guest.targets).toEqual([]);
+  });
+
+  it("a stand-in original that cannot be made (a directory in its place): desktop-setup-scope", () => {
+    const ws = workspace();
+    mkdirSync(join(ws.evidenceRoot, RUN_ID, C1_NO_ORIGINAL), { recursive: true });
+    const { guest, factory } = factoryFor(ws, msRegistry());
+    const error = thrownBy(() => factory.desktop({ id: STEPS_STEP.id, instruction: "x" }));
+    expect(error).toBeInstanceOf(PlanHarnessFault);
+    expect((error as PlanHarnessFault).code).toBe("desktop-setup-scope");
+    expect(guest.targets).toEqual([]);
+  });
+});
 
 describe("the desktop's own checks fail closed (N2)", () => {
   const msTask = () =>
@@ -1120,19 +1209,49 @@ describe("the 30-turn budget and the spend cap hold on the C1 path", () => {
 // Guest reads fail closed
 // ---------------------------------------------------------------------------
 
+/** The refusal a run halted by a C1 harness fault carries: a closed code and fixed text. */
+const harnessRefusal = (code: string, stepId = "edit-qty") => ({
+  stage: HARNESS_FAULT_STAGE,
+  code,
+  stepId,
+  detail: HARNESS_FAULT_TEXT,
+});
+
 describe("a guest read that fails, is oversized or is not bytes fails closed", () => {
+  // #1224 c1-live-001-r2: a read-back the guest failed is a harness fault, never an agent
+  // outcome (CLAUDE.md section 6). These three cases asserted AGENT_FAILED (exit 8) before.
   it.each([
-    ["a read that throws", async () => Promise.reject(new Error("read_file failed"))],
-    ["a read one byte over the cap", async () => new Uint8Array(C1_READ_MAX_BYTES + 1)],
+    ["a read that throws", async () => Promise.reject(new Error("read_file failed C:\\secret"))],
     ["a read that is not bytes", async () => "not bytes"],
     ["a read that answers nothing", async () => undefined],
-  ])("%s: AGENT_FAILED at the first action, nothing lands, no gate call", async (_name, read) => {
+  ])(
+    "%s: HARNESS_HALT (guest-readback) at the first action, nothing lands, no gate call",
+    async (_name, read) => {
+      const ws = workspace();
+      const guest = fakeGuest({ read });
+      const model = canned([...EDIT, ...EDIT]);
+      const r = await live(ws, model, guest);
+      expect(r.code).toBe(PLAN_RUN_EXIT.HARNESS_HALT);
+      expect(r.trace.exit).toEqual({ code: 11, name: "HARNESS_HALT" });
+      expect(r.trace.outcome).toBeNull();
+      expect(r.trace.refusal).toEqual(harnessRefusal("guest-readback"));
+      expect(JSON.stringify(r.trace)).not.toContain("secret");
+      expect(guest.actions).toHaveLength(1);
+      expect(model.messages).toBe(1);
+      expect(r.seen.gate).toEqual([]);
+      expect(onDisk(ws, QTY_FILE)).toEqual(QTY_PRISTINE);
+    },
+  );
+
+  // The agent's own actions made the file that large: still the agent's outcome.
+  it("a read one byte over the cap: AGENT_FAILED at the first action, nothing lands, no gate call", async () => {
     const ws = workspace();
-    const guest = fakeGuest({ read });
+    const guest = fakeGuest({ read: async () => new Uint8Array(C1_READ_MAX_BYTES + 1) });
     const model = canned([...EDIT, ...EDIT]);
     const r = await live(ws, model, guest);
     expect(r.code).toBe(PLAN_RUN_EXIT.AGENT_FAILED);
     expect(r.trace.outcome).toEqual({ kind: "AGENT_FAILED", stepId: "edit-qty" });
+    expect(r.trace.refusal).toBeNull();
     expect(guest.actions).toHaveLength(1);
     expect(model.messages).toBe(1);
     expect(r.seen.gate).toEqual([]);
@@ -1148,13 +1267,145 @@ describe("a guest read that fails, is oversized or is not bytes fails closed", (
     expect(onDisk(ws, QTY_FILE).byteLength).toBe(C1_READ_MAX_BYTES);
   });
 
-  it("an unreachable guest: AGENT_FAILED, no action, nothing lands", async () => {
+  // Was: "an unreachable guest: AGENT_FAILED". A guest that cannot be opened is a harness
+  // fault; this connector names no stage, so the code is `guest-setup-unclassified`.
+  it("an unreachable guest: HARNESS_HALT (guest-setup-unclassified), no model call, no action, nothing lands", async () => {
     const ws = workspace();
     const guest = fakeGuest({ unreachable: true });
-    const r = await live(ws, canned([...EDIT, ...EDIT]), guest);
-    expect(r.code).toBe(PLAN_RUN_EXIT.AGENT_FAILED);
+    const model = canned([...EDIT, ...EDIT]);
+    const r = await live(ws, model, guest);
+    expect(r.code).toBe(PLAN_RUN_EXIT.HARNESS_HALT);
+    expect(r.trace.outcome).toBeNull();
+    expect(r.trace.refusal).toEqual(harnessRefusal("guest-setup-unclassified"));
+    expect(JSON.stringify(r.trace)).not.toContain("unreachable");
+    expect(model.messages).toBe(0);
     expect(guest.actions).toEqual([]);
+    expect(r.seen.gate).toEqual([]);
     expect(onDisk(ws, QTY_FILE)).toEqual(QTY_PRISTINE);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Harness faults under the agent halt the run (CLAUDE.md section 6; #1224 c1-live-001-r2)
+// ---------------------------------------------------------------------------
+
+describe("a fault of the guest channel is a harness fault, never an agent outcome", () => {
+  /** A fake guest whose channel's screenshot / execute misbehave as `wrap` says. */
+  function brokenChannel(wrap: (connection: C1GuestConnection) => C1GuestConnection): FakeGuest {
+    const guest = fakeGuest();
+    const connect = guest.connect;
+    return {
+      ...guest,
+      connect: async (target) => wrap(await connect(target)),
+    };
+  }
+
+  it("a connector that throws a closed C1 stage fault keeps that stage's code", async () => {
+    const ws = workspace();
+    const guest = fakeGuest();
+    const model = canned([...EDIT, ...EDIT]);
+    const r = await live(ws, model, {
+      ...guest,
+      connect: () => {
+        throw c1GuestSetupFault("uno");
+      },
+    });
+    expect(r.code).toBe(PLAN_RUN_EXIT.HARNESS_HALT);
+    expect(r.trace.refusal).toEqual(harnessRefusal("guest-setup-uno"));
+    expect(model.messages).toBe(0);
+  });
+
+  it("a connector that throws a harness fault with a code outside the C1 set is unclassified", async () => {
+    const ws = workspace();
+    const model = canned([...EDIT, ...EDIT]);
+    const r = await live(ws, model, {
+      ...fakeGuest(),
+      connect: () => {
+        throw new PlanHarnessFault("made-up-stage");
+      },
+    });
+    expect(r.code).toBe(PLAN_RUN_EXIT.HARNESS_HALT);
+    expect(r.trace.refusal).toEqual(harnessRefusal("guest-setup-unclassified"));
+  });
+
+  it("the first screenshot fails: HARNESS_HALT (guest-setup-screenshot), no model call", async () => {
+    const ws = workspace();
+    const model = canned([...EDIT, ...EDIT]);
+    const guest = brokenChannel((c) => ({
+      ...c,
+      channel: {
+        ...c.channel,
+        screenshot: async () => Promise.reject(new Error("no window")),
+      },
+    }));
+    const r = await live(ws, model, guest);
+    expect(r.code).toBe(PLAN_RUN_EXIT.HARNESS_HALT);
+    expect(r.trace.outcome).toBeNull();
+    expect(r.trace.refusal).toEqual(harnessRefusal("guest-setup-screenshot"));
+    expect(model.messages).toBe(0);
+    expect(r.seen.gate).toEqual([]);
+  });
+
+  it("a later screenshot fails: HARNESS_HALT (guest-screenshot) after the first action", async () => {
+    const ws = workspace();
+    const model = canned([...EDIT, ...EDIT]);
+    let shots = 0;
+    const guest = brokenChannel((c) => ({
+      ...c,
+      channel: {
+        ...c.channel,
+        screenshot: async () => {
+          shots += 1;
+          if (shots > 1) throw new Error("window gone");
+          return c.channel.screenshot();
+        },
+      },
+    }));
+    const r = await live(ws, model, guest);
+    expect(r.code).toBe(PLAN_RUN_EXIT.HARNESS_HALT);
+    expect(r.trace.refusal).toEqual(harnessRefusal("guest-screenshot"));
+    expect(model.messages).toBe(1);
+    expect(guest.actions).toHaveLength(1);
+    expect(r.seen.gate).toEqual([]);
+  });
+
+  it.each([
+    ["the channel throws", async () => Promise.reject(new Error("pipe closed"))],
+    ["the channel answers no known outcome", async () => ({ outcome: "teleported" })],
+  ])(
+    "%s on a forwarded action: HARNESS_HALT (guest-execute), nothing lands",
+    async (_name, execute) => {
+      const ws = workspace();
+      const model = canned([...EDIT, ...EDIT]);
+      const guest = brokenChannel((c) => ({
+        ...c,
+        channel: { ...c.channel, execute: execute as C1GuestConnection["channel"]["execute"] },
+      }));
+      const r = await live(ws, model, guest);
+      expect(r.code).toBe(PLAN_RUN_EXIT.HARNESS_HALT);
+      expect(r.trace.refusal).toEqual(harnessRefusal("guest-execute"));
+      expect(model.messages).toBe(1);
+      expect(r.seen.gate).toEqual([]);
+      expect(onDisk(ws, QTY_FILE)).toEqual(QTY_PRISTINE);
+    },
+  );
+
+  it("a harness fault on step 2 keeps step 1's verified round in the trace", async () => {
+    const ws = workspace();
+    const model = canned([...EDIT, ...EDIT]);
+    const guest = fakeGuest();
+    const connect = guest.connect;
+    const r = await live(ws, model, {
+      ...guest,
+      connect: (target) => {
+        if (target.stepId === "edit-steps") throw c1GuestSetupFault("window");
+        return connect(target);
+      },
+    });
+    expect(r.code).toBe(PLAN_RUN_EXIT.HARNESS_HALT);
+    expect(r.trace.refusal).toEqual(harnessRefusal("guest-setup-window", "edit-steps"));
+    expect(r.trace.verified).toEqual(["edit-qty"]);
+    expect(r.trace.rounds.map((round: { stepId: string }) => round.stepId)).toEqual(["edit-qty"]);
   });
 });
 
@@ -1246,7 +1497,8 @@ describe("--policy-config is required with --live and fails closed (USAGE, 3)", 
     expect(ok.code).toBe(PLAN_RUN_EXIT.ALL_VERIFIED);
   });
 
-  it("a config changed after it was checked: the step's guard refuses to start, AGENT_FAILED, the guest never opens", async () => {
+  // Was: AGENT_FAILED. A config changed under the run is a harness fault (desktop-setup-policy).
+  it("a config changed after it was checked: the step's guard refuses to start, HARNESS_HALT (desktop-setup-policy), the guest never opens", async () => {
     const ws = workspace();
     const guest = fakeGuest();
     const changed: PlanRunHooks = {
@@ -1256,8 +1508,12 @@ describe("--policy-config is required with --live and fails closed (USAGE, 3)", 
           JSON.stringify({ ...POLICY, policies: POLICY.policies.slice(1) }),
         ),
     };
-    const r = await live(ws, canned([...EDIT, ...EDIT]), guest, "1", changed);
-    expect(r.code).toBe(PLAN_RUN_EXIT.AGENT_FAILED);
+    const model = canned([...EDIT, ...EDIT]);
+    const r = await live(ws, model, guest, "1", changed);
+    expect(r.code).toBe(PLAN_RUN_EXIT.HARNESS_HALT);
+    expect(r.trace.outcome).toBeNull();
+    expect(r.trace.refusal).toEqual(harnessRefusal("desktop-setup-policy"));
+    expect(model.messages).toBe(0);
     expect(guest.targets).toEqual([]);
     expect(onDisk(ws, QTY_FILE)).toEqual(QTY_PRISTINE);
   });

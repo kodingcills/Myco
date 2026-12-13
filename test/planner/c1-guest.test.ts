@@ -39,6 +39,8 @@ import {
   c1ShellGuest,
 } from "../../src/planner/c1-guest.ts";
 import {
+  HARNESS_FAULT_STAGE,
+  HARNESS_FAULT_TEXT,
   LIVE_DESKTOP_UNAVAILABLE,
   PLAN_RUN_EXIT,
   PLAN_RUN_USAGE,
@@ -49,6 +51,7 @@ import {
 import { liveModelClient } from "../../src/planner/live-agent.ts";
 import { PLAN_SCHEMA } from "../../src/planner/plan.ts";
 import type { ComputerUseModel } from "../../src/planner/real-agent.ts";
+import { PlanHarnessFault } from "../../src/planner/run.ts";
 import { tempDir } from "../helpers/tmp.ts";
 
 // ---------------------------------------------------------------------------
@@ -176,7 +179,23 @@ interface FakeOptions {
   readonly saved?: (doc: string, typed: boolean) => Buffer;
   /** Corrupt the staged working copy on the guest. */
   readonly badStaging?: boolean;
+  /** Calc never answers over UNO, whatever it was launched with. */
+  readonly unoNeverReady?: boolean;
+  /** The one guest set-up stage that fails (each with an error text that names a path). */
+  readonly failAt?:
+    | "agent-start"
+    | "token"
+    | "tunnel"
+    | "ping"
+    | "cleanup"
+    | "launch"
+    | "window"
+    | "mcp"
+    | "channel";
 }
+
+/** The error text every injected failure carries: it must never reach the trace or a stream. */
+const LEAKY = "failed at C:\\Users\\operator\\secret-path";
 
 function fakeGuestHost(vmDir: string, options: FakeOptions = {}) {
   const vssh = join(vmDir, "scripts", "vssh");
@@ -187,6 +206,7 @@ function fakeGuestHost(vmDir: string, options: FakeOptions = {}) {
   const mcpActions: { name: string; args: Record<string, unknown> }[] = [];
   let open: string | undefined;
   let typed = false;
+  let textImportDialog = false;
   const tokens: string[] = [];
 
   const saved =
@@ -209,7 +229,8 @@ function fakeGuestHost(vmDir: string, options: FakeOptions = {}) {
       };
       if (msg.id === undefined) return;
       let result: unknown;
-      if (msg.method === "initialize") result = { protocolVersion: "2025-11-25" };
+      if (msg.method === "initialize")
+        result = { protocolVersion: options.failAt === "channel" ? "1999-01-01" : "2025-11-25" };
       else if (msg.params?.name === "get_window_state")
         result = { content: [{ type: "image", mimeType: "image/png", data: "iVBORw0KGgo=" }] };
       else if (msg.params !== undefined) {
@@ -229,6 +250,7 @@ function fakeGuestHost(vmDir: string, options: FakeOptions = {}) {
         log.push(["mcp.kill"]);
         stdin.end();
         stdout.end();
+        if (options.failAt === "cleanup") throw new Error(LEAKY);
         return true;
       },
     };
@@ -242,13 +264,22 @@ function fakeGuestHost(vmDir: string, options: FakeOptions = {}) {
       const command = argv[0] ?? "";
       if (command === "C:\\myco\\bin\\cua-driver.exe status")
         return options.driver ?? "Cua Driver daemon is running\n";
-      if (command.startsWith("& powershell")) return Buffer.from("");
-      if (command === "Get-Content C:\\ProgramData\\Myco\\agent.token") return `${TOKEN}\r\n`;
-      if (command === "C:\\myco\\bin\\cua-driver.exe call list_windows '{}'") return CALC_WINDOWS;
+      if (command.startsWith("& powershell")) {
+        if (options.failAt === "agent-start") throw new Error(LEAKY);
+        return Buffer.from("");
+      }
+      if (command === "Get-Content C:\\ProgramData\\Myco\\agent.token") {
+        if (options.failAt === "token") throw new Error(LEAKY);
+        return `${TOKEN}\r\n`;
+      }
+      if (command === "C:\\myco\\bin\\cua-driver.exe call list_windows '{}'")
+        return options.failAt === "window" ? JSON.stringify({ windows: [] }) : CALC_WINDOWS;
       throw new Error("unexpected guest command");
     },
     spawn(...args: unknown[]) {
       log.push(["spawn", ...args]);
+      // A child with no stdio: the Cua MCP channel cannot open.
+      if (options.failAt === "mcp") return { kill: () => true } as never;
       return mcpChild() as never;
     },
     async sleep(ms: number) {
@@ -260,16 +291,25 @@ function fakeGuestHost(vmDir: string, options: FakeOptions = {}) {
   const client: C1PlanAgent = {
     async ping() {
       log.push(["ping"]);
+      if (options.failAt === "ping") throw new Error(LEAKY);
       return { backend: "windows" };
     },
     async launch(argv: string[]) {
       log.push(["launch", argv]);
-      open = argv[4];
+      if (options.failAt === "launch") throw new Error(LEAKY);
+      // The document is soffice's last argument.
+      open = argv[argv.length - 1];
       typed = false;
+      // As LibreOffice does (run c1-live-001-r2): a `.csv` opened without an input filter stops
+      // at the "Text Import" dialog, so the UNO socket never answers.
+      textImportDialog =
+        /\.csv$/i.test(open ?? "") && !argv.some((a) => a.startsWith("--infilter=CSV:"));
       return {} as never;
     },
     async unoEval(params: unknown) {
       log.push(["unoEval", params]);
+      if (textImportDialog || options.unoNeverReady)
+        throw new Error("UNO socket not answering at C:\\Users\\operator\\secret");
       return "x";
     },
     async kill(params: unknown) {
@@ -295,6 +335,7 @@ function fakeGuestHost(vmDir: string, options: FakeOptions = {}) {
       return {
         async start() {
           log.push(["tunnel.start"]);
+          if (options.failAt === "tunnel") throw new Error(LEAKY);
         },
         async stop() {
           log.push(["tunnel.stop"]);
@@ -450,6 +491,23 @@ async function liveShell(
 
 const onDisk = (ws: Workspace, rel: string) => readFileSync(join(ws.evidenceRoot, RUN_ID, rel));
 
+/**
+ * A run halted by a guest set-up fault (CLAUDE.md section 6; #1224 c1-live-001-r2): exit 11
+ * HARNESS_HALT, no outcome, the stage's closed code with fixed text, no model call, no gate call.
+ */
+function expectSetupHalt(r: Awaited<ReturnType<typeof liveShell>>, code: string) {
+  expect(r.code).toBe(PLAN_RUN_EXIT.HARNESS_HALT);
+  expect(r.trace.exit).toEqual({ code: 11, name: "HARNESS_HALT" });
+  expect(r.trace.outcome).toBeNull();
+  expect(r.trace.refusal).toEqual({
+    stage: HARNESS_FAULT_STAGE,
+    code,
+    stepId: "edit-qty",
+    detail: HARNESS_FAULT_TEXT,
+  });
+  expect(r.model.state.messages).toBe(0);
+}
+
 // ---------------------------------------------------------------------------
 // Acceptance: the shell path, end to end, on the fake guest
 // ---------------------------------------------------------------------------
@@ -492,6 +550,8 @@ describe("--live from the shell runs on the real guest connection (fake transpor
       encoding: "utf8",
       timeout: 150_000,
     });
+    // Both working copies are `.csv`: the sweep's argv plus the R1 CSV import filter before the
+    // document (#1224 c1-live-001-r2), on the same UNO port 2002.
     const soffice = (doc: string) => [
       "launch",
       [
@@ -499,6 +559,7 @@ describe("--live from the shell runs on the real guest connection (fake transpor
         "--accept=socket,host=127.0.0.1,port=2002;urp;",
         "--norestore",
         "--nologo",
+        "--infilter=CSV:44,34,76,1",
         doc,
       ],
     ];
@@ -819,25 +880,28 @@ describe("the refusals hold on the shell path", () => {
     expect(onDisk(ws, FIXTURE_FILE)).toEqual(QTY_PRISTINE);
   });
 
-  it("a Cua driver that never answers: AGENT_FAILED, no agent started, no token read, nothing lands", async () => {
+  // #1224 c1-live-001-r2: the next four asserted AGENT_FAILED (exit 8) on main. Each is a guest
+  // set-up fault, so the run halts HARNESS_HALT (exit 11) with no outcome and the stage's code,
+  // before any model call. Every other assertion they made is kept.
+  it("a Cua driver that never answers: HARNESS_HALT (guest-setup-driver), no agent started, no token read, nothing lands", async () => {
     const ws = workspace();
     const r = await liveShell(ws, [...EDIT, ...EDIT], { driver: "stopped" });
-    expect(r.code).toBe(PLAN_RUN_EXIT.AGENT_FAILED);
+    expectSetupHalt(r, "guest-setup-driver");
     expect(r.host.tokens).toEqual([]);
     expect(JSON.stringify(r.host.log)).not.toContain("Get-Content");
     expect(r.host.log.filter((e) => e[0] === "sleep")).toHaveLength(6);
     expect(onDisk(ws, QTY_FILE)).toEqual(QTY_PRISTINE);
   });
 
-  it("a working copy that does not land on the guest byte for byte: AGENT_FAILED, Calc never launched", async () => {
+  it("a working copy that does not land on the guest byte for byte: HARNESS_HALT (guest-setup-stage), Calc never launched", async () => {
     const ws = workspace();
     const r = await liveShell(ws, [...EDIT, ...EDIT], { badStaging: true });
-    expect(r.code).toBe(PLAN_RUN_EXIT.AGENT_FAILED);
+    expectSetupHalt(r, "guest-setup-stage");
     expect(r.host.log.filter((e) => e[0] === "launch")).toEqual([]);
     expect(r.host.mcpActions).toEqual([]);
   });
 
-  it("a host working copy that is not a regular file: AGENT_FAILED, nothing staged", async () => {
+  it("a host working copy that is not a regular file: HARNESS_HALT (guest-setup-working-copy), nothing staged", async () => {
     const ws = workspace();
     const path = join(ws.evidenceRoot, RUN_ID, QTY_FILE);
     writeFileSync(join(ws.work, "elsewhere.csv"), QTY_PRISTINE);
@@ -845,23 +909,25 @@ describe("the refusals hold on the shell path", () => {
     rmSync(path);
     symlinkSync(join(ws.work, "elsewhere.csv"), path);
     const r = await liveShell(ws, [...EDIT, ...EDIT]);
-    expect(r.code).toBe(PLAN_RUN_EXIT.AGENT_FAILED);
+    expectSetupHalt(r, "guest-setup-working-copy");
     expect(r.host.log.filter((e) => e[0] === "writeFile")).toEqual([]);
   });
 
-  it("a host working copy over the size cap (8 MiB): AGENT_FAILED, nothing staged, Calc never launched", async () => {
+  it("a host working copy over the size cap (8 MiB): HARNESS_HALT (guest-setup-working-copy), nothing staged, Calc never launched", async () => {
     // #1286 round 1, note 2: pins the cap at `hostWorkingCopy` (src/planner/c1-guest.ts).
     const ws = workspace();
     const path = join(ws.evidenceRoot, RUN_ID, QTY_FILE);
     writeFileSync(path, Buffer.alloc(C1_READ_MAX_BYTES + 1, 0x41));
     const r = await liveShell(ws, [...EDIT, ...EDIT]);
-    expect(r.code).toBe(PLAN_RUN_EXIT.AGENT_FAILED);
+    expectSetupHalt(r, "guest-setup-working-copy");
     expect(r.host.log.filter((e) => e[0] === "writeFile")).toEqual([]);
     expect(r.host.log.filter((e) => e[0] === "launch")).toEqual([]);
     expect(r.host.mcpActions).toEqual([]);
   });
 
-  it("one VM folder per run: a target naming another folder is refused", async () => {
+  // Was: rejects with the RealAgentRefused text "one guest VM folder only". It is now the
+  // harness fault `guest-setup-vm` (no text kept); the second folder is still never reached.
+  it("one VM folder per run: a target naming another folder is refused (guest-setup-vm)", async () => {
     const ws = workspace();
     const host = fakeGuestHost(ws.vmDir);
     const target = {
@@ -874,10 +940,89 @@ describe("the refusals hold on the shell path", () => {
       guestVm: ws.vmDir,
     };
     await host.guest.connect(target);
-    await expect(
-      host.guest.connect({ ...target, guestVm: join(ws.work, "other") }),
-    ).rejects.toThrow("one guest VM folder only");
+    const before = host.log.length;
+    const refused = host.guest.connect({ ...target, guestVm: join(ws.work, "other") });
+    await expect(refused).rejects.toBeInstanceOf(PlanHarnessFault);
+    await expect(refused).rejects.toThrow(/^guest-setup-vm$/);
+    expect(host.log.slice(before)).toEqual([]);
     await host.guest.close();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// #1224 run c1-live-001-r2: the Text Import dialog, and every guest set-up stage halts
+// ---------------------------------------------------------------------------
+
+describe("a .csv working copy opens without the Text Import dialog; set-up faults halt", () => {
+  // The fake guest stops a `.csv` launched without the filter at the Text Import dialog (UNO
+  // never answers), as LibreOffice did on run c1-live-001-r2; so this verifies only with it.
+  it("the .csv working copy launches with the CSV infilter on port 2002, and UNO answers: ALL_VERIFIED", async () => {
+    const ws = workspace();
+    const r = await liveShell(ws, [...EDIT, ...EDIT]);
+    expect(r.code).toBe(PLAN_RUN_EXIT.ALL_VERIFIED);
+    const launches = r.host.log.filter((e) => e[0] === "launch").map((e) => e[1] as string[]);
+    expect(launches).toHaveLength(2);
+    for (const argv of launches) {
+      expect(argv).toContain("--infilter=CSV:44,34,76,1");
+      expect(argv).toContain("--accept=socket,host=127.0.0.1,port=2002;urp;");
+      expect(argv.indexOf("--infilter=CSV:44,34,76,1")).toBe(argv.length - 2);
+      expect(argv[argv.length - 1]).toMatch(/\.csv$/);
+    }
+  });
+
+  it("Calc never ready over UNO (as the Text Import dialog left it): HARNESS_HALT (guest-setup-uno), 0 model calls, no outcome", async () => {
+    const ws = workspace();
+    const r = await liveShell(ws, [...EDIT, ...EDIT], { unoNeverReady: true });
+    expectSetupHalt(r, "guest-setup-uno");
+    expect(r.trace.rounds).toEqual([]);
+    expect(r.trace.verified).toEqual([]);
+    // The error text (a guest path here) never reaches the trace, stdout or stderr.
+    for (const text of [JSON.stringify(r.trace), r.stdout, r.stderr]) {
+      expect(text).not.toContain("secret");
+      expect(text).not.toContain("UNO socket");
+    }
+    expect(r.host.mcpActions).toEqual([]);
+    expect(r.host.log.filter((e) => e[0] === "spawn")).toEqual([]);
+    expect(onDisk(ws, QTY_FILE)).toEqual(QTY_PRISTINE);
+  });
+
+  // Every guest set-up stage that can fail halts with its own code, before any model call, and
+  // its error text (a path here) never reaches the trace, stdout or stderr.
+  it.each([
+    ["agent-start", "guest-setup-agent-start"],
+    ["token", "guest-setup-token"],
+    ["tunnel", "guest-setup-tunnel"],
+    ["ping", "guest-setup-ping"],
+    ["launch", "guest-setup-launch"],
+    ["window", "guest-setup-window"],
+    ["mcp", "guest-setup-mcp"],
+    ["channel", "guest-setup-channel"],
+  ] as const)(
+    "a failed %s: HARNESS_HALT (%s), no model call, nothing lands",
+    async (failAt, code) => {
+      const ws = workspace();
+      const r = await liveShell(ws, [...EDIT, ...EDIT], { failAt });
+      expectSetupHalt(r, code);
+      for (const text of [JSON.stringify(r.trace), r.stdout, r.stderr])
+        expect(text).not.toContain("secret-path");
+      expect(r.host.mcpActions).toEqual([]);
+      expect(onDisk(ws, QTY_FILE)).toEqual(QTY_PRISTINE);
+    },
+  );
+
+  it("the previous step's channel cannot be closed: HARNESS_HALT (guest-setup-cleanup) on step 2, step 1 kept", async () => {
+    const ws = workspace();
+    const r = await liveShell(ws, [...EDIT, ...EDIT], { failAt: "cleanup" });
+    expect(r.code).toBe(PLAN_RUN_EXIT.HARNESS_HALT);
+    expect(r.trace.outcome).toBeNull();
+    expect(r.trace.refusal).toEqual({
+      stage: HARNESS_FAULT_STAGE,
+      code: "guest-setup-cleanup",
+      stepId: "edit-steps",
+      detail: HARNESS_FAULT_TEXT,
+    });
+    expect(r.trace.verified).toEqual(["edit-qty"]);
+    expect(r.model.state.messages).toBe(EDIT.length);
   });
 });
 

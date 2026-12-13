@@ -13,8 +13,13 @@
  * - Per step: the previous step's Cua channel closed and its Calc ended (`cleanupTrialGuest`
  *   with no folder to remove, so it only kills `soffice`), the step's working copy staged from
  *   the host run directory to `C:\myco\plan-runs\<runId>\<stateFile>` and read back to check
- *   it landed byte for byte, Calc launched on it with the UNO socket, its window found, UNO
- *   readiness, and the Cua MCP channel over `ssh` (`connectC1`).
+ *   it landed byte for byte, Calc launched on it with the UNO socket (a `.csv` working copy with
+ *   the CSV import filter, so Calc opens it without its Text Import dialog), its window found,
+ *   UNO readiness, and the Cua MCP channel over `ssh` (`connectC1`).
+ *
+ * Every stage that fails throws the harness fault of that stage (`guest-setup-<stage>`,
+ * `C1_GUEST_SETUP_STAGES` in `c1-desktop.ts`), never its error text: the run halts
+ * `HARNESS_HALT`, never `AGENT_FAILED` (CLAUDE.md section 6).
  *
  * Not here: the VM reset. The plan run acts on the guest as the operator left it; it never
  * resets, snapshots or restarts the VM (#1224 5b-2 ruling: the reset stays in the sweep).
@@ -50,7 +55,9 @@ import {
   C1_READ_MAX_BYTES,
   type C1GuestConnection,
   type C1GuestConnector,
+  type C1GuestSetupStage,
   type C1StepTarget,
+  c1GuestSetupFault,
 } from "./c1-desktop.ts";
 import { RealAgentRefused } from "./real-agent.ts";
 
@@ -198,9 +205,21 @@ export function c1ShellGuest(options: C1ShellGuestOptions): {
   let tunnel: Pick<SshTunnel, "start" | "stop"> | undefined;
   let channel: { closeTransport(): Promise<void> } | undefined;
 
+  /** The once-per-run set-up; a failure is the harness fault of the stage it failed at. */
   function openAgent(dir: string): Promise<C1PlanAgent> {
-    return openGuestAgent(shell, transport, dir, (opened) => {
-      tunnel = opened;
+    let current: C1PreflightStage = "driver";
+    return openGuestAgent(
+      shell,
+      transport,
+      dir,
+      (opened) => {
+        tunnel = opened;
+      },
+      (stage) => {
+        current = stage;
+      },
+    ).catch(() => {
+      throw c1GuestSetupFault(current);
     });
   }
 
@@ -236,32 +255,54 @@ export function c1ShellGuest(options: C1ShellGuestOptions): {
     if (open) await open.closeTransport();
   }
 
-  async function connect(target: C1StepTarget): Promise<C1GuestConnection> {
-    if (vmDir === undefined) vmDir = target.guestVm;
-    else if (vmDir !== target.guestVm)
-      throw new RealAgentRefused("a plan run reaches one guest VM folder only");
-    agent ??= openAgent(vmDir);
-    const client = await agent;
-    const vm = c1GuestVm(vmDir);
-    await closeChannel();
+  /**
+   * One stage of `connect`: any throw becomes the harness fault for `stage`
+   * (`c1GuestSetupFault`), its error text dropped. A set-up fault is never an agent outcome.
+   */
+  async function at<T>(stage: C1GuestSetupStage, run: () => T | Promise<T>): Promise<T> {
+    try {
+      return await run();
+    } catch {
+      throw c1GuestSetupFault(stage);
+    }
+  }
 
-    const bytes = hostWorkingCopy(target.hostStateFile);
+  async function connect(target: C1StepTarget): Promise<C1GuestConnection> {
+    await at("vm", () => {
+      if (vmDir === undefined) vmDir = target.guestVm;
+      else if (vmDir !== target.guestVm)
+        throw new RealAgentRefused("a plan run reaches one guest VM folder only");
+    });
+    const dir = vmDir as string;
+    agent ??= openAgent(dir);
+    const client = await agent;
+    const vm = c1GuestVm(dir);
+    await at("cleanup", () => closeChannel());
+
+    const bytes = await at("working-copy", () => hostWorkingCopy(target.hostStateFile));
     shell.log(`${label} Step ${target.stepId}: ending any Calc left open...`);
-    await cleanupTrialGuest({ client: client as AgentClient, runRoot: target.guestDir });
+    await at("cleanup", () =>
+      cleanupTrialGuest({ client: client as AgentClient, runRoot: target.guestDir }),
+    );
     shell.log(`${label} Step ${target.stepId}: staging the working copy...`);
-    await client.writeFile(target.guestStateFile, bytes);
-    const back = await client.readFile(target.guestStateFile);
-    if (!Buffer.from(back).equals(bytes))
-      throw new RealAgentRefused("the working copy did not land on the guest byte for byte");
+    await at("stage", async () => {
+      await client.writeFile(target.guestStateFile, bytes);
+      const back = await client.readFile(target.guestStateFile);
+      if (!Buffer.from(back).equals(bytes))
+        throw new RealAgentRefused("the working copy did not land on the guest byte for byte");
+    });
 
     shell.log(`${label} Step ${target.stepId}: launching Calc on the working copy...`);
-    await launchCalc(client, target.guestStateFile);
-    const window = await findCalcWindow(shell, vm, label);
-    await waitUnoReady(client, C1_PLAN_UNO_CELL, shell, label, now);
+    // A `.csv` working copy opens with the CSV import filter (`launchCalc`), so Calc does not
+    // stop at its Text Import dialog and UNO answers (#1224, run c1-live-001-r2).
+    await at("launch", () => launchCalc(client, target.guestStateFile));
+    const window = await at("window", () => findCalcWindow(shell, vm, label));
+    await at("uno", () => waitUnoReady(client, C1_PLAN_UNO_CELL, shell, label, now));
 
     const mcp = cuaMcpChannel(shell, vm);
     channel = mcp;
-    const c1 = await connectC1(await mcp.connect(), window);
+    const opened = await at("mcp", () => mcp.connect());
+    const c1 = await at("channel", () => connectC1(opened, window));
     return {
       channel: c1,
       files: { readFile: (path) => client.readFile(path) },
