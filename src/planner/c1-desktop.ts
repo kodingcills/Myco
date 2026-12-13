@@ -52,19 +52,39 @@
  *
  * - **The Windows key (#1339; #1224 runs c1-live-001-r3, r5, r6).** The policy (`chord.ts`)
  *   reads a Meta, Cmd or Super modifier as the command key: Meta+S is a Save, Meta+C a copy,
- *   exactly as Ctrl+S and Ctrl+C. The guest is Windows, where that modifier is the Windows key:
- *   Meta+S sent as written is Win+S, which opens Windows Search, and Calc saves nothing while
- *   the policy has charged a Save. So a chord the policy ALLOWED is sent to the guest with its
- *   Meta modifier written as Ctrl (`c1GuestKey`), and the guest does what the policy judged and
- *   counted. Ctrl and Meta together is never allowed (`chordEffect`), so the rewrite cannot turn
- *   a refused chord into an allowed one. Every other action is sent unchanged.
- * - **The guest log (#1339, codes only).** Per forwarded action, `records()`'s companion
- *   `guestRecords()` keeps the action's tool, its chord class, whether its Meta was sent as
- *   Ctrl, the delivery outcome, mode and escalation, whether the working copy read back after
- *   it is still the staged seed, and Calc's UNO modified flag after it. No text, no key, no
- *   coordinate and no path: the record a live run needs to tell an edit that never reached the
- *   document from a Save that never landed. A read of the flag that fails is `null`, never a
- *   fault: it is an observation for the trace only, and nothing decides on it.
+ *   exactly as Ctrl+S and Ctrl+C. The guest is Windows, where that modifier is the Windows key,
+ *   so Meta+S sent as written would be a Windows-key chord, not Calc's Save (what Cua's Windows
+ *   driver does with a `cmd`/`meta`/`super` name is not in this repo), while the policy has
+ *   charged a Save. So a chord the policy ALLOWED is sent to the guest with its Meta modifier
+ *   written as Ctrl (`c1GuestKey`), and the guest does what the policy judged and counted. Ctrl
+ *   and Meta together is never allowed (`chordEffect`), so the rewrite cannot turn a refused
+ *   chord into an allowed one. Every other action is sent unchanged.
+ * - **The guest log (#1339, codes only).** Per forwarded action, `guestRecords()` keeps its
+ *   `actionSeq`, whether its Meta was sent as Ctrl, the delivery outcome, mode and escalation,
+ *   whether the working copy read back after it is still the staged seed, and Calc's UNO
+ *   modified flag after it. The action's class is NOT repeated here: it is the policy log's
+ *   `effect` (#1334) at the same `actionSeq`. No text, no key, no coordinate and no path. A
+ *   read of the flag that fails is `null`, never a fault: it is an observation for the trace
+ *   only, and nothing decides on it.
+ *
+ *   How it reads. Calc sets its modified flag only when a cell edit is COMMITTED (Enter, Tab,
+ *   or a Save that reaches Calc commits first); typed text still in the cell editor leaves it
+ *   false. So `documentModified: false` after a `type_text` is what a healthy run reads too,
+ *   and proves nothing. The decisive readings are:
+ *   - `documentModified: true` on any action: the edit reached the document.
+ *   - after a `save` action (policy `effect`), `documentModified` false before it and `true`
+ *     after it with `copy: seed`: the Save reached Calc (only a Save could have committed the
+ *     pending edit) and nothing was written, for example a dialog.
+ *   - `copy: changed`: a write landed.
+ *   The log CANNOT separate "the typing was lost and the Save rewrote the unedited document"
+ *   from "the edit was pending and the Save chord never reached Calc": both read
+ *   `documentModified: false` and `copy: seed` on every action, whenever Calc's rewrite of the
+ *   unedited copy leaves its bytes equal. Telling a write of equal bytes from no write needs
+ *   the file's mtime, which no guest-agent op returns (`read_file` gives the bytes, so their
+ *   size adds nothing to the byte comparison). On LibreOffice 24.2 (Linux) the rewrite does NOT
+ *   leave them equal (Calc quotes the text cells), so there the first case reads `changed`;
+ *   the guest's own build is unconfirmed. r7 needs the coordinator's manual no-reset guest read
+ *   of the working copy's mtime for that pair.
  *
  * Known limits: nothing on the guest reads the control under a point or with focus, so every
  * click is `uncertain` (an `irreversible-action` rule holds it) and every typed text may be a
@@ -84,7 +104,7 @@ import { isSafeId } from "../gate/api.ts";
 import { FAMILIES } from "../gate/families.ts";
 import type { GateTask, TaskRegistry } from "../gate/gate.ts";
 import { NO_APPROVALS, policedPlanDesktop } from "../policy/actuators.ts";
-import { chordEffect, type GuestChord, parseGuestChord } from "../policy/chord.ts";
+import { type GuestChord, parseGuestChord } from "../policy/chord.ts";
 import type { TrialScope } from "../policy/engine.ts";
 import { type PolicyEffectRecord, type PolicyGuard, startPolicy } from "../policy/guard.ts";
 import { win32PathKey, win32SegmentProblem } from "../policy/win32-name.ts";
@@ -244,20 +264,24 @@ export const C1_GUEST_LOG_SCHEMA = "myco.planner.c1-guest-log/1";
 
 /** One forwarded action, as the guest log keeps it: closed codes only. */
 export interface C1GuestActionRecord {
-  /** The action's place in the step, as the policy log numbers it. */
+  /**
+   * The action's place in the step, as the policy log numbers it: the reader joins it with the
+   * policy log's entry at the same `actionSeq` for the action's class (`effect`, #1334). It is
+   * counted here (forwarded actions, from 1), and it matches the policy's count only because
+   * every refusal ends the step and every fault halts the run, so no unforwarded decision is
+   * ever followed by a forwarded one.
+   */
   readonly actionSeq: number;
-  readonly tool: "click" | "type_text" | "press_key";
-  /** `press_key` only: what the policy makes of the chord (`save` or `other`); else null. */
-  readonly chord: "save" | "other" | null;
   /** `press_key` only: whether its Meta modifier was sent to Windows as Ctrl; else null. */
   readonly metaSentAsCtrl: boolean | null;
   readonly outcome: CuaOutcome;
   readonly deliveryMode: DeliveryMode | null;
   readonly escalated: boolean | null;
   /**
-   * The working copy read back after the action: still byte-identical to the staged seed
-   * (`seed`), not (`changed`), or not compared (`unknown`: no seed was read at set-up, or the
-   * action ended the step before a read).
+   * The working copy read back after the action, against the copy as staged (never against an
+   * earlier read-back): still byte-identical to it (`seed`), not (`changed`), or not compared
+   * (`unknown`: no seed was read at set-up, or the read-back failed). A Save that rewrites the
+   * same bytes reads `seed`: the log has no write time.
    */
   readonly copy: "seed" | "changed" | "unknown";
   /** Calc's UNO modified flag after the action; null when the read failed or is unavailable. */
@@ -492,8 +516,6 @@ function c1Desktop(
         log.actions.push(
           Object.freeze({
             actionSeq: log.actions.length + 1,
-            tool: action.tool as C1GuestActionRecord["tool"],
-            chord: isKey ? (chordEffect(args.key) === "save" ? "save" : "other") : null,
             metaSentAsCtrl: sent === undefined ? null : sent.metaAsCtrl,
             outcome: outcome as CuaOutcome,
             deliveryMode: DELIVERY_MODES.includes(mode) ? (mode as DeliveryMode) : null,
@@ -503,7 +525,8 @@ function c1Desktop(
           }),
         );
       };
-      // The step ends on this outcome before anything lands, so nothing is read back.
+      // The step ends on this outcome before anything lands, so nothing is read back. Kept for
+      // a future ending outcome: today only `routing-refused` ends a trial, and it threw above.
       if (outcomeEndsTrial(outcome)) {
         note("unknown", null);
         return { outcome: outcome as CuaOutcome, writes: [] };

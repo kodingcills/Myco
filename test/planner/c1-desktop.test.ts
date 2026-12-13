@@ -253,6 +253,8 @@ interface GuestOptions {
   /** Overrides the reader. Default: the in-memory folder; a missing file throws. */
   readonly read?: (path: string, files: Map<string, Uint8Array>) => Promise<unknown>;
   readonly outcome?: (action: Action) => CuaOutcome;
+  /** Overrides the channel's `deliveryMode` and `escalated` answers (raw, unchecked). */
+  readonly delivery?: (action: Action) => { deliveryMode: unknown; escalated: unknown };
   /** The connector refuses (the guest could not be reached). */
   readonly unreachable?: boolean;
 }
@@ -300,9 +302,8 @@ function fakeGuest(options: GuestOptions = {}): FakeGuest {
               files.set(target.guestStateFile, (options.saved ?? defaultSaved)(target, typed));
             return {
               outcome: options.outcome?.(action) ?? "delivered",
-              deliveryMode: "background",
-              escalated: false,
-            };
+              ...(options.delivery?.(action) ?? { deliveryMode: "background", escalated: false }),
+            } as Awaited<ReturnType<C1GuestConnection["channel"]["execute"]>>;
           },
         },
         files: {
@@ -1871,6 +1872,78 @@ describe("--policy-config is required with --live and fails closed (USAGE, 3)", 
     expect(model.messages).toBe(0);
     expect(guest.targets).toEqual([]);
     expect(onDisk(ws, QTY_FILE)).toEqual(QTY_PRISTINE);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// #1339: the guest log keeps the channel's delivery answer as closed codes
+// ---------------------------------------------------------------------------
+
+describe("#1339: the guest log records the delivery the channel answered, as closed codes only", () => {
+  type GuestAction = {
+    actionSeq: number;
+    outcome: string;
+    deliveryMode: unknown;
+    escalated: unknown;
+    copy: string;
+    documentModified: unknown;
+  };
+  const firstStep = (trace: { agent: { guest: { actions: GuestAction[] }[] } }) =>
+    trace.agent.guest[0]?.actions ?? [];
+
+  it("a Save that stalled after its escalation to the foreground reads delivered-stalled, foreground, escalated", async () => {
+    const ws = workspace();
+    const guest = fakeGuest({
+      outcome: (a) => (isSave(a) ? "delivered-stalled" : "delivered"),
+      delivery: (a) =>
+        isSave(a)
+          ? { deliveryMode: "foreground", escalated: true }
+          : { deliveryMode: "background", escalated: false },
+    });
+    const r = await live(ws, canned([...EDIT, ...EDIT]), guest);
+    expect(firstStep(r.trace).map((a) => [a.outcome, a.deliveryMode, a.escalated])).toEqual([
+      ["delivered", "background", false],
+      ["delivered", "background", false],
+      ["delivered-stalled", "foreground", true],
+    ]);
+  });
+
+  it("an off-list delivery mode and a non-boolean escalation are logged null, and neither value reaches the trace", async () => {
+    const ws = workspace();
+    const guest = fakeGuest({
+      delivery: () => ({
+        deliveryMode: "mode-off-list-C:\\secret",
+        escalated: "escalated-not-a-flag",
+      }),
+    });
+    const r = await live(ws, canned([...EDIT, ...EDIT]), guest);
+    expect(r.code).toBe(PLAN_RUN_EXIT.ALL_VERIFIED);
+    expect(firstStep(r.trace).map((a) => [a.deliveryMode, a.escalated])).toEqual([
+      [null, null],
+      [null, null],
+      [null, null],
+    ]);
+    const text = JSON.stringify(r.trace);
+    expect(text).not.toContain("mode-off-list");
+    expect(text).not.toContain("escalated-not-a-flag");
+  });
+
+  it("a read-back that fails still leaves the delivered action in the log (copy unknown, no flag read)", async () => {
+    const ws = workspace();
+    const guest = fakeGuest({ read: async () => Promise.reject(new Error("read_file failed")) });
+    const r = await live(ws, canned([...EDIT, ...EDIT]), guest);
+    expect(r.code).toBe(PLAN_RUN_EXIT.HARNESS_HALT);
+    expect(firstStep(r.trace)).toEqual([
+      {
+        actionSeq: 1,
+        metaSentAsCtrl: null,
+        outcome: "delivered",
+        deliveryMode: "background",
+        escalated: false,
+        copy: "unknown",
+        documentModified: null,
+      },
+    ]);
   });
 });
 

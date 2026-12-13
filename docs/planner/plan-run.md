@@ -652,16 +652,47 @@ So a reader can rebuild the Save budget from the trace. With `max: 2`, two click
 and three Saves read `click` 0, `click` 0, `type` 0, `save` 1 (spent 1), `save` 1 (spent 2),
 then `save` 0 `deny POLICY_DESTRUCTIVE_LIMIT`. The fields are closed values and integers. The
 log holds no key and nothing the agent sent: no typed text, no chord, no coordinate and no path.
-`docs/policy/guardrails.md` ("In the plan run's trace") has the full list. On the C1 desktop
-it also holds `"guest"` (#1339): each step's guest log (`myco.planner.c1-guest-log/1`: the run
-and step, and per forwarded action its `actionSeq`, `tool`, `chord` (`save`, `other`, or null
-for a click or typing), `metaSentAsCtrl`, the delivery `outcome`, `deliveryMode` and
-`escalated`, `copy` (the working copy read back after it: `seed`, `changed` or `unknown`) and
-`documentModified` (Calc's UNO modified flag after it, null when that read fails, which never
-halts or fails the run)), in the same order. Typing that never reached the document shows as
-`documentModified: false` after a `type_text`; a Save that never landed shows as `copy: seed`
-after a `save` chord on a modified document. It holds no key and nothing the agent sent. The
-replay and
+`docs/policy/guardrails.md` ("In the plan run's trace") has the full list.
+
+On the C1 desktop the trace also holds `"guest"` (#1339): each step's guest log, in the same
+order. The log is `myco.planner.c1-guest-log/1`: the run and step, and per forwarded action
+
+- `actionSeq`, the policy log's number for the same action. The action's class is not repeated:
+  it is the policy log's `effect` at that `actionSeq` (`save` for a Save chord);
+- `metaSentAsCtrl` (a key only; null for a click or typing): whether its Meta was sent as Ctrl;
+- the delivery `outcome`, `deliveryMode` and `escalated`;
+- `copy`, the working copy read back after the action against the copy as staged: `seed`,
+  `changed` or `unknown`;
+- `documentModified`, Calc's UNO modified flag after the action, null when that read fails
+  (which never halts or fails the run).
+
+It holds no key and nothing the agent sent. Calc sets its modified flag only when a cell edit
+is committed (Enter, Tab, or a Save that reaches Calc, which commits first); text still in the
+cell editor leaves it false. So `documentModified: false` after a `type_text` is also what a
+healthy run reads, and proves nothing. What the log decides:
+
+| Reading | What it proves |
+|---|---|
+| `documentModified: true` on any action | the edit reached the document |
+| on a `save` action: `documentModified` false before, `true` after, with `copy: seed` | the Save reached Calc (only it could commit the pending edit) and nothing was written, for example a dialog |
+| `copy: changed` | a write landed |
+
+What it cannot separate: "the typing was lost, and the Save rewrote the unedited document" and
+"the edit was pending, and the Save chord never reached Calc" both read `documentModified:
+false` and `copy: seed` on every action, whenever Calc's rewrite of the unedited copy leaves
+its bytes equal. So does "an edit committed with Enter, then a Save
+that never reached Calc" against "the same Save reaching Calc and stopping at a dialog" (both
+`true`, `seed`). Telling a write of equal bytes from no write needs the file's write time, and
+no guest-agent op returns it (`read_file` returns the bytes; their size adds nothing to the byte
+comparison). Calc rewrites a `.csv` on a Save even when the document is unmodified: a local
+LibreOffice 24.2 (Linux) run with `WarnAlienFormat=false` moved the file's mtime, and, launched
+with this command's argv and profile on a `documentCsv` seed, changed its bytes too (Calc
+quotes the text cells). On such a build the first case of the pair reads `copy: changed`, and
+`copy: seed` after a Save means no Save wrote at all. The guest's own build is unconfirmed, so
+that reading still needs the coordinator's manual guest read of the working copy's mtime with
+no reset, as r5 and r6 had.
+
+The replay and
 scripted traces are unchanged: tests pin their bytes against hashes recorded with origin/main's
 command.
 
@@ -918,8 +949,9 @@ myco-agent file reader. Rulings on #1224 (outer loop 2026-12-11 04:20Z and 06:02
   every typed text may be a credential (a `no-credential-input` rule holds it).
 - **The Windows key (#1339).** The policy reads a Meta, Cmd or Super modifier as the command
   key: Meta+S is a Save, Meta+C a copy, exactly as Ctrl+S and Ctrl+C. The C1 guest is Windows,
-  where that modifier is the Windows key, so Meta+S sent as written would be Win+S (Windows
-  Search): Calc would save nothing while the policy had counted a Save. So the desktop sends a
+  where that modifier is the Windows key, so Meta+S sent as written would be a Windows-key
+  chord, not Calc's Save (what Cua's Windows driver does with a `cmd`, `meta` or `super` name is
+  not in this repo), while the policy had counted a Save. So the desktop sends a
   chord the policy ALLOWED with its Meta written as Ctrl (`c1GuestKey`: `cmd+s` goes to Cua as
   `ctrl+s`), and the guest does what the policy counted. Ctrl and Meta together is never
   allowed, so the rewrite cannot turn a refused chord into an allowed one; every other action

@@ -17,12 +17,19 @@
  *   on, a Save opens the "Keep Current Format" prompt and writes nothing. With the warning off,
  *   or on an `.ods`, it writes the document.
  * - **The Windows key** (#1339). The guest is Windows: a chord with a Meta, Cmd, Super or Win
- *   modifier is a Windows-key chord, which the shell takes, not Calc. Win+S opens Windows Search,
+ *   modifier is a Windows-key chord, which the shell takes, not Calc (what Cua's Windows driver
+ *   does with a `cmd`/`meta`/`super` name is not in this repo; the fake assumes the worst case),
  *   so Meta+S, Cmd+S and Super+S save NOTHING, though the policy (`src/policy/chord.ts`) counts
  *   each as a Save. The fake reads the key the harness sent, as the guest does: the chord is
  *   split on `+` and each part trimmed; letter case is ignored in modifier names.
- * - **The document's modified flag** (UNO `isModified`): set by typing, cleared by a Save that
- *   writes. `uno_eval is_modified` reads it.
+ * - **The cell edit and the modified flag** (UNO `isModified`), as a local LibreOffice 24.2 run
+ *   showed (#1341 round-1 verdict): typed text sits in the cell editor and leaves the flag
+ *   false. Enter or Tab commits it (the flag is set); a Save that reaches Calc commits it first
+ *   (set), then writes (cleared) or opens the prompt (stays set). Escape drops it. A click
+ *   elsewhere is not modelled as a commit. A Save on an unmodified document still writes it
+ *   (Calc rewrites the file and its mtime moves). The fake writes the seed's own bytes then,
+ *   the worst case for the guest log; LibreOffice 24.2 re-quotes a `documentCsv` seed's text
+ *   cells, so its bytes change. `uno_eval is_modified` reads the flag.
  * - **The prompt** is modal: Enter or a click on "Use Text CSV Format!" (the default button)
  *   writes the document in its format; Escape or a click on "Use ODF Format!" writes nothing to
  *   the working copy (the ODF choice goes on to a Save As dialog, not modelled). Anything else
@@ -121,7 +128,10 @@ function isCtrlS(spec: string): boolean {
 export function fakeCalc(host: FakeCalcHost) {
   let open: string | undefined;
   let warn = true;
+  /** Text committed to the cell: what a write saves. */
   let typed = false;
+  /** Text typed and still in the cell editor: not in the document, the flag not set. */
+  let pending = false;
   let prompt = false;
   let menu = false;
   let modified = false;
@@ -133,12 +143,21 @@ export function fakeCalc(host: FakeCalcHost) {
     modified = false;
   };
 
+  /** Enter, Tab, or a Save reaching Calc: the cell edit goes into the document. */
+  const commit = () => {
+    if (!pending) return;
+    pending = false;
+    typed = true;
+    modified = true;
+  };
+
   function save(): void {
     if (open === undefined) return;
     if (prompt) {
       record.saves.push("swallowed");
       return;
     }
+    commit();
     if (warn && !/\.od[st]$/i.test(open)) {
       prompt = true;
       record.saves.push("prompted");
@@ -172,6 +191,7 @@ export function fakeCalc(host: FakeCalcHost) {
     launch(argv: readonly string[]): void {
       open = argv[argv.length - 1];
       typed = false;
+      pending = false;
       modified = false;
       prompt = false;
       menu = false;
@@ -191,7 +211,7 @@ export function fakeCalc(host: FakeCalcHost) {
       const at = { x: args.x, y: args.y };
       const key = name === "press_key" ? args.key : undefined;
       const click = (p: { x: number; y: number }) => name === "click" && near(at, p);
-      // A Windows-key chord goes to the Windows shell (Win+S: Search), never to Calc.
+      // A Windows-key chord goes to the Windows shell, never to Calc.
       if (typeof key === "string" && windowsChord(key).mods.has("win")) {
         record.windowsKey.push(key);
         return;
@@ -211,10 +231,9 @@ export function fakeCalc(host: FakeCalcHost) {
       }
       if (click(CALC_UI.fileMenu)) menu = true;
       else if (click(CALC_UI.toolbarSave) || chord) save();
-      else if (name === "type_text") {
-        typed = true;
-        modified = true;
-      }
+      else if (name === "type_text") pending = true;
+      else if (key === "enter" || key === "tab") commit();
+      else if (key === "escape") pending = false;
     },
   };
 }
