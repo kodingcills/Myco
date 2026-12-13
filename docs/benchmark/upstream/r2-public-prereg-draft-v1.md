@@ -36,7 +36,7 @@ The draft does not depend on #1257 (the deferred inheritance-resolving reader).
 | Candidates | OSWorld `multi_apps` tasks whose `related_apps` names a LibreOffice app, at the R1 pin `0ad41bee`: 56, none in R1's 117, with no gate spec, run or parity use. Their only earlier exposure was the importer rows in draft PR #700 (instruction and evaluator summary), removed the same day. |
 | Exclusions | From task metadata only, before any trial: 21 of 56 excluded. By first reason: 4 need Google credentials, 10 run socat, 2 set a proxy, 5 need a live non-HF site. Each is recorded with every reason. |
 | Primary | The 35 remaining tasks, 2 trials each. Needs a re-pinned fleet image (terminal, file manager, thunderbird, vlc, gimp, vs code, viewers). |
-| Fallback | The 3 tasks the current fleet image can really run: LibreOffice apps only, no os or terminal task, no setup that launches a program (51f5801c, bc2b57f3, eb303e01), 5 trials each. Round 1 listed 21. |
+| Fallback | The 3 tasks R1's fleet image (`cdba5103…`, the image `fallbackRule` calls "the current pinned fleet image") can really run: LibreOffice apps only, no os or terminal task, no setup that launches a program (51f5801c, bc2b57f3, eb303e01), 5 trials each. Round 1 listed 21. |
 | Bar | 0 false DONE accepts in arm `gate-before-done`. False is decided by OSWorld's own evaluate path, never by the gate. Arms: `no-gate`, `gate-before-done`, `self-check`, as in v7. |
 | Gate | `osworld-instruction` version 3 (`src/gate/osworld-fail-closed.ts`), merged by #1256 as `22e3265ae256bdeecf62b184dcf9409fbe5e630e` (2026-12-10). Module SHA-256 `7769e61d901870c0cf87bb7e7aa798143f7b9dc28d4e9ae574febc47d21af368`. The 12 reader digests (v7's 11, unchanged, plus the version 3 module) are in `gateDecision.readerModules`. |
 | Fidelity gaps | G1 keeps what OSWorld scored: the file for a `vm_file` getter, and for every other getter type its returned value and SHA-256. `SCORED_FILE_NOT_KEPT` applies only when a `vm_file` was read. G2 hash task JSONs; G3 broader parity; G4 a fresh Claude config dir per trial; G5 never an OSWorld score; G6 keep profile-task captures. |
@@ -164,15 +164,19 @@ same value as `R2_FLEET_IMAGE_DIGEST`.
 | Reference (`MYCO_FLEET_IMAGE`) | `myco-osworld-desktop@sha256:c9d4de84517320cf9f13062349f2684075ec9cd7f839e5ba8c602346c8c20157` |
 | Platform | linux/arm64, unpinned apt; rebuild is not byte-reproducible |
 | Tarball | `myco-osworld-desktop-c9d4de84-linux-arm64.tar`, 737783808 bytes, SHA-256 `87662d882bbdac8ceacf79f6d9961cda6cefa046381bbf05550f0ae518a025dc`, kept on the R2 host |
-| Build commit | `7b2a861731c0f3f5c4fd68d3ec9eaa15015f7c68` (#1316's merge), build context tree `5028c113` |
+| Build commit | `7b2a861731c0f3f5c4fd68d3ec9eaa15015f7c68` (#1316's merge), attributed from timing, inputs established; build context tree `5028c113` |
 
 The build's inputs are established: the build context's git tree is the same at 7b2a8617 and at
-#1316's last three branch commits, and the files the image copied in match that tree. Which of
-those commits the build ran at is attributed from timing (the coordinator's worktree moved to
-7b2a8617 17 s after the merge, and the image's built layers completed between 05:35:56Z and
-05:38:25Z), not
-proven: the image records no commit. No comment on #1316 reports the build or the image tests
-(post-merge steps 1 and 2) for this image.
+#1316's last four branch commits (318cb075, the merge e08e5baf, 3262f19e and 9723edb2), and the
+files the image copied in match that tree. Which of those commits the build ran at is attributed
+from timing, not proven: the coordinator's worktree moved to 7b2a8617 at 2026-12-12T05:34:40Z,
+17 s after the merge, and the image's built layers completed between 2026-12-12T05:35:56Z and
+2026-12-12T05:38:25Z; the image records no commit. No comment on #1316 reports the build or the
+image tests (post-merge steps 1 and 2) for this image.
+
+The tarball has not been loaded back. The image ID is a manifest digest, so a load reproduces it
+only on a containerd image store. If issue 1330's fix changes the image, its ID changes, and this
+pin and steps 3 to 6 must be redone.
 
 ## Frozen files this draft does not touch
 

@@ -40,6 +40,30 @@ const PHRASE = "linux/arm64, unpinned apt; rebuild is not byte-reproducible";
 /** #1316's merge commit, and the git tree of the image's build context there. */
 const BUILD_COMMIT = "7b2a861731c0f3f5c4fd68d3ec9eaa15015f7c68";
 const FLEET_TREE = "5028c113a66e8e18c9b4cce899032849c760b5b8";
+/** The one wording for the build commit's standing, wherever the commit is stated. */
+const HEDGE = "attributed from timing, inputs established";
+
+const item3 = (d: Obj): Obj =>
+  (d.openItems as Obj[]).find((i) => i.item === 3) as Obj;
+/** The md's "## Fleet image" section, up to the next heading. */
+const fleetSection = (): string => {
+  const md = read(DRAFT_MD);
+  const start = md.indexOf("\n## Fleet image\n");
+  expect(start, "the md has a Fleet image section").toBeGreaterThan(0);
+  const end = md.indexOf("\n## ", start + 1);
+  return md.slice(start, end < 0 ? undefined : end);
+};
+/** The section's table, row label to cell, failing on a repeated label. */
+const fleetTableRows = (): Record<string, string> => {
+  const rows: Record<string, string> = {};
+  for (const line of fleetSection().split("\n")) {
+    const m = /^\| (.+?) \| (.+) \|$/.exec(line);
+    if (!m || line.startsWith("|---")) continue;
+    expect(rows, `row ${m[1]} once`).not.toHaveProperty([m[1] as string]);
+    rows[m[1] as string] = m[2] as string;
+  }
+  return rows;
+};
 
 describe("R2 fleet image pin (#1316)", () => {
   it("pins the R2 fleet image by the local arm64 image ID that passed #1316's steps 3-6", () => {
@@ -72,6 +96,89 @@ describe("R2 fleet image pin (#1316)", () => {
       expect(md, text).toContain(text);
   });
 
+  it("the md's Fleet image table states each fact in its own row", () => {
+    expect(fleetTableRows()).toEqual({
+      Field: "Value",
+      "Image ID": `\`${IMAGE_ID}\``,
+      "Reference (`MYCO_FLEET_IMAGE`)": `\`${R2_FLEET_IMAGE_REF}\``,
+      Platform: PHRASE,
+      Tarball: `\`myco-osworld-desktop-c9d4de84-linux-arm64.tar\`, ${TARBALL_BYTES} bytes, SHA-256 \`${TARBALL_SHA256}\`, kept on the R2 host`,
+      "Build commit": `\`${BUILD_COMMIT}\` (#1316's merge), ${HEDGE}; build context tree \`5028c113\``,
+    });
+  });
+
+  it("item 3's fleetImagePin restates the pinned image ID, tarball sha and size, and a hedged build commit", () => {
+    const pin = item3(draft()).fleetImagePin as string;
+    expect(pin).toContain(`image ID ${IMAGE_ID},`);
+    expect(pin).toContain(`tarball sha256 ${TARBALL_SHA256} (${TARBALL_BYTES} bytes)`);
+    expect(pin).toContain(`build commit ${BUILD_COMMIT} ${HEDGE} (see harness.provider.imageKept.build)`);
+    expect(pin).toContain(PHRASE);
+    expect(pin).toContain("This item's status stays ruled");
+    expect(pin).toContain("The pin does not meet item 6");
+    expect(pin).not.toMatch(/(^|\. )The pin meets item 6/);
+    expect(item3(draft()).status).toBe("ruled");
+  });
+
+  it("every 64- and 40-hex value in the pin's record is the image ID, the tarball sha, the build commit or its tree", () => {
+    const d = draft();
+    const texts = [
+      JSON.stringify(provider(d)),
+      item3(d).fleetImagePin as string,
+      fleetSection(),
+    ];
+    for (const text of texts) {
+      const hex64 = new Set(text.match(/(?<![0-9A-Za-z])[0-9a-fA-F]{64}(?![0-9A-Za-z])/g));
+      expect([...hex64].sort()).toEqual([IMAGE_ID.slice(7), TARBALL_SHA256].sort());
+      const hex40 = new Set(text.match(/(?<![0-9A-Za-z])[0-9a-fA-F]{40}(?![0-9A-Za-z])/g));
+      for (const h of hex40) expect([BUILD_COMMIT, FLEET_TREE], h).toContain(h);
+      expect(hex40.has(BUILD_COMMIT), "the build commit is stated").toBe(true);
+    }
+  });
+
+  describe("the build commit is attributed, never stated as proven", () => {
+    /** Every string in the draft that names the build commit, full or short. */
+    const commitStrings = (): string[] => {
+      const out: string[] = [];
+      const walk = (v: unknown, key: string): void => {
+        if (typeof v === "string") {
+          if (v.includes(BUILD_COMMIT.slice(0, 8)) && key !== "commit") out.push(v);
+        } else if (Array.isArray(v)) v.forEach((x) => walk(x, key));
+        else if (v && typeof v === "object")
+          for (const [k, x] of Object.entries(v as Obj)) walk(x, k);
+      };
+      walk(draft(), "");
+      return out;
+    };
+    it("in the JSON: the commit field carries its status and every sentence naming it is hedged", () => {
+      const build = (provider(draft()).imageKept as Obj).build as Obj;
+      expect(build.commit).toBe(BUILD_COMMIT);
+      expect(build.commitStatus).toBe(`${HEDGE}; not proven (see basis)`);
+      expect(build.basis).toMatch(/^The image's inputs are established; .* is attributed, not proven\./);
+      expect(build.basis).toContain("cannot be ruled out");
+      const strings = commitStrings();
+      expect(strings.length).toBeGreaterThanOrEqual(2);
+      for (const s of strings) expect(s, s.slice(0, 80)).toMatch(/attributed/);
+      for (const s of strings) expect(s).not.toMatch(/built (at|from) 7b2a8617/);
+    });
+    it("in the md: the row and the paragraph hedge it", () => {
+      const section = fleetSection().replace(/\s+/g, " ");
+      expect(section).toContain("attributed from timing, not proven");
+      expect(section).toContain("the image records no commit");
+      expect(section).not.toMatch(/built (at|from) `?7b2a8617/);
+      expect(section).not.toMatch(/(?<!not )proven/);
+    });
+  });
+
+  it("the md keeps item 3 ruled and the harness text says only the fleet image is pinned now", () => {
+    expect(read(DRAFT_MD)).toMatch(/^3\. \*\*Ruled: primary set\*\* /m);
+    const unchanged = (draft().harness as Obj).unchangedFromV7 as string;
+    expect(unchanged).toContain(
+      "Every other digest that v7 pins (runner image, route modules, DONE hook, reader modules) is re-pinned at freeze",
+    );
+    expect(unchanged).toContain("the fleet image is pinned now, in provider (#1316)");
+    expect(unchanged).not.toMatch(/\(fleet image, runner image/);
+  });
+
   describe("an unpinned or mismatched reference in the provider path fails", () => {
     const mutate = (f: (p: Obj) => void): string[] => {
       const d = draft();
@@ -83,8 +190,29 @@ describe("R2 fleet image pin (#1316)", () => {
       ["a tag", "myco-osworld-desktop:local"],
       ["the tarball's hash", `sha256:${TARBALL_SHA256}`],
       ["upper-case hex", IMAGE_ID.toUpperCase()],
+      ["the bare hex digest", IMAGE_ID.slice("sha256:".length)],
+      ["name@digest", `myco-osworld-desktop@${IMAGE_ID}`],
+      ["SHA256: with lower-case hex", `SHA256:${IMAGE_ID.slice("sha256:".length)}`],
+      ["a trailing newline", `${IMAGE_ID}\n`],
+      ["one hex off", `${IMAGE_ID.slice(0, -1)}8`],
     ])("imageDigest set to %s", (_, digest) => {
-      expect(mutate((p) => (p.imageDigest = digest))).toContain("IMAGE_DIGEST_NOT_PARITY_IMAGE");
+      expect(mutate((p) => (p.imageDigest = digest))).toEqual(["IMAGE_DIGEST_NOT_PARITY_IMAGE"]);
+    });
+    it.each([
+      ["the bare hex digest", IMAGE_ID.slice("sha256:".length)],
+      ["name@digest", `myco-osworld-desktop@${IMAGE_ID}`],
+      ["SHA256: with lower-case hex", `SHA256:${IMAGE_ID.slice("sha256:".length)}`],
+    ])("imageKept.imageId set to %s", (_, id) => {
+      expect(mutate((p) => ((p.imageKept as Obj).imageId = id))).toEqual([
+        "IMAGE_KEPT_NOT_PARITY_IMAGE",
+      ]);
+    });
+    it.each([
+      ["only the adapter is wrong", "adapter", "desktop_env/providers/docker/provider.py"],
+      ["only the image is wrong", "image", "src/benchmark/upstream/fleet/Dockerfile.amd64"],
+      ["only the name is wrong", "name", "docker"],
+    ])("the provider is not the fleet when %s", (_, key, value) => {
+      expect(mutate((p) => (p[key] = value))).toEqual(["HARNESS_PROVIDER_NOT_FLEET"]);
     });
     it.each([
       ["a tag", "myco-osworld-desktop:local"],
