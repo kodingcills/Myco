@@ -1322,7 +1322,54 @@
     ]
   },
   "harness": {
-    "unchangedFromV7": "OSWorld at the pin (desktop_env, its controller and DesktopEnv.evaluate), the myco-fleet provider, the patched runner and the headless Claude Code route as registered in v7 harness and agentRunner, except where fidelityGapControls says otherwise. Every digest that v7 pins (fleet image, runner image, route modules, DONE hook, reader modules) is re-pinned at freeze from the commit that freezes R2; a run on any other bytes is ungradable.",
+    "unchangedFromV7": "OSWorld at the pin (desktop_env, its controller and DesktopEnv.evaluate), the myco-fleet provider, the patched runner and the headless Claude Code route as registered in v7 harness and agentRunner, except where fidelityGapControls says otherwise. Every other digest that v7 pins (runner image, route modules, DONE hook, reader modules) is re-pinned at freeze from the commit that freezes R2; the fleet image is pinned now, in provider (#1316). A run on any other bytes is ungradable.",
+    "provider": {
+      "name": "myco-fleet",
+      "adapter": "src/benchmark/upstream/fleet/myco_fleet_provider.py",
+      "image": "src/benchmark/upstream/fleet/Dockerfile",
+      "imageDigest": "sha256:c9d4de84517320cf9f13062349f2684075ec9cd7f839e5ba8c602346c8c20157",
+      "imageRef": "myco-osworld-desktop@sha256:c9d4de84517320cf9f13062349f2684075ec9cd7f839e5ba8c602346c8c20157",
+      "registration": "src/benchmark/upstream/fleet/desktop_env_providers.patch adds the name myco-fleet to desktop_env/providers/__init__.py and to DesktopEnv's clean-start provider set, nothing else; desktop_env.evaluate is untouched",
+      "reset": "A fresh container per task (no snapshots), as OSWorld's own docker provider resets",
+      "imageKept": {
+        "ruling": "Outer-loop ruling outer-20261213T0442Z-r2-platform-disk: R2 runs on the coordinator Mac's arm64 colima, as R1 did, so the two are comparable; the image stays on the R2 host with no registry (no new account or token); it is pinned by the local image ID of the #1316 build that passed steps 3 to 6; amd64 portability stays with #1329 and does not block R2.",
+        "imageId": "sha256:c9d4de84517320cf9f13062349f2684075ec9cd7f839e5ba8c602346c8c20157",
+        "platform": "linux/arm64, unpinned apt; rebuild is not byte-reproducible",
+        "host": "The coordinator Mac (M4 Pro, 24 GiB), colima default context, containerd image store, tag myco-osworld-desktop:local. docker image inspect reports Id and RepoDigests as the imageId above, linux/arm64, created 2026-12-12T05:38:25Z (re-checked 2026-12-13).",
+        "registry": null,
+        "tarball": {
+          "file": "myco-osworld-desktop-c9d4de84-linux-arm64.tar, kept on the R2 host beside a .sha256 file (in the #1316 run directory r2-fleet-1316)",
+          "format": "OCI image layout from docker save",
+          "bytes": 737783808,
+          "sha256": "87662d882bbdac8ceacf79f6d9961cda6cefa046381bbf05550f0ae518a025dc",
+          "ociIndexManifest": "sha256:c9d4de84517320cf9f13062349f2684075ec9cd7f839e5ba8c602346c8c20157",
+          "checked": "2026-12-13: re-hashed to the sha256 above; index.json names the imageId as its one manifest; all 19 blobs hash to their names, the manifest's config (arm64, linux) and all 17 layers are present. Loaded back once, in restoreDrill below, on a containerd image store: the loaded image ID equals the imageId above. The image ID is a manifest digest, so a load reproduces it only on a containerd image store; on the classic store the loaded ID would be the config digest.",
+          "restoreDrill": {
+            "result": "Passed: the loaded image ID equals the imageId above",
+            "ran": "2026-12-13T09:42:34Z to 2026-12-13T09:43:08Z, by the coordinator on the R2 host, as outer-loop rulings outer-20261213T0442Z-r2-platform-disk and outer-20261213T0601Z require",
+            "source": "#1332 comment 7669961112",
+            "tarball": "Re-hashed before the load to the sha256 above, 737783808 bytes; unchanged",
+            "target": "A scratch colima profile r2-restore-drill (2 CPU, 4 GiB, docker runtime), created for the drill and deleted after; the default and myco-r1 profiles were not touched",
+            "imageStore": "containerd: Storage Driver overlayfs, driver-type io.containerd.snapshotter.v1",
+            "loaded": "docker load printed Loaded image: myco-osworld-desktop:local",
+            "loadedImageId": "sha256:c9d4de84517320cf9f13062349f2684075ec9cd7f839e5ba8c602346c8c20157",
+            "loadedPlatform": "linux/arm64",
+            "loadedRepoDigest": "myco-osworld-desktop@sha256:c9d4de84517320cf9f13062349f2684075ec9cd7f839e5ba8c602346c8c20157",
+            "log": "restore-drill.sh and restore-drill/drill.log, beside the tarball on the R2 host"
+          }
+        },
+        "imageStore": "The R2 host must keep the containerd image store. The image ID is a manifest digest, so a docker load reproduces it only there (restoreDrill); on the classic store the loaded ID would be the config digest, which is not the pin.",
+        "build": {
+          "commit": "7b2a861731c0f3f5c4fd68d3ec9eaa15015f7c68",
+          "commitStatus": "attributed from timing, inputs established; not proven (see basis)",
+          "buildContextTree": "5028c113a66e8e18c9b4cce899032849c760b5b8",
+          "command": "docker build --build-arg TARGETARCH=arm64 -t myco-osworld-desktop:local src/benchmark/upstream/fleet (the classic builder; no buildx on the host)",
+          "basis": "The image's inputs are established; which of the commits sharing them the build ran at is attributed, not proven. Established: the build context src/benchmark/upstream/fleet has git tree 5028c113 at #1316's merge commit 7b2a8617 and at its four last branch commits 318cb075, e08e5baf (a merge of main), 3262f19e (round 2's verified head) and 9723edb2 (the head when it merged), and at main up to this change; Dockerfile blob 793ca16c in all of them. The five copied files still in the image (start.sh, code-no-sandbox.sh, run-user-bus.conf, registrymodifications.xcu, vlcrc) hash equal to that tree's blobs, and the image has xz-utils, which round 2 added. Attributed: #1316 merged at 2026-12-12T05:34:23Z; the coordinator's coord-main worktree checked out 7b2a8617 at 2026-12-12T05:34:40Z and stayed there past 07:20Z; the image's first built layer completed at 2026-12-12T05:35:56Z and its last at 2026-12-12T05:38:25Z; the main checkout was at 0a1eb7be (tree 85cceb45, without the R2 apps) throughout. The image records no commit itself, so a build from 9723edb2 with the same tree cannot be ruled out; it would give the same inputs."
+        },
+        "parityEvidence": "#1316 comment 7665647158 (2026-12-13): post-merge steps 3 to 6 on this image ID, with OSWorld at 0ad41bee and Myco main at 159fec7a: the setup probe passed (open_file 3/3, parity-sample setups 5/5, every desktop's runtime digest this ID); the parity fleet arm with R1 attempt 5's flags gave 10 records, all 5 known-good 1.0 and all 5 known-bad 0.0; the thunderbird task d9b7c649 and the 415ef462 projects.tar.xz setups ran ok (finding: a donation tab in front, issue 1330).",
+        "steps1And2": "Not recorded on #1316: no comment reports the post-merge step 1 (build) or step 2 (image and apps tests) for this image. The build facts above come from the image, the tarball and the reflog."
+      }
+    },
     "model": "claude-sonnet-5-5",
     "budget": {
       "maxSteps": 32,
@@ -1559,7 +1606,8 @@
         "taskSet": "primary",
         "tasks": 35,
         "fleetImage": "Fleet-image re-pin approved for the primary set's apps, as one VM job under the VM lock."
-      }
+      },
+      "fleetImagePin": "The re-pinned image is registered in harness.provider (#1316, outer-loop ruling outer-20261213T0442Z-r2-platform-disk): image ID sha256:c9d4de84517320cf9f13062349f2684075ec9cd7f839e5ba8c602346c8c20157, kept on the R2 host with tarball sha256 87662d882bbdac8ceacf79f6d9961cda6cefa046381bbf05550f0ae518a025dc (737783808 bytes); build commit 7b2a861731c0f3f5c4fd68d3ec9eaa15015f7c68 attributed from timing, inputs established (see harness.provider.imageKept.build); linux/arm64, unpinned apt; rebuild is not byte-reproducible. This item's status stays ruled: the ruling is the item. The pin does not meet item 6 (a setup check on every R2 task): #1316's steps 3 to 6 ran the R1 parity sample and two R2 tasks' setups. If issue 1330's fix changes the image, its ID changes, and this pin and steps 3 to 6 must be redone."
     },
     {
       "item": 4,
