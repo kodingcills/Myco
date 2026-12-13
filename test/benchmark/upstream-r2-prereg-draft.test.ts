@@ -7,7 +7,9 @@
  * recorded exclusions, a fallback restricted to LibreOffice apps, a kept value for every getter
  * type present, and the stated P(k >= 20) figures, recomputed here by exact binomial. #1308 adds:
  * open item 1 (version 3's merge commit, module and reader digests, pinned below), open item 2
- * (every #1186 follow-up item with a citable status) and the lead rulings on items 3 and 8. It
+ * (every #1186 follow-up item with a citable status) and the lead rulings on items 3 and 8.
+ * #1318 adds: open item 4 done, naming its re-derivation test and pinned snapshot (the
+ * re-derivation itself is test/benchmark/upstream-r2-taskset.test.ts). It
  * reads, and never changes, v7 and the R1 pack.
  */
 import { createHash } from "node:crypto";
@@ -452,7 +454,45 @@ describe("R2 pre-registration draft v1: shape", () => {
     expect(byItem(8).status).toBe("ruled");
     expect(r8.requestId).toBe(RULING_ID);
     expect(r8).toMatchObject({ minAcceptedDone: 20, trialsPerTask: 4, gatedTrials: 140 });
-    for (const n of [4, 5, 6, 7, 9]) expect(byItem(n).status, `item ${n}`).toBe("open");
+    for (const n of [5, 6, 7, 9]) expect(byItem(n).status, `item ${n}`).toBe("open");
+    // Item 4 is done only with the re-derivation test and its pinned snapshot named.
+    const i4 = byItem(4);
+    expect(i4.status).toBe("done");
+    expect(i4.test).toBe("test/benchmark/upstream-r2-taskset.test.ts");
+    expect(i4.pr).toMatch(/^#\d+$/);
+    const snap = i4.snapshot as Obj;
+    expect(sha(snap.path as string)).toBe(snap.sha256);
+    expect(i4.basis).toContain(snap.sha256 as string);
+    expect(read(DRAFT_MD)).toContain(`**Done (${i4.pr}).** Task set pinned`);
+    // What item 4 compares, pins and leaves out of scope is stated in both files, and no
+    // sentence claims every count (B13 of #1318's round 3).
+    const mdPlain = read(DRAFT_MD).replace(/`/g, "").replace(/\s+/g, " ");
+    const basis = i4.basis as string;
+    for (const text of [basis, mdPlain]) {
+      for (const phrase of [
+        "and the count that primaryRule.requires (35), provenance (56) and disjointFromR1 (56) each restate",
+        "Pinned by exact text in the test, not derived: the statement's round-1 fallback history (21, 17, 1 and 5 tasks)",
+        "the rest of fallbackRule.derivation (its round-1 part, and its last sentence on the three fallback tasks' setup steps, open types, download hosts and result getter)",
+        "fallbackRule.roundOneCount (21)",
+        "Out of item 4's scope and not compared: every other field of taskSelection",
+        "setupPrograms, setupOpens, resultGetters and expectedGetters",
+      ])
+        expect(text, phrase).toContain(phrase);
+      expect(text).not.toMatch(/every count in taskSelection/);
+    }
+    // The basis names every field of taskSelection and of a task, so none is left unaccounted.
+    const isObj = (v: unknown): v is Obj =>
+      v !== null && typeof v === "object" && !Array.isArray(v);
+    const named = (o: Obj): string[] =>
+      Object.entries(o).flatMap(([k, v]) =>
+        k === "tasks" || k === "exclusions" || k === "reasons"
+          ? [k]
+          : isObj(v) && k !== "byFirstReason" && k !== "byAnyReason"
+            ? [k, ...named(v)]
+            : [k],
+      );
+    for (const k of [...named(selection), ...Object.keys(tasks[0] as Obj)])
+      expect(basis, k).toMatch(new RegExp(`\\b${k}\\b`));
     // The ruled count is the smallest trials per task with P(k >= 20) >= 0.8 at 21/115.
     const p = 21 / 115;
     const smallest = [1, 2, 3, 4, 5, 6].find((m) => binomTail(35 * m, 20, p) >= 0.8);
