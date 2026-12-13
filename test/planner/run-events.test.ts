@@ -18,13 +18,15 @@ import {
   readFileSync,
   rmSync,
   symlinkSync,
+  unlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterAll, afterEach, describe, expect, it } from "vitest";
 import { PLAN_RUN_EXIT, type PlanRunHooks, planRunMain } from "../../src/planner/cli.ts";
 import { RUN_EVENTS_SCHEMA, runEventsWriter } from "../../src/planner/events.ts";
+import { SEALED_MARKER } from "../../src/planner/seal.ts";
 
 const REPO = join(import.meta.dirname, "..", "..");
 const FIX = join(import.meta.dirname, "fixtures", "plan-run");
@@ -32,7 +34,14 @@ const EXAMPLES = join(REPO, "examples", "planner");
 const RUN_ID = "run-1";
 const DIAMOND_ORDER = ["root", "m-right", "z-left", "sink"];
 
-process.env.MYCO_PLANNER_SEAL_STORE = mkdtempSync(join(tmpdir(), "myco-plan-events-seals-"));
+const SEAL_STORE = mkdtempSync(join(tmpdir(), "myco-plan-events-seals-"));
+const previousStore = process.env.MYCO_PLANNER_SEAL_STORE;
+process.env.MYCO_PLANNER_SEAL_STORE = SEAL_STORE;
+afterAll(() => {
+  rmSync(SEAL_STORE, { recursive: true, force: true });
+  if (previousStore === undefined) delete process.env.MYCO_PLANNER_SEAL_STORE;
+  else process.env.MYCO_PLANNER_SEAL_STORE = previousStore;
+});
 
 const dirs: string[] = [];
 afterEach(() => {
@@ -962,5 +971,158 @@ describe("#1311 A: a failed write is never swallowed", () => {
     expect(events).toHaveLength(3);
     expect(kindsOf(events)).not.toContain("run-ended");
     expect(readTrace(argv).exit.name).toBe("ALL_VERIFIED");
+  });
+
+  it("a run that does not end ALL_VERIFIED reports the stop on stderr too (STEP_REFUTED)", async () => {
+    const argv = args({ "--agent": `scripted:${join(FIX, "agent-claim-only-m-right.json")}` });
+    let calls = 0;
+    let err = "";
+    const code = await planRunMain(
+      argv,
+      { out: () => {}, err: (t) => (err += t) },
+      {},
+      undefined,
+      undefined,
+      {
+        append: (fd, line) => {
+          calls += 1;
+          if (calls === 3) throw new Error("disk full");
+          writeFileSync(fd, line);
+        },
+      },
+    );
+    expect(code).toBe(PLAN_RUN_EXIT.STEP_REFUTED);
+    expect(err).toContain(
+      "myco plan run: the events file stopped at seq 2; the trace is the record",
+    );
+    expect(kindsOf(readEvents(flagValue(argv, "--events")))).toEqual([
+      "run-started",
+      "plan-approved",
+    ]);
+    expect(readTrace(argv).exit.name).toBe("STEP_REFUTED");
+  });
+});
+
+/** Run the CLI with the given hooks; the evidence root's run directory is listed after. */
+async function runWithHooks(argv: readonly string[], hooks: PlanRunHooks) {
+  const agent: string[] = [];
+  let out = "";
+  let err = "";
+  const code = await planRunMain(
+    argv,
+    { out: (t) => (out += t), err: (t) => (err += t) },
+    {
+      ...hooks,
+      onAgentStep: (id) => {
+        agent.push(id);
+        hooks.onAgentStep?.(id);
+      },
+    },
+  );
+  return { code, out, err, agent };
+}
+
+describe("#1311 A round 2 (B2): the fail-closed checks on --events, each pinned by behaviour", () => {
+  it("T1: a file that appears at the --events path after the argument check is never overwritten: it keeps its bytes and the stop is reported at seq 0", async () => {
+    const argv = args();
+    const events = flagValue(argv, "--events");
+    const theirs = "someone else's bytes\n";
+    const r = await runWithHooks(argv, { onRegister: () => writeFileSync(events, theirs) });
+    expect(r.code).toBe(PLAN_RUN_EXIT.ALL_VERIFIED);
+    expect(readFileSync(events, "utf8")).toBe(theirs);
+    expect(r.err).toContain(
+      "myco plan run: the events file stopped at seq 0; the trace is the record",
+    );
+    expect(readTrace(argv).exit.name).toBe("ALL_VERIFIED");
+  });
+
+  it("T2: the events land in the folder that was checked, even if its spelling is re-pointed into the evidence root before the first event", async () => {
+    const base = tempDir("myco-plan-events-repoint-");
+    const safe = join(base, "safe");
+    const alias = join(base, "alias");
+    mkdirSync(safe);
+    symlinkSync(safe, alias, "dir");
+    const root = seededRoot();
+    const runDir = join(root, RUN_ID);
+    const before = readdirSync(runDir).sort();
+    const argv = args({ "--evidence-root": root, "--events": join(alias, "events.jsonl") });
+    const r = await runWithHooks(argv, {
+      onRegister: () => {
+        unlinkSync(alias);
+        symlinkSync(runDir, alias, "dir");
+      },
+    });
+    expect(r.code).toBe(PLAN_RUN_EXIT.ALL_VERIFIED);
+    expect(r.err).not.toContain("the events file stopped");
+    expect(readdirSync(runDir)).not.toContain("events.jsonl");
+    // The run directory gains nothing but its seal marker.
+    expect(readdirSync(runDir).sort()).toEqual([...before, SEALED_MARKER].sort());
+    const written = readEvents(join(safe, "events.jsonl"));
+    expectWellFormed(written);
+    expect(written.at(-1)).toMatchObject({ kind: "run-ended" });
+  });
+
+  it("T3: a dangling symlink at the --events path counts as existing: exit 3, nothing acts, and its target is not created", async () => {
+    const base = tempDir("myco-plan-events-dangling-");
+    const target = join(base, "target.jsonl");
+    const link = join(base, "events.jsonl");
+    symlinkSync(target, link);
+    const argv = args({ "--events": link });
+    const r = await runWithHooks(argv, {});
+    expect(r.code).toBe(PLAN_RUN_EXIT.USAGE);
+    expect(r.err).toContain("--events already exists");
+    expect(r.agent).toEqual([]);
+    expect(existsSync(target)).toBe(false);
+    expect(existsSync(flagValue(argv, "--trace"))).toBe(false);
+  });
+
+  it("T4: a --events whose folder part is a file is usage: exit 3, nothing acts, no trace", async () => {
+    const base = tempDir("myco-plan-events-notdir-");
+    writeFileSync(join(base, "file.txt"), "a file\n");
+    const argv = args({ "--events": join(base, "file.txt", "events.jsonl") });
+    const r = await runWithHooks(argv, {});
+    expect(r.code).toBe(PLAN_RUN_EXIT.USAGE);
+    expect(r.err).toContain("--events must be in an existing folder");
+    expect(r.agent).toEqual([]);
+    expect(existsSync(flagValue(argv, "--trace"))).toBe(false);
+    expect(readFileSync(join(base, "file.txt"), "utf8")).toBe("a file\n");
+  });
+
+  it("T5: --events and --trace that differ only in Unicode form (NFC against NFD, both ways round) are refused: exit 3, the folder stays empty", async () => {
+    const nfc = "tracé.json";
+    const nfd = "tracé.json";
+    expect(nfc).not.toBe(nfd);
+    expect(nfc.normalize("NFC")).toBe(nfd.normalize("NFC"));
+    for (const [trace, events] of [
+      [nfc, nfd],
+      [nfd, nfc],
+    ] as const) {
+      const out = tempDir("myco-plan-events-nfc-");
+      const argv = args({ "--trace": join(out, trace), "--events": join(out, events) });
+      const r = await runWithHooks(argv, {});
+      expect(r.code).toBe(PLAN_RUN_EXIT.USAGE);
+      expect(r.err).toContain("--events must not be the --trace file");
+      expect(r.agent).toEqual([]);
+      expect(readdirSync(out)).toEqual([]);
+    }
+  });
+
+  it("T6: the folder directly above the evidence root is outside it: the run goes on and the events end in run-ended", async () => {
+    const base = tempDir("myco-plan-events-above-");
+    const root = join(base, "root");
+    mkdirSync(join(root, RUN_ID), { recursive: true });
+    for (const id of DIAMOND_ORDER)
+      copyFileSync(join(FIX, "state", "empty.json"), join(root, RUN_ID, `${id}.json`));
+    const events = join(base, "events.jsonl");
+    const argv = args({ "--evidence-root": root, "--events": events });
+    const r = await runWithHooks(argv, {});
+    expect(r.code).toBe(PLAN_RUN_EXIT.ALL_VERIFIED);
+    const written = readEvents(events);
+    expectWellFormed(written);
+    expect(written.at(-1)).toMatchObject({
+      kind: "run-ended",
+      exit: { code: 0, name: "ALL_VERIFIED" },
+    });
+    expect(readdirSync(root)).toEqual([RUN_ID]);
   });
 });
