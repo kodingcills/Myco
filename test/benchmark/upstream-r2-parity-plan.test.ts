@@ -136,6 +136,10 @@ describe("R2 parity plan: the seeded sample re-derives from the seed and the tas
       { seed: 7, ids: ids200 }, // n > setsize: the set branch
       { seed: 99, ids: ids200.slice(0, 50), k: 5 }, // k <= 5: setsize 21, set branch
       { seed: 99, ids: ids200.slice(0, 21), k: 5 }, // pool branch at the boundary
+      // Set branch with a collision, so the re-draw (`while (selected.has(j))`) is exercised:
+      // CPython's own _randbelow repeats an index for these seeds (verifier round 1, B4).
+      { seed: 5, ids: ids200 },
+      { seed: 2, ids: ids200.slice(0, 50), k: 5 },
     ];
     const py = python(cases);
     cases.forEach((c, i) => {

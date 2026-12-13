@@ -54,6 +54,16 @@ def expected_config(task_id):
     return raw if task_id[:8] in HF_OTHER_REVISION else hf.pin_example(raw)
 
 
+def downloaded_paths(steps):
+    return [f["path"] for s in steps if s["type"] == "download" for f in s["parameters"]["files"]]
+
+
+def opened_only_paths(steps):
+    downloaded = downloaded_paths(steps)
+    return [s["parameters"]["path"] for s in steps
+            if s["type"] == "open" and s["parameters"]["path"] not in downloaded]
+
+
 class ParityShim:
     """The real osworld_parity, except load_task skips the HF pin for HF_OTHER_REVISION only."""
 
@@ -120,6 +130,8 @@ class Fleet:
         assert json["shell"] is False and command[:2] == ["stat", "--format=%F|%s"], command
         path = command[2]
         env.stats.append(path)
+        if path in env.dirs:
+            return Response({"returncode": 0, "output": "directory|4096\n"})
         if path in env.fs:
             return Response({"returncode": 0, "output": "regular file|%d\n" % env.fs[path]})
         return Response({"returncode": 1, "output": "", "error": "No such file"})
@@ -134,6 +146,7 @@ class FakeEnv:
         self.http_server = "http://fake-desktop-%d" % n
         self.image_digest = PROVIDER["imageDigest"]
         self.fs = {}
+        self.dirs = set()
         self.stats = []
         self.steps = None
         self.cache = None
@@ -169,6 +182,14 @@ class FakeEnv:
             last = [p for s in steps if s["type"] == "download" for p in
                     [f["path"] for f in s["parameters"]["files"]]][-1]
             del self.fs[last]
+        if self.fault_name == "directory":
+            # The setup left a directory, not a file, at its first downloaded path.
+            first = downloaded_paths(steps)[0]
+            del self.fs[first]
+            self.dirs.add(first)
+        if self.fault_name == "open missing":
+            # A path the setup only opens (no download writes it) is absent afterwards.
+            del self.fs[opened_only_paths(steps)[-1]]
         if self.fault_name == "false":
             return False
         if self.fault_name == "none":
@@ -304,26 +325,64 @@ class SetupCheckTest(unittest.TestCase):
             if t["taskId"][:8] not in faults:
                 self.assertEqual(t["status"], "pass", t["taskId"])
 
-    def test_a_desktop_on_another_image_fails_without_running_setup(self):
-        fleet = Fleet()
-        real = fleet.make_env_for
-
-        def other_image(osworld, provider):
-            make = real(osworld, provider)
-
-            def wrong():
-                env = make()
-                if len(fleet.envs) == 3:
-                    env.image_digest = OTHER_DIGEST
-                return env
-            return wrong
-        fleet.make_env_for = other_image
-        code, _, _ = self.run_check(fleet)
+    def test_a_directory_or_an_absent_opened_file_fails_file_missing(self):
+        # "Must be a regular file": a directory at a downloaded path is not present. And an
+        # opened path that no download writes, absent after setup, fails the same way.
+        configs = {i: expected_config(i)["config"] for i in IDS}
+        dir_task = next(i for i in IDS if downloaded_paths(configs[i]))
+        open_task = next((i for i in IDS if i != dir_task and opened_only_paths(configs[i])), None)
+        self.assertIsNotNone(open_task, "no primary task opens a path it does not download")
+        fleet = Fleet({dir_task: "directory", open_task: "open missing"})
+        code, stdout, _ = self.run_check(fleet)
         self.assertEqual(code, 1)
-        third = self.report()["tasks"][2]
-        self.assertEqual((third["status"], third["codes"]), ("fail", ["IMAGE_DIGEST_MISMATCH"]))
-        self.assertIsNone(fleet.envs[2].steps)
-        self.assertTrue(fleet.envs[2].closed)
+        self.assertEqual(stdout.split()[:2], ["FAIL", "33/35"])
+        by = {t["taskId"]: t for t in self.report()["tasks"]}
+        for task_id, path, kind, size in (
+                (dir_task, downloaded_paths(configs[dir_task])[0], "directory", 4096),
+                (open_task, opened_only_paths(configs[open_task])[-1], None, None)):
+            rec = by[task_id]
+            self.assertEqual((rec["status"], rec["codes"], rec["setupReturned"]),
+                             ("fail", ["FILE_MISSING"], True), task_id)
+            bad = [f for f in rec["files"] if not f["present"]]
+            self.assertEqual(bad, [{"path": path, "present": False, "kind": kind, "bytes": size}])
+        for t in by.values():
+            if t["taskId"] not in (dir_task, open_task):
+                self.assertEqual(t["status"], "pass", t["taskId"])
+
+    def test_a_desktop_on_another_image_fails_without_running_setup(self):
+        # Another digest, a None digest, or no image_digest attribute at all (the script reads
+        # it with a None default): each fails that task before setup runs.
+        for variant in ("other", "none", "unset"):
+            fleet = Fleet()
+            real = fleet.make_env_for
+
+            def other_image(osworld, provider, fleet=fleet, real=real, variant=variant):
+                make = real(osworld, provider)
+
+                def wrong():
+                    env = make()
+                    if len(fleet.envs) == 3:
+                        if variant == "other":
+                            env.image_digest = OTHER_DIGEST
+                        elif variant == "none":
+                            env.image_digest = None
+                        else:
+                            del env.image_digest
+                    return env
+                return wrong
+            fleet.make_env_for = other_image
+            code, _, _ = self.run_check(fleet)
+            self.assertEqual(code, 1, variant)
+            r = self.report()
+            third = r["tasks"][2]
+            want = OTHER_DIGEST if variant == "other" else None
+            self.assertEqual((third["status"], third["codes"], third["runtimeImageDigest"]),
+                             ("fail", ["IMAGE_DIGEST_MISMATCH"], want), variant)
+            self.assertEqual((r["passed"], r["failed"]), (34, 1), variant)
+            self.assertIsNone(fleet.envs[2].steps)
+            self.assertIsNone(fleet.envs[2].cache)
+            self.assertTrue(fleet.envs[2].closed)
+            self.out.unlink()
 
     def test_a_changed_task_file_fails_that_task_before_any_desktop(self):
         osworld = self.tmp / "osworld"
@@ -342,8 +401,12 @@ class SetupCheckTest(unittest.TestCase):
             self.assertEqual(code, 2)
             self.assertEqual(stderr.strip(), "REFUSED: " + name)
 
+        repo, _, digest = PROVIDER["imageRef"].partition("@")
+        self.assertEqual(digest, PROVIDER["imageDigest"])
         for image in ("", PROVIDER["imageRef"].replace("c9d4", "c9d5"),
-                      "myco-osworld-desktop:local", PROVIDER["imageRef"] + " "):
+                      "myco-osworld-desktop:local", PROVIDER["imageRef"] + " ",
+                      # The pinned digest under another repository name: not exactly imageRef.
+                      "other-repo@" + digest, "docker.io/library/" + repo + "@" + digest):
             os.environ["MYCO_FLEET_IMAGE"] = image
             fleet = Fleet()
             code, _, err = self.run_check(fleet)
