@@ -208,27 +208,32 @@ describe("myco plan preflight: the guest end of plan run --live, with no plan, k
         hostStateFile: join(ws.work, "missing.csv"),
         guestVm: ws.vmDir,
       }),
-    ).rejects.toThrow("working copy");
+      // Was: the RealAgentRefused text "working copy". A set-up stage now fails with its closed
+      // harness code only (#1224 c1-live-001-r2; CLAUDE.md section 6).
+    ).rejects.toThrow(/^guest-setup-working-copy$/);
     await viaRun.guest.close();
     expect(viaPreflight.log).toEqual(viaRun.log);
     expect(viaPreflight.logLines).toEqual(viaRun.logLines);
   });
 
   for (const [at, index] of C1_PREFLIGHT_STAGES.map((s, i) => [s, i] as const)) {
-    it(`a failed stage ends the preflight; no later stage runs (${at}): exit 8, the stage named`, async () => {
+    // #1224 c1-live-001-r2: was exit 8 (AGENT_FAILED's number). A guest that is not ready is a
+    // harness fault and no agent runs here, so it is HARNESS_HALT's 11, as `run` now exits.
+    it(`a failed stage ends the preflight; no later stage runs (${at}): exit 11, the stage named`, async () => {
       const ws = workspace();
       const host = fakeGuest(ws.vmDir, at);
       const r = await preflight(ws, okArgs(ws), { preflight: host.guest.preflight });
       expect(r.code).toBe(PLAN_PREFLIGHT_EXIT.GUEST_NOT_READY);
-      expect(r.code).toBe(PLAN_RUN_EXIT.AGENT_FAILED);
+      expect(r.code).toBe(PLAN_RUN_EXIT.HARNESS_HALT);
+      expect(r.code).not.toBe(PLAN_RUN_EXIT.AGENT_FAILED);
       expect(r.doc).toEqual({
         schema: PREFLIGHT_RESULT_SCHEMA,
-        exit: { code: 8, name: "GUEST_NOT_READY" },
+        exit: { code: 11, name: "GUEST_NOT_READY" },
         passed: C1_PREFLIGHT_STAGES.slice(0, index),
         failed: at,
       });
       // Reports the stage, never the error text.
-      expect(r.err).toBe(`myco plan preflight: GUEST_NOT_READY at ${at} (exit 8)\n`);
+      expect(r.err).toBe(`myco plan preflight: GUEST_NOT_READY at ${at} (exit 11)\n`);
       const calls = host.log.map((c) => c[0]);
       if (index < 3) expect(calls).not.toContain("newTunnel");
       if (index < 4) expect(calls).not.toContain("ping");

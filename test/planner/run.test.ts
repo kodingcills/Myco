@@ -16,6 +16,8 @@ import {
   GATE_ADAPTER_THREW,
   GATE_RESULT_WRONG_RUN,
   GATE_RESULT_WRONG_STEP,
+  HARNESS_FAULT_UNKNOWN,
+  PlanHarnessFault,
   planGate,
   type RoundTrace,
   runApprovedPlan,
@@ -282,6 +284,110 @@ describe("runPlan fails closed on a misbehaving gate adapter", () => {
     expect(result.verified).toEqual(["root", "m-right"]);
     // The failed step never went to the gate, and nothing after it ran.
     expect(checked).toEqual(["root", "m-right"]);
+  });
+
+  // #1224 c1-live-001-r2, CLAUDE.md section 6: a harness fault under the agent is never an
+  // agent outcome. The earlier rounds stay; the faulted step never reaches the gate.
+  it("an agent whose harness faults ends HARNESS_HALT with the fault's code and the earlier rounds kept", async () => {
+    const checked: string[] = [];
+    const counting: StepGate = {
+      check: async (id) => {
+        checked.push(id);
+        return fakeResult(id, "verified", true);
+      },
+    };
+    const faulty = {
+      performStep: async (step: { id: string }) => {
+        if (step.id === "z-left") throw new PlanHarnessFault("guest-setup-uno");
+        return { claim: "done" };
+      },
+    };
+    const result = await runPlan(plan, { agent: faulty, gate: counting, maxRounds: 10 });
+    expect(result.outcome).toEqual({
+      kind: "HARNESS_HALT",
+      stepId: "z-left",
+      code: "guest-setup-uno",
+    });
+    expect(result.trace.map((r) => r.stepId)).toEqual(["root", "m-right"]);
+    expect(result.verified).toEqual(["root", "m-right"]);
+    expect(checked).toEqual(["root", "m-right"]);
+  });
+
+  it("a harness fault on the first step halts before any gate call", async () => {
+    const checked: string[] = [];
+    const gate: StepGate = {
+      check: async (id) => {
+        checked.push(id);
+        return fakeResult(id, "verified", true);
+      },
+    };
+    const faulty = {
+      performStep: () => {
+        throw new PlanHarnessFault("guest-setup-launch");
+      },
+    };
+    const result = await runPlan(plan, { agent: faulty, gate, maxRounds: 10 });
+    expect(result.outcome).toEqual({
+      kind: "HARNESS_HALT",
+      stepId: "root",
+      code: "guest-setup-launch",
+    });
+    expect(result.trace).toEqual([]);
+    expect(checked).toEqual([]);
+  });
+
+  it("only a PlanHarnessFault halts: an Error whose name or message says harness is still AGENT_FAILED", async () => {
+    const gate: StepGate = { check: async (id) => fakeResult(id, "verified", true) };
+    const lookalike = Object.assign(new Error("guest-setup-uno"), {
+      name: "PlanHarnessFault",
+      code: "guest-setup-uno",
+    });
+    const result = await runPlan(plan, {
+      agent: {
+        performStep: () => {
+          throw lookalike;
+        },
+      },
+      gate,
+      maxRounds: 10,
+    });
+    expect(result.outcome).toEqual({ kind: "AGENT_FAILED", stepId: "root" });
+  });
+
+  it("a subclass of PlanHarnessFault halts too (N7, round 1)", async () => {
+    class GuestFault extends PlanHarnessFault {}
+    const gate: StepGate = { check: async (id) => fakeResult(id, "verified", true) };
+    const result = await runPlan(plan, {
+      agent: {
+        performStep: () => {
+          throw new GuestFault("guest-setup-uno");
+        },
+      },
+      gate,
+      maxRounds: 10,
+    });
+    expect(result.outcome).toEqual({
+      kind: "HARNESS_HALT",
+      stepId: "root",
+      code: "guest-setup-uno",
+    });
+  });
+
+  it("a PlanHarnessFault keeps only a short fixed code: free text becomes harness-fault-unknown", () => {
+    expect(new PlanHarnessFault("guest-setup-uno").code).toBe("guest-setup-uno");
+    expect(new PlanHarnessFault("guest-setup-uno").message).toBe("guest-setup-uno");
+    for (const text of [
+      "UNO socket timed out at C:\\Users\\op\\secret.csv",
+      "Guest-Setup",
+      "",
+      "a".repeat(65),
+      "-leading-dash",
+    ]) {
+      const fault = new PlanHarnessFault(text);
+      expect(fault.code).toBe(HARNESS_FAULT_UNKNOWN);
+      expect(fault.message).toBe(HARNESS_FAULT_UNKNOWN);
+    }
+    expect(new PlanHarnessFault("a".repeat(64)).code).toBe("a".repeat(64));
   });
 
   it("refuses an invalid plan and a bad round limit", async () => {

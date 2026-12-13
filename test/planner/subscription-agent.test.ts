@@ -37,6 +37,8 @@ import {
   type SpawnFn,
 } from "../../src/pilot/claude-cli.ts";
 import {
+  HARNESS_FAULT_STAGE,
+  HARNESS_FAULT_TEXT,
   PLAN_RUN_EXIT,
   PLAN_RUN_USAGE,
   type PlanRunHooks,
@@ -47,7 +49,7 @@ import {
 } from "../../src/planner/cli.ts";
 import { LIVE_MODEL } from "../../src/planner/live-agent.ts";
 import type { DesktopEffect, PlanDesktop } from "../../src/planner/real-agent.ts";
-import type { AgentStep } from "../../src/planner/run.ts";
+import { type AgentStep, PlanHarnessFault } from "../../src/planner/run.ts";
 import {
   comparableWithC1ApiArm,
   MAX_TRANSIENT_RETRIES,
@@ -2099,6 +2101,62 @@ describe("N2: the catch-all fault, the decoder the quota rule asks, the served m
     expect(r.trace.refusal).toMatchObject({ stage: "model-route", code: "planner-fault-unknown" });
     expect(r.trace.agent.subscription.halt).toMatchObject({ code: "planner-fault-unknown" });
     expect(r.err).not.toContain("ENOSPC");
+    expect(claude.calls).toEqual([]);
+  });
+
+  // #1224 c1-live-001-r2: the user message is built by the harness from the harness's own
+  // screenshot, before any call. A throw there was uncaught and ended the step AGENT_FAILED;
+  // it is a harness fault, so the run halts planner-input-unbuildable.
+  it("a model input that cannot be built from the screenshot halts planner-input-unbuildable, no call made", async () => {
+    const ws = workspace();
+    const claude = fakeClaude(ok([...EDIT, ...LOG]));
+    const desk = fakeDesktop();
+    // A data field JSON cannot encode: building the stream-json message throws.
+    const unencodable = { mimeType: "image/png", data: 1n } as unknown as Screenshot;
+    const r = await run(ws, subArgs(ws), {
+      desktop: (step) => ({ ...desk.desktop(step), screenshot: async () => unencodable }),
+      subscription: seam(claude),
+    });
+    expect(r.code).toBe(PLAN_RUN_EXIT.HARNESS_HALT);
+    expect(r.trace.outcome).toBeNull();
+    expect(r.trace.refusal).toMatchObject({
+      stage: "model-route",
+      code: "planner-input-unbuildable",
+      stepId: "title-note",
+    });
+    expect(r.trace.agent.subscription.halt).toMatchObject({ code: "planner-input-unbuildable" });
+    expect(r.trace.agent.subscription.calls).toBe(0);
+    expect(claude.calls).toEqual([]);
+    expect(desk.actions).toEqual([]);
+    expect(r.err).not.toContain("BigInt");
+  });
+
+  // The run c1-live-001-r2 case on this route: the desktop's first screenshot carries a guest
+  // set-up fault. The route did not halt, so the run halts on the harness fault itself.
+  it("a desktop harness fault (guest set-up) on this route: HARNESS_HALT with stage harness, 0 calls", async () => {
+    const ws = workspace();
+    const claude = fakeClaude(ok([...EDIT, ...LOG]));
+    const desk = fakeDesktop();
+    const r = await run(ws, subArgs(ws), {
+      desktop: (step) => ({
+        ...desk.desktop(step),
+        screenshot: async () => {
+          throw new PlanHarnessFault("guest-setup-uno");
+        },
+      }),
+      subscription: seam(claude),
+    });
+    expect(r.code).toBe(PLAN_RUN_EXIT.HARNESS_HALT);
+    expect(r.trace.exit).toEqual({ code: 11, name: "HARNESS_HALT" });
+    expect(r.trace.outcome).toBeNull();
+    expect(r.trace.refusal).toEqual({
+      stage: HARNESS_FAULT_STAGE,
+      code: "guest-setup-uno",
+      stepId: "title-note",
+      detail: HARNESS_FAULT_TEXT,
+    });
+    expect(r.trace.agent.subscription.halt).toBeNull();
+    expect(r.trace.agent.subscription.calls).toBe(0);
     expect(claude.calls).toEqual([]);
   });
 
