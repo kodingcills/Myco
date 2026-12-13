@@ -98,6 +98,38 @@ export const POLICY_PACK_REFUSALS = [
 ] as const;
 export type PolicyPackRefusal = (typeof POLICY_PACK_REFUSALS)[number];
 
+/**
+ * #1334: the class of one judged action, as the host reducer that judged it named it
+ * (`src/policy/actuators.ts`). Closed; recorded per decision in the plan-run policy log
+ * (`PolicyGuard.effectRecord`, `myco.policy.log/2`) so a reader can tell the Saves apart.
+ *
+ * - `save`: a key chord the guest parses as Save (`chordEffect` = `save`: exactly Ctrl+S or
+ *   Meta+S), or the Linux actuator's save over the document;
+ * - `key`: any other key chord on the allow-list (`chordEffect` = `none`);
+ * - `click`: a click (by target ref or at a point);
+ * - `type`: typed text, or a value set by typing;
+ * - `launch`: a program launch the host listed;
+ * - `write`: a file write by the cross-app actuators or a routed action;
+ * - `wait`: an adapter wait, which acts on nothing;
+ * - `unknown`: anything the reducer could not classify (an unrecognised chord, a malformed
+ *   action, a tool off the list), or a decision reached without the action's facts (an engine
+ *   error or timeout). Fail closed: never omitted.
+ *
+ * There is no `scroll` or `drag`: no policed actuator accepts either, so such an action is
+ * unrecognised and recorded as `unknown`.
+ */
+export const ACTION_EFFECTS = [
+  "save",
+  "key",
+  "click",
+  "type",
+  "launch",
+  "write",
+  "wait",
+  "unknown",
+] as const;
+export type ActionEffect = (typeof ACTION_EFFECTS)[number];
+
 /** The actuator entry points the guard wraps (`src/policy/actuators.ts`). Closed. */
 export const ACTUATOR_IDS = [
   "app-adapter.act",

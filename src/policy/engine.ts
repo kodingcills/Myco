@@ -28,6 +28,7 @@ import { createHash } from "node:crypto";
 import { realpathSync, statSync } from "node:fs";
 import { isAbsolute, relative, resolve, sep } from "node:path";
 import {
+  type ActionEffect,
   type PolicyDecisionCode,
   type PolicyDecisionKind,
   type PolicyRuleKind,
@@ -53,6 +54,12 @@ export interface ActionFacts {
    * `uncertain`: a reducer that does not classify never lets `irreversible-action` pass.
    */
   readonly irreversible?: IrreversibleClassification;
+  /**
+   * #1334: the action's class, named by the reducer from the same parse that produced the facts
+   * above. Recorded in the plan-run policy log only; no rule reads it, so it changes no
+   * decision. Absent is recorded as `unknown`.
+   */
+  readonly effect?: ActionEffect;
 }
 
 /** The facts plus the host screen sensor's flag, as the engine judges them. */
