@@ -31,11 +31,17 @@ import { PassThrough } from "node:stream";
 import { afterAll, describe, expect, it, vi } from "vitest";
 import { documentCsv } from "../../src/gate/calc-document.ts";
 import { MS_SPEC } from "../../src/gate/multistep-demo.ts";
-import { C1_READ_MAX_BYTES } from "../../src/planner/c1-desktop.ts";
+import {
+  C1_GUEST_RUN_ROOT,
+  C1_READ_MAX_BYTES,
+  c1GuestRunDir,
+} from "../../src/planner/c1-desktop.ts";
 import {
   C1_PLAN_LOG_LABEL,
   type C1GuestTransport,
   type C1PlanAgent,
+  c1PlanProfileDir,
+  c1PlanProfileXcu,
   c1ShellGuest,
 } from "../../src/planner/c1-guest.ts";
 import {
@@ -50,7 +56,7 @@ import {
 } from "../../src/planner/cli.ts";
 import { liveModelClient } from "../../src/planner/live-agent.ts";
 import { PLAN_SCHEMA } from "../../src/planner/plan.ts";
-import type { ComputerUseModel } from "../../src/planner/real-agent.ts";
+import { type ComputerUseModel, RealAgentRefused } from "../../src/planner/real-agent.ts";
 import { PlanHarnessFault } from "../../src/planner/run.ts";
 import { fakeClaude, okReply } from "../baseline/hcu-shell-live/helpers.ts";
 import { tempDir } from "../helpers/tmp.ts";
@@ -185,6 +191,11 @@ interface FakeOptions {
   readonly ignoreProfile?: boolean;
   /** Corrupt the Calc profile written on the guest (not the working copy). */
   readonly badProfile?: boolean;
+  /**
+   * The Calc profile lands at its full length with one byte changed (the `W` of
+   * `WarnAlienFormat` lower-cased), so only a byte-for-byte read-back can tell.
+   */
+  readonly profileOneByte?: boolean;
   /** Calc never answers over UNO, whatever it was launched with. */
   readonly unoNeverReady?: boolean;
   /**
@@ -347,10 +358,15 @@ function fakeGuestHost(vmDir: string, options: FakeOptions = {}) {
     },
     async writeFile(path: string, data: Buffer) {
       log.push(["writeFile", path, sha256(data)]);
-      const garble = path.endsWith("\\registrymodifications.xcu")
-        ? options.badProfile === true
-        : options.badStaging === true;
-      files.set(path, garble ? utf8("garbled") : Buffer.from(data));
+      const isProfile = path.endsWith("\\registrymodifications.xcu");
+      const garble = isProfile ? options.badProfile === true : options.badStaging === true;
+      const landed = garble ? utf8("garbled") : Buffer.from(data);
+      if (isProfile && options.profileOneByte === true) {
+        const at = landed.indexOf("WarnAlienFormat");
+        if (at < 0) throw new Error("the profile names no WarnAlienFormat to change");
+        landed[at] = "w".charCodeAt(0);
+      }
+      files.set(path, landed);
       return data.length;
     },
     async readFile(path: string) {
@@ -1251,6 +1267,31 @@ const policyCodes = (r: Run) =>
 const guestCopy = (r: Run, rel = QTY_FILE) => r.host.files.get(guestPath(rel));
 const allowed = (n: number) => Array.from({ length: n }, () => "POLICY_ALLOWED");
 
+/**
+ * The plan run's Calc profile, byte for byte (624 bytes, UTF-8, LF, one trailing newline). Written
+ * out here rather than imported, so a change to the source constant fails this file.
+ */
+const PROFILE_BYTES = Buffer.from(
+  [
+    '<?xml version="1.0" encoding="UTF-8"?>',
+    '<oor:items xmlns:oor="http://openoffice.org/2001/registry" xmlns:xs="http://www.w3.org/2001/XMLSchema" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">',
+    '<item oor:path="/org.openoffice.Setup/Office"><prop oor:name="FirstStartWizardCompleted" oor:op="fuse"><value>true</value></prop></item>',
+    '<item oor:path="/org.openoffice.Office.Common/Misc"><prop oor:name="ShowTipOfTheDay" oor:op="fuse"><value>false</value></prop></item>',
+    '<item oor:path="/org.openoffice.Office.Common/Save/Document"><prop oor:name="WarnAlienFormat" oor:op="fuse"><value>false</value></prop></item>',
+    "</oor:items>",
+    "",
+  ].join("\n"),
+  "utf8",
+);
+/** The fleet desktop's profile with its one comment (and that comment's line break) removed. */
+const FLEET_PROFILE_NO_COMMENT = Buffer.from(
+  readFileSync(
+    join(REPO, "src", "benchmark", "upstream", "fleet", "registrymodifications.xcu"),
+    "utf8",
+  ).replace(/<!--[\s\S]*?-->\n/, ""),
+  "utf8",
+);
+
 /** The (item path, prop, value) triples a `registrymodifications.xcu` sets. */
 function xcuProps(xcu: string): [string, string, string][] {
   return [
@@ -1368,6 +1409,12 @@ describe("#1224 c1-live-001-r5: a Save on the .csv working copy writes it (no un
     ]);
     expect(text.startsWith('<?xml version="1.0" encoding="UTF-8"?>\n<oor:items ')).toBe(true);
     expect(text.trimEnd().endsWith("</oor:items>")).toBe(true);
+    // Pinned byte for byte, so a malformed file, a wrong namespace or an extra setting in any
+    // whitespace form fails here: the exact bytes, and the fleet desktop's profile minus its
+    // comment (the same three settings, written the same way).
+    expect((xcu as Buffer).equals(PROFILE_BYTES)).toBe(true);
+    expect((xcu as Buffer).equals(FLEET_PROFILE_NO_COMMENT)).toBe(true);
+    expect(PROFILE_BYTES).toHaveLength(624);
     // Per step, in order: the working copy staged and read back, the profile written and read
     // back, then Calc launched on both.
     const argv = (rel: string) => [
@@ -1393,8 +1440,11 @@ describe("#1224 c1-live-001-r5: a Save on the .csv working copy writes it (no un
       ["readFile", PROFILE_XCU],
       ["launch", argv(STEPS_FILE)],
     ]);
-    // The profile is outside the run folder, so no state file, fixture or Save can name it.
-    expect(PROFILE_DIR.startsWith("C:\\myco\\plan-runs\\")).toBe(false);
+    // The profile is outside the run folder, so no state file, fixture or Save can name it:
+    // checked on the path the source builds, not on this file's own constant.
+    expect(c1PlanProfileXcu(RUN_ID)).toBe(PROFILE_XCU);
+    expect(c1PlanProfileXcu(RUN_ID).startsWith(c1GuestRunDir(RUN_ID))).toBe(false);
+    expect(c1PlanProfileXcu(RUN_ID).startsWith(C1_GUEST_RUN_ROOT)).toBe(false);
     // Each step's first Save wrote its own working copy.
     expect(r.host.calc.record.saves).toEqual(["written", "written"]);
   });
@@ -1406,6 +1456,27 @@ describe("#1224 c1-live-001-r5: a Save on the .csv working copy writes it (no un
     expect(r.host.log.filter((e) => e[0] === "launch")).toEqual([]);
     expect(r.host.mcpActions).toEqual([]);
   });
+
+  it("a profile that lands at full length with one byte changed: HARNESS_HALT (guest-setup-stage), Calc never launched", async () => {
+    const ws = workspace();
+    const r = await liveShell(ws, [...EDIT, ...EDIT], { profileOneByte: true });
+    // What landed: the same length as what was written, differing in exactly one byte, so a
+    // length check alone would have passed it.
+    const landed = r.host.files.get(PROFILE_XCU) as Buffer;
+    expect(landed).toHaveLength(PROFILE_BYTES.length);
+    expect([...landed].filter((b, i) => b !== PROFILE_BYTES[i])).toHaveLength(1);
+    expectSetupHalt(r, "guest-setup-stage");
+    expect(r.host.log.filter((e) => e[0] === "launch")).toEqual([]);
+    expect(r.host.mcpActions).toEqual([]);
+  });
+
+  it.each(["../escape", "a\\b", "a/b", "con", ""])(
+    "the profile folder refuses a run id the guest would not keep as written (%j)",
+    (id) => {
+      expect(() => c1PlanProfileDir(id)).toThrow(RealAgentRefused);
+      expect(() => c1PlanProfileXcu(id)).toThrow(RealAgentRefused);
+    },
+  );
 
   // Every way the model can save. Each one writes the copy, and the prompt never opens.
   it.each([

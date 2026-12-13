@@ -1110,9 +1110,11 @@ Runs `c1-live-001-r3` and `r5` ended `AGENT_FAILED` on a third Save chord, and r
 copy was byte-identical to the staged seed, with Calc's lock file present: no Save ever wrote
 it. The outer loop ruled that a set-up defect (ruling outer-20261213T1018Z-r5-copy, #1224), so
 the plan run now launches each step's Calc on its own user profile,
-`C:\myco\plan-profiles\<runId>\` (`-env:UserInstallation`), written fresh and read back before
-every launch. It sets `WarnAlienFormat` off, so every way the model saves (Ctrl+S, the File
-menu, the toolbar button) writes the working copy in its own format with no prompt; the profile
+`C:\myco\plan-profiles\<runId>\` (`-env:UserInstallation`). Its settings file
+(`user\registrymodifications.xcu`) is written fresh and read back byte for byte before every
+launch; the rest of the folder (toolbar layout, autocorrect, backups) persists between steps.
+It sets `WarnAlienFormat` off, so every way the model saves (Ctrl+S, the File menu, the toolbar
+button) writes the working copy in its own format with no prompt; the profile
 is new, so it also turns off the first-start wizard and the tip-of-the-day dialog. The same three
 settings as the fleet desktop's profile. A profile that does not land byte for byte halts
 `guest-setup-stage`. The harness still never saves (it stages, opens, observes, delivers the
