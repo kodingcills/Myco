@@ -96,7 +96,8 @@ export function c1SweepVmDir(homedir: string): string {
 export interface C1GuestAgent {
   ping(): Promise<{ backend?: unknown }>;
   launch(argv: string[]): Promise<unknown>;
-  unoEval(params: { call: string; cell: string; socket: string }): Promise<unknown>;
+  /** `cell` is required by the reads that name one (`get_string`), not by `is_modified`. */
+  unoEval(params: { call: string; cell?: string; socket: string }): Promise<unknown>;
 }
 
 /** Step 3: whether the Cua driver daemon answers, six tries two seconds apart. */

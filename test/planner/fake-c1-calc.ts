@@ -12,10 +12,24 @@
  *   which the harness never writes. Absent from the profile, it is LibreOffice's default, true.
  *   r5's guest copy (byte-identical to the seed after three Save chords, Calc's lock file
  *   present) is what that default produced on the real guest.
- * - **A Save** (Ctrl+S; Meta+S, which the policy counts as Save too; a click on the toolbar's
- *   Save button; File, then Save by click; File, then the `s` mnemonic). On a document in a
- *   non-ODF format (`.csv`, `.xlsx`) with the warning on, a Save opens the "Keep Current Format"
- *   prompt and writes nothing. With the warning off, or on an `.ods`, it writes the document.
+ * - **A Save** (Ctrl+S; a click on the toolbar's Save button; File, then Save by click; File,
+ *   then the `s` mnemonic). On a document in a non-ODF format (`.csv`, `.xlsx`) with the warning
+ *   on, a Save opens the "Keep Current Format" prompt and writes nothing. With the warning off,
+ *   or on an `.ods`, it writes the document.
+ * - **The Windows key** (#1339). The guest is Windows: a chord with a Meta, Cmd, Super or Win
+ *   modifier is a Windows-key chord, which the shell takes, not Calc (what Cua's Windows driver
+ *   does with a `cmd`/`meta`/`super` name is not in this repo; the fake assumes the worst case),
+ *   so Meta+S, Cmd+S and Super+S save NOTHING, though the policy (`src/policy/chord.ts`) counts
+ *   each as a Save. The fake reads the key the harness sent, as the guest does: the chord is
+ *   split on `+` and each part trimmed; letter case is ignored in modifier names.
+ * - **The cell edit and the modified flag** (UNO `isModified`), as a local LibreOffice 24.2 run
+ *   showed (#1341 round-1 verdict): typed text sits in the cell editor and leaves the flag
+ *   false. Enter or Tab commits it (the flag is set); a Save that reaches Calc commits it first
+ *   (set), then writes (cleared) or opens the prompt (stays set). Escape drops it. A click
+ *   elsewhere is not modelled as a commit. A Save on an unmodified document still writes it
+ *   (Calc rewrites the file and its mtime moves). The fake writes the seed's own bytes then,
+ *   the worst case for the guest log; LibreOffice 24.2 re-quotes a `documentCsv` seed's text
+ *   cells, so its bytes change. `uno_eval is_modified` reads the flag.
  * - **The prompt** is modal: Enter or a click on "Use Text CSV Format!" (the default button)
  *   writes the document in its format; Escape or a click on "Use ODF Format!" writes nothing to
  *   the working copy (the ODF choice goes on to a Save As dialog, not modelled). Anything else
@@ -83,19 +97,58 @@ export interface FakeCalcRecord {
   readonly saves: ("written" | "prompted" | "swallowed")[];
   /** Each answer to the prompt: `keep` (written), `cancel` or `odf` (nothing written). */
   readonly answers: ("keep" | "cancel" | "odf")[];
+  /** Each Windows-key chord the guest received (Calc never saw it), as sent. */
+  readonly windowsKey: string[];
+}
+
+const CTRL_NAMES = new Set(["ctrl", "control"]);
+const WIN_NAMES = new Set(["meta", "cmd", "super", "win"]);
+
+/** A chord as the Windows guest reads it: its modifiers (Ctrl, Shift, Alt, Win) and its key. */
+export function windowsChord(spec: string): { mods: Set<string>; key: string } {
+  const parts = spec
+    .split("+")
+    .map((p) => p.trim())
+    .filter((p) => p !== "");
+  const key = parts.pop() ?? "";
+  const mods = new Set<string>();
+  for (const part of parts) {
+    const name = part.toLowerCase();
+    mods.add(CTRL_NAMES.has(name) ? "ctrl" : WIN_NAMES.has(name) ? "win" : name);
+  }
+  return { mods, key: key.length === 1 ? key : key.toLowerCase() };
+}
+
+/** Exactly Ctrl+S: Calc's Save chord on Windows. */
+function isCtrlS(spec: string): boolean {
+  const { mods, key } = windowsChord(spec);
+  return mods.size === 1 && mods.has("ctrl") && key === "s";
 }
 
 export function fakeCalc(host: FakeCalcHost) {
   let open: string | undefined;
   let warn = true;
+  /** Text committed to the cell: what a write saves. */
   let typed = false;
+  /** Text typed and still in the cell editor: not in the document, the flag not set. */
+  let pending = false;
   let prompt = false;
   let menu = false;
-  const record: FakeCalcRecord = { saves: [], answers: [] };
+  let modified = false;
+  const record: FakeCalcRecord = { saves: [], answers: [], windowsKey: [] };
 
   const write = () => {
     if (open === undefined) return;
     host.write(open, host.saved(open, typed));
+    modified = false;
+  };
+
+  /** Enter, Tab, or a Save reaching Calc: the cell edit goes into the document. */
+  const commit = () => {
+    if (!pending) return;
+    pending = false;
+    typed = true;
+    modified = true;
   };
 
   function save(): void {
@@ -104,6 +157,7 @@ export function fakeCalc(host: FakeCalcHost) {
       record.saves.push("swallowed");
       return;
     }
+    commit();
     if (warn && !/\.od[st]$/i.test(open)) {
       prompt = true;
       record.saves.push("prompted");
@@ -129,10 +183,16 @@ export function fakeCalc(host: FakeCalcHost) {
     get promptOpen() {
       return prompt;
     },
+    /** The open document's modified flag, as UNO `isModified` reads it. */
+    get modified() {
+      return modified;
+    },
     /** soffice started with `argv`: its document is the last argument. */
     launch(argv: readonly string[]): void {
       open = argv[argv.length - 1];
       typed = false;
+      pending = false;
+      modified = false;
       prompt = false;
       menu = false;
       warn = true;
@@ -151,7 +211,12 @@ export function fakeCalc(host: FakeCalcHost) {
       const at = { x: args.x, y: args.y };
       const key = name === "press_key" ? args.key : undefined;
       const click = (p: { x: number; y: number }) => name === "click" && near(at, p);
-      const chord = key === "ctrl+s" || key === "meta+s";
+      // A Windows-key chord goes to the Windows shell, never to Calc.
+      if (typeof key === "string" && windowsChord(key).mods.has("win")) {
+        record.windowsKey.push(key);
+        return;
+      }
+      const chord = typeof key === "string" && isCtrlS(key);
       if (prompt) {
         if (key === "enter" || click(CALC_UI.keepFormat)) answer("keep");
         else if (key === "escape") answer("cancel");
@@ -166,7 +231,9 @@ export function fakeCalc(host: FakeCalcHost) {
       }
       if (click(CALC_UI.fileMenu)) menu = true;
       else if (click(CALC_UI.toolbarSave) || chord) save();
-      else if (name === "type_text") typed = true;
+      else if (name === "type_text") pending = true;
+      else if (key === "enter" || key === "tab") commit();
+      else if (key === "escape") pending = false;
     },
   };
 }
