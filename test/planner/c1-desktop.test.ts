@@ -2152,6 +2152,224 @@ describe("#1344: the save check and the Cua observations over the channel seam",
     expect(r.code).toBe(PLAN_RUN_EXIT.ALL_VERIFIED);
     expect(firstStep(r.trace).map((a) => a.windowsAfter)).toEqual([null, null, null]);
   });
+
+  // -------------------------------------------------------------------------
+  // #1345 round 1 (B1-B4, and the non-blocking survivors): each Save path the check must judge.
+  // -------------------------------------------------------------------------
+
+  interface CalcOptions {
+    /** Whether the n-th Save sent (1-based, over the run) writes the copy. */
+    readonly writes: (n: number) => boolean;
+    /** Whether the n-th Save clears Calc's flag. Default: as it writes. */
+    readonly clears?: (n: number) => boolean;
+    readonly outcome?: (action: Action) => CuaOutcome;
+    /** Cua's window list, given how many Saves have been sent so far. Default: no list. */
+    readonly windows?: (saves: number) => unknown;
+    /** Calc's flag reads fail once this many Saves have been sent. */
+    readonly flagFailsFrom?: number;
+    /** A Save that does not write at once writes on this settle read (Calc acting late). */
+    readonly writesOnSettle?: number;
+  }
+
+  /** Calc over the unit fake: typing sets the flag; a Save that writes or clears acts on it. */
+  function calcGuest(o: CalcOptions) {
+    let saves = 0;
+    const settles: number[] = [];
+    const base: FakeGuest = fakeGuest({
+      outcome: o.outcome,
+      // A Save that does not write leaves the copy as it stands.
+      saved: (target, typed) =>
+        o.writes(saves)
+          ? defaultSaved(target, typed)
+          : (base.files.get(target.guestStateFile) as Uint8Array),
+    });
+    const guest: FakeGuest = {
+      ...base,
+      connect: async (target) => {
+        const conn = await base.connect(target);
+        let modified = false;
+        // The settle read a Save that has not written yet started from, or null.
+        let pending: number | null = null;
+        return {
+          ...conn,
+          channel: {
+            screenshot: () => conn.channel.screenshot(),
+            async execute(action) {
+              if (isSave(action)) saves += 1;
+              const answer = await conn.channel.execute(action);
+              if (isType(action)) modified = true;
+              if (isSave(action)) {
+                if ((o.clears ?? o.writes)(saves)) modified = false;
+                pending = o.writes(saves) ? null : settles.length;
+              }
+              return answer;
+            },
+            ...(o.windows === undefined ? {} : { windows: async () => o.windows?.(saves) }),
+          },
+          documentModified: async () => {
+            if (o.flagFailsFrom !== undefined && saves >= o.flagFailsFrom)
+              throw new Error("flag read failed");
+            return modified;
+          },
+          settle: async (ms) => {
+            settles.push(ms);
+            if (pending !== null && settles.length - pending === o.writesOnSettle) {
+              base.files.set(target.guestStateFile, defaultSaved(target, true));
+              modified = false;
+              pending = null;
+            }
+          },
+        };
+      },
+    };
+    return { guest, settles };
+  }
+
+  const halted = (r: Awaited<ReturnType<typeof live>>) => {
+    expect(r.code).toBe(PLAN_RUN_EXIT.HARNESS_HALT);
+    expect(r.trace.refusal).toMatchObject({ code: "guest-save-not-taken", stepId: "edit-qty" });
+  };
+  const ONE_SAVE = (key: string) => [reply.click(), reply.type("4242"), reply.key(key), reply.done];
+
+  it("B1: a Meta+S sent as Ctrl+S that Calc never took halts as a harness fault", async () => {
+    const ws = workspace();
+    const { guest, settles } = calcGuest({ writes: () => false });
+    const r = await live(ws, canned(ONE_SAVE("meta+s")), guest);
+    halted(r);
+    const log = firstStep(r.trace);
+    expect(log.at(2)).toMatchObject({ metaSentAsCtrl: true, saveTaken: false, copy: "seed" });
+    expect(settles).toEqual(Array(C1_SAVE_SETTLE_POLLS).fill(C1_SAVE_SETTLE_MS));
+  });
+
+  it("B1 control: a Meta+S sent as Ctrl+S that Calc took goes on", async () => {
+    const ws = workspace();
+    const { guest } = calcGuest({ writes: () => true });
+    const r = await live(ws, canned([...ONE_SAVE("meta+s"), ...ONE_SAVE("meta+s")]), guest);
+    expect(r.code).toBe(PLAN_RUN_EXIT.ALL_VERIFIED);
+    expect(firstStep(r.trace).at(2)).toMatchObject({ metaSentAsCtrl: true, saveTaken: true });
+  });
+
+  it("B2: a Save Cua answered delivered-stalled that Calc never took halts as a harness fault", async () => {
+    const ws = workspace();
+    const { guest } = calcGuest({
+      writes: () => false,
+      outcome: (a) => (isSave(a) ? "delivered-stalled" : "delivered"),
+    });
+    const r = await live(ws, canned(ONE_SAVE("ctrl+s")), guest);
+    halted(r);
+    expect(firstStep(r.trace).at(2)).toMatchObject({
+      outcome: "delivered-stalled",
+      saveTaken: false,
+    });
+  });
+
+  it("B3: a second Save is judged against the last read-back, not the seed", async () => {
+    const ws = workspace();
+    const { guest } = calcGuest({ writes: (n) => n === 1 });
+    const replies = [
+      reply.click(),
+      reply.type("4242"),
+      reply.key("ctrl+s"),
+      reply.click(),
+      reply.type("4242"),
+      reply.key("ctrl+s"),
+      reply.done,
+    ];
+    const r = await live(ws, canned(replies), guest);
+    halted(r);
+    const log = firstStep(r.trace);
+    expect(log.map((a) => a.saveTaken)).toEqual([null, null, true, null, null, false]);
+    // The copy differs from the seed at the second Save: only the last read-back shows no write.
+    expect(log.at(5)?.copy).toBe("changed");
+  });
+
+  it("B4: a Save that itself raises a Calc window is judged by the list before it, and halts", async () => {
+    const ws = workspace();
+    const { guest } = calcGuest({
+      writes: () => false,
+      windows: (saves) => ({ ...WINDOWS, otherCalcWindows: saves >= 1 ? 1 : 0 }),
+    });
+    const r = await live(ws, canned(ONE_SAVE("ctrl+s")), guest);
+    halted(r);
+    const save = firstStep(r.trace).at(2);
+    expect(save?.windowsBefore).toEqual(WINDOWS);
+    expect(save?.windowsAfter).toEqual({ ...WINDOWS, otherCalcWindows: 1 });
+  });
+
+  it("B4 control: with a Calc window listed before the Save, the Save is logged not taken and the step goes on", async () => {
+    const ws = workspace();
+    const { guest } = calcGuest({
+      writes: () => false,
+      windows: () => ({ ...WINDOWS, otherCalcWindows: 1 }),
+    });
+    const r = await live(ws, canned(ONE_SAVE("ctrl+s")), guest);
+    expect(r.code).toBe(PLAN_RUN_EXIT.STEP_REFUTED);
+    expect(firstStep(r.trace).at(2)?.saveTaken).toBe(false);
+  });
+
+  it("M09: a Save that writes the copy but leaves the flag set is taken", async () => {
+    const ws = workspace();
+    const { guest, settles } = calcGuest({ writes: () => true, clears: () => false });
+    const r = await live(ws, canned([...EDIT, ...EDIT]), guest);
+    expect(r.code).toBe(PLAN_RUN_EXIT.ALL_VERIFIED);
+    expect(firstStep(r.trace).at(2)).toMatchObject({ saveTaken: true, documentModified: true });
+    expect(settles).toEqual([]);
+  });
+
+  it("M10: a Save that clears the flag but leaves the copy as it was is taken (not a harness fault)", async () => {
+    const ws = workspace();
+    const { guest, settles } = calcGuest({ writes: () => false, clears: () => true });
+    const r = await live(ws, canned(ONE_SAVE("ctrl+s")), guest);
+    // Taken, so the agent's done claim is judged by the gate: the copy is not the edit.
+    expect(r.code).toBe(PLAN_RUN_EXIT.STEP_REFUTED);
+    expect(firstStep(r.trace).at(2)).toMatchObject({
+      saveTaken: true,
+      documentModified: false,
+      copy: "seed",
+    });
+    expect(settles).toEqual([]);
+  });
+
+  it("M30: a Save Calc writes only on the last settle read is taken", async () => {
+    const ws = workspace();
+    const { guest, settles } = calcGuest({
+      writes: () => false,
+      writesOnSettle: C1_SAVE_SETTLE_POLLS,
+    });
+    const r = await live(ws, canned([...EDIT, ...EDIT]), guest);
+    expect(r.code).toBe(PLAN_RUN_EXIT.ALL_VERIFIED);
+    expect(firstStep(r.trace).at(2)).toMatchObject({ saveTaken: true, copy: "changed" });
+    // Both steps' Saves spent every settle read before Calc wrote.
+    expect(settles).toEqual(Array(2 * C1_SAVE_SETTLE_POLLS).fill(C1_SAVE_SETTLE_MS));
+    // The budget as docs/planner/plan-run.md states it: 10 reads, 500 ms apart.
+    expect([C1_SAVE_SETTLE_POLLS, C1_SAVE_SETTLE_MS]).toEqual([10, 500]);
+  });
+
+  it("M31: flag reads that fail after the Save, with the copy unchanged, halt (fail closed)", async () => {
+    const ws = workspace();
+    const { guest } = calcGuest({ writes: () => false, flagFailsFrom: 1 });
+    const r = await live(ws, canned(ONE_SAVE("ctrl+s")), guest);
+    halted(r);
+    expect(firstStep(r.trace).at(2)).toMatchObject({ saveTaken: false, documentModified: null });
+  });
+
+  it.each([
+    ["a fraction", 1.5],
+    ["a string", "1"],
+    ["a negative count", -1],
+  ])(
+    "M18: a window list whose Calc count is %s is no list: logged null, and a non-save halts",
+    async (_n, otherCalcWindows) => {
+      const ws = workspace();
+      const { guest } = calcGuest({
+        writes: () => false,
+        windows: () => ({ ...WINDOWS, otherCalcWindows }),
+      });
+      const r = await live(ws, canned(ONE_SAVE("ctrl+s")), guest);
+      halted(r);
+      expect(firstStep(r.trace).at(2)).toMatchObject({ windowsBefore: null, windowsAfter: null });
+    },
+  );
 });
 
 // ---------------------------------------------------------------------------

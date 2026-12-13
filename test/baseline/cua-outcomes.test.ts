@@ -353,6 +353,18 @@ describe("#1344: each Cua attempt's answer as closed codes, and the window list"
     });
   });
 
+  it.each([
+    ["Calc's pid alone (no app name)", { pid: WINDOW.pid, window_id: 9 }],
+    [
+      "the soffice app name alone (another pid)",
+      { app_name: "soffice.bin", pid: 77, window_id: 8 },
+    ],
+    ["the calc app name alone (another pid)", { app_name: "scalc.exe", pid: 77, window_id: 8 }],
+  ])("a window counts as Calc's by %s (M23, M24)", async (_n, entry) => {
+    const { snapshot } = await windowsOf(listed([TARGET, entry]));
+    expect(snapshot).toMatchObject({ otherCalcWindows: 1, otherWindows: 0 });
+  });
+
   it("reads a foreground flag when the entries carry one, and the list as JSON text", async () => {
     const text = JSON.stringify({
       windows: [
