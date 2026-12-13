@@ -76,7 +76,8 @@ The record is the `openItems` list in the JSON.
    commit `22e3265a`, see the Gate row).
 2. **Open.** The differential audit's follow-up list merged, or each item ruled on. Status below.
 3. **Ruled: primary set** (35 tasks). Fleet-image re-pin approved, as one VM job under the VM lock.
-   Lead ruling `outer-20261211T1935Z-r2-rulings`, relayed in #1308.
+   Lead ruling `outer-20261211T1935Z-r2-rulings`, relayed in #1308. The re-pinned image is now
+   registered; see "Fleet image" below. The item stays ruled, and the pin does not meet item 6.
 4. **Done (#1320).** Task set pinned: the pinned importer reproduces the chosen ids, hashes and
    exclusions exactly. `src/benchmark/upstream/r2-taskset.ts` at `0ad41bee` derives the 56
    candidates, their 21 exclusions, the 35 primary tasks and the 3 fallback tasks. The JSON
@@ -147,6 +148,31 @@ may freeze or run without those items, so they stay open here.
 | 22 | G-strict: K1, the gate judges the DONE-time file, OSWorld saves first | open | no PR or ruling |
 
 Totals: 3 merged, 0 ruled, 19 open.
+
+## Fleet image
+
+R2 runs on the image that passed #1316's post-merge steps 3 to 6 (#1316 comment 7665647158),
+pinned by its local image ID the way R1's image is pinned. Outer-loop ruling
+`outer-20261213T0442Z-r2-platform-disk`: R2 runs on the coordinator Mac's arm64 colima, as R1 did;
+the image stays on the R2 host, with no registry; amd64 portability stays with #1329 and does not
+block R2. The JSON record is `harness.provider`, and `src/benchmark/upstream/prereg.ts` holds the
+same value as `R2_FLEET_IMAGE_DIGEST`.
+
+| Field | Value |
+|---|---|
+| Image ID | `sha256:c9d4de84517320cf9f13062349f2684075ec9cd7f839e5ba8c602346c8c20157` |
+| Reference (`MYCO_FLEET_IMAGE`) | `myco-osworld-desktop@sha256:c9d4de84517320cf9f13062349f2684075ec9cd7f839e5ba8c602346c8c20157` |
+| Platform | linux/arm64, unpinned apt; rebuild is not byte-reproducible |
+| Tarball | `myco-osworld-desktop-c9d4de84-linux-arm64.tar`, 737783808 bytes, SHA-256 `87662d882bbdac8ceacf79f6d9961cda6cefa046381bbf05550f0ae518a025dc`, kept on the R2 host |
+| Build commit | `7b2a861731c0f3f5c4fd68d3ec9eaa15015f7c68` (#1316's merge), build context tree `5028c113` |
+
+The build's inputs are established: the build context's git tree is the same at 7b2a8617 and at
+#1316's last three branch commits, and the files the image copied in match that tree. Which of
+those commits the build ran at is attributed from timing (the coordinator's worktree moved to
+7b2a8617 17 s after the merge, and the image's built layers completed between 05:35:56Z and
+05:38:25Z), not
+proven: the image records no commit. No comment on #1316 reports the build or the image tests
+(post-merge steps 1 and 2) for this image.
 
 ## Frozen files this draft does not touch
 

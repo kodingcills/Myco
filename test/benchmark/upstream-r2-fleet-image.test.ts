@@ -110,7 +110,7 @@ describe("R2 fleet image pin (#1316)", () => {
 
   describe("an unpinned or mismatched reference in the ledger path fails", () => {
     /** The ledger path's reference: the draft's registered digest, read as the grader reads it. */
-    const registered = () => (provider(draft()) ?? {}).imageDigest as string;
+    const registered = () => provider(draft())?.imageDigest as string;
     const imageCodes = (imageDigest: string | null) =>
       harnessStampProblems(
         { provider: MYCO_FLEET.provider, imageDigest } as unknown as HarnessStamp,
@@ -130,8 +130,9 @@ describe("R2 fleet image pin (#1316)", () => {
         digest: registered(),
         codes: [],
       });
-      expect(ledgerImageDigest(`${line(IMAGE_ID)}\n${line(R1_FLEET_IMAGE_DIGEST)}`, "s").codes)
-        .toEqual(["IMAGE_DIGEST_MIXED"]);
+      expect(
+        ledgerImageDigest(`${line(IMAGE_ID)}\n${line(R1_FLEET_IMAGE_DIGEST)}`, "s").codes,
+      ).toEqual(["IMAGE_DIGEST_MIXED"]);
       expect(ledgerImageDigest(line("myco-osworld-desktop:local"), "s").codes).toEqual([
         "IMAGE_DIGEST_MISSING",
       ]);

@@ -227,6 +227,21 @@ export const R1_FLEET_IMAGE_DIGEST =
   "sha256:cdba5103b20057d151949488b5046c1d13176130a1d08251dd1d1be07e475526";
 
 /**
+ * R2's fleet image, pinned the way R1's is (outer-loop ruling outer-20261213T0442Z-r2-platform-disk):
+ * the local linux/arm64 image ID that passed #1316's post-merge steps 3 to 6 on the coordinator
+ * Mac's colima, as `docker image inspect` reports it there. The image is kept on the R2 host with a
+ * saved tarball and is pushed to no registry; apt is unpinned, so a rebuild is not byte-reproducible.
+ * The R2 draft registers it as `harness.provider.imageDigest` (`r2FleetImageProblems`), and the
+ * grader holds every desktop to the registered digest (`r1-grade.ts` `harnessStampProblems`
+ * `HARNESS_IMAGE_NOT_REGISTERED`, `ledgerImageDigest`).
+ */
+export const R2_FLEET_IMAGE_DIGEST =
+  "sha256:c9d4de84517320cf9f13062349f2684075ec9cd7f839e5ba8c602346c8c20157";
+
+/** The reference R2's launch passes as `MYCO_FLEET_IMAGE` (the provider refuses any non-digest ref). */
+export const R2_FLEET_IMAGE_REF = `myco-osworld-desktop@${R2_FLEET_IMAGE_DIGEST}`;
+
+/**
  * Whether a pre-registration's `version` is 6 or later (an integer): from v6 the fleet image
  * digest must be `R1_FLEET_IMAGE_DIGEST` and `harness.recordingUpdate` must register the
  * recording updater off (#1177).
@@ -425,6 +440,30 @@ export interface PublicR1Row {
 }
 
 const IMAGE_DIGEST = /^sha256:[0-9a-f]{64}$/;
+
+/**
+ * Codes for every way the R2 draft's fleet provider misses the R2 pin, with `preregProblems`'
+ * codes for the same faults: `HARNESS_PROVIDER_NOT_FLEET` (not the myco-fleet adapter and image,
+ * or no digest string) and `IMAGE_DIGEST_NOT_PARITY_IMAGE` (not `R2_FLEET_IMAGE_DIGEST`). Two more
+ * for the R2 fields: `IMAGE_REF_NOT_PARITY_IMAGE` (`imageRef` is not `R2_FLEET_IMAGE_REF`) and
+ * `IMAGE_KEPT_NOT_PARITY_IMAGE` (the kept image's recorded ID is not the pin).
+ */
+export function r2FleetImageProblems(draft: { readonly harness?: unknown }): string[] {
+  const out: string[] = [];
+  const provider = obj(obj(draft.harness).provider);
+  if (
+    provider.name !== MYCO_FLEET.provider ||
+    provider.adapter !== MYCO_FLEET.adapter ||
+    provider.image !== MYCO_FLEET.image ||
+    typeof provider.imageDigest !== "string"
+  )
+    out.push("HARNESS_PROVIDER_NOT_FLEET");
+  if (provider.imageDigest !== R2_FLEET_IMAGE_DIGEST) out.push("IMAGE_DIGEST_NOT_PARITY_IMAGE");
+  if (provider.imageRef !== R2_FLEET_IMAGE_REF) out.push("IMAGE_REF_NOT_PARITY_IMAGE");
+  if (obj(provider.imageKept).imageId !== R2_FLEET_IMAGE_DIGEST)
+    out.push("IMAGE_KEPT_NOT_PARITY_IMAGE");
+  return out;
+}
 
 /**
  * One arm's descriptive numbers (#781). The notes sit in the same object as the step count, so
