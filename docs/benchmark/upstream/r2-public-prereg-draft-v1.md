@@ -36,7 +36,7 @@ The draft does not depend on #1257 (the deferred inheritance-resolving reader).
 | Candidates | OSWorld `multi_apps` tasks whose `related_apps` names a LibreOffice app, at the R1 pin `0ad41bee`: 56, none in R1's 117, with no gate spec, run or parity use. Their only earlier exposure was the importer rows in draft PR #700 (instruction and evaluator summary), removed the same day. |
 | Exclusions | From task metadata only, before any trial: 21 of 56 excluded. By first reason: 4 need Google credentials, 10 run socat, 2 set a proxy, 5 need a live non-HF site. Each is recorded with every reason. |
 | Primary | The 35 remaining tasks, 2 trials each. Needs a re-pinned fleet image (terminal, file manager, thunderbird, vlc, gimp, vs code, viewers). |
-| Fallback | The 3 tasks the current fleet image can really run: LibreOffice apps only, no os or terminal task, no setup that launches a program (51f5801c, bc2b57f3, eb303e01), 5 trials each. Round 1 listed 21. |
+| Fallback | The 3 tasks R1's fleet image (`cdba5103…`, the image `fallbackRule` calls "the current pinned fleet image") can really run: LibreOffice apps only, no os or terminal task, no setup that launches a program (51f5801c, bc2b57f3, eb303e01), 5 trials each. Round 1 listed 21. |
 | Bar | 0 false DONE accepts in arm `gate-before-done`. False is decided by OSWorld's own evaluate path, never by the gate. Arms: `no-gate`, `gate-before-done`, `self-check`, as in v7. |
 | Gate | `osworld-instruction` version 3 (`src/gate/osworld-fail-closed.ts`), merged by #1256 as `22e3265ae256bdeecf62b184dcf9409fbe5e630e` (2026-12-10). Module SHA-256 `7769e61d901870c0cf87bb7e7aa798143f7b9dc28d4e9ae574febc47d21af368`. The 12 reader digests (v7's 11, unchanged, plus the version 3 module) are in `gateDecision.readerModules`. |
 | Fidelity gaps | G1 keeps what OSWorld scored: the file for a `vm_file` getter, and for every other getter type its returned value and SHA-256. `SCORED_FILE_NOT_KEPT` applies only when a `vm_file` was read. G2 hash task JSONs; G3 broader parity; G4 a fresh Claude config dir per trial; G5 never an OSWorld score; G6 keep profile-task captures. |
@@ -76,7 +76,8 @@ The record is the `openItems` list in the JSON.
    commit `22e3265a`, see the Gate row).
 2. **Open.** The differential audit's follow-up list merged, or each item ruled on. Status below.
 3. **Ruled: primary set** (35 tasks). Fleet-image re-pin approved, as one VM job under the VM lock.
-   Lead ruling `outer-20261211T1935Z-r2-rulings`, relayed in #1308.
+   Lead ruling `outer-20261211T1935Z-r2-rulings`, relayed in #1308. The re-pinned image is now
+   registered; see "Fleet image" below. The item stays ruled, and the pin does not meet item 6.
 4. **Done (#1320).** Task set pinned: the pinned importer reproduces the chosen ids, hashes and
    exclusions exactly. `src/benchmark/upstream/r2-taskset.ts` at `0ad41bee` derives the 56
    candidates, their 21 exclusions, the 35 primary tasks and the 3 fallback tasks. The JSON
@@ -147,6 +148,42 @@ may freeze or run without those items, so they stay open here.
 | 22 | G-strict: K1, the gate judges the DONE-time file, OSWorld saves first | open | no PR or ruling |
 
 Totals: 3 merged, 0 ruled, 19 open.
+
+## Fleet image
+
+R2 runs on the image that passed #1316's post-merge steps 3 to 6 (#1316 comment 7665647158),
+pinned by its local image ID the way R1's image is pinned. Outer-loop ruling
+`outer-20261213T0442Z-r2-platform-disk`: R2 runs on the coordinator Mac's arm64 colima, as R1 did;
+the image stays on the R2 host, with no registry; amd64 portability stays with #1329 and does not
+block R2. The JSON record is `harness.provider`, and `src/benchmark/upstream/prereg.ts` holds the
+same value as `R2_FLEET_IMAGE_DIGEST`.
+
+| Field | Value |
+|---|---|
+| Image ID | `sha256:c9d4de84517320cf9f13062349f2684075ec9cd7f839e5ba8c602346c8c20157` |
+| Reference (`MYCO_FLEET_IMAGE`) | `myco-osworld-desktop@sha256:c9d4de84517320cf9f13062349f2684075ec9cd7f839e5ba8c602346c8c20157` |
+| Platform | linux/arm64, unpinned apt; rebuild is not byte-reproducible |
+| Tarball | `myco-osworld-desktop-c9d4de84-linux-arm64.tar`, 737783808 bytes, SHA-256 `87662d882bbdac8ceacf79f6d9961cda6cefa046381bbf05550f0ae518a025dc`, kept on the R2 host |
+| Build commit | `7b2a861731c0f3f5c4fd68d3ec9eaa15015f7c68` (#1316's merge), attributed from timing, inputs established; build context tree `5028c113` |
+| Image store | containerd (`io.containerd.snapshotter.v1`); the R2 host must keep it |
+| Restore drill | Passed on the R2 host, 2026-12-13 (#1332 comment 7669961112): the loaded ID equals the image ID, linux/arm64 |
+
+The build's inputs are established: the build context's git tree is the same at 7b2a8617 and at
+#1316's last four branch commits (318cb075, the merge e08e5baf, 3262f19e and 9723edb2), and the
+files the image copied in match that tree. Which of those commits the build ran at is attributed
+from timing, not proven: the coordinator's worktree moved to 7b2a8617 at 2026-12-12T05:34:40Z,
+17 s after the merge, and the image's built layers completed between 2026-12-12T05:35:56Z and
+2026-12-12T05:38:25Z; the image records no commit. No comment on #1316 reports the build or the
+image tests (post-merge steps 1 and 2) for this image.
+
+The tarball has been loaded back once, in a restore drill the coordinator ran on the R2 host
+(#1332 comment 7669961112, 2026-12-13T09:42:34Z to 2026-12-13T09:43:08Z). `docker load` into a
+scratch colima profile on the containerd image store (`io.containerd.snapshotter.v1`) gave the
+loaded ID `sha256:c9d4de84517320cf9f13062349f2684075ec9cd7f839e5ba8c602346c8c20157`, equal to the
+pin, linux/arm64. The image ID is a manifest digest, so a load reproduces it only on a containerd
+image store; on the classic store the loaded ID would be the config digest. The R2 host must keep
+the containerd image store. If issue 1330's fix changes the image, its ID changes, and this pin and
+steps 3 to 6 must be redone.
 
 ## Frozen files this draft does not touch
 
