@@ -11,6 +11,10 @@
  * - `record()` (`myco.policy.log/1`, the gate's run record and the episode) is unchanged.
  * - Round 2 (verifier round 1, M15 and M38): facts the engine refuses are `unknown`; a hold
  *   settled twice counts once, and a released hold counts 0 even if committed after.
+ * - Round 3 (verifier round 2, V26, V36, V05-V07): entries after a refused, unclassified action
+ *   keep their own class and count; holds in flight together are each credited with their own
+ *   charge, whatever order they settle in; an engine error is `unknown` even when the reducer
+ *   had already named a class.
  */
 import { mkdirSync, realpathSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -33,7 +37,11 @@ import {
 import { ACTION_EFFECTS } from "../../src/policy/codes.ts";
 import { parsePolicyConfig } from "../../src/policy/config.ts";
 import { type ActionFacts, createPolicyEngine } from "../../src/policy/engine.ts";
-import { POLICY_EFFECT_LOG_SCHEMA, PolicyGuard } from "../../src/policy/guard.ts";
+import {
+  POLICY_EFFECT_LOG_SCHEMA,
+  PolicyGuard,
+  UnrecognisedAction,
+} from "../../src/policy/guard.ts";
 import { allStrings, flush } from "../handoff/helpers.ts";
 import { brokerSetup, type Fixture, fixture, guardFor, MARKER, TRIAL } from "./helpers.ts";
 
@@ -533,5 +541,354 @@ describe("#1334: the record is closed, and record() is unchanged", () => {
       "wait",
       "unknown",
     ]);
+  });
+});
+
+/** Round 3: a guard on an engine the test holds, so `usage()` can be read beside the record. */
+function heldGuard(f: Fixture, config: unknown, screen: (() => unknown) | null = null) {
+  const engine = createPolicyEngine("a".repeat(64), parsePolicyConfig(JSON.stringify(config)), {
+    originalDocument: f.original,
+    documentDir: f.docDir,
+  });
+  const g = new PolicyGuard(engine, screen as never, 5, TRIAL);
+  return { g, engine };
+}
+
+const NO_FACTS = { writes: [], deletes: [], launches: [], credentialInput: false, destructive: 0 };
+
+/** A Save of `f.original`: one destructive operation. */
+const saveOf = (f: Fixture) => (): ActionFacts => ({
+  ...NO_FACTS,
+  writes: [f.original],
+  destructive: 1,
+  irreversible: "overwrite",
+  effect: "save",
+});
+
+describe("#1334 round 3: a refused, unclassified action, then more actions on the same guard (V26)", () => {
+  it("app-adapter.act: ctrl+shift+s, ctrl+s, click read unknown/deny, save 1, click 0", async () => {
+    const f = fixture();
+    const g = guardFor(f, BUDGET(5));
+    const p = policedAppAdapter(adapter(), g, {
+      trigger: NO_APPROVALS,
+      isCredentialTarget: () => false,
+    });
+    await p.act({ kind: "keyPress", keys: "ctrl+shift+s" });
+    await p.act({ kind: "keyPress", keys: "ctrl+s" });
+    await p.act({ kind: "click", ref: "n1" });
+    const A = "app-adapter.act";
+    expect(rows(g)).toEqual([
+      [A, "unknown", 0, "deny", "POLICY_ACTION_UNRECOGNISED"],
+      [A, "save", 1, "allow", "POLICY_ALLOWED"],
+      [A, "click", 0, "allow", "POLICY_ALLOWED"],
+    ]);
+  });
+
+  it("desktop-transport.act: an unlisted launch, then meta+s and tab", async () => {
+    const f = fixture();
+    const g = guardFor(f, BUDGET(5));
+    const p = policedDesktopTransport(desktop(), g, {
+      trigger: NO_APPROVALS,
+      focusIsCredential: () => false,
+      launches: {},
+    });
+    await p.act("s1", { kind: "launch", command: "/bin/sh", args: [] });
+    await p.act("s1", { kind: "keyPress", keys: "meta+s" });
+    await p.act("s1", { kind: "keyPress", keys: "tab" });
+    const D = "desktop-transport.act";
+    expect(rows(g)).toEqual([
+      [D, "unknown", 0, "deny", "POLICY_ACTION_UNRECOGNISED"],
+      [D, "save", 1, "allow", "POLICY_ALLOWED"],
+      [D, "key", 0, "allow", "POLICY_ALLOWED"],
+    ]);
+  });
+
+  it("plan-desktop.execute and action-router.policy: a refusal, then a Save or write, then more", async () => {
+    const f = fixture();
+    const g = guardFor(f, BUDGET(5));
+    const p = policedPlanDesktop(planDesktop(), g, planOpts(f));
+    const at = { x: 1, y: 1 };
+    await swallow(p.execute({ tool: "scroll", arguments: at }));
+    await swallow(p.execute({ tool: "press_key", arguments: { ...at, key: "ctrl+s" } }));
+    await swallow(p.execute({ tool: "click", arguments: at }));
+    const existing = join(f.docDir, "c.csv");
+    writeFileSync(existing, "c");
+    let writes: unknown = "not-an-array";
+    const inner: ActionPolicy = {
+      id: "pass",
+      check: () => ({ allow: true, code: "ALLOWED", reads: [], writes }) as never,
+    };
+    const r = guardedActionPolicy(inner, g);
+    const req = { route: "api", kind: "x", reads: [], writes: [] } as never;
+    r.check(req);
+    writes = [existing];
+    r.check(req);
+    const P = "plan-desktop.execute";
+    const R = "action-router.policy";
+    expect(rows(g)).toEqual([
+      [P, "unknown", 0, "deny", "POLICY_ACTION_UNRECOGNISED"],
+      [P, "save", 1, "allow", "POLICY_ALLOWED"],
+      [P, "click", 0, "allow", "POLICY_ALLOWED"],
+      [R, "unknown", 0, "deny", "POLICY_ACTION_UNRECOGNISED"],
+      [R, "write", 1, "allow", "POLICY_ALLOWED"],
+    ]);
+  });
+
+  it("sync path: a reducer throw and a sensor throw, then a Save and a click", () => {
+    const f = fixture();
+    let reads = 0;
+    const { g, engine } = heldGuard(f, BUDGET(5), () => {
+      reads += 1;
+      if (reads === 1) throw new Error(MARKER);
+      return false;
+    });
+    g.decide("linux-actuator.act", () => {
+      throw new Error(MARKER);
+    });
+    g.decide("linux-actuator.act", () => ({ ...NO_FACTS, effect: "type" }));
+    g.decide("linux-actuator.act", saveOf(f)).hold.commit();
+    g.decide("linux-actuator.act", () => ({ ...NO_FACTS, effect: "click" })).hold.commit();
+    const L = "linux-actuator.act";
+    expect(rows(g)).toEqual([
+      [L, "unknown", 0, "deny", "POLICY_ENGINE_ERROR"],
+      [L, "unknown", 0, "deny", "POLICY_ENGINE_ERROR"],
+      [L, "save", 1, "allow", "POLICY_ALLOWED"],
+      [L, "click", 0, "allow", "POLICY_ALLOWED"],
+    ]);
+    expect(engine.usage()).toEqual({ spent: 1, reserved: 0 });
+  });
+
+  it("async path: a timeout, then a Save", async () => {
+    const f = fixture();
+    let reads = 0;
+    const { g, engine } = heldGuard(f, BUDGET(5), () => {
+      reads += 1;
+      return reads === 1 ? new Promise(() => {}) : Promise.resolve(false);
+    });
+    await g.decideAsync("app-adapter.act", () => ({ ...NO_FACTS, effect: "click" }));
+    (await g.decideAsync("app-adapter.act", saveOf(f))).hold.commit();
+    expect(rows(g)).toEqual([
+      ["app-adapter.act", "unknown", 0, "deny", "POLICY_ENGINE_TIMEOUT"],
+      ["app-adapter.act", "save", 1, "allow", "POLICY_ALLOWED"],
+    ]);
+    expect(engine.usage()).toEqual({ spent: 1, reserved: 0 });
+  });
+});
+
+describe("#1334 round 3: holds in flight together (V36)", () => {
+  it("three Saves at once through app-adapter.act each read `save 1`", async () => {
+    const f = fixture();
+    const g = guardFor(f, BUDGET(5));
+    const p = policedAppAdapter(adapter(), g, {
+      trigger: NO_APPROVALS,
+      isCredentialTarget: () => false,
+    });
+    await Promise.all([
+      p.act({ kind: "keyPress", keys: "ctrl+s" }),
+      p.act({ kind: "keyPress", keys: "meta+s" }),
+      p.act({ kind: "keyPress", keys: "ctrl+s" }),
+    ]);
+    const A = "app-adapter.act";
+    expect(rows(g)).toEqual([
+      [A, "save", 1, "allow", "POLICY_ALLOWED"],
+      [A, "save", 1, "allow", "POLICY_ALLOWED"],
+      [A, "save", 1, "allow", "POLICY_ALLOWED"],
+    ]);
+  });
+
+  it("decide A (1) and B (2), commit B then A: 1 and 2, spent 3", () => {
+    const f = fixture();
+    const { g, engine } = heldGuard(f, BUDGET(5));
+    const a = g.decide("linux-actuator.act", saveOf(f));
+    const b = g.decide("action-router.policy", () => ({
+      ...NO_FACTS,
+      writes: [join(f.docDir, "a.csv"), join(f.docDir, "b.csv")],
+      destructive: 2,
+      effect: "write",
+    }));
+    expect(engine.usage()).toEqual({ spent: 0, reserved: 3 });
+    b.hold.commit();
+    a.hold.commit();
+    expect(rows(g)).toEqual([
+      ["linux-actuator.act", "save", 1, "allow", "POLICY_ALLOWED"],
+      ["action-router.policy", "write", 2, "allow", "POLICY_ALLOWED"],
+    ]);
+    expect(engine.usage()).toEqual({ spent: 3, reserved: 0 });
+  });
+
+  it("three held, the middle released, the last committed first: 1, 0, 1", () => {
+    const f = fixture();
+    const { g, engine } = heldGuard(f, BUDGET(5));
+    const [a, b, c] = [0, 1, 2].map(() => g.decide("linux-actuator.act", saveOf(f)));
+    b?.hold.release();
+    c?.hold.commit();
+    a?.hold.commit();
+    expect(rows(g).map((r) => r[2])).toEqual([1, 0, 1]);
+    expect(engine.usage()).toEqual({ spent: 2, reserved: 0 });
+  });
+
+  it("a refusal decided while a Save is held does not take the Save's count", () => {
+    const f = fixture();
+    const { g, engine } = heldGuard(f, BUDGET(5));
+    const a = g.decide("linux-actuator.act", saveOf(f));
+    g.decide("linux-actuator.act", () => {
+      throw new UnrecognisedAction();
+    });
+    const c = g.decide("linux-actuator.act", saveOf(f));
+    c.hold.commit();
+    a.hold.commit();
+    const L = "linux-actuator.act";
+    expect(rows(g)).toEqual([
+      [L, "save", 1, "allow", "POLICY_ALLOWED"],
+      [L, "unknown", 0, "deny", "POLICY_ACTION_UNRECOGNISED"],
+      [L, "save", 1, "allow", "POLICY_ALLOWED"],
+    ]);
+    expect(engine.usage()).toEqual({ spent: 2, reserved: 0 });
+  });
+
+  it("under max 2, two held Saves fill the budget; a release frees a slot for the next", () => {
+    const f = fixture();
+    const { g, engine } = heldGuard(f, BUDGET(2));
+    const a = g.decide("linux-actuator.act", saveOf(f));
+    const b = g.decide("linux-actuator.act", saveOf(f));
+    g.decide("linux-actuator.act", saveOf(f));
+    a.hold.release();
+    const d = g.decide("linux-actuator.act", saveOf(f));
+    d.hold.commit();
+    b.hold.commit();
+    const L = "linux-actuator.act";
+    expect(rows(g)).toEqual([
+      [L, "save", 0, "allow", "POLICY_ALLOWED"],
+      [L, "save", 1, "allow", "POLICY_ALLOWED"],
+      [L, "save", 0, "deny", "POLICY_DESTRUCTIVE_LIMIT"],
+      [L, "save", 1, "allow", "POLICY_ALLOWED"],
+    ]);
+    expect(engine.usage()).toEqual({ spent: 2, reserved: 0 });
+  });
+});
+
+describe("#1334 round 3: an engine error is `unknown` even when the reducer named a class (V05-V07)", () => {
+  it("the engine throws on facts classified `save` (V07), sync and async; a Save after reads save 1", async () => {
+    const f = fixture();
+    const { g, engine } = heldGuard(f, BUDGET(5));
+    const bad = (): ActionFacts =>
+      Object.defineProperty({ ...NO_FACTS, destructive: 1, effect: "save" }, "writes", {
+        enumerable: true,
+        get: () => {
+          throw new Error(MARKER);
+        },
+      }) as ActionFacts;
+    g.decide("linux-actuator.act", bad);
+    await g.decideAsync("app-adapter.act", bad);
+    g.decide("linux-actuator.act", saveOf(f)).hold.commit();
+    expect(rows(g)).toEqual([
+      ["linux-actuator.act", "unknown", 0, "deny", "POLICY_ENGINE_ERROR"],
+      ["app-adapter.act", "unknown", 0, "deny", "POLICY_ENGINE_ERROR"],
+      ["linux-actuator.act", "save", 1, "allow", "POLICY_ALLOWED"],
+    ]);
+    expect(engine.usage()).toEqual({ spent: 1, reserved: 0 });
+    expect(JSON.stringify(g.effectRecord())).not.toContain(MARKER);
+  });
+
+  it("a sync path gets an async sensor reading (V05): `unknown`, not the reducer's `type`", () => {
+    const f = fixture();
+    const g = guardFor(f, BUDGET(5), { screen: () => Promise.resolve(false) });
+    g.decide("linux-actuator.act", () => ({ ...NO_FACTS, effect: "type" }));
+    g.decide("linux-actuator.act", () => ({ ...NO_FACTS, effect: "save" }));
+    expect(rows(g)).toEqual([
+      ["linux-actuator.act", "unknown", 0, "deny", "POLICY_ENGINE_ERROR"],
+      ["linux-actuator.act", "unknown", 0, "deny", "POLICY_ENGINE_ERROR"],
+    ]);
+  });
+
+  it("a sensor reading that is not a boolean (V06): `unknown`, sync and async", async () => {
+    const f = fixture();
+    const g = guardFor(f, BUDGET(5), { screen: (() => "no") as never });
+    g.decide("linux-actuator.act", () => ({ ...NO_FACTS, effect: "type" }));
+    await g.decideAsync("app-adapter.act", () => ({ ...NO_FACTS, effect: "key" }));
+    expect(rows(g)).toEqual([
+      ["linux-actuator.act", "unknown", 0, "deny", "POLICY_ENGINE_ERROR"],
+      ["app-adapter.act", "unknown", 0, "deny", "POLICY_ENGINE_ERROR"],
+    ]);
+  });
+
+  it("an async sensor that rejects: `unknown`, and a Save after it reads save 1", async () => {
+    const f = fixture();
+    let reads = 0;
+    const { g } = heldGuard(f, BUDGET(5), () => {
+      reads += 1;
+      return reads === 1 ? Promise.reject(new Error(MARKER)) : Promise.resolve(false);
+    });
+    await g.decideAsync("app-adapter.act", () => ({ ...NO_FACTS, effect: "click" }));
+    (await g.decideAsync("app-adapter.act", saveOf(f))).hold.commit();
+    expect(rows(g)).toEqual([
+      ["app-adapter.act", "unknown", 0, "deny", "POLICY_ENGINE_ERROR"],
+      ["app-adapter.act", "save", 1, "allow", "POLICY_ALLOWED"],
+    ]);
+  });
+});
+
+describe("#1334 round 3: the verdict's non-blocking survivors", () => {
+  it("a class that matches only without letter case, or is an Object.prototype name, is `unknown` (V01, V02)", () => {
+    const f = fixture();
+    const g = guardFor(f, BUDGET(5));
+    const names = ["SAVE", "Save", " save", "toString", "constructor", "__proto__", "valueOf"];
+    for (const effect of names) {
+      const d = g.decide("linux-actuator.act", () => ({ ...NO_FACTS, effect }) as never);
+      expect(d.decision).toBe("allow");
+    }
+    expect(rows(g).map((r) => r[1])).toEqual(names.map(() => "unknown"));
+  });
+
+  it("a record taken earlier is a frozen snapshot: a later commit does not change it (V10, V11)", () => {
+    const f = fixture();
+    const { g } = heldGuard(f, BUDGET(5));
+    const d = g.decide("linux-actuator.act", saveOf(f));
+    const before = g.effectRecord();
+    d.hold.commit();
+    const after = g.effectRecord();
+    expect(before.entries[0]?.destructive).toBe(0);
+    expect(after.entries[0]?.destructive).toBe(1);
+    expect(Object.isFrozen(before.entries)).toBe(true);
+    expect(Object.isFrozen(after.entries)).toBe(true);
+    expect(Object.getOwnPropertyDescriptor(before.entries[0], "destructive")).toMatchObject({
+      value: 0,
+      writable: false,
+    });
+  });
+
+  it("the decision handed to a wrapper carries no class or count, and its hold is frozen (V33, V48)", () => {
+    const f = fixture();
+    const { g } = heldGuard(f, BUDGET(5));
+    const d = g.decide("linux-actuator.act", saveOf(f));
+    expect(Object.keys(d)).toEqual(["decision", "code", "policyId", "agent", "hold"]);
+    expect(Object.keys(d.hold).sort()).toEqual(["commit", "release"]);
+    expect(Object.isFrozen(d)).toBe(true);
+    expect(Object.isFrozen(d.hold)).toBe(true);
+    const denied = g.decide("linux-actuator.act", () => {
+      throw new UnrecognisedAction();
+    });
+    expect(Object.keys(denied.agent ?? {})).toEqual(["code", "policyId"]);
+  });
+
+  it("Meta+S through app-adapter.act is `save 1` (V22)", async () => {
+    const f = fixture();
+    const g = guardFor(f, BUDGET(5));
+    const p = policedAppAdapter(adapter(), g, {
+      trigger: NO_APPROVALS,
+      isCredentialTarget: () => false,
+    });
+    await p.act({ kind: "keyPress", keys: "meta+s" });
+    expect(rows(g)).toEqual([["app-adapter.act", "save", 1, "allow", "POLICY_ALLOWED"]]);
+  });
+
+  it("the Linux actuator saves unless told `false`: no fourth argument is `save 1` (V23)", () => {
+    const f = fixture();
+    const g = guardFor(f, BUDGET(5));
+    const p = policedLinuxActuator<{ ok: boolean }>({ act: () => ({ ok: true }) }, g);
+    const doc = join(f.docDir, "copy.xlsx");
+    writeFileSync(doc, "x");
+    (p.act as (d: string, c: string, v: string) => unknown)(doc, "A1", "1");
+    expect(rows(g)).toEqual([["linux-actuator.act", "save", 1, "allow", "POLICY_ALLOWED"]]);
   });
 });
