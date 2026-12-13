@@ -166,6 +166,19 @@ describe("Cua action outcomes", () => {
     }
   });
 
+  it("the C1 API arm sends a Meta chord to Cua as written (#1339: only the policed plan-run desktop maps Meta to Ctrl)", async () => {
+    // Arm parity: the sweep's channel is not policed, so nothing counted a Save and there is no
+    // count to match. A model's Cmd+S reaches Cua's `press_key` unchanged.
+    for (const key of ["cmd+s", "meta+s", "super+s", "Cmd+S"]) {
+      const { mcp, calls } = stubCua([DELIVERED]);
+      const c1 = await connectC1(mcp, WINDOW);
+      await c1.execute({ tool: "press_key", arguments: { x: 0, y: 0, key } });
+      expect(calls, key).toEqual([
+        { name: "press_key", arguments: { x: 0, y: 0, key, ...WINDOW } },
+      ]);
+    }
+  });
+
   it("does not escalate a refusal that is not background_unavailable", async () => {
     // An unexpected refusal has no documented retry. Escalating would retry
     // something unfixable and hide the real fault.

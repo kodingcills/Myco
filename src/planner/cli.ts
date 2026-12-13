@@ -90,6 +90,7 @@ import { type AgentScript, AgentScriptRefused, loadAgentScript, scriptedAgent } 
 import {
   C1_DONE_CHECK_KINDS,
   type C1GuestConnector,
+  type C1GuestLog,
   c1DesktopFactory,
   c1PlanRefusal,
   isC1DoneCheckKind,
@@ -927,6 +928,12 @@ interface TraceDocument {
          * the destructive operations it spent). Closed values only (`PolicyGuard.effectRecord`).
          */
         readonly policy?: readonly PolicyEffectRecord[];
+        /**
+         * On the C1 desktop only (#1339): each step's guest log, in the same order. Closed
+         * values only (`C1GuestLog`): per forwarded action its tool, chord class, delivery, the
+         * working copy against its seed and Calc's modified flag.
+         */
+        readonly guest?: readonly C1GuestLog[];
       }
     | {
         /**
@@ -942,6 +949,7 @@ interface TraceDocument {
         readonly likeForLikeWithC1ApiArm: false;
         readonly subscription: SubscriptionRouteRecord | null;
         readonly policy?: readonly PolicyEffectRecord[];
+        readonly guest?: readonly C1GuestLog[];
       };
   readonly exit: { readonly code: number; readonly name: PlanRunExitName };
   readonly outcome: RunOutcome | null;
@@ -1082,6 +1090,8 @@ async function runInvocation(
   let subBackend: ReturnType<typeof subscriptionBackend> | undefined;
   /** The C1 desktop's per-step policy logs, once it is built (slice 5b-1). */
   let policyRecords: (() => readonly PolicyEffectRecord[]) | undefined;
+  /** The C1 desktop's per-step guest logs, once it is built (#1339). */
+  let guestRecords: (() => readonly C1GuestLog[]) | undefined;
 
   const finish = (
     name: PlanRunExitName,
@@ -1114,6 +1124,7 @@ async function runInvocation(
                 spentMicros: 0,
               },
               ...(policyRecords === undefined ? {} : { policy: policyRecords() }),
+              ...(guestRecords === undefined ? {} : { guest: guestRecords() }),
             },
           }
         : {}),
@@ -1128,6 +1139,7 @@ async function runInvocation(
               likeForLikeWithC1ApiArm: false,
               subscription: subBackend?.record() ?? null,
               ...(policyRecords === undefined ? {} : { policy: policyRecords() }),
+              ...(guestRecords === undefined ? {} : { guest: guestRecords() }),
             },
           }
         : {}),
@@ -1285,6 +1297,7 @@ async function runInvocation(
       });
       desktop = c1.desktop;
       policyRecords = c1.records;
+      guestRecords = c1.guestRecords;
     } else if (live.desktop !== undefined) desktop = live.desktop;
     else throw new Error("PlanRunLive takes exactly one of desktop and guest");
     if (route.kind === "api-messages" && client !== undefined)

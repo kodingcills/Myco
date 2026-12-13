@@ -652,7 +652,47 @@ So a reader can rebuild the Save budget from the trace. With `max: 2`, two click
 and three Saves read `click` 0, `click` 0, `type` 0, `save` 1 (spent 1), `save` 1 (spent 2),
 then `save` 0 `deny POLICY_DESTRUCTIVE_LIMIT`. The fields are closed values and integers. The
 log holds no key and nothing the agent sent: no typed text, no chord, no coordinate and no path.
-`docs/policy/guardrails.md` ("In the plan run's trace") has the full list. The replay and
+`docs/policy/guardrails.md` ("In the plan run's trace") has the full list.
+
+On the C1 desktop the trace also holds `"guest"` (#1339): each step's guest log, in the same
+order. The log is `myco.planner.c1-guest-log/1`: the run and step, and per forwarded action
+
+- `actionSeq`, the policy log's number for the same action. The action's class is not repeated:
+  it is the policy log's `effect` at that `actionSeq` (`save` for a Save chord);
+- `metaSentAsCtrl` (a key only; null for a click or typing): whether its Meta was sent as Ctrl;
+- the delivery `outcome`, `deliveryMode` and `escalated`;
+- `copy`, the working copy read back after the action against the copy as staged: `seed`,
+  `changed` or `unknown`;
+- `documentModified`, Calc's UNO modified flag after the action, null when that read fails
+  (which never halts or fails the run).
+
+It holds no key and nothing the agent sent. Calc sets its modified flag only when a cell edit
+is committed (Enter, Tab, or a Save that reaches Calc, which commits first); text still in the
+cell editor leaves it false. So `documentModified: false` after a `type_text` is also what a
+healthy run reads, and proves nothing. What the log decides:
+
+| Reading | What it proves |
+|---|---|
+| `documentModified: true` on any action | the edit reached the document |
+| on a `save` action: `documentModified` false before, `true` after, with `copy: seed` | the Save reached Calc (only it could commit the pending edit) and nothing was written, for example a dialog |
+| `copy: changed` | a write landed |
+
+What it cannot separate: "the typing was lost, and the Save rewrote the unedited document" and
+"the edit was pending, and the Save chord never reached Calc" both read `documentModified:
+false` and `copy: seed` on every action, whenever Calc's rewrite of the unedited copy leaves
+its bytes equal. So does "an edit committed with Enter, then a Save
+that never reached Calc" against "the same Save reaching Calc and stopping at a dialog" (both
+`true`, `seed`). Telling a write of equal bytes from no write needs the file's write time, and
+no guest-agent op returns it (`read_file` returns the bytes; their size adds nothing to the byte
+comparison). Calc rewrites a `.csv` on a Save even when the document is unmodified: a local
+LibreOffice 24.2 (Linux) run with `WarnAlienFormat=false` moved the file's mtime, and, launched
+with this command's argv and profile on a `documentCsv` seed, changed its bytes too (Calc
+quotes the text cells). On such a build the first case of the pair reads `copy: changed`, and
+`copy: seed` after a Save means no Save wrote at all. The guest's own build is unconfirmed, so
+that reading still needs the coordinator's manual guest read of the working copy's mtime with
+no reset, as r5 and r6 had.
+
+The replay and
 scripted traces are unchanged: tests pin their bytes against hashes recorded with origin/main's
 command.
 
@@ -774,9 +814,10 @@ one. Nothing else is retried, and a halted run is never resumed: a re-run is a n
 **The run trace.** A subscription-route trace holds `"agent": {"adapter": "real", "kind",
 "model", "mode": "live", "route": "subscription-headless-claude-code", "likeForLikeWithC1ApiArm":
 false, "subscription": {"requestedModel", "servedModels", "apiKeySource": "none", "calls",
-"transientRetries", "promptTokens", "completionTokens", "halt"}}` (plus `"policy"` on the C1
-desktop), and no `spend`. `servedModels` is every model the CLI's `system/init` event reported
-on a call that passed the subscription auth check: a clean call, or the call that halted
+"transientRetries", "promptTokens", "completionTokens", "halt"}}` (plus `"policy"` and
+`"guest"` on the C1 desktop), and no `spend`. `servedModels` is every model the CLI's
+`system/init` event reported on a call that passed the subscription auth check: a clean call,
+or the call that halted
 `planner-model-mismatch` (so that halt names the model that ran); only a short id is recorded.
 stderr adds one line after the exit line: `myco plan run: model route
 subscription-headless-claude-code, model <served model>; not like-for-like with the C1 API arm`.
@@ -906,6 +947,15 @@ myco-agent file reader. Rulings on #1224 (outer loop 2026-12-11 04:20Z and 06:02
   character is unrecognised. Nothing on the guest reads the control under a point or with
   focus, so every click and key is `uncertain` (an `irreversible-action` rule holds it) and
   every typed text may be a credential (a `no-credential-input` rule holds it).
+- **The Windows key (#1339).** The policy reads a Meta, Cmd or Super modifier as the command
+  key: Meta+S is a Save, Meta+C a copy, exactly as Ctrl+S and Ctrl+C. The C1 guest is Windows,
+  where that modifier is the Windows key, so Meta+S sent as written would be a Windows-key
+  chord, not Calc's Save (what Cua's Windows driver does with a `cmd`, `meta` or `super` name is
+  not in this repo), while the policy had counted a Save. So the desktop sends a
+  chord the policy ALLOWED with its Meta written as Ctrl (`c1GuestKey`: `cmd+s` goes to Cua as
+  `ctrl+s`), and the guest does what the policy counted. Ctrl and Meta together is never
+  allowed, so the rewrite cannot turn a refused chord into an allowed one; every other action
+  is sent as it came. The C1 sweep (the API arm) is not policed and is unchanged.
 - **The policy scope (ruling 2).** `documentDir` is the guest run folder, judged through its
   host side, the run directory `<evidence-root>/<runId>/`, where every captured file lands at
   the same relative path. `originalDocument` is the step's sealed fixture there

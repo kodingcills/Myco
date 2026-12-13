@@ -41,6 +41,7 @@ import { lstatSync, readFileSync, realpathSync } from "node:fs";
 import { isAbsolute, relative, sep } from "node:path";
 import { connectC1 } from "../baseline/c1.ts";
 import {
+  C1_UNO_SOCKET,
   type C1GuestAgent,
   type C1GuestShell,
   c1GuestVm,
@@ -376,6 +377,16 @@ export function c1ShellGuest(options: C1ShellGuestOptions): {
     return {
       channel: c1,
       files: { readFile: (path) => client.readFile(path) },
+      // The guest log's read of Calc's modified flag (#1339): `uno_eval is_modified` on the
+      // socket Calc was launched with. The deployed agent answers `{call, value}`; the host
+      // shape names it `is_modified` (as `unoResultModified` reads both). The desktop logs a
+      // failure or any non-boolean as null.
+      documentModified: async () => {
+        const raw: unknown = await client.unoEval({ call: "is_modified", socket: C1_UNO_SOCKET });
+        if (raw === null || typeof raw !== "object") return undefined;
+        const answer = raw as { readonly is_modified?: unknown; readonly value?: unknown };
+        return typeof answer.is_modified === "boolean" ? answer.is_modified : answer.value;
+      },
     };
   }
 
