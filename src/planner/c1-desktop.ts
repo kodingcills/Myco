@@ -86,6 +86,15 @@
  *   the guest's own build is unconfirmed. r7 needs the coordinator's manual no-reset guest read
  *   of the working copy's mtime for that pair.
  *
+ * - **The save check (#1344; #1224 run c1-live-001-r7).** In r7 a foreground Ctrl+S was reported
+ *   delivered on a document Calc had flagged modified, with no dialog on screen, and Calc never
+ *   saved. The host sends the chord whole (the escalation repeats the background attempt's key,
+ *   pid and window with only the mode added); what Cua's Windows driver then does with it is not
+ *   in this repo. So a Save chord on a flagged document must change the copy or clear the flag
+ *   within the settle reads, or the run halts `guest-save-not-taken` (a delivery fault, never the
+ *   agent's), unless another Calc window, a dialog, was listed before it. The log also keeps each
+ *   Cua attempt's answer class and the window list around each key, closed codes only, for r8.
+ *
  * Known limits: nothing on the guest reads the control under a point or with focus, so every
  * click is `uncertain` (an `irreversible-action` rule holds it) and every typed text may be a
  * credential (a `no-credential-input` rule holds it). So a live Calc config cannot declare
@@ -97,14 +106,20 @@
  */
 import { lstatSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import type { CuaOutcome, DeliveryMode, Screenshot } from "../baseline/c1.ts";
+import type {
+  C1WindowSnapshot,
+  CuaAttemptClass,
+  CuaOutcome,
+  DeliveryMode,
+  Screenshot,
+} from "../baseline/c1.ts";
 import { outcomeEndsTrial } from "../baseline/hcu-shell/loop-policy.ts";
 import type { Action } from "../baseline/index.ts";
 import { isSafeId } from "../gate/api.ts";
 import { FAMILIES } from "../gate/families.ts";
 import type { GateTask, TaskRegistry } from "../gate/gate.ts";
 import { NO_APPROVALS, policedPlanDesktop } from "../policy/actuators.ts";
-import { type GuestChord, parseGuestChord } from "../policy/chord.ts";
+import { chordEffect, type GuestChord, parseGuestChord } from "../policy/chord.ts";
 import type { TrialScope } from "../policy/engine.ts";
 import { type PolicyEffectRecord, type PolicyGuard, startPolicy } from "../policy/guard.ts";
 import { win32PathKey, win32SegmentProblem } from "../policy/win32-name.ts";
@@ -220,7 +235,14 @@ export interface C1Channel {
     readonly deliveryMode?: DeliveryMode;
     readonly escalated?: boolean;
     readonly verified?: boolean;
+    /**
+     * Each attempt's Cua answer as closed codes (`cuaAttemptClass`); for the guest log only. Raw:
+     * the desktop checks it against the closed lists and logs null for anything else.
+     */
+    readonly attempts?: unknown;
   }>;
+  /** Cua's window list as closed codes (`C1WindowSnapshot`), or null; for the guest log only. */
+  windows?(): Promise<unknown>;
 }
 
 /** The guest file reader (myco-agent `read_file`, as `AgentClient.readFile`). */
@@ -237,7 +259,20 @@ export interface C1GuestConnection {
    * Optional: a connection without it logs `null`.
    */
   readonly documentModified?: () => Promise<unknown>;
+  /**
+   * Waits `ms` between the save check's reads (#1344). Optional: without it the desktop waits on
+   * a timer. `c1ShellGuest` passes the shell's own sleep.
+   */
+  readonly settle?: (ms: number) => Promise<void>;
 }
+
+/**
+ * The save check's reads (#1344): after a Save chord, the copy and Calc's flag are read up to
+ * this many more times, `C1_SAVE_SETTLE_MS` apart, before the Save is judged not taken. Calc
+ * acts on a key after Cua has answered, so the first read can come before the write.
+ */
+export const C1_SAVE_SETTLE_POLLS = 10;
+export const C1_SAVE_SETTLE_MS = 500;
 
 /** A chord's key as the guest's Cua `press_key` names it: `s`, `enter`, `f2`. */
 function chordKeyName(chord: GuestChord): string {
@@ -286,6 +321,22 @@ export interface C1GuestActionRecord {
   readonly copy: "seed" | "changed" | "unknown";
   /** Calc's UNO modified flag after the action; null when the read failed or is unavailable. */
   readonly documentModified: boolean | null;
+  /**
+   * Each Cua attempt's answer as closed codes (#1344): the background attempt, then the
+   * foreground escalation if there was one. Null when the channel gave none it could check.
+   */
+  readonly cua: readonly CuaAttemptClass[] | null;
+  /** `press_key` only: Cua's window list just before the key was sent, as closed codes. */
+  readonly windowsBefore: C1WindowSnapshot | null;
+  /** `press_key` only: the same, right after Cua answered (before any save-check wait). */
+  readonly windowsAfter: C1WindowSnapshot | null;
+  /**
+   * A Save chord only (#1344): whether it took. `true`: the copy changed or Calc's flag cleared
+   * within the settle reads. `false`: neither, on a document Calc had flagged modified before it.
+   * Null for every other action, and for a Save on a document not flagged modified (or with no
+   * flag reading), where Calc may rightly write nothing new and the log cannot tell.
+   */
+  readonly saveTaken: boolean | null;
 }
 
 /** One step's guest log. */
@@ -374,7 +425,11 @@ export type C1GuestSetupStage = (typeof C1_GUEST_SETUP_STAGES)[number];
  *    screenshot, a forwarded action the channel failed to deliver or answered with no known
  *    outcome (it may still have reached the guest), a valid action the delivery layer refused
  *    to route (`routing-refused`, a harness cause in both baseline arms: `loopEndCause`), and
- *    a watched file the guest failed to read back or answered with no bytes.
+ *    a watched file the guest failed to read back or answered with no bytes;
+ *  - `guest-save-not-taken` (#1344, run c1-live-001-r7): a Save chord the channel delivered, on
+ *    a document Calc flagged modified, with no other Calc window (a dialog) listed before it,
+ *    that neither changed the working copy nor cleared Calc's flag within the settle reads. The
+ *    key was reported delivered and the Save did not happen: a delivery fault, not the agent's.
  */
 export const C1_HARNESS_FAULT_CODES = [
   "desktop-setup-task",
@@ -388,6 +443,7 @@ export const C1_HARNESS_FAULT_CODES = [
   "guest-execute",
   "guest-routing-refused",
   "guest-readback",
+  "guest-save-not-taken",
 ] as const;
 export type C1HarnessFaultCode = (typeof C1_HARNESS_FAULT_CODES)[number];
 
@@ -441,6 +497,79 @@ async function readCapped(
   return new Uint8Array(bytes);
 }
 
+const ATTEMPT_CODES: readonly unknown[] = [
+  "background_unavailable",
+  "background_occluded",
+  "background_uipi_blocked",
+  "tool_invocation_failed",
+  "other",
+  null,
+];
+const ATTEMPT_EFFECTS: readonly unknown[] = ["applied", "unverifiable", "refused", "other", null];
+const ATTEMPT_PATHS: readonly unknown[] = ["pixel", "key_events", "key_events_fg", null];
+const ATTEMPT_EVENT_KINDS: readonly unknown[] = ["key_combo", "other", null];
+
+/** One channel-supplied attempt class, rebuilt field by field from the closed lists, or null. */
+function checkedAttempt(value: unknown): CuaAttemptClass | null {
+  if (value === null || typeof value !== "object") return null;
+  const a = value as Record<string, unknown>;
+  if (
+    typeof a.isError !== "boolean" ||
+    typeof a.verified !== "boolean" ||
+    !ATTEMPT_CODES.includes(a.code) ||
+    !ATTEMPT_EFFECTS.includes(a.effect) ||
+    !ATTEMPT_PATHS.includes(a.path) ||
+    !ATTEMPT_EVENT_KINDS.includes(a.eventKind) ||
+    (a.foregroundRestored !== null && typeof a.foregroundRestored !== "boolean")
+  )
+    return null;
+  return Object.freeze({
+    isError: a.isError,
+    code: a.code as CuaAttemptClass["code"],
+    effect: a.effect as CuaAttemptClass["effect"],
+    path: a.path as CuaAttemptClass["path"],
+    eventKind: a.eventKind as CuaAttemptClass["eventKind"],
+    foregroundRestored: a.foregroundRestored as boolean | null,
+    verified: a.verified,
+  });
+}
+
+/** The channel's attempts (one or two), each checked; null if any is off the closed lists. */
+function checkedAttempts(value: unknown): readonly CuaAttemptClass[] | null {
+  if (!Array.isArray(value) || value.length < 1 || value.length > 2) return null;
+  const out: CuaAttemptClass[] = [];
+  for (const item of value) {
+    const checked = checkedAttempt(item);
+    if (checked === null) return null;
+    out.push(checked);
+  }
+  return Object.freeze(out);
+}
+
+const WINDOW_KINDS: readonly unknown[] = ["target", "calc", "other", "none"];
+const count = (n: unknown): n is number => Number.isSafeInteger(n) && (n as number) >= 0;
+
+/** A channel-supplied window snapshot, rebuilt from the closed lists, or null. */
+function checkedWindows(value: unknown): C1WindowSnapshot | null {
+  if (value === null || typeof value !== "object") return null;
+  const w = value as Record<string, unknown>;
+  if (
+    typeof w.targetListed !== "boolean" ||
+    !count(w.otherCalcWindows) ||
+    !count(w.otherWindows) ||
+    !WINDOW_KINDS.includes(w.firstListed) ||
+    !(WINDOW_KINDS.includes(w.foreground) || w.foreground === "unknown")
+  )
+    return null;
+  return Object.freeze({
+    targetListed: w.targetListed,
+    otherCalcWindows: w.otherCalcWindows,
+    otherWindows: w.otherWindows,
+    firstListed: w.firstListed as C1WindowSnapshot["firstListed"],
+    foreground: w.foreground as C1WindowSnapshot["foreground"],
+  });
+}
+
 /** A watched file: its path relative to the run, and the same file on the guest. */
 interface WatchedFile {
   readonly to: string;
@@ -455,7 +584,12 @@ interface WatchedFile {
 function c1Desktop(
   connection: Promise<C1GuestConnection>,
   watch: readonly WatchedFile[],
-  log: { readonly seed: Uint8Array | undefined; readonly actions: C1GuestActionRecord[] },
+  log: {
+    readonly seed: Uint8Array | undefined;
+    readonly actions: C1GuestActionRecord[];
+    /** The working copy as last read back (the seed before the first action). */
+    last: Uint8Array | undefined;
+  },
 ): PlanDesktop {
   let screenshots = 0;
   /** Calc's modified flag, or null: any failure or non-boolean answer is no reading. */
@@ -498,6 +632,19 @@ function c1Desktop(
         sent?.metaAsCtrl === true
           ? { tool: action.tool, arguments: { ...(action.arguments as object), key: sent.key } }
           : action;
+      // A Save chord as the policy counted it, by the key the guest is sent (#1344).
+      const isSave = sent !== undefined && chordEffect(sent.key) === "save";
+      // Cua's window list around a key (#1344): an observation only, never a fault.
+      const windows = async (): Promise<C1WindowSnapshot | null> => {
+        if (!isKey || channel.windows === undefined) return null;
+        try {
+          return checkedWindows(await channel.windows());
+        } catch {
+          return null;
+        }
+      };
+      const windowsBefore = await windows();
+      const modifiedBefore = isSave ? await modifiedFlag(conn) : null;
       let delivered: Awaited<ReturnType<C1Channel["execute"]>>;
       try {
         delivered = await channel.execute(forwarded);
@@ -510,7 +657,12 @@ function c1Desktop(
       // The delivery layer declined a valid action: a harness cause, as both baseline arms
       // record it (`loopEndCause`, `loop-policy.ts`). Nothing is read back and nothing lands.
       if (outcome === "routing-refused") throw c1HarnessFault("guest-routing-refused");
-      const note = (copy: C1GuestActionRecord["copy"], documentModified: boolean | null) => {
+      const windowsAfter = await windows();
+      const note = (
+        copy: C1GuestActionRecord["copy"],
+        documentModified: boolean | null,
+        saveTaken: boolean | null = null,
+      ) => {
         const mode: unknown = delivered.deliveryMode;
         const escalated: unknown = delivered.escalated;
         log.actions.push(
@@ -522,6 +674,10 @@ function c1Desktop(
             escalated: typeof escalated === "boolean" ? escalated : null,
             copy,
             documentModified,
+            cua: checkedAttempts(delivered.attempts),
+            windowsBefore,
+            windowsAfter,
+            saveTaken,
           }),
         );
       };
@@ -531,26 +687,58 @@ function c1Desktop(
         note("unknown", null);
         return { outcome: outcome as CuaOutcome, writes: [] };
       }
-      const writes = [];
-      try {
-        for (const { to, guestPath } of watch)
-          writes.push({ to, bytes: await readCapped(files, guestPath, C1_READ_MAX_BYTES) });
-      } catch (error) {
-        // The action was delivered; the read-back that failed (or ran over the cap) ends the
-        // step as before. The log still keeps the action.
-        note("unknown", null);
-        throw error;
-      }
+      const readBack = async () => {
+        const read = [];
+        try {
+          for (const { to, guestPath } of watch)
+            read.push({ to, bytes: await readCapped(files, guestPath, C1_READ_MAX_BYTES) });
+        } catch (error) {
+          // The action was delivered; the read-back that failed (or ran over the cap) ends the
+          // step as before. The log still keeps the action.
+          note("unknown", null);
+          throw error;
+        }
+        return read;
+      };
+      let writes = await readBack();
       // The watch list is the step's one state file: its read-back is the working copy.
-      const copy = writes[0]?.bytes;
+      let copy = writes[0]?.bytes;
+      let modifiedAfter = await modifiedFlag(conn);
+      // The save check (#1344, run c1-live-001-r7). A Save chord on a document Calc had flagged
+      // modified takes when the copy changes or the flag clears. Calc acts on the key after Cua
+      // has answered, so the copy and the flag are read again, a settle apart, before judging.
+      let saveTaken: boolean | null = null;
+      if (isSave && modifiedBefore === true) {
+        const previous = log.last;
+        const took = () =>
+          modifiedAfter === false ||
+          (copy !== undefined && previous !== undefined && !Buffer.from(copy).equals(previous));
+        const settle =
+          conn.settle ?? ((ms: number) => new Promise<void>((done) => setTimeout(done, ms)));
+        for (let poll = 0; poll < C1_SAVE_SETTLE_POLLS && !took(); poll++) {
+          await settle(C1_SAVE_SETTLE_MS);
+          writes = await readBack();
+          copy = writes[0]?.bytes;
+          modifiedAfter = await modifiedFlag(conn);
+        }
+        saveTaken = took();
+      }
       note(
         log.seed === undefined || copy === undefined
           ? "unknown"
           : Buffer.from(copy).equals(log.seed)
             ? "seed"
             : "changed",
-        await modifiedFlag(conn),
+        modifiedAfter,
+        saveTaken,
       );
+      log.last = copy;
+      // A Save reported delivered that did not happen, with no Calc dialog listed before it to
+      // have taken the key: a delivery fault, never the agent's (CLAUDE.md section 6). Nothing of
+      // the action lands. With a dialog up (the agent's or Calc's), the Save is logged not taken
+      // and the step goes on; with no window list, it is not known to be up, and the run halts.
+      if (saveTaken === false && !(windowsBefore !== null && windowsBefore.otherCalcWindows > 0))
+        throw c1HarnessFault("guest-save-not-taken");
       return { outcome: outcome as CuaOutcome, writes };
     },
   };
@@ -685,7 +873,8 @@ export function c1DesktopFactory(options: C1DesktopOptions): {
         watched: watch.map((to) => Object.freeze({ to, guestPath: c1GuestPath(runId, to) })),
       }));
       // Read before the connection stages it: the seed the guest log compares read-backs with.
-      const log = { seed: seedBytes(workingCopy), actions: [] as C1GuestActionRecord[] };
+      const seed = seedBytes(workingCopy);
+      const log = { seed, actions: [] as C1GuestActionRecord[], last: seed };
       logs.push({ stepId: step.id, actions: log.actions });
       const connection = Promise.resolve().then(() => connect(target));
       // Awaited by the first screenshot, which turns a failure into its harness fault; this

@@ -40,6 +40,8 @@ import { MS_SPEC } from "../../src/gate/multistep-demo.ts";
 import {
   C1_NO_ORIGINAL,
   C1_READ_MAX_BYTES,
+  C1_SAVE_SETTLE_MS,
+  C1_SAVE_SETTLE_POLLS,
   type C1GuestConnection,
   type C1StepTarget,
   c1DesktopFactory,
@@ -1942,8 +1944,143 @@ describe("#1339: the guest log records the delivery the channel answered, as clo
         escalated: false,
         copy: "unknown",
         documentModified: null,
+        // A channel with no attempt classes and no window list (#1344): logged null.
+        cua: null,
+        windowsBefore: null,
+        windowsAfter: null,
+        saveTaken: null,
       },
     ]);
+  });
+});
+
+describe("#1344: the save check and the Cua observations over the channel seam", () => {
+  type Entry = Record<string, unknown>;
+  const firstStep = (trace: { agent: { guest: { actions: Entry[] }[] } }) =>
+    trace.agent.guest[0]?.actions ?? [];
+  const ATTEMPT = {
+    isError: false,
+    code: null,
+    effect: "unverifiable",
+    path: "key_events_fg",
+    eventKind: null,
+    foregroundRestored: true,
+    verified: false,
+  };
+  const WINDOWS = {
+    targetListed: true,
+    otherCalcWindows: 0,
+    otherWindows: 2,
+    firstListed: "target",
+    foreground: "target",
+  };
+
+  /** The unit fake, with a channel that answers attempt classes and a window list. */
+  function observed(attempts: unknown, windows: () => unknown): FakeGuest {
+    const base = fakeGuest();
+    return {
+      ...base,
+      connect: async (target) => {
+        const conn = await base.connect(target);
+        return {
+          ...conn,
+          channel: {
+            screenshot: () => conn.channel.screenshot(),
+            async execute(action) {
+              return { ...(await conn.channel.execute(action)), attempts };
+            },
+            windows: async () => windows(),
+          },
+        };
+      },
+    };
+  }
+
+  it("checked closed codes reach the log; windows are read around a key only", async () => {
+    const ws = workspace();
+    const r = await live(
+      ws,
+      canned([...EDIT, ...EDIT]),
+      observed([ATTEMPT], () => WINDOWS),
+    );
+    expect(r.code).toBe(PLAN_RUN_EXIT.ALL_VERIFIED);
+    const log = firstStep(r.trace);
+    expect(log.map((a) => a.cua)).toEqual([[ATTEMPT], [ATTEMPT], [ATTEMPT]]);
+    expect(log.map((a) => a.windowsBefore)).toEqual([null, null, WINDOWS]);
+    expect(log.map((a) => a.windowsAfter)).toEqual([null, null, WINDOWS]);
+  });
+
+  it.each([
+    ["an off-list code", [{ ...ATTEMPT, code: "code-off-list-C:\\secret" }]],
+    ["a non-boolean isError", [{ ...ATTEMPT, isError: "yes-off-list" }]],
+    ["three attempts", [ATTEMPT, ATTEMPT, ATTEMPT]],
+    ["no attempts", []],
+    ["not an array", "attempts-off-list"],
+  ])("%s: the attempts are logged null and no value reaches the trace", async (_n, attempts) => {
+    const ws = workspace();
+    const r = await live(
+      ws,
+      canned([...EDIT, ...EDIT]),
+      observed(attempts, () => ({ ...WINDOWS, firstListed: "window-off-list" })),
+    );
+    expect(r.code).toBe(PLAN_RUN_EXIT.ALL_VERIFIED);
+    const log = firstStep(r.trace);
+    expect(log.map((a) => a.cua)).toEqual([null, null, null]);
+    expect(log.map((a) => a.windowsBefore)).toEqual([null, null, null]);
+    const text = JSON.stringify(r.trace);
+    for (const leak of ["off-list", "secret", "yes-"]) expect(text).not.toContain(leak);
+  });
+
+  it.each([
+    ["changes nothing", true, "pristine", PLAN_RUN_EXIT.HARNESS_HALT, false],
+    ["writes the edit", true, "done", PLAN_RUN_EXIT.ALL_VERIFIED, true],
+    [
+      "changes nothing on an unflagged document",
+      false,
+      "pristine",
+      PLAN_RUN_EXIT.STEP_REFUTED,
+      null,
+    ],
+  ] as const)(
+    "a Save that %s (no window list, flag before %s)",
+    async (_n, flagged, saved, exit, taken) => {
+      const ws = workspace();
+      const base = fakeGuest({ saved: (t) => defaultSaved(t, saved === "done") });
+      const settles: number[] = [];
+      const guest: FakeGuest = {
+        ...base,
+        connect: async (target) => ({
+          ...(await base.connect(target)),
+          // Calc's flag: set throughout, unless the Save wrote (then cleared).
+          documentModified: async () =>
+            flagged && !base.actions.some((a) => isSave(a.action) && saved === "done"),
+          settle: async (ms) => {
+            settles.push(ms);
+          },
+        }),
+      };
+      const r = await live(ws, canned([...EDIT, ...EDIT]), guest);
+      expect(r.code).toBe(exit);
+      expect(firstStep(r.trace).at(2)?.saveTaken).toBe(taken);
+      if (exit === PLAN_RUN_EXIT.HARNESS_HALT) {
+        expect(r.trace.refusal).toMatchObject({ code: "guest-save-not-taken", stepId: "edit-qty" });
+        // Every settle read was spent before judging; nothing of the step landed.
+        expect(settles).toEqual(Array(C1_SAVE_SETTLE_POLLS).fill(C1_SAVE_SETTLE_MS));
+      } else expect(settles).toEqual([]);
+    },
+  );
+
+  it("a window list that throws is logged null and never halts the run", async () => {
+    const ws = workspace();
+    const r = await live(
+      ws,
+      canned([...EDIT, ...EDIT]),
+      observed([ATTEMPT], () => {
+        throw new Error("list_windows failed at C:\\secret");
+      }),
+    );
+    expect(r.code).toBe(PLAN_RUN_EXIT.ALL_VERIFIED);
+    expect(firstStep(r.trace).map((a) => a.windowsAfter)).toEqual([null, null, null]);
   });
 });
 

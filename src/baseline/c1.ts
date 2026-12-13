@@ -161,6 +161,102 @@ function classify(result: unknown): {
   return { outcome: "delivered", escalatable: false, ...verifiedField };
 }
 
+/**
+ * One Cua answer to an action, as closed codes only (#1344, for run c1-live-001-r8). r7's
+ * foreground Ctrl+S was `delivered` and did not save, and the repo cannot tell why: Cua's own
+ * key handling is not in it. The only foreground Ctrl+S ever seen to reach Calc (the 2026-11-23
+ * probe, which opened Save As) answered a 2000 ms stall, not `delivered`. So each attempt's
+ * class is kept: the fields Cua's answers have carried (`code`, `effect`, `path`, `event_kind`,
+ * `foreground_restored`, `verified`), each reduced to a fixed list, anything else `other`.
+ * `eventKind: "key_combo"` says Cua parsed the key as a chord with its modifier.
+ */
+export interface CuaAttemptClass {
+  readonly isError: boolean;
+  readonly code:
+    | "background_unavailable"
+    | "background_occluded"
+    | "background_uipi_blocked"
+    | "tool_invocation_failed"
+    | "other"
+    | null;
+  readonly effect: "applied" | "unverifiable" | "refused" | "other" | null;
+  readonly path: "pixel" | "key_events" | "key_events_fg" | null;
+  readonly eventKind: "key_combo" | "other" | null;
+  readonly foregroundRestored: boolean | null;
+  readonly verified: boolean;
+}
+
+const ATTEMPT_CODES = [
+  "background_unavailable",
+  "background_occluded",
+  "background_uipi_blocked",
+  "tool_invocation_failed",
+] as const;
+const ATTEMPT_EFFECTS = ["applied", "unverifiable", "refused"] as const;
+const ATTEMPT_PATHS = ["pixel", "key_events", "key_events_fg"] as const;
+
+function oneOf<T extends string>(list: readonly T[], value: unknown): T | "other" | null {
+  if (value === undefined || value === null) return null;
+  return (list as readonly unknown[]).includes(value) ? (value as T) : "other";
+}
+
+/** The closed-code class of one raw Cua answer. Never throws. */
+export function cuaAttemptClass(result: unknown): CuaAttemptClass {
+  const outer = record(result);
+  const inner = record(outer.structuredContent);
+  const path = oneOf(ATTEMPT_PATHS, inner.path);
+  return {
+    isError: outer.isError === true,
+    code: oneOf(ATTEMPT_CODES, inner.code),
+    effect: oneOf(ATTEMPT_EFFECTS, inner.effect),
+    // `classify` throws on any other path before this is read.
+    path: path === "other" ? null : path,
+    eventKind: oneOf(["key_combo"], inner.event_kind),
+    foregroundRestored:
+      typeof inner.foreground_restored === "boolean" ? inner.foreground_restored : null,
+    verified: inner.verified === true,
+  };
+}
+
+/**
+ * Cua's window list around one key (#1344, for r8), as closed codes only: whether the target
+ * window is listed, how many other Calc windows (a dialog, Save As, an error box) and other
+ * windows there are, which kind is listed first, and which kind Cua marks as the foreground
+ * window when its entries carry such a flag (`unknown` when none does). Whether the list's order
+ * is the z-order is not in this repo, so `firstListed` is a fact about the list only.
+ */
+export interface C1WindowSnapshot {
+  readonly targetListed: boolean;
+  readonly otherCalcWindows: number;
+  readonly otherWindows: number;
+  readonly firstListed: "target" | "calc" | "other" | "none";
+  readonly foreground: "target" | "calc" | "other" | "none" | "unknown";
+}
+
+/** The fields a window entry may mark the foreground window with, if Cua sends one. */
+const FOCUS_FIELDS = ["is_foreground", "foreground", "is_focused", "focused", "is_active"];
+
+/** The window list in a `list_windows` answer: structured, or as JSON text. */
+function windowEntries(result: Record<string, unknown>): Record<string, unknown>[] | undefined {
+  const fromStructured = record(result.structuredContent).windows;
+  if (Array.isArray(fromStructured)) return fromStructured.map(record);
+  if (!Array.isArray(result.content)) return undefined;
+  for (const item of result.content) {
+    const { type, text } = record(item);
+    if (type !== "text" || typeof text !== "string") continue;
+    try {
+      const parsed = record(JSON.parse(text)).windows;
+      if (Array.isArray(parsed)) return parsed.map(record);
+    } catch {}
+  }
+  return undefined;
+}
+
+function isCalcEntry(w: Record<string, unknown>, pid: number): boolean {
+  const app = typeof w.app_name === "string" ? w.app_name.toLowerCase() : "";
+  return w.pid === pid || app.includes("soffice") || app.includes("calc");
+}
+
 export function pixelAction(input: unknown): Action {
   const { tool, arguments: args } = record(input);
   const { x, y, text, key } = record(args);
@@ -231,11 +327,44 @@ export async function connectC1(mcp: Mcp, window: { pid: number; window_id: numb
       }
       throw new Error("guest screenshot unavailable");
     },
+    /**
+     * Cua's window list now, as closed codes (#1344), or null when it cannot be read. Never
+     * throws: it is an observation for the guest log and the save check, not a delivery.
+     */
+    async windows(): Promise<C1WindowSnapshot | null> {
+      try {
+        const result = await call("list_windows", {});
+        if (result.isError === true) return null;
+        const entries = windowEntries(result);
+        if (entries === undefined) return null;
+        const kind = (w: Record<string, unknown>) =>
+          w.window_id === window_id && w.pid === pid
+            ? ("target" as const)
+            : isCalcEntry(w, pid)
+              ? ("calc" as const)
+              : ("other" as const);
+        const kinds = entries.map(kind);
+        const flagged = entries.filter((w) => FOCUS_FIELDS.some((f) => typeof w[f] === "boolean"));
+        const focused = flagged.find((w) => FOCUS_FIELDS.some((f) => w[f] === true));
+        return {
+          targetListed: kinds.includes("target"),
+          otherCalcWindows: kinds.filter((k) => k === "calc").length,
+          otherWindows: kinds.filter((k) => k === "other").length,
+          firstListed: kinds[0] ?? "none",
+          foreground:
+            flagged.length === 0 ? "unknown" : focused === undefined ? "none" : kind(focused),
+        };
+      } catch {
+        return null;
+      }
+    },
     async execute(input: Action): Promise<{
       outcome: CuaOutcome;
       deliveryMode: DeliveryMode;
       escalated: boolean;
       verified?: boolean;
+      /** Each attempt's Cua answer, as closed codes (#1344): background, then any foreground. */
+      attempts: readonly CuaAttemptClass[];
     }> {
       const action = pixelAction(input);
       // One background attempt. `delivery_mode` is added here rather than in
@@ -248,6 +377,7 @@ export async function connectC1(mcp: Mcp, window: { pid: number; window_id: numb
         window_id,
       });
       const first = classify(background);
+      const firstClass = cuaAttemptClass(background);
 
       // Escalate ONCE, and only on the specific refusal that has a documented
       // escape hatch. Any other failure is reported as-is: retrying a
@@ -258,9 +388,16 @@ export async function connectC1(mcp: Mcp, window: { pid: number; window_id: numb
       // property of this decision, not of what the caller observed.
       if (first.outcome !== "routing-refused" || !first.escalatable) {
         const { escalatable: _drop, ...observed } = first;
-        return { ...observed, deliveryMode: "background", escalated: false };
+        return {
+          ...observed,
+          deliveryMode: "background",
+          escalated: false,
+          attempts: [firstClass],
+        };
       }
 
+      // The same arguments, key and target as the background attempt, plus the mode: the
+      // escalation changes nothing else (#1344).
       const foreground = await call(action.tool, {
         ...record(action.arguments),
         pid,
@@ -268,7 +405,12 @@ export async function connectC1(mcp: Mcp, window: { pid: number; window_id: numb
         delivery_mode: "foreground",
       });
       const { escalatable: _alsoDrop, ...observed } = classify(foreground);
-      return { ...observed, deliveryMode: "foreground", escalated: true };
+      return {
+        ...observed,
+        deliveryMode: "foreground",
+        escalated: true,
+        attempts: [firstClass, cuaAttemptClass(foreground)],
+      };
     },
   };
 }

@@ -302,7 +302,12 @@ function fakeGuestHost(vmDir: string, options: FakeOptions = {}) {
         // prompt as a second Calc window while it is open.
         const windows = [
           { app_name: "explorer.exe", title: "Desktop", pid: 10, window_id: 1 },
-          { app_name: "soffice.bin", title: "qty.csv - LibreOffice Calc", pid: 4242, window_id: 77 },
+          {
+            app_name: "soffice.bin",
+            title: "qty.csv - LibreOffice Calc",
+            pid: 4242,
+            window_id: 77,
+          },
           ...(calc.promptOpen
             ? [{ app_name: "soffice.bin", title: "Keep current format", pid: 4242, window_id: 78 }]
             : []),
@@ -728,11 +733,17 @@ describe("--live from the shell runs on the real guest connection (fake transpor
       ["unoEval", { call: "get_string", cell: "A1", socket: "2002" }],
       mcp,
       // One read-back per forwarded action (click, type, save), each followed by the guest
-      // log's read of Calc's modified flag (#1339): no cell, the launch's UNO port.
-      ...Array.from({ length: 3 }, () => [
+      // log's read of Calc's modified flag (#1339): no cell, the launch's UNO port. The save is
+      // preceded by one more read of the flag, the save check's "before" (#1344); the flag is
+      // false there (the edit is still in the cell editor), so the Save is not judged and no
+      // settle read follows.
+      ...Array.from({ length: 2 }, () => [
         ["readFile", guestPath(rel)],
         ["unoEval", { call: "is_modified", socket: "2002" }],
       ]).flat(),
+      ["unoEval", { call: "is_modified", socket: "2002" }],
+      ["readFile", guestPath(rel)],
+      ["unoEval", { call: "is_modified", socket: "2002" }],
     ];
     expect(r.host.log).toEqual([
       ["sleep", 2000],
@@ -1982,11 +1993,15 @@ describe("#1339: every way the model can save, with the guest log a live run rec
         expect(Object.keys(a).sort()).toEqual([
           "actionSeq",
           "copy",
+          "cua",
           "deliveryMode",
           "documentModified",
           "escalated",
           "metaSentAsCtrl",
           "outcome",
+          "saveTaken",
+          "windowsAfter",
+          "windowsBefore",
         ]);
       expect(guest[0].actions.map((a: { actionSeq: number }) => a.actionSeq)).toEqual([1, 2, 3]);
       expect(guest[0].actions[2]).toMatchObject({
