@@ -61,6 +61,7 @@ import { PlanHarnessFault } from "../../src/planner/run.ts";
 import { fakeClaude, okReply } from "../baseline/hcu-shell-live/helpers.ts";
 import { tempDir } from "../helpers/tmp.ts";
 import { CALC_UI, fakeCalc } from "./fake-c1-calc.ts";
+import { expectRunEndedEqualsTrace, readEventLines } from "./run-ended.ts";
 
 // ---------------------------------------------------------------------------
 // No live call
@@ -1130,6 +1131,57 @@ describe("a .csv working copy opens without the Text Import dialog; set-up fault
       );
       for (const text of [JSON.stringify(r.trace), r.stdout, r.stderr, r.host.logLines.join("\n")])
         expect(text).not.toContain("secret-path");
+    },
+  );
+
+  // #1333, N2: the shell path (`c1ShellGuest`) with --events. A halt after a verified step:
+  // run-ended deep-equals the trace (exit 11, outcome null, stage harness, the verified step
+  // kept), the halted step has step-started and no step-decided, and the events file holds no
+  // error text. A throwing kill on step 1 and a partial kill on step 2.
+  it.each([
+    ["throws", 1, "edit-qty", []],
+    ["partial", 3, "edit-steps", ["edit-qty"]],
+  ] as const)(
+    "--events: a guest-setup-cleanup halt (kill %s, from kill call %i) on the shell path: run-ended deep-equals the trace",
+    async (mode, fromCall, stepId, verified) => {
+      const ws = workspace();
+      const host = fakeGuestHost(ws.vmDir, { killFails: { mode, fromCall } });
+      const model = canned([...EDIT, ...EDIT]);
+      const eventsFile = join(ws.out, "events.jsonl");
+      const r = await shellRun(ws, [...liveArgs(ws), "--events", eventsFile], {
+        guest: host.guest.connect,
+        client: model.client,
+      });
+      await host.guest.close();
+      expect(r.code).toBe(PLAN_RUN_EXIT.HARNESS_HALT);
+      expect(r.trace.exit).toEqual({ code: 11, name: "HARNESS_HALT" });
+      expect(r.trace.outcome).toBeNull();
+      expect(r.trace.refusal).toEqual({
+        stage: "harness",
+        code: "guest-setup-cleanup",
+        stepId,
+        detail: HARNESS_FAULT_TEXT,
+      });
+      expect(r.trace.verified).toEqual(verified);
+      const events = readEventLines(eventsFile);
+      expectRunEndedEqualsTrace(events, r.trace);
+      expect(events.at(-1)).toMatchObject({
+        kind: "run-ended",
+        exit: { code: 11, name: "HARNESS_HALT" },
+        outcome: null,
+        refusal: { stage: "harness", code: "guest-setup-cleanup", stepId },
+        verified,
+      });
+      const ofStep = (kind: string) => events.filter((e) => e.kind === kind && e.stepId === stepId);
+      expect(ofStep("step-started")).toHaveLength(1);
+      expect(ofStep("step-decided")).toEqual([]);
+      for (const done of verified)
+        expect(events.filter((e) => e.kind === "step-decided" && e.stepId === done)).toHaveLength(
+          1,
+        );
+      const text = JSON.stringify(events);
+      for (const leak of ["Error", "secret-path", ws.evidenceRoot])
+        expect(text).not.toContain(leak);
     },
   );
 });

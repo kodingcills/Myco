@@ -23,7 +23,8 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 const inject = vi.hoisted(() => ({
   call: undefined as undefined | "lstatSync" | "mkdirSync" | "writeFileSync" | "renameSync",
-  errno: "EIO",
+  /** The injected error's `code`; null throws an error with no `code` at all (#1333, R3-1). */
+  errno: "EIO" as string | null,
   /** Landing calls of `call` that pass before the injected one fails. */
   pass: 0,
   /** `lstatSync` fails only on a path with this base name (the write's target). */
@@ -32,6 +33,10 @@ const inject = vi.hoisted(() => ({
   rmErrno: undefined as undefined | string,
   /** Landing temporaries `rmSync` was asked to remove. */
   removals: 0,
+  /** How many removals fail when `rmErrno` is set; the ones after succeed (#1333, R3-2). */
+  rmFails: Number.POSITIVE_INFINITY,
+  /** The landing temporaries `rmSync` was asked to remove, in order (#1333, R3-2). */
+  removed: [] as string[],
 }));
 
 vi.mock("node:fs", async (importOriginal) => {
@@ -45,6 +50,7 @@ vi.mock("node:fs", async (importOriginal) => {
       inject.pass -= 1;
       return;
     }
+    if (inject.errno === null) throw new Error("injected at /home/operator/secret-path");
     throw Object.assign(new Error(`${inject.errno}: injected at /home/operator/secret-path`), {
       code: inject.errno,
     });
@@ -68,7 +74,8 @@ vi.mock("node:fs", async (importOriginal) => {
   const rm = ((path: unknown, ...rest: unknown[]) => {
     if (basename(String(path)).startsWith(".myco-landing-")) {
       inject.removals += 1;
-      if (inject.rmErrno !== undefined)
+      inject.removed.push(String(path));
+      if (inject.rmErrno !== undefined && inject.rmFails-- > 0)
         throw Object.assign(
           new Error(`${inject.rmErrno}: injected at /home/operator/secret-path`),
           {
@@ -108,6 +115,8 @@ afterEach(() => {
   inject.lstatName = STATE;
   inject.rmErrno = undefined;
   inject.removals = 0;
+  inject.rmFails = Number.POSITIVE_INFINITY;
+  inject.removed = [];
   for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
 });
 
@@ -343,6 +352,21 @@ describe.each(["live", "scripted"] as const)(
       ["renameSync", "ENOTDIR", "worker"],
       ["renameSync", "ENAMETOOLONG", "worker"],
       ["renameSync", "EXDEV", "host"],
+      // #1333, R3-1: the table's default. An errno in neither list (EBUSY), an error with no
+      // `code` (null), and ENOENT while staging or renaming (the run directory gone under the
+      // landing) are the host's. Kills w10 (default-agent table), w09 (no code is the worker's),
+      // w08 (EBUSY added to the worker's errnos) and w01 (ENOENT added to them).
+      ["lstatSync", "EBUSY", "host"],
+      ["lstatSync", null, "host"],
+      ["mkdirSync", "EBUSY", "host"],
+      ["mkdirSync", null, "host"],
+      ["mkdirSync", "ENOENT", "host"],
+      ["writeFileSync", "EBUSY", "host"],
+      ["writeFileSync", null, "host"],
+      ["writeFileSync", "ENOENT", "host"],
+      ["renameSync", "EBUSY", "host"],
+      ["renameSync", null, "host"],
+      ["renameSync", "ENOENT", "host"],
     ] as const)("%s fails %s: the %s's", async (call, errno, whose) => {
       const root = evidenceRoot();
       inject.call = call;
@@ -450,6 +474,99 @@ describe.each(["live", "scripted"] as const)(
       expect(landingLeft(root)).toEqual([]);
       expect(readFileSync(join(root, RUN_ID, STATE))).toEqual(SAVED);
       expect(existsSync(join(root, RUN_ID, "other.json"))).toBe(false);
+    });
+
+    // #1333, R3-2: R2-2 (best-effort removal) in the rename branch. The rename fails and the
+    // removal of its temporary fails too: the rename's errno still decides the class, and the
+    // removal's raw error never escapes. Kills w40 (the rename catch removes with a bare
+    // `rmSync` loop, so the removal's raw error is thrown).
+    it.each([
+      ["EIO", "host"],
+      ["ENOTDIR", "worker"],
+    ] as const)(
+      "R3-2: a rename fails %s and removing its temporary fails too: the %s's, never the raw error",
+      async (errno, whose) => {
+        const root = evidenceRoot();
+        inject.call = "renameSync";
+        inject.errno = errno;
+        inject.rmErrno = "EIO";
+        const thrown = await thrownBy(
+          adapterAgent(adapter, root, STATE) as ReturnType<typeof realAgent>,
+        );
+        // The removal was tried, and failed, before the landing threw.
+        expect(inject.removals).toBe(1);
+        const { result, checked } = await runWithAgent(adapterAgent(adapter, root, STATE));
+        inject.call = undefined;
+        inject.rmErrno = undefined;
+        if (whose === "worker") {
+          expect(thrown).toBeInstanceOf(refusalOf[adapter]);
+          expect(thrown).not.toBeInstanceOf(PlanHarnessFault);
+          expect(result.outcome).toEqual(FAILED);
+        } else {
+          expect(thrown).toBeInstanceOf(PlanHarnessFault);
+          expect((thrown as InstanceType<typeof PlanHarnessFault>).code).toBe("host-landing-io");
+          expect(result.outcome).toEqual(HALT);
+        }
+        expect(String((thrown as Error).message)).not.toContain("secret-path");
+        expect(JSON.stringify(result)).not.toContain("secret-path");
+        expect(checked).toEqual([]);
+        expect(readFileSync(join(root, RUN_ID, STATE), "utf8")).toBe(JSON.stringify({ items: [] }));
+      },
+    );
+
+    // #1333, R3-2: removal goes on past a removal that fails. Three writes; the landing fails
+    // (at the first rename, or at the third write) and removing the first temporary fails: every
+    // later temporary is still removed, so only the first is left. Kills w15 (one `try` around
+    // the whole removal loop, which stops at the first removal that fails).
+    it.each([
+      ["renameSync", 0, 3],
+      ["writeFileSync", 2, 2],
+    ] as const)(
+      "R3-2: %s fails on a three-write landing and removing the first temporary fails: the later ones are still removed",
+      async (call, pass, removals) => {
+        const root = evidenceRoot();
+        inject.call = call;
+        inject.errno = "EIO";
+        inject.pass = pass;
+        inject.rmErrno = "EIO";
+        inject.rmFails = 1;
+        const thrown = await thrownBy(
+          adapterAgent(adapter, root, STATE, ["other.json", "third.json"]) as ReturnType<
+            typeof realAgent
+          >,
+        );
+        inject.call = undefined;
+        inject.rmErrno = undefined;
+        expect(thrown).toBeInstanceOf(PlanHarnessFault);
+        expect((thrown as InstanceType<typeof PlanHarnessFault>).code).toBe("host-landing-io");
+        expect(inject.removed).toHaveLength(removals);
+        expect(new Set(inject.removed).size).toBe(removals);
+        // Only the temporary whose removal failed is left; nothing landed.
+        expect(landingLeft(root)).toEqual([basename(inject.removed[0] ?? "")]);
+        expect(readFileSync(join(root, RUN_ID, STATE), "utf8")).toBe(JSON.stringify({ items: [] }));
+        expect(existsSync(join(root, RUN_ID, "other.json"))).toBe(false);
+        expect(existsSync(join(root, RUN_ID, "third.json"))).toBe(false);
+      },
+    );
+
+    // #1333, N1: documents the CURRENT classification; open for a ruling, not a ruled behaviour.
+    // The run directory itself (`<evidenceRoot>/<runId>`) is a regular file, so the write fails
+    // ENOTDIR at the first component. The worker's path did not cause it, yet the landing
+    // records it as the worker's (AGENT_FAILED), by the letter of the errno table. If a ruling
+    // makes a first-component worker errno the host's, this test changes with that ruling.
+    it("N1 (current behaviour, open for a ruling): the run directory replaced by a file gives ENOTDIR at the first component and ends AGENT_FAILED", async () => {
+      const root = evidenceRoot();
+      rmSync(join(root, RUN_ID), { recursive: true, force: true });
+      writeFileSync(join(root, RUN_ID), "not a directory");
+      const thrown = await thrownBy(
+        adapterAgent(adapter, root, STATE) as ReturnType<typeof realAgent>,
+      );
+      expect(thrown).toBeInstanceOf(refusalOf[adapter]);
+      expect(thrown).not.toBeInstanceOf(PlanHarnessFault);
+      const { result, checked } = await runWithAgent(adapterAgent(adapter, root, STATE));
+      expect(result.outcome).toEqual(FAILED);
+      expect(checked).toEqual([]);
+      expect(readFileSync(join(root, RUN_ID), "utf8")).toBe("not a directory");
     });
   },
 );
