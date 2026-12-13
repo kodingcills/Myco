@@ -198,6 +198,8 @@ interface FakeOptions {
   readonly profileOneByte?: boolean;
   /** Calc never answers over UNO, whatever it was launched with. */
   readonly unoNeverReady?: boolean;
+  /** The per-action `is_modified` read fails (UNO readiness still answers). */
+  readonly unoModifiedFails?: boolean;
   /**
    * The agent's `kill` of `soffice` fails from its `fromCall`-th call on (two calls per step):
    * it throws, or it answers the agent's own `errors` (a kill it could not complete), or
@@ -343,6 +345,11 @@ function fakeGuestHost(vmDir: string, options: FakeOptions = {}) {
       log.push(["unoEval", params]);
       if (textImportDialog || options.unoNeverReady)
         throw new Error("UNO socket not answering at C:\\Users\\operator\\secret");
+      // `uno_eval is_modified`, as `windows_backend.py` answers it: the open document's flag.
+      if ((params as { call?: unknown }).call === "is_modified") {
+        if (options.unoModifiedFails === true) throw new Error(LEAKY);
+        return { call: "is_modified", value: calc.modified };
+      }
       return "x";
     },
     async kill(params: unknown) {
@@ -1636,5 +1643,61 @@ describe("an .xlsx or .ods working copy gets the same profile (the guest connect
     const ods = await saveOn("ods", { ignoreProfile: true });
     expect(ods.host.calc.record.saves).toEqual(["written"]);
     expect(ods.copy).toEqual(ods.saved);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// #1339 (#1224 runs c1-live-001-r3, r5, r6): a Save the policy counts must be a Save the guest does
+// ---------------------------------------------------------------------------
+
+/**
+ * r3, r5 and r6 each ended with the third Save chord denied by the save budget (2 per step), and
+ * in each the guest working copy was never written: byte-identical to the seed, with the staging
+ * mtime, and in r6 with no Keep Current Format prompt on screen. The policy (`chord.ts`) counts
+ * Ctrl+S AND Meta+S (Cmd, Super) as a Save and lets both through; on main the C1 desktop sent the
+ * key to Cua as the model wrote it. On the Windows guest Meta is the Windows key: Win+S opens
+ * Windows Search and Calc saves nothing, while the policy charges a Save. The fake Calc
+ * (`fake-c1-calc.ts`) reads the key it is sent the way the Windows guest does.
+ */
+describe("#1339: a Save chord the policy counts as a Save writes the working copy", () => {
+  it.each(["meta+s", "cmd+s", "super+s", "CMD+s", "Super+s"])(
+    "ACCEPTANCE: %s is counted as a Save and writes the copy (main: counted, the copy stays the seed)",
+    async (chord) => {
+      const ws = workspace(ONE_STEP, saveBudget(2));
+      const r = await liveShell(ws, [...TYPED, reply.key(chord), reply.done]);
+      // The policy counted it as a Save (one destructive operation) and let it through...
+      expect(policyCodes(r)).toEqual([allowed(3)]);
+      // ...and the guest did one: Calc saved, the Windows shell got nothing.
+      expect(r.host.calc.record.windowsKey).toEqual([]);
+      expect(r.host.calc.record.saves).toEqual(["written"]);
+      expect(guestCopy(r)).not.toEqual(QTY_PRISTINE);
+      expect(guestCopy(r)).toEqual(QTY_DONE);
+      expect(r.code).toBe(PLAN_RUN_EXIT.ALL_VERIFIED);
+      // What reached Cua is the Windows Save chord, Ctrl+S.
+      expect(r.host.mcpActions.filter((a) => a.name === "press_key").map((a) => a.args.key)).toEqual(
+        ["ctrl+s"],
+      );
+    },
+  );
+
+  it("ACCEPTANCE: r6 replayed with Meta+S (three Save chords, save budget 2, unchanged): the first Save writes the copy; the third is still denied", async () => {
+    const ws = workspace(ONE_STEP, saveBudget(2));
+    const meta = reply.key("meta+s");
+    const r = await liveShell(ws, [...TYPED, meta, meta, meta, reply.done]);
+    // The record r3, r5 and r6 share: every action allowed, then the third Save denied.
+    expect(policyCodes(r)).toEqual([[...allowed(4), "POLICY_DESTRUCTIVE_LIMIT"]]);
+    expect(r.code).toBe(PLAN_RUN_EXIT.AGENT_FAILED);
+    // Unlike r6 (and main), each counted Save is a Save the guest did: the copy is written.
+    expect(r.host.calc.record.saves).toEqual(["written", "written"]);
+    expect(r.host.calc.record.windowsKey).toEqual([]);
+    expect(guestCopy(r)).toEqual(QTY_DONE);
+  });
+
+  it("the same on the subscription route (r3, r5 and r6's route)", async () => {
+    const ws = workspace(ONE_STEP);
+    const r = await subscriptionShell(ws, [...TYPED, reply.key("cmd+s"), reply.done]);
+    expect(r.code).toBe(PLAN_RUN_EXIT.ALL_VERIFIED);
+    expect(r.host.calc.record.saves).toEqual(["written"]);
+    expect(r.host.files.get(guestPath(QTY_FILE))).toEqual(QTY_DONE);
   });
 });
