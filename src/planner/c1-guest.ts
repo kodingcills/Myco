@@ -283,7 +283,8 @@ export function c1ShellGuest(options: C1ShellGuestOptions): {
     const bytes = await at("working-copy", () => hostWorkingCopy(target.hostStateFile));
     shell.log(`${label} Step ${target.stepId}: ending any Calc left open...`);
     // `cleanupTrialGuest` reports a kill that failed in `errors` rather than throwing; a Calc
-    // that may still hold the previous document must halt the run before the next launch.
+    // that may still hold the previous document must halt the run before the working copy is
+    // staged and before the next launch. Any reported error halts, even beside killed pids.
     await at("cleanup", async () => {
       const ended = await cleanupTrialGuest({
         client: client as AgentClient,

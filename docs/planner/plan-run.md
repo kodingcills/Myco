@@ -478,13 +478,21 @@ pinned the same way (`test/planner/fixtures/replay-run-trace.json`).
   the run directory. Paths are compared without letter case. Every write of one action is
   checked before any is made. One refusal ends the run `AGENT_FAILED`: nothing of that action
   lands, the step is not verified, and no dependent runs. A `routing-refused` action ends the
-  step before its writes are landed, so none of them land either. A host filesystem error
-  while the files are staged or renamed (`mkdirSync`, `writeFileSync`, `renameSync`: a full
-  disk, EACCES, EIO, a staging name already present) is not a refusal: it is a harness fault,
-  and the run halts `HARNESS_HALT` (exit 11, no outcome) with `host-landing-io`, for the real
-  and the scripted adapter alike (#1327 round 2). An I/O failure while the files are staged
-  removes what was staged; a failure in the final renames can leave the earlier renames of that
-  action in place.
+  step before its writes are landed, so none of them land either. A filesystem error at the
+  disk check (`lstatSync`) or while the files are staged or renamed (`mkdirSync`,
+  `writeFileSync`, `renameSync`) is classified by its errno (#1327 round 3), for the real and
+  the scripted adapter alike:
+  - ENOTDIR or ENAMETOOLONG (a component of the path is a file, or the path is too long for
+    the host): the worker's path, a refusal, `AGENT_FAILED`;
+  - ENOENT at the disk check: fine, the component does not exist yet;
+  - anything else (a full disk, EACCES, EIO, EROFS, a staging name already present): a
+    harness fault, and the run halts `HARNESS_HALT` (exit 11, no outcome) with
+    `host-landing-io`.
+
+  A failure while the files are staged removes what was staged; a failure in the final renames
+  removes the staged files not yet renamed and can leave the earlier renames of that action in
+  place. These removals are best-effort: a removal that fails too never changes the class
+  above, and the raw error never reaches the run.
 - **Sealing.** The adapter never seals. The command seals the reference files before the
   agent's first turn, and only `--first-run` writes the first seal, as for the scripted
   adapter. After each step's gate check, only that step's own reference files are compared:
@@ -1053,7 +1061,7 @@ coordinator ruling on #1327 round 1). It was listed as the agent's at 87aa964a.
 | A step names another VM folder | `guest-setup-vm` | harness |
 | Once per run: the Cua driver, myco-agent start, token read, tunnel, ping | `guest-setup-driver`, `-agent-start`, `-token`, `-tunnel`, `-ping` | harness |
 | The host working copy is not a regular file, is over 8 MiB or changes while read | `guest-setup-working-copy` | harness |
-| The previous channel cannot be closed, or Calc left open cannot be ended (the kill throws, or reports `errors`), before Calc is launched again | `guest-setup-cleanup` | harness |
+| The previous channel cannot be closed, or Calc left open cannot be ended (the kill throws, or reports `errors`, even with some pids in `killed`), before the working copy is written to the guest and before Calc is launched again | `guest-setup-cleanup` | harness |
 | The working copy does not land on the guest byte for byte | `guest-setup-stage` | harness |
 | Calc does not launch | `guest-setup-launch` | harness |
 | The Calc window is not found | `guest-setup-window` | harness |
@@ -1066,10 +1074,11 @@ coordinator ruling on #1327 round 1). It was listed as the agent's at 87aa964a.
 | The channel throws on an action, or answers no known outcome | `guest-execute` | harness |
 | The delivery layer refuses to route a valid action (`routing-refused`) | `guest-routing-refused` | harness |
 | A watched file's read-back fails or answers no bytes | `guest-readback` | harness |
-| The host filesystem fails while the read-back lands (not a guard refusal) | `host-landing-io` | harness |
+| The host filesystem fails at the disk check or while the read-back lands, with any errno but ENOTDIR or ENAMETOOLONG (and ENOENT at the check) | `host-landing-io` | harness |
+| A `delivered-stalled` action (the input landed, unconfirmed) | (none) | goes on: read back and landed |
 | A watched file's read-back is over the cap | (none) | agent: `AGENT_FAILED` |
 | The policy refuses the model's action (a deny) | (none) | agent: `AGENT_FAILED` |
-| The landing guard or disk check refuses a write | (none) | agent: `AGENT_FAILED` |
+| The landing guard or disk check refuses a write, or the write's path fails ENOTDIR or ENAMETOOLONG | (none) | agent: `AGENT_FAILED` |
 | A reply with no decision; the turn budget spent | (none) | agent: `AGENT_FAILED` |
 
 Reading a halt:

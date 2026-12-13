@@ -174,7 +174,8 @@ export function realAgent(
   if (!isSafeId(runId)) throw new RealAgentRefused("the run id is not a safe id");
   const calls: string[] = [];
   const runDir = join(evidenceRoot, runId);
-  // A guard refusal throws `RealAgentRefused` (the agent's); a host filesystem error throws
+  // A guard refusal, or an ENOTDIR/ENAMETOOLONG from the worker's own path, throws
+  // `RealAgentRefused` (the agent's); any other host filesystem error throws
   // `PlanHarnessFault` `host-landing-io` (the harness's), inside `landWrites`.
   const land = (stepId: string, writes: readonly DesktopWrite[]) =>
     landWrites(runDir, stepId, writes, options.guard, (detail) => new RealAgentRefused(detail));

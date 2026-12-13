@@ -183,9 +183,14 @@ interface FakeOptions {
   readonly unoNeverReady?: boolean;
   /**
    * The agent's `kill` of `soffice` fails from its `fromCall`-th call on (two calls per step):
-   * it throws, or it answers the agent's own `errors` (a kill it could not complete).
+   * it throws, or it answers the agent's own `errors` (a kill it could not complete), or
+   * (`partial`) it answers as `windows_backend.py` does when some pids died and some survived:
+   * the dead pids in `killed` and the survivors in `errors`, in the same answer.
    */
-  readonly killFails?: { readonly mode: "throws" | "errors"; readonly fromCall: number };
+  readonly killFails?: {
+    readonly mode: "throws" | "errors" | "partial";
+    readonly fromCall: number;
+  };
   /** The one guest set-up stage that fails (each with an error text that names a path). */
   readonly failAt?:
     | "agent-start"
@@ -323,6 +328,8 @@ function fakeGuestHost(vmDir: string, options: FakeOptions = {}) {
       kills += 1;
       if (options.killFails !== undefined && kills >= options.killFails.fromCall) {
         if (options.killFails.mode === "throws") throw new Error(LEAKY);
+        if (options.killFails.mode === "partial")
+          return { killed: [4242], errors: [`taskkill ... survivors=[4243]: ${LEAKY}`] };
         return { killed: [], errors: [`taskkill exited 1: ${LEAKY}`] };
       }
       return { killed: [], errors: [] };
@@ -1048,6 +1055,10 @@ describe("a .csv working copy opens without the Text Import dialog; set-up fault
     ["errors", 2, "edit-qty", 0, []],
     ["throws", 3, "edit-steps", EDIT.length, ["edit-qty"]],
     ["errors", 3, "edit-steps", EDIT.length, ["edit-qty"]],
+    // Round 3, R2-4: a partial kill (something killed, something left) halts too.
+    ["partial", 1, "edit-qty", 0, []],
+    ["partial", 2, "edit-qty", 0, []],
+    ["partial", 3, "edit-steps", EDIT.length, ["edit-qty"]],
   ] as const)(
     "a Calc left open that cannot be ended (kill %s, from kill call %i): HARNESS_HALT (guest-setup-cleanup) on %s, before Calc is launched again",
     async (mode, fromCall, stepId, messages, verified) => {
@@ -1071,6 +1082,12 @@ describe("a .csv working copy opens without the Text Import dialog; set-up fault
       expect(failedKill).toBeGreaterThanOrEqual(0);
       expect(r.host.log.slice(failedKill).filter((e) => e[0] === "launch")).toEqual([]);
       expect(r.host.log.filter((e) => e[0] === "launch")).toHaveLength(
+        stepId === "edit-qty" ? 0 : 1,
+      );
+      // Round 3, R2-5: and no working copy is written onto the guest after the failed kill,
+      // so nothing is staged while the old Calc may still hold the file.
+      expect(r.host.log.slice(failedKill).filter((e) => e[0] === "writeFile")).toEqual([]);
+      expect(r.host.log.filter((e) => e[0] === "writeFile")).toHaveLength(
         stepId === "edit-qty" ? 0 : 1,
       );
       for (const text of [JSON.stringify(r.trace), r.stdout, r.stderr, r.host.logLines.join("\n")])

@@ -784,12 +784,16 @@ describe.each(["real", "scripted"] as const)(
     });
 
     // Root ignores the folder's mode, so the staging would not fail there.
+    // #1327 round 3, R2-1: was `expect(code).toBe(PLAN_RUN_EXIT.AGENT_FAILED)`. The read-only
+    // folder makes the host refuse the staging write (EACCES): a host filesystem error, so a
+    // harness fault (`host-landing-io`, exit 11, no outcome), never an agent outcome (CLAUDE.md
+    // section 6). "Nothing lands and nothing staged is left" is kept unchanged.
     it.skipIf(process.getuid?.() === 0)(
-      "an I/O failure while staging (a read-only folder): nothing lands and nothing staged is left",
+      "an I/O failure while staging (a read-only folder): HARNESS_HALT (host-landing-io), nothing lands and nothing staged is left",
       async () => {
         let readOnly = "";
         try {
-          const { ws, code, seen } = await runWith(
+          const { ws, code, trace, seen } = await runWith(
             agent,
             { "title-note": [DECK_SAVE, { to: "logs/new.txt", from: "fixtures/done.pptx" }] },
             (runDir) => {
@@ -798,7 +802,13 @@ describe.each(["real", "scripted"] as const)(
               chmodSync(readOnly, 0o500);
             },
           );
-          expect(code).toBe(PLAN_RUN_EXIT.AGENT_FAILED);
+          expect(code).toBe(PLAN_RUN_EXIT.HARNESS_HALT);
+          expect(trace.outcome).toBeNull();
+          expect(trace.refusal).toMatchObject({
+            stage: "harness",
+            code: "host-landing-io",
+            stepId: "title-note",
+          });
           expect(seen.gate).toEqual([]);
           expect(onDisk(ws, FILE)).toEqual(SEED);
           const desktop = join(ws.evidenceRoot, RUN_ID, "osworld", "home", "user", "Desktop");

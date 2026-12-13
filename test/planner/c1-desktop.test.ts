@@ -701,6 +701,29 @@ describe("a live run on the injected C1 guest, policed, through the real gate", 
     expect(guest.reads).toHaveLength(2);
     expect(onDisk(ws, QTY_FILE)).toEqual(QTY_PRISTINE);
   });
+
+  // Round 3, R2-6: only `routing-refused` halts. A `delivered-stalled` save (the input landed,
+  // Cua could not confirm the target read it) is the agent's turn to go on from
+  // (`loop-policy.ts`: only `routing-refused` ends a trial): it is read back and landed, the
+  // step goes on, and it is never a harness halt.
+  it("a delivered-stalled save is read back and landed and the run goes on: never a routing refusal", async () => {
+    const ws = workspace();
+    const guest = fakeGuest({
+      outcome: (a) => (isSave(a) ? "delivered-stalled" : "delivered"),
+    });
+    const model = canned([...EDIT, ...EDIT]);
+    const r = await live(ws, model, guest);
+    expect(r.code).toBe(PLAN_RUN_EXIT.ALL_VERIFIED);
+    expect(r.trace.outcome).toEqual({ kind: "ALL_VERIFIED" });
+    expect(r.trace.refusal ?? null).toBeNull();
+    expect(r.trace.verified).toEqual(["edit-qty", "edit-steps"]);
+    expect(r.seen.gate).toEqual(["edit-qty", "edit-steps"]);
+    // Every action, the stalled saves included, was read back.
+    expect(guest.reads).toHaveLength(guest.actions.length);
+    expect(guest.actions.filter((a) => isSave(a.action))).toHaveLength(2);
+    expect(onDisk(ws, QTY_FILE)).toEqual(QTY_DONE);
+    expect(onDisk(ws, STEPS_FILE)).toEqual(STEPS_DONE);
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -1496,6 +1519,56 @@ describe("#1311 A: the C1 guest with --events", () => {
     expectRunEndedEqualsTrace(events, r.trace);
     expect(guest.actions).toEqual([]);
   });
+
+  // #1327 round 3, after merging #1317: a harness halt's run-ended equals its trace, with the
+  // refusal shape unchanged ({stage: "harness", code, stepId, detail}), exit 11, no outcome.
+  it.each([
+    [
+      "guest-setup-uno",
+      (): FakeGuest => ({
+        ...fakeGuest(),
+        connect: () => {
+          throw c1GuestSetupFault("uno");
+        },
+      }),
+      0,
+    ],
+    [
+      "guest-routing-refused",
+      (): FakeGuest => fakeGuest({ outcome: (a) => (isSave(a) ? "routing-refused" : "delivered") }),
+      3,
+    ],
+  ] as const)(
+    "G4: a %s halt with --events: run-ended deep-equals the trace (exit 11, outcome null, stage harness)",
+    async (code, makeGuest, messages) => {
+      const ws = workspace();
+      const guest = makeGuest();
+      const model = canned([...EDIT, ...EDIT]);
+      const r = await withEvents(ws, model, guest);
+      expect(r.code).toBe(PLAN_RUN_EXIT.HARNESS_HALT);
+      expect(r.trace.exit).toEqual({ code: 11, name: "HARNESS_HALT" });
+      expect(r.trace.outcome).toBeNull();
+      expect(r.trace.refusal).toEqual({
+        stage: "harness",
+        code,
+        stepId: "edit-qty",
+        detail:
+          "the harness under the agent failed (see the code); not an agent outcome (CLAUDE.md section 6)",
+      });
+      expect(model.messages).toBe(messages);
+      const events = readEventLines(r.eventsFile);
+      expectRunEndedEqualsTrace(events, r.trace);
+      expect(events.at(-1)).toMatchObject({
+        kind: "run-ended",
+        exit: { code: 11, name: "HARNESS_HALT" },
+        outcome: null,
+        refusal: { stage: "harness", code, stepId: "edit-qty" },
+      });
+      // The halted step started and was never decided.
+      expect(events.filter((e) => e.kind === "step-decided")).toEqual([]);
+      expect(JSON.stringify(events)).not.toContain("Error");
+    },
+  );
 });
 
 // ---------------------------------------------------------------------------
