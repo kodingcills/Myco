@@ -583,7 +583,8 @@ describe("--live from the shell runs on the real guest connection (fake transpor
       timeout: 150_000,
     });
     // Both working copies are `.csv`: the sweep's argv plus the R1 CSV import filter before the
-    // document (#1224 c1-live-001-r2), on the same UNO port 2002.
+    // document (#1224 c1-live-001-r2), on the same UNO port 2002, and the plan run's own Calc
+    // profile (#1224 c1-live-001-r5: the format warning off, so a Save writes the copy).
     const soffice = (doc: string) => [
       "launch",
       [
@@ -591,10 +592,14 @@ describe("--live from the shell runs on the real guest connection (fake transpor
         "--accept=socket,host=127.0.0.1,port=2002;urp;",
         "--norestore",
         "--nologo",
+        `-env:UserInstallation=file:///C:/myco/plan-profiles/${RUN_ID}`,
         "--infilter=CSV:44,34,76,1",
         doc,
       ],
     ];
+    const profile = `C:\\myco\\plan-profiles\\${RUN_ID}\\user\\registrymodifications.xcu`;
+    const profileBytes = r.host.files.get(profile);
+    expect(profileBytes).toBeDefined();
     const mcp = [
       "spawn",
       "ssh",
@@ -616,6 +621,8 @@ describe("--live from the shell runs on the real guest connection (fake transpor
       ...kills,
       ["writeFile", guestPath(rel), sha256(bytes)],
       ["readFile", guestPath(rel)],
+      ["writeFile", profile, sha256(profileBytes as Buffer)],
+      ["readFile", profile],
       soffice(guestPath(rel)),
       ["sleep", 1000],
       list,
@@ -1101,8 +1108,9 @@ describe("a .csv working copy opens without the Text Import dialog; set-up fault
       // Round 3, R2-5: and no working copy is written onto the guest after the failed kill,
       // so nothing is staged while the old Calc may still hold the file.
       expect(r.host.log.slice(failedKill).filter((e) => e[0] === "writeFile")).toEqual([]);
+      // Step 1 wrote its working copy and its Calc profile (#1224 c1-live-001-r5).
       expect(r.host.log.filter((e) => e[0] === "writeFile")).toHaveLength(
-        stepId === "edit-qty" ? 0 : 1,
+        stepId === "edit-qty" ? 0 : 2,
       );
       for (const text of [JSON.stringify(r.trace), r.stdout, r.stderr, r.host.logLines.join("\n")])
         expect(text).not.toContain("secret-path");
