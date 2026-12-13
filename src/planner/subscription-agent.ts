@@ -43,7 +43,9 @@
  * reply that decodes to no decision ends the step `AGENT_FAILED`, as on the API route, unless it
  * may be cut off: output tokens at the ceiling halt `planner-output-truncated`; an unreadable
  * output-token count halts `planner-output-unmeasured`; any stop reason other than `end_turn` or
- * `stop_sequence` halts `planner-stop-reason-unknown`.
+ * `stop_sequence` halts `planner-stop-reason-unknown`. A model input that cannot be built from
+ * the screenshot (`streamJsonUserMessage` throws, before any call) halts
+ * `planner-input-unbuildable`: the harness built it, not the agent.
  *
  * Only the parent environment's NAMES and the allowlisted names' values cross into this module
  * (`SubscriptionEnv`); each call runs in its own fresh working directory, removed after it.
@@ -120,7 +122,7 @@ export const SUBSCRIPTION_ROUTE_DIFFERENCES: readonly string[] = [
   "timeouts: 180 s per call (SIGTERM, then SIGKILL 10 s later), where the API route allows 60 s per HTTP request",
   "spend: no key, no per-call spend and no --spend-cap-usd (refused); the trace records calls and tokens, no cost. The API route meters every call against --spend-cap-usd",
   'tools and settings: --tools "", --max-turns 1, --setting-sources "", --strict-mcp-config and --permission-mode dontAsk, each call run in its own fresh empty working directory, removed after the call; the API route sends no tools',
-  "faults: auth, billing, usage quota, an API-key or unknown auth source, a model mismatch, a timeout, a spawn or transport failure, an error result, a cut-off, a refusal, an unreadable end of an undecided reply and an unknown fault each halt the run with their own code (exit 11, HARNESS_HALT), never an agent outcome; on the API route a failed call ends the step AGENT_FAILED",
+  "faults: auth, billing, usage quota, an API-key or unknown auth source, a model mismatch, a timeout, a spawn or transport failure, an error result, a cut-off, a refusal, an unreadable end of an undecided reply, a model input that cannot be built from the screenshot and an unknown fault each halt the run with their own code (exit 11, HARNESS_HALT), never an agent outcome; on the API route a failed call ends the step AGENT_FAILED",
   "retries: a transient 429 / 529 / overload is retried on the same turn after 30, 60 and 120 s, at most 3 times per run, then halts planner-rate-limit; the API route never retries",
   "credentials: construction refuses when any API-key or other-provider variable is set in the environment (by name, subscriptionPreflight), only the environment's names and the allowlisted variables' values cross into src/planner, the child gets only those allowlisted variables, and every call must report apiKeySource none; the API route reads its key from --secrets-file only",
 ];
@@ -371,7 +373,17 @@ export function openSubscriptionModel(opts: SubscriptionModelOptions): Subscript
       async act(instruction, screenshot) {
         // A halted model makes no further call.
         if (halt !== undefined) throw halt;
-        const input = streamJsonUserMessage(screenshot, `${PROMPT}\nTask: ${instruction}`);
+        // The message is built by the harness from the harness's own screenshot, before any
+        // call: a throw here is a harness fault, never the agent's (CLAUDE.md section 6).
+        let input: string;
+        try {
+          input = streamJsonUserMessage(screenshot, `${PROMPT}\nTask: ${instruction}`);
+        } catch {
+          return stop(
+            "planner-input-unbuildable",
+            "the model's input message could not be built from the screenshot; no call was made",
+          );
+        }
         for (;;) {
           let read: ReturnType<typeof readPlannerCall>;
           let events: Record<string, unknown>[] = [];

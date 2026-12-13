@@ -165,10 +165,13 @@ export const PLAN_RUN_EXIT = {
   FAILED: 9,
   PROPOSAL_REFUSED: 10,
   /**
-   * The subscription route's transport halted the run (#1224): auth, billing, usage quota, an
-   * API-key or unknown auth source, a model mismatch, a timeout, a transport or spawn failure,
-   * an error result, retries spent on a transient limit, a model refusal, and a reply with no
-   * decision that may be cut off at the output ceiling. A harness fault, never an agent outcome.
+   * A harness fault halted the run (#1224), never an agent outcome. Either the subscription
+   * route's transport halted it: auth, billing, usage quota, an API-key or unknown auth source,
+   * a model mismatch, a timeout, a transport or spawn failure, an error result, retries spent
+   * on a transient limit, a model refusal, a reply with no decision that may be cut off at the
+   * output ceiling, or a model input that could not be built. Or the harness under the agent
+   * failed (`PlanHarnessFault`, either route): the C1 guest or desktop set-up, a screenshot, a
+   * delivery or a read-back. `myco plan preflight` exits with it for a guest that is not ready.
    */
   HARNESS_HALT: 11,
 } as const;
@@ -239,7 +242,8 @@ Runs a plan through operator approval, then the real gate. Approval is never imp
         with the C1 API arm. A transport fault halts the run (exit 11).
 exit: 0 all verified, 1 step refuted, 2 step uncertain, 3 usage, 4 no progress,
       5 round limit, 6 approval rejected, 7 invalid plan, 8 agent failed, 9 failed,
-      10 proposal refused, 11 harness halt (subscription route)
+      10 proposal refused, 11 harness halt (a subscription-route fault, or a --live guest or
+      desktop fault such as a guest set-up stage)
 `;
 
 export interface PlanRunIO {
@@ -952,7 +956,15 @@ const OUTCOME_EXIT: Record<RunOutcome["kind"], PlanRunExitName> = {
   NO_PROGRESS: "NO_PROGRESS",
   ROUND_LIMIT: "ROUND_LIMIT",
   AGENT_FAILED: "AGENT_FAILED",
+  HARNESS_HALT: "HARNESS_HALT",
 };
+
+/** The refusal stage of a run halted by a harness fault under the agent (`PlanHarnessFault`). */
+export const HARNESS_FAULT_STAGE = "harness";
+
+/** The refusal detail of such a run: fixed text, so no error message, path or secret is kept. */
+export const HARNESS_FAULT_TEXT =
+  "the harness under the agent failed (see the code); not an agent outcome (CLAUDE.md section 6)";
 
 async function loadPlan(source: Source): Promise<ProposePlanResult> {
   if (source.kind === "recorded-proposer") return proposePlan(source.proposer, source.goal);
@@ -1335,6 +1347,7 @@ async function runInvocation(
   // A subscription-route halt ends the step by throwing, which `runPlan` records as
   // AGENT_FAILED. It is a harness fault, never an agent outcome (CLAUDE.md section 6): the run
   // exits HARNESS_HALT with no outcome, the halt as its refusal, and the rounds before it.
+  // Checked first: a halted model makes no further call, so no later fault can follow it.
   const halt = subBackend?.halted();
   if (halt !== undefined)
     return finish("HARNESS_HALT", {
@@ -1344,6 +1357,21 @@ async function runInvocation(
         code: halt.code,
         ...(run.outcome.kind === "AGENT_FAILED" ? { stepId: run.outcome.stepId } : {}),
         detail: halt.message,
+      },
+      verified: run.verified,
+      rounds: run.trace,
+    });
+  // A harness fault under the agent (`PlanHarnessFault`: the guest or desktop set-up, a
+  // screenshot, a delivery, a read-back) is never an agent outcome either: HARNESS_HALT, no
+  // outcome, its closed code as the refusal, fixed detail text, and the rounds before it.
+  if (run.outcome.kind === "HARNESS_HALT")
+    return finish("HARNESS_HALT", {
+      outcome: null,
+      refusal: {
+        stage: HARNESS_FAULT_STAGE,
+        code: run.outcome.code,
+        stepId: run.outcome.stepId,
+        detail: HARNESS_FAULT_TEXT,
       },
       verified: run.verified,
       rounds: run.trace,
@@ -1537,12 +1565,14 @@ export const PREFLIGHT_RESULT_SCHEMA = "myco.planner.preflight-result/1";
 
 /**
  * `preflight`'s exit codes: the same numbers as `run`'s for the same meaning. A guest whose
- * set-up fails here is one on which `run --live` would end its first step `AGENT_FAILED`.
+ * set-up fails here is one on which `run --live` would halt its first step `HARNESS_HALT`
+ * (`guest-setup-<stage>`): a guest that is not ready is a harness fault, never an agent outcome
+ * (CLAUDE.md section 6), and no agent runs in a preflight at all.
  */
 export const PLAN_PREFLIGHT_EXIT = {
   READY: 0,
   USAGE: PLAN_RUN_EXIT.USAGE,
-  GUEST_NOT_READY: PLAN_RUN_EXIT.AGENT_FAILED,
+  GUEST_NOT_READY: PLAN_RUN_EXIT.HARNESS_HALT,
 } as const;
 
 export type PlanPreflightExitName = keyof typeof PLAN_PREFLIGHT_EXIT;
@@ -1555,7 +1585,8 @@ checks it, then run's own guest set-up (the Cua driver, myco-agent started in Se
 agent token read and kept in memory, the ssh tunnel, the agent ping), then the tunnel closed.
 No key, plan, approvals or policy config is read; nothing is staged, launched or written; the
 VM is never reset. Prints one myco.planner.preflight-result/1 document.
-exit: 0 ready, 3 usage, 8 guest not ready (the failed stage is named), 9 failed
+exit: 0 ready, 3 usage, 9 failed, 11 guest not ready (a harness fault; the failed stage is
+      named)
 `;
 
 const PREFLIGHT_FLAGS = ["--guest-vm", "--evidence-root"];
