@@ -1043,6 +1043,9 @@ describe("a .csv working copy opens without the Text Import dialog; set-up fault
   it.each([
     ["throws", 1, "edit-qty", 0, []],
     ["errors", 1, "edit-qty", 0, []],
+    // Only the second kill (`soffice.exe`) fails: one error is enough to halt.
+    ["throws", 2, "edit-qty", 0, []],
+    ["errors", 2, "edit-qty", 0, []],
     ["throws", 3, "edit-steps", EDIT.length, ["edit-qty"]],
     ["errors", 3, "edit-steps", EDIT.length, ["edit-qty"]],
   ] as const)(
@@ -1067,7 +1070,9 @@ describe("a .csv working copy opens without the Text Import dialog; set-up fault
       const failedKill = killsAt[fromCall - 1] ?? -1;
       expect(failedKill).toBeGreaterThanOrEqual(0);
       expect(r.host.log.slice(failedKill).filter((e) => e[0] === "launch")).toEqual([]);
-      expect(r.host.log.filter((e) => e[0] === "launch")).toHaveLength(fromCall === 1 ? 0 : 1);
+      expect(r.host.log.filter((e) => e[0] === "launch")).toHaveLength(
+        stepId === "edit-qty" ? 0 : 1,
+      );
       for (const text of [JSON.stringify(r.trace), r.stdout, r.stderr, r.host.logLines.join("\n")])
         expect(text).not.toContain("secret-path");
     },
