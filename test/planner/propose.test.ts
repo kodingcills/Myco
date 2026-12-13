@@ -224,6 +224,8 @@ describe("no live model call anywhere", () => {
       // uses is injected (scripts/myco-plan.ts passes the real ones), so it reaches none itself.
       "src/planner/c1-guest.ts",
       "src/planner/cli.ts",
+      // #1311 part A: the run's events file; it writes one local file, opened by the CLI.
+      "src/planner/events.ts",
       "src/planner/live-agent.ts",
       // #1224 slice 6: the live proposer; its Messages client is injected (the default lives in
       // src/baseline/plan-text-model.ts, outside src/planner/), so it reaches none itself.

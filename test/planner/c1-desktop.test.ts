@@ -64,6 +64,7 @@ import { PLAN_SCHEMA, plannerFamilies } from "../../src/planner/plan.ts";
 import { type ComputerUseModel, RealAgentRefused } from "../../src/planner/real-agent.ts";
 import { PlanHarnessFault } from "../../src/planner/run.ts";
 import { tempDir } from "../helpers/tmp.ts";
+import { expectRunEndedEqualsTrace, readEventLines } from "./run-ended.ts";
 
 vi.mock("../../src/baseline/secret-file.ts", async (importOriginal) => {
   const real = await importOriginal<typeof import("../../src/baseline/secret-file.ts")>();
@@ -403,6 +404,7 @@ async function run(
   agentArgs: readonly string[],
   live: PlanRunLive | undefined,
   extraHooks: PlanRunHooks = {},
+  extraArgs: readonly string[] = [],
 ) {
   const seen = { agent: [] as string[], gate: [] as string[], registered: [] as string[] };
   const hooks: PlanRunHooks = {
@@ -430,6 +432,7 @@ async function run(
     "--trace",
     traceFile,
     "--first-run",
+    ...extraArgs,
   ];
   const code = await planRunMain(
     argv,
@@ -1423,6 +1426,75 @@ describe("a fault of the guest channel is a harness fault, never an agent outcom
     expect(r.trace.refusal).toEqual(harnessRefusal("guest-setup-window", "edit-steps"));
     expect(r.trace.verified).toEqual(["edit-qty"]);
     expect(r.trace.rounds.map((round: { stepId: string }) => round.stepId)).toEqual(["edit-qty"]);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// #1311 part A round 3: the C1 guest with --events. The two guest refusals return exit 3 after
+// the events writer is built and must leave no file; a guest fault mid-run ends the file as
+// the trace ends, whatever exit the run takes.
+// ---------------------------------------------------------------------------
+
+describe("#1311 A: the C1 guest with --events", () => {
+  const withEvents = async (ws: Workspace, model: Canned, guest: FakeGuest) => {
+    const eventsFile = join(ws.out, `events-${traces + 1}.jsonl`);
+    const r = await run(ws, liveArgs(ws), { guest: guest.connect, client: model.client }, {}, [
+      "--events",
+      eventsFile,
+    ]);
+    return { ...r, eventsFile };
+  };
+
+  it("G1: a plan with a step the guest cannot run (exit 3, after the writer exists): no events file, no trace, nothing opened", async () => {
+    const todo = {
+      id: "log-done",
+      instruction: "Add the item 'sheet updated' to the todo store.",
+      dependsOn: [QTY_STEP.id],
+      doneCheck: { family: "todo-items", stateFile: "store.json", spec: { items: ["x"] } },
+    };
+    const ws = workspace({ schema: PLAN_SCHEMA, steps: [QTY_STEP, todo] });
+    const guest = fakeGuest();
+    const model = canned([...EDIT]);
+    const r = await withEvents(ws, model, guest);
+    expectRefusedBeforeApproval(r, ws, guest, model, "runs Calc done-checks only");
+    expect(existsSync(r.eventsFile)).toBe(false);
+  });
+
+  it("G2: a name the Windows guest would rewrite (exit 3, after the writer exists): no events file, no trace, nothing opened", async () => {
+    const ws = workspace(planWithNames("NUL"));
+    const guest = fakeGuest();
+    const model = canned([...EDIT]);
+    const r = await withEvents(ws, model, guest);
+    expectRefusedBeforeApproval(
+      r,
+      ws,
+      guest,
+      model,
+      "its state file is not a name the Windows guest keeps as written",
+    );
+    expect(existsSync(r.eventsFile)).toBe(false);
+  });
+
+  it("G3: an unreachable guest: the halted step has step-started and no step-decided, and run-ended equals the trace", async () => {
+    const ws = workspace();
+    const guest = fakeGuest({ unreachable: true });
+    const r = await withEvents(ws, canned([...EDIT, ...EDIT]), guest);
+    // Was AGENT_FAILED before #1327: a guest that cannot be opened is a harness fault
+    // (CLAUDE.md section 6), so the run halts exit 11 and run-ended carries that ending.
+    expect(r.code).toBe(PLAN_RUN_EXIT.HARNESS_HALT);
+    expect(r.code).toBe(r.trace.exit.code);
+    expect(r.trace.outcome).toBeNull();
+    expect(r.trace.refusal).toEqual(harnessRefusal("guest-setup-unclassified"));
+    const events = readEventLines(r.eventsFile);
+    const first = r.seen.agent[0];
+    expect(events.map((e) => (e.stepId === undefined ? e.kind : `${e.kind}:${e.stepId}`))).toEqual([
+      "run-started",
+      "plan-approved",
+      `step-started:${first}`,
+      "run-ended",
+    ]);
+    expectRunEndedEqualsTrace(events, r.trace);
+    expect(guest.actions).toEqual([]);
   });
 });
 
