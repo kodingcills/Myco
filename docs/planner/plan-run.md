@@ -1006,9 +1006,10 @@ and every file the run leaves.
 
 **Not done here.** The VM is never reset, snapshotted or restarted: the run uses the guest as
 the operator left it (the reset stays in the sweep). These have not been tried on a real guest
-yet and are the first things to watch on a live run: Calc's Keep Current Format dialog on a
-Save, which the model must answer (see "Saving a `.csv`" below; the Text Import dialog, seen on
-run `c1-live-001-r2`, is now avoided by the CSV import filter); and starting myco-agent when one
+yet and are the first things to watch on a live run: that a Save writes the working copy with
+no Keep Current Format prompt, now that each step's Calc runs on the plan run's own profile
+(see "Saving a `.csv`" below; the Text Import dialog, seen on run `c1-live-001-r2`, is avoided
+by the CSV import filter); and starting myco-agent when one
 is already running relies on the second start failing harmlessly, as the sweep never meets
 that case after its reset.
 
@@ -1103,18 +1104,28 @@ it. `myco plan preflight` exits 11 (`GUEST_NOT_READY`) for the same reason. On t
 route, a model input that cannot be built from the screenshot halts `planner-input-unbuildable`
 (see "The subscription route").
 
-**Saving a `.csv`.** Calc's Keep Current Format dialog can appear when a `.csv` working copy is
-saved. That is not a harness exposure on this path: the harness never saves (it stages, opens,
-observes, delivers the model's actions and reads the file back; between steps it ends Calc
-without saving). A Save is the model's own action, and the dialog it raises is part of the
-task, as on the C1 baseline arm (`docs/research/experiments/c1-arm-003d/SAVE-DIALOG-LOOP.md`).
-R1 answers that dialog inside its adapter's save operation (`src/win/calc-adapter.ts`), which
-this path does not have and must not add: answering it for the model would change what the
-model is tested on. If the model does not get past it, the file reads back unchanged and the
-gate decides. Whether the Cua window screenshot shows that dialog is unverified until a live run
-records it. The C1 planner has looped on Ctrl+S then Escape at this dialog for `.xlsx`
-(`SAVE-DIALOG-LOOP.md`): check the first `.csv` run for that loop before reading its result as
-agent capability.
+**Saving a `.csv`.** On the guest image's own Calc profile a Save on a `.csv` (or `.xlsx`)
+working copy opens Calc's Keep Current Format prompt and writes nothing until it is answered.
+Runs `c1-live-001-r3` and `r5` ended `AGENT_FAILED` on a third Save chord, and r5's guest working
+copy was byte-identical to the staged seed, with Calc's lock file present: no Save ever wrote
+it. The outer loop ruled that a set-up defect (ruling outer-20261213T1018Z-r5-copy, #1224), so
+the plan run now launches each step's Calc on its own user profile,
+`C:\myco\plan-profiles\<runId>\` (`-env:UserInstallation`). Its settings file
+(`user\registrymodifications.xcu`) is written fresh and read back byte for byte before every
+launch; the rest of the folder (toolbar layout, autocorrect, backups) persists between steps.
+It sets `WarnAlienFormat` off, so every way the model saves (Ctrl+S, the File menu, the toolbar
+button) writes the working copy in its own format with no prompt; the profile
+is new, so it also turns off the first-start wizard and the tip-of-the-day dialog. The same three
+settings as the fleet desktop's profile. A profile that does not land byte for byte halts
+`guest-setup-stage`. The harness still never saves (it stages, opens, observes, delivers the
+model's actions and reads the file back; between steps it ends Calc without saving), and the
+policy's `destructive-limit` still counts each Save chord once. R1 answers the prompt inside its
+adapter's save operation (`src/win/calc-adapter.ts`); this path does not, and neither the R1
+capture argv nor the C1 sweep's (the API arm, where the prompt is part of the task:
+`docs/research/experiments/c1-arm-003d/SAVE-DIALOG-LOOP.md`) changes. Unverified until a live run
+records it: that the guest's LibreOffice honours the profile (the next run's first Save should
+change the working copy), and how Calc looks on a new profile (window size, toolbars) next to
+the image's.
 
 ### Checking the guest first
 
