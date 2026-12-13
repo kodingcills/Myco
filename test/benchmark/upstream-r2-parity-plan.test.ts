@@ -194,6 +194,7 @@ describe("R2 parity plan: item 6 is recorded honestly, and stays open", () => {
     const tooling = plan.toolingAuthor as Obj;
     for (const f of tooling.files as string[]) expect(() => read(f), f).not.toThrow();
     expect(tooling.notASpecAuthor).toMatch(/writes no R2 spec/);
+    expect(tooling.author).toContain(`in ${item6.pr as string}, the PR that added these files`);
   });
 
   it("records every primary task's setup check as pending-live-run, with the exact command", () => {

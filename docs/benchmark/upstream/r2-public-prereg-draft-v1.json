@@ -1549,7 +1549,7 @@
           "test/benchmark/r2_setup_check_check.py",
           "test/benchmark/r2_parity_sample_check.py"
         ],
-        "author": "The R2 item-6 builder session (git author kodingcills), in the PR that added these files (open item 6's pr).",
+        "author": "The R2 item-6 builder session (git author kodingcills), in #1343, the PR that added these files.",
         "notASpecAuthor": "That session wrote no R2 gate spec; none exists yet. It read the R2 task configs and this draft, whose per-task fields name result and expected getter types, so under gateSpecs.rule it writes no R2 spec. The files hold no task-specific content: the sampler is the seeded rule, and the setup check reads each task's config at run time."
       },
       "reference": "Not pinned by open item 6's PR: as parity.reference states. osworld_parity.py --env reference reads its hypervisor registration from the R1 pre-registration (R1_CURRENT_PREREG), so the R2 reference run needs that pointed at the frozen R2 file first.",
@@ -1735,7 +1735,7 @@
         "nonSpecAuthor": "Open: the sample's scripts do not exist yet, nor does any R2 gate spec, so the requirement in parity.plan.sampleScripts.requirement cannot be met yet. The item-6 tooling's author is recorded in parity.plan.toolingAuthor.",
         "setupCheck": "Script, test and record format pinned (parity.plan.setupCheck). Every result is pending-live-run: the coordinator runs parity.plan.setupCheck.command on the R2 host. Open until that run records a pass for every primary task."
       },
-      "pr": "PENDING_PR_NUMBER"
+      "pr": "#1343"
     },
     {
       "item": 7,
