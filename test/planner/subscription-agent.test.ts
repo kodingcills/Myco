@@ -81,6 +81,7 @@ import {
   RUN_ID,
   seedEvidence,
 } from "./office-plan.ts";
+import { expectRunEndedEqualsTrace, type RunEventLine, type TraceEnd } from "./run-ended.ts";
 
 vi.mock("../../src/baseline/secret-file.ts", async (importOriginal) => {
   const real = await importOriginal<typeof import("../../src/baseline/secret-file.ts")>();
@@ -2358,6 +2359,8 @@ describe("#1311 A: the subscription route with --events; a halt stays HARNESS_HA
       refusal: trace.refusal,
       verified: trace.verified,
     });
+    // The shared check every --events test uses (it also asserts run-started and its schema).
+    expectRunEndedEqualsTrace(events as readonly RunEventLine[], trace as unknown as TraceEnd);
   }
 
   it("S1: the route runs ALL_VERIFIED with --events: every step is followed, and stdout and stderr equal the run without --events", async () => {
@@ -2485,7 +2488,10 @@ describe("#1311 A: the subscription route with --events; a halt stays HARNESS_HA
     expect(r.events.at(-1)).toMatchObject({ exit: { code: 11, name: "HARNESS_HALT" } });
   });
 
-  it("S4: the route refused when it opens (an API-path variable named): exit 3, no events file, no trace", async () => {
+  // S4 is refused at the arguments: `parseArgs` asks the route's preflight before any events
+  // writer exists. The later refusal when the route opens (cli.ts, stage 4) is not reachable
+  // through the CLI, since the same preflight has already passed by then.
+  it("S4: an API-path variable named in the environment refuses the route at the arguments, before any events writer exists: exit 3, no events file, no trace", async () => {
     const claude = fakeClaude(ok([reply.done]));
     const r = await eventsRun(claude, { env: { ...CLEAN_ENV, ANTHROPIC_API_KEY: DUMMY } });
     expect(r.code).toBe(PLAN_RUN_EXIT.USAGE);

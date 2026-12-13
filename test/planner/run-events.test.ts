@@ -12,6 +12,7 @@
 import {
   copyFileSync,
   existsSync,
+  fstatSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
@@ -27,6 +28,17 @@ import { afterAll, afterEach, describe, expect, it } from "vitest";
 import { PLAN_RUN_EXIT, type PlanRunHooks, planRunMain } from "../../src/planner/cli.ts";
 import { RUN_EVENTS_SCHEMA, runEventsWriter } from "../../src/planner/events.ts";
 import { SEALED_MARKER } from "../../src/planner/seal.ts";
+import {
+  INSTRUCTION,
+  LOG_STEP,
+  PLAN as OFFICE_PLAN,
+  RUN_ID as OFFICE_RUN_ID,
+  put,
+  putFixtures,
+  REPLAY_SCENARIOS,
+  seedEvidence,
+} from "./office-plan.ts";
+import { expectRunEndedEqualsTrace } from "./run-ended.ts";
 
 const REPO = join(import.meta.dirname, "..", "..");
 const FIX = join(import.meta.dirname, "fixtures", "plan-run");
@@ -255,6 +267,7 @@ describe("#1311 A: the events file follows a running plan, in order, while it ru
       refusal: null,
       verified: DIAMOND_ORDER,
     });
+    expectRunEndedEqualsTrace(events, trace);
   });
 
   it("the documented example plan (examples/planner) is followed the same way", async () => {
@@ -315,6 +328,7 @@ describe("#1311 A: the events file follows a running plan, in order, while it ru
       outcome: { kind: "STEP_REFUTED", stepId: "m-right" },
       verified: ["root"],
     });
+    expectRunEndedEqualsTrace(events, readTrace(argv));
   });
 
   it("refuted, then retried on the same run directory with a new events file: the retry ends ALL_VERIFIED and the first file is unchanged", async () => {
@@ -401,6 +415,8 @@ describe("#1311 A: the events file follows a running plan, in order, while it ru
       outcome: { kind: "AGENT_FAILED", stepId: "m-right" },
       verified: ["root"],
     });
+    // P4: equal to the trace, field by field (exit code and name, outcome, refusal, verified).
+    expectRunEndedEqualsTrace(events, readTrace(argv));
   });
 
   it("run-ended is written only after the trace file exists", async () => {
@@ -441,6 +457,8 @@ describe("#1311 A: the events file follows a running plan, in order, while it ru
       outcome: null,
       refusal: { stage: "approve" },
     });
+    // P1: equal to the trace, field by field (refusal code and step id, exit code).
+    expectRunEndedEqualsTrace(events, readTrace(argv));
   });
 
   it("the events name no host path and hold no timestamp", async () => {
@@ -817,6 +835,7 @@ describe("#1311 A: the events file says what the trace says, field by field", ()
       outcome: trace.outcome,
       verified: trace.verified,
     });
+    expectRunEndedEqualsTrace(events, trace);
   });
 
   it("an uncertain step (the gate adapter throws) is shown uncertain, never verified", async () => {
@@ -841,6 +860,7 @@ describe("#1311 A: the events file says what the trace says, field by field", ()
       unlocked: false,
     });
     expect(err).not.toContain("stopped at seq");
+    expectRunEndedEqualsTrace(events, trace);
   });
 
   it("every step event carries the round and step id of its trace round, across each ending", async () => {
@@ -857,6 +877,7 @@ describe("#1311 A: the events file says what the trace says, field by field", ()
       expectWellFormed(events);
       expectStepEventsEqualTrace(events, readTrace(argv));
       expect(events.at(-1)?.kind).toBe("run-ended");
+      expectRunEndedEqualsTrace(events, readTrace(argv));
     }
     expect(codes).toEqual([
       PLAN_RUN_EXIT.ALL_VERIFIED,
@@ -881,6 +902,7 @@ describe("#1311 A: the events file says what the trace says, field by field", ()
       verified: trace.verified,
     });
     expect(trace.outcome).toMatchObject({ kind: "ROUND_LIMIT", maxRounds: 2 });
+    expectRunEndedEqualsTrace(events, trace);
   });
 
   it("PLAN_INVALID with a trace (a cycle): run-started and run-ended only, equal to the trace", async () => {
@@ -896,6 +918,8 @@ describe("#1311 A: the events file says what the trace says, field by field", ()
       refusal: trace.refusal,
       verified: [],
     });
+    expect(trace.refusal).toMatchObject({ stage: "validate" });
+    expectRunEndedEqualsTrace(events, trace);
   });
 
   it("--recorded and --approvals: run-started names the source and approval, and the run is followed to its end", async () => {
@@ -915,6 +939,7 @@ describe("#1311 A: the events file says what the trace says, field by field", ()
     expect(events[0]).toMatchObject({ source: trace.source, approval: "approvals-file" });
     expect(trace.source).toBe("recorded-proposer");
     expectStepEventsEqualTrace(events, trace);
+    expectRunEndedEqualsTrace(events, trace);
   });
 });
 
@@ -1124,5 +1149,318 @@ describe("#1311 A round 2 (B2): the fail-closed checks on --events, each pinned 
       exit: { code: 0, name: "ALL_VERIFIED" },
     });
     expect(readdirSync(root)).toEqual([RUN_ID]);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Round 3: every ending and every return after the writer exists, pinned with one helper
+// ---------------------------------------------------------------------------
+
+/** Run the CLI with the `append` seam given (and hooks), collecting stdout and stderr. */
+async function runWithAppend(
+  argv: readonly string[],
+  append: (fd: number, line: string) => void,
+  hooks: PlanRunHooks = {},
+) {
+  let out = "";
+  let err = "";
+  const code = await planRunMain(
+    argv,
+    { out: (t) => (out += t), err: (t) => (err += t) },
+    hooks,
+    undefined,
+    undefined,
+    { append },
+  );
+  return { code, out, err };
+}
+
+describe("#1311 A round 3 (B1): a failed write is reported wherever it lands, and never retried", () => {
+  it("P7: the run-ended line itself fails to write: exit 0, stderr says where the file stopped, no run-ended, the trace says ALL_VERIFIED", async () => {
+    // A clean run first, to count its lines.
+    const clean = args();
+    expect((await follow(clean)).code).toBe(PLAN_RUN_EXIT.ALL_VERIFIED);
+    const total = readEvents(flagValue(clean, "--events")).length;
+    expect(total).toBe(2 + 2 * DIAMOND_ORDER.length + 1);
+
+    const argv = args();
+    let calls = 0;
+    const r = await runWithAppend(argv, (fd, line) => {
+      calls += 1;
+      if (calls === total) throw new Error("disk full");
+      writeFileSync(fd, line);
+    });
+    expect(r.code).toBe(PLAN_RUN_EXIT.ALL_VERIFIED);
+    expect(calls).toBe(total);
+    expect(r.err).toContain(
+      `myco plan run: the events file stopped at seq ${total - 1}; the trace is the record`,
+    );
+    const events = readEvents(flagValue(argv, "--events"));
+    expectWellFormed(events);
+    expect(events).toHaveLength(total - 1);
+    expect(kindsOf(events)).not.toContain("run-ended");
+    expect(kindsOf(events).at(-1)).toBe("step-decided:sink");
+    expect(readTrace(argv).exit).toEqual({ code: 0, name: "ALL_VERIFIED" });
+  });
+
+  it("P8: the first write fails once: it is never retried, the file stays empty, and stderr says seq 0", async () => {
+    const argv = args();
+    let calls = 0;
+    const r = await runWithAppend(argv, (fd, line) => {
+      calls += 1;
+      if (calls === 1) throw new Error("disk full");
+      writeFileSync(fd, line);
+    });
+    expect(r.code).toBe(PLAN_RUN_EXIT.ALL_VERIFIED);
+    expect(calls).toBe(1);
+    expect(readFileSync(flagValue(argv, "--events"), "utf8")).toBe("");
+    expect(r.err).toContain(
+      "myco plan run: the events file stopped at seq 0; the trace is the record",
+    );
+    expect(readTrace(argv).exit.name).toBe("ALL_VERIFIED");
+  });
+
+  it("P9: the trace cannot be written at the end (a file planted at --trace mid-run): the command throws, no run-ended, the planted bytes are kept", async () => {
+    const argv = args();
+    const trace = flagValue(argv, "--trace");
+    const planted = "someone else's trace\n";
+    await expect(
+      planRunMain(
+        argv,
+        { out: () => {}, err: () => {} },
+        {
+          onAgentStep: (id) => {
+            if (id === "sink") writeFileSync(trace, planted);
+          },
+        },
+      ),
+    ).rejects.toThrow();
+    const events = readEvents(flagValue(argv, "--events"));
+    expectWellFormed(events);
+    expect(kindsOf(events).at(-1)).toBe("step-decided:sink");
+    expect(kindsOf(events)).not.toContain("run-ended");
+    expect(readFileSync(trace, "utf8")).toBe(planted);
+  });
+
+  it("P10: the events file is closed when the command returns", async () => {
+    const argv = args();
+    const fds = new Set<number>();
+    const r = await runWithAppend(argv, (fd, line) => {
+      fds.add(fd);
+      writeFileSync(fd, line);
+    });
+    expect(r.code).toBe(PLAN_RUN_EXIT.ALL_VERIFIED);
+    expect(fds.size).toBe(1);
+    const [fd] = [...fds];
+    expect(() => fstatSync(fd as number)).toThrow(expect.objectContaining({ code: "EBADF" }));
+  });
+});
+
+describe("#1311 A round 3 (B2): run-ended equals the trace on every refusal that writes one", () => {
+  it("P2: an approvals file naming a step the plan lacks: exit 6 APPROVALS_FOR_ANOTHER_PLAN, run-started and run-ended only, equal to the trace", async () => {
+    const approvals = JSON.parse(readFileSync(join(FIX, "approvals-all.json"), "utf8"));
+    approvals.steps["not-in-plan"] = approvals.steps.root;
+    const file = outPath("approvals-stray.json");
+    writeFileSync(file, JSON.stringify(approvals));
+    const argv = args({ "--approve-all": null, "--approvals": file });
+    const r = await follow(argv);
+    expect(r.code).toBe(PLAN_RUN_EXIT.APPROVAL_REJECTED);
+    expect(r.moments).toEqual([]);
+    const events = readEvents(flagValue(argv, "--events"));
+    expect(kindsOf(events)).toEqual(["run-started", "run-ended"]);
+    const trace = readTrace(argv);
+    expect(trace.refusal).toMatchObject({
+      stage: "approve",
+      code: "APPROVALS_FOR_ANOTHER_PLAN",
+      stepId: "not-in-plan",
+    });
+    expectRunEndedEqualsTrace(events, trace);
+  });
+
+  it("P3: a recorded plan for another goal: exit 10 PROPOSAL_REFUSED, run-started and run-ended only, equal to the trace", async () => {
+    const argv = args({
+      "--plan": null,
+      "--recorded": join(FIX, "recorded-valid.json"),
+      "--goal": "another goal",
+    });
+    const r = await follow(argv);
+    expect(r.code).toBe(PLAN_RUN_EXIT.PROPOSAL_REFUSED);
+    expect(r.code).toBe(10);
+    expect(r.moments).toEqual([]);
+    const events = readEvents(flagValue(argv, "--events"));
+    expect(kindsOf(events)).toEqual(["run-started", "run-ended"]);
+    const trace = readTrace(argv);
+    expect(trace.exit).toEqual({ code: 10, name: "PROPOSAL_REFUSED" });
+    expect(trace.refusal).toMatchObject({ stage: "propose" });
+    expectRunEndedEqualsTrace(events, trace);
+  });
+
+  it("P3b: a recorded plan that does not parse: exit 7 PLAN_INVALID at the parse stage, equal to the trace", async () => {
+    const recorded = join(FIX, "recorded-malformed.json");
+    const goal = JSON.parse(readFileSync(recorded, "utf8")).goal as string;
+    const argv = args({ "--plan": null, "--recorded": recorded, "--goal": goal });
+    const r = await follow(argv);
+    expect(r.code).toBe(PLAN_RUN_EXIT.PLAN_INVALID);
+    expect(r.moments).toEqual([]);
+    const events = readEvents(flagValue(argv, "--events"));
+    expect(kindsOf(events)).toEqual(["run-started", "run-ended"]);
+    const trace = readTrace(argv);
+    expect(trace.refusal).toMatchObject({ stage: "parse" });
+    expectRunEndedEqualsTrace(events, trace);
+  });
+
+  it("P3c: a --plan file that does not parse (an unknown done-check family): exit 7 at the parse stage, equal to the trace", async () => {
+    const argv = args({ "--plan": join(FIX, "unknown-kind.plan.json") });
+    const r = await follow(argv);
+    expect(r.code).toBe(PLAN_RUN_EXIT.PLAN_INVALID);
+    expect(r.moments).toEqual([]);
+    const events = readEvents(flagValue(argv, "--events"));
+    expect(kindsOf(events)).toEqual(["run-started", "run-ended"]);
+    const trace = readTrace(argv);
+    expect(trace.refusal).toMatchObject({ stage: "parse" });
+    expectRunEndedEqualsTrace(events, trace);
+  });
+
+  it("P5: STEP_REFUTED and the plain run: run-ended equal to the trace (refusal null on both)", async () => {
+    for (const [agent, code] of [
+      ["agent-claim-only-m-right.json", PLAN_RUN_EXIT.STEP_REFUTED],
+      ["agent-right.json", PLAN_RUN_EXIT.ALL_VERIFIED],
+    ] as const) {
+      const argv = args({ "--agent": `scripted:${join(FIX, agent)}` });
+      expect((await follow(argv)).code).toBe(code);
+      const trace = readTrace(argv);
+      expect(trace.refusal).toBeNull();
+      expectRunEndedEqualsTrace(readEvents(flagValue(argv, "--events")), trace);
+    }
+  });
+});
+
+describe("#1311 A round 3 (notes): the --events folder checks in the passing direction", () => {
+  it("P11: a name that folds like the --trace name, in another folder, still runs", async () => {
+    const argv = args({ "--trace": outPath("run.json"), "--events": outPath("RUN.JSON") });
+    expect((await follow(argv)).code).toBe(PLAN_RUN_EXIT.ALL_VERIFIED);
+    expectRunEndedEqualsTrace(readEvents(flagValue(argv, "--events")), readTrace(argv));
+  });
+
+  it.skipIf(CASE_INSENSITIVE_TMP)(
+    "P12: a sibling of the evidence root that differs only in case is outside it and still runs (case-sensitive volumes only)",
+    async () => {
+      const base = tempDir("myco-plan-events-case-");
+      const root = join(base, "root");
+      mkdirSync(join(root, RUN_ID), { recursive: true });
+      for (const id of DIAMOND_ORDER)
+        copyFileSync(join(FIX, "state", "empty.json"), join(root, RUN_ID, `${id}.json`));
+      mkdirSync(join(base, "ROOT"));
+      const argv = args({
+        "--evidence-root": root,
+        "--events": join(base, "ROOT", "events.jsonl"),
+      });
+      expect((await follow(argv)).code).toBe(PLAN_RUN_EXIT.ALL_VERIFIED);
+      expectRunEndedEqualsTrace(readEvents(flagValue(argv, "--events")), readTrace(argv));
+      expect(readdirSync(root)).toEqual([RUN_ID]);
+    },
+  );
+
+  it("P13: an evidence root with a non-ASCII (NFD) name still contains its folders: exit 3 for --events in it or under it", async () => {
+    const base = tempDir("myco-plan-events-nfd-");
+    const name = "résultats".normalize("NFD");
+    expect(name).not.toBe(name.normalize("NFC"));
+    const root = join(base, name);
+    mkdirSync(join(root, RUN_ID), { recursive: true });
+    for (const id of DIAMOND_ORDER)
+      copyFileSync(join(FIX, "state", "empty.json"), join(root, RUN_ID, `${id}.json`));
+    mkdirSync(join(root, "sub"));
+    for (const events of [join(root, "events.jsonl"), join(root, "sub", "events.jsonl")]) {
+      const argv = args({ "--evidence-root": root, "--events": events });
+      await expectRefusedAtArgs(argv, [root, join(root, "sub"), join(root, RUN_ID)]);
+      expect((await follow(argv)).err).toContain("--events must be outside the evidence root");
+    }
+  });
+
+  it("P14: an --events path ending in `.` or `..` (folder present or missing) is usage: exit 3, nothing acts", async () => {
+    const base = tempDir("myco-plan-events-dots-");
+    for (const events of [`${base}/.`, `${base}/..`, `${base}/missing/..`, `${base}/missing/.`]) {
+      const argv = args({ "--events": events });
+      await expectRefusedAtArgs(argv, [base]);
+    }
+  });
+});
+
+describe("#1311 A round 3 (B3): --agent real --replay with --events", () => {
+  /** A replay workspace for the office plan; `stray` adds a step the plan does not have. */
+  function replayArgs(scenario: string, stray = false): string[] {
+    const turns = REPLAY_SCENARIOS[scenario];
+    if (turns === undefined) throw new Error(`no scenario ${scenario}`);
+    const work = tempDir("myco-plan-events-replay-");
+    put(work, "plan.json", JSON.stringify(OFFICE_PLAN));
+    putFixtures(work);
+    put(
+      work,
+      "agent-trace.json",
+      JSON.stringify({
+        schema: "myco.planner.agent-trace/1",
+        agent: { kind: "computer-use", model: "claude-sonnet-5-5" },
+        steps: {
+          "title-note": { instruction: INSTRUCTION, turns: turns["title-note"] },
+          "log-done": LOG_STEP,
+          ...(stray ? { "not-in-plan": LOG_STEP } : {}),
+        },
+      }),
+    );
+    seedEvidence(join(work, "evidence"));
+    return [
+      "run",
+      "--plan",
+      join(work, "plan.json"),
+      "--evidence-root",
+      join(work, "evidence"),
+      "--run",
+      OFFICE_RUN_ID,
+      "--agent",
+      "real",
+      "--agent-kind",
+      "computer-use",
+      "--model",
+      "claude-sonnet-5-5",
+      "--replay",
+      join(work, "agent-trace.json"),
+      "--approve-all",
+      "--trace",
+      outPath("trace.json"),
+      "--events",
+      outPath("events.jsonl"),
+      "--first-run",
+    ];
+  }
+
+  it.each([
+    ["verified", PLAN_RUN_EXIT.ALL_VERIFIED],
+    ["title-refuted", PLAN_RUN_EXIT.STEP_REFUTED],
+    ["action-refused", PLAN_RUN_EXIT.AGENT_FAILED],
+  ] as const)(
+    "P15 %s: every step followed, step-decided equal to the trace rounds, run-ended equal to the trace",
+    async (scenario, exit) => {
+      const argv = replayArgs(scenario);
+      let out = "";
+      const code = await planRunMain(argv, { out: (t) => (out += t), err: () => {} });
+      expect(code).toBe(exit);
+      const events = readEvents(flagValue(argv, "--events"));
+      const trace = readTrace(argv);
+      expect(JSON.parse(out)).toEqual(trace);
+      expect(events[1]).toMatchObject({ kind: "plan-approved", steps: ["title-note", "log-done"] });
+      expect(kindsOf(events)[2]).toBe("step-started:title-note");
+      expectDecidedMatchTrace(events, trace);
+      expectRunEndedEqualsTrace(events, trace);
+    },
+  );
+
+  it("P16: a replay trace recorded for another plan (exit 3, after the writer exists): no trace and no events file", async () => {
+    const argv = replayArgs("verified", true);
+    let err = "";
+    const code = await planRunMain(argv, { out: () => {}, err: (t) => (err += t) });
+    expect(code).toBe(PLAN_RUN_EXIT.USAGE);
+    expect(err).toContain("the agent trace names a step this plan does not have");
+    expect(existsSync(flagValue(argv, "--trace"))).toBe(false);
+    expect(existsSync(flagValue(argv, "--events"))).toBe(false);
   });
 });

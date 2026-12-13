@@ -184,7 +184,7 @@ const claimTurn = (what: "done" | "failure"): TraceTurn => ({
   reply: JSON.stringify({ claim: what }),
 });
 const SAVE_DECK = turn("press_key", { x: 480, y: 120, key: "ctrl+s" }, [DECK]);
-const LOG_STEP = {
+export const LOG_STEP = {
   instruction: LOG_INSTRUCTION,
   turns: [turn("press_key", { x: 10, y: 10, key: "ctrl+s" }, [STORE]), claimTurn("done")],
 };
