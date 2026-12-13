@@ -43,8 +43,7 @@ const FLEET_TREE = "5028c113a66e8e18c9b4cce899032849c760b5b8";
 /** The one wording for the build commit's standing, wherever the commit is stated. */
 const HEDGE = "attributed from timing, inputs established";
 
-const item3 = (d: Obj): Obj =>
-  (d.openItems as Obj[]).find((i) => i.item === 3) as Obj;
+const item3 = (d: Obj): Obj => (d.openItems as Obj[]).find((i) => i.item === 3) as Obj;
 /** The md's "## Fleet image" section, up to the next heading. */
 const fleetSection = (): string => {
   const md = read(DRAFT_MD);
@@ -111,7 +110,9 @@ describe("R2 fleet image pin (#1316)", () => {
     const pin = item3(draft()).fleetImagePin as string;
     expect(pin).toContain(`image ID ${IMAGE_ID},`);
     expect(pin).toContain(`tarball sha256 ${TARBALL_SHA256} (${TARBALL_BYTES} bytes)`);
-    expect(pin).toContain(`build commit ${BUILD_COMMIT} ${HEDGE} (see harness.provider.imageKept.build)`);
+    expect(pin).toContain(
+      `build commit ${BUILD_COMMIT} ${HEDGE} (see harness.provider.imageKept.build)`,
+    );
     expect(pin).toContain(PHRASE);
     expect(pin).toContain("This item's status stays ruled");
     expect(pin).toContain("The pin does not meet item 6");
@@ -121,11 +122,7 @@ describe("R2 fleet image pin (#1316)", () => {
 
   it("every 64- and 40-hex value in the pin's record is the image ID, the tarball sha, the build commit or its tree", () => {
     const d = draft();
-    const texts = [
-      JSON.stringify(provider(d)),
-      item3(d).fleetImagePin as string,
-      fleetSection(),
-    ];
+    const texts = [JSON.stringify(provider(d)), item3(d).fleetImagePin as string, fleetSection()];
     for (const text of texts) {
       const hex64 = new Set(text.match(/(?<![0-9A-Za-z])[0-9a-fA-F]{64}(?![0-9A-Za-z])/g));
       expect([...hex64].sort()).toEqual([IMAGE_ID.slice(7), TARBALL_SHA256].sort());
@@ -142,8 +139,9 @@ describe("R2 fleet image pin (#1316)", () => {
       const walk = (v: unknown, key: string): void => {
         if (typeof v === "string") {
           if (v.includes(BUILD_COMMIT.slice(0, 8)) && key !== "commit") out.push(v);
-        } else if (Array.isArray(v)) v.forEach((x) => walk(x, key));
-        else if (v && typeof v === "object")
+        } else if (Array.isArray(v)) {
+          for (const x of v) walk(x, key);
+        } else if (v && typeof v === "object")
           for (const [k, x] of Object.entries(v as Obj)) walk(x, k);
       };
       walk(draft(), "");
@@ -153,7 +151,9 @@ describe("R2 fleet image pin (#1316)", () => {
       const build = (provider(draft()).imageKept as Obj).build as Obj;
       expect(build.commit).toBe(BUILD_COMMIT);
       expect(build.commitStatus).toBe(`${HEDGE}; not proven (see basis)`);
-      expect(build.basis).toMatch(/^The image's inputs are established; .* is attributed, not proven\./);
+      expect(build.basis).toMatch(
+        /^The image's inputs are established; .* is attributed, not proven\./,
+      );
       expect(build.basis).toContain("cannot be ruled out");
       const strings = commitStrings();
       expect(strings.length).toBeGreaterThanOrEqual(2);
