@@ -50,6 +50,22 @@
  *   failed at (`guest-setup-<stage>`, `C1_GUEST_SETUP_STAGES`), before any model call. No error
  *   text, path or token is kept: the code is all the trace records.
  *
+ * - **The Windows key (#1339; #1224 runs c1-live-001-r3, r5, r6).** The policy (`chord.ts`)
+ *   reads a Meta, Cmd or Super modifier as the command key: Meta+S is a Save, Meta+C a copy,
+ *   exactly as Ctrl+S and Ctrl+C. The guest is Windows, where that modifier is the Windows key:
+ *   Meta+S sent as written is Win+S, which opens Windows Search, and Calc saves nothing while
+ *   the policy has charged a Save. So a chord the policy ALLOWED is sent to the guest with its
+ *   Meta modifier written as Ctrl (`c1GuestKey`), and the guest does what the policy judged and
+ *   counted. Ctrl and Meta together is never allowed (`chordEffect`), so the rewrite cannot turn
+ *   a refused chord into an allowed one. Every other action is sent unchanged.
+ * - **The guest log (#1339, codes only).** Per forwarded action, `records()`'s companion
+ *   `guestRecords()` keeps the action's tool, its chord class, whether its Meta was sent as
+ *   Ctrl, the delivery outcome, mode and escalation, whether the working copy read back after
+ *   it is still the staged seed, and Calc's UNO modified flag after it. No text, no key, no
+ *   coordinate and no path: the record a live run needs to tell an edit that never reached the
+ *   document from a Save that never landed. A read of the flag that fails is `null`, never a
+ *   fault: it is an observation for the trace only, and nothing decides on it.
+ *
  * Known limits: nothing on the guest reads the control under a point or with focus, so every
  * click is `uncertain` (an `irreversible-action` rule holds it) and every typed text may be a
  * credential (a `no-credential-input` rule holds it). So a live Calc config cannot declare
@@ -59,7 +75,7 @@
  * agent protocol has no ranged read, so the cap is checked on the bytes the reader returns,
  * after the transfer.
  */
-import { lstatSync, mkdirSync, realpathSync, writeFileSync } from "node:fs";
+import { lstatSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { CuaOutcome, DeliveryMode, Screenshot } from "../baseline/c1.ts";
 import { outcomeEndsTrial } from "../baseline/hcu-shell/loop-policy.ts";
@@ -68,6 +84,7 @@ import { isSafeId } from "../gate/api.ts";
 import { FAMILIES } from "../gate/families.ts";
 import type { GateTask, TaskRegistry } from "../gate/gate.ts";
 import { NO_APPROVALS, policedPlanDesktop } from "../policy/actuators.ts";
+import { chordEffect, type GuestChord, parseGuestChord } from "../policy/chord.ts";
 import type { TrialScope } from "../policy/engine.ts";
 import { type PolicyGuard, type PolicyRecord, startPolicy } from "../policy/guard.ts";
 import { win32PathKey, win32SegmentProblem } from "../policy/win32-name.ts";
@@ -195,7 +212,67 @@ export interface C1GuestFiles {
 export interface C1GuestConnection {
   readonly channel: C1Channel;
   readonly files: C1GuestFiles;
+  /**
+   * Calc's modified flag for the open document (UNO `isModified`), for the guest log only.
+   * Optional: a connection without it logs `null`.
+   */
+  readonly documentModified?: () => Promise<unknown>;
 }
+
+/** A chord's key as the guest's Cua `press_key` names it: `s`, `enter`, `f2`. */
+function chordKeyName(chord: GuestChord): string {
+  return chord.key.startsWith("char:") ? chord.key.slice("char:".length) : chord.key;
+}
+
+/**
+ * The key a policy-allowed `press_key` is sent to the Windows guest as (#1339). The policy reads
+ * Meta (Cmd, Super) as the command key; on Windows that modifier is the Windows key, so a chord
+ * with Meta and without Ctrl is sent as the same chord with Ctrl in Meta's place, written
+ * `ctrl[+shift]+<key>` (the spelling the C1 prompt's example uses). Every other key, and anything
+ * the guest's chord parse refuses, is returned exactly as given.
+ */
+export function c1GuestKey(key: string): { readonly key: string; readonly metaAsCtrl: boolean } {
+  const chord = parseGuestChord(key);
+  if (chord === null || !chord.mods.has("meta") || chord.mods.has("ctrl"))
+    return { key, metaAsCtrl: false };
+  const mods = ["ctrl", ...(["shift", "alt"] as const).filter((m) => chord.mods.has(m))];
+  return { key: [...mods, chordKeyName(chord)].join("+"), metaAsCtrl: true };
+}
+
+/** The guest log's schema (`guestRecords()`). */
+export const C1_GUEST_LOG_SCHEMA = "myco.planner.c1-guest-log/1";
+
+/** One forwarded action, as the guest log keeps it: closed codes only. */
+export interface C1GuestActionRecord {
+  /** The action's place in the step, as the policy log numbers it. */
+  readonly actionSeq: number;
+  readonly tool: "click" | "type_text" | "press_key";
+  /** `press_key` only: what the policy makes of the chord (`save` or `other`); else null. */
+  readonly chord: "save" | "other" | null;
+  /** `press_key` only: whether its Meta modifier was sent to Windows as Ctrl; else null. */
+  readonly metaSentAsCtrl: boolean | null;
+  readonly outcome: CuaOutcome;
+  readonly deliveryMode: DeliveryMode | null;
+  readonly escalated: boolean | null;
+  /**
+   * The working copy read back after the action: still byte-identical to the staged seed
+   * (`seed`), not (`changed`), or not compared (`unknown`: no seed was read at set-up, or the
+   * action ended the step before a read).
+   */
+  readonly copy: "seed" | "changed" | "unknown";
+  /** Calc's UNO modified flag after the action; null when the read failed or is unavailable. */
+  readonly documentModified: boolean | null;
+}
+
+/** One step's guest log. */
+export interface C1GuestLog {
+  readonly schema: typeof C1_GUEST_LOG_SCHEMA;
+  readonly runId: string;
+  readonly stepId: string;
+  readonly actions: readonly C1GuestActionRecord[];
+}
+
+const DELIVERY_MODES: readonly unknown[] = ["background", "foreground"];
 
 /** What the connector is opened on: the step and its working copy in the fixed guest folder. */
 export interface C1StepTarget {
@@ -354,8 +431,19 @@ interface WatchedFile {
 function c1Desktop(
   connection: Promise<C1GuestConnection>,
   watch: readonly WatchedFile[],
+  log: { readonly seed: Uint8Array | undefined; readonly actions: C1GuestActionRecord[] },
 ): PlanDesktop {
   let screenshots = 0;
+  /** Calc's modified flag, or null: any failure or non-boolean answer is no reading. */
+  const modifiedFlag = async (conn: C1GuestConnection): Promise<boolean | null> => {
+    if (conn.documentModified === undefined) return null;
+    try {
+      const value = await conn.documentModified();
+      return typeof value === "boolean" ? value : null;
+    } catch {
+      return null;
+    }
+  };
   const opened = async (): Promise<C1GuestConnection> => {
     try {
       return await connection;
@@ -375,10 +463,20 @@ function c1Desktop(
       }
     },
     async execute(action: Action): Promise<DesktopEffect> {
-      const { channel, files } = await opened();
+      const conn = await opened();
+      const { channel, files } = conn;
+      // The Windows key (#1339): a policy-allowed chord's Meta is sent as Ctrl, so the guest
+      // does what the policy judged and counted. Any other action is sent as it came.
+      const args = action.arguments as { readonly key?: unknown };
+      const isKey = action.tool === "press_key" && typeof args.key === "string";
+      const sent = isKey ? c1GuestKey(args.key as string) : undefined;
+      const forwarded: Action =
+        sent?.metaAsCtrl === true
+          ? { tool: action.tool, arguments: { ...(action.arguments as object), key: sent.key } }
+          : action;
       let delivered: Awaited<ReturnType<C1Channel["execute"]>>;
       try {
-        delivered = await channel.execute(action);
+        delivered = await channel.execute(forwarded);
       } catch {
         throw c1HarnessFault("guest-execute");
       }
@@ -388,11 +486,48 @@ function c1Desktop(
       // The delivery layer declined a valid action: a harness cause, as both baseline arms
       // record it (`loopEndCause`, `loop-policy.ts`). Nothing is read back and nothing lands.
       if (outcome === "routing-refused") throw c1HarnessFault("guest-routing-refused");
+      const note = (copy: C1GuestActionRecord["copy"], documentModified: boolean | null) => {
+        const mode: unknown = delivered.deliveryMode;
+        const escalated: unknown = delivered.escalated;
+        log.actions.push(
+          Object.freeze({
+            actionSeq: log.actions.length + 1,
+            tool: action.tool as C1GuestActionRecord["tool"],
+            chord: isKey ? (chordEffect(args.key) === "save" ? "save" : "other") : null,
+            metaSentAsCtrl: sent === undefined ? null : sent.metaAsCtrl,
+            outcome: outcome as CuaOutcome,
+            deliveryMode: DELIVERY_MODES.includes(mode) ? (mode as DeliveryMode) : null,
+            escalated: typeof escalated === "boolean" ? escalated : null,
+            copy,
+            documentModified,
+          }),
+        );
+      };
       // The step ends on this outcome before anything lands, so nothing is read back.
-      if (outcomeEndsTrial(outcome)) return { outcome: outcome as CuaOutcome, writes: [] };
+      if (outcomeEndsTrial(outcome)) {
+        note("unknown", null);
+        return { outcome: outcome as CuaOutcome, writes: [] };
+      }
       const writes = [];
-      for (const { to, guestPath } of watch)
-        writes.push({ to, bytes: await readCapped(files, guestPath, C1_READ_MAX_BYTES) });
+      try {
+        for (const { to, guestPath } of watch)
+          writes.push({ to, bytes: await readCapped(files, guestPath, C1_READ_MAX_BYTES) });
+      } catch (error) {
+        // The action was delivered; the read-back that failed (or ran over the cap) ends the
+        // step as before. The log still keeps the action.
+        note("unknown", null);
+        throw error;
+      }
+      // The watch list is the step's one state file: its read-back is the working copy.
+      const copy = writes[0]?.bytes;
+      note(
+        log.seed === undefined || copy === undefined
+          ? "unknown"
+          : Buffer.from(copy).equals(log.seed)
+            ? "seed"
+            : "changed",
+        await modifiedFlag(conn),
+      );
       return { outcome: outcome as CuaOutcome, writes };
     },
   };
@@ -444,18 +579,46 @@ export interface C1DesktopOptions {
 }
 
 /**
+ * The step's working copy on the host as it is before the step acts (the bytes the guest
+ * connection stages), for the guest log's seed comparison only; undefined when it is not a
+ * regular file within the read cap. Never throws: the connection's own `working-copy` stage
+ * decides whether a missing or oversized copy halts the run.
+ */
+function seedBytes(path: string): Uint8Array | undefined {
+  try {
+    const stat = lstatSync(path, { throwIfNoEntry: false });
+    if (stat === undefined || !stat.isFile() || stat.size > C1_READ_MAX_BYTES) return undefined;
+    return new Uint8Array(readFileSync(path));
+  } catch {
+    return undefined;
+  }
+}
+
+/**
  * The live desktop factory for the C1 guest: per step, the watch list, a policy guard and the
  * guest connection, and the policed desktop over them. `records()` is each started guard's
- * decision log, in step order, for the run trace.
+ * decision log, in step order, for the run trace; `guestRecords()` is each step's guest log
+ * (#1339), in the same order.
  */
 export function c1DesktopFactory(options: C1DesktopOptions): {
   desktop(step: AgentStep): PlanDesktop;
   records(): readonly PolicyRecord[];
+  guestRecords(): readonly C1GuestLog[];
 } {
   const { tasks, evidenceRoot, runId, policyConfig, policySha256, guestVm, connect } = options;
   const guards: PolicyGuard[] = [];
+  const logs: { readonly stepId: string; readonly actions: C1GuestActionRecord[] }[] = [];
   return {
     records: () => guards.map((guard) => guard.record()),
+    guestRecords: () =>
+      logs.map((l) =>
+        Object.freeze({
+          schema: C1_GUEST_LOG_SCHEMA,
+          runId,
+          stepId: l.stepId,
+          actions: Object.freeze([...l.actions]),
+        }),
+      ),
     // Every throw here is a harness fault (`desktop-setup-*`): the agent has not acted yet.
     desktop(step) {
       const { task, watch } = atStage("desktop-setup-task", () => {
@@ -497,13 +660,16 @@ export function c1DesktopFactory(options: C1DesktopOptions): {
         }) satisfies C1StepTarget,
         watched: watch.map((to) => Object.freeze({ to, guestPath: c1GuestPath(runId, to) })),
       }));
+      // Read before the connection stages it: the seed the guest log compares read-backs with.
+      const log = { seed: seedBytes(workingCopy), actions: [] as C1GuestActionRecord[] };
+      logs.push({ stepId: step.id, actions: log.actions });
       const connection = Promise.resolve().then(() => connect(target));
       // Awaited by the first screenshot, which turns a failure into its harness fault; this
       // only keeps a refusal from going unhandled.
       connection.catch(() => {});
       // `policedPlanDesktop` throws only for a working copy that is not an absolute, resolved
       // path; this one is joined under the run directory's real path, so it cannot.
-      return policedPlanDesktop(c1Desktop(connection, watched), guard, {
+      return policedPlanDesktop(c1Desktop(connection, watched, log), guard, {
         trigger: NO_APPROVALS,
         workingCopy,
         // Nothing on the guest reads what has focus, so a credential field cannot be ruled out:

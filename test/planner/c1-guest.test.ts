@@ -32,8 +32,10 @@ import { afterAll, describe, expect, it, vi } from "vitest";
 import { documentCsv } from "../../src/gate/calc-document.ts";
 import { MS_SPEC } from "../../src/gate/multistep-demo.ts";
 import {
+  C1_GUEST_LOG_SCHEMA,
   C1_GUEST_RUN_ROOT,
   C1_READ_MAX_BYTES,
+  c1GuestKey,
   c1GuestRunDir,
 } from "../../src/planner/c1-desktop.ts";
 import {
@@ -200,6 +202,8 @@ interface FakeOptions {
   readonly unoNeverReady?: boolean;
   /** The per-action `is_modified` read fails (UNO readiness still answers). */
   readonly unoModifiedFails?: boolean;
+  /** Cua delivers `type_text`, but nothing of it reaches Calc's document (#1339 hypothesis 2). */
+  readonly typingLost?: boolean;
   /**
    * The agent's `kill` of `soffice` fails from its `fromCall`-th call on (two calls per step):
    * it throws, or it answers the agent's own `errors` (a kill it could not complete), or
@@ -274,7 +278,8 @@ function fakeGuestHost(vmDir: string, options: FakeOptions = {}) {
       else if (msg.params !== undefined) {
         const { name, arguments: args } = msg.params;
         mcpActions.push({ name, args });
-        calc.act(name, args);
+        // #1339 hypothesis 2: the typed text never reaches the document.
+        if (!(options.typingLost === true && name === "type_text")) calc.act(name, args);
         result = { structuredContent: { effect: "unverifiable" } };
       }
       stdout.write(`${JSON.stringify({ jsonrpc: "2.0", id: msg.id, result })}\n`);
@@ -651,10 +656,12 @@ describe("--live from the shell runs on the real guest connection (fake transpor
       list,
       ["unoEval", { call: "get_string", cell: "A1", socket: "2002" }],
       mcp,
-      // One read-back per forwarded action (click, type, save).
-      ["readFile", guestPath(rel)],
-      ["readFile", guestPath(rel)],
-      ["readFile", guestPath(rel)],
+      // One read-back per forwarded action (click, type, save), each followed by the guest
+      // log's read of Calc's modified flag (#1339): no cell, the launch's UNO port.
+      ...Array.from({ length: 3 }, () => [
+        ["readFile", guestPath(rel)],
+        ["unoEval", { call: "is_modified", socket: "2002" }],
+      ]).flat(),
     ];
     expect(r.host.log).toEqual([
       ["sleep", 2000],
@@ -1674,9 +1681,9 @@ describe("#1339: a Save chord the policy counts as a Save writes the working cop
       expect(guestCopy(r)).toEqual(QTY_DONE);
       expect(r.code).toBe(PLAN_RUN_EXIT.ALL_VERIFIED);
       // What reached Cua is the Windows Save chord, Ctrl+S.
-      expect(r.host.mcpActions.filter((a) => a.name === "press_key").map((a) => a.args.key)).toEqual(
-        ["ctrl+s"],
-      );
+      expect(
+        r.host.mcpActions.filter((a) => a.name === "press_key").map((a) => a.args.key),
+      ).toEqual(["ctrl+s"]);
     },
   );
 
@@ -1699,5 +1706,185 @@ describe("#1339: a Save chord the policy counts as a Save writes the working cop
     expect(r.code).toBe(PLAN_RUN_EXIT.ALL_VERIFIED);
     expect(r.host.calc.record.saves).toEqual(["written"]);
     expect(r.host.files.get(guestPath(QTY_FILE))).toEqual(QTY_DONE);
+  });
+});
+
+describe("#1339: every way the model can save, with the guest log a live run records", () => {
+  type GuestAction = {
+    tool: string;
+    chord: string | null;
+    metaSentAsCtrl: boolean | null;
+    copy: string;
+    documentModified: boolean | null;
+  };
+  const guestLog = (r: Run): GuestAction[] => r.trace.agent.guest[0].actions;
+  const column = <K extends keyof GuestAction>(r: Run, k: K) => guestLog(r).map((a) => a[k]);
+  const CLICK = reply.click();
+  const TYPE = reply.type("4242");
+
+  // [name, replies, Save chords the policy counts, Calc's saves, the copy after, the log's
+  // chord / meta columns, the copy column, the modified column]
+  it.each([
+    ["Ctrl+S", [CLICK, TYPE, SAVE], ["save"], [false]],
+    ["Meta+S", [CLICK, TYPE, reply.key("meta+s")], ["save"], [true]],
+    ["Cmd+S", [CLICK, TYPE, reply.key("cmd+s")], ["save"], [true]],
+    ["Super+S", [CLICK, TYPE, reply.key("super+s")], ["save"], [true]],
+    [
+      "type, then Enter, then Ctrl+S",
+      [CLICK, TYPE, reply.key("enter"), SAVE],
+      ["other", "save"],
+      [false, false],
+    ],
+    [
+      "type, then Tab, then Ctrl+S",
+      [CLICK, TYPE, reply.key("tab"), SAVE],
+      ["other", "save"],
+      [false, false],
+    ],
+  ] as const)(
+    "%s: the copy is written, and the log shows the edit then the Save",
+    async (_n, replies, chords, metas) => {
+      const ws = workspace(ONE_STEP, saveBudget(2));
+      const r = await liveShell(ws, [...replies, reply.done]);
+      expect(r.code).toBe(PLAN_RUN_EXIT.ALL_VERIFIED);
+      expect(r.host.calc.record.saves).toEqual(["written"]);
+      expect(r.host.calc.record.windowsKey).toEqual([]);
+      expect(guestCopy(r)).toEqual(QTY_DONE);
+      const n = replies.length;
+      expect(column(r, "tool")).toEqual(["click", "type_text", ...Array(n - 2).fill("press_key")]);
+      expect(column(r, "chord")).toEqual([null, null, ...chords]);
+      expect(column(r, "metaSentAsCtrl")).toEqual([null, null, ...metas]);
+      // The read-back after each action: the seed until the Save, then the edit.
+      expect(column(r, "copy")).toEqual([...Array(n - 1).fill("seed"), "changed"]);
+      // Calc's flag: clean, modified by the typing, clean again once the Save wrote.
+      expect(column(r, "documentModified")).toEqual([false, ...Array(n - 2).fill(true), false]);
+      expect(guestLog(r).every((a) => a.copy !== "unknown")).toBe(true);
+    },
+  );
+
+  it.each([
+    ["the toolbar Save button", [clickAt(CALC_UI.toolbarSave)]],
+    ["File menu, then Save by click", [clickAt(CALC_UI.fileMenu), clickAt(CALC_UI.fileMenuSave)]],
+  ] as const)(
+    "%s: written; a click is not a chord, so the log has no chord class for it",
+    async (_n, save) => {
+      const ws = workspace(ONE_STEP);
+      const r = await liveShell(ws, [CLICK, TYPE, ...save, reply.done]);
+      expect(r.code).toBe(PLAN_RUN_EXIT.ALL_VERIFIED);
+      expect(r.host.calc.record.saves).toEqual(["written"]);
+      expect(column(r, "chord").every((c) => c === null)).toBe(true);
+      expect(column(r, "copy").at(-1)).toBe("changed");
+      expect(column(r, "documentModified").at(-1)).toBe(false);
+    },
+  );
+
+  it("click to select, then Save with no edit: Calc's flag is never set, the copy stays the seed, the gate refutes", async () => {
+    const ws = workspace(ONE_STEP);
+    const r = await liveShell(ws, [CLICK, SAVE, reply.done]);
+    expect(r.code).toBe(PLAN_RUN_EXIT.STEP_REFUTED);
+    expect(column(r, "documentModified")).toEqual([false, false]);
+    expect(column(r, "copy")).toEqual(["seed", "seed"]);
+  });
+
+  it("hypothesis 2 on r7: typing that never reaches the document reads as modified=false after type_text, the Save then leaves the seed", async () => {
+    const ws = workspace(ONE_STEP);
+    const r = await liveShell(ws, [CLICK, TYPE, SAVE, reply.done], { typingLost: true });
+    // The policy counted and the guest did one Save, of an unedited document: the gate refutes.
+    expect(r.code).toBe(PLAN_RUN_EXIT.STEP_REFUTED);
+    expect(column(r, "tool")).toEqual(["click", "type_text", "press_key"]);
+    expect(column(r, "documentModified")).toEqual([false, false, false]);
+    expect(column(r, "copy")).toEqual(["seed", "seed", "seed"]);
+  });
+
+  it("the Meta budget matches what the guest did: Meta+S twice under a budget of 1, one counted, one written, the second denied", async () => {
+    const ws = workspace(ONE_STEP, saveBudget(1));
+    const meta = reply.key("meta+s");
+    const r = await liveShell(ws, [CLICK, TYPE, meta, meta, reply.done]);
+    expect(policyCodes(r)).toEqual([[...allowed(3), "POLICY_DESTRUCTIVE_LIMIT"]]);
+    expect(r.host.calc.record.saves).toEqual(["written"]);
+    expect(r.code).toBe(PLAN_RUN_EXIT.AGENT_FAILED);
+    // The denied chord never reached the guest, so the log stops at the third action.
+    expect(column(r, "tool")).toEqual(["click", "type_text", "press_key"]);
+  });
+
+  it("the guest log is closed codes only: no typed text, no key, no coordinate, no path; on both routes", async () => {
+    const ws = workspace(ONE_STEP);
+    const r = await liveShell(ws, [CLICK, TYPE, reply.key("cmd+s"), reply.done]);
+    const ws2 = workspace(ONE_STEP);
+    const s = await subscriptionShell(ws2, [CLICK, TYPE, reply.key("cmd+s"), reply.done]);
+    for (const run of [r, s]) {
+      const guest = run.trace.agent.guest;
+      expect(guest).toHaveLength(1);
+      expect(Object.keys(guest[0]).sort()).toEqual(["actions", "runId", "schema", "stepId"]);
+      expect(guest[0]).toMatchObject({
+        schema: C1_GUEST_LOG_SCHEMA,
+        runId: RUN_ID,
+        stepId: "edit-qty",
+      });
+      for (const a of guest[0].actions)
+        expect(Object.keys(a).sort()).toEqual([
+          "actionSeq",
+          "chord",
+          "copy",
+          "deliveryMode",
+          "documentModified",
+          "escalated",
+          "metaSentAsCtrl",
+          "outcome",
+          "tool",
+        ]);
+      expect(guest[0].actions.map((a: { actionSeq: number }) => a.actionSeq)).toEqual([1, 2, 3]);
+      expect(guest[0].actions[2]).toMatchObject({
+        outcome: "delivered",
+        deliveryMode: "background",
+        escalated: false,
+      });
+      const text = JSON.stringify(guest);
+      for (const leak of ["4242", "cmd", "ctrl+", "480", "120", "C:\\\\", "qty.csv"])
+        expect(text).not.toContain(leak);
+    }
+  });
+
+  it("a failing modified-flag read is logged null and never halts or fails the run", async () => {
+    const ws = workspace(ONE_STEP);
+    const r = await liveShell(ws, [CLICK, TYPE, SAVE, reply.done], { unoModifiedFails: true });
+    expect(r.code).toBe(PLAN_RUN_EXIT.ALL_VERIFIED);
+    expect(column(r, "documentModified")).toEqual([null, null, null]);
+    expect(r.traceText).not.toContain("secret-path");
+  });
+});
+
+describe("c1GuestKey: what a policy-allowed key is sent to the Windows guest as", () => {
+  it.each([
+    ["meta+s", "ctrl+s"],
+    ["cmd+s", "ctrl+s"],
+    ["super+s", "ctrl+s"],
+    ["CMD+s", "ctrl+s"],
+    ["Meta+s", "ctrl+s"],
+    ["meta+c", "ctrl+c"],
+    ["cmd+z", "ctrl+z"],
+    ["meta+shift+z", "ctrl+shift+z"],
+    ["cmd+left", "ctrl+left"],
+    ["meta+backspace", "ctrl+backspace"],
+    ["meta+meta+s", "ctrl+s"],
+  ])("%s is sent as %s", (key, sent) => {
+    expect(c1GuestKey(key)).toEqual({ key: sent, metaAsCtrl: true });
+  });
+
+  it.each([
+    "ctrl+s",
+    "Ctrl+s",
+    "control+s",
+    "enter",
+    "tab",
+    "s",
+    "f2",
+    "shift+tab",
+    "ctrl+meta+s",
+    "meta",
+    "win+s",
+    "",
+  ])("%j is sent exactly as given", (key) => {
+    expect(c1GuestKey(key)).toEqual({ key, metaAsCtrl: false });
   });
 });

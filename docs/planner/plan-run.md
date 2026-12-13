@@ -637,7 +637,15 @@ one reservation makes no call at all.
 "spentMicros"}}`, in integer microdollars. On the C1 desktop it also holds `"policy"`: each
 step's policy decision log (`myco.policy.log/1`: the run and step it is bound to, the config's
 digest, the decision counts, and each decision's actuator, opaque policy id, decision and code),
-in the order the steps opened. It holds no key and nothing the agent sent. The replay and
+in the order the steps opened. On the C1 desktop it also holds `"guest"` (#1339): each step's
+guest log (`myco.planner.c1-guest-log/1`: the run and step, and per forwarded action its
+`actionSeq`, `tool`, `chord` (`save`, `other`, or null for a click or typing), `metaSentAsCtrl`,
+the delivery `outcome`, `deliveryMode` and `escalated`, `copy` (the working copy read back
+after it: `seed`, `changed` or `unknown`) and `documentModified` (Calc's UNO modified flag after
+it, null when that read fails, which never halts or fails the run)), in the same order. Typing
+that never reached the document shows as `documentModified: false` after a `type_text`; a Save
+that never landed shows as `copy: seed` after a `save` chord on a modified document. It holds
+no key and nothing the agent sent. The replay and
 scripted traces are unchanged: tests pin their bytes against hashes recorded with origin/main's
 command.
 
@@ -759,9 +767,10 @@ one. Nothing else is retried, and a halted run is never resumed: a re-run is a n
 **The run trace.** A subscription-route trace holds `"agent": {"adapter": "real", "kind",
 "model", "mode": "live", "route": "subscription-headless-claude-code", "likeForLikeWithC1ApiArm":
 false, "subscription": {"requestedModel", "servedModels", "apiKeySource": "none", "calls",
-"transientRetries", "promptTokens", "completionTokens", "halt"}}` (plus `"policy"` on the C1
-desktop), and no `spend`. `servedModels` is every model the CLI's `system/init` event reported
-on a call that passed the subscription auth check: a clean call, or the call that halted
+"transientRetries", "promptTokens", "completionTokens", "halt"}}` (plus `"policy"` and
+`"guest"` on the C1 desktop), and no `spend`. `servedModels` is every model the CLI's
+`system/init` event reported on a call that passed the subscription auth check: a clean call,
+or the call that halted
 `planner-model-mismatch` (so that halt names the model that ran); only a short id is recorded.
 stderr adds one line after the exit line: `myco plan run: model route
 subscription-headless-claude-code, model <served model>; not like-for-like with the C1 API arm`.
@@ -891,6 +900,14 @@ myco-agent file reader. Rulings on #1224 (outer loop 2026-12-11 04:20Z and 06:02
   character is unrecognised. Nothing on the guest reads the control under a point or with
   focus, so every click and key is `uncertain` (an `irreversible-action` rule holds it) and
   every typed text may be a credential (a `no-credential-input` rule holds it).
+- **The Windows key (#1339).** The policy reads a Meta, Cmd or Super modifier as the command
+  key: Meta+S is a Save, Meta+C a copy, exactly as Ctrl+S and Ctrl+C. The C1 guest is Windows,
+  where that modifier is the Windows key, so Meta+S sent as written would be Win+S (Windows
+  Search): Calc would save nothing while the policy had counted a Save. So the desktop sends a
+  chord the policy ALLOWED with its Meta written as Ctrl (`c1GuestKey`: `cmd+s` goes to Cua as
+  `ctrl+s`), and the guest does what the policy counted. Ctrl and Meta together is never
+  allowed, so the rewrite cannot turn a refused chord into an allowed one; every other action
+  is sent as it came. The C1 sweep (the API arm) is not policed and is unchanged.
 - **The policy scope (ruling 2).** `documentDir` is the guest run folder, judged through its
   host side, the run directory `<evidence-root>/<runId>/`, where every captured file lands at
   the same relative path. `originalDocument` is the step's sealed fixture there
