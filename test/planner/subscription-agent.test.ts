@@ -81,6 +81,7 @@ import {
   RUN_ID,
   seedEvidence,
 } from "./office-plan.ts";
+import { expectRunEndedEqualsTrace, type RunEventLine, type TraceEnd } from "./run-ended.ts";
 
 vi.mock("../../src/baseline/secret-file.ts", async (importOriginal) => {
   const real = await importOriginal<typeof import("../../src/baseline/secret-file.ts")>();
@@ -278,7 +279,12 @@ function seam(
 }
 
 let traces = 0;
-async function run(ws: Workspace, agentArgs: readonly string[], live: PlanRunLive | undefined) {
+async function run(
+  ws: Workspace,
+  agentArgs: readonly string[],
+  live: PlanRunLive | undefined,
+  opts: { readonly firstRun?: boolean } = {},
+) {
   const seen = { agent: [] as string[], gate: [] as string[], registered: [] as string[] };
   const hooks: PlanRunHooks = {
     onAgentStep: (id) => seen.agent.push(id),
@@ -301,7 +307,7 @@ async function run(ws: Workspace, agentArgs: readonly string[], live: PlanRunLiv
     "--approve-all",
     "--trace",
     traceFile,
-    "--first-run",
+    ...(opts.firstRun === false ? [] : ["--first-run"]),
   ];
   const code = await planRunMain(
     argv,
@@ -322,13 +328,19 @@ async function subRun(
     extra?: string[];
     dirs?: ReturnType<typeof workdirs>;
     seam?: Partial<SubscriptionSeam>;
+    firstRun?: boolean;
   } = {},
 ) {
   const desk = fakeDesktop();
-  const r = await run(ws, subArgs(ws, opts.extra), {
-    desktop: desk.desktop,
-    subscription: { ...seam(claude, opts.env, opts.sleeps, opts.dirs), ...opts.seam },
-  });
+  const r = await run(
+    ws,
+    subArgs(ws, opts.extra),
+    {
+      desktop: desk.desktop,
+      subscription: { ...seam(claude, opts.env, opts.sleeps, opts.dirs), ...opts.seam },
+    },
+    opts.firstRun === undefined ? {} : { firstRun: opts.firstRun },
+  );
   return { ...r, desk };
 }
 
@@ -2289,6 +2301,250 @@ describe("same decision contract and model as the API route", () => {
       const api = await createPlanner(request, { ANTHROPIC_API_KEY: DUMMY }).act(INSTRUCTION, SHOT);
       expect(subscriptionReplyDecision(text), text.slice(0, 40)).toEqual(api.decision);
     }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// #1311 A round 2 (B1): the subscription route with --events, and its exit 11
+// ---------------------------------------------------------------------------
+
+describe("#1311 A: the subscription route with --events; a halt stays HARNESS_HALT (11) and run-ended says so", () => {
+  type Event = Record<string, unknown> & { seq: number; kind: string };
+
+  /** The events file, each line whole JSON. */
+  function readEvents(path: string): Event[] {
+    if (!existsSync(path)) return [];
+    const text = readFileSync(path, "utf8");
+    expect(text.endsWith("\n")).toBe(true);
+    return text
+      .slice(0, -1)
+      .split("\n")
+      .map((line) => JSON.parse(line) as Event);
+  }
+  const kindsOf = (events: readonly Event[]) =>
+    events.map((e) => (e.stepId === undefined ? e.kind : `${e.kind}:${e.stepId}`));
+
+  /** A subscription-route run with `--events <out>/events.jsonl`. */
+  async function eventsRun(
+    claude: ReturnType<typeof fakeClaude>,
+    opts: { env?: Record<string, string | undefined>; firstRun?: boolean } = {},
+  ) {
+    const ws = workspace();
+    const eventsFile = join(tempDir("myco-plan-sub-events-"), "events.jsonl");
+    const r = await subRun(ws, claude, { ...opts, extra: ["--events", eventsFile] });
+    return { ...r, ws, eventsFile, events: readEvents(eventsFile) };
+  }
+
+  /**
+   * The events say what the trace says: seq from 0, every line this run's, each round's
+   * `step-decided` equal to the trace round without its claim, and `run-ended` (last, once)
+   * equal to the trace's exit, outcome, refusal and verified.
+   */
+  function expectEventsEqualTrace(events: readonly Event[], trace: Record<string, unknown>) {
+    expect(events.map((e) => e.seq)).toEqual(events.map((_, i) => i));
+    for (const e of events) expect(e.runId).toBe(RUN_ID);
+    const decided = events
+      .filter((e) => e.kind === "step-decided")
+      .map(({ seq: _s, runId: _r, kind: _k, ...rest }) => rest);
+    expect(decided).toEqual(
+      (trace.rounds as Array<Record<string, unknown>>).map(({ claim: _c, ...rest }) => rest),
+    );
+    expect(events.filter((e) => e.kind === "run-ended")).toHaveLength(1);
+    expect(events.at(-1)).toEqual({
+      seq: events.length - 1,
+      runId: RUN_ID,
+      kind: "run-ended",
+      exit: trace.exit,
+      outcome: trace.outcome,
+      refusal: trace.refusal,
+      verified: trace.verified,
+    });
+    // The shared check every --events test uses (it also asserts run-started and its schema).
+    expectRunEndedEqualsTrace(events as readonly RunEventLine[], trace as unknown as TraceEnd);
+  }
+
+  it("S1: the route runs ALL_VERIFIED with --events: every step is followed, and stdout and stderr equal the run without --events", async () => {
+    const r = await eventsRun(fakeClaude(ok([...EDIT, ...LOG])));
+    expect(r.code).toBe(PLAN_RUN_EXIT.ALL_VERIFIED);
+    expect(kindsOf(r.events)).toEqual([
+      "run-started",
+      "plan-approved",
+      "step-started:title-note",
+      "step-decided:title-note",
+      "step-started:log-done",
+      "step-decided:log-done",
+      "run-ended",
+    ]);
+    expect(r.events[1]).toMatchObject({ steps: ["title-note", "log-done"] });
+    expectEventsEqualTrace(r.events, r.trace);
+    noKeyRead();
+
+    const plain = await subRun(workspace(), fakeClaude(ok([...EDIT, ...LOG])));
+    expect(plain.code).toBe(PLAN_RUN_EXIT.ALL_VERIFIED);
+    expect(r.out).toBe(plain.out);
+    expect(r.err).toBe(plain.err);
+  });
+
+  const secondStepHalts: [string, { stdout: string; stderr?: string; code?: number }, string][] = [
+    [
+      "auth 401",
+      {
+        stdout: stream(
+          init(),
+          result("", {
+            is_error: true,
+            subtype: "error_during_execution",
+            api_error_status: 401,
+          }),
+        ),
+        code: 1,
+      },
+      "planner-auth",
+    ],
+    [
+      "billing 402",
+      {
+        stdout: stream(
+          init(),
+          result("", {
+            is_error: true,
+            subtype: "error_during_execution",
+            api_error_status: 402,
+          }),
+        ),
+        code: 1,
+      },
+      "planner-billing",
+    ],
+    [
+      "usage quota",
+      { stdout: stream(init(), result("5-hour limit reached ∙ resets 3pm")) },
+      "planner-usage-limit",
+    ],
+    [
+      "another model",
+      { stdout: stream(init({ model: "claude-opus-5-5" }), result(reply.done)) },
+      "planner-model-mismatch",
+    ],
+    ["unparseable output", { stdout: "not json at all" }, "planner-transport-error"],
+  ];
+
+  it.each(secondStepHalts)(
+    "S2: %s on the second step: exit 11, never AGENT_FAILED; the halted step is started, never decided; run-ended equals the trace",
+    async (_l, bad, code) => {
+      const r = await eventsRun(fakeClaude([...ok(EDIT), bad, ...ok(LOG)]));
+      expect(r.code).toBe(PLAN_RUN_EXIT.HARNESS_HALT);
+      expect(r.trace.exit).toEqual({ code: 11, name: "HARNESS_HALT" });
+      expect(r.trace.outcome).toBeNull();
+      expect(r.trace.refusal).toEqual({
+        stage: "model-route",
+        code,
+        stepId: "log-done",
+        detail: expect.any(String),
+      });
+      expect(r.trace.verified).toEqual(["title-note"]);
+      expect(r.trace.rounds).toHaveLength(1);
+      expect(kindsOf(r.events)).toEqual([
+        "run-started",
+        "plan-approved",
+        "step-started:title-note",
+        "step-decided:title-note",
+        "step-started:log-done",
+        "run-ended",
+      ]);
+      expectEventsEqualTrace(r.events, r.trace);
+      expect(r.events.at(-1)).toMatchObject({
+        exit: { code: 11, name: "HARNESS_HALT" },
+        outcome: null,
+        refusal: { stage: "model-route", code, stepId: "log-done" },
+      });
+      noKeyRead();
+
+      const plain = await subRun(workspace(), fakeClaude([...ok(EDIT), bad, ...ok(LOG)]));
+      expect(plain.code).toBe(PLAN_RUN_EXIT.HARNESS_HALT);
+      expect(r.out).toBe(plain.out);
+      expect(r.err).toBe(plain.err);
+    },
+  );
+
+  it("S3: a halt on the first call (rate limit past the retries): exit 11, and run-ended equals the trace", async () => {
+    const r = await eventsRun(
+      fakeClaude([{ stdout: "", stderr: "API Error: 429 Too Many Requests", code: 1 }]),
+    );
+    expect(r.code).toBe(PLAN_RUN_EXIT.HARNESS_HALT);
+    expect(r.trace.outcome).toBeNull();
+    expect(r.trace.refusal).toMatchObject({
+      stage: "model-route",
+      code: "planner-rate-limit",
+      stepId: "title-note",
+    });
+    expect(kindsOf(r.events)).toEqual([
+      "run-started",
+      "plan-approved",
+      "step-started:title-note",
+      "run-ended",
+    ]);
+    expectEventsEqualTrace(r.events, r.trace);
+    expect(r.events.at(-1)).toMatchObject({ exit: { code: 11, name: "HARNESS_HALT" } });
+  });
+
+  // S4 is refused at the arguments: `parseArgs` asks the route's preflight before any events
+  // writer exists. The later refusal when the route opens (cli.ts, stage 4) is not reachable
+  // through the CLI, since the same preflight has already passed by then.
+  it("S4: an API-path variable named in the environment refuses the route at the arguments, before any events writer exists: exit 3, no events file, no trace", async () => {
+    const claude = fakeClaude(ok([reply.done]));
+    const r = await eventsRun(claude, { env: { ...CLEAN_ENV, ANTHROPIC_API_KEY: DUMMY } });
+    expect(r.code).toBe(PLAN_RUN_EXIT.USAGE);
+    expect(r.err).toContain("--model-route subscription refused: api-key-path-configured");
+    expect(existsSync(r.eventsFile)).toBe(false);
+    expect(existsSync(r.traceFile)).toBe(false);
+    expect(r.seen.agent).toEqual([]);
+    expect(claude.calls).toEqual([]);
+    noKeyRead();
+  });
+
+  it("S5: the call watchdog (180 s, SIGTERM to the child) halts planner-timeout: exit 11, and run-ended equals the trace", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      const claude = fakeClaude([{ stdout: "", hang: true }]);
+      let settled = false;
+      const pending = eventsRun(claude).finally(() => {
+        settled = true;
+      });
+      // Real turns of the event loop between steps of the fake clock, until the run ends.
+      for (let i = 0; i < 1000 && !settled; i += 1) {
+        await new Promise((done) => setImmediate(done));
+        vi.advanceTimersByTime(10_000);
+      }
+      const r = await pending;
+      expect(claude.signals).toContain("SIGTERM");
+      expect(r.code).toBe(PLAN_RUN_EXIT.HARNESS_HALT);
+      expect(r.trace.refusal).toMatchObject({
+        stage: "model-route",
+        code: "planner-timeout",
+        stepId: "title-note",
+      });
+      expect(kindsOf(r.events)).toEqual([
+        "run-started",
+        "plan-approved",
+        "step-started:title-note",
+        "run-ended",
+      ]);
+      expectEventsEqualTrace(r.events, r.trace);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("S6: a refused seal (no --first-run on a fresh run directory) stops before the worker acts: run-started and run-ended only, equal to the trace", async () => {
+    const claude = fakeClaude(ok([...EDIT, ...LOG]));
+    const r = await eventsRun(claude, { firstRun: false });
+    expect(r.code).toBe(PLAN_RUN_EXIT.STEP_UNCERTAIN);
+    expect(r.trace.refusal).toMatchObject({ stage: "seal" });
+    expect(kindsOf(r.events)).toEqual(["run-started", "run-ended"]);
+    expectEventsEqualTrace(r.events, r.trace);
+    expect(r.seen.agent).toEqual([]);
+    expect(claude.calls).toEqual([]);
   });
 });
 

@@ -60,6 +60,7 @@ import { liveModelClient } from "../../src/planner/live-agent.ts";
 import { PLAN_SCHEMA, plannerFamilies } from "../../src/planner/plan.ts";
 import { type ComputerUseModel, RealAgentRefused } from "../../src/planner/real-agent.ts";
 import { tempDir } from "../helpers/tmp.ts";
+import { expectRunEndedEqualsTrace, readEventLines } from "./run-ended.ts";
 
 vi.mock("../../src/baseline/secret-file.ts", async (importOriginal) => {
   const real = await importOriginal<typeof import("../../src/baseline/secret-file.ts")>();
@@ -399,6 +400,7 @@ async function run(
   agentArgs: readonly string[],
   live: PlanRunLive | undefined,
   extraHooks: PlanRunHooks = {},
+  extraArgs: readonly string[] = [],
 ) {
   const seen = { agent: [] as string[], gate: [] as string[], registered: [] as string[] };
   const hooks: PlanRunHooks = {
@@ -426,6 +428,7 @@ async function run(
     "--trace",
     traceFile,
     "--first-run",
+    ...extraArgs,
   ];
   const code = await planRunMain(
     argv,
@@ -1155,6 +1158,73 @@ describe("a guest read that fails, is oversized or is not bytes fails closed", (
     expect(r.code).toBe(PLAN_RUN_EXIT.AGENT_FAILED);
     expect(guest.actions).toEqual([]);
     expect(onDisk(ws, QTY_FILE)).toEqual(QTY_PRISTINE);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// #1311 part A round 3: the C1 guest with --events. The two guest refusals return exit 3 after
+// the events writer is built and must leave no file; a guest fault mid-run ends the file as
+// the trace ends, whatever exit the run takes.
+// ---------------------------------------------------------------------------
+
+describe("#1311 A: the C1 guest with --events", () => {
+  const withEvents = async (ws: Workspace, model: Canned, guest: FakeGuest) => {
+    const eventsFile = join(ws.out, `events-${traces + 1}.jsonl`);
+    const r = await run(ws, liveArgs(ws), { guest: guest.connect, client: model.client }, {}, [
+      "--events",
+      eventsFile,
+    ]);
+    return { ...r, eventsFile };
+  };
+
+  it("G1: a plan with a step the guest cannot run (exit 3, after the writer exists): no events file, no trace, nothing opened", async () => {
+    const todo = {
+      id: "log-done",
+      instruction: "Add the item 'sheet updated' to the todo store.",
+      dependsOn: [QTY_STEP.id],
+      doneCheck: { family: "todo-items", stateFile: "store.json", spec: { items: ["x"] } },
+    };
+    const ws = workspace({ schema: PLAN_SCHEMA, steps: [QTY_STEP, todo] });
+    const guest = fakeGuest();
+    const model = canned([...EDIT]);
+    const r = await withEvents(ws, model, guest);
+    expectRefusedBeforeApproval(r, ws, guest, model, "runs Calc done-checks only");
+    expect(existsSync(r.eventsFile)).toBe(false);
+  });
+
+  it("G2: a name the Windows guest would rewrite (exit 3, after the writer exists): no events file, no trace, nothing opened", async () => {
+    const ws = workspace(planWithNames("NUL"));
+    const guest = fakeGuest();
+    const model = canned([...EDIT]);
+    const r = await withEvents(ws, model, guest);
+    expectRefusedBeforeApproval(
+      r,
+      ws,
+      guest,
+      model,
+      "its state file is not a name the Windows guest keeps as written",
+    );
+    expect(existsSync(r.eventsFile)).toBe(false);
+  });
+
+  it("G3: an unreachable guest: the halted step has step-started and no step-decided, and run-ended equals the trace", async () => {
+    const ws = workspace();
+    const guest = fakeGuest({ unreachable: true });
+    const r = await withEvents(ws, canned([...EDIT, ...EDIT]), guest);
+    // Today a guest fault ends AGENT_FAILED; PR #1327 makes it HARNESS_HALT. The events check
+    // below reads the ending from the trace, so it holds either way.
+    expect(r.code).toBe(PLAN_RUN_EXIT.AGENT_FAILED);
+    expect(r.code).toBe(r.trace.exit.code);
+    const events = readEventLines(r.eventsFile);
+    const first = r.seen.agent[0];
+    expect(events.map((e) => (e.stepId === undefined ? e.kind : `${e.kind}:${e.stepId}`))).toEqual([
+      "run-started",
+      "plan-approved",
+      `step-started:${first}`,
+      "run-ended",
+    ]);
+    expectRunEndedEqualsTrace(events, r.trace);
+    expect(guest.actions).toEqual([]);
   });
 });
 

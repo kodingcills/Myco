@@ -49,6 +49,7 @@ import {
   scriptedRunTrace,
   seedEvidence,
 } from "./office-plan.ts";
+import { expectRunEndedEqualsTrace, type RunEventLine, readEventLines } from "./run-ended.ts";
 
 // Every key read goes through these spies, so a test can say whether the key was read at all.
 vi.mock("../../src/baseline/secret-file.ts", async (importOriginal) => {
@@ -282,7 +283,12 @@ const liveArgs = (ws: Workspace, cap = "1"): string[] => [
 
 let traces = 0;
 
-async function run(ws: Workspace, agentArgs: readonly string[], live: PlanRunLive | undefined) {
+async function run(
+  ws: Workspace,
+  agentArgs: readonly string[],
+  live: PlanRunLive | undefined,
+  extra: readonly string[] = [],
+) {
   const seen = { agent: [] as string[], gate: [] as string[], registered: [] as string[] };
   const hooks: PlanRunHooks = {
     onAgentStep: (id) => seen.agent.push(id),
@@ -306,6 +312,7 @@ async function run(ws: Workspace, agentArgs: readonly string[], live: PlanRunLiv
     "--trace",
     traceFile,
     "--first-run",
+    ...extra,
   ];
   const code = await planRunMain(
     argv,
@@ -1157,5 +1164,118 @@ describe("liveModelClient, the client --live builds from the key", () => {
 
   it("refuses an empty key instead of falling back", () => {
     expect(() => liveModelClient("", vi.fn() as unknown as typeof fetch)).toThrow();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// #1311 part A round 3 (B3): the API route (`api-messages`) with --events, over the canned
+// transport. No live call: the shipped `liveModelClient`, with only its transport replaced.
+// ---------------------------------------------------------------------------
+
+describe("#1311 A: --live --model-route api-messages with --events", () => {
+  /** A live run of `ws` with `--events` in its out folder; returns the events read after. */
+  async function eventsLive(ws: Workspace, model: Canned, cap = "1", desk = fakeDesktop()) {
+    const eventsFile = join(ws.out, `events-${traces + 1}.jsonl`);
+    const r = await run(ws, liveArgs(ws, cap), { desktop: desk.desktop, client: model.client }, [
+      "--events",
+      eventsFile,
+    ]);
+    return { ...r, eventsFile, events: readEventLines(eventsFile), desk };
+  }
+
+  const kinds = (events: readonly RunEventLine[]) =>
+    events.map((e) => (e.stepId === undefined ? e.kind : `${e.kind}:${e.stepId}`));
+
+  /** step-decided equals the trace rounds without `claim`. */
+  const expectDecidedEqualTrace = (events: readonly RunEventLine[], trace: { rounds: unknown[] }) =>
+    expect(
+      events
+        .filter((e) => e.kind === "step-decided")
+        .map(({ seq: _s, runId: _r, kind: _k, ...rest }) => rest),
+    ).toEqual(
+      (trace.rounds as Array<Record<string, unknown>>).map(({ claim: _c, ...rest }) => rest),
+    );
+
+  it("Q1: ALL_VERIFIED: every step followed, run-ended equal to the trace, stdout and stderr equal the run without --events", async () => {
+    const r = await eventsLive(workspace(), canned([...EDIT, ...LOG]));
+    expect(r.code).toBe(PLAN_RUN_EXIT.ALL_VERIFIED);
+    expect(kinds(r.events)).toEqual([
+      "run-started",
+      "plan-approved",
+      "step-started:title-note",
+      "step-decided:title-note",
+      "step-started:log-done",
+      "step-decided:log-done",
+      "run-ended",
+    ]);
+    expect(r.events[1]).toMatchObject({ steps: ["title-note", "log-done"] });
+    expectDecidedEqualTrace(r.events, r.trace);
+    expectRunEndedEqualsTrace(r.events, r.trace);
+
+    const plain = await live(workspace(), canned([...EDIT, ...LOG]));
+    expect(plain.code).toBe(PLAN_RUN_EXIT.ALL_VERIFIED);
+    expect(r.out).toBe(plain.out);
+    expect(r.err).toBe(plain.err);
+  });
+
+  it("Q2: the spend cap refuses step 2's first call: AGENT_FAILED on log-done, run-ended equal to the trace", async () => {
+    const capMicros = 5 * CALL_MICROS + MAX_CALL_MICROS - 1;
+    const model = canned([...EDIT, ...LOG]);
+    const r = await eventsLive(workspace(), model, String(capMicros / 1_000_000));
+    expect(r.code).toBe(PLAN_RUN_EXIT.AGENT_FAILED);
+    expect(r.trace.outcome).toEqual({ kind: "AGENT_FAILED", stepId: "log-done" });
+    expect(model.messages).toBe(EDIT.length);
+    expect(kinds(r.events)).toEqual([
+      "run-started",
+      "plan-approved",
+      "step-started:title-note",
+      "step-decided:title-note",
+      "step-started:log-done",
+      "run-ended",
+    ]);
+    expectDecidedEqualTrace(r.events, r.trace);
+    expectRunEndedEqualsTrace(r.events, r.trace);
+  });
+
+  it("Q3: an unreachable provider on the first call: AGENT_FAILED on title-note, run-ended equal to the trace", async () => {
+    const r = await eventsLive(workspace(), canned([], "fail"));
+    expect(r.code).toBe(PLAN_RUN_EXIT.AGENT_FAILED);
+    expect(r.trace.outcome).toEqual({ kind: "AGENT_FAILED", stepId: "title-note" });
+    expect(kinds(r.events)).toEqual([
+      "run-started",
+      "plan-approved",
+      "step-started:title-note",
+      "run-ended",
+    ]);
+    expectRunEndedEqualsTrace(r.events, r.trace);
+    expect(r.desk.actions).toEqual([]);
+  });
+
+  it("Q4: a secrets file without the key (refused after approval, after the writer exists): exit 3, no trace, no events file, no call", async () => {
+    const ws = workspace("OTHER=1\n");
+    const model = canned([...EDIT, ...LOG]);
+    const r = await eventsLive(ws, model);
+    expect(r.code).toBe(PLAN_RUN_EXIT.USAGE);
+    expect(r.trace).toBeNull();
+    expect(existsSync(r.traceFile)).toBe(false);
+    expect(existsSync(r.eventsFile)).toBe(false);
+    expect(r.seen.registered).toEqual([]);
+    expect(model.factoryKeys).toEqual([]);
+    expect(model.urls).toEqual([]);
+    expect(r.desk.actions).toEqual([]);
+  });
+
+  it("Q5: a client factory that throws something other than a missing key (the rethrow at the route's open): the command throws, no trace, no events file", async () => {
+    const ws = workspace();
+    const eventsFile = join(ws.out, "events-q5.jsonl");
+    const desk = fakeDesktop();
+    const broken = () => {
+      throw new Error("the client factory broke");
+    };
+    await expect(
+      run(ws, liveArgs(ws), { desktop: desk.desktop, client: broken }, ["--events", eventsFile]),
+    ).rejects.toThrow("the client factory broke");
+    expect(existsSync(eventsFile)).toBe(false);
+    expect(desk.actions).toEqual([]);
   });
 });
