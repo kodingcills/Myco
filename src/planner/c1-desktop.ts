@@ -40,12 +40,12 @@
  *   evidence, never seals and never decides; the gate decides.
  * - **Harness faults are never agent outcomes** (CLAUDE.md section 6; #1224, run
  *   `c1-live-001-r2`). The rule: a failure of the machinery under the agent (setting up the
- *   step's desktop, opening the guest, observing it, delivering an action, reading a watched
- *   file back) throws a `PlanHarnessFault` with a closed code (`C1_HARNESS_FAULT_CODES`), and the
- *   run halts `HARNESS_HALT` (exit 11, no outcome). What the agent decided stays the agent's: a
- *   model reply with no decision, the turn budget, a policy refusal of the model's action, an
- *   outcome that ends the trial, a read-back over the cap, and a write the landing guard refuses
- *   end the step `AGENT_FAILED`. The guest connection is opened when the step's desktop is made
+ *   step's desktop, opening the guest, observing it, delivering an action, including a valid
+ *   action the delivery layer refused to route, reading a watched file back) throws a
+ *   `PlanHarnessFault` with a closed code (`C1_HARNESS_FAULT_CODES`), and the run halts
+ *   `HARNESS_HALT` (exit 11, no outcome). What the agent decided stays the agent's: a model
+ *   reply with no decision, the turn budget, a policy refusal of the model's action, a
+ *   read-back over the cap, and a write the landing guard refuses end the step `AGENT_FAILED`. The guest connection is opened when the step's desktop is made
  *   and awaited by its first screenshot, so a set-up fault surfaces there with the stage it
  *   failed at (`guest-setup-<stage>`, `C1_GUEST_SETUP_STAGES`), before any model call. No error
  *   text, path or token is kept: the code is all the trace records.
@@ -268,9 +268,11 @@ export type C1GuestSetupStage = (typeof C1_GUEST_SETUP_STAGES)[number];
  *    checked (`policy`), the guest paths (`target`);
  *  - `guest-setup-<stage>`: opening the guest connection (`C1_GUEST_SETUP_STAGES`), and its
  *    first screenshot (`guest-setup-screenshot`);
- *  - `guest-screenshot`, `guest-execute`, `guest-readback`: a later screenshot, a forwarded
- *    action the channel failed to deliver or answered with no known outcome, and a watched file
- *    the guest failed to read back or answered with no bytes.
+ *  - `guest-screenshot`, `guest-execute`, `guest-routing-refused`, `guest-readback`: a later
+ *    screenshot, a forwarded action the channel failed to deliver or answered with no known
+ *    outcome (it may still have reached the guest), a valid action the delivery layer refused
+ *    to route (`routing-refused`, a harness cause in both baseline arms: `loopEndCause`), and
+ *    a watched file the guest failed to read back or answered with no bytes.
  */
 export const C1_HARNESS_FAULT_CODES = [
   "desktop-setup-task",
@@ -282,6 +284,7 @@ export const C1_HARNESS_FAULT_CODES = [
   "guest-setup-screenshot",
   "guest-screenshot",
   "guest-execute",
+  "guest-routing-refused",
   "guest-readback",
 ] as const;
 export type C1HarnessFaultCode = (typeof C1_HARNESS_FAULT_CODES)[number];
@@ -381,6 +384,9 @@ function c1Desktop(
       const outcome: unknown = delivered?.outcome;
       if (typeof outcome !== "string" || !CUA_OUTCOMES.includes(outcome))
         throw c1HarnessFault("guest-execute");
+      // The delivery layer declined a valid action: a harness cause, as both baseline arms
+      // record it (`loopEndCause`, `loop-policy.ts`). Nothing is read back and nothing lands.
+      if (outcome === "routing-refused") throw c1HarnessFault("guest-routing-refused");
       // The step ends on this outcome before anything lands, so nothing is read back.
       if (outcomeEndsTrial(outcome)) return { outcome: outcome as CuaOutcome, writes: [] };
       const writes = [];

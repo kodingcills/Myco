@@ -181,6 +181,11 @@ interface FakeOptions {
   readonly badStaging?: boolean;
   /** Calc never answers over UNO, whatever it was launched with. */
   readonly unoNeverReady?: boolean;
+  /**
+   * The agent's `kill` of `soffice` fails from its `fromCall`-th call on (two calls per step):
+   * it throws, or it answers the agent's own `errors` (a kill it could not complete).
+   */
+  readonly killFails?: { readonly mode: "throws" | "errors"; readonly fromCall: number };
   /** The one guest set-up stage that fails (each with an error text that names a path). */
   readonly failAt?:
     | "agent-start"
@@ -207,6 +212,7 @@ function fakeGuestHost(vmDir: string, options: FakeOptions = {}) {
   let open: string | undefined;
   let typed = false;
   let textImportDialog = false;
+  let kills = 0;
   const tokens: string[] = [];
 
   const saved =
@@ -314,6 +320,11 @@ function fakeGuestHost(vmDir: string, options: FakeOptions = {}) {
     },
     async kill(params: unknown) {
       log.push(["kill", params]);
+      kills += 1;
+      if (options.killFails !== undefined && kills >= options.killFails.fromCall) {
+        if (options.killFails.mode === "throws") throw new Error(LEAKY);
+        return { killed: [], errors: [`taskkill exited 1: ${LEAKY}`] };
+      }
       return { killed: [], errors: [] };
     },
     async writeFile(path: string, data: Buffer) {
@@ -1003,7 +1014,8 @@ describe("a .csv working copy opens without the Text Import dialog; set-up fault
       const ws = workspace();
       const r = await liveShell(ws, [...EDIT, ...EDIT], { failAt });
       expectSetupHalt(r, code);
-      for (const text of [JSON.stringify(r.trace), r.stdout, r.stderr])
+      // N4 (round 1): the shell's log sink is covered too, not only the trace and the streams.
+      for (const text of [JSON.stringify(r.trace), r.stdout, r.stderr, r.host.logLines.join("\n")])
         expect(text).not.toContain("secret-path");
       expect(r.host.mcpActions).toEqual([]);
       expect(onDisk(ws, QTY_FILE)).toEqual(QTY_PRISTINE);
@@ -1024,6 +1036,42 @@ describe("a .csv working copy opens without the Text Import dialog; set-up fault
     expect(r.trace.verified).toEqual(["edit-qty"]);
     expect(r.model.state.messages).toBe(EDIT.length);
   });
+
+  // Round 2, B2/B5: `cleanupTrialGuest` reports a failed kill in `errors` and never throws on
+  // this path, so at 87aa964a the next Calc launched over the previous one. Both modes halt
+  // `guest-setup-cleanup` before the step's launch, on step 1 and on step 2.
+  it.each([
+    ["throws", 1, "edit-qty", 0, []],
+    ["errors", 1, "edit-qty", 0, []],
+    ["throws", 3, "edit-steps", EDIT.length, ["edit-qty"]],
+    ["errors", 3, "edit-steps", EDIT.length, ["edit-qty"]],
+  ] as const)(
+    "a Calc left open that cannot be ended (kill %s, from kill call %i): HARNESS_HALT (guest-setup-cleanup) on %s, before Calc is launched again",
+    async (mode, fromCall, stepId, messages, verified) => {
+      const ws = workspace();
+      const r = await liveShell(ws, [...EDIT, ...EDIT], { killFails: { mode, fromCall } });
+      expect(r.code).toBe(PLAN_RUN_EXIT.HARNESS_HALT);
+      expect(r.trace.exit).toEqual({ code: 11, name: "HARNESS_HALT" });
+      expect(r.trace.outcome).toBeNull();
+      // The literal stage, not the imported constant (round 2, B4).
+      expect(r.trace.refusal).toEqual({
+        stage: "harness",
+        code: "guest-setup-cleanup",
+        stepId,
+        detail: HARNESS_FAULT_TEXT,
+      });
+      expect(r.trace.verified).toEqual(verified);
+      expect(r.model.state.messages).toBe(messages);
+      // No launch after the failed kill: the failing step never launched Calc.
+      const killsAt = r.host.log.flatMap((e, i) => (e[0] === "kill" ? [i] : []));
+      const failedKill = killsAt[fromCall - 1] ?? -1;
+      expect(failedKill).toBeGreaterThanOrEqual(0);
+      expect(r.host.log.slice(failedKill).filter((e) => e[0] === "launch")).toEqual([]);
+      expect(r.host.log.filter((e) => e[0] === "launch")).toHaveLength(fromCall === 1 ? 0 : 1);
+      for (const text of [JSON.stringify(r.trace), r.stdout, r.stderr, r.host.logLines.join("\n")])
+        expect(text).not.toContain("secret-path");
+    },
+  );
 });
 
 // ---------------------------------------------------------------------------

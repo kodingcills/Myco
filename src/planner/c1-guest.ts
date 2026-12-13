@@ -11,7 +11,8 @@
  *   answers; the sweep only records it), myco-agent started in Session 1, the agent token read
  *   from the guest over `vssh`, the ssh tunnel, and the agent ping.
  * - Per step: the previous step's Cua channel closed and its Calc ended (`cleanupTrialGuest`
- *   with no folder to remove, so it only kills `soffice`), the step's working copy staged from
+ *   with no folder to remove, so it only kills `soffice`; a kill it reports in `errors` or a
+ *   throw halts `guest-setup-cleanup` before Calc is launched again), the step's working copy staged from
  *   the host run directory to `C:\myco\plan-runs\<runId>\<stateFile>` and read back to check
  *   it landed byte for byte, Calc launched on it with the UNO socket (a `.csv` working copy with
  *   the CSV import filter, so Calc opens it without its Text Import dialog), its window found,
@@ -281,9 +282,16 @@ export function c1ShellGuest(options: C1ShellGuestOptions): {
 
     const bytes = await at("working-copy", () => hostWorkingCopy(target.hostStateFile));
     shell.log(`${label} Step ${target.stepId}: ending any Calc left open...`);
-    await at("cleanup", () =>
-      cleanupTrialGuest({ client: client as AgentClient, runRoot: target.guestDir }),
-    );
+    // `cleanupTrialGuest` reports a kill that failed in `errors` rather than throwing; a Calc
+    // that may still hold the previous document must halt the run before the next launch.
+    await at("cleanup", async () => {
+      const ended = await cleanupTrialGuest({
+        client: client as AgentClient,
+        runRoot: target.guestDir,
+      });
+      if (ended.errors.length > 0)
+        throw new RealAgentRefused("the Calc left open could not be ended");
+    });
     shell.log(`${label} Step ${target.stepId}: staging the working copy...`);
     await at("stage", async () => {
       await client.writeFile(target.guestStateFile, bytes);

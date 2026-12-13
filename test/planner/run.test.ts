@@ -354,6 +354,25 @@ describe("runPlan fails closed on a misbehaving gate adapter", () => {
     expect(result.outcome).toEqual({ kind: "AGENT_FAILED", stepId: "root" });
   });
 
+  it("a subclass of PlanHarnessFault halts too (N7, round 1)", async () => {
+    class GuestFault extends PlanHarnessFault {}
+    const gate: StepGate = { check: async (id) => fakeResult(id, "verified", true) };
+    const result = await runPlan(plan, {
+      agent: {
+        performStep: () => {
+          throw new GuestFault("guest-setup-uno");
+        },
+      },
+      gate,
+      maxRounds: 10,
+    });
+    expect(result.outcome).toEqual({
+      kind: "HARNESS_HALT",
+      stepId: "root",
+      code: "guest-setup-uno",
+    });
+  });
+
   it("a PlanHarnessFault keeps only a short fixed code: free text becomes harness-fault-unknown", () => {
     expect(new PlanHarnessFault("guest-setup-uno").code).toBe("guest-setup-uno");
     expect(new PlanHarnessFault("guest-setup-uno").message).toBe("guest-setup-uno");

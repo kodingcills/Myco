@@ -899,10 +899,16 @@ function plantAtStagingNames(dir: string, plant: (path: string) => void): string
 
 const DESKTOP = "osworld/home/user/Desktop";
 
+// #1327 round 2, B3: a planted staging name makes the exclusive create fail, a host
+// filesystem error, so it is a harness fault (`host-landing-io`, exit 11, no outcome), not an
+// agent outcome. These three tests asserted AGENT_FAILED (exit 8) at 87aa964a; each now
+// asserts HARNESS_HALT `host-landing-io`. Every "never a write through it" assertion is kept.
+const landingHalt = (stepId: string) => ({ stage: "harness", code: "host-landing-io", stepId });
+
 describe.each(["real", "scripted"] as const)(
-  "the %s agent stages each write in a fresh entry: a planted staging name is a refusal, never a write through it (round 2 blocker 1, agents.ts `wx`)",
+  "the %s agent stages each write in a fresh entry: a planted staging name halts the run (host-landing-io), never a write through it (round 2 blocker 1, agents.ts `wx`)",
   (agent) => {
-    it("links at the staging names beside the deck, pointing at the sealed seed: title-note's save is refused, the seed and the deck keep their bytes", async () => {
+    it("links at the staging names beside the deck, pointing at the sealed seed: title-note's save halts, the seed and the deck keep their bytes", async () => {
       let planted: string[] = [];
       const { ws, code, trace, seen } = await runWith(
         agent,
@@ -913,8 +919,9 @@ describe.each(["real", "scripted"] as const)(
           );
         },
       );
-      expect(code).toBe(PLAN_RUN_EXIT.AGENT_FAILED);
-      expect(trace.outcome).toEqual({ kind: "AGENT_FAILED", stepId: "title-note" });
+      expect(code).toBe(PLAN_RUN_EXIT.HARNESS_HALT);
+      expect(trace.outcome).toBeNull();
+      expect(trace.refusal).toMatchObject(landingHalt("title-note"));
       expect(seen.gate).toEqual([]);
       expect(onDisk(ws, SEED_FILE)).toEqual(SEED);
       expect(onDisk(ws, FILE)).toEqual(SEED);
@@ -923,7 +930,7 @@ describe.each(["real", "scripted"] as const)(
       for (const path of planted) expect(readlinkSync(path)).toBe(join(runDir, SEED_FILE));
     });
 
-    it("links at the staging names in the run root, pointing at the deck: log-done's save is refused, step 1's verified deck keeps its bytes", async () => {
+    it("links at the staging names in the run root, pointing at the deck: log-done's save halts, step 1's verified deck keeps its bytes", async () => {
       const { ws, code, trace, seen } = await runWith(
         agent,
         { "title-note": [DECK_SAVE], "log-done": [STORE_SAVE] },
@@ -931,8 +938,9 @@ describe.each(["real", "scripted"] as const)(
           plantAtStagingNames(runDir, (path) => symlinkSync(join(runDir, FILE), path));
         },
       );
-      expect(code).toBe(PLAN_RUN_EXIT.AGENT_FAILED);
-      expect(trace.outcome).toEqual({ kind: "AGENT_FAILED", stepId: "log-done" });
+      expect(code).toBe(PLAN_RUN_EXIT.HARNESS_HALT);
+      expect(trace.outcome).toBeNull();
+      expect(trace.refusal).toMatchObject(landingHalt("log-done"));
       expect(trace.verified).toEqual(["title-note"]);
       expect(seen.gate).toEqual(["title-note"]);
       expect(onDisk(ws, FILE)).toEqual(DONE);
@@ -940,16 +948,18 @@ describe.each(["real", "scripted"] as const)(
       expect(storeOnDisk(ws)).toEqual({ items: [] });
     });
 
-    it("regular files at the staging names beside the deck: title-note's save is refused, the deck and the planted files keep their bytes", async () => {
+    it("regular files at the staging names beside the deck: title-note's save halts, the deck and the planted files keep their bytes", async () => {
       let planted: string[] = [];
-      const { ws, code, seen } = await runWith(
+      const { ws, code, trace, seen } = await runWith(
         agent,
         { "title-note": [DECK_SAVE], "log-done": [STORE_SAVE] },
         (runDir) => {
           planted = plantAtStagingNames(join(runDir, DESKTOP), (path) => put(path, "", "planted"));
         },
       );
-      expect(code).toBe(PLAN_RUN_EXIT.AGENT_FAILED);
+      expect(code).toBe(PLAN_RUN_EXIT.HARNESS_HALT);
+      expect(trace.outcome).toBeNull();
+      expect(trace.refusal).toMatchObject(landingHalt("title-note"));
       expect(seen.gate).toEqual([]);
       expect(onDisk(ws, FILE)).toEqual(SEED);
       for (const path of planted) expect(readFileSync(path, "utf8")).toBe("planted");

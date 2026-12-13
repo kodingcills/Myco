@@ -23,7 +23,14 @@ import { lstatSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync }
 import { dirname, join } from "node:path";
 import { isSafeId } from "../gate/api.ts";
 import { duplicateKeyIn } from "./plan.ts";
-import type { AgentReport, AgentStep, StepAgent } from "./run.ts";
+import { type AgentReport, type AgentStep, PlanHarnessFault, type StepAgent } from "./run.ts";
+
+/**
+ * The harness fault of a host filesystem error while landing writes (`mkdirSync`,
+ * `writeFileSync`, `renameSync`: a full disk, EACCES, EIO, a landing temporary already
+ * present). A refusal by the guard or the disk check (`runPathProblem`) stays the worker's.
+ */
+export const HOST_LANDING_IO = "host-landing-io";
 
 export const AGENT_SCRIPT_SCHEMA = "myco.planner.agent-script/1";
 
@@ -187,7 +194,8 @@ let staged = 0;
  * with nothing written. Each file is then written to a fresh temporary entry beside its target
  * and renamed over it, so a target hard-linked to another file (a seed, say) is replaced, never
  * written through. A write that fails removes the temporaries already made, so an I/O failure
- * before the renames lands nothing either.
+ * before the renames lands nothing either. Any such I/O failure (or a failed rename) throws
+ * `PlanHarnessFault` (`HOST_LANDING_IO`), never `refuse`: the run halts `HARNESS_HALT`.
  */
 export function landWrites(
   runDir: string,
@@ -205,6 +213,8 @@ export function landWrites(
   for (const a of folded)
     if (folded.some((b) => b.startsWith(`${a}/`)))
       throw refuse("one write's target is inside another write's target");
+  // From here on every failure is the host filesystem's, not the worker's: a harness fault
+  // (CLAUDE.md section 6), its error text dropped.
   const temps: [temp: string, target: string][] = [];
   try {
     for (const write of writes) {
@@ -215,11 +225,15 @@ export function landWrites(
       writeFileSync(temp, write.bytes, { flag: "wx" });
       temps.push([temp, target]);
     }
-  } catch (error) {
+  } catch {
     for (const [temp] of temps) rmSync(temp, { force: true });
-    throw error;
+    throw new PlanHarnessFault(HOST_LANDING_IO);
   }
-  for (const [temp, target] of temps) renameSync(temp, target);
+  try {
+    for (const [temp, target] of temps) renameSync(temp, target);
+  } catch {
+    throw new PlanHarnessFault(HOST_LANDING_IO);
+  }
 }
 
 /** A `StepAgent` that performs a parsed script against `<evidenceRoot>/<runId>/`. */

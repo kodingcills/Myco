@@ -673,11 +673,28 @@ describe("a live run on the injected C1 guest, policed, through the real gate", 
     expect(guest.actions).toEqual([]);
   });
 
-  it("a desktop outcome that ends a trial (routing refused) ends the step with nothing read or landed", async () => {
+  // Round 2, B1 (coordinator ruling): a routing refusal is a harness cause, as both baseline
+  // arms record it (`loopEndCause`, `loop-policy.ts`; `gated-rows.test.ts`). This test asserted
+  // AGENT_FAILED (exit 8) at 87aa964a; it now asserts HARNESS_HALT `guest-routing-refused`.
+  // "Nothing read or landed" is kept.
+  it("a desktop outcome that ends a trial (routing refused) halts HARNESS_HALT (guest-routing-refused) with nothing read or landed", async () => {
     const ws = workspace();
     const guest = fakeGuest({ outcome: (a) => (isSave(a) ? "routing-refused" : "delivered") });
-    const r = await live(ws, canned([...EDIT, ...EDIT]), guest);
-    expect(r.code).toBe(PLAN_RUN_EXIT.AGENT_FAILED);
+    const model = canned([...EDIT, ...EDIT]);
+    const r = await live(ws, model, guest);
+    expect(r.code).toBe(PLAN_RUN_EXIT.HARNESS_HALT);
+    expect(r.trace.exit).toEqual({ code: 11, name: "HARNESS_HALT" });
+    expect(r.trace.outcome).toBeNull();
+    // The literal stage and detail, not the imported constants (round 2, B4; N7).
+    expect(r.trace.refusal).toEqual({
+      stage: "harness",
+      code: "guest-routing-refused",
+      stepId: "edit-qty",
+      detail:
+        "the harness under the agent failed (see the code); not an agent outcome (CLAUDE.md section 6)",
+    });
+    expect(model.messages).toBe(3);
+    expect(r.seen.gate).toEqual([]);
     expect(guest.reads).toHaveLength(2);
     expect(onDisk(ws, QTY_FILE)).toEqual(QTY_PRISTINE);
   });

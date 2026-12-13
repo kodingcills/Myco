@@ -16,7 +16,9 @@
  * `seal.ts`) and a disk check that refuses any symbolic link under the run directory
  * (`runPathProblem`). Every write of one action is checked before any of them is made, and
  * one refusal makes the step throw, so the run ends
- * AGENT_FAILED, the step never reaches the gate and no dependent runs. The adapter never seals
+ * AGENT_FAILED, the step never reaches the gate and no dependent runs. A host filesystem error
+ * while landing (not a refusal) is the harness's: it throws `PlanHarnessFault`
+ * (`host-landing-io`) and the run halts `HARNESS_HALT`. The adapter never seals
  * and never decides anything: its claim is passed to the gate as the request's claim, which
  * the oracle never reads.
  *
@@ -57,6 +59,8 @@ import { isSafeId } from "../gate/api.ts";
 import { isSafeRelative, landWrites } from "./agents.ts";
 import { duplicateKeyIn } from "./plan.ts";
 import type { AgentReport, AgentStep, StepAgent } from "./run.ts";
+
+export { HOST_LANDING_IO } from "./agents.ts";
 
 export const AGENT_TRACE_SCHEMA = "myco.planner.agent-trace/1";
 
@@ -170,6 +174,8 @@ export function realAgent(
   if (!isSafeId(runId)) throw new RealAgentRefused("the run id is not a safe id");
   const calls: string[] = [];
   const runDir = join(evidenceRoot, runId);
+  // A guard refusal throws `RealAgentRefused` (the agent's); a host filesystem error throws
+  // `PlanHarnessFault` `host-landing-io` (the harness's), inside `landWrites`.
   const land = (stepId: string, writes: readonly DesktopWrite[]) =>
     landWrites(runDir, stepId, writes, options.guard, (detail) => new RealAgentRefused(detail));
   return {

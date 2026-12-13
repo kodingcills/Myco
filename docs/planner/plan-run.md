@@ -399,7 +399,9 @@ machinery from `src/baseline/`:
   `{"claim":"failure"}`, else one pixel action (`click`, `type_text`, `press_key`) that
   `pixelAction` accepts;
 - the turn budget is the C1 `STEP_BUDGET` (30 acting turns);
-- a `routing-refused` outcome ends the step (`outcomeEndsTrial`).
+- a `routing-refused` outcome ends the step (`outcomeEndsTrial`). On replay that ends the run
+  `AGENT_FAILED` (below). On the live C1 desktop the desktop itself halts the run first, as a
+  harness fault (`guest-routing-refused`; see "Harness faults on the C1 guest").
 
 The only kind is `computer-use`. All three flags are required with `--agent real`. Each of them
 given with any other `--agent` is a usage error (exit 3). The kind and model must be the ones
@@ -473,9 +475,13 @@ pinned the same way (`test/planner/fixtures/replay-run-trace.json`).
   the run directory. Paths are compared without letter case. Every write of one action is
   checked before any is made. One refusal ends the run `AGENT_FAILED`: nothing of that action
   lands, the step is not verified, and no dependent runs. A `routing-refused` action ends the
-  step before its writes are landed, so none of them land either. An I/O failure while the
-  files are staged removes what was staged; a failure in the final renames can leave the
-  earlier renames of that action in place.
+  step before its writes are landed, so none of them land either. A host filesystem error
+  while the files are staged or renamed (`mkdirSync`, `writeFileSync`, `renameSync`: a full
+  disk, EACCES, EIO, a staging name already present) is not a refusal: it is a harness fault,
+  and the run halts `HARNESS_HALT` (exit 11, no outcome) with `host-landing-io`, for the real
+  and the scripted adapter alike (#1327 round 2). An I/O failure while the files are staged
+  removes what was staged; a failure in the final renames can leave the earlier renames of that
+  action in place.
 - **Sealing.** The adapter never seals. The command seals the reference files before the
   agent's first turn, and only `--first-run` writes the first seal, as for the scripted
   adapter. After each step's gate check, only that step's own reference files are compared:
@@ -1019,15 +1025,20 @@ its Text Import dialog, UNO never answered, and the set-up error was dropped. A 
 never an agent outcome (CLAUDE.md section 6), so on the live C1 path (either model route):
 
 **The rule.** A failure of the machinery under the agent (making the step's desktop, opening
-the guest, observing it, delivering an action, reading a watched file back) throws a
+the guest, observing it, delivering an action, the delivery layer refusing to route a valid
+action, reading a watched file back, landing the read-back on the host) throws a
 `PlanHarnessFault` with a closed code. `runPlan` ends the run `HARNESS_HALT` on it; `myco plan
 run` exits 11 with `"outcome": null` and the refusal `{"stage": "harness", "code": <code>,
 "stepId", "detail": <fixed text>}`, and keeps the rounds before it. No error message is kept:
 it could carry a path or a secret, and the code says where it failed. What the agent decided
 stays the agent's (`AGENT_FAILED`, exit 8): a reply with no decision, the turn budget, a policy
-refusal of the model's action, an outcome that ends the trial (`routing-refused`), a read-back
-over the 8 MiB cap, and a write the landing guard refuses. Any other throw out of the agent is
-`AGENT_FAILED`, as before.
+refusal of the model's action, a read-back over the 8 MiB cap, and a write the landing guard
+refuses. Any other throw out of the agent is `AGENT_FAILED`, as before.
+
+A routing refusal (`routing-refused`: the model chose a valid action and the delivery layer
+declined to route it) is a harness cause, as both baseline arms record it
+(`loopEndCause`, `src/baseline/hcu-shell/loop-policy.ts`; `test/benchmark/gated-rows.test.ts`;
+coordinator ruling on #1327 round 1). It was listed as the agent's at 87aa964a.
 
 | Where | Code | Classification |
 |---|---|---|
@@ -1039,7 +1050,7 @@ over the 8 MiB cap, and a write the landing guard refuses. Any other throw out o
 | A step names another VM folder | `guest-setup-vm` | harness |
 | Once per run: the Cua driver, myco-agent start, token read, tunnel, ping | `guest-setup-driver`, `-agent-start`, `-token`, `-tunnel`, `-ping` | harness |
 | The host working copy is not a regular file, is over 8 MiB or changes while read | `guest-setup-working-copy` | harness |
-| The previous channel cannot be closed, or Calc left open cannot be ended | `guest-setup-cleanup` | harness |
+| The previous channel cannot be closed, or Calc left open cannot be ended (the kill throws, or reports `errors`), before Calc is launched again | `guest-setup-cleanup` | harness |
 | The working copy does not land on the guest byte for byte | `guest-setup-stage` | harness |
 | Calc does not launch | `guest-setup-launch` | harness |
 | The Calc window is not found | `guest-setup-window` | harness |
@@ -1049,12 +1060,29 @@ over the 8 MiB cap, and a write the landing guard refuses. Any other throw out o
 | A connector other than `c1ShellGuest` fails without naming a stage | `guest-setup-unclassified` | harness |
 | The step's first screenshot fails | `guest-setup-screenshot` | harness |
 | A later screenshot fails | `guest-screenshot` | harness |
-| The channel fails to deliver an action, or answers no known outcome | `guest-execute` | harness |
+| The channel throws on an action, or answers no known outcome | `guest-execute` | harness |
+| The delivery layer refuses to route a valid action (`routing-refused`) | `guest-routing-refused` | harness |
 | A watched file's read-back fails or answers no bytes | `guest-readback` | harness |
+| The host filesystem fails while the read-back lands (not a guard refusal) | `host-landing-io` | harness |
 | A watched file's read-back is over the cap | (none) | agent: `AGENT_FAILED` |
-| The policy refuses the model's action | (none) | agent: `AGENT_FAILED` |
-| The action's outcome ends the trial (`routing-refused`) | (none) | agent: `AGENT_FAILED` |
+| The policy refuses the model's action (a deny) | (none) | agent: `AGENT_FAILED` |
+| The landing guard or disk check refuses a write | (none) | agent: `AGENT_FAILED` |
 | A reply with no decision; the turn budget spent | (none) | agent: `AGENT_FAILED` |
+
+Reading a halt:
+
+- `guest-execute` and `guest-routing-refused`: the action may still have reached the guest (a
+  throw after delivery, or an unknown outcome). Do not trust or resume the guest working copy
+  after either halt; start the next run from a fresh stage.
+- `guest-readback`: the model can delete, rename or lock the watched file through Calc's own
+  dialogs, and a missing file cannot be told from a failed read here. Halting is the safe side;
+  read a `guest-readback` halt together with the step's screenshots.
+- A policy engine error or timeout (`POLICY_ENGINE_ERROR`, `POLICY_ENGINE_TIMEOUT`) is thrown
+  as a policy refusal and still ends `AGENT_FAILED`; it is a harness cause, and splitting it is
+  a follow-up outside this path (`src/policy`).
+- On replay, a recorded `routing-refused` outcome still ends `AGENT_FAILED`: the replay run
+  traces are pinned byte for byte, and the live C1 desktop is the only live desktop the shell
+  builds. Aligning replay is a follow-up.
 
 The guest connection is opened when the step's desktop is made and awaited by its first
 screenshot, so a set-up fault surfaces there, before any model call. A set-up fault in the
@@ -1072,7 +1100,9 @@ R1 answers that dialog inside its adapter's save operation (`src/win/calc-adapte
 this path does not have and must not add: answering it for the model would change what the
 model is tested on. If the model does not get past it, the file reads back unchanged and the
 gate decides. Whether the Cua window screenshot shows that dialog is unverified until a live run
-records it.
+records it. The C1 planner has looped on Ctrl+S then Escape at this dialog for `.xlsx`
+(`SAVE-DIALOG-LOOP.md`): check the first `.csv` run for that loop before reading its result as
+agent capability.
 
 ### Checking the guest first
 
@@ -1105,7 +1135,8 @@ token. Exits: 0 `READY`; 3 `USAGE`; 9 for an unexpected failure; 11 `GUEST_NOT_R
 number `run` exits with when this guest's set-up fails (the run halts `HARNESS_HALT` with
 `guest-setup-<stage>`). A guest that is not ready is a harness fault, never an agent outcome,
 and no agent runs in a preflight; it exited 8 (`AGENT_FAILED`'s number) before #1224's
-`c1-live-001-r2` fix.
+`c1-live-001-r2` fix. An operator wrapper outside the repo that tests the preflight's exit code
+(around `vm-session.sh`, say) must change from 8 to 11 too.
 
 A preflight leaves myco-agent running on the guest, so the run that follows starts it a second
 time. That is the untried case listed under "Not done here" above; a second preflight exercises
