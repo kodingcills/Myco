@@ -422,9 +422,6 @@ such a value in single quotes. Rule list and rationale:
 - **Least privilege.** Each workflow sets `permissions: contents: read` at the top
   level and no job widens it. Caching and artifact upload use the runner's Actions
   runtime token, not `GITHUB_TOKEN` scopes.
-- **No persisted credentials.** `actions/checkout` runs with
-  `persist-credentials: false`, so later steps (dependency installs, tests) cannot
-  read the token from `.git/config`.
 - **Pinned actions.** Every third-party action is pinned to a full commit SHA with
   its version in a comment. To update one, resolve the new tag's commit
   (`git ls-remote https://github.com/OWNER/REPO 'refs/tags/vX.Y.Z^{}' 'refs/tags/vX.Y.Z'`;
