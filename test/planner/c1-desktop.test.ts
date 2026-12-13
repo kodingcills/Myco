@@ -89,6 +89,23 @@ vi.mock("node:child_process", async (importOriginal) => {
   };
 });
 
+// #1333, N2: `renameSync` of a landing temporary (`.myco-landing-*`) fails with EIO while
+// `landingRenameFails` is set, so a C1 run halts `host-landing-io`. Otherwise `node:fs` is the
+// real one, unchanged.
+const fsFault = vi.hoisted(() => ({ landingRenameFails: false }));
+vi.mock("node:fs", async (importOriginal) => {
+  const real = await importOriginal<typeof import("node:fs")>();
+  const renameSync = ((from: unknown, ...rest: unknown[]) => {
+    const name = String(from).split(/[\\/]/).pop() ?? "";
+    if (fsFault.landingRenameFails && name.startsWith(".myco-landing-"))
+      throw Object.assign(new Error("EIO: injected at /home/operator/secret-path"), {
+        code: "EIO",
+      });
+    return (real.renameSync as (...a: unknown[]) => unknown)(from, ...rest);
+  }) as typeof real.renameSync;
+  return { ...real, renameSync, default: { ...real, renameSync } };
+});
+
 const SPAWNERS: readonly ((...args: never[]) => unknown)[] = [
   childProcess.spawn,
   childProcess.spawnSync,
@@ -1734,6 +1751,17 @@ describe("#1311 A: the C1 guest with --events", () => {
       (): FakeGuest => fakeGuest({ outcome: (a) => (isSave(a) ? "routing-refused" : "delivered") }),
       3,
     ],
+    // #1333, N2: the injected desktop's set-up cleanup fault, before any model call.
+    [
+      "guest-setup-cleanup",
+      (): FakeGuest => ({
+        ...fakeGuest(),
+        connect: () => {
+          throw c1GuestSetupFault("cleanup");
+        },
+      }),
+      0,
+    ],
   ] as const)(
     "G4: a %s halt with --events: run-ended deep-equals the trace (exit 11, outcome null, stage harness)",
     async (code, makeGuest, messages) => {
@@ -1765,6 +1793,48 @@ describe("#1311 A: the C1 guest with --events", () => {
       expect(JSON.stringify(events)).not.toContain("Error");
     },
   );
+
+  // #1333, N2: a host filesystem fault while landing the Save's read-back (the landing's rename
+  // fails EIO) halts `host-landing-io`, and run-ended carries exactly that ending.
+  it("G5: a host-landing-io halt (a failed landing rename) with --events: run-ended deep-equals the trace (exit 11, outcome null, stage harness)", async () => {
+    const ws = workspace();
+    const guest = fakeGuest();
+    const model = canned([...EDIT, ...EDIT]);
+    fsFault.landingRenameFails = true;
+    let r: Awaited<ReturnType<typeof withEvents>>;
+    try {
+      r = await withEvents(ws, model, guest);
+    } finally {
+      fsFault.landingRenameFails = false;
+    }
+    expect(r.code).toBe(PLAN_RUN_EXIT.HARNESS_HALT);
+    expect(r.trace.exit).toEqual({ code: 11, name: "HARNESS_HALT" });
+    expect(r.trace.outcome).toBeNull();
+    expect(r.trace.refusal).toEqual({
+      stage: "harness",
+      code: "host-landing-io",
+      stepId: "edit-qty",
+      detail:
+        "the harness under the agent failed (see the code); not an agent outcome (CLAUDE.md section 6)",
+    });
+    // Every delivered action is read back and landed: the first one (the click) was delivered
+    // and read back, and the halt came at its landing, before a second model call.
+    expect(guest.actions.map((a) => a.action.tool)).toEqual(["click"]);
+    expect(guest.reads).not.toEqual([]);
+    expect(model.messages).toBe(1);
+    const events = readEventLines(r.eventsFile);
+    expectRunEndedEqualsTrace(events, r.trace);
+    expect(events.map((e) => (e.stepId === undefined ? e.kind : `${e.kind}:${e.stepId}`))).toEqual([
+      "run-started",
+      "plan-approved",
+      "step-started:edit-qty",
+      "run-ended",
+    ]);
+    // No error text, no errno and no host path in the events file.
+    const text = JSON.stringify(events);
+    for (const leak of ["Error", "EIO", "secret-path", ws.evidenceRoot, ".myco-landing-"])
+      expect(text).not.toContain(leak);
+  });
 });
 
 // ---------------------------------------------------------------------------
