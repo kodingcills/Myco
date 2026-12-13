@@ -24,6 +24,8 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 const inject = vi.hoisted(() => ({
   call: undefined as undefined | "mkdirSync" | "writeFileSync" | "renameSync",
   errno: "EIO",
+  /** Landing calls of `call` that pass before the injected one fails. */
+  pass: 0,
 }));
 
 vi.mock("node:fs", async (importOriginal) => {
@@ -31,6 +33,10 @@ vi.mock("node:fs", async (importOriginal) => {
   const fail = (call: string, path: unknown) => {
     if (inject.call !== call) return;
     if (call !== "mkdirSync" && !basename(String(path)).startsWith(".myco-landing-")) return;
+    if (inject.pass > 0) {
+      inject.pass -= 1;
+      return;
+    }
     throw Object.assign(new Error(`${inject.errno}: injected at /home/operator/secret-path`), {
       code: inject.errno,
     });
@@ -66,6 +72,7 @@ const SAVED = Buffer.from(JSON.stringify({ items: ["saved"] }));
 const roots: string[] = [];
 afterEach(() => {
   inject.call = undefined;
+  inject.pass = 0;
   for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
 });
 
@@ -77,8 +84,8 @@ function evidenceRoot(): string {
   return root;
 }
 
-/** One click whose delivery saves `to`, then a `done` claim. */
-function backend(to: string = STATE): Backend {
+/** One click whose delivery saves `to` (and each of `more`), then a `done` claim. */
+function backend(to: string = STATE, more: readonly string[] = []): Backend {
   return {
     kind: "computer-use",
     model: "fake-model",
@@ -98,7 +105,10 @@ function backend(to: string = STATE): Backend {
             return { mimeType: "image/png", data: "iVBORw0KGgo=" };
           },
           async execute() {
-            return { outcome: "delivered" as const, writes: [{ to, bytes: SAVED }] };
+            return {
+              outcome: "delivered" as const,
+              writes: [to, ...more].map((path) => ({ to: path, bytes: SAVED })),
+            };
           },
         },
       };
@@ -185,6 +195,21 @@ describe("a host filesystem error while landing a read-back halts HARNESS_HALT (
     expect(readFileSync(join(root, RUN_ID, STATE), "utf8")).toBe(JSON.stringify({ items: [] }));
     // A failed write removes its temporaries (`landWrites`); a failed rename leaves its own.
     if (call !== "renameSync") expect(landingLeft(root)).toEqual([]);
+  });
+
+  it("the second write of an action fails (ENOSPC): the first write's temporary is removed, nothing lands", async () => {
+    const root = evidenceRoot();
+    inject.call = "writeFileSync";
+    inject.errno = "ENOSPC";
+    inject.pass = 1;
+    const agent = realAgent(backend(STATE, ["other.json"]), root, RUN_ID);
+    const thrown = await thrownBy(agent);
+    expect(thrown).toBeInstanceOf(PlanHarnessFault);
+    expect((thrown as InstanceType<typeof PlanHarnessFault>).code).toBe("host-landing-io");
+    expect(inject.pass).toBe(0);
+    expect(landingLeft(root)).toEqual([]);
+    expect(existsSync(join(root, RUN_ID, "other.json"))).toBe(false);
+    expect(readFileSync(join(root, RUN_ID, STATE), "utf8")).toBe(JSON.stringify({ items: [] }));
   });
 
   it("performStep throws a PlanHarnessFault, never the raw error", async () => {
