@@ -123,8 +123,7 @@ questions; stdio MCP + CLI covers v0's consumers).
 - **ADOPT `xa11y` 0.16.1** (`xa11y` + `xa11y-core` + `xa11y-linux`, MIT, crates.io,
   aarch64-linux CI) as the in-guest accessibility + input layer, behind our own
   `Backend` trait so no xa11y type leaks into the six-op API. Semver churn risk:
-  pre-1.0, single maintainer. `runtime/crates/myco-rt-agent/Cargo.toml` declares
-  `xa11y = "=0.16.1"`, an exact `=` pin.
+  pre-1.0, single maintainer; `test/runtime-pins-guard.test.ts` holds the pin.
 - **X11 session, not Wayland, for v0.** xa11y's Wayland screenshot path goes through
   the xdg portal with an interactive consent prompt — a hard blocker for unattended
   agents. X11 gives prompt-free `GetImage` screenshots and XTest input. The guest
