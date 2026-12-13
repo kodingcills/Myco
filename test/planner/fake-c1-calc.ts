@@ -149,27 +149,24 @@ export function fakeCalc(host: FakeCalcHost) {
     act(name: string, args: Record<string, unknown>): void {
       if (open === undefined) return;
       const at = { x: args.x, y: args.y };
+      const key = name === "press_key" ? args.key : undefined;
+      const click = (p: { x: number; y: number }) => name === "click" && near(at, p);
+      const chord = key === "ctrl+s" || key === "meta+s";
       if (prompt) {
-        if (name === "press_key" && args.key === "enter") return answer("keep");
-        if (name === "press_key" && args.key === "escape") return answer("cancel");
-        if (name === "click" && near(at, CALC_UI.keepFormat)) return answer("keep");
-        if (name === "click" && near(at, CALC_UI.useOdf)) return answer("odf");
-        if (name === "press_key" && (args.key === "ctrl+s" || args.key === "meta+s")) save();
+        if (key === "enter" || click(CALC_UI.keepFormat)) answer("keep");
+        else if (key === "escape") answer("cancel");
+        else if (click(CALC_UI.useOdf)) answer("odf");
+        else if (chord) save();
         return;
       }
       if (menu) {
         menu = false;
-        if (name === "click" && near(at, CALC_UI.fileMenuSave)) return save();
-        if (name === "press_key" && args.key === "s") return save();
+        if (click(CALC_UI.fileMenuSave) || key === "s") save();
         return;
       }
-      if (name === "click" && near(at, CALC_UI.fileMenu)) {
-        menu = true;
-        return;
-      }
-      if (name === "click" && near(at, CALC_UI.toolbarSave)) return save();
-      if (name === "press_key" && (args.key === "ctrl+s" || args.key === "meta+s")) return save();
-      if (name === "type_text") typed = true;
+      if (click(CALC_UI.fileMenu)) menu = true;
+      else if (click(CALC_UI.toolbarSave) || chord) save();
+      else if (name === "type_text") typed = true;
     },
   };
 }

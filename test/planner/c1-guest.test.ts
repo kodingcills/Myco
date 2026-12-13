@@ -1380,7 +1380,8 @@ describe("#1224 c1-live-001-r5: a Save on the .csv working copy writes it (no un
       guestPath(rel),
     ];
     const staged = r.host.log.filter(
-      (e) => e[0] === "writeFile" || e[0] === "launch" || (e[0] === "readFile" && e[1] === PROFILE_XCU),
+      (e) =>
+        e[0] === "writeFile" || e[0] === "launch" || (e[0] === "readFile" && e[1] === PROFILE_XCU),
     );
     expect(staged).toEqual([
       ["writeFile", guestPath(QTY_FILE), sha256(QTY_PRISTINE)],
@@ -1499,14 +1500,17 @@ describe("one logical Save counts once against destructive-limit, its format con
   it.each([
     ["Enter", reply.key("enter")],
     ["a click on Use Text CSV Format!", clickAt(CALC_UI.keepFormat)],
-  ] as const)("with the prompt shown, a Save answered by %s under a budget of 1 counts once and verifies", async (_name, answer) => {
-    const ws = workspace(ONE_STEP, saveBudget(1));
-    const r = await liveShell(ws, [...TYPED, SAVE, answer, reply.done], { ignoreProfile: true });
-    expect(r.host.calc.record.saves).toEqual(["prompted"]);
-    expect(r.host.calc.record.answers).toEqual(["keep"]);
-    expect(policyCodes(r)).toEqual([allowed(4)]);
-    expect(r.code).toBe(PLAN_RUN_EXIT.ALL_VERIFIED);
-  });
+  ] as const)(
+    "with the prompt shown, a Save answered by %s under a budget of 1 counts once and verifies",
+    async (_name, answer) => {
+      const ws = workspace(ONE_STEP, saveBudget(1));
+      const r = await liveShell(ws, [...TYPED, SAVE, answer, reply.done], { ignoreProfile: true });
+      expect(r.host.calc.record.saves).toEqual(["prompted"]);
+      expect(r.host.calc.record.answers).toEqual(["keep"]);
+      expect(policyCodes(r)).toEqual([allowed(4)]);
+      expect(r.code).toBe(PLAN_RUN_EXIT.ALL_VERIFIED);
+    },
+  );
 });
 
 describe("an .xlsx or .ods working copy gets the same profile (the guest connection, driven directly)", () => {
@@ -1526,27 +1530,33 @@ describe("an .xlsx or .ods working copy gets the same profile (the guest connect
       hostStateFile: join(ws.evidenceRoot, RUN_ID, rel),
       guestVm: ws.vmDir,
     });
-    await conn.channel.execute({ tool: "press_key", arguments: { ...CALC_UI.cell, key: "ctrl+s" } });
+    await conn.channel.execute({
+      tool: "press_key",
+      arguments: { ...CALC_UI.cell, key: "ctrl+s" },
+    });
     await host.guest.close();
     const launches = host.log.filter((e) => e[0] === "launch").map((e) => e[1]);
     return { host, launches, copy: host.files.get(guestPath(rel)), seed, saved, rel };
   }
 
-  it.each(["xlsx", "ods"] as const)(".%s: launched on the profile, no CSV filter; the Save writes it", async (ext) => {
-    const r = await saveOn(ext);
-    expect(r.launches).toEqual([
-      [
-        SOFFICE,
-        "--accept=socket,host=127.0.0.1,port=2002;urp;",
-        "--norestore",
-        "--nologo",
-        PROFILE_ARG,
-        guestPath(r.rel),
-      ],
-    ]);
-    expect(r.host.calc.record.saves).toEqual(["written"]);
-    expect(r.copy).toEqual(r.saved);
-  });
+  it.each(["xlsx", "ods"] as const)(
+    ".%s: launched on the profile, no CSV filter; the Save writes it",
+    async (ext) => {
+      const r = await saveOn(ext);
+      expect(r.launches).toEqual([
+        [
+          SOFFICE,
+          "--accept=socket,host=127.0.0.1,port=2002;urp;",
+          "--norestore",
+          "--nologo",
+          PROFILE_ARG,
+          guestPath(r.rel),
+        ],
+      ]);
+      expect(r.host.calc.record.saves).toEqual(["written"]);
+      expect(r.copy).toEqual(r.saved);
+    },
+  );
 
   it("without the profile an .xlsx Save would prompt and write nothing; an .ods never prompts", async () => {
     const xlsx = await saveOn("xlsx", { ignoreProfile: true });
