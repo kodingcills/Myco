@@ -389,9 +389,9 @@ static `ubuntu-latest` runner.
 
 ## Security posture
 
-`scripts/ci-hygiene-check.py` enforces least privilege, pinned actions, GitHub-hosted
-runners only (its docstring states each rule) and the one-source-per-required-check rule
-below, plus no `pull_request_target` trigger, no write permission in a `workflow_run` workflow, no
+`scripts/ci-hygiene-check.py` enforces the least-privilege, pinned-actions,
+hosted-runner and one-source-per-required-check rules below, plus no
+`pull_request_target` trigger, no write permission in a `workflow_run` workflow, no
 secret read, no persisted credentials and no event data interpolated in `run:` or
 `shell:`. It reads each workflow, and each local action (`action.yml` or `action.yaml`)
 anywhere in the repo outside `.git/` and `node_modules/`, through a YAML parser (PyYAML,
@@ -419,7 +419,11 @@ text, such as a backslash in a double-quoted scalar (a Windows path, a regex); w
 such a value in single quotes. Rule list and rationale:
 [docs/security/public-release-safety.md](security/public-release-safety.md) (M2-14).
 
-- **Updating a pinned action.** Resolve the new tag's commit
+- **Least privilege.** Each workflow sets `permissions: contents: read` at the top
+  level and no job widens it. Caching and artifact upload use the runner's Actions
+  runtime token, not `GITHUB_TOKEN` scopes.
+- **Pinned actions.** Every third-party action is pinned to a full commit SHA with
+  its version in a comment. To update one, resolve the new tag's commit
   (`git ls-remote https://github.com/OWNER/REPO 'refs/tags/vX.Y.Z^{}' 'refs/tags/vX.Y.Z'`;
   use the `^{}` line when present) and update the SHA and the comment together.
   `dtolnay/rust-toolchain` has no release tags; pin a commit on its `master` branch
@@ -427,6 +431,8 @@ such a value in single quotes. Rule list and rationale:
 - **No untrusted interpolation.** Event data (`github.base_ref`,
   `github.event.before`, dispatch inputs) reaches scripts through `env:`, not
   `${{ }}` inside `run:`.
+- **GitHub-hosted runners only.** No self-hosted runner is used, so fork code never
+  runs on maintainer hardware.
 - **One source per required check (#836).** Branch protection matches required checks
   by name, so each required name (`scripts/ci-required-checks.json` plus `attribution
   guard`) must be reported by exactly one job, in one workflow file under

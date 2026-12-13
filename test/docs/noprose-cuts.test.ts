@@ -10,6 +10,9 @@
  *     the required `check` job runs those sets in every mode but full (which runs every test).
  *   - `"via": "step:<name>"`: the required job runs the step `<name>` with no `if:` and no
  *     `continue-on-error:`, and its `unittest discover -s <dir> -p '<glob>'` line selects the guard.
+ * The list's `row` values must be exactly the Row cells of §7's `**cut**` rows, in both
+ * directions, so a row cannot say "cut" without the list watching its prose, and the list cannot
+ * name a row the table keeps.
  * That the guard fails when its rule is broken is shown by the mutations in §7, not here.
  */
 import { spawnSync } from "node:child_process";
@@ -38,6 +41,37 @@ function readCuts(): Cut[] {
         throw new Error(`cut entry lacks ${key}: ${JSON.stringify(c)}`);
   }
   return list as Cut[];
+}
+
+const SECTION = "## 7. P2-6/P2-7 prose cuts";
+const DECISIONS = ["keep", "**cut**"];
+
+/**
+ * The §7 decision table, from the section heading to the cut-list marker: one { row, decision }
+ * per body line. Throws when the section, the table or a well-formed row is missing, so a row
+ * cannot drop out of the check by losing a cell.
+ */
+function readTable(): { row: string; decision: string }[] {
+  const text = readFileSync(join(REPO, AUDIT), "utf8");
+  const from = text.indexOf(`\n${SECTION}\n`);
+  const to = text.indexOf(MARK);
+  if (from === -1) throw new Error(`${AUDIT} has no "${SECTION}" section`);
+  if (to < from) throw new Error(`${MARK} is not after "${SECTION}"`);
+  const lines = text
+    .slice(from, to)
+    .split("\n")
+    .filter((l) => l.startsWith("|"));
+  const [header, rule, ...body] = lines;
+  if (header !== "| Row (file:line) | Decision | Guard test | Required job | Mutation | Result |")
+    throw new Error(`unexpected §7 table header: ${header}`);
+  if (!rule || !/^\|(-+\|)+$/.test(rule)) throw new Error("§7 table has no separator line");
+  if (body.length === 0) throw new Error("§7 table has no rows");
+  return body.map((l) => {
+    if (l.includes("\\|")) throw new Error(`escaped pipe in a §7 row: ${l}`);
+    const cells = l.split("|").slice(1, -1);
+    if (!l.endsWith("|") || cells.length !== 6) throw new Error(`§7 row is not 6 cells: ${l}`);
+    return { row: (cells[0] as string).trim(), decision: (cells[1] as string).trim() };
+  });
 }
 
 /** Whitespace-insensitive text, so a cut cannot hide behind a re-wrapped line. */
@@ -100,6 +134,21 @@ const NARROW_RUN = "pnpm exec vitest run $SMOKE $SAFETY $SCANNERS $DOC_TESTS";
 const cuts = readCuts();
 
 describe("no-prose P2-6/P2-7 cuts (docs/agent-text-audit.md §7)", () => {
+  const table = readTable();
+
+  it("every §7 row's decision is exactly keep or **cut**", () => {
+    for (const t of table) expect(DECISIONS, `${t.row}: ${t.decision}`).toContain(t.decision);
+  });
+
+  it("the cut list is exactly the §7 cut rows, each once, in both directions", () => {
+    const cutRows = table.filter((t) => t.decision === "**cut**").map((t) => t.row);
+    const listed = cuts.map((c) => c.row);
+    expect(new Set(cutRows).size, "a §7 row appears twice").toBe(cutRows.length);
+    expect(new Set(listed).size, "a cut-list row appears twice").toBe(listed.length);
+    for (const r of cutRows) expect(listed, `§7 cuts ${r} but the list omits it`).toContain(r);
+    for (const r of listed) expect(cutRows, `the list has ${r}, not a §7 cut row`).toContain(r);
+  });
+
   it.each(cuts.map((c) => [c.row, c] as const))("%s: the prose is gone", (_row, c) => {
     const text = flat(readFileSync(join(REPO, c.file), "utf8"));
     expect(text.includes(flat(c.cut)), `${c.file} still holds: ${c.cut}`).toBe(false);
