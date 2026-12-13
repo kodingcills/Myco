@@ -14,8 +14,11 @@
  *   with no folder to remove, so it only kills `soffice`; a kill it reports in `errors` or a
  *   throw halts `guest-setup-cleanup` before Calc is launched again), the step's working copy staged from
  *   the host run directory to `C:\myco\plan-runs\<runId>\<stateFile>` and read back to check
- *   it landed byte for byte, Calc launched on it with the UNO socket (a `.csv` working copy with
- *   the CSV import filter, so Calc opens it without its Text Import dialog), its window found,
+ *   it landed byte for byte, the plan run's Calc profile written to
+ *   `C:\myco\plan-profiles\<runId>\` and read back the same way (format warning off, so the
+ *   model's Save writes the working copy; #1224 run c1-live-001-r5), Calc launched on both with
+ *   the UNO socket (a `.csv` working copy with the CSV import filter, so Calc opens it without
+ *   its Text Import dialog), its window found,
  *   UNO readiness, and the Cua MCP channel over `ssh` (`connectC1`).
  *
  * Every stage that fails throws the harness fault of that stage (`guest-setup-<stage>`,
@@ -58,6 +61,7 @@ import {
   type C1GuestConnector,
   type C1GuestSetupStage,
   type C1StepTarget,
+  c1GuestRunDir,
   c1GuestSetupFault,
 } from "./c1-desktop.ts";
 import { RealAgentRefused } from "./real-agent.ts";
@@ -67,6 +71,47 @@ export const C1_PLAN_UNO_CELL = "A1";
 
 /** The label on the guest set-up's log lines. */
 export const C1_PLAN_LOG_LABEL = "[plan]";
+
+/**
+ * The guest folder each plan run's Calc user profile lives in: `C:\myco\plan-profiles\<runId>`.
+ * Outside `C:\myco\plan-runs\`, so no state file, sealed fixture or Save can name it.
+ */
+export const C1_PLAN_PROFILE_ROOT = "C:\\myco\\plan-profiles\\";
+
+/**
+ * `C:\myco\plan-profiles\<runId>`. The run id must be one the guest keeps as written, as for
+ * the run folder (`c1GuestRunDir` refuses any other).
+ */
+export function c1PlanProfileDir(runId: string): string {
+  c1GuestRunDir(runId);
+  return `${C1_PLAN_PROFILE_ROOT}${runId}`;
+}
+
+/** The profile's settings file, as LibreOffice reads it at start. */
+export function c1PlanProfileXcu(runId: string): string {
+  return `${c1PlanProfileDir(runId)}\\user\\registrymodifications.xcu`;
+}
+
+/**
+ * The plan run's Calc settings (#1224, runs c1-live-001-r3 and r5; ruling
+ * outer-20261213T1018Z-r5-copy). On the guest image's own profile a Save on the `.csv` working
+ * copy stopped at Calc's "Keep Current Format" prompt and wrote nothing: r5's working copy was
+ * byte-identical to the seed after three Save chords. So each step's Calc starts on this
+ * profile, which turns that warning off (`WarnAlienFormat`), and every way the model can save
+ * writes the document in its own format. The profile is new, so the first-start wizard and the
+ * tip-of-the-day dialog are turned off too, or they would stand in front of the document. The
+ * same three settings as the fleet desktop's profile (`src/benchmark/upstream/fleet/
+ * registrymodifications.xcu`). The harness still never saves: the model's Save does.
+ */
+export const C1_PLAN_CALC_PROFILE_XCU = [
+  '<?xml version="1.0" encoding="UTF-8"?>',
+  '<oor:items xmlns:oor="http://openoffice.org/2001/registry" xmlns:xs="http://www.w3.org/2001/XMLSchema" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">',
+  '<item oor:path="/org.openoffice.Setup/Office"><prop oor:name="FirstStartWizardCompleted" oor:op="fuse"><value>true</value></prop></item>',
+  '<item oor:path="/org.openoffice.Office.Common/Misc"><prop oor:name="ShowTipOfTheDay" oor:op="fuse"><value>false</value></prop></item>',
+  '<item oor:path="/org.openoffice.Office.Common/Save/Document"><prop oor:name="WarnAlienFormat" oor:op="fuse"><value>false</value></prop></item>',
+  "</oor:items>",
+  "",
+].join("\n");
 
 /** The agent calls the plan run makes (a subset of `AgentClient`). */
 export type C1PlanAgent = C1GuestAgent & Pick<AgentClient, "readFile" | "writeFile" | "kill">;
@@ -300,11 +345,27 @@ export function c1ShellGuest(options: C1ShellGuestOptions): {
       if (!Buffer.from(back).equals(bytes))
         throw new RealAgentRefused("the working copy did not land on the guest byte for byte");
     });
+    // The step's Calc profile, written fresh before every launch so each step's Calc starts
+    // with the same settings: the format warning off, so a Save writes the working copy
+    // (#1224, run c1-live-001-r5).
+    const profile = Buffer.from(C1_PLAN_CALC_PROFILE_XCU, "utf8");
+    await at("stage", async () => {
+      const xcu = c1PlanProfileXcu(target.runId);
+      await client.writeFile(xcu, profile);
+      const back = await client.readFile(xcu);
+      if (!Buffer.from(back).equals(profile))
+        throw new RealAgentRefused("the Calc profile did not land on the guest byte for byte");
+    });
 
     shell.log(`${label} Step ${target.stepId}: launching Calc on the working copy...`);
     // A `.csv` working copy opens with the CSV import filter (`launchCalc`), so Calc does not
-    // stop at its Text Import dialog and UNO answers (#1224, run c1-live-001-r2).
-    await at("launch", () => launchCalc(client, target.guestStateFile));
+    // stop at its Text Import dialog and UNO answers (#1224, run c1-live-001-r2); and on the
+    // plan run's own profile, so a Save does not stop at Keep Current Format (run r5).
+    await at("launch", () =>
+      launchCalc(client, target.guestStateFile, undefined, {
+        userInstallation: c1PlanProfileDir(target.runId),
+      }),
+    );
     const window = await at("window", () => findCalcWindow(shell, vm, label));
     await at("uno", () => waitUnoReady(client, C1_PLAN_UNO_CELL, shell, label, now));
 
