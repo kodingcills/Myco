@@ -23,7 +23,37 @@ import { lstatSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync }
 import { dirname, join } from "node:path";
 import { isSafeId } from "../gate/api.ts";
 import { duplicateKeyIn } from "./plan.ts";
-import type { AgentReport, AgentStep, StepAgent } from "./run.ts";
+import { type AgentReport, type AgentStep, PlanHarnessFault, type StepAgent } from "./run.ts";
+
+/**
+ * The harness fault of a host filesystem error while checking or landing writes (`lstatSync`,
+ * `mkdirSync`, `writeFileSync`, `renameSync`: a full disk, EACCES, EIO, a landing temporary
+ * already present). A refusal by the guard or the disk check (`runPathProblem`), and an error
+ * the worker's own path caused (`WORKER_PATH_ERRNOS`), stay the worker's.
+ */
+export const HOST_LANDING_IO = "host-landing-io";
+
+/**
+ * The filesystem errors that come from the path the worker chose, not from the host: a
+ * component of the path is a file (ENOTDIR), or the path or a name in it is too long for the
+ * host (ENAMETOOLONG). Every other error while checking or landing a write is the host's
+ * (CLAUDE.md section 6), except ENOENT at the disk check, where it only means "not there yet".
+ */
+const WORKER_PATH_ERRNOS: ReadonlySet<string> = new Set(["ENOTDIR", "ENAMETOOLONG"]);
+
+/** Why a write's path is the worker's problem, for a filesystem error it caused. */
+export const WORKER_PATH_PROBLEM = "a write's path cannot exist on this host";
+
+function errnoOf(error: unknown): string | undefined {
+  const code = (error as NodeJS.ErrnoException | null)?.code;
+  return typeof code === "string" ? code : undefined;
+}
+
+/** A filesystem error the worker's path caused (`WORKER_PATH_ERRNOS`). */
+function isWorkerPathError(error: unknown): boolean {
+  const code = errnoOf(error);
+  return code !== undefined && WORKER_PATH_ERRNOS.has(code);
+}
 
 export const AGENT_SCRIPT_SCHEMA = "myco.planner.agent-script/1";
 
@@ -147,8 +177,11 @@ export interface WorkerWrite {
  * Refused: any component under the run directory that is a symbolic link, wherever it points
  * (an intermediate directory, the final file, a dangling link); a final component that exists
  * and is not a regular file (renaming over it would fail after other files had landed); and
- * any component that cannot be inspected. A component that does not exist yet is fine: the landing
- * creates real directories and a regular file there.
+ * any component that cannot be inspected because of the path itself (`WORKER_PATH_ERRNOS`: a
+ * component that is a file, a name too long). A component that does not exist yet is fine: the
+ * landing creates real directories and a regular file there. Any other error inspecting a
+ * component (EIO, EACCES, ...) is the host's: it throws `PlanHarnessFault` (`HOST_LANDING_IO`),
+ * never a refusal, and the error's text is dropped.
  *
  * Why refuse every link rather than resolve it and compare the target with the protected set:
  * a refusal needs no knowledge of where a link points, so a link retargeted later, a target
@@ -165,8 +198,9 @@ export function runPathProblem(runDir: string, to: string): string | undefined {
     try {
       stat = lstatSync(at);
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
-      return "a path under the run directory could not be inspected";
+      if (errnoOf(error) === "ENOENT") return undefined;
+      if (isWorkerPathError(error)) return "a path under the run directory could not be inspected";
+      throw new PlanHarnessFault(HOST_LANDING_IO);
     }
     if (stat.isSymbolicLink())
       return "the worker may not write through a symbolic link in the run directory";
@@ -186,8 +220,15 @@ let staged = 0;
  * no write inside another write of the same batch), and one problem throws `refuse(problem)`
  * with nothing written. Each file is then written to a fresh temporary entry beside its target
  * and renamed over it, so a target hard-linked to another file (a seed, say) is replaced, never
- * written through. A write that fails removes the temporaries already made, so an I/O failure
- * before the renames lands nothing either.
+ * written through. A write that fails removes the temporaries already made, so a failure
+ * before the renames lands nothing either; a rename that fails removes the temporaries not yet
+ * renamed (the renames before it have landed). Those removals are best-effort: a removal that
+ * fails too never replaces the classification below.
+ *
+ * A failure while staging or renaming is classified by its errno: one the worker's path
+ * caused (`WORKER_PATH_ERRNOS`) throws `refuse(WORKER_PATH_PROBLEM)`; any other is the host's
+ * and throws `PlanHarnessFault` (`HOST_LANDING_IO`), so the run halts `HARNESS_HALT`. The raw
+ * error never leaves this function.
  */
 export function landWrites(
   runDir: string,
@@ -205,6 +246,8 @@ export function landWrites(
   for (const a of folded)
     if (folded.some((b) => b.startsWith(`${a}/`)))
       throw refuse("one write's target is inside another write's target");
+  // From here on a failure is the host filesystem's unless the worker's path caused it
+  // (`WORKER_PATH_ERRNOS`): a harness fault (CLAUDE.md section 6), its error text dropped.
   const temps: [temp: string, target: string][] = [];
   try {
     for (const write of writes) {
@@ -216,10 +259,37 @@ export function landWrites(
       temps.push([temp, target]);
     }
   } catch (error) {
-    for (const [temp] of temps) rmSync(temp, { force: true });
-    throw error;
+    removeBestEffort(temps.map(([temp]) => temp));
+    throw landingFailure(error, refuse);
   }
-  for (const [temp, target] of temps) renameSync(temp, target);
+  let renamed = 0;
+  try {
+    for (const [temp, target] of temps) {
+      renameSync(temp, target);
+      renamed += 1;
+    }
+  } catch (error) {
+    removeBestEffort(temps.slice(renamed).map(([temp]) => temp));
+    throw landingFailure(error, refuse);
+  }
+}
+
+/** The error a failed landing throws: the worker's refusal for its own path, else the host's fault. */
+function landingFailure(error: unknown, refuse: (detail: string) => Error): Error {
+  return isWorkerPathError(error)
+    ? refuse(WORKER_PATH_PROBLEM)
+    : new PlanHarnessFault(HOST_LANDING_IO);
+}
+
+/** Remove each path, ignoring every failure: a removal never decides how a landing ends. */
+function removeBestEffort(paths: readonly string[]): void {
+  for (const path of paths) {
+    try {
+      rmSync(path, { force: true });
+    } catch {
+      // Best-effort: the landing's own failure is what the run reports.
+    }
+  }
 }
 
 /** A `StepAgent` that performs a parsed script against `<evidenceRoot>/<runId>/`. */

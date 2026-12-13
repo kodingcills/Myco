@@ -20,6 +20,10 @@
  *  - `ROUND_LIMIT`: `maxRounds` rounds ran and steps remain.
  *  - `AGENT_FAILED`: the agent threw while performing a step (slice 3, #1249 note 2). The
  *    rounds before it stay in the trace; that step is never sent to the gate.
+ *  - `HARNESS_HALT`: the harness under the agent failed while the agent performed a step (a
+ *    `PlanHarnessFault`, e.g. the guest or desktop could not be set up). A harness fault is
+ *    never an agent outcome (CLAUDE.md section 6): the run stops, with the fault's closed code,
+ *    the rounds before it, and no gate call for that step. Any other throw is `AGENT_FAILED`.
  * Every round that reached the gate, including the one that stops the run, is in the trace.
  *
  * Trust: the agent is given only the step's id and instruction, never its done-check (the
@@ -140,6 +144,7 @@ export const RUN_OUTCOMES = [
   "NO_PROGRESS",
   "ROUND_LIMIT",
   "AGENT_FAILED",
+  "HARNESS_HALT",
 ] as const;
 
 export type RunOutcomeKind = (typeof RUN_OUTCOMES)[number];
@@ -155,7 +160,35 @@ export type RunOutcome =
       readonly remaining: readonly string[];
     }
   /** The agent threw while performing `stepId`. No gate call was made for that round. */
-  | { readonly kind: "AGENT_FAILED"; readonly stepId: string };
+  | { readonly kind: "AGENT_FAILED"; readonly stepId: string }
+  /**
+   * The harness failed under the agent while it performed `stepId` (a `PlanHarnessFault`). Not
+   * an agent outcome: `myco plan run` exits `HARNESS_HALT` with no outcome and `code` as its
+   * refusal. No gate call was made for that round.
+   */
+  | { readonly kind: "HARNESS_HALT"; readonly stepId: string; readonly code: string };
+
+/** A harness fault's code: a short fixed id, never free text (it is written to the run trace). */
+const HARNESS_FAULT_CODE = /^[a-z][a-z0-9-]{0,63}$/;
+
+/** The code a `PlanHarnessFault` built with anything but a short fixed id carries instead. */
+export const HARNESS_FAULT_UNKNOWN = "harness-fault-unknown";
+
+/**
+ * A fault of the harness under the agent (the guest, the desktop, the transport), thrown out of
+ * `StepAgent.performStep`. `runPlan` ends the run `HARNESS_HALT` on it, never `AGENT_FAILED`
+ * (CLAUDE.md section 6). It carries a closed code only: the message IS the code, so no error
+ * text, path or secret reaches the trace.
+ */
+export class PlanHarnessFault extends Error {
+  readonly code: string;
+  constructor(code: string) {
+    const safe = HARNESS_FAULT_CODE.test(code) ? code : HARNESS_FAULT_UNKNOWN;
+    super(safe);
+    this.name = "PlanHarnessFault";
+    this.code = safe;
+  }
+}
 
 /** One round, as JSON. Holds no timestamps or paths, so a fixed plan and agent give the same trace. */
 export interface RoundTrace {
@@ -230,7 +263,8 @@ async function decide(
  * Run a validated plan to a typed outcome. Throws on an invalid plan or a `maxRounds` that is
  * not a positive integer (caller bugs, never a run outcome). An agent that throws ends the run
  * as AGENT_FAILED for that step, with the trace of the rounds before it; that round has no
- * gate result, so it adds no trace entry and unlocks nothing.
+ * gate result, so it adds no trace entry and unlocks nothing. A `PlanHarnessFault` thrown the
+ * same way ends it as HARNESS_HALT instead, with the fault's code.
  */
 export async function runPlan(plan: Plan, deps: RunDeps): Promise<RunResult> {
   const valid = validatePlan(plan);
@@ -263,7 +297,11 @@ export async function runPlan(plan: Plan, deps: RunDeps): Promise<RunResult> {
     let report: AgentReport;
     try {
       report = await deps.agent.performStep({ id: step.id, instruction: step.instruction });
-    } catch {
+    } catch (error) {
+      // A harness fault is never an agent outcome (CLAUDE.md section 6); only its closed code
+      // is kept. Anything else the agent threw is the agent's failure on this step.
+      if (error instanceof PlanHarnessFault)
+        return finish({ kind: "HARNESS_HALT", stepId: step.id, code: error.code });
       return finish({ kind: "AGENT_FAILED", stepId: step.id });
     }
     const claim = typeof report?.claim === "string" ? report.claim : "";

@@ -166,19 +166,37 @@ export async function pingAgent(
   throw new Error("myco-agent did not answer ping");
 }
 
-/** Step 7: launch Calc on a guest document with the UNO accept socket. */
+/**
+ * The CSV import filter a `.csv` document is opened with: comma-separated, `"` quoted, UTF-8
+ * (76), from row 1. The R1 capture path's filter (`calcOpenArgv`, `src/pilot/vm-capture.ts`).
+ * Without it Calc stops at its "Text Import" dialog, so UNO never answers (#1224, run
+ * c1-live-001-r2).
+ */
+export const C1_CSV_INFILTER = "--infilter=CSV:44,34,76,1";
+
+/** The argv `launchCalc` starts: a `.csv` document (any case) gets `C1_CSV_INFILTER`. */
+export function calcLaunchArgv(document: string, unoSocket: string = C1_UNO_SOCKET): string[] {
+  const csv = /\.csv$/i.test(document) ? [C1_CSV_INFILTER] : [];
+  return [
+    "C:\\Program Files\\LibreOffice\\program\\soffice.exe",
+    `--accept=socket,host=127.0.0.1,port=${unoSocket};urp;`,
+    "--norestore",
+    "--nologo",
+    ...csv,
+    document,
+  ];
+}
+
+/**
+ * Step 7: launch Calc on a guest document with the UNO accept socket. A `.csv` document opens
+ * with the CSV import filter (`calcLaunchArgv`); the sweep's `.xlsx` argv is unchanged.
+ */
 export async function launchCalc(
   client: Pick<C1GuestAgent, "launch">,
   document: string,
   unoSocket: string = C1_UNO_SOCKET,
 ): Promise<void> {
-  await client.launch([
-    "C:\\Program Files\\LibreOffice\\program\\soffice.exe",
-    `--accept=socket,host=127.0.0.1,port=${unoSocket};urp;`,
-    "--norestore",
-    "--nologo",
-    document,
-  ]);
+  await client.launch(calcLaunchArgv(document, unoSocket));
 }
 
 interface CuaWindow {
