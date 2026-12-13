@@ -635,9 +635,24 @@ one reservation makes no call at all.
 **The run trace.** A live run's trace holds
 `"agent": {"adapter": "real", "kind", "model", "mode": "live", "spend": {"capMicros",
 "spentMicros"}}`, in integer microdollars. On the C1 desktop it also holds `"policy"`: each
-step's policy decision log (`myco.policy.log/1`: the run and step it is bound to, the config's
-digest, the decision counts, and each decision's actuator, opaque policy id, decision and code),
-in the order the steps opened. It holds no key and nothing the agent sent. The replay and
+step's policy decision log, in the order the steps opened. The log is `myco.policy.log/2`: the
+run and step it is bound to, the config's digest and the decision counts. Each decision records
+its actuator, opaque policy id, decision and code. It also records (#1334) the action's class
+`effect` and the destructive operations it spent, `destructive`.
+
+- **`effect`** is one of `click`, `type`, `key`, `save` (a chord the guest parses as Save:
+  exactly Ctrl+S or Meta+S) or `unknown`. It is named by the same parse that judged the action
+  (`planDesktopFacts`, `chordEffect`). `unknown` covers an unrecognised chord, a malformed
+  action, an engine error and a timeout. An entry is never left out.
+- **`destructive`** is what the action charged to the `destructive-limit` budget. A Save that
+  was forwarded spends 1. A deny, or a `require-approval` that no human can grant in a plan
+  run, spends 0.
+
+So a reader can rebuild the Save budget from the trace. With `max: 2`, two clicks, typed text
+and three Saves read `click` 0, `click` 0, `type` 0, `save` 1 (spent 1), `save` 1 (spent 2),
+then `save` 0 `deny POLICY_DESTRUCTIVE_LIMIT`. The fields are closed values and integers. The
+log holds no key and nothing the agent sent: no typed text, no chord, no coordinate and no path.
+`docs/policy/guardrails.md` ("In the plan run's trace") has the full list. The replay and
 scripted traces are unchanged: tests pin their bytes against hashes recorded with origin/main's
 command.
 
@@ -1229,7 +1244,11 @@ writes the same bytes to `--trace`. The document holds:
 - the exit code and its name;
 - the run outcome, or the refusal (stage, typed code, location, detail);
 - the verified steps in the order they were verified;
-- every round that reached the gate: step, claim, verdict, accepted, reason codes, unlocked.
+- every round that reached the gate: step, claim, verdict, accepted, reason codes, unlocked;
+- on a live run, the `agent` record. On the C1 desktop, that includes each step's policy log,
+  `myco.policy.log/2`, which gives each decision's action class (`effect`) and the destructive
+  operations it spent (`destructive`). See "The run trace" under
+  [The live backend](#the-live-backend).
 
 It holds no timestamp and no host path. The same plan, approvals, agent script and starting
 state give a byte-identical trace file.

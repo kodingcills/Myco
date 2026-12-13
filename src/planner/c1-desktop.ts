@@ -69,7 +69,7 @@ import { FAMILIES } from "../gate/families.ts";
 import type { GateTask, TaskRegistry } from "../gate/gate.ts";
 import { NO_APPROVALS, policedPlanDesktop } from "../policy/actuators.ts";
 import type { TrialScope } from "../policy/engine.ts";
-import { type PolicyGuard, type PolicyRecord, startPolicy } from "../policy/guard.ts";
+import { type PolicyEffectRecord, type PolicyGuard, startPolicy } from "../policy/guard.ts";
 import { win32PathKey, win32SegmentProblem } from "../policy/win32-name.ts";
 import { isSafeRelative } from "./agents.ts";
 import { type DesktopEffect, type PlanDesktop, RealAgentRefused } from "./real-agent.ts";
@@ -445,16 +445,17 @@ export interface C1DesktopOptions {
 /**
  * The live desktop factory for the C1 guest: per step, the watch list, a policy guard and the
  * guest connection, and the policed desktop over them. `records()` is each started guard's
- * decision log, in step order, for the run trace.
+ * decision log, in step order, for the run trace: `myco.policy.log/2`, each entry with its
+ * action's class and the destructive operations it spent (#1334).
  */
 export function c1DesktopFactory(options: C1DesktopOptions): {
   desktop(step: AgentStep): PlanDesktop;
-  records(): readonly PolicyRecord[];
+  records(): readonly PolicyEffectRecord[];
 } {
   const { tasks, evidenceRoot, runId, policyConfig, policySha256, guestVm, connect } = options;
   const guards: PolicyGuard[] = [];
   return {
-    records: () => guards.map((guard) => guard.record()),
+    records: () => guards.map((guard) => guard.effectRecord()),
     // Every throw here is a harness fault (`desktop-setup-*`): the agent has not acted yet.
     desktop(step) {
       const { task, watch } = atStage("desktop-setup-task", () => {

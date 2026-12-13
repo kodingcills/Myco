@@ -1,0 +1,400 @@
+/**
+ * #1334: the plan-run policy log (`PolicyGuard.effectRecord`, `myco.policy.log/2`) records, per
+ * decision, the action's class (`ACTION_EFFECTS`) and the destructive operations it spent.
+ *
+ * - Each actuator kind, through its real wrapper, is recorded with the class its reducer named.
+ * - Allowed, denied and require-approval decisions: only a forwarded action spends; the count is
+ *   what the engine's budget was charged.
+ * - Fail closed: an action the reducer cannot classify, an engine error and a timeout are
+ *   `unknown`, never omitted; nothing beyond the closed set (no typed text, chord, coordinate or
+ *   path) reaches the record.
+ * - `record()` (`myco.policy.log/1`, the gate's run record and the episode) is unchanged.
+ */
+import { mkdirSync, realpathSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { describe, expect, it } from "vitest";
+import type { ActionPolicy } from "../../src/actions/policy.ts";
+import type { ActResult, AppAdapter, ProgramAction } from "../../src/core/adapter.ts";
+import {
+  type GuardedCrossAppActuator,
+  type GuardedDesktopTransport,
+  type GuardedLinuxActuator,
+  type GuardedPlanDesktop,
+  guardedActionPolicy,
+  NO_APPROVALS,
+  policedAppAdapter,
+  policedCrossAppActuator,
+  policedDesktopTransport,
+  policedLinuxActuator,
+  policedPlanDesktop,
+} from "../../src/policy/actuators.ts";
+import { ACTION_EFFECTS } from "../../src/policy/codes.ts";
+import type { ActionFacts } from "../../src/policy/engine.ts";
+import { POLICY_EFFECT_LOG_SCHEMA, type PolicyGuard } from "../../src/policy/guard.ts";
+import { allStrings, flush } from "../handoff/helpers.ts";
+import { brokerSetup, type Fixture, fixture, guardFor, MARKER } from "./helpers.ts";
+
+/** Only a Save budget: every action is judged, and only the limit can deny. */
+const BUDGET = (max: number) => ({
+  schema: "myco.policy-config/1",
+  policies: [{ id: "budget", kind: "destructive-limit", effect: "deny", max }],
+});
+const DENY_ALL = {
+  schema: "myco.policy-config/1",
+  policies: [{ id: "all", kind: "irreversible-action", effect: "deny" }],
+};
+
+const rows = (g: PolicyGuard) =>
+  g.effectRecord().entries.map((e) => [e.actuator, e.effect, e.destructive, e.decision, e.code]);
+
+const swallow = async (p: Promise<unknown> | (() => unknown)) => {
+  try {
+    await (typeof p === "function" ? p() : p);
+  } catch {
+    // A refusal: the record is what is checked.
+  }
+};
+
+function adapter() {
+  const a: AppAdapter = {
+    observe: async () => ({}) as never,
+    capabilities: () => ({ ids: [] }),
+    act: async (_a: ProgramAction): Promise<ActResult> => ({
+      outcome: "delivered_unverified",
+      details: "ok",
+      stateVersionAfter: 1,
+    }),
+  };
+  return a;
+}
+
+function desktop(): GuardedDesktopTransport<string> {
+  return {
+    create: async () => "s1",
+    observe: async () => ({}),
+    act: async () => "delivered_unverified",
+    readFile: async () => "",
+    reset: async () => {},
+    destroy: async () => {},
+  };
+}
+
+function planDesktop(): GuardedPlanDesktop<string, string> {
+  return { screenshot: async () => "shot", execute: async () => "delivered" };
+}
+
+const planOpts = (f: Fixture) => ({
+  trigger: NO_APPROVALS,
+  workingCopy: join(realpathSync(f.docDir), "sheet.csv"),
+  focusIsCredential: () => false,
+});
+
+/** A launchable stand-in program at its real path. */
+function program(f: Fixture): string {
+  const bin = join(f.root, "bin");
+  mkdirSync(bin, { recursive: true });
+  writeFileSync(join(bin, "soffice"), "#!/bin/sh\nexit 0\n");
+  return join(realpathSync(bin), "soffice");
+}
+
+describe("#1334: each actuator kind is recorded with its class and spent count", () => {
+  it("app-adapter.act: click, typeText, setValue, keyPress (key and Save), waitFor, and an unrecognised chord", async () => {
+    const f = fixture();
+    const g = guardFor(f, BUDGET(5));
+    const p = policedAppAdapter(adapter(), g, {
+      trigger: NO_APPROVALS,
+      isCredentialTarget: () => false,
+    });
+    await p.act({ kind: "click", ref: "n1" });
+    await p.act({ kind: "typeText", ref: "n1", text: MARKER });
+    await p.act({ kind: "setValue", ref: "n1", value: MARKER });
+    await p.act({ kind: "keyPress", keys: "enter" });
+    await p.act({ kind: "keyPress", keys: "ctrl+s" });
+    await p.act({ kind: "waitFor", predicate: () => true, timeoutMs: 1 });
+    await p.act({ kind: "keyPress", keys: "ctrl+shift+s" });
+    await p.act({ kind: "dragTo" } as unknown as ProgramAction);
+    const A = "app-adapter.act";
+    expect(rows(g)).toEqual([
+      [A, "click", 0, "allow", "POLICY_ALLOWED"],
+      [A, "type", 0, "allow", "POLICY_ALLOWED"],
+      [A, "type", 0, "allow", "POLICY_ALLOWED"],
+      [A, "key", 0, "allow", "POLICY_ALLOWED"],
+      [A, "save", 1, "allow", "POLICY_ALLOWED"],
+      [A, "wait", 0, "allow", "POLICY_ALLOWED"],
+      [A, "unknown", 0, "deny", "POLICY_ACTION_UNRECOGNISED"],
+      [A, "unknown", 0, "deny", "POLICY_ACTION_UNRECOGNISED"],
+    ]);
+  });
+
+  it("desktop-transport.act: launch, typeTextGlobal, clickAt, keyPress (key and Save), an unlisted launch", async () => {
+    const f = fixture();
+    const g = guardFor(f, BUDGET(5));
+    const soffice = program(f);
+    const p = policedDesktopTransport(desktop(), g, {
+      trigger: NO_APPROVALS,
+      focusIsCredential: () => false,
+      launches: { [soffice]: { app: "soffice" } },
+    });
+    await p.act("s1", { kind: "launch", command: soffice, args: [] });
+    await p.act("s1", { kind: "typeTextGlobal", text: MARKER });
+    await p.act("s1", { kind: "clickAt", x: 3, y: 4 });
+    await p.act("s1", { kind: "keyPress", keys: "tab" });
+    await p.act("s1", { kind: "keyPress", keys: "meta+s" });
+    await p.act("s1", { kind: "launch", command: "/bin/sh", args: [] });
+    const D = "desktop-transport.act";
+    expect(rows(g)).toEqual([
+      [D, "launch", 0, "allow", "POLICY_ALLOWED"],
+      [D, "type", 0, "allow", "POLICY_ALLOWED"],
+      [D, "click", 0, "allow", "POLICY_ALLOWED"],
+      [D, "key", 0, "allow", "POLICY_ALLOWED"],
+      [D, "save", 1, "allow", "POLICY_ALLOWED"],
+      [D, "unknown", 0, "deny", "POLICY_ACTION_UNRECOGNISED"],
+    ]);
+  });
+
+  it("linux-actuator.act: a save over an existing file is `save` (1), no save is `type` (0)", () => {
+    const f = fixture();
+    const g = guardFor(f, BUDGET(5));
+    const inner: GuardedLinuxActuator<{ ok: boolean }> = { act: () => ({ ok: true }) };
+    const p = policedLinuxActuator(inner, g);
+    const doc = join(f.docDir, "copy.xlsx");
+    writeFileSync(doc, "x");
+    p.act(doc, "A1", MARKER, true);
+    p.act(doc, "A1", MARKER, false);
+    p.act(join(f.docDir, "new.xlsx"), "A1", "1", true);
+    const L = "linux-actuator.act";
+    expect(rows(g)).toEqual([
+      [L, "save", 1, "allow", "POLICY_ALLOWED"],
+      [L, "type", 0, "allow", "POLICY_ALLOWED"],
+      [L, "save", 0, "allow", "POLICY_ALLOWED"],
+    ]);
+  });
+
+  it("cross-app.calc-set and cross-app.writer-append: `write`, counting an overwrite of existing bytes", () => {
+    const f = fixture();
+    const g = guardFor(f, BUDGET(5));
+    const inner: GuardedCrossAppActuator = {
+      name: "fake",
+      calcSet: () => {},
+      writerAppend: () => {},
+    };
+    const p = policedCrossAppActuator(inner, g);
+    const sheet = join(f.docDir, "sheet.csv");
+    writeFileSync(sheet, "a");
+    p.calcSet(sheet, "A1", MARKER);
+    p.writerAppend(join(f.docDir, "report.txt"), "Total", MARKER);
+    expect(rows(g)).toEqual([
+      ["cross-app.calc-set", "write", 1, "allow", "POLICY_ALLOWED"],
+      ["cross-app.writer-append", "write", 0, "allow", "POLICY_ALLOWED"],
+    ]);
+  });
+
+  it("action-router.policy: a routed write is `write`; a malformed decision is `unknown`", () => {
+    const f = fixture();
+    const g = guardFor(f, BUDGET(5));
+    const existing = join(f.docDir, "c.csv");
+    writeFileSync(existing, "c");
+    let writes: unknown = [existing];
+    const inner: ActionPolicy = {
+      id: "pass",
+      check: () => ({ allow: true, code: "ALLOWED", reads: [], writes }) as never,
+    };
+    const p = guardedActionPolicy(inner, g);
+    const req = { route: "api", kind: "x", reads: [], writes: [] } as never;
+    p.check(req);
+    writes = "not-an-array";
+    p.check(req);
+    expect(rows(g)).toEqual([
+      ["action-router.policy", "write", 1, "allow", "POLICY_ALLOWED"],
+      ["action-router.policy", "unknown", 0, "deny", "POLICY_ACTION_UNRECOGNISED"],
+    ]);
+  });
+
+  it("plan-desktop.execute: click, type_text, press_key (key and Save), a tool off the list, typed control text", async () => {
+    const f = fixture();
+    const g = guardFor(f, BUDGET(5));
+    const p = policedPlanDesktop(planDesktop(), g, planOpts(f));
+    const at = { x: 10, y: 20 };
+    await swallow(p.execute({ tool: "click", arguments: at }));
+    await swallow(p.execute({ tool: "type_text", arguments: { ...at, text: MARKER } }));
+    await swallow(p.execute({ tool: "press_key", arguments: { ...at, key: "pagedown" } }));
+    await swallow(p.execute({ tool: "press_key", arguments: { ...at, key: "ctrl+s" } }));
+    await swallow(p.execute({ tool: "scroll", arguments: at }));
+    await swallow(p.execute({ tool: "type_text", arguments: { ...at, text: "a\u0013" } }));
+    const P = "plan-desktop.execute";
+    expect(rows(g)).toEqual([
+      [P, "click", 0, "allow", "POLICY_ALLOWED"],
+      [P, "type", 0, "allow", "POLICY_ALLOWED"],
+      [P, "key", 0, "allow", "POLICY_ALLOWED"],
+      [P, "save", 1, "allow", "POLICY_ALLOWED"],
+      [P, "unknown", 0, "deny", "POLICY_ACTION_UNRECOGNISED"],
+      [P, "unknown", 0, "deny", "POLICY_ACTION_UNRECOGNISED"],
+    ]);
+  });
+});
+
+describe("#1334: decisions and the budget", () => {
+  it("a denied action keeps its class and spends nothing: the budget reads 1, 2, then the deny", async () => {
+    const f = fixture();
+    const g = guardFor(f, BUDGET(2));
+    const p = policedPlanDesktop(planDesktop(), g, planOpts(f));
+    const save = { tool: "press_key", arguments: { x: 1, y: 1, key: "ctrl+s" } };
+    for (let i = 0; i < 3; i += 1) await swallow(p.execute(save));
+    const entries = g.effectRecord().entries;
+    let spent = 0;
+    expect(
+      entries.map((e) => {
+        spent += e.destructive;
+        return [e.effect, e.decision, spent];
+      }),
+    ).toEqual([
+      ["save", "allow", 1],
+      ["save", "allow", 2],
+      ["save", "deny", 2],
+    ]);
+    expect(entries[2]?.code).toBe("POLICY_DESTRUCTIVE_LIMIT");
+  });
+
+  it("a deny by another rule keeps the class: a Save refused by irreversible-action is `save`, 0", async () => {
+    const f = fixture();
+    const g = guardFor(f, DENY_ALL);
+    const p = policedPlanDesktop(planDesktop(), g, planOpts(f));
+    await swallow(p.execute({ tool: "press_key", arguments: { x: 1, y: 1, key: "ctrl+s" } }));
+    expect(rows(g)).toEqual([
+      ["plan-desktop.execute", "save", 0, "deny", "POLICY_IRREVERSIBLE_ACTION"],
+    ]);
+  });
+
+  it("require-approval: approved, the Save spends 1; rejected, it spends 0 (async path, track N)", async () => {
+    const f = fixture();
+    const s = brokerSetup();
+    const g = guardFor(
+      f,
+      {
+        schema: "myco.policy-config/1",
+        policies: [{ id: "ask", kind: "flagged-screen", effect: "require-approval" }],
+      },
+      { screen: () => true },
+    );
+    const p = policedAppAdapter(adapter(), g, {
+      trigger: s.trigger,
+      isCredentialTarget: () => false,
+    });
+    for (const outcome of ["approve", "reject"] as const) {
+      const held = p.act({ kind: "keyPress", keys: "ctrl+s" });
+      await flush();
+      await flush();
+      const id = s.operator.pending()[0]?.handoffId as string;
+      s.operator.resolve({ handoffId: id, outcome, via: "cli" });
+      await held;
+    }
+    expect(rows(g)).toEqual([
+      ["app-adapter.act", "save", 1, "require-approval", "POLICY_FLAGGED_SCREEN"],
+      ["app-adapter.act", "save", 0, "require-approval", "POLICY_FLAGGED_SCREEN"],
+    ]);
+  });
+
+  it("require-approval on a sync path is refused: the class is kept, nothing is spent", () => {
+    const f = fixture();
+    const g = guardFor(f, {
+      schema: "myco.policy-config/1",
+      policies: [{ id: "ask", kind: "destructive-limit", effect: "require-approval", max: 0 }],
+    });
+    const p = policedCrossAppActuator({ name: "x", calcSet: () => {}, writerAppend: () => {} }, g);
+    const sheet = join(f.docDir, "sheet.csv");
+    writeFileSync(sheet, "a");
+    void swallow(() => p.calcSet(sheet, "A1", "1"));
+    expect(rows(g)).toEqual([
+      ["cross-app.calc-set", "write", 0, "require-approval", "POLICY_DESTRUCTIVE_LIMIT"],
+    ]);
+  });
+
+  it("an engine error, a sensor that throws and a timeout are `unknown`, never omitted", async () => {
+    const f = fixture();
+    const boom: () => ActionFacts = () => {
+      throw new Error(MARKER);
+    };
+    const g = guardFor(f, BUDGET(5));
+    g.decide("linux-actuator.act", boom);
+    const sensing = guardFor(f, BUDGET(5), {
+      screen: () => {
+        throw new Error(MARKER);
+      },
+    });
+    const facts = { writes: [], deletes: [], launches: [], credentialInput: false, destructive: 0 };
+    sensing.decide("linux-actuator.act", () => ({ ...facts, effect: "type" }));
+    const slow = guardFor(f, BUDGET(5), { screen: () => new Promise(() => {}), timeoutMs: 5 });
+    await slow.decideAsync("app-adapter.act", () => ({ ...facts, effect: "click" }));
+    expect(rows(g)).toEqual([["linux-actuator.act", "unknown", 0, "deny", "POLICY_ENGINE_ERROR"]]);
+    expect(rows(sensing)).toEqual([
+      ["linux-actuator.act", "unknown", 0, "deny", "POLICY_ENGINE_ERROR"],
+    ]);
+    expect(rows(slow)).toEqual([
+      ["app-adapter.act", "unknown", 0, "deny", "POLICY_ENGINE_TIMEOUT"],
+    ]);
+  });
+
+  it("facts with no class, a class off the closed list, or a class that throws when read, are recorded as `unknown`", () => {
+    const f = fixture();
+    const g = guardFor(f, BUDGET(5));
+    const facts = { writes: [], deletes: [], launches: [], credentialInput: false, destructive: 0 };
+    g.decide("linux-actuator.act", () => facts);
+    g.decide("linux-actuator.act", () => ({ ...facts, effect: MARKER }) as unknown as ActionFacts);
+    const throwing = Object.defineProperty({ ...facts }, "effect", {
+      get: () => {
+        throw new Error(MARKER);
+      },
+    }) as ActionFacts;
+    // The decision is the engine's, unchanged; only the recorded class falls back.
+    expect(g.decide("linux-actuator.act", () => throwing).decision).toBe("allow");
+    expect(rows(g).map((r) => r[1])).toEqual(["unknown", "unknown", "unknown"]);
+    expect(JSON.stringify(g.effectRecord())).not.toContain(MARKER);
+  });
+});
+
+describe("#1334: the record is closed, and record() is unchanged", () => {
+  it("effectRecord is myco.policy.log/2: record() plus effect and destructive per entry, and nothing the agent sent", async () => {
+    const f = fixture();
+    const g = guardFor(f, BUDGET(1));
+    const p = policedPlanDesktop(planDesktop(), g, planOpts(f));
+    await swallow(p.execute({ tool: "click", arguments: { x: 123, y: 456 } }));
+    await swallow(p.execute({ tool: "type_text", arguments: { x: 1, y: 1, text: MARKER } }));
+    await swallow(p.execute({ tool: "press_key", arguments: { x: 1, y: 1, key: "ctrl+s" } }));
+    await swallow(p.execute({ tool: "press_key", arguments: { x: 1, y: 1, key: "ctrl+s" } }));
+    const effect = g.effectRecord();
+    const base = g.record();
+    expect(effect.schema).toBe(POLICY_EFFECT_LOG_SCHEMA);
+    expect(POLICY_EFFECT_LOG_SCHEMA).toBe("myco.policy.log/2");
+    const { schema: _a, entries: ea, ...restA } = effect;
+    const { schema: _b, entries: eb, ...restB } = base;
+    expect(restA).toEqual(restB);
+    expect(ea.map(({ effect: _e, destructive: _d, ...e }) => e)).toEqual(eb);
+    for (const e of ea) expect(ACTION_EFFECTS).toContain(e.effect);
+    // record() is the gate's and the episode's `/1`: exactly its five fields per entry.
+    expect(base.schema).toBe("myco.policy.log/1");
+    for (const e of eb)
+      expect(Object.keys(e).sort()).toEqual(
+        ["actionSeq", "actuator", "code", "decision", "policyId"].sort(),
+      );
+    const text = allStrings(JSON.parse(JSON.stringify(effect))).join("\n");
+    expect(text).not.toContain(MARKER);
+    expect(text).not.toContain("ctrl");
+    expect(text).not.toContain(f.root);
+    expect(JSON.stringify(effect)).not.toMatch(/\b(123|456)\b/);
+    expect(Object.isFrozen(effect)).toBe(true);
+    expect(Object.isFrozen(effect.entries[0])).toBe(true);
+  });
+
+  it("the closed set is pinned", () => {
+    expect([...ACTION_EFFECTS]).toEqual([
+      "save",
+      "key",
+      "click",
+      "type",
+      "launch",
+      "write",
+      "wait",
+      "unknown",
+    ]);
+  });
+});

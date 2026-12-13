@@ -232,6 +232,33 @@ it nor choose what it holds. `decisions` counts the whole log; `entries` holds t
   (`src/episode/closed.ts`): anything off its grammar refuses the export by path, never by value,
   so it can carry no identity, home path or host name.
 
+### In the plan run's trace (#1334)
+
+`PolicyGuard.effectRecord()` is `record()` with two more fields per entry, as
+`myco.policy.log/2`. `myco plan run --live` on the C1 desktop writes it to the trace
+(`docs/planner/plan-run.md`, "The run trace"). The run record and the episode still keep
+`record()` (`/1`), which is unchanged.
+
+- **`effect`**: the action's class, from the closed list `ACTION_EFFECTS`
+  (`src/policy/codes.ts`): `save`, `key`, `click`, `type`, `launch`, `write`, `wait` or
+  `unknown`. The reducer that judged the action names it (`src/policy/actuators.ts`), from the
+  same parse that produced its facts. A key chord is `save` exactly when `chordEffect` says
+  `save` (Ctrl+S or Meta+S). The Linux actuator's save is `save`. Any other allowed chord is
+  `key`. The cross-app and router writes are `write`, and an adapter wait is `wait`. The entry is
+  `unknown` when the reducer could not classify the action (an unrecognised chord, a malformed
+  action, a tool off the list). It is also `unknown` when the decision was reached without the
+  engine judging the action's facts (an engine error, a sensor that throws, a timeout). An entry
+  is never left out. No actuator accepts a scroll or a drag, so either one is `unknown`.
+- **`destructive`**: the destructive operations the action spent. That is what forwarding it
+  charged to the `destructive-limit` budget, read from the engine's own count before and after
+  the commit. A deny spends 0, and so does an action that was decided but never forwarded (a
+  `require-approval` with no approval). Summing `destructive` over the entries gives the budget
+  spent after each one. A denied third Save under `max: 2` reads `save` 1, `save` 1, then `save`
+  0 with `POLICY_DESTRUCTIVE_LIMIT`.
+
+Neither field changes a decision, since no rule reads `effect`. Neither carries anything the
+agent sent: no typed text, no chord, no coordinate and no path.
+
 Q's proof bundles admit O's codes as is: `POLICY_REASON_CODES` in `src/proof/closed.ts`
 appends `POLICY_DECISION_CODES` and `POLICY_AGENT_CODES`. O's `require-approval` corresponds to
 the bundle's `ask` decision.

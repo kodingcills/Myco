@@ -10,8 +10,10 @@
  * Each decision is appended to the host-side policy log as
  * `{ actionSeq, actuator, policyId, decision, code, configSha256 }`: closed values only (an
  * integer, two enums, an opaque id, a digest). Nothing the agent sent is written there or
- * returned to it. The agent-facing result of a held or refused action is `PolicyAgentCode` plus
- * the opaque policy id.
+ * returned to it. Beside each entry the guard notes the action's class (`ACTION_EFFECTS`, named
+ * by the reducer) and the destructive operations its commit spent, for the plan run's trace
+ * (`effectRecord`, `myco.policy.log/2`, #1334); `record()` and `log()` are unchanged. The
+ * agent-facing result of a held or refused action is `PolicyAgentCode` plus the opaque policy id.
  *
  * Fail closed, everywhere:
  * - the facts reducer or the screen sensor throws  -> deny, `POLICY_ENGINE_ERROR`;
@@ -29,7 +31,9 @@
 import type { PolicyPauseRequest } from "../handoff/broker.ts";
 import type { HandoffPolicy, PolicyDenial, ProposedAction } from "../handoff/policy.ts";
 import {
+  ACTION_EFFECTS,
   ACTUATOR_IDS,
+  type ActionEffect,
   type ActuatorId,
   type PolicyAgentCode,
   type PolicyDecisionCode,
@@ -120,6 +124,62 @@ export interface PolicyRecord {
   readonly truncated: boolean;
   readonly decisions: PolicyDecisionCounts;
   readonly entries: readonly PolicyRecordEntry[];
+}
+
+/**
+ * #1334: the plan-run policy log, `myco.policy.log/2` (`PolicyGuard.effectRecord`). The same
+ * record as `myco.policy.log/1`, with each entry also carrying the action's class and the
+ * destructive operations it spent. The gate's run record and the episode keep `/1`
+ * (`PolicyGuard.record`), which is unchanged.
+ */
+export const POLICY_EFFECT_LOG_SCHEMA = "myco.policy.log/2" as const;
+
+/** One decision in `myco.policy.log/2`: the `/1` entry plus `effect` and `destructive`. */
+export interface PolicyEffectRecordEntry extends PolicyRecordEntry {
+  /**
+   * The action's class, as the reducer that judged it named it (`ACTION_EFFECTS`). `unknown`
+   * when the reducer could not classify the action, or the decision was reached without the
+   * engine judging its facts (an engine error or timeout).
+   */
+  readonly effect: ActionEffect;
+  /**
+   * The destructive operations this action spent: what its forwarding charged to the
+   * `destructive-limit` budget (the engine's `spent` before and after the commit). 0 for a
+   * deny, and for an action that was decided but never forwarded (a `require-approval` with no
+   * approval). Summing it over the entries gives the budget spent after each one.
+   */
+  readonly destructive: number;
+}
+
+export interface PolicyEffectRecord extends Omit<PolicyRecord, "schema" | "entries"> {
+  readonly schema: typeof POLICY_EFFECT_LOG_SCHEMA;
+  readonly entries: readonly PolicyEffectRecordEntry[];
+}
+
+/** What `PolicyGuard` notes per decision for `effectRecord` (#1334). */
+interface EffectNote {
+  readonly effect: ActionEffect;
+  destructive: number;
+}
+
+const EFFECT_SET: ReadonlySet<string> = new Set(ACTION_EFFECTS);
+
+/**
+ * The class to record for a decision (#1334), failing closed: `unknown` without facts the engine
+ * judged, when the engine refused the facts as unrecognised, or when the reducer named no class
+ * on the closed list.
+ */
+function effectOf(facts: ActionFacts | null, d: EngineDecision): ActionEffect {
+  if (facts === null || d.code === "POLICY_ACTION_UNRECOGNISED") return "unknown";
+  let effect: unknown;
+  try {
+    effect = facts.effect;
+  } catch {
+    return "unknown";
+  }
+  return typeof effect === "string" && EFFECT_SET.has(effect)
+    ? (effect as ActionEffect)
+    : "unknown";
 }
 
 /** The trial a guard is bound to, as the gate binds its own (`{ runId, taskId }`). */
@@ -219,6 +279,8 @@ export class PolicyGuard {
   readonly #timeoutMs: number;
   readonly #trial: PolicyTrial;
   readonly #log: PolicyLogEntry[] = [];
+  /** #1334: per log entry (same index), the action's class and what it spent. Host-side only. */
+  readonly #effects: EffectNote[] = [];
   #seq = 0;
 
   /** Use `startPolicy`; the constructor is for tests that build an engine directly. */
@@ -258,7 +320,12 @@ export class PolicyGuard {
     return this.#engine.scope;
   }
 
-  #record(actuator: ActuatorId, d: EngineDecision, hold: DestructiveHold = NO_HOLD): GuardDecision {
+  #record(
+    actuator: ActuatorId,
+    d: EngineDecision,
+    hold: DestructiveHold = NO_HOLD,
+    facts: ActionFacts | null = null,
+  ): GuardDecision {
     this.#seq += 1;
     this.#log.push(
       Object.freeze({
@@ -270,6 +337,8 @@ export class PolicyGuard {
         configSha256: this.#engine.configSha256,
       }),
     );
+    const note: EffectNote = { effect: effectOf(facts, d), destructive: 0 };
+    this.#effects.push(note);
     return Object.freeze({
       decision: d.decision,
       code: d.code,
@@ -278,7 +347,32 @@ export class PolicyGuard {
         d.decision === "allow"
           ? null
           : Object.freeze({ code: AGENT_CODE[d.decision], policyId: d.policyId }),
-      hold,
+      hold: this.#spending(hold, note),
+    });
+  }
+
+  /**
+   * #1334: the same hold, which also notes what its commit spent. The count is read from the
+   * engine's own accounting (`usage().spent` before and after the commit, one synchronous step),
+   * so the log records exactly what the budget was charged, never a re-derived figure. A hold
+   * released, or settled a second time, charges nothing and notes nothing.
+   */
+  #spending(hold: DestructiveHold, note: EffectNote): DestructiveHold {
+    const engine = this.#engine;
+    let open = true;
+    return Object.freeze({
+      commit(): void {
+        if (!open) return;
+        open = false;
+        const before = engine.usage().spent;
+        hold.commit();
+        note.destructive = engine.usage().spent - before;
+      },
+      release(): void {
+        if (!open) return;
+        open = false;
+        hold.release();
+      },
     });
   }
 
@@ -304,7 +398,7 @@ export class PolicyGuard {
     } catch {
       return this.#record(actuator, this.#fail("POLICY_ENGINE_ERROR"));
     }
-    return this.#record(actuator, verdict.decision, verdict.hold);
+    return this.#record(actuator, verdict.decision, verdict.hold, facts);
   }
 
   /** Synchronous decision (sync actuators). An async sensor reading is a denial. */
@@ -448,6 +542,38 @@ export class PolicyGuard {
       configSha256: this.#engine.configSha256,
       truncated: this.#log.length > MAX_POLICY_RECORD_ENTRIES,
       decisions: this.#counts(),
+      entries: Object.freeze(entries),
+    });
+  }
+
+  /**
+   * #1334: the decision log as the plan run's trace keeps it (`myco.policy.log/2`): `record()`,
+   * with each entry also carrying its action's class and the destructive operations it spent,
+   * so a reader can reconstruct the `destructive-limit` budget from the trace. Built field by
+   * field like `record()`: closed values and integers only, nothing the agent sent (no typed
+   * text, no chord, no coordinate, no path).
+   */
+  effectRecord(): PolicyEffectRecord {
+    const base = this.record();
+    const entries = base.entries.map((e, i): PolicyEffectRecordEntry => {
+      const note = this.#effects[i];
+      return Object.freeze({
+        actionSeq: e.actionSeq,
+        actuator: e.actuator,
+        policyId: e.policyId,
+        decision: e.decision,
+        code: e.code,
+        effect: note?.effect ?? "unknown",
+        destructive: note?.destructive ?? 0,
+      });
+    });
+    return Object.freeze({
+      schema: POLICY_EFFECT_LOG_SCHEMA,
+      runId: base.runId,
+      taskId: base.taskId,
+      configSha256: base.configSha256,
+      truncated: base.truncated,
+      decisions: base.decisions,
       entries: Object.freeze(entries),
     });
   }

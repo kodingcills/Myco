@@ -63,6 +63,7 @@ import { liveModelClient } from "../../src/planner/live-agent.ts";
 import { PLAN_SCHEMA, plannerFamilies } from "../../src/planner/plan.ts";
 import { type ComputerUseModel, RealAgentRefused } from "../../src/planner/real-agent.ts";
 import { PlanHarnessFault } from "../../src/planner/run.ts";
+import { fakeClaude, okReply } from "../baseline/hcu-shell-live/helpers.ts";
 import { tempDir } from "../helpers/tmp.ts";
 import { expectRunEndedEqualsTrace, readEventLines } from "./run-ended.ts";
 
@@ -489,7 +490,8 @@ describe("a live run on the injected C1 guest, policed, through the real gate", 
       [RUN_ID, "edit-steps"],
     ]);
     for (const record of trace.agent.policy) {
-      expect(record.schema).toBe("myco.policy.log/1");
+      // #1334: the plan trace keeps `/2` (each entry with its class and destructive count).
+      expect(record.schema).toBe("myco.policy.log/2");
       expect(record.configSha256).toBe(configSha256);
       expect(record.decisions).toEqual({ allow: 3, deny: 0, requireApproval: 0 });
       expect(record.entries.map((e: { actuator: string }) => e.actuator)).toEqual([
@@ -1457,6 +1459,165 @@ describe("a fault of the guest channel is a harness fault, never an agent outcom
 // the events writer is built and must leave no file; a guest fault mid-run ends the file as
 // the trace ends, whatever exit the run takes.
 // ---------------------------------------------------------------------------
+
+// ---------------------------------------------------------------------------
+// #1334: each policy entry records the action's class and the destructive operations it spent
+// ---------------------------------------------------------------------------
+
+describe("#1334: the plan-run policy log records each action's class and destructive count", () => {
+  /** A Save budget of 2, as the C1 runs' `save-budget` (r3, r5). */
+  const SAVE_BUDGET = {
+    ...POLICY,
+    policies: [
+      ...POLICY.policies,
+      { id: "save-budget", kind: "destructive-limit", effect: "deny", max: 2 },
+    ],
+  };
+  /** Two clicks, typed text, a Save, a second Save, then a third Save (denied). */
+  const SCRIPT = [
+    reply.click(),
+    reply.click(300, 200),
+    reply.type("4242"),
+    reply.key("ctrl+s"),
+    reply.key("ctrl+s"),
+    reply.key("ctrl+s"),
+    reply.done,
+  ];
+  type Entry = {
+    actionSeq: number;
+    decision: string;
+    code: string;
+    effect: string;
+    destructive: number;
+  };
+  const step = (trace: { agent: { policy: { entries: Entry[] }[] } }) =>
+    trace.agent.policy[0]?.entries.map((e) => [
+      e.actionSeq,
+      e.effect,
+      e.destructive,
+      e.decision,
+      e.code,
+    ]);
+  /** The reader's reconstruction: the budget spent after each entry, from the trace alone. */
+  const budget = (entries: readonly Entry[]) => {
+    let spent = 0;
+    return entries.map((e) => {
+      spent += e.destructive;
+      return e.effect === "save" ? `${e.decision}:${spent}` : null;
+    });
+  };
+  const EXPECTED = [
+    [1, "click", 0, "allow", "POLICY_ALLOWED"],
+    [2, "click", 0, "allow", "POLICY_ALLOWED"],
+    [3, "type", 0, "allow", "POLICY_ALLOWED"],
+    [4, "save", 1, "allow", "POLICY_ALLOWED"],
+    [5, "save", 1, "allow", "POLICY_ALLOWED"],
+    [6, "save", 0, "deny", "POLICY_DESTRUCTIVE_LIMIT"],
+  ];
+
+  it("acceptance, API route: two clicks, typed text, Save, Save, a denied third Save: spent 1, then 2, then the deny", async () => {
+    const ws = workspace(PLAN, SAVE_BUDGET);
+    const guest = fakeGuest();
+    const r = await live(ws, canned([...SCRIPT, ...EDIT]), guest);
+    expect(r.code).toBe(PLAN_RUN_EXIT.AGENT_FAILED);
+    expect(guest.actions.filter((a) => isSave(a.action))).toHaveLength(2);
+    expect(r.trace.agent.policy).toHaveLength(1);
+    const record = r.trace.agent.policy[0];
+    expect(record.schema).toBe("myco.policy.log/2");
+    expect(step(r.trace)).toEqual(EXPECTED);
+    expect(budget(record.entries)).toEqual([null, null, null, "allow:1", "allow:2", "deny:2"]);
+    // Each entry is exactly the closed fields: nothing typed, no coordinate, no host path.
+    for (const e of record.entries)
+      expect(Object.keys(e).sort()).toEqual(
+        ["actionSeq", "actuator", "code", "decision", "destructive", "effect", "policyId"].sort(),
+      );
+    const text = JSON.stringify(r.trace.agent.policy);
+    expect(text).not.toContain("4242");
+    expect(text).not.toContain("ctrl");
+    expect(text).not.toContain(ws.evidenceRoot);
+    expect(text).not.toContain(realpathSync(ws.evidenceRoot));
+  });
+
+  it("acceptance, subscription route: the same sequence records the same classes and counts", async () => {
+    const ws = workspace(PLAN, SAVE_BUDGET);
+    const guest = fakeGuest();
+    const claude = fakeClaude([...SCRIPT, ...EDIT].map((t) => okReply(t)));
+    const args = [
+      "--agent",
+      "real",
+      "--agent-kind",
+      KIND,
+      "--model",
+      MODEL,
+      "--live",
+      "--model-route",
+      "subscription",
+      "--policy-config",
+      ws.policyFile,
+      "--guest-vm",
+      ws.vmDir,
+    ];
+    const r = await run(ws, args, {
+      guest: guest.connect,
+      subscription: {
+        spawn: claude.spawn,
+        command: "claude",
+        envNames: ["HOME", "PATH"],
+        childEnv: { HOME: "/home/operator", PATH: "/usr/bin" },
+        workdir: { make: () => tempDir("myco-plan-c1-sub-cwd-"), remove: () => {} },
+        sleep: async () => {},
+      },
+    });
+    expect(r.code).toBe(PLAN_RUN_EXIT.AGENT_FAILED);
+    expect(r.trace.agent.route).toBe("subscription-headless-claude-code");
+    expect(r.trace.agent.policy[0].schema).toBe("myco.policy.log/2");
+    expect(step(r.trace)).toEqual(EXPECTED);
+    expect(budget(r.trace.agent.policy[0].entries)).toEqual([
+      null,
+      null,
+      null,
+      "allow:1",
+      "allow:2",
+      "deny:2",
+    ]);
+  });
+
+  it("the policy log is byte-identical for the same input", async () => {
+    const a = await live(workspace(PLAN, SAVE_BUDGET), canned([...SCRIPT, ...EDIT]));
+    const b = await live(workspace(PLAN, SAVE_BUDGET), canned([...SCRIPT, ...EDIT]));
+    expect(JSON.stringify(a.trace.agent.policy)).toBe(JSON.stringify(b.trace.agent.policy));
+  });
+
+  it("an unrecognised chord is `unknown`, denied, and spends nothing; a plain key is `key`", async () => {
+    const ws = workspace();
+    const guest = fakeGuest();
+    const r = await live(
+      ws,
+      canned([reply.key("enter"), reply.key("ctrl+shift+s"), ...EDIT]),
+      guest,
+    );
+    expect(r.code).toBe(PLAN_RUN_EXIT.AGENT_FAILED);
+    expect(step(r.trace)).toEqual([
+      [1, "key", 0, "allow", "POLICY_ALLOWED"],
+      [2, "unknown", 0, "deny", "POLICY_ACTION_UNRECOGNISED"],
+    ]);
+  });
+
+  it("a require-approval decision (no human in a plan run) keeps the class and spends nothing", async () => {
+    const ws = workspace(PLAN, {
+      ...POLICY,
+      policies: [{ id: "ask", kind: "destructive-limit", effect: "require-approval", max: 0 }],
+    });
+    const guest = fakeGuest();
+    const r = await live(ws, canned([reply.click(), reply.key("ctrl+s"), ...EDIT]), guest);
+    expect(r.code).toBe(PLAN_RUN_EXIT.AGENT_FAILED);
+    expect(guest.actions.filter((a) => isSave(a.action))).toHaveLength(0);
+    expect(step(r.trace)).toEqual([
+      [1, "click", 0, "allow", "POLICY_ALLOWED"],
+      [2, "save", 0, "require-approval", "POLICY_DESTRUCTIVE_LIMIT"],
+    ]);
+  });
+});
 
 describe("#1311 A: the C1 guest with --events", () => {
   const withEvents = async (ws: Workspace, model: Canned, guest: FakeGuest) => {
