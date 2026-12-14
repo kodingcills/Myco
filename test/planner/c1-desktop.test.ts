@@ -38,6 +38,7 @@ import { documentCsv } from "../../src/gate/calc-document.ts";
 import { buildRegistry } from "../../src/gate/gate.ts";
 import { MS_SPEC } from "../../src/gate/multistep-demo.ts";
 import {
+  C1_HARNESS_FAULT_CODES,
   C1_NO_ORIGINAL,
   C1_READ_MAX_BYTES,
   C1_SAVE_SETTLE_MS,
@@ -2080,8 +2081,212 @@ describe("#1339: the guest log records the delivery the channel answered, as clo
         windowsBefore: null,
         windowsAfter: null,
         saveTaken: null,
+        // A background delivery has no foreground record (#1350).
+        foreground: null,
       },
     ]);
+  });
+});
+
+describe("#1350: the foreground record over the channel seam (closed codes, fail closed)", () => {
+  type Entry = Record<string, unknown>;
+  const firstStep = (trace: { agent: { guest: { actions: Entry[] }[] } }) =>
+    trace.agent.guest[0]?.actions ?? [];
+  const TARGET = { kind: "target", windowClass: "calc-frame" };
+  const VERIFIED = {
+    verified: true,
+    atChord: TARGET,
+    after: { kind: "other", windowClass: "console" },
+  };
+
+  /** The unit fake, with a channel that answers `foreground` on every key. */
+  function withForeground(foreground: unknown, outcome = "delivered"): FakeGuest {
+    const base = fakeGuest();
+    return {
+      ...base,
+      connect: async (target) => {
+        const conn = await base.connect(target);
+        return {
+          ...conn,
+          channel: {
+            screenshot: () => conn.channel.screenshot(),
+            async execute(action) {
+              const done = await conn.channel.execute(action);
+              if (action.tool !== "press_key") return done;
+              return { ...done, outcome, deliveryMode: "foreground", escalated: true, foreground };
+            },
+          },
+        } as C1GuestConnection;
+      },
+    };
+  }
+
+  it("a verified record is logged as given, on the escalated key only", async () => {
+    const r = await live(workspace(), canned([...EDIT, ...EDIT]), withForeground(VERIFIED));
+    expect(r.code).toBe(PLAN_RUN_EXIT.ALL_VERIFIED);
+    expect(firstStep(r.trace).map((a) => a.foreground)).toEqual([null, null, VERIFIED]);
+  });
+
+  it("a record that says not verified halts guest-foreground-unverified, with the action and its foreground logged", async () => {
+    const unverified = {
+      verified: false,
+      atChord: { kind: "other", windowClass: "console" },
+      after: null,
+    };
+    const r = await live(
+      workspace(),
+      canned([...EDIT, ...EDIT]),
+      withForeground(unverified, "routing-refused"),
+    );
+    expect(r.code).toBe(PLAN_RUN_EXIT.HARNESS_HALT);
+    expect(r.trace.outcome).toBeNull();
+    expect(r.trace.refusal?.code).toBe("guest-foreground-unverified");
+    const log = firstStep(r.trace);
+    expect(log).toHaveLength(3);
+    expect(log[2]).toMatchObject({
+      outcome: "routing-refused",
+      copy: "unknown",
+      documentModified: null,
+      saveTaken: null,
+      windowsAfter: null,
+      foreground: unverified,
+    });
+  });
+
+  it("verified, then Cua refuses the foreground attempt: guest-routing-refused, and today the refused key logs no action (round 1 N2)", async () => {
+    const r = await live(
+      workspace(),
+      canned([...EDIT, ...EDIT]),
+      withForeground(VERIFIED, "routing-refused"),
+    );
+    expect(r.code).toBe(PLAN_RUN_EXIT.HARNESS_HALT);
+    expect(r.trace.outcome).toBeNull();
+    expect(r.trace.refusal?.code).toBe("guest-routing-refused");
+    // Pins today's behaviour (as on main): the two background actions before it are logged,
+    // the refused key is not, so its foreground record is lost. Follow-up N2 may change this.
+    const log = firstStep(r.trace);
+    expect(log).toHaveLength(2);
+    expect(log.map((a) => a.foreground)).toEqual([null, null]);
+  });
+
+  it.each([
+    ["verified not a boolean", { ...VERIFIED, verified: "yes-off-list" }],
+    [
+      "a kind off the list",
+      { ...VERIFIED, atChord: { kind: "kind-off-list", windowClass: "console" } },
+    ],
+    ["a class off the list", { ...VERIFIED, after: { kind: "other", windowClass: "C:\\secret" } }],
+    // The two rows below exercise the snapshot's closed `kind` list on its own (round 1 B1):
+    // on `after` of a verified record, and on an unverified `atChord`, no other rule halts them.
+    [
+      "a kind off the list after the key",
+      { ...VERIFIED, after: { kind: "C:\\secret-off-list", windowClass: "console" } },
+    ],
+    [
+      "a kind off the list on an unverified record",
+      {
+        verified: false,
+        atChord: { kind: "C:\\secret-off-list", windowClass: "console" },
+        after: null,
+      },
+    ],
+    [
+      "verified, but another window at the key",
+      { ...VERIFIED, atChord: { kind: "other", windowClass: "console" } },
+    ],
+    ["verified, but no window read at the key", { ...VERIFIED, atChord: null }],
+    [
+      "verified, with no foreground at the key",
+      { ...VERIFIED, atChord: { kind: "none", windowClass: "none" } },
+    ],
+    ["not an object", "foreground-off-list"],
+    ["null", null],
+  ])(
+    "%s: fail closed, HARNESS_HALT guest-foreground-unverified, logged null, no value in the trace",
+    async (_n, foreground) => {
+      const r = await live(workspace(), canned([...EDIT, ...EDIT]), withForeground(foreground));
+      expect(r.code).toBe(PLAN_RUN_EXIT.HARNESS_HALT);
+      expect(r.trace.refusal?.code).toBe("guest-foreground-unverified");
+      expect(firstStep(r.trace).at(2)).toMatchObject({ foreground: null, copy: "unknown" });
+      const text = JSON.stringify(r.trace);
+      for (const leak of ["off-list", "secret", "yes-"]) expect(text).not.toContain(leak);
+    },
+  );
+
+  // Round 2 B2: the desktop rebuilds the record and each snapshot from the closed codes, and
+  // that rebuild is the only thing that drops any other key a channel puts on them. A channel
+  // that passed a title, a handle or a pid along must not get one into the guest log.
+  it("X1: extra keys on a verified record's snapshots are dropped, never logged (round 2 B2, M14)", async () => {
+    const rec = {
+      verified: true,
+      atChord: {
+        kind: "target",
+        windowClass: "calc-frame",
+        title: "C:\\secret-title",
+        hwnd: 197248,
+      },
+      after: { kind: "other", windowClass: "console", pid: 5616 },
+    };
+    const r = await live(workspace(), canned([...EDIT, ...EDIT]), withForeground(rec));
+    expect(r.code).toBe(PLAN_RUN_EXIT.ALL_VERIFIED);
+    expect(firstStep(r.trace)[2]?.foreground).toEqual({
+      verified: true,
+      atChord: TARGET,
+      after: { kind: "other", windowClass: "console" },
+    });
+    const text = JSON.stringify(r.trace);
+    for (const leak of ["secret", "197248", "5616", "hwnd", "title"])
+      expect(text).not.toContain(leak);
+  });
+
+  it("X1b: extra keys on an unverified record's snapshot are dropped too, on the halt (round 2 B2, M14)", async () => {
+    const rec = {
+      verified: false,
+      atChord: { kind: "other", windowClass: "console", title: "C:\\secret-title", hwnd: 90 },
+      after: null,
+    };
+    const r = await live(workspace(), canned([...EDIT, ...EDIT]), withForeground(rec));
+    expect(r.code).toBe(PLAN_RUN_EXIT.HARNESS_HALT);
+    expect(r.trace.refusal?.code).toBe("guest-foreground-unverified");
+    expect(firstStep(r.trace)[2]?.foreground).toEqual({
+      verified: false,
+      atChord: { kind: "other", windowClass: "console" },
+      after: null,
+    });
+    const text = JSON.stringify(r.trace);
+    for (const leak of ["secret", "hwnd", "title"]) expect(text).not.toContain(leak);
+  });
+
+  it("X2: extra keys on the record itself are dropped (round 2 B2, M27)", async () => {
+    const rec = {
+      verified: true,
+      atChord: TARGET,
+      after: null,
+      title: "C:\\secret-title",
+      hwnd: 197248,
+      pid: 5616,
+    };
+    const r = await live(workspace(), canned([...EDIT, ...EDIT]), withForeground(rec));
+    expect(r.code).toBe(PLAN_RUN_EXIT.ALL_VERIFIED);
+    expect(firstStep(r.trace)[2]?.foreground).toEqual({
+      verified: true,
+      atChord: TARGET,
+      after: null,
+    });
+    const text = JSON.stringify(r.trace);
+    for (const leak of ["secret", "197248", "5616", "hwnd", "title"])
+      expect(text).not.toContain(leak);
+  });
+
+  it("X3: a verified record whose `after` reads no foreground ({none, none}) is valid (round 2 N-a, M12)", async () => {
+    const rec = { verified: true, atChord: TARGET, after: { kind: "none", windowClass: "none" } };
+    const r = await live(workspace(), canned([...EDIT, ...EDIT]), withForeground(rec));
+    expect(r.code).toBe(PLAN_RUN_EXIT.ALL_VERIFIED);
+    expect(firstStep(r.trace)[2]?.foreground).toEqual(rec);
+  });
+
+  it("the code is a closed C1 harness fault", () => {
+    expect(C1_HARNESS_FAULT_CODES).toContain("guest-foreground-unverified");
   });
 });
 
@@ -2202,6 +2407,27 @@ describe("#1344: the save check and the Cua observations over the channel seam",
       } else expect(settles).toEqual([]);
     },
   );
+
+  // Round 3 (the hunt after #1351 round 2 B2): like the foreground record, the attempt classes
+  // and the window list are rebuilt from the closed codes, and the rebuild is the only thing that
+  // drops any other key a channel puts on them. A title, a handle or a pid must not reach the log.
+  it("extra keys on an attempt class and on a window list are dropped, never logged (round 3, G6 and G7)", async () => {
+    const ws = workspace();
+    const leaky = { title: "C:\\secret-title", hwnd: 197248, pid: 5616 };
+    const r = await live(
+      ws,
+      canned([...EDIT, ...EDIT]),
+      observed([{ ...ATTEMPT, ...leaky }], () => ({ ...WINDOWS, ...leaky })),
+    );
+    expect(r.code).toBe(PLAN_RUN_EXIT.ALL_VERIFIED);
+    const log = firstStep(r.trace);
+    expect(log.map((a) => a.cua)).toEqual([[ATTEMPT], [ATTEMPT], [ATTEMPT]]);
+    expect(log.map((a) => a.windowsBefore)).toEqual([null, null, WINDOWS]);
+    expect(log.map((a) => a.windowsAfter)).toEqual([null, null, WINDOWS]);
+    const text = JSON.stringify(r.trace);
+    for (const leak of ["secret", "197248", "5616", "hwnd", "title"])
+      expect(text).not.toContain(leak);
+  });
 
   it("a window list that throws is logged null and never halts the run", async () => {
     const ws = workspace();

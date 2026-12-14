@@ -682,6 +682,28 @@ order. The log is `myco.planner.c1-guest-log/1`: the run and step, and per forwa
   `documentModified: false` is a pending-edit Save that did not take. Null when the Save was not
   judged: no edit pending with the flag `false`, or no flag reading before it. See "The save
   check" below.
+- `foreground` (#1350; a foreground escalation only, else null): `verified`, whether Calc's
+  window was raised by its handle and found holding the foreground before the key was sent, and
+  the window holding the foreground at the key (`atChord`) and right after Cua answered
+  (`after`), each as `kind` (`target`: the Calc window the run drives; `calc`: another window of
+  Calc's pid, a dialog; `other`; `none`) and `windowClass` (`calc-frame`, `calc-other`,
+  `console`, `other`, `none`), or null when it could not be read. No handle, pid or title is
+  kept. See "The foreground escalation" below.
+
+### The foreground escalation (#1350)
+
+Cua refuses a key chord on Calc's window in the background (`background_unavailable`) and the
+desktop retries it once in the foreground. A foreground key goes to whichever window holds the
+foreground when it arrives. In run `c1-live-001-r8` myco-agent's own `python.exe` console sat
+over Calc, the Save was reported delivered, and Calc never saw it. So before the foreground
+retry, the plan run asks myco-agent (`foreground`, which runs in the interactive session and
+sends no key) to raise the Calc window the run drives, by its handle, and reads the foreground
+back. The key is sent only when Calc's window, or Calc's own dialog in front of it, holds the
+foreground. Otherwise the key is not sent and the run halts `guest-foreground-unverified`, with
+the action logged and its `foreground` record (`verified: false`). An agent on the guest that
+predates the `foreground` op halts the same way at the first escalation: deploy the agent tree
+from this repo before a live C1 run. A Save that reached Calc's window and still did not take
+halts `guest-save-not-taken`, as before.
 
 It holds no key and nothing the agent sent. Calc sets its modified flag only when a cell edit
 is committed (Enter, Tab, or a Save that reaches Calc, which commits first); text still in the
@@ -1197,6 +1219,7 @@ coordinator ruling on #1327 round 1). It was listed as the agent's at 87aa964a.
 | The delivery layer refuses to route a valid action (`routing-refused`) | `guest-routing-refused` | harness |
 | A watched file's read-back fails or answers no bytes | `guest-readback` | harness |
 | A delivered Save chord on a document Calc flagged modified, with no dialog listed before it, neither changes the copy nor clears the flag within the settle reads (#1344) | `guest-save-not-taken` | harness |
+| A foreground escalation where Calc's window could not be raised and verified to hold the foreground (another window holds it, or the foreground cannot be read); the key is not sent (#1350) | `guest-foreground-unverified` | harness |
 | The host filesystem fails at the disk check or while the read-back lands, with any errno but ENOTDIR or ENAMETOOLONG (and ENOENT at the check) | `host-landing-io` | harness |
 | A `delivered-stalled` action (the input landed, unconfirmed) | (none) | goes on: read back and landed |
 | A watched file's read-back is over the cap | (none) | agent: `AGENT_FAILED` |

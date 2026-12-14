@@ -41,6 +41,7 @@ always answers and keeps serving.
 | `write_file` | `path`, `data_b64` | `bytes` |
 | `kill` | `pid?` or `image_name` | `killed[]` |
 | `uno_eval` | `call`, `sheet?`, `cell?`, `socket?` | UNO readback (`get_value`, `get_string`, `get_error`, `is_modified`) |
+| `foreground` | `hwnd?` and `pid?` (together) | `hwnd`, `pid`, `class` of the window holding the foreground; `raised` (null when nothing was named). Given a window, raises it by its handle first (refused unless it is a window of `pid`), sending no key, and restoring it only when minimised (#1350) |
 
 `read_file`/`write_file` take arbitrary absolute paths by design — fixtures and
 artifacts live outside any single root. The agent is loopback-only and

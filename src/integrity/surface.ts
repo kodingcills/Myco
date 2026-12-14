@@ -97,6 +97,7 @@ export const MYCO_AGENT_OPS: Readonly<Record<string, ToolClass>> = {
   write_file: { reach: "guest", note: "ANY guest path (unconfined)" },
   kill: { reach: "guest", note: "guest process" },
   uno_eval: { reach: "guest", note: "read-only UNO calls" },
+  foreground: { reach: "guest", note: "reads, or raises by handle, the guest foreground window" },
 };
 
 /** Claude Code built-in tools. A gated M2 run grants none of the host-reaching ones. */

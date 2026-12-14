@@ -43,6 +43,13 @@ class OpsBackend(abc.ABC):
     def uno_eval(self, call, sheet=None, cell=None, socket=None):
         ...
 
+    def foreground(self, hwnd=None, pid=None):
+        """#1350: the foreground window as {hwnd, pid, class, raised}; raise `hwnd` first when
+        given. Not abstract, so a backend without it answers OP_FAILED, never a guess."""
+        from .protocol import OpError
+
+        raise OpError("OP_FAILED", "foreground is not supported by this backend")
+
 
 def select_backend(name=None):
     if name is None:

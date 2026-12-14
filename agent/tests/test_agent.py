@@ -240,3 +240,52 @@ def test_windows_backend_import_fails_clean_off_windows():
 
     with pytest.raises(RuntimeError):
         windows_backend.WindowsBackend()
+
+
+# ----------------------------------------------------------------- foreground (#1350)
+
+def test_foreground_raises_the_named_window_and_reports_the_holder(client, backend):
+    backend.set_desktop({77: (4242, "SALFRAME"), 90: (5616, "ConsoleWindowClass")}, 90)
+    r = client.request(req("foreground"))
+    assert r["ok"] is True
+    assert r["result"] == {"hwnd": 90, "pid": 5616, "class": "ConsoleWindowClass", "raised": None}
+    r = client.request(req("foreground", hwnd=77, pid=4242))
+    assert r["ok"] is True
+    assert r["result"] == {"hwnd": 77, "pid": 4242, "class": "SALFRAME", "raised": True}
+
+
+def test_foreground_raise_that_does_not_take_reports_the_holder(client, backend):
+    backend.set_desktop({77: (4242, "SALFRAME"), 90: (5616, "ConsoleWindowClass")}, 90, False)
+    r = client.request(req("foreground", hwnd=77, pid=4242))
+    assert r["result"] == {"hwnd": 90, "pid": 5616, "class": "ConsoleWindowClass", "raised": False}
+
+
+@pytest.mark.parametrize(
+    "params",
+    [{"hwnd": 77}, {"pid": 4242}, {"hwnd": 0, "pid": 4242}, {"hwnd": 77, "pid": -1},
+     {"hwnd": True, "pid": 4242}, {"hwnd": "77", "pid": 4242}],
+)
+def test_foreground_bad_params_are_bad_request(client, backend, params):
+    backend.set_desktop({77: (4242, "SALFRAME")}, 77)
+    r = client.request(req("foreground", **params))
+    assert r["ok"] is False
+    assert r["error"]["code"] == BAD_REQUEST
+
+
+def test_foreground_refuses_a_handle_that_is_not_a_window_of_the_pid(client, backend):
+    backend.set_desktop({77: (4242, "SALFRAME"), 90: (5616, "ConsoleWindowClass")}, 90)
+    r = client.request(req("foreground", hwnd=90, pid=4242))
+    assert r["ok"] is False
+    assert r["error"]["code"] == "OP_FAILED"
+    r = client.request(req("foreground"))
+    assert r["result"]["hwnd"] == 90  # nothing was raised
+
+
+def test_foreground_not_supported_is_op_failed():
+    class Bare(OpsBackend):
+        ping = session_info = launch = uia_tree = uia_invoke = lambda *a, **k: None
+        screenshot = read_file = write_file = kill = uno_eval = lambda *a, **k: None
+
+    r = handle_request(json.dumps(req("foreground")), Bare(), TOKEN)
+    assert r["ok"] is False
+    assert r["error"]["code"] == "OP_FAILED"
