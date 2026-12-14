@@ -20,7 +20,10 @@
 # MASTER_LOGIN in with `cp` as LOGIN_NAME, mode 600; lists the dir's entry names and refuses
 # unless they are exactly [LOGIN_NAME]; writes STAMP with those names and removedAtEnd null;
 # prints the dir's path. create ignores HUP, INT, QUIT and TERM once its arguments are checked
-# and ROOT is found empty, so an interrupt never leaves a dir the driver does not know of.
+# and ROOT is found empty, before its mkdir, so none of these four signals can stop it between
+# the mkdir and its exit: once the dir exists, create runs to its end. The driver runs create as
+# a plain command (no command substitution), defers these signals until create returns, and
+# names the dir itself (ROOT/RUN_ID), so none of them leaves a dir the driver does not know of.
 #
 # finish: run by the driver after every process of the trial is gone. If the trial's login file
 # differs from MASTER_LOGIN (`cmp -s`, a comparison only), it copies it back over MASTER_LOGIN
@@ -95,8 +98,8 @@ case $cmd in
     # One trial at a time: anything left in ROOT is an earlier trial that did not finish.
     if [ -n "$(ls -A -- "$root")" ]; then refuse CLAUDE_CONFIG_LEFTOVER 3; fi
     # From here to the end, HUP, INT, QUIT and TERM are ignored, as in finish, by this script
-    # and by the mkdir, cp and chmod it runs, so an interrupt can never stop create between the
-    # mkdir and the printf and leave a dir the driver does not know of. The driver defers the
+    # and by the mkdir, cp and chmod it runs, so none of these four signals can stop create
+    # between the mkdir and its exit. The driver runs create as a plain command, defers the
     # signal until create has returned and it holds the dir, then finishes the dir as usual.
     trap '' HUP INT QUIT TERM
     dir=$root/$run_id

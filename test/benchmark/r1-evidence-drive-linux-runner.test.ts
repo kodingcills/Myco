@@ -2275,6 +2275,76 @@ const progressOf = (f: Fixture) =>
 const g4Stamp = (f: Fixture) =>
   JSON.parse(readFileSync(join(f.results, "drive-logs", RUN_ID, "claude-config.json"), "utf8"));
 
+/**
+ * #1349 round 3 F1: the G4 signal tests. Each of the four signals the driver and
+ * scripts/r2-claude-config.sh handle, with the driver's exit for it. They run the driver, and
+ * every `bash` it calls (create and finish among them), under /bin/bash, the driver's shebang:
+ * Apple's bash 3.2 on macOS (the trial Mac's), the system bash on Linux.
+ */
+const R2_CONFIG_SCRIPT = join(ROOT, "scripts/r2-claude-config.sh");
+const G4_SIGNALS = [
+  ["INT", 130],
+  ["TERM", 143],
+  ["HUP", 129],
+  ["QUIT", 131],
+] as const;
+const SYSTEM_BASH_VERSION = spawnSync("/bin/bash", ["-c", 'printf %s "$BASH_VERSION"'], {
+  encoding: "utf8",
+}).stdout;
+function useSystemBash(f: Fixture): void {
+  symlinkSync("/bin/bash", join(f.bin, "bash"));
+}
+/** A shim for `tool` on PATH that runs `action` when its last argument is $VAR, then the real tool. */
+function writeSignalShim(f: Fixture, tool: string, envVar: string, action: string): void {
+  const real = [`/usr/bin/${tool}`, `/bin/${tool}`].find((p) => existsSync(p)) as string;
+  writeFileSync(
+    join(f.bin, tool),
+    `#!/bin/bash
+if [ -n "\${${envVar}:-}" ] && [ "\${@: -1}" = "$${envVar}" ]; then ${action}; fi
+exec ${real} "$@"
+`,
+    { mode: 0o755 },
+  );
+}
+/** The driver under /bin/bash in its own session, so a signal to its group never reaches vitest. */
+function spawnDriverDetached(f: Fixture, env: Record<string, string>): ChildProcess {
+  const child = spawn("/bin/bash", [DRIVER, ...f.args], {
+    env: { ...f.env, ...env },
+    stdio: "ignore",
+    detached: true,
+  });
+  spawned.push(child);
+  return child;
+}
+/**
+ * The next trial (another run id) is not refused: create makes its dir, it launches, and finish
+ * removes the dir. (The fixture's stub stamp names the first run id, so the next trial's stamp
+ * check then refuses it, exit 24, after its finish. That refusal is the fixture's, not G4's.)
+ */
+function expectNextTrialRuns(f: Fixture, b: R2Box): void {
+  const next = [...f.args];
+  next[6] = "r2-next";
+  const n = spawnSync("/bin/bash", [DRIVER, ...next], {
+    encoding: "utf8",
+    timeout: 90_000,
+    env: { ...f.env, ...b.env },
+  });
+  expect(n.stderr).not.toContain("CLAUDE_CONFIG_NOT_FRESH");
+  expect(n.status, n.stderr).not.toBe(3);
+  const progress = readFileSync(
+    join(f.results, "drive-logs", `r2-next-${TASK}`, "progress.log"),
+    "utf8",
+  );
+  for (const mark of ["CLAUDE_CONFIG_CREATED", "LAUNCH_START", "CLAUDE_CONFIG_REMOVED"])
+    expect(progress).toContain(mark);
+  expect(readdirSync(b.root)).toEqual([]);
+  expect(
+    JSON.parse(
+      readFileSync(join(f.results, "drive-logs", `r2-next-${TASK}`, "claude-config.json"), "utf8"),
+    ),
+  ).toMatchObject({ entriesAtLaunch: [R2_LOGIN], removedAtEnd: true });
+}
+
 describe("R2 G4: the driver's per-trial Claude config dir and read-only results root", SLOW, () => {
   it("normal end: a fresh dir holding only the login, the results root read-only except the run dir, the dir removed and an unchanged login left alone", () => {
     const f = r2Fixture();
@@ -2450,68 +2520,51 @@ describe("R2 G4: the driver's per-trial Claude config dir and read-only results 
     expect(readFileSync(login, "utf8")).toBe("dummy-master-login");
   });
 
-  it("an interrupt to the driver's process group during the normal-path copy-back leaves no temp copy of the login beside the master (round 1 note 2)", async () => {
-    // The verifier's interrupt_finish.sh shape: dummy logins, a login refreshed in the trial, and
-    // an `mv` shim that sends SIGINT to its whole process group (the driver's) on the rename
-    // onto the master, then runs the real mv. The driver runs in its own session (detached), so
-    // the signal never reaches the test runner.
-    const f = r2Fixture();
-    const b = r2Box(f);
-    const realMv = ["/usr/bin/mv", "/bin/mv"].find((p) => existsSync(p)) as string;
-    writeFileSync(
-      join(f.bin, "mv"),
-      `#!/bin/bash
-if [ "\${@: -1}" = "$INT_MV_TO" ]; then kill -INT 0; fi
-exec ${realMv} "$@"
-`,
-      { mode: 0o755 },
-    );
-    writeFileSync(join(f.stub, "rotate-login"), "dummy-refreshed-login");
-    const child = spawn("bash", [DRIVER, ...f.args], {
-      env: { ...f.env, ...b.env, INT_MV_TO: b.login },
-      stdio: "ignore",
-      detached: true,
-    });
-    spawned.push(child);
-    const { code } = await exited(child);
-    expect(code).toBe(130);
-    // No `.login.json.XXXXXX` is left: the copy-back ran to its rename, whole.
-    expect(readdirSync(join(f.dir, "operator"))).toEqual(["login.json"]);
-    expect(readFileSync(b.login, "utf8")).toBe("dummy-refreshed-login");
-    expect(statSync(b.login).mode & 0o777).toBe(0o600);
-    expect(readdirSync(b.root)).toEqual([]);
-    expect(g4Stamp(f)).toMatchObject({ entriesAtLaunch: [R2_LOGIN], removedAtEnd: true });
-    // finish ran once, to its end; the driver then acted on the signal (its trap runs as soon as
-    // finish returns, before the next note).
-    expect(progressOf(f)).toContain("INTERRUPTED signal exit=130");
-    expect(record(f)).toBeNull();
-    expect(lockFree(f.lock)).toBe(true);
+  it("the G4 signal tests run under /bin/bash, the driver's shebang (bash 3.2 on macOS) (#1349 round 3 F1)", () => {
+    expect(readFileSync(DRIVER, "utf8").split("\n")[0]).toBe("#!/bin/bash");
+    expect(readFileSync(R2_CONFIG_SCRIPT, "utf8").split("\n")[0]).toBe("#!/bin/bash");
+    // On macOS, /bin/bash is Apple's bash 3.2, the trial Mac's: the tests below run the driver,
+    // create and finish under it there. On Linux it is the system bash.
+    if (process.platform === "darwin") expect(SYSTEM_BASH_VERSION).toMatch(/^3\.2\./);
+    else expect(SYSTEM_BASH_VERSION).toMatch(/^\d+\.\d+\./);
   });
 
-  it("an interrupt to the driver's process group during create leaves no trial dir behind (round 2 N1)", async () => {
-    // The verifier's N1 probe: a `cp` shim that sends SIGINT to its whole process group (the
-    // driver's) on the copy-in of the login into the trial dir, then runs the real cp. The driver
-    // runs in its own session (detached), so the signal never reaches the test runner.
-    const f = r2Fixture();
-    const b = r2Box(f);
-    const realCp = ["/usr/bin/cp", "/bin/cp"].find((p) => existsSync(p)) as string;
-    writeFileSync(
-      join(f.bin, "cp"),
-      `#!/bin/bash
-if [ "\${@: -1}" = "$INT_CP_TO" ]; then kill -INT 0; fi
-exec ${realCp} "$@"
-`,
-      { mode: 0o755 },
-    );
-    const child = spawn("bash", [DRIVER, ...f.args], {
-      env: { ...f.env, ...b.env, INT_CP_TO: join(b.root, RUN_ID, R2_LOGIN) },
-      stdio: "ignore",
-      detached: true,
-    });
-    spawned.push(child);
-    const { code } = await exited(child);
-    expect(code).toBe(130);
-    // create ran to its end, the driver then acted on the signal and finished the dir.
+  it.each(G4_SIGNALS)(
+    "SIG%s to the driver's process group during the normal-path copy-back leaves no temp copy of the login beside the master (round 1 note 2; #1349 round 3 F1)",
+    async (sig, exit) => {
+      // The verifier's interrupt_finish.sh shape: dummy logins, a login refreshed in the trial, and
+      // an `mv` shim that sends the signal to its whole process group (the driver's) on the rename
+      // onto the master, then runs the real mv. The driver runs in its own session (detached), so
+      // the signal never reaches the test runner.
+      const f = r2Fixture();
+      const b = r2Box(f);
+      useSystemBash(f);
+      writeSignalShim(f, "mv", "SIG_MV_TO", `kill -${sig} 0`);
+      writeFileSync(join(f.stub, "rotate-login"), "dummy-refreshed-login");
+      const { code } = await exited(spawnDriverDetached(f, { ...b.env, SIG_MV_TO: b.login }));
+      expect(code).toBe(exit);
+      // No `.login.json.XXXXXX` is left: the copy-back ran to its rename, whole.
+      expect(readdirSync(join(f.dir, "operator"))).toEqual(["login.json"]);
+      expect(readFileSync(b.login, "utf8")).toBe("dummy-refreshed-login");
+      expect(statSync(b.login).mode & 0o777).toBe(0o600);
+      expect(readdirSync(b.root)).toEqual([]);
+      expect(g4Stamp(f)).toMatchObject({ entriesAtLaunch: [R2_LOGIN], removedAtEnd: true });
+      // finish ran once, to its end; the driver then acted on the signal (its trap runs as soon as
+      // finish returns, before the next note).
+      expect(progressOf(f)).toContain(`INTERRUPTED signal exit=${exit}`);
+      expect(record(f)).toBeNull();
+      expect(lockFree(f.lock)).toBe(true);
+      expectNextTrialRuns(f, b);
+    },
+  );
+
+  /**
+   * After a signal during create: the trial dir finished, nothing launched, the lock free. At
+   * 03043da9 the driver ran create inside $( ), and a TERM, HUP or QUIT to the group killed that
+   * subshell: the dir was left in the root, the stamp said removedAtEnd null and the next trial
+   * was refused (CLAUDE_CONFIG_NOT_FRESH, exit 3).
+   */
+  const expectCreateInterruptFinished = (f: Fixture, b: R2Box) => {
     expect(readdirSync(b.root)).toEqual([]);
     expect(g4Stamp(f)).toEqual({
       schema: "myco.r2-claude-config/1",
@@ -2525,7 +2578,68 @@ exec ${realCp} "$@"
     expect(dockerRunCalls(f)).toHaveLength(0);
     expect(record(f)).toBeNull();
     expect(lockFree(f.lock)).toBe(true);
+  };
+
+  it.each(G4_SIGNALS)(
+    "SIG%s to the driver's process group during create leaves no trial dir behind, and the next trial is not refused (round 2 N1; #1349 round 3 F1)",
+    async (sig, exit) => {
+      // The verifier's N1 probe, and round 3's F1 table: a `cp` shim that sends the signal to its
+      // whole process group (the driver's) on the copy-in of the login into the trial dir, then
+      // runs the real cp. The driver runs in its own session (detached), so the signal never
+      // reaches the test runner.
+      const f = r2Fixture();
+      const b = r2Box(f);
+      useSystemBash(f);
+      writeSignalShim(f, "cp", "SIG_CP_TO", `kill -${sig} 0`);
+      const { code } = await exited(
+        spawnDriverDetached(f, { ...b.env, SIG_CP_TO: join(b.root, RUN_ID, R2_LOGIN) }),
+      );
+      expect(code).toBe(exit);
+      // create ran to its end, the driver then acted on the signal and finished the dir.
+      expectCreateInterruptFinished(f, b);
+      expectNextTrialRuns(f, b);
+    },
+  );
+
+  it("control: SIGTERM to the driver's PID alone during create leaves no trial dir behind (#1349 round 3 F1)", async () => {
+    // The driver runs detached, so it leads its own process group: the shim's process group id
+    // is the driver's PID. `kill -TERM <pid>` reaches the driver only, not create or the shim.
+    const f = r2Fixture();
+    const b = r2Box(f);
+    useSystemBash(f);
+    writeSignalShim(f, "cp", "SIG_CP_TO", `kill -TERM "$(ps -o pgid= -p $$ | tr -d ' ')"`);
+    const { code } = await exited(
+      spawnDriverDetached(f, { ...b.env, SIG_CP_TO: join(b.root, RUN_ID, R2_LOGIN) }),
+    );
+    expect(code).toBe(143);
+    expectCreateInterruptFinished(f, b);
+    expectNextTrialRuns(f, b);
   });
+
+  it.each(G4_SIGNALS)(
+    "SIG%s to the driver's process group during the EXIT trap's finish is ignored: the dir is still finished (#1349 round 3 F1)",
+    async (sig) => {
+      // A SIGINT during create sends the driver down terminate and its EXIT trap, which runs
+      // finish. An `rm` shim then sends a second signal to the group on finish's removal of the
+      // trial dir. The driver's EXIT trap and finish both ignore it: the dir is removed, and the
+      // exit stays the first signal's.
+      const f = r2Fixture();
+      const b = r2Box(f);
+      useSystemBash(f);
+      writeSignalShim(f, "cp", "SIG_CP_TO", "kill -INT 0");
+      writeSignalShim(f, "rm", "SIG_RM_TO", `kill -${sig} 0`);
+      const trialDir = join(b.root, RUN_ID);
+      const { code } = await exited(
+        spawnDriverDetached(f, {
+          ...b.env,
+          SIG_CP_TO: join(trialDir, R2_LOGIN),
+          SIG_RM_TO: trialDir,
+        }),
+      );
+      expect(code).toBe(130);
+      expectCreateInterruptFinished(f, b);
+    },
+  );
 
   it("without the R2 variables the R1 mounts are unchanged (results root read-write, no premade run dir)", () => {
     const f = fixture({ arm: "self-check", hostPlaceholders: true });

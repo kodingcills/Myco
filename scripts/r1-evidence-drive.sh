@@ -126,13 +126,14 @@
 #   that does not exist is R2_CLAUDE_CONFIG_INVALID). After taking the lock, the driver makes
 #   the trial's fresh config dir with scripts/r2-claude-config.sh create (its only entry the
 #   login file, copied in with cp, mode 600; refused while an earlier trial's dir is left,
-#   exit 3) and mounts it as the trial's CLAUDE_CONFIG_DIR. A signal during create is
-#   deferred until the driver holds the dir, then acted on, so the dir is finished. It also
-#   makes the run directory itself, empty, so the runner gets the results root read-only and
-#   only the run directory
-#   writable (MYCO_R2_RUN_DIR to scripts/r1-runner-docker.sh, --run-dir-premade to the
-#   launcher). Once no process of the trial is left, on every exit path that reaches the sweep
-#   (normal end, a failed or refused launch, a signal, a stamp refusal), it runs
+#   exit 3) and mounts it as the trial's CLAUDE_CONFIG_DIR. A HUP, INT, QUIT or TERM during
+#   create, to the driver or to its group, is deferred until create has returned and the
+#   driver holds the dir, then acted on, so any dir create made is finished (create runs as a
+#   plain command, never in a command substitution). It also makes the run directory itself,
+#   empty, so the runner gets the results root read-only and only the run directory writable
+#   (MYCO_R2_RUN_DIR to scripts/r1-runner-docker.sh, --run-dir-premade to the launcher). Once
+#   no process of the trial is left, on every exit path that reaches the sweep (normal end, a
+#   failed or refused launch, a signal, a stamp refusal), it runs
 #   scripts/r2-claude-config.sh finish: a changed login is copied back atomically over the
 #   master, an unchanged one is left alone, and the dir is removed. The G4 stamp is
 #   drive-logs/<run id>/claude-config.json (entry names at launch, removed at end; nothing from
@@ -582,20 +583,26 @@ fi
 # R2 mode (G4): the trial's own fresh config dir, then its run directory, made here (empty) so
 # the runner can get the results root read-only and only this directory writable.
 if [ -n "$r2" ]; then
-  # A signal during create is deferred, not acted on at once: create ignores it, and the driver
-  # only notes it until it holds the dir create made. It then acts on it as usual (terminate),
-  # and the EXIT trap finishes the dir, so an interrupt never leaves a dir behind (round 2 N1).
+  # A HUP, INT, QUIT or TERM during create is deferred, not acted on at once: create ignores it
+  # from before its mkdir to its end, and the driver only notes it until it holds the dir. It
+  # then acts on it as usual (terminate), and the EXIT trap finishes the dir, so none of these
+  # four signals, to the driver or to its process group, leaves a dir behind (round 2 N1).
+  # create runs as a plain command, never inside $( ): a command substitution forks a subshell
+  # with the driver's traps reset, which a TERM, HUP or QUIT to the group kills, and the driver
+  # would never learn of the dir create went on to make (#1349 round 3 F1). The driver names
+  # the dir itself (ROOT/RUN_ID, as create makes it), so it needs no output from create. A
+  # trapped signal that arrives while create runs is acted on by bash only once create returns.
   r2_signal=
   trap 'r2_signal=129' HUP
   trap 'r2_signal=130' INT
   trap 'r2_signal=131' QUIT
   trap 'r2_signal=143' TERM
   created_status=0
-  created=$(bash "$myco/scripts/r2-claude-config.sh" create "$r2_config_root" "$run_id" \
-    "$r2_login" "$logs_dir/claude-config.json" 2>>"$progress") || created_status=$?
+  bash "$myco/scripts/r2-claude-config.sh" create "$r2_config_root" "$run_id" \
+    "$r2_login" "$logs_dir/claude-config.json" >/dev/null 2>>"$progress" || created_status=$?
   if [ "$created_status" = 0 ]; then
-    r2_config_dir=$created
-    claude_config_dir=$created
+    r2_config_dir=$r2_config_root/$run_id
+    claude_config_dir=$r2_config_dir
   fi
   trap 'terminate 129' HUP
   trap 'terminate 130' INT
