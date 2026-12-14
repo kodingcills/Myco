@@ -2528,6 +2528,40 @@ describe("#1344: the save check and the Cua observations over the channel seam",
     expect(settles).toEqual([C1_SAVE_SETTLE_MS, C1_SAVE_SETTLE_MS]);
   });
 
+  it("C1 (R06): the flag set on the first read after the Save and cleared on the first settle read, the bytes unchanged, is taken", async () => {
+    const ws = workspace();
+    const { guest, settles } = calcGuest({
+      ...EDITOR,
+      writes: () => false,
+      reaches: () => true,
+      settleFlags: [false],
+    });
+    const r = await live(ws, canned(TYPED_SAVE()), guest);
+    expect(r.code).toBe(PLAN_RUN_EXIT.STEP_REFUTED);
+    expect(firstStep(r.trace).at(2)).toMatchObject({ saveTaken: true, documentModified: false });
+    expect(settles).toEqual([C1_SAVE_SETTLE_MS]);
+  });
+
+  it("C1 (R24): a second Save from the cell editor is judged against the last read-back, not the seed", async () => {
+    const ws = workspace();
+    const { guest } = calcGuest({ ...EDITOR, writes: (n) => n === 1 });
+    const replies = [
+      reply.click(),
+      reply.type("4242"),
+      reply.key("ctrl+s"),
+      reply.click(),
+      reply.type("4242"),
+      reply.key("ctrl+s"),
+      reply.done,
+    ];
+    const r = await live(ws, canned(replies), guest);
+    halted(r);
+    const log = firstStep(r.trace);
+    expect(log.map((a) => a.saveTaken)).toEqual([null, null, true, null, null, false]);
+    // The copy differs from the seed at the second Save: only the last read-back shows no write.
+    expect(log.at(5)).toMatchObject({ copy: "changed", documentModified: false });
+  });
+
   it("C1: a Save from the cell editor that writes late (on a settle read) is taken", async () => {
     const ws = workspace();
     const { guest } = calcGuest({
