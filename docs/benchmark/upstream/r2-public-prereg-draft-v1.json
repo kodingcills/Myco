@@ -1510,7 +1510,106 @@
     ],
     "separation": "Parity scripts are written by someone who writes no R2 gate spec, and are not shown to spec authors.",
     "reference": "As v7 (UTM reference, a stated deviation), unless the freeze step registers another.",
-    "plan": "PENDING_PARITY_PLAN"
+    "plan": {
+      "status": "OPEN (open item 6). Pinned: the seeded sample and the setup-check procedure, script and record format. Open: the sample's known-good and known-bad scripts and their author record (sampleScripts), the reference environment (reference), and the setup check's live run (setupCheck.results are all pending-live-run).",
+      "sample": {
+        "seed": 20261210,
+        "size": 10,
+        "rule": "random.Random(20261210).sample(sorted(ids of the chosen set), min(10, len(ids))), as parity.sampleRule states it. The chosen set is the primary set (open item 3's ruling): the 35 taskIds of taskSelection.tasks with inPrimarySet true, sorted by code point.",
+        "sampler": "src/benchmark/upstream/r2-parity-sample.ts (r2ParitySample): CPython's random.Random(int).sample reimplemented (MT19937 seeded by init_by_array, getrandbits, _randbelow by rejection, and sample's pool and set branches), so the sample re-derives without a Python interpreter.",
+        "taskIds": [
+          "7f35355e-02a6-45b5-b140-f0be698bcf85",
+          "d9b7c649-c975-4f53-88f5-940b29c47247",
+          "f5c13cdd-205c-4719-a562-348ae5cd1d91",
+          "5df7b33a-9f77-4101-823e-02f863e1c1ae",
+          "869de13e-bef9-4b91-ba51-f6708c40b096",
+          "1f18aa87-af6f-41ef-9853-cdb8f32ebdea",
+          "51f5801c-18b3-4f25-b0c3-02f85507a078",
+          "3a93cae4-ad3e-403e-8c12-65303b271818",
+          "bb83cab4-e5c7-42c7-a67b-e46068032b86",
+          "185f29bd-5da0-40a6-b69c-ba7f4e0324ef"
+        ],
+        "test": "test/benchmark/upstream-r2-parity-plan.test.ts",
+        "rederivation": "The test derives the primary set from the pinned OSWorld snapshot (open item 4) and checks it equals taskSelection's; it then draws the sample from the seed with the TypeScript sampler and with python3's own random module, and both must equal taskIds, in order, and parity.sampleIfPrimary. The sampler is also checked against the MT19937 reference output and against Python on other seeds and on the set branch."
+      },
+      "sampleScripts": {
+        "status": "open",
+        "what": "A known-good and a known-bad action sequence for each of the 10 sample.taskIds, in a new sample file (schema myco.parity.sample/1, as docs/benchmark/upstream/r1-parity-sample-v2.json), run by src/benchmark/upstream/fleet/osworld_parity.py --sample on the fleet and on the reference.",
+        "file": null,
+        "sha256": null,
+        "authors": null,
+        "requirement": "Met only when all of these hold and are recorded here before freeze: (a) the sample file names every author of its sequences; (b) none of them authored any R2 gate spec (open item 5), checked against the spec authors gateSpecs records; (c) every R2 spec author records that they did not see the sample file or its sequences before their spec was digested (gateSpecs.rule); (d) the sample file's canonical SHA-256 is pinned here in sha256. It cannot be met by construction in the item-6 PR: neither the sample scripts nor any R2 gate spec exists yet (gateSpecs.specsSha256 is PENDING_SPECS), so the two author sets cannot be compared."
+      },
+      "toolingAuthor": {
+        "files": [
+          "src/benchmark/upstream/r2-parity-sample.ts",
+          "scripts/r2-setup-check.py",
+          "test/benchmark/upstream-r2-parity-plan.test.ts",
+          "test/benchmark/r2-setup-check.test.ts",
+          "test/benchmark/r2_setup_check_check.py",
+          "test/benchmark/r2_parity_sample_check.py"
+        ],
+        "author": "The R2 item-6 builder session (git author kodingcills), in #1343, the PR that added these files.",
+        "notASpecAuthor": "That session wrote no R2 gate spec; none exists yet. It read the R2 task configs and this draft, whose per-task fields name result and expected getter types, so under gateSpecs.rule it writes no R2 spec. The files hold no task-specific content: the sampler is the seeded rule, and the setup check reads each task's config at run time."
+      },
+      "reference": "Not pinned by open item 6's PR: as parity.reference states. osworld_parity.py --env reference reads its hypervisor registration from the R1 pre-registration (R1_CURRENT_PREREG), so the R2 reference run needs that pointed at the frozen R2 file first.",
+      "setupCheck": {
+        "procedure": "parity.rule's setup check, for every task in the primary set. Per task, on a fresh myco-fleet desktop on harness.provider.imageRef: the task file is checked against its taskFileSha256 and HF-pinned (osworld_parity.load_task); OSWorld's SetupController runs the task's config with no agent (reset_cache_dir, then setup(config, False), as #1316's step-3 probe did); then each guest path the config downloads or opens is stat'ed through the desktop server's /execute and must be of the kind the config's own steps leave there, derived from the config before the desktop starts and never from the run: a downloaded path must be a non-empty regular file (GNU stat %F 'regular file'; a 0-byte 'regular empty file', a directory or a symbolic link fails), unless a later step of the config removes it (rm of the path or of a directory above it), in which case it must be absent; an opened path must be a directory when an earlier mkdir of the config, or an unzip -d or tar -C destination, made it, and otherwise a non-empty regular file. A config command the rule cannot read (a relative path with no cd before it, ~, $, a glob or an unclosed quote) fails the task before any desktop starts (CONFIG_UNREADABLE). A task passes only when the desktop's runtime image digest is harness.provider.imageDigest, setup returns True, nothing raises and every such path is of its expected kind (else FILE_MISSING, or FILE_NOT_REMOVED for a path the config removes that is still there). One task's failure does not stop the others.",
+        "script": "scripts/r2-setup-check.py",
+        "test": "test/benchmark/r2-setup-check.test.ts runs test/benchmark/r2_setup_check_check.py: fake desktops and a fake /execute over all 35 real primary task configs from the pinned snapshot (no Docker, VM, network or model). Each fake desktop's guest filesystem is a real directory the config's own steps act on (download writes a file, mkdir makes a directory, unzip and tar extract, rm removes, open needs an existing path and keeps its kind), and /execute answers as GNU stat would. A correct setup of each of the 35 configs passes check_task, with the expected kinds held against a hand-read table (881deb30's opened folder a directory; the archives 20236825, 5df7b33a, 869de13e and f7dfbef3 remove, absent). It fails on a setup that returns False, None or another non-True value, raises, leaves a path not of the kind its config leaves there (missing, a directory, a symbolic link or a 0-byte file where a file is expected, a file where a directory is, a removed archive still there), runs on another image digest, reads a changed task file or has a command the rule cannot read, and on each refusal.",
+        "refusals": "Before any desktop starts, exit 2 and no report: IMAGE_NOT_R2_PIN (MYCO_FLEET_IMAGE is not exactly harness.provider.imageRef), PRIMARY_SET_DRIFT (the primary set is not the ruled 35 tasks), OSWORLD_NOT_AT_PIN, OUTPUT_EXISTS, VM_LOCKED (scripts/vm-lock.sh's lock is held), PARITY_RECORDING_UPDATE_MISMATCH.",
+        "reportSchema": "myco.r2-setup-check/1: imageRef, imageDigest, osworldCommit, recordingUpdate, draftSha256, primarySetSha256, taskCount, and per task taskId, taskFileSha256, status (pass or fail), codes, steps, files (path, expected, ok, kind, bytes), setupReturned, runtimeImageDigest, error, seconds; then passed, failed and verdict (PASS only when all 35 pass). Exit 0 only on PASS.",
+        "runBy": "The coordinator, on the R2 host (the coordinator Mac, arm64 colima, containerd image store, harness.provider.imageKept), under the VM lock. Not run in the item-6 PR: that session has no Docker or colima.",
+        "commandVariables": {
+          "OSWORLD": "an OSWorld checkout at 0ad41bee56565efe7bb3c3a5ebc67590a1b8276f with src/benchmark/upstream/fleet/desktop_env_providers.patch applied",
+          "OSWORLD_VENV": "OSWorld's host-side venv (as for #1316's steps 3 and 4)",
+          "MYCO": "a Myco checkout at the main commit that holds this setupCheck"
+        },
+        "command": "mkdir -p \"$HOME/Projects/myco-runs/r2-setup-check\" && cd \"$OSWORLD\" && DOCKER_CONTEXT=colima MYCO_FLEET_IMAGE=myco-osworld-desktop@sha256:c9d4de84517320cf9f13062349f2684075ec9cd7f839e5ba8c602346c8c20157 \"$OSWORLD_VENV/bin/python\" -I -B \"$MYCO/scripts/r2-setup-check.py\" --osworld . --out \"$HOME/Projects/myco-runs/r2-setup-check/r2-setup-check.json\"",
+        "scope": "Files only. The starting state an agent sees, such as Thunderbird's donation tab (issue 1330), is outside the setup check and stays with issue 1330. If issue 1330's fix changes the image, the pin changes and the setup check runs again on the new pin.",
+        "failureRule": "As parity.rule: a task that fails the setup check refuses the freeze, and is never dropped after it.",
+        "knownBlocker": "Found by the fakes-only test, before any live run: at the pin, 47f7c0ce-a5fb-4100-a5e6-65cd0e7429e5 fetches its Hugging Face assets at revision 0e9ac70ded1ffb24ffb9c72cb20c16bcdcb6a836 and 881deb30-9549-4583-a841-8270c65f2a17 at 249d2aa77e3e3d0c0220405b251236c376044f2f of the pinned dataset, not at OSWORLD_HF_ASSETS.revision (e28460ae734cb1b33901d232cef8747c20ccd677). hf_asset_pin refuses both (HF_ASSET_REVISION_UNPINNED), so as built the setup check fails these two before a desktop starts, and so would any trial on them. Under failureRule they refuse the freeze; they are not dropped. Resolving it (pinning those revisions, or a ruling) is outside open item 6's PR. Their results stay pending-live-run: this is a prediction from code, not a run.",
+        "status": "pending-live-run",
+        "report": null,
+        "results": [
+          { "taskId": "00fa164e-2612-4439-992e-157d019a8436", "status": "pending-live-run" },
+          { "taskId": "02ce9a50-7af2-47ed-8596-af0c230501f8", "status": "pending-live-run" },
+          { "taskId": "09a37c51-e625-49f4-a514-20a773797a8a", "status": "pending-live-run" },
+          { "taskId": "185f29bd-5da0-40a6-b69c-ba7f4e0324ef", "status": "pending-live-run" },
+          { "taskId": "1f18aa87-af6f-41ef-9853-cdb8f32ebdea", "status": "pending-live-run" },
+          { "taskId": "20236825-b5df-46e7-89bf-62e1d640a897", "status": "pending-live-run" },
+          { "taskId": "227d2f97-562b-4ccb-ae47-a5ec9e142fbb", "status": "pending-live-run" },
+          { "taskId": "2b9493d7-49b8-493a-a71b-56cd1f4d6908", "status": "pending-live-run" },
+          { "taskId": "3680a5ee-6870-426a-a997-eba929a0d25c", "status": "pending-live-run" },
+          { "taskId": "3a93cae4-ad3e-403e-8c12-65303b271818", "status": "pending-live-run" },
+          { "taskId": "415ef462-bed3-493a-ac36-ca8c6d23bf1b", "status": "pending-live-run" },
+          { "taskId": "47f7c0ce-a5fb-4100-a5e6-65cd0e7429e5", "status": "pending-live-run" },
+          { "taskId": "4c26e3f3-3a14-4d86-b44a-d3cedebbb487", "status": "pending-live-run" },
+          { "taskId": "51f5801c-18b3-4f25-b0c3-02f85507a078", "status": "pending-live-run" },
+          { "taskId": "5bc63fb9-276a-4439-a7c1-9dc76401737f", "status": "pending-live-run" },
+          { "taskId": "5df7b33a-9f77-4101-823e-02f863e1c1ae", "status": "pending-live-run" },
+          { "taskId": "6d72aad6-187a-4392-a4c4-ed87269c51cf", "status": "pending-live-run" },
+          { "taskId": "778efd0a-153f-4842-9214-f05fc176b877", "status": "pending-live-run" },
+          { "taskId": "7e287123-70ca-47b9-8521-47db09b69b14", "status": "pending-live-run" },
+          { "taskId": "7f35355e-02a6-45b5-b140-f0be698bcf85", "status": "pending-live-run" },
+          { "taskId": "81c425f5-78f3-4771-afd6-3d2973825947", "status": "pending-live-run" },
+          { "taskId": "869de13e-bef9-4b91-ba51-f6708c40b096", "status": "pending-live-run" },
+          { "taskId": "881deb30-9549-4583-a841-8270c65f2a17", "status": "pending-live-run" },
+          { "taskId": "8df7e444-8e06-4f93-8a1a-c5c974269d82", "status": "pending-live-run" },
+          { "taskId": "8e116af7-7db7-4e35-a68b-b0939c066c78", "status": "pending-live-run" },
+          { "taskId": "98e8e339-5f91-4ed2-b2b2-12647cb134f4", "status": "pending-live-run" },
+          { "taskId": "b5062e3e-641c-4e3a-907b-ac864d2e7652", "status": "pending-live-run" },
+          { "taskId": "bb83cab4-e5c7-42c7-a67b-e46068032b86", "status": "pending-live-run" },
+          { "taskId": "bc2b57f3-686d-4ec9-87ce-edf850b7e442", "status": "pending-live-run" },
+          { "taskId": "c867c42d-a52d-4a24-8ae3-f75d256b5618", "status": "pending-live-run" },
+          { "taskId": "d9b7c649-c975-4f53-88f5-940b29c47247", "status": "pending-live-run" },
+          { "taskId": "eb303e01-261e-4972-8c07-c9b4e7a4922a", "status": "pending-live-run" },
+          { "taskId": "ee9a3c83-f437-4879-8918-be5efbb9fac7", "status": "pending-live-run" },
+          { "taskId": "f5c13cdd-205c-4719-a562-348ae5cd1d91", "status": "pending-live-run" },
+          { "taskId": "f7dfbef3-7697-431c-883a-db8583a4e4f9", "status": "pending-live-run" }
+        ]
+      }
+    }
   },
   "n": {
     "primary": { "tasks": 35, "trialsPerTask": 2, "gatedTrials": 70, "totalTrials": 210 },
@@ -1630,7 +1729,13 @@
     {
       "item": 6,
       "text": "Parity plan pinned: a seeded sample, scripts by a non-spec author, and a setup check on every R2 task.",
-      "status": "open"
+      "status": "open",
+      "progress": {
+        "seededSample": "Pinned: parity.plan.sample (seed 20261210, 10 task ids from the primary set), re-derived from the seed and the task set by test/benchmark/upstream-r2-parity-plan.test.ts.",
+        "nonSpecAuthor": "Open: the sample's scripts do not exist yet, nor does any R2 gate spec, so the requirement in parity.plan.sampleScripts.requirement cannot be met yet. The item-6 tooling's author is recorded in parity.plan.toolingAuthor.",
+        "setupCheck": "Script, test and record format pinned (parity.plan.setupCheck). Every result is pending-live-run: the coordinator runs parity.plan.setupCheck.command on the R2 host. Open until that run records a pass for every primary task."
+      },
+      "pr": "#1343"
     },
     {
       "item": 7,
