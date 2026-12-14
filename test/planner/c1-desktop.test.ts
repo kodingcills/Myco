@@ -2837,6 +2837,54 @@ describe("#1344: the save check and the Cua observations over the channel seam",
     expect(firstStep(r.trace).map((a) => a.saveTaken)).toEqual([null, null, null, false]);
   });
 
+  // The triage gate's path table: the edit's source × the edit's Cua outcome × a click between
+  // the edit and the Save × whether the Save reaches Calc and writes. Under r7's fault (every
+  // non-Save chord arrives as its bare key). Only an edit the host saw typed is judged.
+  const SOURCES: Record<string, { readonly edit: string[]; readonly judged: boolean }> = {
+    type_text: { edit: [reply.type("4242")], judged: true },
+    "printable press_key": { edit: [reply.key("4"), reply.key("2")], judged: true },
+    "dropped-modifier chord": { edit: [reply.key("ctrl+z")], judged: false },
+    none: { edit: [], judged: false },
+  };
+  const PATHS = Object.keys(SOURCES).flatMap((source) =>
+    (["delivered", "delivered-stalled"] as const).flatMap((typed) =>
+      [false, true].flatMap((click) =>
+        [false, true].map((writes) => ({ source, typed, click, writes })),
+      ),
+    ),
+  );
+  it.each(PATHS)(
+    "path: edit $source, answered $typed, click between $click, Save writes $writes",
+    async ({ source, typed, click, writes }) => {
+      const { edit, judged } = SOURCES[source] as (typeof SOURCES)[string];
+      const { guest } = calcGuest({
+        ...KEYS,
+        dropMods: true,
+        writes: () => writes,
+        outcome: (a) => (a.tool !== "click" && !isSave(a) ? typed : "delivered"),
+      });
+      const replies = [
+        reply.click(),
+        ...edit,
+        ...(click ? [reply.click()] : []),
+        reply.key("ctrl+s"),
+        reply.done,
+      ];
+      const r = await live(workspace(), canned(replies), guest);
+      const save = firstStep(r.trace).at(-1);
+      if (!judged) {
+        expect(r.code).toBe(PLAN_RUN_EXIT.STEP_REFUTED);
+        expect(save?.saveTaken).toBeNull();
+      } else if (writes) {
+        expect(r.code).not.toBe(PLAN_RUN_EXIT.HARNESS_HALT);
+        expect(save).toMatchObject({ saveTaken: true, copy: "changed" });
+      } else {
+        halted(r);
+        expect(save).toMatchObject({ saveTaken: false, copy: "seed", documentModified: false });
+      }
+    },
+  );
+
   it.each([
     ["4", true],
     ["a", true],
