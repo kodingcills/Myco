@@ -402,3 +402,130 @@ describe("#1344: each Cua attempt's answer as closed codes, and the window list"
     expect(await c1.windows()).toBeNull();
   });
 });
+
+describe("#1350: a foreground escalation raises the target by its handle and verifies it first", () => {
+  const FRAME = { hwnd: WINDOW.window_id, pid: WINDOW.pid, class: "SALFRAME" };
+  const CONSOLE = { hwnd: 90, pid: 5616, class: "ConsoleWindowClass" };
+  const DIALOG = { hwnd: 328999, pid: WINDOW.pid, class: "SALSUBFRAME" };
+  const TARGET = { kind: "target", windowClass: "calc-frame" };
+
+  /** A probe answering each call in turn, recording each call and its place among Cua's. */
+  function probe(answers: unknown[], order: string[]) {
+    const calls: unknown[] = [];
+    let i = 0;
+    const fn = async (raise?: { hwnd: number; pid: number }) => {
+      calls.push(raise);
+      order.push(raise === undefined ? "read" : "raise");
+      const answer = answers[Math.min(i++, answers.length - 1)];
+      if (answer instanceof Error) throw answer;
+      return answer;
+    };
+    return { fn, calls };
+  }
+
+  async function run(responses: unknown[], answers: unknown[]) {
+    const order: string[] = [];
+    const { mcp, calls } = stubCua(responses);
+    const traced: Mcp = {
+      request: async (method, params) => {
+        if (method === "tools/call") {
+          const p = params as { arguments: Record<string, unknown> };
+          order.push(p.arguments.delivery_mode === "foreground" ? "cua-fg" : "cua-bg");
+        }
+        return mcp.request(method, params);
+      },
+      notify: mcp.notify,
+    };
+    const p = probe(answers, order);
+    const c1 = await connectC1(traced, WINDOW, { foreground: p.fn });
+    const result = await c1.execute(KEY_ACTION);
+    return { result, calls, order, raises: p.calls };
+  }
+
+  it("raises the target by handle and pid, verifies it, then sends the key, then reads the foreground again", async () => {
+    const { result, order, raises, calls } = await run(
+      [BACKGROUND_UNAVAILABLE, DELIVERED],
+      [FRAME, FRAME],
+    );
+    expect(order).toEqual(["cua-bg", "raise", "cua-fg", "read"]);
+    expect(raises).toEqual([{ hwnd: WINDOW.window_id, pid: WINDOW.pid }, undefined]);
+    expect(calls[1]?.arguments).toEqual({ ...calls[0]?.arguments, delivery_mode: "foreground" });
+    expect(result).toMatchObject({
+      outcome: "delivered",
+      deliveryMode: "foreground",
+      escalated: true,
+      foreground: { verified: true, atChord: TARGET, after: TARGET },
+    });
+  });
+
+  it("a background delivery never probes the foreground and carries no record", async () => {
+    const { result, order } = await run([DELIVERED], [FRAME]);
+    expect(order).toEqual(["cua-bg"]);
+    expect(result).not.toHaveProperty("foreground");
+  });
+
+  it("Calc's own dialog holding the foreground after the raise is verified (kind calc)", async () => {
+    const { result, order } = await run([BACKGROUND_UNAVAILABLE, DELIVERED], [DIALOG, CONSOLE]);
+    expect(order).toEqual(["cua-bg", "raise", "cua-fg", "read"]);
+    expect(result.foreground).toEqual({
+      verified: true,
+      atChord: { kind: "calc", windowClass: "calc-other" },
+      // After the key the read is an observation only: a console now in front changes nothing.
+      after: { kind: "other", windowClass: "console" },
+    });
+  });
+
+  it.each([
+    ["the console still in front", CONSOLE, { kind: "other", windowClass: "console" }],
+    [
+      "another app in front",
+      { hwnd: 91, pid: 700, class: "Notepad" },
+      { kind: "other", windowClass: "other" },
+    ],
+    ["no foreground window", { hwnd: 0, pid: 0, class: "" }, { kind: "none", windowClass: "none" }],
+    [
+      "the target's handle under another pid",
+      { ...FRAME, pid: 1 },
+      { kind: "other", windowClass: "calc-frame" },
+    ],
+    ["the probe throws (an agent without the op)", new Error("UNKNOWN_OP"), null],
+    ["an off-shape answer", { hwnd: "77", pid: WINDOW.pid, class: "SALFRAME" }, null],
+    ["a negative handle", { hwnd: -1, pid: WINDOW.pid, class: "SALFRAME" }, null],
+    ["no class", { hwnd: WINDOW.window_id, pid: WINDOW.pid }, null],
+    ["no answer", undefined, null],
+  ] as const)(
+    "not verified (%s): no foreground key is sent; answered as the background refusal",
+    async (_why, answer, atChord) => {
+      const { result, order, calls } = await run([BACKGROUND_UNAVAILABLE, DELIVERED], [answer]);
+      expect(order).toEqual(["cua-bg", "raise"]);
+      expect(calls).toHaveLength(1);
+      expect(result).toEqual({
+        outcome: "routing-refused",
+        verified: false,
+        deliveryMode: "background",
+        escalated: false,
+        attempts: [expect.objectContaining({ code: "background_unavailable" })],
+        foreground: { verified: false, atChord, after: null },
+      });
+    },
+  );
+
+  it("a read after the key that fails is null and changes nothing", async () => {
+    const { result } = await run([BACKGROUND_UNAVAILABLE, DELIVERED], [FRAME, new Error("gone")]);
+    expect(result).toMatchObject({
+      outcome: "delivered",
+      foreground: { verified: true, atChord: TARGET, after: null },
+    });
+  });
+
+  it("without a probe (the C1 sweep) the escalation is unchanged and carries no record", async () => {
+    const { result, calls } = await executeOnce([BACKGROUND_UNAVAILABLE, DELIVERED]);
+    expect(calls.map((c) => c.arguments.delivery_mode)).toEqual([undefined, "foreground"]);
+    expect(result).not.toHaveProperty("foreground");
+    expect(result).toMatchObject({
+      outcome: "delivered",
+      deliveryMode: "foreground",
+      escalated: true,
+    });
+  });
+});

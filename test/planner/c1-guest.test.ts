@@ -221,6 +221,23 @@ interface FakeOptions {
    */
   readonly cuaKeys?: "faithful" | "drop-mods";
   /**
+   * #1350 (run c1-live-001-r8): another top-level window covers Calc and holds the foreground
+   * from the start: myco-agent's own `python.exe` console (`console`, as r8's guest read found
+   * it, pid 5616 at 7,0 over Calc), or another app's window (`other-app`). Background input
+   * still reaches Calc by its handle, but a foreground key goes to whichever window holds the
+   * foreground when it arrives, as SendInput does: Cua's own raise is not modelled (the repo
+   * cannot see it), so Cua leaves the foreground where it was.
+   */
+  readonly cover?: "console" | "other-app";
+  /**
+   * How myco-agent's `foreground` op answers (#1350). `ok` (the default): it raises the window
+   * it is named by handle, unless Calc's own dialog is up (Windows then activates the dialog).
+   * `stuck`: the raise has no effect and the cover keeps the foreground. `unknown-op`: the
+   * guest runs an agent that predates the op (`UNKNOWN_OP`). `no-window`: the agent finds no
+   * window of Calc's pid under the handle (`OP_FAILED`).
+   */
+  readonly raise?: "ok" | "stuck" | "unknown-op" | "no-window";
+  /**
    * Calc's write lands late: the guest shows it (bytes and the cleared modified flag) only from
    * this many reads of the file on, as a Save still running when Cua answers would.
    */
@@ -261,6 +278,22 @@ function fakeGuestHost(vmDir: string, options: FakeOptions = {}) {
   let textImportDialog = false;
   let kills = 0;
   const tokens: string[] = [];
+  /** #1350: the windows on the guest's desktop, by handle, and which holds the foreground. */
+  const COVERS = {
+    console: { app_name: "python.exe", title: "python.exe", pid: 5616, window_id: 90 },
+    "other-app": { app_name: "notepad.exe", title: "notes.txt - Notepad", pid: 700, window_id: 91 },
+  } as const;
+  const CLASS: Record<number, string> = {
+    77: "SALFRAME",
+    78: "SALSUBFRAME",
+    90: "ConsoleWindowClass",
+    91: "Notepad",
+  };
+  const PID: Record<number, number> = { 77: 4242, 78: 4242, 90: 5616, 91: 700 };
+  const cover = options.cover === undefined ? undefined : COVERS[options.cover];
+  let foreground = cover?.window_id ?? 77;
+  /** Each foreground key as it arrived, and the window (by handle) that held the foreground. */
+  const foregroundKeys: { key: string; to: number }[] = [];
 
   const saved =
     options.saved ??
@@ -302,6 +335,8 @@ function fakeGuestHost(vmDir: string, options: FakeOptions = {}) {
         // Cua's window list: Calc's document window, a desktop window, and Calc's format
         // prompt as a second Calc window while it is open.
         const windows = [
+          // #1350: a covering window is listed first, as the top of the z-order.
+          ...(cover === undefined ? [] : [cover]),
           { app_name: "explorer.exe", title: "Desktop", pid: 10, window_id: 1 },
           {
             app_name: "soffice.bin",
@@ -336,7 +371,11 @@ function fakeGuestHost(vmDir: string, options: FakeOptions = {}) {
           const key = String(args.key);
           const parts = key.split("+");
           const reached = options.cuaKeys === "drop-mods" ? (parts.at(-1) ?? key) : key;
-          if (options.keysLost !== true) calc.act(name, { ...args, key: reached });
+          // #1350: a foreground key goes to the window holding the foreground.
+          foregroundKeys.push({ key: reached, to: foreground });
+          // A key that went to the cover is lost: Calc never sees it.
+          if (PID[foreground] === 4242 && options.keysLost !== true)
+            calc.act(name, { ...args, key: reached });
           result = { structuredContent: { effect: "unverifiable" } };
         }
       } else if (msg.params !== undefined) {
@@ -438,6 +477,24 @@ function fakeGuestHost(vmDir: string, options: FakeOptions = {}) {
       }
       return { killed: [], errors: [] };
     },
+    // #1350: myco-agent's `foreground` op. Named a window, it raises that window by its handle
+    // and answers the window that holds the foreground afterwards; named none, it only reads.
+    async foreground(params: { hwnd?: number; pid?: number }) {
+      log.push(["foreground", { ...params }]);
+      if (options.raise === "unknown-op") throw new Error(`UNKNOWN_OP foreground ${LEAKY}`);
+      if (params.hwnd !== undefined) {
+        if (options.raise === "no-window" || PID[params.hwnd] !== params.pid)
+          throw new Error(`OP_FAILED no window ${LEAKY}`);
+        // Windows activates Calc's modal dialog when its owner frame is raised.
+        if (options.raise !== "stuck") foreground = calc.promptOpen ? 78 : params.hwnd;
+      }
+      return {
+        hwnd: foreground,
+        pid: PID[foreground],
+        class: CLASS[foreground],
+        raised: params.hwnd === undefined ? null : foreground === params.hwnd,
+      };
+    },
     async writeFile(path: string, data: Buffer) {
       log.push(["writeFile", path, sha256(data)]);
       const isProfile = path.endsWith("\\registrymodifications.xcu");
@@ -494,7 +551,7 @@ function fakeGuestHost(vmDir: string, options: FakeOptions = {}) {
       return () => (t += 100);
     })(),
   });
-  return { guest, log, logLines, files, mcpActions, tokens, vssh, calc };
+  return { guest, log, logLines, files, mcpActions, tokens, vssh, calc, foregroundKeys };
 }
 
 // ---------------------------------------------------------------------------
@@ -2068,6 +2125,7 @@ describe("#1339: every way the model can save, with the guest log a live run rec
           "deliveryMode",
           "documentModified",
           "escalated",
+          "foreground",
           "metaSentAsCtrl",
           "outcome",
           "saveTaken",
@@ -2412,6 +2470,129 @@ describe("#1344 (c1-live-001-r7): a Ctrl+S delivered through the foreground esca
       else expect(r.trace.refusal?.code).not.toBe("guest-save-not-taken");
     },
   );
+});
+
+describe("#1350 (c1-live-001-r8): a foreground-escalated Ctrl+S reaches Calc's own window", () => {
+  type GuestAction = Record<string, unknown> & { saveTaken: boolean | null };
+  const guestLog = (r: Run): GuestAction[] => r.trace.agent.guest[0].actions;
+  const CLICK = reply.click();
+  const TYPE = reply.type("4242");
+  const R8 = [CLICK, TYPE, CLICK, SAVE, reply.done];
+  const TARGET = { kind: "target", windowClass: "calc-frame" };
+
+  it("REPRO: r8's shape, myco-agent's python.exe console over Calc holding the foreground: Calc is raised by its handle and verified before the chord, and the Save is taken: ALL_VERIFIED (main: HARNESS_HALT guest-save-not-taken, the chord lost to the console)", async () => {
+    const r = await liveShell(workspace(ONE_STEP), R8, { cuaKeys: "faithful", cover: "console" });
+    expect(r.trace.refusal).toBeNull();
+    expect(r.code).toBe(PLAN_RUN_EXIT.ALL_VERIFIED);
+    expect(r.host.calc.record.saves).toEqual(["written"]);
+    expect(guestCopy(r)).toEqual(QTY_DONE);
+    // The one foreground key went to Calc's frame (handle 77), not the console (90).
+    expect(r.host.foregroundKeys).toEqual([{ key: "ctrl+s", to: 77 }]);
+    // The agent was asked to raise exactly the operator-found Calc window, by handle and pid,
+    // once, for the escalated key only (clicks and typing are background deliveries).
+    const raises = r.host.log.filter((l) => l[0] === "foreground");
+    expect(raises).toEqual([
+      ["foreground", { hwnd: 77, pid: 4242 }],
+      ["foreground", {}],
+    ]);
+    const save = guestLog(r)[3] as GuestAction;
+    expect(save).toMatchObject({
+      outcome: "delivered",
+      deliveryMode: "foreground",
+      escalated: true,
+      saveTaken: true,
+      copy: "changed",
+      foreground: { verified: true, atChord: TARGET, after: TARGET },
+    });
+    // r8's window list at the Save: the console listed first, over Calc.
+    expect(save.windowsBefore).toMatchObject({ firstListed: "other", otherCalcWindows: 0 });
+    // Background deliveries never escalate, so they carry no foreground record.
+    expect(guestLog(r).map((a) => a.foreground === null)).toEqual([true, true, true, false]);
+  });
+
+  it("the same with another app's window over Calc: raised, verified, taken", async () => {
+    const r = await liveShell(workspace(ONE_STEP), R8, { cuaKeys: "faithful", cover: "other-app" });
+    expect(r.code).toBe(PLAN_RUN_EXIT.ALL_VERIFIED);
+    expect(r.host.foregroundKeys).toEqual([{ key: "ctrl+s", to: 77 }]);
+    expect(guestLog(r)[3]?.foreground).toEqual({ verified: true, atChord: TARGET, after: TARGET });
+  });
+
+  it.each([
+    ["stuck", { kind: "other", windowClass: "console" }],
+    ["unknown-op", null],
+    ["no-window", null],
+  ] as const)(
+    "a foreground that cannot be verified (the agent's raise %s) is a harness halt with its own code: the chord is never sent, and the identity is logged",
+    async (raise, atChord) => {
+      const ws = workspace(ONE_STEP);
+      const r = await liveShell(ws, R8, {
+        cuaKeys: "faithful",
+        cover: "console",
+        raise,
+      });
+      expect(r.code).toBe(PLAN_RUN_EXIT.HARNESS_HALT);
+      expect(r.trace.outcome).toBeNull();
+      expect(r.trace.refusal).toEqual({
+        stage: HARNESS_FAULT_STAGE,
+        code: "guest-foreground-unverified",
+        stepId: "edit-qty",
+        detail: HARNESS_FAULT_TEXT,
+      });
+      // No foreground key was sent: nothing reached the console or Calc.
+      expect(r.host.foregroundKeys).toEqual([]);
+      const keys = r.host.mcpActions.filter((a) => a.name === "press_key");
+      expect(keys.map((a) => a.args.delivery_mode)).toEqual([undefined]);
+      expect(r.host.calc.record.saves).toEqual([]);
+      const log = guestLog(r);
+      expect(log).toHaveLength(4);
+      expect(log[3]).toMatchObject({
+        outcome: "routing-refused",
+        deliveryMode: "background",
+        escalated: false,
+        copy: "unknown",
+        saveTaken: null,
+        foreground: { verified: false, atChord, after: null },
+      });
+      const text = JSON.stringify(r.trace);
+      for (const leak of ["secret-path", "UNKNOWN_OP", "ConsoleWindowClass", "python", "5616"])
+        expect(text).not.toContain(leak);
+      expect(onDisk(ws, QTY_FILE)).toEqual(QTY_PRISTINE);
+    },
+  );
+
+  it("Calc's own dialog in front of its frame is Calc's (the agent's) state, not a cover: verified, and #1348's dialog rule decides the Save", async () => {
+    // The format prompt is up (a Calc that never read the profile) from an unedited first Save;
+    // the typing and the second Save go to the prompt. Raising the frame activates the prompt.
+    const r = await liveShell(
+      workspace(ONE_STEP, saveBudget(2)),
+      [CLICK, SAVE, TYPE, SAVE, reply.done],
+      {
+        cuaKeys: "faithful",
+        ignoreProfile: true,
+      },
+    );
+    expect(r.code).toBe(PLAN_RUN_EXIT.STEP_REFUTED);
+    const log = guestLog(r);
+    expect(log[3]).toMatchObject({
+      saveTaken: false,
+      foreground: {
+        verified: true,
+        atChord: { kind: "calc", windowClass: "calc-other" },
+      },
+    });
+    expect(log[3]?.windowsBefore).toMatchObject({ otherCalcWindows: 1 });
+  });
+
+  it("#1348's halt holds: Calc raised and verified, but the Save still not taken (the modifier dropped) halts guest-save-not-taken", async () => {
+    const r = await liveShell(workspace(ONE_STEP), R8, { cuaKeys: "drop-mods", cover: "console" });
+    expect(r.code).toBe(PLAN_RUN_EXIT.HARNESS_HALT);
+    expect(r.trace.refusal?.code).toBe("guest-save-not-taken");
+    expect(r.host.foregroundKeys).toEqual([{ key: "s", to: 77 }]);
+    expect(guestLog(r)[3]).toMatchObject({
+      saveTaken: false,
+      foreground: { verified: true, atChord: TARGET },
+    });
+  });
 });
 
 describe("c1GuestKey: what a policy-allowed key is sent to the Windows guest as", () => {

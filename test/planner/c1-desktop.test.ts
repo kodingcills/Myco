@@ -38,6 +38,7 @@ import { documentCsv } from "../../src/gate/calc-document.ts";
 import { buildRegistry } from "../../src/gate/gate.ts";
 import { MS_SPEC } from "../../src/gate/multistep-demo.ts";
 import {
+  C1_HARNESS_FAULT_CODES,
   C1_NO_ORIGINAL,
   C1_READ_MAX_BYTES,
   C1_SAVE_SETTLE_MS,
@@ -2021,8 +2022,110 @@ describe("#1339: the guest log records the delivery the channel answered, as clo
         windowsBefore: null,
         windowsAfter: null,
         saveTaken: null,
+        // A background delivery has no foreground record (#1350).
+        foreground: null,
       },
     ]);
+  });
+});
+
+describe("#1350: the foreground record over the channel seam (closed codes, fail closed)", () => {
+  type Entry = Record<string, unknown>;
+  const firstStep = (trace: { agent: { guest: { actions: Entry[] }[] } }) =>
+    trace.agent.guest[0]?.actions ?? [];
+  const TARGET = { kind: "target", windowClass: "calc-frame" };
+  const VERIFIED = {
+    verified: true,
+    atChord: TARGET,
+    after: { kind: "other", windowClass: "console" },
+  };
+
+  /** The unit fake, with a channel that answers `foreground` on every key. */
+  function withForeground(foreground: unknown, outcome = "delivered"): FakeGuest {
+    const base = fakeGuest();
+    return {
+      ...base,
+      connect: async (target) => {
+        const conn = await base.connect(target);
+        return {
+          ...conn,
+          channel: {
+            screenshot: () => conn.channel.screenshot(),
+            async execute(action) {
+              const done = await conn.channel.execute(action);
+              if (action.tool !== "press_key") return done;
+              return { ...done, outcome, deliveryMode: "foreground", escalated: true, foreground };
+            },
+          },
+        } as C1GuestConnection;
+      },
+    };
+  }
+
+  it("a verified record is logged as given, on the escalated key only", async () => {
+    const r = await live(workspace(), canned([...EDIT, ...EDIT]), withForeground(VERIFIED));
+    expect(r.code).toBe(PLAN_RUN_EXIT.ALL_VERIFIED);
+    expect(firstStep(r.trace).map((a) => a.foreground)).toEqual([null, null, VERIFIED]);
+  });
+
+  it("a record that says not verified halts guest-foreground-unverified, with the action and its foreground logged", async () => {
+    const unverified = {
+      verified: false,
+      atChord: { kind: "other", windowClass: "console" },
+      after: null,
+    };
+    const r = await live(
+      workspace(),
+      canned([...EDIT, ...EDIT]),
+      withForeground(unverified, "routing-refused"),
+    );
+    expect(r.code).toBe(PLAN_RUN_EXIT.HARNESS_HALT);
+    expect(r.trace.outcome).toBeNull();
+    expect(r.trace.refusal?.code).toBe("guest-foreground-unverified");
+    const log = firstStep(r.trace);
+    expect(log).toHaveLength(3);
+    expect(log[2]).toMatchObject({
+      outcome: "routing-refused",
+      copy: "unknown",
+      documentModified: null,
+      saveTaken: null,
+      windowsAfter: null,
+      foreground: unverified,
+    });
+  });
+
+  it.each([
+    ["verified not a boolean", { ...VERIFIED, verified: "yes-off-list" }],
+    [
+      "a kind off the list",
+      { ...VERIFIED, atChord: { kind: "kind-off-list", windowClass: "console" } },
+    ],
+    ["a class off the list", { ...VERIFIED, after: { kind: "other", windowClass: "C:\\secret" } }],
+    [
+      "verified, but another window at the key",
+      { ...VERIFIED, atChord: { kind: "other", windowClass: "console" } },
+    ],
+    ["verified, but no window read at the key", { ...VERIFIED, atChord: null }],
+    [
+      "verified, with no foreground at the key",
+      { ...VERIFIED, atChord: { kind: "none", windowClass: "none" } },
+    ],
+    ["not an object", "foreground-off-list"],
+    ["null", null],
+  ])(
+    "%s: fail closed, HARNESS_HALT guest-foreground-unverified, logged null, no value in the trace",
+    async (_n, foreground) => {
+      const r = await live(workspace(), canned([...EDIT, ...EDIT]), withForeground(foreground));
+      expect(r.code).toBe(PLAN_RUN_EXIT.HARNESS_HALT);
+      expect(r.trace.refusal?.code).toBe("guest-foreground-unverified");
+      expect(firstStep(r.trace).at(2)).toMatchObject({ foreground: null, copy: "unknown" });
+      const text = JSON.stringify(r.trace);
+      for (const leak of ["off-list", "secret", "yes-"]) expect(text).not.toContain(leak);
+    },
+  );
+
+  it("the code is a closed C1 harness fault", () => {
+    expect(C1_HARNESS_FAULT_CODES).toContain("guest-foreground-unverified");
   });
 });
 

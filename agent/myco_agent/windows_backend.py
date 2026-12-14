@@ -71,6 +71,16 @@ def _window_class(u32, hwnd):
     return buf.value
 
 
+def _window_pid(u32, hwnd):
+    pid = ctypes.c_uint()
+    u32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+    return pid.value
+
+
+def _current_thread_id():
+    return ctypes.windll.kernel32.GetCurrentThreadId()
+
+
 def _top_windows():
     """All visible top-level windows: [(hwnd, pid, title, class_name)]."""
     u32 = _u32()
@@ -280,7 +290,56 @@ class WindowsBackend:
                 u32.AttachThreadInput(me, fg_thread, False)
             time.sleep(0.3)
 
+    def _raise_window(self, u32, hwnd, timeout_s):
+        """#1350: give `hwnd` the foreground and wait until it holds it, or `timeout_s` passes.
+        Unlike `_bring_to_front`, it sends NO key (no Esc, no Alt tap): a C1 trial's Calc must
+        receive only the agent's own input. It restores a minimised window only (SW_RESTORE on
+        a maximised one would resize it and move every coordinate the model has seen). The
+        caller's process holds the foreground in Session 1 (myco-agent's console did in r8),
+        which is what lets SetForegroundWindow succeed; AttachThreadInput covers the rest."""
+        import time
+
+        deadline = time.monotonic() + timeout_s
+        while True:
+            fg = u32.GetForegroundWindow()
+            if fg == hwnd:
+                return True
+            if time.monotonic() > deadline:
+                return False
+            me = _current_thread_id()
+            fg_thread = u32.GetWindowThreadProcessId(fg, None) if fg else 0
+            attached = bool(fg_thread) and fg_thread != me and bool(
+                u32.AttachThreadInput(me, fg_thread, True)
+            )
+            try:
+                if u32.IsIconic(hwnd):
+                    u32.ShowWindow(hwnd, 9)  # SW_RESTORE, minimised only
+                u32.BringWindowToTop(hwnd)
+                u32.SetForegroundWindow(hwnd)
+            finally:
+                if attached:
+                    u32.AttachThreadInput(me, fg_thread, False)
+            time.sleep(0.2)
+
     # ----- ops -----
+
+    def foreground(self, hwnd=None, pid=None, timeout_s=3.0):
+        """#1350: the window holding the foreground, as {hwnd, pid, class, raised}. Given `hwnd`
+        and `pid`, first raise that window by its handle (refused unless it is a window of that
+        pid). `raised` is None when nothing was asked to be raised. Never sends a key."""
+        u32 = _u32()
+        raised = None
+        if hwnd is not None:
+            if not u32.IsWindow(hwnd) or _window_pid(u32, hwnd) != pid:
+                raise OpError("OP_FAILED", "hwnd is not a window of pid")
+            raised = self._raise_window(u32, hwnd, timeout_s)
+        fg = u32.GetForegroundWindow() or 0
+        return {
+            "hwnd": int(fg),
+            "pid": _window_pid(u32, fg) if fg else 0,
+            "class": _window_class(u32, fg) if fg else "",
+            "raised": raised,
+        }
 
     def ping(self):
         return {"backend": "windows", "agent_version": AGENT_VERSION}

@@ -192,6 +192,27 @@ class FakeBackend(OpsBackend):
         return {"call": call, "sheet": sheet, "cell": cell,
                 "value": self._cell_values.get(cell)}
 
+    # --- foreground (#1350): fake top-level windows by handle, and which holds the foreground
+
+    def set_desktop(self, windows, foreground, raise_works=True):
+        """`windows`: {hwnd: (pid, class_name)}; `foreground`: the hwnd holding it (0: none)."""
+        self._desktop = dict(windows)
+        self._foreground = foreground
+        self._raise_works = raise_works
+
+    def foreground(self, hwnd=None, pid=None):
+        desktop = getattr(self, "_desktop", {})
+        fg = getattr(self, "_foreground", 0)
+        raised = None
+        if hwnd is not None:
+            if hwnd not in desktop or desktop[hwnd][0] != pid:
+                raise ValueError("hwnd is not a window of pid")
+            if getattr(self, "_raise_works", True):
+                self._foreground = fg = hwnd
+            raised = fg == hwnd
+        owner, cls = desktop.get(fg, (0, ""))
+        return {"hwnd": fg, "pid": owner, "class": cls, "raised": raised}
+
     # --- helpers ---
 
     def resolve(self, path):

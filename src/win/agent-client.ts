@@ -26,7 +26,8 @@ export type AgentOp =
   | "read_file"
   | "write_file"
   | "kill"
-  | "uno_eval";
+  | "uno_eval"
+  | "foreground";
 
 export interface AgentRequest {
   id: number;
@@ -490,6 +491,16 @@ export class AgentClient {
       const raw = r as { killed?: Array<number | string>; errors?: string[] };
       return { killed: raw.killed ?? [], errors: raw.errors ?? [] };
     });
+  }
+
+  /**
+   * The window holding the guest's foreground (#1350): `{ hwnd, pid, class, raised }`. Given
+   * `hwnd` and `pid`, the agent first raises that window by its handle (refused unless the handle
+   * is a window of that pid), sending no key; given neither, it only reads. The raw answer: the
+   * caller checks its shape.
+   */
+  foreground(params: { hwnd?: number; pid?: number } = {}): Promise<unknown> {
+    return this.request("foreground", params);
   }
 
   /** Depth-limited UIA subtree of the guest's top-level windows. */

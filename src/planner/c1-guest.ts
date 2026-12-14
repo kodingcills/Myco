@@ -115,7 +115,8 @@ export const C1_PLAN_CALC_PROFILE_XCU = [
 ].join("\n");
 
 /** The agent calls the plan run makes (a subset of `AgentClient`). */
-export type C1PlanAgent = C1GuestAgent & Pick<AgentClient, "readFile" | "writeFile" | "kill">;
+export type C1PlanAgent = C1GuestAgent &
+  Pick<AgentClient, "readFile" | "writeFile" | "kill" | "foreground">;
 
 /** The tunnel and the agent client over it. `scripts/myco-plan.ts` passes the real ones. */
 export interface C1GuestTransport {
@@ -373,7 +374,13 @@ export function c1ShellGuest(options: C1ShellGuestOptions): {
     const mcp = cuaMcpChannel(shell, vm);
     channel = mcp;
     const opened = await at("mcp", () => mcp.connect());
-    const c1 = await at("channel", () => connectC1(opened, window));
+    // #1350 (run c1-live-001-r8): a foreground escalation raises Calc's window by its handle
+    // through myco-agent and verifies the foreground before the key (`connectC1`). myco-agent
+    // runs in the interactive session that holds the foreground (its own console did in r8), so
+    // Windows lets it raise Calc.
+    const c1 = await at("channel", () =>
+      connectC1(opened, window, { foreground: (raise) => client.foreground(raise ?? {}) }),
+    );
     return {
       channel: c1,
       files: { readFile: (path) => client.readFile(path) },

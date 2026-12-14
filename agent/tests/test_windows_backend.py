@@ -206,3 +206,124 @@ def test_kill_says_nothing_when_there_was_nothing_to_kill(wb, monkeypatch):
     result = backend.kill(image_name="soffice.bin")
     assert result["killed"] == []
     assert "errors" not in result
+
+
+# ----------------------------------------------------------------- foreground (#1350)
+
+
+class _FakeUser32:
+    """A desktop of top-level windows by handle: {hwnd: (pid, thread, class)}, the foreground
+    holder, and every call that could send input or change a window's size, recorded."""
+
+    def __init__(self, windows, foreground, takes=True, iconic=()):
+        self.windows = windows
+        self.fg = foreground
+        self.takes = takes
+        self.iconic = set(iconic)
+        self.calls = []
+
+    def GetForegroundWindow(self):
+        return self.fg
+
+    def IsWindow(self, hwnd):
+        return hwnd in self.windows
+
+    def IsIconic(self, hwnd):
+        return hwnd in self.iconic
+
+    def GetWindowThreadProcessId(self, hwnd, pid_ref):
+        pid, thread, _cls = self.windows.get(hwnd, (0, 0, ""))
+        if pid_ref is not None:
+            pid_ref._obj.value = pid
+        return thread
+
+    def GetClassNameW(self, hwnd, buf, size):
+        buf.value = self.windows.get(hwnd, (0, 0, ""))[2]
+        return len(buf.value)
+
+    def AttachThreadInput(self, a, b, attach):
+        self.calls.append(("AttachThreadInput", b, attach))
+        return 1
+
+    def ShowWindow(self, hwnd, cmd):
+        self.calls.append(("ShowWindow", hwnd, cmd))
+        self.iconic.discard(hwnd)
+
+    def BringWindowToTop(self, hwnd):
+        self.calls.append(("BringWindowToTop", hwnd))
+
+    def SetForegroundWindow(self, hwnd):
+        self.calls.append(("SetForegroundWindow", hwnd))
+        if self.takes:
+            self.fg = hwnd
+        return 1
+
+    def keybd_event(self, *args):
+        self.calls.append(("keybd_event",) + args)
+
+    def SendInput(self, *args):
+        self.calls.append(("SendInput",) + args)
+
+
+def _foreground_backend(wb, monkeypatch, u32):
+    monkeypatch.setattr(wb, "_u32", lambda: u32)
+    monkeypatch.setattr(wb, "_current_thread_id", lambda: 1)
+    monkeypatch.setattr("time.sleep", lambda s: None)
+    return wb.WindowsBackend.__new__(wb.WindowsBackend)
+
+
+_DESKTOP = {77: (4242, 11, "SALFRAME"), 90: (5616, 22, "ConsoleWindowClass")}
+
+
+def test_foreground_raises_calc_over_the_console_by_handle_and_sends_no_key(wb, monkeypatch):
+    u32 = _FakeUser32(_DESKTOP, 90)
+    backend = _foreground_backend(wb, monkeypatch, u32)
+    result = backend.foreground(77, 4242)
+    assert result == {"hwnd": 77, "pid": 4242, "class": "SALFRAME", "raised": True}
+    names = [c[0] for c in u32.calls]
+    assert "keybd_event" not in names and "SendInput" not in names
+    # A window that is not minimised is never restored: a maximised Calc keeps its layout.
+    assert "ShowWindow" not in names
+    # Attached to the console's input thread for the raise, and detached after.
+    assert ("AttachThreadInput", 22, True) in u32.calls
+    assert ("AttachThreadInput", 22, False) in u32.calls
+
+
+def test_foreground_restores_a_minimised_window_only(wb, monkeypatch):
+    u32 = _FakeUser32(_DESKTOP, 90, iconic=[77])
+    backend = _foreground_backend(wb, monkeypatch, u32)
+    assert backend.foreground(77, 4242)["raised"] is True
+    assert ("ShowWindow", 77, 9) in u32.calls
+
+
+def test_foreground_already_held_touches_nothing(wb, monkeypatch):
+    u32 = _FakeUser32(_DESKTOP, 77)
+    backend = _foreground_backend(wb, monkeypatch, u32)
+    assert backend.foreground(77, 4242)["raised"] is True
+    assert u32.calls == []
+
+
+def test_foreground_that_cannot_be_taken_reports_the_holder(wb, monkeypatch):
+    u32 = _FakeUser32(_DESKTOP, 90, takes=False)
+    backend = _foreground_backend(wb, monkeypatch, u32)
+    result = backend.foreground(77, 4242, timeout_s=0.0)
+    assert result == {"hwnd": 90, "pid": 5616, "class": "ConsoleWindowClass", "raised": False}
+
+
+def test_foreground_read_only_and_no_foreground(wb, monkeypatch):
+    u32 = _FakeUser32(_DESKTOP, 0)
+    backend = _foreground_backend(wb, monkeypatch, u32)
+    assert backend.foreground() == {"hwnd": 0, "pid": 0, "class": "", "raised": None}
+    assert u32.calls == []
+
+
+@pytest.mark.parametrize("hwnd,pid", [(90, 4242), (55, 4242)])
+def test_foreground_refuses_a_handle_that_is_not_a_window_of_the_pid(wb, monkeypatch, hwnd, pid):
+    from myco_agent.protocol import OpError
+
+    u32 = _FakeUser32(_DESKTOP, 90)
+    backend = _foreground_backend(wb, monkeypatch, u32)
+    with pytest.raises(OpError) as exc:
+        backend.foreground(hwnd, pid)
+    assert exc.value.code == "OP_FAILED"
+    assert u32.calls == []
