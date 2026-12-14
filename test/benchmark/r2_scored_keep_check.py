@@ -1,4 +1,4 @@
-"""Exercise src/osworld-route/myco_r2_scored.py (R2 G1 and G2) over every real R2 primary config.
+"""Exercise src/benchmark/upstream/myco_r2_scored.py (R2 G1 and G2) over every real R2 primary config.
 
 argv: the repository root, an OSWorld stand-in directory (the 35 primary task files at the pin,
 written from the pinned snapshot by test/benchmark/r2-scored-keep.test.ts) and the R2 draft. No
@@ -23,7 +23,7 @@ import unittest
 ROOT = Path(sys.argv.pop(1)).resolve()
 OSWORLD = Path(sys.argv.pop(1)).resolve()
 DRAFT = Path(sys.argv.pop(1)).resolve()
-sys.path[:0] = [str(ROOT / "src/osworld-route"), str(ROOT / "src/benchmark/upstream")]
+sys.path[:0] = [str(ROOT / "src/benchmark/upstream")]
 import myco_r2_scored as scored  # noqa: E402
 import hf_asset_pin as hf  # noqa: E402
 

@@ -34,7 +34,9 @@ describe("R2 item 7: fidelity-gap tooling pinned in the draft", () => {
   it("pins the G1/G2 keeper and every G4 implementation file by SHA-256", () => {
     for (const g of ["G1", "G2"]) {
       const impl = gap(g).implementation as Obj;
-      expect(impl.module).toBe("src/osworld-route/myco_r2_scored.py");
+      // Runner side, beside hf_asset_pin.py: it names the evaluator, so it may never sit in the
+      // agent's route directory (#954's independence guard in osworld-claude-code.test.ts).
+      expect(impl.module).toBe("src/benchmark/upstream/myco_r2_scored.py");
       expect(sha(impl.module as string), g).toBe(impl.moduleSha256);
     }
     const files = (gap("G4").implementation as Obj).files as Record<string, string>;
@@ -85,7 +87,7 @@ describe("R2 item 7: fidelity-gap tooling pinned in the draft", () => {
 
   it("registers exactly the getter types the keeper keeps", () => {
     const kept = Object.keys(gap("G1").keptValueByGetter as Obj).sort();
-    const src = read("src/osworld-route/myco_r2_scored.py");
+    const src = read("src/benchmark/upstream/myco_r2_scored.py");
     const tuple = /KEPT_VALUE = \(([^)]*)\)/.exec(src)?.[1] ?? "";
     const types = [...tuple.matchAll(/"([a-z_]+)"/g)].map((m) => m[1]).sort();
     expect(types).toEqual(kept);

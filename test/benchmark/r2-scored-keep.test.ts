@@ -1,5 +1,5 @@
 /**
- * R2 draft open item 7, G1 and G2 (src/osworld-route/myco_r2_scored.py), fakes only.
+ * R2 draft open item 7, G1 and G2 (src/benchmark/upstream/myco_r2_scored.py), fakes only.
  *
  * Writes the 35 primary task files, read from the pinned OSWorld snapshot (each object verified
  * by its git id; the same source the R2 task-set re-derivation, #1320, reads), into a stand-in

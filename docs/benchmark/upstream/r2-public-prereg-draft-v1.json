@@ -1400,7 +1400,7 @@
         "getterIndex": "result-<i> or expected-<i>: i is the getter's position in the evaluator's result or expected list (0 for a single getter), listed in the order DesktopEnv.evaluate calls them (result-i, then expected-i)."
       },
       "implementation": {
-        "module": "src/osworld-route/myco_r2_scored.py",
+        "module": "src/benchmark/upstream/myco_r2_scored.py",
         "moduleSha256": "922d6adbfb2f00d0d5357b73ceee171776f93326b322917069b293a315101cbb",
         "seam": "ScoredKeeper(run_dir, task_id, registered taskFileSha256): load_example(...) where the runner pins the HF assets (G2), then arm(env) before the episode; arm shadows evaluate on that DesktopEnv instance only, wraps the getters DesktopEnv resolved at reset, calls the class's own evaluate unchanged, keeps each called getter's value right after it returns, and writes the manifest.",
         "test": "test/benchmark/r2-scored-keep.test.ts runs test/benchmark/r2_scored_keep_check.py over the 35 primary task configs read from the pinned snapshot (taskSelection's source, #1320) with a fake DesktopEnv and fake getters: the getter-type inventory of those configs equals keptValueByGetter's 10 keys and the module's; every primary task's called getters are kept by type, read-only, under their index, in a manifest naming the stamp's sha256, with the stamp untouched; and each not-kept code."
@@ -1416,7 +1416,7 @@
         "runStamp": "Recorded, as G1's digests are, in <run>/osworld-scored/manifest.json (taskFile), which names the run stamp's sha256; the sealed stamp is untouched. The runner also refuses the task before setup on a mismatch (TaskFileNotPinned), and refuses a file whose bytes do not parse to the task it holds."
       },
       "implementation": {
-        "module": "src/osworld-route/myco_r2_scored.py",
+        "module": "src/benchmark/upstream/myco_r2_scored.py",
         "moduleSha256": "922d6adbfb2f00d0d5357b73ceee171776f93326b322917069b293a315101cbb",
         "test": "test/benchmark/r2-scored-keep.test.ts: every primary task's file digest before the real HF rewrite equals its taskFileSha256 and after it equals the canonical-JSON digest; a changed file and a task that is not the file's are refused (TASK_FILE_NOT_PINNED). 47f7c0ce and 881deb30 are refused by the real HF pin (HF_PIN_REFUSED), the known blocker parity.plan.setupCheck records."
       },
@@ -1715,7 +1715,7 @@
     "R2 gate specs written under gateSpecs.rule, their file digest in gateSpecs.specsSha256, and the arm (b) split measured and pinned.",
     "Parity plan pinned (parity.plan): sample scripts, reference environment and setup-check procedure.",
     "fidelityGapControls G1 (every keptValueByGetter type in the chosen set), G2, G4 (and G6 if any profile spec) implemented and their digests pinned.",
-    "The G1 and G2 keeper (src/osworld-route/myco_r2_scored.py) wired into the R2 runner: the runner patch calls ScoredKeeper.load_example where it pins the HF assets and arm(env) before the episode, the module is in R2's staged route-module list, and R2's grader reads <run>/osworld-scored/manifest.json (its runStampSha256 equal to the run stamp's sha256, and SCORED_FILE_NOT_KEPT, GETTER_VALUE_NOT_KEPT and TASK_FILE_NOT_PINNED as notKeptCodes and G2 state).",
+    "The G1 and G2 keeper (src/benchmark/upstream/myco_r2_scored.py) wired into the R2 runner: the runner patch calls ScoredKeeper.load_example where it pins the HF assets and arm(env) before the episode, the module is in R2's staged route-module list, and R2's grader reads <run>/osworld-scored/manifest.json (its runStampSha256 equal to the run stamp's sha256, and SCORED_FILE_NOT_KEPT, GETTER_VALUE_NOT_KEPT and TASK_FILE_NOT_PINNED as notKeptCodes and G2 state).",
     "The route checked able to emit FAIL (taskSelection.infeasibleTask), if the primary set is chosen.",
     "Lead ruling on n.minAcceptedDone and trials per task, given n.probabilities.",
     "Every v7-pinned digest re-pinned from the freezing commit; status set to frozen in a new file (r2-public-prereg-v1.json), never by editing this draft in place after it is frozen."
