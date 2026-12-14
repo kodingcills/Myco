@@ -58,5 +58,5 @@ it("runs every R2 primary task's real setup config through the setup check with 
   );
   expect(result.error).toBeUndefined();
   expect(result.status, result.stderr).toBe(0);
-  expect(result.stderr).toMatch(/Ran 13 tests/);
+  expect(result.stderr).toMatch(/Ran 15 tests/);
 });

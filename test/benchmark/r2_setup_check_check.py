@@ -4,9 +4,15 @@ argv: the script, an OSWorld stand-in directory (the 35 primary task files at th
 from the pinned snapshot by test/benchmark/r2-setup-check.test.ts, and a .git/HEAD at the pin),
 and the R2 draft. No Docker, no VM, no network, no model: the desktops, the desktop server's
 /execute and the VM lock path are fakes; osworld_parity (load_task, the task-file hash check and
-the HF pin) and the draft are real. Each fake desktop's guest filesystem is a real temp directory
-that the config's own steps act on, so a path has the kind a correct setup leaves there (round 2
-F1: the earlier fake turned every opened path into a regular file).
+the HF pins, hf_asset_pin and hf_task_pins) and the draft are real. Each fake desktop's guest
+filesystem is a real temp directory that the config's own steps act on, so a path has the kind a
+correct setup leaves there (round 2 F1: the earlier fake turned every opened path into a regular
+file).
+
+The fakes cannot serve the real bytes of hf_task_pins' 24 pinned files, so most tests give the
+script FAKE_PINS: the same 24 URLs, pinned to the bytes the fake serves. Against the real 24
+pins the fake's bytes are refused (test_the_real_task_pins_refuse_the_fakes_bytes), and the
+real table is held against the published values in test/benchmark/hf_task_pins_check.py.
 """
 
 from contextlib import redirect_stderr, redirect_stdout
@@ -31,6 +37,7 @@ check = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(check)
 parity = check.load_parity()
 import hf_asset_pin as hf  # noqa: E402 - on sys.path once load_parity ran
+import hf_task_pins as tp  # noqa: E402
 
 DRAFT_JSON = json.loads(DRAFT.read_text(encoding="utf-8"))
 PROVIDER = DRAFT_JSON["harness"]["provider"]
@@ -39,12 +46,13 @@ IDS = [t["taskId"] for t in PRIMARY]
 OTHER_DIGEST = "sha256:" + "e" * 64
 
 
-# At the pin these two primary tasks fetch their Hugging Face assets at other revisions of the
-# pinned dataset than hf_asset_pin.HF_REVISION, so the real load_task refuses them
-# (HF_ASSET_REVISION_UNPINNED) and the live setup check, as built, fails them.
-# test_the_real_hf_pin_fails_two_tasks records that; the other tests use ParityShim, which
-# lets only these two through unpinned, so the rest of the logic is tested over all 35 tasks.
-HF_OTHER_REVISION = {"47f7c0ce": "0e9ac70ded1ffb24ffb9c72cb20c16bcdcb6a836",
+# At the pin these two primary tasks name their Hugging Face assets at other revisions of the
+# pinned dataset than hf_asset_pin.HF_REVISION (main refused them, HF_ASSET_REVISION_UNPINNED).
+# Lead ruling outer-20261214T1220Z-881deb30: each is fetched at the revision below, every file
+# pinned by SHA-256 and size (hf_task_pins).
+HF_TASK_REVISION = {"47f7c0ce": "0e9ac70ded1ffb24ffb9c72cb20c16bcdcb6a836",
+                    "881deb30": "249d2aa77e3e3d0c0220405b251236c376044f2f"}
+HF_FETCH_REVISION = {"47f7c0ce": "e28460ae734cb1b33901d232cef8747c20ccd677",
                      "881deb30": "249d2aa77e3e3d0c0220405b251236c376044f2f"}
 
 
@@ -54,9 +62,8 @@ def raw_config(task_id):
 
 
 def expected_config(task_id):
-    """The config the script hands to setup: HF-pinned, or raw for the two shimmed tasks."""
-    raw = raw_config(task_id)
-    return raw if task_id[:8] in HF_OTHER_REVISION else hf.pin_example(raw)
+    """The config the script hands to setup: HF-pinned (written here from the pin modules)."""
+    return tp.pin_example(raw_config(task_id))
 
 
 def downloaded_paths(steps):
@@ -67,25 +74,6 @@ def opened_only_paths(steps):
     downloaded = downloaded_paths(steps)
     return [s["parameters"]["path"] for s in steps
             if s["type"] == "open" and s["parameters"]["path"] not in downloaded]
-
-
-class ParityShim:
-    """The real osworld_parity, except load_task skips the HF pin for HF_OTHER_REVISION only."""
-
-    def __getattr__(self, name):
-        return getattr(parity, name)
-
-    def load_task(self, osworld, task):
-        if task["taskId"][:8] not in HF_OTHER_REVISION:
-            return parity.load_task(osworld, task)
-        path = os.path.join(osworld, task["taskFile"])
-        if parity.sha256_file(path) != task["taskFileSha256"]:
-            raise parity.ParityError("TASK_FILE_CHANGED")
-        with open(path, encoding="utf-8") as f:
-            return json.load(f)
-
-
-SHIM = ParityShim()
 
 
 class Response:
@@ -104,6 +92,10 @@ class Response:
 GUESTS = TemporaryDirectory(prefix="r2-setup-guests-")
 IMAGE_DIRS = ("/home/user", "/home/user/Desktop", "/home/user/Documents")
 DOWNLOAD_BYTES = 1234
+SERVED = b"x" * DOWNLOAD_BYTES  # what the fake serves for every download, unless told otherwise
+# The 24 pinned URLs of hf_task_pins, pinned to the bytes the fake serves (module docstring).
+FAKE_PINS = {url: dict(pin, size=len(SERVED), sha256=hashlib.sha256(SERVED).hexdigest())
+             for url, pin in tp.PINNED_URLS.items()}
 
 # What the fake's unzip and tar write: an archive's contents are known only where a later step
 # of the config uses a file from it (5df7b33a opens a PDF from book.zip). Other archives extract
@@ -141,10 +133,12 @@ def gnu_kind(path):
 
 
 class Fleet:
-    """Fake desktops. ``faults`` maps a task id prefix to one fault for that task's desktop."""
+    """Fake desktops. ``faults`` maps a task id prefix to one fault for that task's desktop;
+    ``served`` maps a download URL to the bytes the fake serves for it (else SERVED)."""
 
-    def __init__(self, faults=None):
+    def __init__(self, faults=None, served=None):
         self.faults = faults or {}
+        self.served = served or {}
         self.envs = []
         self.factory_calls = []
         self.current_task = None
@@ -173,7 +167,17 @@ class Fleet:
         env = next(e for e in self.envs if e.controller.http_server == server)
         assert not env.closed, "stat after close"
         command = json["command"]
-        assert json["shell"] is False and command[:2] == ["stat", "--format=%F|%s"], command
+        assert json["shell"] is False, command
+        if command[0] == "sha256sum":  # GNU sha256sum's "<hex>  <path>" line
+            assert len(command) == 2, command
+            env.sums.append(command[1])
+            h = env.host(command[1])
+            if not os.path.isfile(h):
+                return Response({"returncode": 1, "output": "", "error": "No such file"})
+            with open(h, "rb") as f:
+                digest = hashlib.sha256(f.read()).hexdigest()
+            return Response({"returncode": 0, "output": digest + "  " + command[1] + "\n"})
+        assert command[:2] == ["stat", "--format=%F|%s"], command
         path = command[2]
         env.stats.append(path)
         out = gnu_kind(env.host(path))
@@ -200,6 +204,7 @@ class FakeEnv:
         for d in IMAGE_DIRS:
             os.makedirs(self.host(d))
         self.stats = []
+        self.sums = []
         self.steps = None
         self.cache = None
         self.closed = False
@@ -287,21 +292,21 @@ class FakeEnv:
         self.fault_name = self.fleet.fault(steps)
         if self.fault_name == "raises":
             raise RuntimeError("download failed: private-detail-" + "x" * 400)
+        if self.fault_name in tp.CODES:  # the parity layer's fetch guard refused the bytes
+            raise hf.HfPinRefused(self.fault_name)
         for step in steps:
             if step["type"] == "download":
                 for f in step["parameters"]["files"]:
-                    # Every HF URL the desktop is asked to fetch is the pinned one (the two
-                    # shimmed tasks keep their own revision; see HF_OTHER_REVISION).
+                    # Every HF URL the desktop is asked to fetch is at hf_asset_pin's revision,
+                    # or exactly one of hf_task_pins' pinned URLs.
                     if "huggingface" in f["url"]:
-                        allowed = [hf.PINNED_PREFIX] + [
-                            hf.PINNED_PREFIX.replace(hf.HF_REVISION, rev)
-                            for rev in HF_OTHER_REVISION.values()]
-                        assert any(f["url"].startswith(a) for a in allowed), f["url"]
+                        assert f["url"].startswith(hf.PINNED_PREFIX) or f["url"] in tp.PINNED_URLS, \
+                            f["url"]
                     h = self.host(f["path"])
                     if not os.path.isdir(os.path.dirname(h)):
                         raise RuntimeError("download: no parent folder for " + f["path"])
-                    with open(h, "w") as out:
-                        out.write("x" * DOWNLOAD_BYTES)
+                    with open(h, "wb") as out:
+                        out.write(self.fleet.served.get(f["url"], SERVED))
             elif step["type"] in ("command", "execute"):
                 self.shell(step)
             elif step["type"] == "open" and not os.path.lexists(
@@ -376,12 +381,13 @@ class SetupCheckTest(unittest.TestCase):
         os.environ.clear()
         os.environ.update(self.old_env)
 
-    def run_check(self, fleet, osworld=OSWORLD, draft=DRAFT, out=None, parity_module=SHIM):
+    def run_check(self, fleet, osworld=OSWORLD, draft=DRAFT, out=None, parity_module=parity,
+                  asset_pins=FAKE_PINS):
         stdout, stderr = io.StringIO(), io.StringIO()
         with redirect_stdout(stdout), redirect_stderr(stderr):
             code = check.main(["--osworld", str(osworld), "--out", str(out or self.out)],
                               draft_path=draft, make_env_for=fleet.make_env_for, post=fleet.post,
-                              parity=parity_module)
+                              parity=parity_module, asset_pins=asset_pins)
         return code, stdout.getvalue(), stderr.getvalue()
 
     def report(self):
@@ -417,6 +423,11 @@ class SetupCheckTest(unittest.TestCase):
                 want += [p for p in paths if p not in want]
             self.assertEqual(env.stats, want, task["taskId"])
             self.assertEqual([f["path"] for f in rec["files"]], want)
+            # Step 4: every downloaded file at one of hf_task_pins' URLs was hashed, nothing else.
+            self.assertEqual(env.sums, [f["path"] for s in pinned if s["type"] == "download"
+                                        for f in s["parameters"]["files"]
+                                        if f["url"] in tp.PINNED_URLS], task["taskId"])
+            self.assertEqual(bool(env.sums), task["taskId"][:8] in HF_FETCH_REVISION)
             # Each path is of the kind the config leaves there (NOT_A_FILE, read by hand).
             kinds = NOT_A_FILE.get(task["taskId"][:8], {})
             for f in rec["files"]:
@@ -453,25 +464,19 @@ class SetupCheckTest(unittest.TestCase):
 
     def test_check_task_passes_every_real_primary_config_on_a_correct_setup(self):
         # check_task itself, on each of the 35 real configs from the pinned snapshot, through the
-        # filesystem-backed fake: a correct setup passes. 47f7c0ce and 881deb30 pass here only
-        # through ParityShim; with the real HF pin each fails HF_ASSET_REVISION_UNPINNED and
-        # nothing else (parity.plan.setupCheck.knownBlocker).
+        # real loader and the filesystem-backed fake: a correct setup passes, 47f7c0ce and
+        # 881deb30 included (main refused both, HF_ASSET_REVISION_UNPINNED).
         fleet = Fleet()
         make = fleet.make_env_for(str(OSWORLD), "myco-fleet")
         with TemporaryDirectory() as cache_root:
             for task in PRIMARY:
-                rec = check.check_task(task, str(OSWORLD), make, SHIM, fleet.post,
-                                       PROVIDER["imageDigest"], cache_root)
+                rec = check.check_task(task, str(OSWORLD), make, parity, fleet.post,
+                                       PROVIDER["imageDigest"], cache_root, FAKE_PINS)
                 self.assertEqual((rec["status"], rec["codes"]), ("pass", []),
                                  (task["taskId"][:8], rec["files"], rec["error"]))
                 kinds = NOT_A_FILE.get(task["taskId"][:8], {})
                 self.assertEqual({f["path"]: f["expected"] for f in rec["files"]
                                   if f["expected"] != "regular file"}, kinds)
-                if task["taskId"][:8] in HF_OTHER_REVISION:
-                    real = check.check_task(task, str(OSWORLD), make, parity, fleet.post,
-                                            PROVIDER["imageDigest"], cache_root)
-                    self.assertEqual((real["status"], real["codes"]),
-                                     ("fail", ["HF_ASSET_REVISION_UNPINNED"]))
         self.assertEqual(len(fleet.envs), 35)
         self.assertTrue(all(e.closed for e in fleet.envs))
         # 881deb30's opened directory is a directory on the fake, as it is on the desktop.
@@ -480,25 +485,100 @@ class SetupCheckTest(unittest.TestCase):
             for s in e.steps))
         self.assertTrue(os.path.isdir(rec.host("/home/user/Documents/Fundings/ecs")))
 
-    def test_the_real_hf_pin_fails_two_tasks_before_any_desktop(self):
-        # With the real load_task, the two tasks whose assets are at another HF revision fail
-        # with the pin's code, start no desktop, and the run is a FAIL: the live run would
-        # report the same unless the pin or a ruling changes first. Nothing is dropped.
+    def test_the_two_task_pinned_tasks_fetch_their_pinned_revisions_and_pass(self):
+        # The repro (#1308): main's real load_task refused 47f7c0ce and 881deb30
+        # (HF_ASSET_REVISION_UNPINNED, before any desktop). Now each runs on a desktop, fetches
+        # its files at the ruled revision only (47f7c0ce at e28460ae, never its own 0e9ac70d;
+        # 881deb30 at its own 249d2aa7, never e28460ae), and passes when every pinned file on the
+        # desktop has its pin's size and SHA-256.
         fleet = Fleet()
-        code, stdout, _ = self.run_check(fleet, parity_module=parity)
+        make = fleet.make_env_for(str(OSWORLD), "myco-fleet")
+        with TemporaryDirectory() as cache_root:
+            for prefix in HF_FETCH_REVISION:
+                task = next(t for t in PRIMARY if t["taskId"].startswith(prefix))
+                rec = check.check_task(task, str(OSWORLD), make, parity, fleet.post,
+                                       PROVIDER["imageDigest"], cache_root, FAKE_PINS)
+                self.assertEqual((rec["status"], rec["codes"], rec["setupReturned"]),
+                                 ("pass", [], True), (prefix, rec["error"]))
+                env = fleet.envs[-1]
+                urls = [f["url"] for s in env.steps if s["type"] == "download"
+                        for f in s["parameters"]["files"]]
+                raw = json.dumps(raw_config(task["taskId"]))
+                self.assertIn("/resolve/" + HF_TASK_REVISION[prefix] + "/", raw)
+                self.assertNotIn("/resolve/" + HF_TASK_REVISION[prefix] + "/", json.dumps(env.steps)
+                                 if HF_TASK_REVISION[prefix] != HF_FETCH_REVISION[prefix] else "")
+                self.assertTrue(urls)
+                for url in urls:
+                    self.assertIn(url, tp.PINNED_URLS)
+                    self.assertTrue(url.startswith(tp.RESOLVE + HF_FETCH_REVISION[prefix]
+                                                   + "/multi_apps/" + task["taskId"] + "/"), url)
+                self.assertEqual(env.sums, [f["path"] for s in env.steps if s["type"] == "download"
+                                            for f in s["parameters"]["files"]])
+        self.assertEqual(len(fleet.envs), 2)
+        # 881deb30's expected output is never the e28460ae copy (it differs there).
+        gt = tp.pinned_url(HF_FETCH_REVISION["881deb30"], next(i for i in IDS if i.startswith(
+            "881deb30")), "supported_rate_gt.xlsx")
+        self.assertIn(gt, tp.PINNED_URLS)
+        self.assertNotIn(gt.replace(HF_FETCH_REVISION["881deb30"], hf.HF_REVISION), tp.PINNED_URLS)
+        self.assertEqual(tp.pin_example(raw_config(gt.split("/")[-2]))["evaluator"]["expected"]
+                         ["path"], gt)
+
+    def test_the_real_task_pins_refuse_the_fakes_bytes(self):
+        # Against the real 24 pins, the fake's 1234-byte files are not the pinned files: both
+        # tasks fail HF_ASSET_SIZE_MISMATCH on the desktop, and the run is a FAIL. Never scored.
+        fleet = Fleet()
+        code, stdout, _ = self.run_check(fleet, asset_pins=None)
         self.assertEqual(code, 1)
         self.assertEqual(stdout.split(), ["FAIL", "33/35", "47f7c0ce", "881deb30"])
-        r = self.report()
-        failed = [(t["taskId"][:8], t["codes"], t["steps"]) for t in r["tasks"]
+        failed = [(t["taskId"][:8], t["codes"], t["setupReturned"]) for t in self.report()["tasks"]
                   if t["status"] != "pass"]
-        self.assertEqual(failed, [("47f7c0ce", ["HF_ASSET_REVISION_UNPINNED"], None),
-                                  ("881deb30", ["HF_ASSET_REVISION_UNPINNED"], None)])
-        self.assertEqual(len(r["tasks"]), 35)
-        self.assertEqual(len(fleet.envs), 33)
-        for prefix, rev in HF_OTHER_REVISION.items():
-            self.assertIn("/resolve/" + rev + "/", json.dumps(raw_config(
-                next(i for i in IDS if i.startswith(prefix)))))
-            self.assertNotEqual(rev, hf.HF_REVISION)
+        self.assertEqual(failed, [("47f7c0ce", ["HF_ASSET_SIZE_MISMATCH"], True),
+                                  ("881deb30", ["HF_ASSET_SIZE_MISMATCH"], True)])
+        self.assertEqual(len(fleet.envs), 35)
+
+    def test_a_pinned_file_that_drifts_is_refused(self):
+        # Wrong bytes of the right size: HF_ASSET_SHA256_MISMATCH. A wrong size:
+        # HF_ASSET_SIZE_MISMATCH (the size is judged first; no hash is asked for then). The
+        # fetch guard refusing either during setup keeps its code. Each fails only its task.
+        ids = {p: next(i for i in IDS if i.startswith(p)) for p in HF_FETCH_REVISION}
+        mp4 = tp.pinned_url(HF_FETCH_REVISION["47f7c0ce"], ids["47f7c0ce"], "landscape.mp4")
+        pdf = tp.pinned_url(HF_FETCH_REVISION["881deb30"], ids["881deb30"], "ecs15.pdf")
+        for served, want in (({mp4: b"y" * DOWNLOAD_BYTES}, {"47f7c0ce": "HF_ASSET_SHA256_MISMATCH"}),
+                             ({pdf: SERVED[:-1]}, {"881deb30": "HF_ASSET_SIZE_MISMATCH"}),
+                             ({mp4: SERVED + b"x", pdf: b"z" * DOWNLOAD_BYTES},
+                              {"47f7c0ce": "HF_ASSET_SIZE_MISMATCH",
+                               "881deb30": "HF_ASSET_SHA256_MISMATCH"})):
+            fleet = Fleet(served=served)
+            code, stdout, _ = self.run_check(fleet)
+            self.assertEqual((code, stdout.split()[:2]), (1, ["FAIL", f"{35 - len(want)}/35"]))
+            by = {t["taskId"][:8]: t for t in self.report()["tasks"]}
+            for prefix, t in by.items():
+                if prefix in want:
+                    self.assertEqual((t["status"], t["codes"], t["setupReturned"]),
+                                     ("fail", [want[prefix]], True), prefix)
+                    # The file is there, of its kind: only the pin refuses it.
+                    self.assertTrue(all(f["ok"] for f in t["files"]), t["files"])
+                else:
+                    self.assertEqual(t["status"], "pass", prefix)
+            env = next(e for e in fleet.envs if e.steps and any(
+                s["type"] == "download" and any(f["url"] == pdf for f in s["parameters"]["files"])
+                for s in e.steps))
+            hashed = "/home/user/Documents/Fundings/ecs/ecs15.pdf" in env.sums
+            self.assertEqual(hashed, len(served.get(pdf, SERVED)) == DOWNLOAD_BYTES, served.keys())
+            self.out.unlink()
+        for code_ in (tp.SIZE_MISMATCH, tp.SHA256_MISMATCH):
+            fleet = Fleet({"881deb30": code_})
+            code, stdout, _ = self.run_check(fleet)
+            self.assertEqual((code, stdout.split()), (1, ["FAIL", "34/35", "881deb30"]))
+            rec = next(t for t in self.report()["tasks"] if t["taskId"].startswith("881deb30"))
+            self.assertEqual((rec["codes"], rec["setupReturned"]), ([code_], None))
+            self.assertTrue(rec["error"].startswith("HfPinRefused: " + code_), rec["error"])
+            self.out.unlink()
+        # Any other refusal during setup stays SETUP_RAISED.
+        fleet = Fleet({"881deb30": "raises"})
+        self.run_check(fleet)
+        rec = next(t for t in self.report()["tasks"] if t["taskId"].startswith("881deb30"))
+        self.assertEqual(rec["codes"], ["SETUP_RAISED"])
 
     def test_a_broken_setup_fails_its_task_and_the_run_and_the_rest_still_run(self):
         faults = {"00fa164e": "false", "1f18aa87": "raises", "d9b7c649": "missing",

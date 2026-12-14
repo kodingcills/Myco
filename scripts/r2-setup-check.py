@@ -10,7 +10,9 @@ action, no evaluation.
 
 Per task, on a fresh myco-fleet desktop (one container per task, as the provider resets):
   1. the task file is read from the OSWorld checkout, checked against the draft's taskFileSha256
-     and pinned by hf_asset_pin (osworld_parity.load_task, as the parity harness does);
+     and HF-pinned (osworld_parity.load_task, as the parity harness does): by hf_task_pins for
+     47f7c0ce and 881deb30 (per-task revisions, each file pinned by SHA-256 and size; #1308, lead
+     ruling outer-20261214T1220Z-881deb30), by hf_asset_pin for every other task;
   2. OSWorld's own SetupController runs the task's config, as #1316's step-3 probe ran it
      (scripts/fleet-setup-probe.py part B): reset_cache_dir, then setup(config, False);
   3. each guest path the config downloads (download.parameters.files[].path) or opens
@@ -23,11 +25,17 @@ Per task, on a fresh myco-fleet desktop (one container per task, as the provider
          of the config made it; otherwise a non-empty regular file.
      A config command the rule cannot read (a relative path with no cd before it, ~, $, a glob,
      an unclosed quote) fails the task before any desktop starts: CONFIG_UNREADABLE.
+  4. each downloaded path whose URL is one of hf_task_pins' pinned URLs must, on the desktop, be
+     exactly the pinned file: its size (from the stat) and its SHA-256 (sha256sum through
+     /execute) must equal the pin, else HF_ASSET_SIZE_MISMATCH or HF_ASSET_SHA256_MISMATCH. The
+     parity layer's fetch guard refuses the same mismatch when the file is fetched; a setup that
+     raises with one of hf_task_pins' codes fails the task with that code. A pinned file that
+     drifts is refused, never scored.
 A task passes only when the runtime image digest is the R2 pin, setup returns True, nothing
-raises and every such path is of its expected kind. Every other outcome is a fail with its codes:
-FILE_MISSING when an expected file or directory is not there as that kind, FILE_NOT_REMOVED when
-a path the config removes is still there. One task's failure never stops the rest; the report
-says which tasks failed and why.
+raises, every such path is of its expected kind and every pinned file is its pinned bytes. Every
+other outcome is a fail with its codes: FILE_MISSING when an expected file or directory is not
+there as that kind, FILE_NOT_REMOVED when a path the config removes is still there, and step 4's
+codes. One task's failure never stops the rest; the report says which tasks failed and why.
 
 Refusals, before any desktop starts (exit 2, no report): MYCO_FLEET_IMAGE is not exactly the
 draft's harness.provider.imageRef (IMAGE_NOT_R2_PIN); the OSWorld checkout is not at the pin
@@ -221,7 +229,32 @@ def guest_stat(http_server, path, post):
     return kind, int(size) if size.isdigit() else None
 
 
-def check_task(task, osworld, make_env, parity, post, pinned_digest, cache_root):
+def guest_sha256(http_server, path, post):
+    """The SHA-256 (hex) of a guest file through the desktop server's /execute, or None."""
+    r = post(http_server + "/execute", json={"command": ["sha256sum", path], "shell": False},
+             timeout=EXECUTE_TIMEOUT_S)
+    r.raise_for_status()
+    body = r.json()
+    if body.get("returncode") != 0:
+        return None
+    digest = (body.get("output") or "").split(" ", 1)[0].strip()
+    return digest if len(digest) == 64 and all(c in "0123456789abcdef" for c in digest) else None
+
+
+def pinned_assets(steps, asset_pins):
+    """``{guest path: pin}`` for each downloaded file whose URL is a pinned URL of ``asset_pins``
+    (hf_task_pins.PINNED_URLS: URL -> size and SHA-256)."""
+    out = {}
+    for step in steps:
+        if step.get("type") == "download":
+            for f in (step.get("parameters") or {}).get("files") or []:
+                pin = asset_pins.get(f.get("url")) if isinstance(f.get("url"), str) else None
+                if pin is not None:
+                    out[f.get("path")] = pin
+    return out
+
+
+def check_task(task, osworld, make_env, parity, post, pinned_digest, cache_root, asset_pins=None):
     entry = {"taskId": task["taskId"], "taskFileSha256": task["taskFileSha256"], "status": "fail",
              "codes": [], "steps": None, "files": [], "setupReturned": None,
              "runtimeImageDigest": None, "error": None, "seconds": None}
@@ -241,6 +274,8 @@ def check_task(task, osworld, make_env, parity, post, pinned_digest, cache_root)
             entry["codes"].append("CONFIG_UNREADABLE")
             entry["error"] = f"{type(exc).__name__}: {str(exc)[:ERROR_TEXT_LIMIT]}"
             return entry
+        assets = pinned_assets(steps, parity.hf_task_pins.PINNED_URLS if asset_pins is None
+                               else asset_pins)
         env = make_env()
         entry["runtimeImageDigest"] = getattr(env.provider, "image_digest", None)
         if entry["runtimeImageDigest"] != pinned_digest:
@@ -263,10 +298,24 @@ def check_task(task, osworld, make_env, parity, post, pinned_digest, cache_root)
             code = "FILE_NOT_REMOVED" if want == ABSENT else "FILE_MISSING"
             if not ok and code not in entry["codes"]:
                 entry["codes"].append(code)
+            pin = assets.get(path) if want == FILE and ok else None
+            if pin is not None:  # step 4: the pinned bytes, by size, then by SHA-256
+                if found[1] != pin["size"]:
+                    code = parity.hf_task_pins.SIZE_MISMATCH
+                elif guest_sha256(server, path, post) != pin["sha256"]:
+                    code = parity.hf_task_pins.SHA256_MISMATCH
+                else:
+                    code = None
+                if code is not None and code not in entry["codes"]:
+                    entry["codes"].append(code)
         if not entry["codes"]:
             entry["status"] = "pass"
     except Exception as exc:  # noqa: BLE001 - recorded per task; the check goes on
-        entry["codes"].append("SETUP_RAISED")
+        # A fetch the parity layer's guard refused for a pinned file's bytes keeps its own code.
+        code = getattr(exc, "code", None)
+        entry["codes"].append(code if code in (parity.hf_task_pins.SIZE_MISMATCH,
+                                               parity.hf_task_pins.SHA256_MISMATCH)
+                              else "SETUP_RAISED")
         entry["error"] = f"{type(exc).__name__}: {str(exc)[:ERROR_TEXT_LIMIT]}"
         entry["status"] = "fail"
     finally:
@@ -309,7 +358,7 @@ def real_post():
     return requests.post
 
 
-def run(args, draft_path, make_env_for, post, parity, lock=acquire_vm_lock):
+def run(args, draft_path, make_env_for, post, parity, lock=acquire_vm_lock, asset_pins=None):
     draft = json.loads(Path(draft_path).read_text(encoding="utf-8"))
     provider = draft["harness"]["provider"]
     image = os.environ.get("MYCO_FLEET_IMAGE", "")
@@ -344,7 +393,8 @@ def run(args, draft_path, make_env_for, post, parity, lock=acquire_vm_lock):
             with tempfile.TemporaryDirectory() as cache_root:
                 for task in tasks:
                     report["tasks"].append(check_task(task, osworld, make_env, parity, post,
-                                                      provider["imageDigest"], cache_root))
+                                                      provider["imageDigest"], cache_root,
+                                                      asset_pins))
             report["passed"] = sum(1 for t in report["tasks"] if t["status"] == "pass")
             report["failed"] = len(report["tasks"]) - report["passed"]
             ok = report["passed"] == len(tasks) == RULED_PRIMARY_COUNT
@@ -358,7 +408,9 @@ def run(args, draft_path, make_env_for, post, parity, lock=acquire_vm_lock):
 
 
 def main(argv=None, draft_path=DRAFT, make_env_for=None, post=None, parity=None,
-         lock=acquire_vm_lock):
+         lock=acquire_vm_lock, asset_pins=None):
+    """``asset_pins`` (tests only; the command line cannot set it) stands in for
+    hf_task_pins.PINNED_URLS in step 4, so fake desktops can serve bytes that match a pin."""
     p = argparse.ArgumentParser(description=__doc__.split("\n", 1)[0], allow_abbrev=False)
     p.add_argument("--osworld", required=True)
     p.add_argument("--out", required=True, type=Path)
@@ -366,7 +418,7 @@ def main(argv=None, draft_path=DRAFT, make_env_for=None, post=None, parity=None,
     try:
         parity = parity or load_parity()
         report = run(args, draft_path, make_env_for or parity.real_env_factory,
-                     post or real_post(), parity, lock)
+                     post or real_post(), parity, lock, asset_pins)
     except Refused as exc:
         print("REFUSED: " + str(exc), file=sys.stderr, flush=True)
         return 2
