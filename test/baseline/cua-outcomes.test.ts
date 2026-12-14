@@ -267,3 +267,138 @@ describe("delivery records in recorded rows", () => {
     }
   });
 });
+
+describe("#1344: each Cua attempt's answer as closed codes, and the window list", () => {
+  it("the escalation sends the background attempt's arguments plus the mode, nothing else", async () => {
+    const action = { tool: "press_key", arguments: { x: 5, y: 6, key: "ctrl+s" } } as const;
+    const { mcp, calls } = stubCua([BACKGROUND_UNAVAILABLE, DELIVERED]);
+    const c1 = await connectC1(mcp, WINDOW);
+    await c1.execute(action);
+    expect(calls.map((c) => c.arguments)).toEqual([
+      { x: 5, y: 6, key: "ctrl+s", ...WINDOW },
+      { x: 5, y: 6, key: "ctrl+s", ...WINDOW, delivery_mode: "foreground" },
+    ]);
+  });
+
+  it("records the refusal and the stall exactly as the 2026-11-23 probe captured them", async () => {
+    const { result } = await executeOnce([BACKGROUND_UNAVAILABLE, DELIVERY_STALLED]);
+    expect(result.attempts).toEqual([
+      {
+        isError: true,
+        code: "background_unavailable",
+        effect: "refused",
+        path: null,
+        eventKind: "key_combo",
+        foregroundRestored: null,
+        verified: false,
+      },
+      {
+        isError: true,
+        code: "tool_invocation_failed",
+        effect: null,
+        path: null,
+        eventKind: null,
+        foregroundRestored: false,
+        verified: false,
+      },
+    ]);
+  });
+
+  it("one attempt when no escalation was needed; off-list values become `other`, never their text", async () => {
+    const odd = {
+      isError: false,
+      structuredContent: {
+        code: "code-not-on-the-list",
+        effect: "effect-not-on-the-list",
+        event_kind: "kind-not-on-the-list",
+        path: "key_events_fg",
+        verified: true,
+      },
+    };
+    const { result } = await executeOnce([odd]);
+    expect(result.attempts).toEqual([
+      {
+        isError: false,
+        code: "other",
+        effect: "other",
+        path: "key_events_fg",
+        eventKind: "other",
+        foregroundRestored: null,
+        verified: true,
+      },
+    ]);
+    expect(JSON.stringify(result)).not.toContain("not-on-the-list");
+  });
+
+  const listed = (windows: unknown[]) => ({ structuredContent: { windows } });
+  const TARGET = { app_name: "soffice.bin", title: "x.csv - LibreOffice Calc", ...WINDOW };
+  const DIALOG = { app_name: "soffice.bin", title: "Save As", pid: 3152, window_id: 9 };
+  const SHELL = { app_name: "explorer.exe", title: "Desktop", pid: 10, window_id: 1 };
+
+  async function windowsOf(response: unknown) {
+    const { mcp, calls } = stubCua([response]);
+    const c1 = await connectC1(mcp, WINDOW);
+    return { snapshot: await c1.windows(), calls };
+  }
+
+  it("counts the target, other Calc windows (a dialog) and other windows, by Cua's list_windows", async () => {
+    const { snapshot, calls } = await windowsOf(listed([SHELL, TARGET, DIALOG]));
+    expect(calls).toEqual([{ name: "list_windows", arguments: {} }]);
+    expect(snapshot).toEqual({
+      targetListed: true,
+      otherCalcWindows: 1,
+      otherWindows: 1,
+      firstListed: "other",
+      foreground: "unknown",
+    });
+  });
+
+  it.each([
+    ["Calc's pid alone (no app name)", { pid: WINDOW.pid, window_id: 9 }],
+    [
+      "the soffice app name alone (another pid)",
+      { app_name: "soffice.bin", pid: 77, window_id: 8 },
+    ],
+    ["the calc app name alone (another pid)", { app_name: "scalc.exe", pid: 77, window_id: 8 }],
+  ])("a window counts as Calc's by %s (M23, M24)", async (_n, entry) => {
+    const { snapshot } = await windowsOf(listed([TARGET, entry]));
+    expect(snapshot).toMatchObject({ otherCalcWindows: 1, otherWindows: 0 });
+  });
+
+  it("reads a foreground flag when the entries carry one, and the list as JSON text", async () => {
+    const text = JSON.stringify({
+      windows: [
+        { ...DIALOG, is_foreground: true },
+        { ...TARGET, is_foreground: false },
+      ],
+    });
+    const { snapshot } = await windowsOf({ content: [{ type: "text", text }] });
+    expect(snapshot).toEqual({
+      targetListed: true,
+      otherCalcWindows: 1,
+      otherWindows: 0,
+      firstListed: "calc",
+      foreground: "calc",
+    });
+  });
+
+  it.each([
+    ["an error", { isError: true, structuredContent: { windows: [TARGET] } }],
+    ["no list", { structuredContent: {} }],
+    ["unparseable text", { content: [{ type: "text", text: "{not json" }] }],
+  ])("%s answers null, never a throw", async (_n, response) => {
+    expect((await windowsOf(response)).snapshot).toBeNull();
+  });
+
+  it("a transport that throws answers null", async () => {
+    const mcp: Mcp = {
+      async request(method) {
+        if (method === "initialize") return { protocolVersion: "2025-11-25" };
+        throw new Error("pipe closed");
+      },
+      async notify() {},
+    };
+    const c1 = await connectC1(mcp, WINDOW);
+    expect(await c1.windows()).toBeNull();
+  });
+});
