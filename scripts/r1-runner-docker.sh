@@ -25,6 +25,13 @@
 #    no_new_privs, an empty network namespace and a read-only root;
 #  - never --privileged, never -e with a value.
 #
+# MYCO_R2_RUN_DIR (R2 fidelity gap G4, R2 mode of scripts/r1-evidence-drive.sh): the trial's run
+# directory, RESULTS_DIR/<run id>, which the driver has already made (an existing directory, not
+# a symbolic link). With it, RESULTS_DIR is mounted read-only and only that run directory
+# writable, at the same paths; it is allowed for `launch` only, and the launch must pass
+# --run-dir-premade exactly once (else REFUSED: RUN_DIR_PREMADE_REQUIRED), so the launcher
+# writes into the directory the driver made instead of making it.
+#
 # MYCO_R1_RUNNER_CONTAINER_NAME optionally names the container (--name, plain segment) so an
 # evidence driver can stop and verify its removal before releasing the VM lock (#1193).
 # MYCO_R1_DOCKER_DRY_RUN=1 prints the docker argv (one per line) instead of running it (tests).
@@ -65,6 +72,22 @@ if [ "$1" = launch ]; then
   fi
 fi
 
+run_dir=${MYCO_R2_RUN_DIR:-}
+if [ -n "$run_dir" ]; then
+  [ "$1" = launch ] || { echo 'REFUSED: RUN_DIR_LAUNCH_ONLY' >&2; exit 2; }
+  run_name=${run_dir#"$results"/}
+  if [ "$run_dir" != "$results/$run_name" ] || ! [[ $run_name =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; then
+    echo 'REFUSED: RUN_DIR_INVALID' >&2
+    exit 2
+  fi
+  [ -d "$run_dir" ] && [ ! -L "$run_dir" ] || { echo 'REFUSED: RUN_DIR_INVALID' >&2; exit 2; }
+  premade=0
+  for a in "${@:2}"; do
+    if [ "$a" = --run-dir-premade ]; then premade=$((premade + 1)); fi
+  done
+  [ "$premade" = 1 ] || { echo 'REFUSED: RUN_DIR_PREMADE_REQUIRED' >&2; exit 2; }
+fi
+
 container_name=${MYCO_R1_RUNNER_CONTAINER_NAME:-}
 if [ -n "$container_name" ]; then
   [[ $container_name =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || {
@@ -90,7 +113,13 @@ argv+=(
   --security-opt systempaths=unconfined
   -v "$socket:/var/run/docker.sock"
   --group-add "$gid"
-  -v "$results:$results"
+)
+if [ -n "$run_dir" ]; then
+  argv+=(-v "$results:$results:ro" -v "$run_dir:$run_dir")
+else
+  argv+=(-v "$results:$results")
+fi
+argv+=(
   -v "$config:/home/runner/.claude-config"
   -e CLAUDE_CONFIG_DIR=/home/runner/.claude-config
   "$image" "$@"

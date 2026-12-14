@@ -207,6 +207,15 @@ export interface R1TrialLaunch {
    * (this process's platform, kernel and /proc/sys); tests pass a fake.
    */
   readonly runnerHost?: () => RunnerHost;
+  /**
+   * R2 fidelity gap G4 (R2 mode of scripts/r1-evidence-drive.sh): the driver has already made
+   * the run directory, empty, and the runner sees the results root read-only with only that
+   * directory writable (scripts/r1-runner-docker.sh, MYCO_R2_RUN_DIR). The launcher then writes
+   * into it instead of making it: it must be an existing directory (not a symbolic link) with no
+   * entry, else `RUN_DIR_NOT_PREMADE` or `RUN_DIR_NOT_EMPTY`. Absent or false: unchanged, a run
+   * directory that exists is refused (`RUN_DIR_EXISTS`).
+   */
+  readonly runDirPremade?: boolean;
 }
 
 /**
@@ -474,9 +483,20 @@ export function launchR1Trial(
     routeContent = route.content;
     taskTimeoutS = route.taskTimeoutS;
   }
-  if (existsSync(runDir)) throw new LaunchError("RUN_DIR_EXISTS");
-  mkdirSync(resolve(opts.resultsRoot), { recursive: true });
-  mkdirSync(runDir);
+  if (opts.runDirPremade === true) {
+    let premade: ReturnType<typeof lstatSync> | null = null;
+    try {
+      premade = lstatSync(runDir);
+    } catch {
+      premade = null;
+    }
+    if (premade === null || !premade.isDirectory()) throw new LaunchError("RUN_DIR_NOT_PREMADE");
+    if (readdirSync(runDir).length !== 0) throw new LaunchError("RUN_DIR_NOT_EMPTY");
+  } else {
+    if (existsSync(runDir)) throw new LaunchError("RUN_DIR_EXISTS");
+    mkdirSync(resolve(opts.resultsRoot), { recursive: true });
+    mkdirSync(runDir);
+  }
   const moduleDir = join(runDir, MODULE_DIR);
   mkdirSync(moduleDir);
   for (const [name, bytes] of staged) writeFileSync(join(moduleDir, name), bytes, { flag: "wx" });

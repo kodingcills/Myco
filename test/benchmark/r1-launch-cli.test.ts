@@ -286,6 +286,10 @@ describe("#1097: the plumbing trial's command line", () => {
       digest,
     );
     expect(parseR1LaunchArgs(argv(t))).not.toHaveProperty("runnerImageDigest");
+    // R2 G4: --run-dir-premade (once) reaches the launcher; absent, nothing is added.
+    expect(parseR1LaunchArgs(argv(t))).not.toHaveProperty("runDirPremade");
+    expect(parseR1LaunchArgs([...argv(t), "--run-dir-premade"])?.runDirPremade).toBe(true);
+    expect(parseR1LaunchArgs([...argv(t), "--run-dir-premade", "--run-dir-premade"])).toBeNull();
   });
 });
 
