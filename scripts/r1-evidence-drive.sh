@@ -121,7 +121,9 @@
 #   Code's login file; a path only) and MYCO_R2_CLAUDE_CONFIG_ROOT (absolute plain path of a
 #   directory that holds per-trial config dirs and nothing else), with MYCO_R1_RUNNER_IMAGE and
 #   without MYCO_R1_CLAUDE_CONFIG_DIR (else CLAUDE_CONFIG_MODE_CONFLICT or
-#   R2_RUNNER_IMAGE_REQUIRED, exit 2, before the lock). After taking the lock, the driver makes
+#   R2_RUNNER_IMAGE_REQUIRED, exit 2, before the lock). Neither path may lie under the results
+#   root, as given or with its parent dir canonicalized (R2_CLAUDE_CONFIG_IN_RESULTS; a parent
+#   that does not exist is R2_CLAUDE_CONFIG_INVALID). After taking the lock, the driver makes
 #   the trial's fresh config dir with scripts/r2-claude-config.sh create (its only entry the
 #   login file, copied in with cp, mode 600; refused while an earlier trial's dir is left,
 #   exit 3) and mounts it as the trial's CLAUDE_CONFIG_DIR. It also makes the run directory
@@ -287,11 +289,18 @@ if [ -n "$runner_image" ]; then
 fi
 if [ -n "$r2" ]; then
   # The login never sits under the results root, which is an artifact and is mounted into the
-  # runner (read-only in R2 mode).
+  # runner (read-only in R2 mode). The results root is canonical (pwd -P), so each path is
+  # checked both as given and with its parent dir canonicalized: a parent that reaches the
+  # results root through a symbolic link is refused too. (The last component itself is never a
+  # symbolic link: r2-claude-config.sh refuses a linked login file or config root.)
   for p in "$r2_login" "$r2_config_root"; do
-    case "$p/" in
-      "$results_root"/*) refuse R2_CLAUDE_CONFIG_IN_RESULTS 2 ;;
-    esac
+    parent=${p%/*}
+    parent=$(cd -- "${parent:-/}" 2>/dev/null && pwd -P) || refuse R2_CLAUDE_CONFIG_INVALID 2
+    for q in "$p" "${parent%/}/${p##*/}"; do
+      case "$q/" in
+        "$results_root"/*) refuse R2_CLAUDE_CONFIG_IN_RESULTS 2 ;;
+      esac
+    done
   done
 fi
 run_id=$prefix-$task

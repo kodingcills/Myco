@@ -28,7 +28,15 @@
 # removes the dir and writes STAMP with removedAtEnd true. If the comparison or the copy-back
 # fails, the dir is NOT removed (it holds the only current login), STAMP gets removedAtEnd false,
 # and finish exits 4, so the next create refuses (CLAUDE_CONFIG_LEFTOVER) until the operator
-# recovers the login by hand. A dir that cannot be removed: removedAtEnd false, exit 5.
+# recovers the login by hand. A dir that cannot be removed: removedAtEnd false, exit 5. finish
+# ignores HUP, INT, QUIT and TERM once its arguments are checked, so an interrupt never leaves
+# the copy-back's temp file beside the master.
+#
+# Portability: it runs on the trial Mac (BSD tools) and on Linux (GNU tools), and must behave the
+# same on both. Every path argument is absolute (checked above), so none can be read as an
+# option. `chmod` gets no `--`: BSD chmod reads it as a file name. cp, mv, cmp, ls, dirname,
+# mkdir and rm parse options with getopt on both and accept `--`. mktemp gets a full template
+# ending in XXXXXX, which both accept.
 #
 # STAMP holds only: schema, runId, entriesAtLaunch (entry names) and removedAtEnd. Nothing in it
 # is derived from the login file's contents, and whether the login changed is not recorded.
@@ -87,7 +95,7 @@ case $cmd in
     if [ -n "$(ls -A -- "$root")" ]; then refuse CLAUDE_CONFIG_LEFTOVER 3; fi
     dir=$root/$run_id
     mkdir -m 700 -- "$dir" 2>/dev/null || refuse CLAUDE_CONFIG_DIR_EXISTS 3
-    if ! cp -- "$master" "$dir/$LOGIN_NAME" || ! chmod 600 -- "$dir/$LOGIN_NAME"; then
+    if ! cp -- "$master" "$dir/$LOGIN_NAME" || ! chmod 600 "$dir/$LOGIN_NAME"; then
       rm -rf -- "$dir"
       refuse LOGIN_COPY_IN_FAILED 2
     fi
@@ -108,6 +116,11 @@ case $cmd in
     [ -d "$dir" ] && [ ! -L "$dir" ] || refuse CLAUDE_CONFIG_DIR_INVALID 2
     run_id=${dir##*/}
     [[ $run_id =~ $SEGMENT ]] || refuse CLAUDE_CONFIG_DIR_INVALID 2
+    # From here to the end, HUP, INT, QUIT and TERM are ignored (as the driver's EXIT trap does),
+    # by this script and by the cp, chmod and mv it runs, so an interrupt can never stop the
+    # copy-back between the temp file and the rename and leave a copy of the login beside the
+    # master. The caller still gets the signal and acts on it once finish has returned.
+    trap '' HUP INT QUIT TERM
     login=$dir/$LOGIN_NAME
     copy_back_failed=
     if regular_file "$login"; then
@@ -117,7 +130,7 @@ case $cmd in
         # The trial's login changed (a refreshed token): copy it back atomically.
         tmp=
         if tmp=$(mktemp "$(dirname -- "$master")/.${master##*/}.XXXXXX") &&
-          cp -- "$login" "$tmp" && chmod 600 -- "$tmp" && mv -f -- "$tmp" "$master"; then
+          cp -- "$login" "$tmp" && chmod 600 "$tmp" && mv -f -- "$tmp" "$master"; then
           :
         else
           if [ -n "$tmp" ]; then rm -f -- "$tmp"; fi

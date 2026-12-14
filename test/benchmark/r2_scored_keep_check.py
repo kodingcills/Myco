@@ -388,6 +388,25 @@ class KeepsWhatWasScored(unittest.TestCase):
                              [{"guestPath": "/home/user/Desktop/notes.docx", "read": False}])
             self.assertEqual(m["codes"], [])
 
+    def test_a_stale_cache_file_the_call_did_not_rewrite_is_not_read(self):
+        # Round 1 note 1, G1-5: a file already at cache_dir/<dest> before the call (an earlier
+        # task's download), which the getter does not rewrite (the guest file is unreadable), is
+        # recorded read: false and its stale bytes are never kept as scored.
+        with TemporaryDirectory() as tmp:
+            trial = Trial(tmp, task_by_prefix("51f5801c"), guest={})
+            index, _, _, cfg = scored.getter_slots(trial.evaluator)[0]
+            self.assertEqual((index, cfg["type"]), ("result-0", "vm_file"))
+            stale = Path(trial.cache, pairs(cfg)[1][0])
+            stale.write_bytes(b"stale bytes from an earlier task")
+            trial.run()
+            m = trial.manifest()
+            self.assertEqual(m["getters"][0]["kept"],
+                             [{"guestPath": "/home/user/Desktop/notes.docx", "read": False}])
+            self.assertEqual(m["codes"], [])
+            self.assertFalse(Path(trial.run_dir, scored.SCORED_DIR,
+                                  "home/user/Desktop/notes.docx").exists())
+            self.assertEqual(stale.read_bytes(), b"stale bytes from an earlier task")
+
 
 class NotKeptCodes(unittest.TestCase):
     def test_scored_file_not_kept_when_the_read_file_cannot_be_copied(self):
@@ -418,6 +437,53 @@ class NotKeptCodes(unittest.TestCase):
             trial.run()
             m = trial.manifest()
             self.assertEqual(m["getters"][0]["codes"], ["SCORED_FILE_NOT_KEPT"])
+
+    def test_scored_file_not_kept_when_a_slide_call_wrote_more_than_one_pptx(self):
+        # Round 1 note 1, G1-10: the slide getters' .pptx is found as the one .pptx the call
+        # wrote into the cache. Two written .pptx files are ambiguous: neither is kept as the
+        # scored one, and the code says so.
+        task = task_by_prefix("47f7c0ce")
+
+        class TwoPptxEnv(FakeDesktopEnv):
+            @staticmethod
+            def get_background_image_in_slide(env, cfg):
+                Path(env.cache_dir, "other.pptx").write_bytes(b"PK another pptx")
+                return FakeDesktopEnv._slide(env, cfg, b"\x89PNG image")
+
+        with TemporaryDirectory() as tmp:
+            trial = Trial(tmp, task)
+            trial.env = TwoPptxEnv(trial.cache, trial.evaluator, trial.guest,
+                                   local_root=trial.local_root)
+            self.assertEqual(trial.run(), 1.0)
+            m = trial.manifest()
+            entry = m["getters"][0]
+            self.assertEqual(entry["type"], "background_image_in_slide")
+            self.assertEqual(entry["codes"], ["SCORED_FILE_NOT_KEPT"])
+            self.assertEqual(entry["kept"]["pptx"],
+                             {"guestPath": config(task)["evaluator"]["result"]["ppt_file_path"],
+                              "read": True, "file": None})
+            self.assertIn("SCORED_FILE_NOT_KEPT", m["codes"])
+            kept_pptx = [name for _, _, files in os.walk(Path(trial.run_dir, scored.SCORED_DIR))
+                         for name in files if name.lower().endswith(".pptx")]
+            self.assertEqual(kept_pptx, [])
+
+    def test_an_unexpected_keep_error_is_a_code_and_never_reaches_the_runner(self):
+        # Round 1 note 1, G1-12b: the fail-closed outer `except` in _recorder. Here `getters`
+        # under osworld-scored is a plain file, so keeping the vm_command_line value raises
+        # an error _keep does not handle itself. evaluate still returns its own result, and the
+        # entry carries GETTER_VALUE_NOT_KEPT (never a silent gap).
+        with TemporaryDirectory() as tmp:
+            trial = Trial(tmp, task_by_prefix("2b9493d7"))
+            Path(trial.run_dir, scored.SCORED_DIR, scored.GETTERS_DIR).write_bytes(b"")
+            self.assertEqual(trial.run(), 1.0)
+            m = trial.manifest()
+            self.assertEqual(m["evaluate"], "returned")
+            cmd = [e for e in m["getters"] if e["type"] == "vm_command_line"]
+            self.assertEqual(len(cmd), 1)
+            self.assertTrue(cmd[0]["called"])
+            self.assertEqual(cmd[0]["codes"], ["GETTER_VALUE_NOT_KEPT"])
+            self.assertNotIn("kept", cmd[0])
+            self.assertEqual(m["codes"], ["GETTER_VALUE_NOT_KEPT"])
 
     def test_slide_getter_returning_null_reads_no_pptx(self):
         with TemporaryDirectory() as tmp:

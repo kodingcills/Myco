@@ -34,6 +34,20 @@ const ROOT = resolve(import.meta.dirname, "..", "..");
 const SCRIPT = join(ROOT, "scripts/r2-claude-config.sh");
 const LOGIN = ".credentials.json";
 const REAL_MV = ["/usr/bin/mv", "/bin/mv"].find((p) => existsSync(p)) as string;
+const REAL_CHMOD = ["/bin/chmod", "/usr/bin/chmod"].find((p) => existsSync(p)) as string;
+
+/**
+ * Round 1 B1: BSD/macOS chmod has no `--` end-of-options marker and reads it as a file name. The
+ * trial Mac runs this script, so on Linux too `chmod` is a shim that fails as BSD chmod does when
+ * given `--`, else runs the real chmod. The macOS CI shards run the same tests with the real BSD
+ * chmod (the shim then changes nothing).
+ */
+const BSD_CHMOD_SHIM = `#!/bin/bash
+for a in "$@"; do
+  if [ "$a" = -- ]; then echo 'chmod: --: No such file or directory' >&2; exit 1; fi
+done
+exec ${REAL_CHMOD} "$@"
+`;
 
 /** Logs every call to $MV_LOG; refuses a rename onto $FAIL_MV_TO; else runs the real mv. */
 const MV_SHIM = `#!/bin/bash
@@ -69,6 +83,7 @@ function box(content = "dummy-login-A"): Box {
   const master = join(operator, "login.json");
   writeFileSync(master, content, { mode: 0o600 });
   writeFileSync(join(bin, "mv"), MV_SHIM, { mode: 0o755 });
+  writeFileSync(join(bin, "chmod"), BSD_CHMOD_SHIM, { mode: 0o755 });
   const mvLog = join(dir, "mv.log");
   return {
     dir,

@@ -2239,6 +2239,19 @@ function r2Box(f: Fixture, content = "dummy-master-login"): R2Box {
   writeFileSync(login, content, { mode: 0o600 });
   const realMv = ["/usr/bin/mv", "/bin/mv"].find((p) => existsSync(p)) as string;
   writeFileSync(join(f.bin, "mv"), MV_FAIL_SHIM(realMv), { mode: 0o755 });
+  // Round 1 B1: chmod fails as BSD/macOS chmod does when given `--` (the trial Mac's chmod), so
+  // a `chmod --` in scripts/r2-claude-config.sh fails here on Linux too.
+  const realChmod = ["/bin/chmod", "/usr/bin/chmod"].find((p) => existsSync(p)) as string;
+  writeFileSync(
+    join(f.bin, "chmod"),
+    `#!/bin/bash
+for a in "$@"; do
+  if [ "$a" = -- ]; then echo 'chmod: --: No such file or directory' >&2; exit 1; fi
+done
+exec ${realChmod} "$@"
+`,
+    { mode: 0o755 },
+  );
   return {
     login,
     root,
@@ -2361,6 +2374,35 @@ describe("R2 G4: the driver's per-trial Claude config dir and read-only results 
         (f, b) => ({ ...b.env, MYCO_R2_CLAUDE_CONFIG_ROOT: join(f.results, "cfg") }),
         "R2_CLAUDE_CONFIG_IN_RESULTS",
       ],
+      // Round 1 note 3: a parent that reaches the results root through a symbolic link is
+      // refused too (the link is made before the driver makes the results root; it resolves
+      // by the time of the check).
+      [
+        {},
+        (f, b) => {
+          mkdirSync(join(f.results, "cfg"), { recursive: true });
+          symlinkSync(f.results, join(f.dir, "results-alias"));
+          return { ...b.env, MYCO_R2_CLAUDE_CONFIG_ROOT: join(f.dir, "results-alias", "cfg") };
+        },
+        "R2_CLAUDE_CONFIG_IN_RESULTS",
+      ],
+      [
+        {},
+        (f, b) => {
+          mkdirSync(join(f.results, "deep"), { recursive: true });
+          writeFileSync(join(f.results, "deep", "login.json"), "dummy-master-login", {
+            mode: 0o600,
+          });
+          symlinkSync(join(f.results, "deep"), join(f.dir, "deep-alias"));
+          return { ...b.env, MYCO_R2_CLAUDE_LOGIN_FILE: join(f.dir, "deep-alias", "login.json") };
+        },
+        "R2_CLAUDE_CONFIG_IN_RESULTS",
+      ],
+      [
+        {},
+        (f, b) => ({ ...b.env, MYCO_R2_CLAUDE_LOGIN_FILE: join(f.dir, "missing", "login.json") }),
+        "R2_CLAUDE_CONFIG_INVALID",
+      ],
     ];
     for (const [over, envOf, code] of cases) {
       const f = r2Fixture(over);
@@ -2396,6 +2438,44 @@ describe("R2 G4: the driver's per-trial Claude config dir and read-only results 
       r.progress.indexOf("INTERRUPTED"),
     );
     expect(readFileSync(login, "utf8")).toBe("dummy-master-login");
+  });
+
+  it("an interrupt to the driver's process group during the normal-path copy-back leaves no temp copy of the login beside the master (round 1 note 2)", async () => {
+    // The verifier's interrupt_finish.sh shape: dummy logins, a login refreshed in the trial, and
+    // an `mv` shim that sends SIGINT to its whole process group (the driver's) on the rename
+    // onto the master, then runs the real mv. The driver runs in its own session (detached), so
+    // the signal never reaches the test runner.
+    const f = r2Fixture();
+    const b = r2Box(f);
+    const realMv = ["/usr/bin/mv", "/bin/mv"].find((p) => existsSync(p)) as string;
+    writeFileSync(
+      join(f.bin, "mv"),
+      `#!/bin/bash
+if [ "\${@: -1}" = "$INT_MV_TO" ]; then kill -INT 0; fi
+exec ${realMv} "$@"
+`,
+      { mode: 0o755 },
+    );
+    writeFileSync(join(f.stub, "rotate-login"), "dummy-refreshed-login");
+    const child = spawn("bash", [DRIVER, ...f.args], {
+      env: { ...f.env, ...b.env, INT_MV_TO: b.login },
+      stdio: "ignore",
+      detached: true,
+    });
+    spawned.push(child);
+    const { code } = await exited(child);
+    expect(code).toBe(130);
+    // No `.login.json.XXXXXX` is left: the copy-back ran to its rename, whole.
+    expect(readdirSync(join(f.dir, "operator"))).toEqual(["login.json"]);
+    expect(readFileSync(b.login, "utf8")).toBe("dummy-refreshed-login");
+    expect(statSync(b.login).mode & 0o777).toBe(0o600);
+    expect(readdirSync(b.root)).toEqual([]);
+    expect(g4Stamp(f)).toMatchObject({ entriesAtLaunch: [R2_LOGIN], removedAtEnd: true });
+    // finish ran once, to its end; the driver then acted on the signal (its trap runs as soon as
+    // finish returns, before the next note).
+    expect(progressOf(f)).toContain("INTERRUPTED signal exit=130");
+    expect(record(f)).toBeNull();
+    expect(lockFree(f.lock)).toBe(true);
   });
 
   it("without the R2 variables the R1 mounts are unchanged (results root read-write, no premade run dir)", () => {

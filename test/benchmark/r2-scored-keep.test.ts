@@ -48,5 +48,5 @@ it("keeps what OSWorld scored for every getter type in the R2 primary set, and h
   );
   expect(result.error).toBeUndefined();
   expect(result.status, result.stderr).toBe(0);
-  expect(result.stderr).toMatch(/Ran 18 tests/);
+  expect(result.stderr).toMatch(/Ran 21 tests/);
 });
