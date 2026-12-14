@@ -105,7 +105,9 @@ The record is the `openItems` list in the JSON.
    (`benchmark/upstream/r2-taskset/osworld-0ad41bee-r2-inputs.json.gz`, SHA-256 `541c14d9…`), each
    object verified by its git id back to the pinned commit.
 5. R2 gate specs written from the instructions alone, by authors who did not read the #700 rows, digested, and arm (b)'s split measured.
-6. Parity plan pinned: a seeded sample, scripts by a non-spec author, and a setup check on every R2 task.
+6. **Open.** Parity plan pinned: a seeded sample, scripts by a non-spec author, and a setup check on
+   every R2 task. The seeded sample and the setup-check script and record format are pinned; the
+   sample's scripts and the live setup check are not. See "Parity plan (item 6)" below.
 7. G1 (every getter type in the chosen set), G2, G4 (and G6 if needed) implemented and pinned.
 8. **Ruled: keep the floor of 20 accepted DONEs, 4 trials per task, 140 gated trials.** Lead ruling
    `outer-20261211T1935Z-r2-rulings`, relayed in #1308. See "What to expect".
@@ -148,6 +150,37 @@ may freeze or run without those items, so they stay open here.
 | 22 | G-strict: K1, the gate judges the DONE-time file, OSWorld saves first | open | no PR or ruling |
 
 Totals: 3 merged, 0 ruled, 19 open.
+
+## Parity plan (item 6)
+
+The record is `parity.plan` in the JSON. Item 6 stays **open** until the live setup check has run
+and the sample's scripts exist with their author record.
+
+| Part | Status | Record |
+|---|---|---|
+| Seeded sample | Pinned | Seed `20261210`, 10 of the 35 primary tasks, by `parity.sampleRule`. `src/benchmark/upstream/r2-parity-sample.ts` reimplements Python's `random.Random(seed).sample`; `test/benchmark/upstream-r2-parity-plan.test.ts` derives the primary set from the pinned snapshot and re-draws the sample with it and with python3's own `random`. |
+| Scripts by a non-spec author | Open | No sample scripts and no R2 gate spec exist yet, so the two author sets cannot be compared. `parity.plan.sampleScripts.requirement` states what must hold before freeze. The item-6 tooling's author is recorded in `parity.plan.toolingAuthor`; that session writes no R2 spec. |
+| Setup check on every R2 task | Script pinned; run pending | `scripts/r2-setup-check.py` runs each primary task's setup on a fresh desktop on the pinned image, with no agent, and requires each path the setup downloads or opens to be of the kind the config's own steps leave there: a non-empty regular file; a directory where the config's own `mkdir`, `unzip -d` or `tar -C` made the folder it opens; absent where a later step `rm`s a downloaded archive (`parity.plan.setupCheck.procedure`). Fakes-only test: `test/benchmark/r2-setup-check.test.ts`. All 35 results are `pending-live-run`. |
+| Reference environment | Not pinned here | As `parity.reference`. |
+
+The coordinator runs the setup check on the R2 host (arm64 colima, containerd image store), under
+the VM lock, with `OSWORLD` an OSWorld checkout at `0ad41bee` with the providers patch applied,
+`OSWORLD_VENV` OSWorld's host-side venv and `MYCO` a Myco checkout at the main commit that holds
+this plan:
+
+```sh
+mkdir -p "$HOME/Projects/myco-runs/r2-setup-check" && cd "$OSWORLD" && DOCKER_CONTEXT=colima MYCO_FLEET_IMAGE=myco-osworld-desktop@sha256:c9d4de84517320cf9f13062349f2684075ec9cd7f839e5ba8c602346c8c20157 "$OSWORLD_VENV/bin/python" -I -B "$MYCO/scripts/r2-setup-check.py" --osworld . --out "$HOME/Projects/myco-runs/r2-setup-check/r2-setup-check.json"
+```
+
+It exits 0 only when all 35 tasks pass. A task that fails refuses the freeze and is never dropped
+after it.
+
+**Known blocker, from the fakes-only test (not a run):** 47f7c0ce and 881deb30 fetch their
+Hugging Face assets at revisions `0e9ac70d…` and `249d2aa7…` of the pinned dataset, not the pinned
+revision `e28460ae…`. `hf_asset_pin` refuses both (`HF_ASSET_REVISION_UNPINNED`), so as built the
+setup check fails them, and so would any trial on them. They are not dropped; resolving it is
+outside item 6's PR (`parity.plan.setupCheck.knownBlocker`). The check covers files only: Thunderbird's donation tab (issue 1330) is outside it. If
+issue 1330's fix changes the image, the check runs again on the new pin.
 
 ## Fleet image
 
