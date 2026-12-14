@@ -126,8 +126,10 @@
 #   that does not exist is R2_CLAUDE_CONFIG_INVALID). After taking the lock, the driver makes
 #   the trial's fresh config dir with scripts/r2-claude-config.sh create (its only entry the
 #   login file, copied in with cp, mode 600; refused while an earlier trial's dir is left,
-#   exit 3) and mounts it as the trial's CLAUDE_CONFIG_DIR. It also makes the run directory
-#   itself, empty, so the runner gets the results root read-only and only the run directory
+#   exit 3) and mounts it as the trial's CLAUDE_CONFIG_DIR. A signal during create is
+#   deferred until the driver holds the dir, then acted on, so the dir is finished. It also
+#   makes the run directory itself, empty, so the runner gets the results root read-only and
+#   only the run directory
 #   writable (MYCO_R2_RUN_DIR to scripts/r1-runner-docker.sh, --run-dir-premade to the
 #   launcher). Once no process of the trial is left, on every exit path that reaches the sweep
 #   (normal end, a failed or refused launch, a signal, a stamp refusal), it runs
@@ -580,15 +582,30 @@ fi
 # R2 mode (G4): the trial's own fresh config dir, then its run directory, made here (empty) so
 # the runner can get the results root read-only and only this directory writable.
 if [ -n "$r2" ]; then
+  # A signal during create is deferred, not acted on at once: create ignores it, and the driver
+  # only notes it until it holds the dir create made. It then acts on it as usual (terminate),
+  # and the EXIT trap finishes the dir, so an interrupt never leaves a dir behind (round 2 N1).
+  r2_signal=
+  trap 'r2_signal=129' HUP
+  trap 'r2_signal=130' INT
+  trap 'r2_signal=131' QUIT
+  trap 'r2_signal=143' TERM
   created_status=0
   created=$(bash "$myco/scripts/r2-claude-config.sh" create "$r2_config_root" "$run_id" \
     "$r2_login" "$logs_dir/claude-config.json" 2>>"$progress") || created_status=$?
+  if [ "$created_status" = 0 ]; then
+    r2_config_dir=$created
+    claude_config_dir=$created
+  fi
+  trap 'terminate 129' HUP
+  trap 'terminate 130' INT
+  trap 'terminate 131' QUIT
+  trap 'terminate 143' TERM
+  if [ -n "$r2_signal" ]; then terminate "$r2_signal"; fi
   if [ "$created_status" != 0 ]; then
     if [ "$created_status" = 3 ]; then refuse CLAUDE_CONFIG_NOT_FRESH 3; fi
     refuse CLAUDE_CONFIG_NOT_CREATED 2
   fi
-  r2_config_dir=$created
-  claude_config_dir=$created
   note "CLAUDE_CONFIG_CREATED $r2_config_dir"
   mkdir -- "$run_dir"
   export MYCO_R2_RUN_DIR=$run_dir

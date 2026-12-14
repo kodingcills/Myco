@@ -485,6 +485,65 @@ class NotKeptCodes(unittest.TestCase):
             self.assertNotIn("kept", cmd[0])
             self.assertEqual(m["codes"], ["GETTER_VALUE_NOT_KEPT"])
 
+    def test_a_slide_getter_returning_an_unreadable_media_path_is_a_code(self):
+        # Round 2 N3: the slide's .pptx is kept, but the media path the getter returned cannot
+        # be read, so its value is not kept and the entry says so (never a silent gap).
+        task = task_by_prefix("47f7c0ce")
+
+        class MissingMediaEnv(FakeDesktopEnv):
+            @staticmethod
+            def get_background_image_in_slide(env, cfg):
+                out = FakeDesktopEnv._slide(env, cfg, b"\x89PNG image")
+                os.remove(out)
+                return out
+
+        with TemporaryDirectory() as tmp:
+            trial = Trial(tmp, task)
+            trial.env = MissingMediaEnv(trial.cache, trial.evaluator, trial.guest,
+                                        local_root=trial.local_root)
+            self.assertEqual(trial.run(), 1.0)
+            m = trial.manifest()
+            entry = m["getters"][0]
+            self.assertEqual(entry["type"], "background_image_in_slide")
+            self.assertEqual(entry["codes"], ["GETTER_VALUE_NOT_KEPT"])
+            self.assertIsNone(entry["kept"]["value"])
+            self.assertTrue(entry["kept"]["pptx"]["read"])
+            self.assertEqual(m["codes"], ["GETTER_VALUE_NOT_KEPT"])
+
+    def test_a_stale_pptx_in_the_cache_before_a_slide_call_is_not_read(self):
+        # Round 2 N3, the slide analogue of G1-5: a .pptx already in cache_dir before the call
+        # (an earlier task's download), which the call does not rewrite, is never taken for the
+        # one the call read.
+        task = task_by_prefix("47f7c0ce")
+        with TemporaryDirectory() as tmp:
+            trial = Trial(tmp, task, guest={})
+            stale = Path(trial.cache, "stale.pptx")
+            stale.write_bytes(b"PK stale pptx from an earlier task")
+            trial.run()
+            m = trial.manifest()
+            entry = m["getters"][0]
+            self.assertEqual(entry["kept"],
+                             {"pptx": {"guestPath":
+                                       config(task)["evaluator"]["result"]["ppt_file_path"],
+                                       "read": False},
+                              "value": None})
+            self.assertEqual(m["codes"], [])
+            kept_pptx = [name for _, _, files in os.walk(Path(trial.run_dir, scored.SCORED_DIR))
+                         for name in files if name.lower().endswith(".pptx")]
+            self.assertEqual(kept_pptx, [])
+            self.assertEqual(stale.read_bytes(), b"PK stale pptx from an earlier task")
+
+    def test_evaluate_never_called_is_a_code(self):
+        # Round 2 N3: a manifest written for an armed trial whose evaluate never ran says so.
+        with TemporaryDirectory() as tmp:
+            trial = Trial(tmp, task_by_prefix("51f5801c"))
+            trial.load()
+            trial.keeper.arm(trial.env)
+            trial.keeper.write_manifest()
+            m = trial.manifest()
+            self.assertEqual(m["evaluate"], "notCalled")
+            self.assertEqual(m["codes"], ["EVALUATE_NOT_CALLED"])
+
     def test_slide_getter_returning_null_reads_no_pptx(self):
         with TemporaryDirectory() as tmp:
             trial = Trial(tmp, task_by_prefix("778efd0a"), guest={})

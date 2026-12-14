@@ -813,6 +813,25 @@ function armCLaunchesExactDockerRun(driver = DRIVER, wrapper?: string): boolean 
 }
 
 /**
+ * Round 1 B1: chmod fails as BSD/macOS chmod does when given `--` (the trial Mac's chmod), else
+ * runs the real chmod. Every G4 driver fixture (`r2Box`, and `runWithContainer` in R2 mode) puts
+ * it on PATH, so a `chmod --` in scripts/r2-claude-config.sh fails here on Linux too.
+ */
+function writeBsdChmodShim(bin: string): void {
+  const realChmod = ["/bin/chmod", "/usr/bin/chmod"].find((p) => existsSync(p)) as string;
+  writeFileSync(
+    join(bin, "chmod"),
+    `#!/bin/bash
+for a in "$@"; do
+  if [ "$a" = -- ]; then echo 'chmod: --: No such file or directory' >&2; exit 1; fi
+done
+exec ${realChmod} "$@"
+`,
+    { mode: 0o755 },
+  );
+}
+
+/**
  * Runs the driver with a container owned by the fake docker daemon (completely outside the
  * trial's process tree, N1), acts once the container is running, and polls lock + container
  * liveness until the driver exits.
@@ -835,6 +854,9 @@ async function runWithContainer(
     procs: opts.procs,
     env: { STUB_CONTAINER_MODE: mode, ...env },
   });
+  // R2 mode (round 2 F1): the same BSD-chmod shim as r2Box, so the signal mid-trial test also
+  // catches a `chmod --` (round 1 B1) on Linux.
+  if (env.MYCO_R2_CLAUDE_LOGIN_FILE) writeBsdChmodShim(f.bin);
   await waitFor(join(f.stub, "daemon-ready"), 15_000, 15);
   const child = spawn("bash", [opts.driver ?? DRIVER, ...f.args], {
     env: f.env,
@@ -2239,19 +2261,7 @@ function r2Box(f: Fixture, content = "dummy-master-login"): R2Box {
   writeFileSync(login, content, { mode: 0o600 });
   const realMv = ["/usr/bin/mv", "/bin/mv"].find((p) => existsSync(p)) as string;
   writeFileSync(join(f.bin, "mv"), MV_FAIL_SHIM(realMv), { mode: 0o755 });
-  // Round 1 B1: chmod fails as BSD/macOS chmod does when given `--` (the trial Mac's chmod), so
-  // a `chmod --` in scripts/r2-claude-config.sh fails here on Linux too.
-  const realChmod = ["/bin/chmod", "/usr/bin/chmod"].find((p) => existsSync(p)) as string;
-  writeFileSync(
-    join(f.bin, "chmod"),
-    `#!/bin/bash
-for a in "$@"; do
-  if [ "$a" = -- ]; then echo 'chmod: --: No such file or directory' >&2; exit 1; fi
-done
-exec ${realChmod} "$@"
-`,
-    { mode: 0o755 },
-  );
+  writeBsdChmodShim(f.bin);
   return {
     login,
     root,
@@ -2474,6 +2484,45 @@ exec ${realMv} "$@"
     // finish ran once, to its end; the driver then acted on the signal (its trap runs as soon as
     // finish returns, before the next note).
     expect(progressOf(f)).toContain("INTERRUPTED signal exit=130");
+    expect(record(f)).toBeNull();
+    expect(lockFree(f.lock)).toBe(true);
+  });
+
+  it("an interrupt to the driver's process group during create leaves no trial dir behind (round 2 N1)", async () => {
+    // The verifier's N1 probe: a `cp` shim that sends SIGINT to its whole process group (the
+    // driver's) on the copy-in of the login into the trial dir, then runs the real cp. The driver
+    // runs in its own session (detached), so the signal never reaches the test runner.
+    const f = r2Fixture();
+    const b = r2Box(f);
+    const realCp = ["/usr/bin/cp", "/bin/cp"].find((p) => existsSync(p)) as string;
+    writeFileSync(
+      join(f.bin, "cp"),
+      `#!/bin/bash
+if [ "\${@: -1}" = "$INT_CP_TO" ]; then kill -INT 0; fi
+exec ${realCp} "$@"
+`,
+      { mode: 0o755 },
+    );
+    const child = spawn("bash", [DRIVER, ...f.args], {
+      env: { ...f.env, ...b.env, INT_CP_TO: join(b.root, RUN_ID, R2_LOGIN) },
+      stdio: "ignore",
+      detached: true,
+    });
+    spawned.push(child);
+    const { code } = await exited(child);
+    expect(code).toBe(130);
+    // create ran to its end, the driver then acted on the signal and finished the dir.
+    expect(readdirSync(b.root)).toEqual([]);
+    expect(g4Stamp(f)).toEqual({
+      schema: "myco.r2-claude-config/1",
+      runId: RUN_ID,
+      entriesAtLaunch: [R2_LOGIN],
+      removedAtEnd: true,
+    });
+    expect(progressOf(f)).toContain("CLAUDE_CONFIG_REMOVED");
+    expect(readFileSync(b.login, "utf8")).toBe("dummy-master-login");
+    expect(readdirSync(join(f.dir, "operator"))).toEqual(["login.json"]);
+    expect(dockerRunCalls(f)).toHaveLength(0);
     expect(record(f)).toBeNull();
     expect(lockFree(f.lock)).toBe(true);
   });

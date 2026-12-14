@@ -11,7 +11,8 @@
  *  (b) the dir is gone after the run;
  *  (c) a changed login file is copied back atomically, and an unchanged one is left alone;
  *  (d) no stamp field is derived from the login file's contents;
- *  (e) PAID_ROUTE_ENV still refuses CLAUDE_CODE_OAUTH_TOKEN.
+ *  (e) PAID_ROUTE_ENV still refuses CLAUDE_CODE_OAUTH_TOKEN (a regression guard: main already
+ *      refuses it; lead ruling on #1349, issuecomment-7690025269).
  */
 import { spawnSync } from "node:child_process";
 import {
@@ -108,6 +109,18 @@ function run(b: Box, args: string[], env: Record<string, string> = {}) {
 }
 const create = (b: Box, runId = "r2-t1", env: Record<string, string> = {}) =>
   run(b, ["create", b.root, runId, b.master, b.stamp], env);
+/**
+ * Round 2 N5: a create that must succeed before the test writes into its dir. It asserts the
+ * status and the dir's path first, so a failed create (empty stdout) never lets a test write a
+ * dummy login into the vitest cwd (the repo root).
+ */
+function createdDir(b: Box, runId = "r2-t1"): string {
+  const r = create(b, runId);
+  expect(r.status, r.stderr).toBe(0);
+  const dir = r.stdout.trim();
+  expect(dir).toBe(join(b.root, runId));
+  return dir;
+}
 const finish = (b: Box, dir: string, env: Record<string, string> = {}) =>
   run(b, ["finish", dir, b.master, b.stamp], env);
 const stampOf = (b: Box) => JSON.parse(readFileSync(b.stamp, "utf8")) as Record<string, unknown>;
@@ -136,7 +149,7 @@ describe("R2 G4: one fresh Claude config dir per trial (scripts/r2-claude-config
 
   it("(b) the dir is gone after the run, and the stamp records it removed", () => {
     const b = box();
-    const dir = create(b).stdout.trim();
+    const dir = createdDir(b);
     const r = finish(b, dir);
     expect(r.status, r.stderr).toBe(0);
     expect(existsSync(dir)).toBe(false);
@@ -146,7 +159,7 @@ describe("R2 G4: one fresh Claude config dir per trial (scripts/r2-claude-config
 
   it("(c) a changed login is copied back atomically (temp file beside the master, then one rename)", () => {
     const b = box();
-    const dir = create(b).stdout.trim();
+    const dir = createdDir(b);
     writeFileSync(join(dir, LOGIN), "dummy-login-ROTATED");
     const before = mvCalls(b).length;
     const r = finish(b, dir);
@@ -168,7 +181,7 @@ describe("R2 G4: one fresh Claude config dir per trial (scripts/r2-claude-config
 
   it("(c) an unchanged login is left alone: no write to the master at all", () => {
     const b = box();
-    const dir = create(b).stdout.trim();
+    const dir = createdDir(b);
     const st = statSync(b.master);
     const r = finish(b, dir);
     expect(r.status, r.stderr).toBe(0);
@@ -188,7 +201,10 @@ describe("R2 G4: one fresh Claude config dir per trial (scripts/r2-claude-config
     ] as const) {
       const b = box(content);
       const c = create(b);
+      // Round 2 N5: create must have succeeded before anything is written into its dir.
+      expect(c.status, c.stderr).toBe(0);
       const dir = c.stdout.trim();
+      expect(dir).toBe(join(b.root, "r2-t1"));
       const atLaunch = readFileSync(b.stamp, "utf8");
       if (rotated !== null) writeFileSync(join(dir, LOGIN), rotated);
       const f = finish(b, dir);
@@ -215,7 +231,7 @@ describe("R2 G4: one fresh Claude config dir per trial (scripts/r2-claude-config
 
   it("a failed copy-back keeps the dir (the only current login), leaves the master alone, exits 4, and the next trial is refused", () => {
     const b = box();
-    const dir = create(b).stdout.trim();
+    const dir = createdDir(b);
     writeFileSync(join(dir, LOGIN), "dummy-login-ROTATED");
     const r = finish(b, dir, { FAIL_MV_TO: b.master });
     expect(r.status).toBe(4);
@@ -229,9 +245,34 @@ describe("R2 G4: one fresh Claude config dir per trial (scripts/r2-claude-config
     expect(next.stderr).toContain("REFUSED: CLAUDE_CONFIG_LEFTOVER");
   });
 
+  it("a symbolic link planted in place of the trial's login is never followed: no host file reaches the master (round 2 N2)", () => {
+    // finish runs on the host. A trial that swaps its login for a link to some other host file
+    // (here a dummy "host secret") must not get that file copied over the master, from where the
+    // next trial's container would receive it. The `regular_file "$login"` check in finish
+    // stops it.
+    const b = box();
+    const dir = createdDir(b);
+    const secret = join(b.dir, "host-secret.txt");
+    writeFileSync(secret, "dummy-host-secret", { mode: 0o600 });
+    rmSync(join(dir, LOGIN));
+    symlinkSync(secret, join(dir, LOGIN));
+    const st = statSync(b.master);
+    const r = finish(b, dir);
+    expect(r.status, r.stderr).toBe(0);
+    expect(readFileSync(b.master, "utf8")).toBe("dummy-login-A");
+    const after = statSync(b.master);
+    expect([after.ino, after.mtimeMs]).toEqual([st.ino, st.mtimeMs]);
+    expect(mvCalls(b).filter((c) => c.endsWith(` ${b.master}`))).toEqual([]);
+    expect(readdirSync(join(b.dir, "operator"))).toEqual(["login.json"]);
+    expect(readFileSync(secret, "utf8")).toBe("dummy-host-secret");
+    expect(existsSync(dir)).toBe(false);
+    expect(stampOf(b)).toMatchObject({ removedAtEnd: true });
+    for (const text of [r.stdout, r.stderr]) expect(text).not.toContain("dummy-host-secret");
+  });
+
   it("a master that cannot be compared (gone) is a copy-back failure: the dir is kept", () => {
     const b = box();
-    const dir = create(b).stdout.trim();
+    const dir = createdDir(b);
     rmSync(b.master);
     const r = finish(b, dir);
     expect(r.status).toBe(4);
@@ -273,6 +314,11 @@ describe("R2 G4: one fresh Claude config dir per trial (scripts/r2-claude-config
   });
 });
 
+/**
+ * (e) is a regression guard, per the lead's ruling on #1349 (issuecomment-7690025269): main
+ * already refuses CLAUDE_CODE_OAUTH_TOKEN, so (e) cannot fail before the code. It guards that the
+ * refusal stays; dropping the token from PAID_ROUTE_ENV fails it.
+ */
 describe("R2 G4 (e): the route keeps refusing token variables (option 2 rejected)", () => {
   it("CLAUDE_CODE_OAUTH_TOKEN is in PAID_ROUTE_ENV, never passed to claude, and refused even when allowlisted", () => {
     const r = spawnSync(
