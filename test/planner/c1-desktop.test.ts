@@ -2213,6 +2213,78 @@ describe("#1350: the foreground record over the channel seam (closed codes, fail
     },
   );
 
+  // Round 2 B2: the desktop rebuilds the record and each snapshot from the closed codes, and
+  // that rebuild is the only thing that drops any other key a channel puts on them. A channel
+  // that passed a title, a handle or a pid along must not get one into the guest log.
+  it("X1: extra keys on a verified record's snapshots are dropped, never logged (round 2 B2, M14)", async () => {
+    const rec = {
+      verified: true,
+      atChord: {
+        kind: "target",
+        windowClass: "calc-frame",
+        title: "C:\\secret-title",
+        hwnd: 197248,
+      },
+      after: { kind: "other", windowClass: "console", pid: 5616 },
+    };
+    const r = await live(workspace(), canned([...EDIT, ...EDIT]), withForeground(rec));
+    expect(r.code).toBe(PLAN_RUN_EXIT.ALL_VERIFIED);
+    expect(firstStep(r.trace)[2]?.foreground).toEqual({
+      verified: true,
+      atChord: TARGET,
+      after: { kind: "other", windowClass: "console" },
+    });
+    const text = JSON.stringify(r.trace);
+    for (const leak of ["secret", "197248", "5616", "hwnd", "title"])
+      expect(text).not.toContain(leak);
+  });
+
+  it("X1b: extra keys on an unverified record's snapshot are dropped too, on the halt (round 2 B2, M14)", async () => {
+    const rec = {
+      verified: false,
+      atChord: { kind: "other", windowClass: "console", title: "C:\\secret-title", hwnd: 90 },
+      after: null,
+    };
+    const r = await live(workspace(), canned([...EDIT, ...EDIT]), withForeground(rec));
+    expect(r.code).toBe(PLAN_RUN_EXIT.HARNESS_HALT);
+    expect(r.trace.refusal?.code).toBe("guest-foreground-unverified");
+    expect(firstStep(r.trace)[2]?.foreground).toEqual({
+      verified: false,
+      atChord: { kind: "other", windowClass: "console" },
+      after: null,
+    });
+    const text = JSON.stringify(r.trace);
+    for (const leak of ["secret", "hwnd", "title"]) expect(text).not.toContain(leak);
+  });
+
+  it("X2: extra keys on the record itself are dropped (round 2 B2, M27)", async () => {
+    const rec = {
+      verified: true,
+      atChord: TARGET,
+      after: null,
+      title: "C:\\secret-title",
+      hwnd: 197248,
+      pid: 5616,
+    };
+    const r = await live(workspace(), canned([...EDIT, ...EDIT]), withForeground(rec));
+    expect(r.code).toBe(PLAN_RUN_EXIT.ALL_VERIFIED);
+    expect(firstStep(r.trace)[2]?.foreground).toEqual({
+      verified: true,
+      atChord: TARGET,
+      after: null,
+    });
+    const text = JSON.stringify(r.trace);
+    for (const leak of ["secret", "197248", "5616", "hwnd", "title"])
+      expect(text).not.toContain(leak);
+  });
+
+  it("X3: a verified record whose `after` reads no foreground ({none, none}) is valid (round 2 N-a, M12)", async () => {
+    const rec = { verified: true, atChord: TARGET, after: { kind: "none", windowClass: "none" } };
+    const r = await live(workspace(), canned([...EDIT, ...EDIT]), withForeground(rec));
+    expect(r.code).toBe(PLAN_RUN_EXIT.ALL_VERIFIED);
+    expect(firstStep(r.trace)[2]?.foreground).toEqual(rec);
+  });
+
   it("the code is a closed C1 harness fault", () => {
     expect(C1_HARNESS_FAULT_CODES).toContain("guest-foreground-unverified");
   });
@@ -2335,6 +2407,27 @@ describe("#1344: the save check and the Cua observations over the channel seam",
       } else expect(settles).toEqual([]);
     },
   );
+
+  // Round 3 (the hunt after #1351 round 2 B2): like the foreground record, the attempt classes
+  // and the window list are rebuilt from the closed codes, and the rebuild is the only thing that
+  // drops any other key a channel puts on them. A title, a handle or a pid must not reach the log.
+  it("extra keys on an attempt class and on a window list are dropped, never logged (round 3, G6 and G7)", async () => {
+    const ws = workspace();
+    const leaky = { title: "C:\\secret-title", hwnd: 197248, pid: 5616 };
+    const r = await live(
+      ws,
+      canned([...EDIT, ...EDIT]),
+      observed([{ ...ATTEMPT, ...leaky }], () => ({ ...WINDOWS, ...leaky })),
+    );
+    expect(r.code).toBe(PLAN_RUN_EXIT.ALL_VERIFIED);
+    const log = firstStep(r.trace);
+    expect(log.map((a) => a.cua)).toEqual([[ATTEMPT], [ATTEMPT], [ATTEMPT]]);
+    expect(log.map((a) => a.windowsBefore)).toEqual([null, null, WINDOWS]);
+    expect(log.map((a) => a.windowsAfter)).toEqual([null, null, WINDOWS]);
+    const text = JSON.stringify(r.trace);
+    for (const leak of ["secret", "197248", "5616", "hwnd", "title"])
+      expect(text).not.toContain(leak);
+  });
 
   it("a window list that throws is logged null and never halts the run", async () => {
     const ws = workspace();
