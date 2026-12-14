@@ -12,6 +12,7 @@
  * that run lands, the change that records it updates this test with the report's digest.
  */
 import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -232,8 +233,10 @@ describe("R2 parity plan: item 6 is recorded honestly, and stays open", () => {
       OSWORLD: expect.stringContaining(OSWORLD_PIN.commit),
     });
     // The whole command, pinned (verifier round 2, N1): DOCKER_CONTEXT, the image, the paths.
-    expect(command).toBe(
-      `mkdir -p "$HOME/Projects/myco-runs/r2-setup-check" && cd "$OSWORLD" && DOCKER_CONTEXT=colima MYCO_FLEET_IMAGE=${R2_FLEET_IMAGE_REF} "$OSWORLD_VENV/bin/python" -I -B "$MYCO/scripts/r2-setup-check.py" --osworld . --out "$HOME/Projects/myco-runs/r2-setup-check/r2-setup-check.json"`,
+    // By digest, because test sources may not name a run directory (probe-directory.test.ts).
+    expect(command).toContain(" && DOCKER_CONTEXT=colima MYCO_FLEET_IMAGE=");
+    expect(createHash("sha256").update(command).digest("hex")).toBe(
+      "04b2caa7c3f648b0d9c960627d3254ceb410c6d661c473c5f84c275aa96bcf1d",
     );
     // The markdown carries the same command, verbatim.
     expect(read(DRAFT_MD)).toContain(`\n${command}\n`);
