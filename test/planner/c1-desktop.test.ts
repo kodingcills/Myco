@@ -1671,6 +1671,65 @@ describe("#1334: the plan-run policy log records each action's class and destruc
       [2, "save", 0, "require-approval", "POLICY_DESTRUCTIVE_LIMIT"],
     ]);
   });
+
+  // #1340 (verifier round 3 on #1336): every step's record is read, not only the first, and a
+  // run with no refusal is read too (N09, N19, N25); a deny by `no-overwrite-original` keeps
+  // the class (N03); allowed chords other than a bare named key are `key` (N01, N02, N21).
+  const steps = (trace: { agent: { policy: { entries: Entry[] }[] } }) =>
+    trace.agent.policy.map((record) =>
+      record.entries.map((e) => [e.actionSeq, e.effect, e.destructive, e.decision, e.code]),
+    );
+  const EDIT_ROWS = [
+    [1, "click", 0, "allow", "POLICY_ALLOWED"],
+    [2, "type", 0, "allow", "POLICY_ALLOWED"],
+    [3, "save", 1, "allow", "POLICY_ALLOWED"],
+  ];
+
+  it("a two-step successful run: both records read click 0, type 0, save 1 (N09, N19, N25)", async () => {
+    const ws = workspace();
+    const r = await live(ws, canned([...EDIT, ...EDIT]));
+    expect(r.code).toBe(PLAN_RUN_EXIT.ALL_VERIFIED);
+    expect(steps(r.trace)).toEqual([EDIT_ROWS, EDIT_ROWS]);
+  });
+
+  it("a second step's own budget: three Saves under max 2 read save 1, save 1, then the deny (N09)", async () => {
+    const ws = workspace(PLAN, SAVE_BUDGET);
+    const guest = fakeGuest();
+    const save = reply.key("ctrl+s");
+    const r = await live(ws, canned([...EDIT, save, save, save, reply.done]), guest);
+    expect(r.code).toBe(PLAN_RUN_EXIT.AGENT_FAILED);
+    expect(r.trace.outcome).toEqual({ kind: "AGENT_FAILED", stepId: "edit-steps" });
+    // Step 1 spent 1 of its own budget; step 2's budget starts again at 0.
+    expect(steps(r.trace)).toEqual([
+      EDIT_ROWS,
+      [
+        [1, "save", 1, "allow", "POLICY_ALLOWED"],
+        [2, "save", 1, "allow", "POLICY_ALLOWED"],
+        [3, "save", 0, "deny", "POLICY_DESTRUCTIVE_LIMIT"],
+      ],
+    ]);
+    expect(guest.actions.filter((a) => a.stepId === "edit-steps")).toHaveLength(2);
+  });
+
+  it("a Save onto the sealed fixture denied by no-overwrite-original keeps its class: save 0 deny (N03)", async () => {
+    const ws = workspace(SEALED_PLAN);
+    const r = await live(ws, canned([reply.key("ctrl+s"), reply.done]));
+    expect(r.code).toBe(PLAN_RUN_EXIT.AGENT_FAILED);
+    expect(steps(r.trace)).toEqual([[[1, "save", 0, "deny", "POLICY_OVERWRITE_ORIGINAL"]]]);
+  });
+
+  it("allowed chords with a modifier, and a character key, are `key 0 allow` (N01, N02, N21)", async () => {
+    const ws = workspace();
+    const chords = ["ctrl+a", "ctrl+z", "shift+tab", "a", "meta+c"];
+    const r = await live(ws, canned([...chords.map((k) => reply.key(k)), ...EDIT, ...EDIT]));
+    expect(r.code).toBe(PLAN_RUN_EXIT.ALL_VERIFIED);
+    expect(step(r.trace)).toEqual([
+      ...chords.map((_, i) => [i + 1, "key", 0, "allow", "POLICY_ALLOWED"]),
+      [6, "click", 0, "allow", "POLICY_ALLOWED"],
+      [7, "type", 0, "allow", "POLICY_ALLOWED"],
+      [8, "save", 1, "allow", "POLICY_ALLOWED"],
+    ]);
+  });
 });
 
 describe("#1311 A: the C1 guest with --events", () => {
