@@ -116,10 +116,37 @@
 #   launch whose stamp carries a digest. A null digest passes only for a host launch the stamp
 #   proves (runnerHost.container false) of arm (a) or (b).
 #
+# - R2 mode (R2 fidelity gap G4, lead ruling on #1308 issuecomment-7686136444): set
+#   MYCO_R2_CLAUDE_LOGIN_FILE (absolute plain path of the operator's master copy of Claude
+#   Code's login file; a path only) and MYCO_R2_CLAUDE_CONFIG_ROOT (absolute plain path of a
+#   directory that holds per-trial config dirs and nothing else), with MYCO_R1_RUNNER_IMAGE and
+#   without MYCO_R1_CLAUDE_CONFIG_DIR (else CLAUDE_CONFIG_MODE_CONFLICT or
+#   R2_RUNNER_IMAGE_REQUIRED, exit 2, before the lock). Neither path may lie under the results
+#   root, as given or with its parent dir canonicalized (R2_CLAUDE_CONFIG_IN_RESULTS; a parent
+#   that does not exist is R2_CLAUDE_CONFIG_INVALID). After taking the lock, the driver makes
+#   the trial's fresh config dir with scripts/r2-claude-config.sh create (its only entry the
+#   login file, copied in with cp, mode 600; refused while an earlier trial's dir is left,
+#   exit 3) and mounts it as the trial's CLAUDE_CONFIG_DIR. A HUP, INT, QUIT or TERM during
+#   create, to the driver or to its group, is deferred until create has returned and the
+#   driver holds the dir, then acted on, so any dir create made is finished (create runs as a
+#   plain command, never in a command substitution). It also makes the run directory itself,
+#   empty, so the runner gets the results root read-only and only the run directory writable
+#   (MYCO_R2_RUN_DIR to scripts/r1-runner-docker.sh, --run-dir-premade to the launcher). Once
+#   no process of the trial is left, on every exit path that reaches the sweep (normal end, a
+#   failed or refused launch, a signal, a stamp refusal), it runs
+#   scripts/r2-claude-config.sh finish: a changed login is copied back atomically over the
+#   master, an unchanged one is left alone, and the dir is removed. The G4 stamp is
+#   drive-logs/<run id>/claude-config.json (entry names at launch, removed at end; nothing from
+#   the login's contents). A failed finish (copy-back failed, dir kept; or dir not removed) is
+#   refused with exit 34 (CLAUDE_CONFIG_FINISH_FAILED) and no RECORD.md line. When a trial
+#   process survives SIGKILL (exit 125), finish is not run: the dir stays, and the next R2
+#   trial is refused until the operator recovers it.
+#
 # Exit: the launch's exit code (0 ran, 1 runner failed, 2 launcher refusal, 124 stopped at the
 # wall cap) when the stamp is accepted; 2 usage; 3 run directory, output or disk refusal; 10
-# lock held; 20 to 33 stamp refusals; 125 a trial process or container survived SIGKILL (the lock
-# is kept until it exits); 129, 130, 131, 143 on SIGHUP, SIGINT, SIGQUIT, SIGTERM.
+# lock held; 20 to 33 stamp refusals; 34 R2 config dir finish failed; 125 a trial process or
+# container survived SIGKILL (the lock is kept until it exits); 129, 130, 131, 143 on SIGHUP,
+# SIGINT, SIGQUIT, SIGTERM.
 #
 # For the driver's own tests only: MYCO_R1_DRIVE_WALL_CAP_S lowers the wall cap (1 to 1800 s)
 # and MYCO_R1_DRIVE_KILL_GRACE_S lowers the kill grace (1 to 60 s). Either override is written
@@ -190,6 +217,23 @@ if [ "$arm" = "$GATED_ARM" ] && [ -z "$gate" ]; then refuse GATE_CMD_MISSING 2; 
 
 runner_image=${MYCO_R1_RUNNER_IMAGE:-}
 claude_config_dir=${MYCO_R1_CLAUDE_CONFIG_DIR:-}
+r2_login=${MYCO_R2_CLAUDE_LOGIN_FILE:-}
+r2_config_root=${MYCO_R2_CLAUDE_CONFIG_ROOT:-}
+r2=
+if [ -n "$r2_login" ] || [ -n "$r2_config_root" ]; then
+  r2=1
+  [ -n "$runner_image" ] || refuse R2_RUNNER_IMAGE_REQUIRED 2
+  [ -z "$claude_config_dir" ] || refuse CLAUDE_CONFIG_MODE_CONFLICT 2
+  for p in "$r2_login" "$r2_config_root"; do
+    case "$p" in
+      /?*) ;;
+      *) refuse R2_CLAUDE_CONFIG_INVALID 2 ;;
+    esac
+    case "$p/" in
+      */../* | */./* | *:* | *//*) refuse R2_CLAUDE_CONFIG_INVALID 2 ;;
+    esac
+  done
+fi
 if [ "$arm" = "$SELF_CHECK_ARM" ] && [ -z "$runner_image" ]; then
   refuse RUNNER_IMAGE_REQUIRED 2
 fi
@@ -197,16 +241,21 @@ osworld=
 python=$3
 if [ -n "$runner_image" ]; then
   [[ $runner_image =~ $digest_ref ]] || refuse RUNNER_IMAGE_NOT_DIGEST_PINNED 2
-  [ -n "$claude_config_dir" ] || refuse CLAUDE_CONFIG_DIR_MISSING 2
-  case "$claude_config_dir" in
-    /?*) ;;
-    *) refuse CLAUDE_CONFIG_DIR_INVALID 2 ;;
-  esac
-  case "/$claude_config_dir/" in
-    */../* | */./* | *:*) refuse CLAUDE_CONFIG_DIR_INVALID 2 ;;
-  esac
+  if [ -z "$r2" ]; then
+    [ -n "$claude_config_dir" ] || refuse CLAUDE_CONFIG_DIR_MISSING 2
+    case "$claude_config_dir" in
+      /?*) ;;
+      *) refuse CLAUDE_CONFIG_DIR_INVALID 2 ;;
+    esac
+    case "/$claude_config_dir/" in
+      */../* | */./* | *:*) refuse CLAUDE_CONFIG_DIR_INVALID 2 ;;
+    esac
+  fi
   myco=$(cd -- "$2" 2>/dev/null && pwd -P) || refuse MYCO_MISSING 2
   [ -f "$myco/scripts/r1-runner-docker.sh" ] || refuse MYCO_CHECKOUT_INCOMPLETE 2
+  if [ -n "$r2" ]; then
+    [ -f "$myco/scripts/r2-claude-config.sh" ] || refuse MYCO_CHECKOUT_INCOMPLETE 2
+  fi
 else
   osworld=$(cd -- "$1" 2>/dev/null && pwd -P) || refuse OSWORLD_MISSING 2
   myco=$(cd -- "$2" 2>/dev/null && pwd -P) || refuse MYCO_MISSING 2
@@ -241,6 +290,22 @@ if [ -n "$runner_image" ]; then
     / | *:*) refuse RESULTS_ROOT_INVALID 2 ;;
   esac
 fi
+if [ -n "$r2" ]; then
+  # The login never sits under the results root, which is an artifact and is mounted into the
+  # runner (read-only in R2 mode). The results root is canonical (pwd -P), so each path is
+  # checked both as given and with its parent dir canonicalized: a parent that reaches the
+  # results root through a symbolic link is refused too. (The last component itself is never a
+  # symbolic link: r2-claude-config.sh refuses a linked login file or config root.)
+  for p in "$r2_login" "$r2_config_root"; do
+    parent=${p%/*}
+    parent=$(cd -- "${parent:-/}" 2>/dev/null && pwd -P) || refuse R2_CLAUDE_CONFIG_INVALID 2
+    for q in "$p" "${parent%/}/${p##*/}"; do
+      case "$q/" in
+        "$results_root"/*) refuse R2_CLAUDE_CONFIG_IN_RESULTS 2 ;;
+      esac
+    done
+  done
+fi
 run_id=$prefix-$task
 run_dir=$results_root/$run_id
 logs_dir=$results_root/drive-logs/$run_id
@@ -268,6 +333,23 @@ trial=
 groups=
 retired=-
 runner_container=
+# R2 mode (G4): the trial's config dir once created, set when its finish ran, and set when a
+# keeper holds the lock (then finish never runs: a trial process may still use the dir).
+r2_config_dir=
+r2_config_done=
+kept=
+# G4 finish: copy a changed login back atomically, remove the dir, complete the G4 stamp. Runs
+# only once no process of the trial is left (or none ever started).
+finish_r2_config() {
+  r2_config_done=1
+  if bash "$myco/scripts/r2-claude-config.sh" finish "$r2_config_dir" "$r2_login" \
+    "$logs_dir/claude-config.json" 2>>"$progress"; then
+    note "CLAUDE_CONFIG_REMOVED $r2_config_dir" || true
+    return 0
+  fi
+  note "CLAUDE_CONFIG_FINISH_FAILED $r2_config_dir" || true
+  return 1
+}
 # Run a docker subcommand with a hard per-call timeout (portable across macOS and Linux).
 # Exits with docker's exit code, 124 on timeout, or 127 if docker could not be started.
 docker_bounded() {
@@ -399,6 +481,7 @@ reap() {
 # descriptor until the register, the tokens and the container name nothing alive.
 start_keeper() {
   settled=1
+  kept=1
   note "LOCK_KEPT trial processes alive: ${trial:-unknown}${runner_container:+ container=$runner_container}; a keeper holds the lock until they exit" || true
   # shellcheck disable=SC2086
   MYCO_R1_KEEPER_CONTAINER=$runner_container nohup python3 -I "$procs" hold "$driver_pgid" "$groups" "$retired" $trial \
@@ -428,6 +511,10 @@ finish() {
       start_keeper
       status=$LOCK_KEPT_EXIT
     fi
+  fi
+  if [ -n "$r2_config_dir" ] && [ -z "$r2_config_done" ] && [ -z "$kept" ]; then
+    trap '' HUP INT QUIT TERM
+    if ! finish_r2_config && [ "$status" != "$LOCK_KEPT_EXIT" ]; then status=34; fi
   fi
   vm_lock_release
   exit "$status"
@@ -493,6 +580,44 @@ if [ -n "$runner_image" ]; then
   note "RUNNER_IMAGE_RESOLVED requested $requested_digest resolved $runner_digest"
 fi
 
+# R2 mode (G4): the trial's own fresh config dir, then its run directory, made here (empty) so
+# the runner can get the results root read-only and only this directory writable.
+if [ -n "$r2" ]; then
+  # A HUP, INT, QUIT or TERM during create is deferred, not acted on at once: create ignores it
+  # from before its mkdir to its end, and the driver only notes it until it holds the dir. It
+  # then acts on it as usual (terminate), and the EXIT trap finishes the dir, so none of these
+  # four signals, to the driver or to its process group, leaves a dir behind (round 2 N1).
+  # create runs as a plain command, never inside $( ): a command substitution forks a subshell
+  # with the driver's traps reset, which a TERM, HUP or QUIT to the group kills, and the driver
+  # would never learn of the dir create went on to make (#1349 round 3 F1). The driver names
+  # the dir itself (ROOT/RUN_ID, as create makes it), so it needs no output from create. A
+  # trapped signal that arrives while create runs is acted on by bash only once create returns.
+  r2_signal=
+  trap 'r2_signal=129' HUP
+  trap 'r2_signal=130' INT
+  trap 'r2_signal=131' QUIT
+  trap 'r2_signal=143' TERM
+  created_status=0
+  bash "$myco/scripts/r2-claude-config.sh" create "$r2_config_root" "$run_id" \
+    "$r2_login" "$logs_dir/claude-config.json" >/dev/null 2>>"$progress" || created_status=$?
+  if [ "$created_status" = 0 ]; then
+    r2_config_dir=$r2_config_root/$run_id
+    claude_config_dir=$r2_config_dir
+  fi
+  trap 'terminate 129' HUP
+  trap 'terminate 130' INT
+  trap 'terminate 131' QUIT
+  trap 'terminate 143' TERM
+  if [ -n "$r2_signal" ]; then terminate "$r2_signal"; fi
+  if [ "$created_status" != 0 ]; then
+    if [ "$created_status" = 3 ]; then refuse CLAUDE_CONFIG_NOT_FRESH 3; fi
+    refuse CLAUDE_CONFIG_NOT_CREATED 2
+  fi
+  note "CLAUDE_CONFIG_CREATED $r2_config_dir"
+  mkdir -- "$run_dir"
+  export MYCO_R2_RUN_DIR=$run_dir
+fi
+
 launch_args=(
   --results-root "$results_root"
   --run-prefix "$prefix"
@@ -508,6 +633,7 @@ launch_args=(
 if [ -n "$runner_image" ]; then
   runner_container="myco-r1-runner-$run_id"
   launch_args+=(--runner-image-digest "$runner_digest")
+  if [ -n "$r2" ]; then launch_args+=(--run-dir-premade); fi
   export MYCO_R1_RUNNER_CONTAINER_NAME=$runner_container
   launch=(
     bash "$myco/scripts/r1-runner-docker.sh"
@@ -550,6 +676,9 @@ fi
 note "LAUNCH_END exit=$status"
 reap || keep_lock
 note "TRIAL_PROCESSES_GONE"
+if [ -n "$r2_config_dir" ]; then
+  finish_r2_config || refuse CLAUDE_CONFIG_FINISH_FAILED 34
+fi
 
 # Check the stamp the launcher wrote, as the grader does. Every value on the RECORD.md line
 # except the exit code comes from it, never from this driver's own options.

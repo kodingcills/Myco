@@ -564,6 +564,48 @@ describe("the launcher computes the stamp from the files it runs (#745)", () => 
     expect(out.stamp.routeSha256).toBe(sha256Hex(readFileSync(join(out.runDir, ROUTE_FILE))));
   });
 
+  it("R2 G4: with runDirPremade the launcher writes into the empty run directory the driver made, and refuses a missing, non-directory or non-empty one", () => {
+    const osw = fakeCheckout();
+    const results = tmp("r1-launch-results-");
+    const runDir = join(results, "r1-a-task-1");
+    const calls: RunnerInvocation[] = [];
+    const launch = () =>
+      launchR1Trial(launchOpts(osw, results, { runDirPremade: true }), (inv) => {
+        calls.push(inv);
+        return 0;
+      });
+    const code = () => {
+      try {
+        launch();
+        return "LAUNCHED";
+      } catch (e) {
+        expect(e).toBeInstanceOf(LaunchError);
+        return (e as Error).message;
+      }
+    };
+    expect(code()).toBe("RUN_DIR_NOT_PREMADE");
+    writeFileSync(runDir, "");
+    expect(code()).toBe("RUN_DIR_NOT_PREMADE");
+    rmSync(runDir);
+    const elsewhere = tmp("r1-launch-elsewhere-");
+    symlinkSync(elsewhere, runDir);
+    expect(code()).toBe("RUN_DIR_NOT_PREMADE");
+    rmSync(runDir);
+    mkdirSync(runDir);
+    writeFileSync(join(runDir, "left-over"), "");
+    expect(code()).toBe("RUN_DIR_NOT_EMPTY");
+    rmSync(join(runDir, "left-over"));
+    expect(calls).toEqual([]);
+    const out = launch();
+    expect(out.runDir).toBe(runDir);
+    expect(existsSync(join(runDir, RUN_STAMP_FILE))).toBe(true);
+    expect(calls).toHaveLength(1);
+    // Without the option, the same existing directory is refused as before.
+    const again = tmp("r1-launch-results-");
+    mkdirSync(join(again, "r1-a-task-1"));
+    expect(() => launchR1Trial(launchOpts(osw, again, {}), () => 0)).toThrow("RUN_DIR_EXISTS");
+  });
+
   it("#1122: the runner's bound follows the route's own task clock, and a runner stopped at it is reported as timed out, never as a result", () => {
     const osw = fakeCheckout();
     const results = tmp("r1-launch-results-");
