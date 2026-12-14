@@ -8,8 +8,13 @@
  * It reuses the C1 sweep's guest set-up (`src/baseline/c1-guest.ts`), step for step:
  *
  * - Once per run, on the first step: the Cua driver check (refused when the driver never
- *   answers; the sweep only records it), myco-agent started in Session 1, the agent token read
- *   from the guest over `vssh`, the ssh tunnel, and the agent ping.
+ *   answers; the sweep only records it), the myco-agent in the run's checkout deployed over the
+ *   snapshot's (#1354: `deploy-to-vm.sh --agent-only`), myco-agent started in Session 1, the
+ *   agent token read from the guest over `vssh`, the ssh tunnel, the agent ping, and the agent's
+ *   identity: the manifest hash it reports must equal the hash of `agent/myco_agent/**` in the
+ *   run's checkout, or the run halts `guest-setup-agent-identity` (C1 r9 ran the snapshot's
+ *   2026-11-22 agent, without #1351's `foreground()`). Both hashes go in the run trace
+ *   (`agentIdentity`).
  * - Per step: the previous step's Cua channel closed and its Calc ended (`cleanupTrialGuest`
  *   with no folder to remove, so it only kills `soffice`; a kill it reports in `errors` or a
  *   throw halts `guest-setup-cleanup` before Calc is launched again), the step's working copy staged from
@@ -38,15 +43,19 @@
  * outside the evidence root holding both files as regular files.
  */
 import { lstatSync, readFileSync, realpathSync } from "node:fs";
-import { isAbsolute, relative, sep } from "node:path";
+import { isAbsolute, join, relative, sep } from "node:path";
+import { agentManifestHash, reportedAgentManifest } from "../baseline/agent-manifest.ts";
 import { connectC1 } from "../baseline/c1.ts";
 import {
   C1_UNO_SOCKET,
+  type C1AgentSource,
   type C1GuestAgent,
   type C1GuestShell,
+  c1AgentSource,
   c1GuestVm,
   cuaDriverPipeReachable,
   cuaMcpChannel,
+  deployMycoAgent,
   findCalcWindow,
   launchCalc,
   pingAgent,
@@ -129,6 +138,29 @@ export interface C1ShellGuestOptions {
   readonly transport: C1GuestTransport;
   /** `Date.now`, for the UNO deadline. */
   readonly now?: () => number;
+  /**
+   * The agent tree the run deploys and checks the guest's agent against (#1354). Default: this
+   * checkout's `agent/` (`C1_RUN_AGENT_SOURCE`), the agent in the run's checkout.
+   */
+  readonly agentSource?: C1AgentSource;
+}
+
+/** This checkout's agent tree: the myco-agent in the run's checkout (#1354). */
+export const C1_RUN_AGENT_SOURCE: C1AgentSource = c1AgentSource(
+  join(import.meta.dirname, "..", "..", "agent"),
+);
+
+/**
+ * Which myco-agent the run met (#1354, run c1-live-001-r9), for the run trace and the preflight
+ * output: `expected` is the manifest hash of `agent/myco_agent/**` in the run's checkout,
+ * `reported` the hash the guest's agent answered its ping with (null when it answered none, a
+ * value that is not a hash, or was never reached), and `match` whether they are equal. Hashes
+ * only: nothing the guest sends is kept unless it is 64 lowercase hex.
+ */
+export interface C1AgentIdentity {
+  readonly expected: string;
+  readonly reported: string | null;
+  readonly match: boolean;
 }
 
 /**
@@ -181,13 +213,25 @@ function hostWorkingCopy(path: string): Buffer {
  * The once-per-run guest set-up's stages, in order (`myco plan preflight` reports them). Each
  * is a fixed name: a failure is reported by its stage, never by its error text.
  */
-export const C1_PREFLIGHT_STAGES = ["driver", "agent-start", "token", "tunnel", "ping"] as const;
+export const C1_PREFLIGHT_STAGES = [
+  "driver",
+  "agent-deploy",
+  "agent-start",
+  "token",
+  "tunnel",
+  "ping",
+  "agent-identity",
+] as const;
 export type C1PreflightStage = (typeof C1_PREFLIGHT_STAGES)[number];
 
-/** What `preflight` found: the stages that passed, and the first that failed (or null). */
+/**
+ * What `preflight` found: the stages that passed, the first that failed (or null), and which
+ * agent it met (#1354; null only if the run's own agent tree could not be hashed).
+ */
 export interface C1PreflightReport {
   readonly passed: readonly C1PreflightStage[];
   readonly failed: C1PreflightStage | null;
+  readonly agent: C1AgentIdentity | null;
 }
 
 /** The run's preflight seam: the once-per-run set-up on `vmDir`, then the tunnel closed. */
@@ -195,17 +239,28 @@ export type C1GuestPreflight = (vmDir: string) => Promise<C1PreflightReport>;
 
 /**
  * The once-per-run guest set-up, shared by a run's first `connect` and by `preflight`, so the
- * preflight checks exactly what the run will do: the Cua driver check, myco-agent started in
- * Session 1, the agent token read, the ssh tunnel, and the agent ping. `onTunnel` receives the
- * tunnel before it starts, so the caller can close it whatever happens next; `onStage` is told
- * each stage as it begins.
+ * preflight checks exactly what the run will do: the Cua driver check, the agent in the run's
+ * checkout deployed (#1354), myco-agent started in Session 1, the agent token read, the ssh
+ * tunnel, the agent ping, and the agent's identity checked. `onTunnel` receives the tunnel
+ * before it starts, so the caller can close it whatever happens next; `onStage` is told each
+ * stage as it begins; `onIdentity` is told which agent the set-up expects as soon as it knows,
+ * and again with what the agent reported.
+ *
+ * #1354 (run c1-live-001-r9): the agent the guest runs must be the agent in the run's checkout.
+ * The run hashes its own `agent/myco_agent/**`, deploys that tree over the snapshot's, and
+ * after the ping compares the hash the agent reports with its own. An agent that reports
+ * another hash, none, or a value that is not a hash fails the `agent-identity` stage (fail
+ * closed: `guest-setup-agent-identity` in a run), and a deploy that fails, or a tree that
+ * cannot be hashed, fails `agent-deploy`. Both are harness faults, never an agent outcome.
  */
 async function openGuestAgent(
   shell: C1GuestShell,
   transport: C1GuestTransport,
+  source: C1AgentSource,
   dir: string,
   onTunnel: (tunnel: Pick<SshTunnel, "start" | "stop">) => void,
-  onStage: (stage: C1PreflightStage) => void = () => {},
+  onStage: (stage: C1PreflightStage) => void,
+  onIdentity: (identity: C1AgentIdentity) => void,
 ): Promise<C1PlanAgent> {
   const label = C1_PLAN_LOG_LABEL;
   const vm = c1GuestVm(dir);
@@ -213,6 +268,11 @@ async function openGuestAgent(
   shell.log(`${label} Checking the Cua driver on the guest...`);
   if (!(await cuaDriverPipeReachable(shell, vm)))
     throw new RealAgentRefused("the Cua driver on the guest did not answer");
+  onStage("agent-deploy");
+  const expected = agentManifestHash(join(source.dir, "myco_agent"));
+  onIdentity({ expected, reported: null, match: false });
+  shell.log(`${label} Deploying myco-agent in the run's checkout (${expected})...`);
+  deployMycoAgent(shell, vm, source);
   onStage("agent-start");
   shell.log(`${label} Starting myco-agent in Session 1...`);
   startMycoAgent(shell, vm);
@@ -226,7 +286,16 @@ async function openGuestAgent(
   await tunnel.start();
   onStage("ping");
   const client = transport.overTunnel(tunnel, { token });
-  await pingAgent(client, shell, label);
+  const pong = await pingAgent(client, shell, label);
+  onStage("agent-identity");
+  const reported = reportedAgentManifest(pong);
+  const match = reported === expected;
+  onIdentity({ expected, reported, match });
+  shell.log(
+    `${label} myco-agent in the run's checkout ${expected}; the guest's agent reports ${reported ?? "no hash"}`,
+  );
+  if (!match)
+    throw new RealAgentRefused("the guest's myco-agent is not the agent in the run's checkout");
   return client;
 }
 
@@ -235,21 +304,30 @@ async function openGuestAgent(
  * a step whose target names another folder is refused. A failed run set-up is not retried;
  * every later step fails the same way (the plan run has already ended on the first).
  *
- * `preflight(vmDir)` runs the same once-per-run set-up and stops after the ping: it stages no
- * file, launches no Calc and opens no Cua channel. It closes the tunnel it opened, ready or
- * not, and never throws for a guest that is not ready: the first stage that failed is reported
- * by name. It shares no state with `connect`.
+ * `preflight(vmDir)` runs the same once-per-run set-up and stops after the agent's identity
+ * check: it deploys the agent package as the run does (#1354), but stages no working copy,
+ * launches no Calc and opens no Cua channel. It closes the tunnel it opened, ready or not, and
+ * never throws for a guest that is not ready: the first stage that failed is reported by name,
+ * with the agent hashes it met. It shares no state with `connect`.
  */
 export function c1ShellGuest(options: C1ShellGuestOptions): {
   readonly connect: C1GuestConnector;
   readonly preflight: C1GuestPreflight;
+  /**
+   * Which myco-agent this run met (#1354), for the run trace: null until the run's set-up has
+   * hashed the agent tree in its checkout. `scripts/myco-plan.ts` passes it as the `agentIdentity`
+   * seam. Preflight's identity is in its own report, never here.
+   */
+  readonly agentIdentity: () => C1AgentIdentity | null;
   close(): Promise<void>;
 } {
   const { shell, transport } = options;
+  const source = options.agentSource ?? C1_RUN_AGENT_SOURCE;
   const now = options.now ?? Date.now;
   const label = C1_PLAN_LOG_LABEL;
   let vmDir: string | undefined;
   let agent: Promise<C1PlanAgent> | undefined;
+  let identity: C1AgentIdentity | null = null;
   let tunnel: Pick<SshTunnel, "start" | "stop"> | undefined;
   let channel: { closeTransport(): Promise<void> } | undefined;
 
@@ -259,12 +337,16 @@ export function c1ShellGuest(options: C1ShellGuestOptions): {
     return openGuestAgent(
       shell,
       transport,
+      source,
       dir,
       (opened) => {
         tunnel = opened;
       },
       (stage) => {
         current = stage;
+      },
+      (met) => {
+        identity = Object.freeze({ ...met });
       },
     ).catch(() => {
       throw c1GuestSetupFault(current);
@@ -275,10 +357,12 @@ export function c1ShellGuest(options: C1ShellGuestOptions): {
     const passed: C1PreflightStage[] = [];
     let current: C1PreflightStage | undefined;
     let opened: Pick<SshTunnel, "start" | "stop"> | undefined;
+    let met: C1AgentIdentity | null = null;
     try {
       await openGuestAgent(
         shell,
         transport,
+        source,
         dir,
         (t) => {
           opened = t;
@@ -287,11 +371,14 @@ export function c1ShellGuest(options: C1ShellGuestOptions): {
           if (current !== undefined) passed.push(current);
           current = stage;
         },
+        (found) => {
+          met = Object.freeze({ ...found });
+        },
       );
       if (current !== undefined) passed.push(current);
-      return { passed, failed: null };
+      return { passed, failed: null, agent: met };
     } catch {
-      return { passed, failed: current ?? "driver" };
+      return { passed, failed: current ?? "driver", agent: met };
     } finally {
       if (opened !== undefined) await opened.stop().catch(() => {});
     }
@@ -404,6 +491,7 @@ export function c1ShellGuest(options: C1ShellGuestOptions): {
   return {
     connect,
     preflight,
+    agentIdentity: () => identity,
     async close() {
       await closeChannel();
       const open = tunnel;

@@ -140,6 +140,11 @@ exit 0`,
     `for a in "$@"; do [ "$a" = "-N" ] && exec sleep 30; done
 cmd="\${*: -1}"
 case "$cmd" in
+  *"-Stage prepare-agent"*)
+    # #1354: stop the running agent (recorded) and remove the guest's old package.
+    echo prepare-agent >> "${dir}/prepare-agent.log"
+    rm -rf "${guest}/${AGENT_DIR_REL}/myco_agent"
+    mkdir -p "${guest}/${AGENT_DIR_REL}"; echo prepared ;;
   *"-Stage prepare"*)
     mkdir -p "${guest}/${AGENT_DIR_REL}" "${guest}/C/ProgramData/Myco"; echo prepared ;;
   *"-Stage manifest"*)
@@ -177,11 +182,12 @@ interface DeployRun {
 function runDeploy(
   extra: Record<string, string> = {},
   wrap: readonly string[] = [],
+  args: readonly string[] = [src],
 ): Promise<DeployRun> {
   return new Promise((resolve) => {
     // A minimal environment, never an inherited one: an inherited PATH could
     // put the host's real ssh ahead of the stubs.
-    const argv = [...wrap, "bash", DEPLOY, src];
+    const argv = [...wrap, "bash", DEPLOY, ...args];
     const child = spawn(argv[0] as string, argv.slice(1), {
       env: {
         PATH: `${stubDir}:/usr/bin:/bin:/usr/sbin:/sbin`,
@@ -809,5 +815,108 @@ describe("deploy refuses a guest with egress not verified closed (TIF-275)", () 
     expect(r.status).toBe(1);
     expect(r.stderr).toContain("MYCO_GUEST_EGRESS=open");
     expect(r.scpCalls).toBe(0);
+  });
+});
+
+// #1354 (C1 r9): a C1 run deploys the myco-agent in its own checkout over the
+// snapshot's (src/baseline/c1-guest.ts deployMycoAgent). It copies guest-deploy.ps1
+// first, as every deploy does, then the package.
+describe("deploy-to-vm --agent-only: the deploy helper and the package in the run's checkout, no token, wheels or task (#1354)", () => {
+  /**
+   * What the run passes: the agent tree and the VM folder's ssh_config as argv.
+   * VM_SSH_CONFIG points nowhere (the argv must win), and the full deploy's own
+   * inputs are each broken, so a full deploy would refuse: the wheel source is
+   * not a directory, and the host token file's directory does not exist.
+   */
+  const agentOnly = (extra: Record<string, string> = {}) =>
+    runDeploy(
+      {
+        VM_SSH_CONFIG: join(dir, "no-such-ssh-config"),
+        MYCO_GUEST_WHEELS: join(dir, "no-wheels-here"),
+        MYCO_TOKEN_OUT: join(dir, "no-such-dir", "token"),
+        ...extra,
+      },
+      [],
+      ["--agent-only", src, cfg],
+    );
+  const guestAgentDir = () => join(guest, AGENT_DIR_REL);
+
+  it("copies guest-deploy.ps1, then copies and verifies myco_agent only, after removing the old package: no token, wheels, register or ping", {
+    timeout: SLOW,
+  }, async () => {
+    installStubs({ scpDrops: 0 });
+    // The snapshot's package, with a file the source lacks.
+    mkdirSync(join(guestAgentDir(), "myco_agent"), { recursive: true });
+    writeFileSync(join(guestAgentDir(), "myco_agent", "stale.py"), "OLD = True\n");
+    writeFileSync(join(guestAgentDir(), "myco_agent", "core.py"), "def main():\n    return 0\n");
+    const r = await agentOnly();
+    expect(r.stderr).not.toContain("refusing");
+    expect(r.status).toBe(0);
+    expect(r.stdout).toContain("verified 3 files on the guest");
+    expect(r.stdout).toContain("DEPLOY OK (agent only)");
+    // The guest script, then the package: no token copy.
+    expect(r.scpCalls).toBe(2);
+    expect(guestFile("myco_agent/core.py")).toBe("def main():\n    return 42\n");
+    expect(existsSync(join(guestAgentDir(), "myco_agent", "stale.py"))).toBe(false);
+    expect(readdirSync(join(guestAgentDir(), "myco_agent")).sort()).toEqual([
+      "__init__.py",
+      "core.py",
+      "sub dir",
+    ]);
+    expect(existsSync(join(guestAgentDir(), "bootstrap"))).toBe(false);
+    expect(existsSync(join(guestAgentDir(), "wheels"))).toBe(false);
+    expect(existsSync(join(guest, "C", "ProgramData"))).toBe(false);
+    expect(stubLog("prepare-agent.log")).toEqual(["prepare-agent"]);
+    expect(stubLog("register.log")).toEqual([]);
+    expect(stubLog("token.log")).toEqual([]);
+    expect(existsSync(join(dir, "nc.marker"))).toBe(false);
+    expect(existsSync(join(dir, ".myco-token"))).toBe(false);
+    expect(readFileSync(join(dir, "egress.calls"), "utf8").trim()).toBe("verify");
+  });
+
+  it("redoes the whole copy, stop and removal included, when a tree copy drops (TIF-220)", {
+    timeout: SLOW,
+  }, async () => {
+    installStubs({ scpDrops: 0, treeDrops: 1 });
+    const r = await agentOnly();
+    expect(r.status).toBe(0);
+    expect(r.stderr).toContain("copy succeeded on attempt 2/3");
+    expect(stubLog("prepare-agent.log")).toEqual(["prepare-agent", "prepare-agent"]);
+    expect(guestFile("myco_agent/core.py")).toBe("def main():\n    return 42\n");
+  });
+
+  it("fails, never trusting it, when the copy keeps landing partial", {
+    timeout: SLOW,
+  }, async () => {
+    installStubs({ scpDrops: 0, treeDrops: 99 });
+    const r = await agentOnly();
+    expect(r.status).toBe(1);
+    expect(r.stdout).not.toContain("DEPLOY OK");
+    expect(r.stderr).toContain("copy to guest failed on all 3 attempts");
+  });
+
+  it("refuses, before any copy, when the guest's egress is not verified closed (TIF-275)", {
+    timeout: SLOW,
+  }, async () => {
+    installStubs({ scpDrops: 0 });
+    const failing = join(dir, "egress-open.sh");
+    writeFileSync(failing, "#!/bin/bash\nexit 1\n", { mode: 0o755 });
+    const r = await agentOnly({ MYCO_EGRESS_SCRIPT: failing });
+    expect(r.status).toBe(1);
+    expect(r.stderr).toContain("guest egress is not verified closed");
+    expect(r.scpCalls).toBe(0);
+  });
+
+  it("refuses with no agent source, and with an ssh config that does not exist", {
+    timeout: SLOW,
+  }, async () => {
+    installStubs({ scpDrops: 0 });
+    const none = await runDeploy({}, [], ["--agent-only"]);
+    expect(none.status).toBe(1);
+    expect(none.stderr).toContain("--agent-only needs the agent source directory");
+    const missing = await runDeploy({}, [], ["--agent-only", src, join(dir, "missing_config")]);
+    expect(missing.status).toBe(1);
+    expect(missing.stderr).toContain("missing ssh config");
+    expect(missing.scpCalls + none.scpCalls).toBe(0);
   });
 });

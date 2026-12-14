@@ -372,7 +372,10 @@ describe("every actuator path is guarded: enumeration", () => {
     );
     expect(guest).not.toMatch(/\bPlanDesktop\b|\bLiveDesktopFactory\b|\bdesktop\s*:/);
     const entry = readFileSync(join(ROOT, "scripts", "myco-plan.ts"), "utf8");
-    expect(entry).toContain("{ guest: guest.connect }");
+    // #1354: the guest seam is still `guest.connect`, now beside the run's agent identity.
+    expect(entry).toContain(
+      "{\n      guest: guest.connect,\n      agentIdentity: guest.agentIdentity,\n    }",
+    );
     expect(entry).not.toMatch(/\bdesktop\s*:/);
     // The C1 desktop is not exported, and the one place it is built hands it to the wrapper.
     const c1 = readFileSync(join(SRC, "planner", "c1-desktop.ts"), "utf8");

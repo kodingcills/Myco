@@ -19,6 +19,7 @@ vi.mock("../../src/planner/c1-guest.ts", () => ({
   c1ShellGuest: () => ({
     connect: "guest-connect",
     preflight: "guest-preflight",
+    agentIdentity: "guest-agent-identity",
     close: async () => {},
   }),
 }));
@@ -49,9 +50,14 @@ describe("scripts/myco-plan.ts hands in the subscription seam only with --model-
     [["run", "--agent", "scripted:/a.json"]],
     [["propose", "--goal", "g", "--out", "/o", "--model", "m"]],
     [["run", "--agent", "real", "--live", "--model", "subscription"]],
-  ])("without the flag (%j): the guest seam alone", async (args) => {
-    expect(await seamsFor(args)).toEqual({ guest: "guest-connect" });
-  });
+  ])(
+    "without the flag (%j): the guest seam alone (with its agent identity, #1354)",
+    async (args) => {
+      const seams = await seamsFor(args);
+      expect(Object.keys(seams).sort()).toEqual(["agentIdentity", "guest"]);
+      expect(seams).toEqual({ guest: "guest-connect", agentIdentity: "guest-agent-identity" });
+    },
+  );
 
   it("with the flag: the guest seam and the subscription seam (names plus allowlisted values)", async () => {
     const seams = await seamsFor([
@@ -62,8 +68,9 @@ describe("scripts/myco-plan.ts hands in the subscription seam only with --model-
       "--model-route",
       "subscription",
     ]);
-    expect(Object.keys(seams).sort()).toEqual(["guest", "subscription"]);
+    expect(Object.keys(seams).sort()).toEqual(["agentIdentity", "guest", "subscription"]);
     expect(seams.guest).toBe("guest-connect");
+    expect(seams.agentIdentity).toBe("guest-agent-identity");
     const sub = seams.subscription as Record<string, unknown>;
     expect(sub.command).toBe("claude");
     expect(Array.isArray(sub.envNames)).toBe(true);
