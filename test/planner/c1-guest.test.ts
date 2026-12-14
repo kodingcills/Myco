@@ -213,6 +213,19 @@ interface FakeOptions {
   /** Cua delivers `press_key`, but nothing of it reaches Calc (#1339: the chord lost). */
   readonly keysLost?: boolean;
   /**
+   * #1344 (run c1-live-001-r7): Cua refuses every background `press_key` on Calc's window
+   * (`background_unavailable`, as the 2026-11-23 probe captured it), so each key goes through
+   * the foreground escalation. `faithful`: the foreground key reaches Calc as sent. `drop-mods`:
+   * it reaches Calc without its modifiers (Ctrl+S arrives as `s`), the r7 hypothesis 1 the
+   * repo cannot rule out; a plain key (Enter) is unaffected.
+   */
+  readonly cuaKeys?: "faithful" | "drop-mods";
+  /**
+   * Calc's write lands late: the guest shows it (bytes and the cleared modified flag) only from
+   * this many reads of the file on, as a Save still running when Cua answers would.
+   */
+  readonly lateWrite?: number;
+  /**
    * The agent's `kill` of `soffice` fails from its `fromCall`-th call on (two calls per step):
    * it throws, or it answers the agent's own `errors` (a kill it could not complete), or
    * (`partial`) it answers as `windows_backend.py` does when some pids died and some survived:
@@ -259,10 +272,12 @@ function fakeGuestHost(vmDir: string, options: FakeOptions = {}) {
     });
   // Calc, as far as Save goes (#1224 c1-live-001-r5): it reads the profile the harness wrote,
   // and a Save on a `.csv` with the format warning on stops at the Keep Current Format prompt.
+  let late: { path: string; bytes: Buffer; reads: number } | undefined;
   const calc = fakeCalc({
     readFile: (path) => files.get(path),
     write: (path, bytes) => {
-      files.set(path, bytes);
+      if (options.lateWrite !== undefined) late = { path, bytes, reads: options.lateWrite };
+      else files.set(path, bytes);
     },
     saved,
     ignoreProfile: options.ignoreProfile === true,
@@ -283,7 +298,48 @@ function fakeGuestHost(vmDir: string, options: FakeOptions = {}) {
         result = { protocolVersion: options.failAt === "channel" ? "1999-01-01" : "2025-11-25" };
       else if (msg.params?.name === "get_window_state")
         result = { content: [{ type: "image", mimeType: "image/png", data: "iVBORw0KGgo=" }] };
-      else if (msg.params !== undefined) {
+      else if (msg.params?.name === "list_windows") {
+        // Cua's window list: Calc's document window, a desktop window, and Calc's format
+        // prompt as a second Calc window while it is open.
+        const windows = [
+          { app_name: "explorer.exe", title: "Desktop", pid: 10, window_id: 1 },
+          {
+            app_name: "soffice.bin",
+            title: "qty.csv - LibreOffice Calc",
+            pid: 4242,
+            window_id: 77,
+          },
+          ...(calc.promptOpen
+            ? [{ app_name: "soffice.bin", title: "Keep current format", pid: 4242, window_id: 78 }]
+            : []),
+        ];
+        result = { structuredContent: { windows } };
+      } else if (
+        msg.params !== undefined &&
+        options.cuaKeys !== undefined &&
+        msg.params.name === "press_key"
+      ) {
+        const { name, arguments: args } = msg.params;
+        mcpActions.push({ name, args });
+        if (args.delivery_mode !== "foreground")
+          result = {
+            isError: true,
+            structuredContent: {
+              code: "background_unavailable",
+              effect: "refused",
+              event_kind: "key_combo",
+              target_class: "SALFRAME",
+              escalation: { recommended: "foreground" },
+            },
+          };
+        else {
+          const key = String(args.key);
+          const parts = key.split("+");
+          const reached = options.cuaKeys === "drop-mods" ? (parts.at(-1) ?? key) : key;
+          if (options.keysLost !== true) calc.act(name, { ...args, key: reached });
+          result = { structuredContent: { effect: "unverifiable" } };
+        }
+      } else if (msg.params !== undefined) {
         const { name, arguments: args } = msg.params;
         mcpActions.push({ name, args });
         // #1339: the typed text (hypothesis 2), or the chord, never reaches Calc.
@@ -364,9 +420,10 @@ function fakeGuestHost(vmDir: string, options: FakeOptions = {}) {
       // `uno_eval is_modified`, as `windows_backend.py` answers it: the open document's flag.
       if ((params as { call?: unknown }).call === "is_modified") {
         if (options.unoModifiedFails === true) throw new Error(LEAKY);
-        if (options.unoModifiedAnswer !== undefined)
-          return options.unoModifiedAnswer(calc.modified);
-        return { call: "is_modified", value: calc.modified };
+        // A write still landing leaves the flag set until it has.
+        const modified = calc.modified || late !== undefined;
+        if (options.unoModifiedAnswer !== undefined) return options.unoModifiedAnswer(modified);
+        return { call: "is_modified", value: modified };
       }
       return "x";
     },
@@ -396,6 +453,13 @@ function fakeGuestHost(vmDir: string, options: FakeOptions = {}) {
     },
     async readFile(path: string) {
       log.push(["readFile", path]);
+      if (late !== undefined && late.path === path) {
+        late.reads -= 1;
+        if (late.reads <= 0) {
+          files.set(late.path, late.bytes);
+          late = undefined;
+        }
+      }
       const bytes = files.get(path);
       if (bytes === undefined) throw new Error("no such guest file");
       return Buffer.from(bytes);
@@ -670,11 +734,17 @@ describe("--live from the shell runs on the real guest connection (fake transpor
       ["unoEval", { call: "get_string", cell: "A1", socket: "2002" }],
       mcp,
       // One read-back per forwarded action (click, type, save), each followed by the guest
-      // log's read of Calc's modified flag (#1339): no cell, the launch's UNO port.
-      ...Array.from({ length: 3 }, () => [
+      // log's read of Calc's modified flag (#1339): no cell, the launch's UNO port. The save is
+      // preceded by one more read of the flag, the save check's "before" (#1344); the flag is
+      // false there (the edit is still in the cell editor), so the Save is not judged and no
+      // settle read follows.
+      ...Array.from({ length: 2 }, () => [
         ["readFile", guestPath(rel)],
         ["unoEval", { call: "is_modified", socket: "2002" }],
       ]).flat(),
+      ["unoEval", { call: "is_modified", socket: "2002" }],
+      ["readFile", guestPath(rel)],
+      ["unoEval", { call: "is_modified", socket: "2002" }],
     ];
     expect(r.host.log).toEqual([
       ["sleep", 2000],
@@ -1601,36 +1671,45 @@ describe("the Keep Current Format prompt, when Calc does show it (a Calc that ne
   // `ignoreProfile`: the format warning stays on, as with the guest image's own profile on main.
   const PROMPTED = { ignoreProfile: true } as const;
 
-  it("unanswered: nothing is written, the copy stays the seed (r5's fault), and the gate refutes", async () => {
+  // Was (before #1345 round 3): STEP_REFUTED, the agent's. The Save from the cell editor is now
+  // judged: it committed the edit (flag true) and wrote nothing, and the prompt rose only after
+  // it. The prompt is a set-up defect (outer-loop ruling outer-20261213T1018Z-r5-copy, case
+  // (a)), and a Save that raises its own Calc window halts (#1345 round 1, B4).
+  it("unanswered after a Save from the cell editor: nothing is written, the copy stays the seed (r5's fault), and the run halts as a set-up fault", async () => {
     const ws = workspace(ONE_STEP);
     const r = await liveShell(ws, [...TYPED, SAVE, reply.done], PROMPTED);
     expect(r.host.calc.record.saves).toEqual(["prompted"]);
     expect(r.host.calc.promptOpen).toBe(true);
     expect(guestCopy(r)).toEqual(QTY_PRISTINE);
-    expect(r.code).toBe(PLAN_RUN_EXIT.STEP_REFUTED);
+    expect(r.code).toBe(PLAN_RUN_EXIT.HARNESS_HALT);
+    expect(r.trace.refusal?.code).toBe("guest-save-not-taken");
   });
 
-  it("a second Save while it is open is swallowed; with the third denied this is r5's exact record", async () => {
+  // The prompt's own mechanics, on an unedited document: a Save with no edit pending is not
+  // judged (Calc rewrites the same bytes), so the agent's later actions reach the prompt.
+  it("a second Save while it is open is swallowed; with the third denied this is r5's record (on an unedited document)", async () => {
     const ws = workspace(ONE_STEP, saveBudget(2));
-    const r = await liveShell(ws, [...TYPED, SAVE, SAVE, SAVE, reply.done], PROMPTED);
+    const r = await liveShell(ws, [reply.click(), SAVE, SAVE, SAVE, reply.done], PROMPTED);
     expect(r.host.calc.record.saves).toEqual(["prompted", "swallowed"]);
-    expect(policyCodes(r)).toEqual([[...allowed(4), "POLICY_DESTRUCTIVE_LIMIT"]]);
+    expect(policyCodes(r)).toEqual([[...allowed(3), "POLICY_DESTRUCTIVE_LIMIT"]]);
     expect(guestCopy(r)).toEqual(QTY_PRISTINE);
     expect(r.code).toBe(PLAN_RUN_EXIT.AGENT_FAILED);
   });
 
   it.each([
-    ["Enter (its default button)", reply.key("enter"), "keep", true],
-    ["a click on Use Text CSV Format!", clickAt(CALC_UI.keepFormat), "keep", true],
-    ["Escape", reply.key("escape"), "cancel", false],
-    ["a click on Use ODF Format!", clickAt(CALC_UI.useOdf), "odf", false],
-  ] as const)("answered by %s", async (_name, answer, kind, written) => {
+    ["Enter (its default button)", reply.key("enter"), "keep"],
+    ["a click on Use Text CSV Format!", clickAt(CALC_UI.keepFormat), "keep"],
+    ["Escape", reply.key("escape"), "cancel"],
+    ["a click on Use ODF Format!", clickAt(CALC_UI.useOdf), "odf"],
+  ] as const)("answered by %s (on an unedited document)", async (_name, answer, kind) => {
     const ws = workspace(ONE_STEP);
-    const r = await liveShell(ws, [...TYPED, SAVE, answer, reply.done], PROMPTED);
+    const r = await liveShell(ws, [reply.click(), SAVE, answer, reply.done], PROMPTED);
     expect(r.host.calc.record.saves).toEqual(["prompted"]);
     expect(r.host.calc.record.answers).toEqual([kind]);
-    expect(guestCopy(r)).toEqual(written ? QTY_DONE : QTY_PRISTINE);
-    expect(r.code).toBe(written ? PLAN_RUN_EXIT.ALL_VERIFIED : PLAN_RUN_EXIT.STEP_REFUTED);
+    expect(r.host.calc.promptOpen).toBe(false);
+    // Nothing was typed: a kept format rewrites the seed's own bytes, and the gate refutes.
+    expect(guestCopy(r)).toEqual(QTY_PRISTINE);
+    expect(r.code).toBe(PLAN_RUN_EXIT.STEP_REFUTED);
   });
 });
 
@@ -1650,14 +1729,19 @@ describe("one logical Save counts once against destructive-limit, its format con
     ["Enter", reply.key("enter")],
     ["a click on Use Text CSV Format!", clickAt(CALC_UI.keepFormat)],
   ] as const)(
-    "with the prompt shown, a Save answered by %s under a budget of 1 counts once and verifies",
+    // Was (before #1345 round 3): after click and type, verified. A prompted Save from the cell
+    // editor now halts (above), so the count is pinned on an unedited document, which the save
+    // check does not judge; the gate refutes the unedited copy.
+    "with the prompt shown, a Save answered by %s under a budget of 1 counts once (on an unedited document)",
     async (_name, answer) => {
       const ws = workspace(ONE_STEP, saveBudget(1));
-      const r = await liveShell(ws, [...TYPED, SAVE, answer, reply.done], { ignoreProfile: true });
+      const r = await liveShell(ws, [reply.click(), SAVE, answer, reply.done], {
+        ignoreProfile: true,
+      });
       expect(r.host.calc.record.saves).toEqual(["prompted"]);
       expect(r.host.calc.record.answers).toEqual(["keep"]);
-      expect(policyCodes(r)).toEqual([allowed(4)]);
-      expect(r.code).toBe(PLAN_RUN_EXIT.ALL_VERIFIED);
+      expect(policyCodes(r)).toEqual([allowed(3)]);
+      expect(r.code).toBe(PLAN_RUN_EXIT.STEP_REFUTED);
     },
   );
 });
@@ -1921,16 +2005,21 @@ describe("#1339: every way the model can save, with the guest log a live run rec
     expect(column(r, "copy")).toEqual(["seed", "seed"]);
   });
 
-  it("the pair the log cannot separate: typing lost then a Save that ran, and an edit left pending with the Save chord lost, read the same", async () => {
+  // Was (before #1345 round 3): both STEP_REFUTED, the agent's. The Save from the cell editor is
+  // now judged, and in both runs a reported-delivered action was lost: both halt as harness
+  // faults, which is right whichever one it was.
+  it("the pair the log cannot separate: typing lost then a Save that ran, and an edit left pending with the Save chord lost, read the same, and both halt", async () => {
     // Hypothesis 2: the typing never reached Calc; the Save ran and rewrote the unedited copy.
     const ws = workspace(ONE_STEP);
     const lostTyping = await liveShell(ws, [CLICK, TYPE, SAVE, reply.done], { typingLost: true });
-    expect(lostTyping.code).toBe(PLAN_RUN_EXIT.STEP_REFUTED);
+    expect(lostTyping.code).toBe(PLAN_RUN_EXIT.HARNESS_HALT);
+    expect(lostTyping.trace.refusal?.code).toBe("guest-save-not-taken");
     expect(lostTyping.host.calc.record.saves).toEqual(["written"]);
     // The chord never reached Calc; the edit stayed in the cell editor, nothing was written.
     const ws2 = workspace(ONE_STEP);
     const lostChord = await liveShell(ws2, [CLICK, TYPE, SAVE, reply.done], { keysLost: true });
-    expect(lostChord.code).toBe(PLAN_RUN_EXIT.STEP_REFUTED);
+    expect(lostChord.code).toBe(PLAN_RUN_EXIT.HARNESS_HALT);
+    expect(lostChord.trace.refusal?.code).toBe("guest-save-not-taken");
     expect(lostChord.host.calc.record.saves).toEqual([]);
     // What the guest did differs; the log does not. The fake writes the seed's own bytes for an
     // unedited Save, the worst case for the log (LibreOffice 24.2 re-quotes the text cells, so
@@ -1975,11 +2064,15 @@ describe("#1339: every way the model can save, with the guest log a live run rec
         expect(Object.keys(a).sort()).toEqual([
           "actionSeq",
           "copy",
+          "cua",
           "deliveryMode",
           "documentModified",
           "escalated",
           "metaSentAsCtrl",
           "outcome",
+          "saveTaken",
+          "windowsAfter",
+          "windowsBefore",
         ]);
       expect(guest[0].actions.map((a: { actionSeq: number }) => a.actionSeq)).toEqual([1, 2, 3]);
       expect(guest[0].actions[2]).toMatchObject({
@@ -2031,6 +2124,294 @@ describe("#1339: every way the model can save, with the guest log a live run rec
     expect(guestLog(r, 1).map((a) => a.documentModified)).toEqual([false, false, true, false]);
     expect(effects(r, 1)).toEqual(["click", "type", "key", "save"]);
   });
+});
+
+describe("#1344 (c1-live-001-r7): a Ctrl+S delivered through the foreground escalation must save, or halt", () => {
+  type GuestAction = Record<string, unknown> & {
+    actionSeq: number;
+    copy: string;
+    documentModified: boolean | null;
+  };
+  type PolicyEntry = { actionSeq: number; decision: string; effect: string; destructive: number };
+  const guestLog = (r: Run): GuestAction[] => r.trace.agent.guest[0].actions;
+  const CLICK = reply.click();
+  const TYPE = reply.type("4242");
+  const ENTER = reply.key("enter");
+  // r7's per-action record (#1224): click, type, a key that committed the edit, click, Save,
+  // key, click, Save, click, key, and a third Save the save budget of 2 denied.
+  const R7 = [CLICK, TYPE, ENTER, CLICK, SAVE, reply.key("escape"), CLICK, SAVE, CLICK, ENTER];
+  const R7_REPLIES = [...R7, SAVE, reply.done];
+
+  it("ACCEPTANCE: r7 replayed: the delivered foreground Ctrl+S leaves Calc modified and the copy the seed; the run halts HARNESS_HALT (guest-save-not-taken) at that Save (main: it goes on to AGENT_FAILED, as r7)", async () => {
+    const ws = workspace(ONE_STEP, saveBudget(2));
+    const r = await liveShell(ws, R7_REPLIES, { cuaKeys: "drop-mods" });
+    // What the guest did, at main and here alike: the edit reached the document, no Save did.
+    expect(r.host.calc.record.saves).toEqual([]);
+    expect(r.host.calc.modified).toBe(true);
+    expect(guestCopy(r)).toEqual(QTY_PRISTINE);
+    // A delivery fault is never an agent outcome (CLAUDE.md section 6): the run halts at the
+    // first Save that did not take, with its closed code, before the model acts again.
+    expect(r.code).toBe(PLAN_RUN_EXIT.HARNESS_HALT);
+    // The host side sent the chord whole: the foreground retry carries the same key, with its
+    // modifier, to the same pid and window as the refused background attempt.
+    const keys = r.host.mcpActions.filter((a) => a.name === "press_key");
+    const saveCalls = keys.filter((a) => a.args.key === "ctrl+s");
+    expect(saveCalls.map((a) => a.args.delivery_mode)).toEqual([undefined, "foreground"]);
+    const [bg, fg] = saveCalls.map((a) => a.args);
+    expect(fg).toEqual({ ...bg, delivery_mode: "foreground" });
+    expect(fg).toMatchObject({ pid: 4242, window_id: 77, key: "ctrl+s" });
+    expect(r.trace.exit).toEqual({ code: 11, name: "HARNESS_HALT" });
+    expect(r.trace.outcome).toBeNull();
+    expect(r.trace.refusal).toEqual({
+      stage: HARNESS_FAULT_STAGE,
+      code: "guest-save-not-taken",
+      stepId: "edit-qty",
+      detail: HARNESS_FAULT_TEXT,
+    });
+    expect(r.model.state.messages).toBe(5);
+    // The policy counted the one Save that was really sent, and nothing after it.
+    const entries: PolicyEntry[] = r.trace.agent.policy[0].entries;
+    expect(entries.map((e) => [e.actionSeq, e.effect, e.destructive, e.decision])).toEqual([
+      [1, "click", 0, "allow"],
+      [2, "type", 0, "allow"],
+      [3, "key", 0, "allow"],
+      [4, "click", 0, "allow"],
+      [5, "save", 1, "allow"],
+    ]);
+    // The guest log keeps the Save that did not take, with r7's columns and the verdict.
+    const log = guestLog(r);
+    expect(log.map((a) => a.actionSeq)).toEqual([1, 2, 3, 4, 5]);
+    expect(log.map((a) => a.documentModified)).toEqual([false, false, true, true, true]);
+    expect(log.map((a) => a.copy)).toEqual(["seed", "seed", "seed", "seed", "seed"]);
+    expect(log[4]).toMatchObject({
+      outcome: "delivered",
+      deliveryMode: "foreground",
+      escalated: true,
+      saveTaken: false,
+    });
+    expect(log.map((a) => a.saveTaken)).toEqual([null, null, null, null, false]);
+    // Nothing of the step landed on the host: the evidence copy is the seed.
+    expect(onDisk(ws, QTY_FILE)).toEqual(QTY_PRISTINE);
+  });
+
+  it("control: the same run with a foreground key that reaches Calc whole saves at the first Save: ALL_VERIFIED", async () => {
+    const ws = workspace(ONE_STEP, saveBudget(2));
+    const r = await liveShell(ws, [CLICK, TYPE, ENTER, CLICK, SAVE, reply.done], {
+      cuaKeys: "faithful",
+    });
+    expect(r.code).toBe(PLAN_RUN_EXIT.ALL_VERIFIED);
+    expect(r.host.calc.record.saves).toEqual(["written"]);
+    expect(guestCopy(r)).toEqual(QTY_DONE);
+    const log = guestLog(r);
+    expect(log[4]).toMatchObject({
+      deliveryMode: "foreground",
+      escalated: true,
+      copy: "changed",
+      documentModified: false,
+      saveTaken: true,
+    });
+  });
+
+  it("the guest log records Cua's response class per attempt and the window list around each key, as closed codes", async () => {
+    const ws = workspace(ONE_STEP, saveBudget(2));
+    const r = await liveShell(ws, R7_REPLIES, { cuaKeys: "drop-mods" });
+    const save = guestLog(r)[4] as GuestAction;
+    expect(save.cua).toEqual([
+      {
+        isError: true,
+        code: "background_unavailable",
+        effect: "refused",
+        path: null,
+        eventKind: "key_combo",
+        foregroundRestored: null,
+        verified: false,
+      },
+      {
+        isError: false,
+        code: null,
+        effect: "unverifiable",
+        path: null,
+        eventKind: null,
+        foregroundRestored: null,
+        verified: false,
+      },
+    ]);
+    const window = {
+      targetListed: true,
+      otherCalcWindows: 0,
+      otherWindows: 1,
+      firstListed: "other",
+      foreground: "unknown",
+    };
+    expect(save.windowsBefore).toEqual(window);
+    expect(save.windowsAfter).toEqual(window);
+    // A click or typed text has no key to read windows around; its Cua class is still kept.
+    expect(guestLog(r)[0]).toMatchObject({ windowsBefore: null, windowsAfter: null });
+    expect((guestLog(r)[0] as GuestAction).cua).toHaveLength(1);
+    const text = JSON.stringify(r.trace.agent.guest);
+    for (const leak of ["4242", "ctrl+", "480", "qty.csv", "LibreOffice", "explorer", "SALFRAME"])
+      expect(text).not.toContain(leak);
+  });
+
+  it("a Save that a Calc dialog already on screen swallowed is not a delivery fault: logged not taken, the run goes on", async () => {
+    // The format prompt (a Calc that never read the profile) is up from an unedited first Save
+    // (not judged); the typing and the second Save go to the prompt, which swallows them, and
+    // the third Save is denied. Was (before #1345 round 3): click, type, then three Saves; the
+    // first, from the cell editor, now halts (the prompt test above).
+    const ws = workspace(ONE_STEP, saveBudget(2));
+    const r = await liveShell(ws, [CLICK, SAVE, TYPE, SAVE, SAVE, reply.done], {
+      ignoreProfile: true,
+    });
+    expect(r.code).toBe(PLAN_RUN_EXIT.AGENT_FAILED);
+    expect(r.host.calc.record.saves).toEqual(["prompted", "swallowed"]);
+    const log = guestLog(r);
+    expect(log.map((a) => a.saveTaken)).toEqual([null, null, null, false]);
+    expect(log[3]).toMatchObject({ documentModified: false, copy: "seed" });
+    expect(log[3]?.windowsBefore).toMatchObject({ otherCalcWindows: 1 });
+  });
+
+  it("a Save on an unmodified document is not judged (Calc may rewrite it unchanged): saveTaken null, no halt", async () => {
+    const ws = workspace(ONE_STEP);
+    const r = await liveShell(ws, [CLICK, SAVE, reply.done], { cuaKeys: "drop-mods" });
+    expect(r.code).toBe(PLAN_RUN_EXIT.STEP_REFUTED);
+    expect(guestLog(r).map((a) => a.saveTaken)).toEqual([null, null]);
+  });
+
+  it("a Save is given time to land: a write that shows only on a later read is taken (the settle polls use the shell's sleep)", async () => {
+    const ws = workspace(ONE_STEP);
+    const r = await liveShell(ws, [CLICK, TYPE, ENTER, SAVE, reply.done], {
+      cuaKeys: "faithful",
+      lateWrite: 2,
+    });
+    expect(r.code).toBe(PLAN_RUN_EXIT.ALL_VERIFIED);
+    expect(guestLog(r)[3]).toMatchObject({ saveTaken: true, copy: "changed" });
+    expect(r.host.log.filter((l) => l[0] === "sleep" && l[1] === 500).length).toBeGreaterThan(0);
+  });
+
+  // ---------------------------------------------------------------------------
+  // #1345 round 3: the verdict's repros (C1, C2), and every Save combination on the shell path
+  // ---------------------------------------------------------------------------
+
+  it("C1 repro: click, type, Ctrl+S with the chord's modifier dropped: the Save never reached Calc, HARNESS_HALT (guest-save-not-taken)", async () => {
+    const r = await liveShell(workspace(ONE_STEP), [CLICK, TYPE, SAVE, reply.done], {
+      cuaKeys: "drop-mods",
+    });
+    expect(r.code).toBe(PLAN_RUN_EXIT.HARNESS_HALT);
+    expect(r.trace.refusal?.code).toBe("guest-save-not-taken");
+    expect(r.trace.outcome).toBeNull();
+    expect(r.host.calc.record.saves).toEqual([]);
+    const log = guestLog(r);
+    expect(
+      log.map((a) => [a.outcome, a.deliveryMode, a.documentModified, a.copy, a.saveTaken]),
+    ).toEqual([
+      ["delivered", "background", false, "seed", null],
+      ["delivered", "background", false, "seed", null],
+      ["delivered", "foreground", false, "seed", false],
+    ]);
+    expect(guestCopy(r)).toEqual(QTY_PRISTINE);
+  });
+
+  it("C1 control: the same replies with the chord delivered whole: ALL_VERIFIED, the Save taken (copy changed)", async () => {
+    const r = await liveShell(workspace(ONE_STEP), [CLICK, TYPE, SAVE, reply.done], {
+      cuaKeys: "faithful",
+    });
+    expect(r.code).toBe(PLAN_RUN_EXIT.ALL_VERIFIED);
+    expect(r.host.calc.record.saves).toEqual(["written"]);
+    expect(guestLog(r).at(2)).toMatchObject({
+      documentModified: false,
+      copy: "changed",
+      saveTaken: true,
+    });
+  });
+
+  it.each(["control+s", "CTRL+s"])("C2: %s not taken halts", async (key) => {
+    const r = await liveShell(
+      workspace(ONE_STEP),
+      [CLICK, TYPE, ENTER, reply.key(key), reply.done],
+      {
+        cuaKeys: "drop-mods",
+      },
+    );
+    expect(r.trace.refusal?.code).toBe("guest-save-not-taken");
+    expect(r.code).toBe(PLAN_RUN_EXIT.HARNESS_HALT);
+    expect(guestLog(r).at(3)).toMatchObject({ saveTaken: false, documentModified: true });
+  });
+
+  it.each(["control+s", "CTRL+s"])("C2 control: %s taken goes on", async (key) => {
+    const r = await liveShell(
+      workspace(ONE_STEP),
+      [CLICK, TYPE, ENTER, reply.key(key), reply.done],
+      {
+        cuaKeys: "faithful",
+      },
+    );
+    expect(r.code).toBe(PLAN_RUN_EXIT.ALL_VERIFIED);
+    expect(guestLog(r).at(3)?.saveTaken).toBe(true);
+  });
+
+  const HALT = PLAN_RUN_EXIT.HARNESS_HALT;
+  const VERIFIED = PLAN_RUN_EXIT.ALL_VERIFIED;
+  const REFUTED = PLAN_RUN_EXIT.STEP_REFUTED;
+  const PENDING = [CLICK, TYPE];
+  // (edit before the Save) x (chord spelling) x (delivery) -> (exit, saveTaken at the Save).
+  it.each([
+    ["pending", PENDING, "ctrl+s", { cuaKeys: "faithful" }, VERIFIED, true],
+    ["pending", PENDING, "ctrl+s", { cuaKeys: "drop-mods" }, HALT, false],
+    ["pending", PENDING, "control+s", { cuaKeys: "faithful" }, VERIFIED, true],
+    ["pending", PENDING, "control+s", { cuaKeys: "drop-mods" }, HALT, false],
+    ["pending", PENDING, "CTRL+s", { cuaKeys: "drop-mods" }, HALT, false],
+    ["pending", PENDING, "meta+s", { cuaKeys: "faithful" }, VERIFIED, true],
+    ["pending", PENDING, "meta+s", { cuaKeys: "drop-mods" }, HALT, false],
+    ["pending", PENDING, "ctrl+s", {}, VERIFIED, true],
+    ["pending", PENDING, "ctrl+s", { keysLost: true }, HALT, false],
+    ["pending", PENDING, "ctrl+s", { typingLost: true }, HALT, false],
+    ["pending", PENDING, "ctrl+s", { cuaKeys: "faithful", lateWrite: 2 }, VERIFIED, true],
+    ["pending", PENDING, "ctrl+s", { cuaKeys: "faithful", ignoreProfile: true }, HALT, false],
+    ["pending", PENDING, "ctrl+s", { cuaKeys: "drop-mods", unoModifiedFails: true }, REFUTED, null],
+    ["committed by Enter", [CLICK, TYPE, ENTER], "ctrl+s", { cuaKeys: "faithful" }, VERIFIED, true],
+    ["committed by Enter", [CLICK, TYPE, ENTER], "ctrl+s", { cuaKeys: "drop-mods" }, HALT, false],
+    ["committed by Enter", [CLICK, TYPE, ENTER], "ctrl+s", { keysLost: true }, REFUTED, null],
+    [
+      "committed by Tab",
+      [CLICK, TYPE, reply.key("tab")],
+      "ctrl+s",
+      { cuaKeys: "drop-mods" },
+      HALT,
+      false,
+    ],
+    [
+      "dropped by Escape",
+      [CLICK, TYPE, reply.key("escape")],
+      "ctrl+s",
+      { cuaKeys: "faithful" },
+      REFUTED,
+      null,
+    ],
+    [
+      "dropped by Escape",
+      [CLICK, TYPE, reply.key("escape")],
+      "ctrl+s",
+      { cuaKeys: "drop-mods" },
+      REFUTED,
+      null,
+    ],
+    ["no edit", [CLICK], "ctrl+s", { cuaKeys: "faithful" }, REFUTED, null],
+    ["no edit", [CLICK], "ctrl+s", { cuaKeys: "drop-mods" }, REFUTED, null],
+    ["no edit", [CLICK], "control+s", { keysLost: true }, REFUTED, null],
+  ] as const)(
+    "combination: edit %s, %s, delivery %j -> exit %i, saveTaken %s",
+    async (_edit, before, key, options, exit, taken) => {
+      const r = await liveShell(
+        workspace(ONE_STEP),
+        [...before, reply.key(key), reply.done],
+        options,
+      );
+      expect(r.code).toBe(exit);
+      expect(guestLog(r).at(before.length)?.saveTaken).toBe(taken);
+      if (exit === HALT) expect(r.trace.refusal?.code).toBe("guest-save-not-taken");
+      else expect(r.trace.refusal?.code).not.toBe("guest-save-not-taken");
+    },
+  );
 });
 
 describe("c1GuestKey: what a policy-allowed key is sent to the Windows guest as", () => {

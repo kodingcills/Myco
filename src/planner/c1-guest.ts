@@ -387,6 +387,10 @@ export function c1ShellGuest(options: C1ShellGuestOptions): {
         const answer = raw as { readonly is_modified?: unknown; readonly value?: unknown };
         return typeof answer.is_modified === "boolean" ? answer.is_modified : answer.value;
       },
+      // The save check's wait between reads (#1344): the shell's own sleep.
+      settle: async (ms) => {
+        await shell.sleep(ms);
+      },
     };
   }
 
