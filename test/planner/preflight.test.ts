@@ -323,7 +323,7 @@ describe("myco plan preflight: the guest end of plan run --live, with no plan, k
     }
   });
 
-  it("writes no guest file through the agent (#1354: the deploy's agent package is its only write) and opens no Cua channel, and leaves the evidence root as it was", async () => {
+  it("writes no guest file through the agent (#1354: the deploy writes the deploy helper and the agent package) and opens no Cua channel, and leaves the evidence root as it was", async () => {
     const ws = workspace();
     const before = readdirSync(ws.evidenceRoot, { recursive: true }).sort();
     const host = fakeGuest(ws.vmDir);

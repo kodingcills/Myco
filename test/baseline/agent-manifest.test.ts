@@ -85,6 +85,8 @@ describe("#1354: the myco-agent manifest hash", () => {
     expect(changed((p) => writeFileSync(join(p, "sub", "__init__.py"), ""))).not.toBe(base);
     expect(changed((p) => writeFileSync(join(p, "__pycache__", "x.pyc"), "new"))).toBe(base);
     expect(changed((p) => symlinkSync(join(p, "ops.py"), join(p, "link.py")))).toBe(base);
+    // #1355 round 2, N4: a symlinked folder is left out too, as in agent/tests/test_manifest.py.
+    expect(changed((p) => symlinkSync(join(p, "sub"), join(p, "linkdir"), "dir"))).toBe(base);
   });
 
   it("an empty or missing package is refused, never hashed", () => {

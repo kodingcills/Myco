@@ -31,9 +31,11 @@
 # Agent only (#1354): agent/bootstrap/deploy-to-vm.sh --agent-only <agent-source-dir> [ssh-config]
 #   What a C1 run does at its start (src/baseline/c1-guest.ts deployMycoAgent),
 #   so the guest runs the myco-agent in the run's checkout, not the snapshot's.
-#   The same egress check, copy and manifest verification as a full deploy, for
-#   the myco_agent package only. First it stops any running myco-agent and
-#   removes the guest's old package, so no file the source lacks survives.
+#   The same egress check, copy and manifest verification as a full deploy. On
+#   the guest it writes two things: guest-deploy.ps1 to C:\Users\myco (as a
+#   full deploy does), then the myco_agent package, the only tree it verifies.
+#   Before the package copy it stops any running myco-agent and removes the
+#   guest's old package, so no file the source lacks survives.
 #   No token (the guest keeps its own), no wheels or pip, no scheduled task, no
 #   agent start and no ping: the run starts the agent and checks its manifest
 #   hash itself. ssh-config, when given, replaces VM_SSH_CONFIG.
@@ -193,7 +195,8 @@ case "$COPY_ATTEMPTS" in ''|*[!0-9]*) die "MYCO_DEPLOY_COPY_ATTEMPTS must be a p
 [ "$COPY_ATTEMPTS" -ge 1 ] || die "MYCO_DEPLOY_COPY_ATTEMPTS must be at least 1"
 case "$COPY_BACKOFF" in ''|*[!0-9]*) die "MYCO_DEPLOY_COPY_BACKOFF must be a non-negative integer, got '$COPY_BACKOFF'" ;; esac
 COPY_ROOTS=(myco_agent bootstrap pyproject.toml)
-# #1354: an agent-only deploy copies, and verifies, the package alone.
+# #1354: an agent-only deploy verifies the package alone. It copies the package
+# and, like every deploy, guest-deploy.ps1 first (copy_once).
 [ -z "$AGENT_ONLY" ] || COPY_ROOTS=(myco_agent)
 
 # "<sha256>  <relative/path>" per source file, byte-sorted.

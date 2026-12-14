@@ -70,7 +70,8 @@
  * `PlanRunLive.preflight` seam (`c1ShellGuest(...).preflight`), then the tunnel closed. It reads
  * no key, plan, approvals or policy config, writes nothing on the host, and runs no step. It is
  * not read-only on the guest (#1354): its `agent-deploy` stage stops any running
- * `python.exe -m myco_agent` and replaces the guest's agent package with this checkout's.
+ * `python.exe -m myco_agent`, copies the deploy helper `C:\Users\myco\guest-deploy.ps1`, and
+ * replaces the guest's agent package with this checkout's.
  * Exit 0 ready, 11 when the set-up fails (the stage named), 3 usage.
  */
 import {
@@ -1615,13 +1616,18 @@ export type PlanPreflightExitName = keyof typeof PLAN_PREFLIGHT_EXIT;
 export const PLAN_PREFLIGHT_USAGE = `usage:
   myco plan preflight --guest-vm <dir> --evidence-root <dir>
 
-Checks the C1 guest for myco plan run --live without running anything: --guest-vm as run
+Checks the C1 guest for myco plan run --live without running a step: --guest-vm as run
 checks it, then run's own guest set-up (the Cua driver, the myco-agent in this checkout deployed
 and started in Session 1, the agent token read and kept in memory, the ssh tunnel, the agent
 ping, the agent's manifest hash checked against this checkout's), then the tunnel closed. No key,
-plan, approvals or policy config is read; nothing is staged or launched. It is not read-only on
-the guest: the deploy stops any running myco-agent and writes the agent package, its only guest
-write. The VM is never reset. Prints one myco.planner.preflight-result/1
+plan, approvals or policy config is read; nothing is staged and no Calc is launched. It is not
+read-only on the guest. The deploy stops any running myco-agent and writes two things: the
+deploy helper C:\\Users\\myco\\guest-deploy.ps1 and the agent package
+C:\\Program Files\\Myco\\agent\\myco_agent (the old package removed first, and its folder
+created if it is missing). It writes no token,
+installs no wheels and registers no task. The agent start, unchanged, runs through
+run-interactive.ps1, which registers a scheduled task (myco-agent) to launch the agent. The VM
+is never reset. Prints one myco.planner.preflight-result/1
 document, with both agent hashes.
 exit: 0 ready, 3 usage, 9 failed, 11 guest not ready (a harness fault; the failed stage is
       named)

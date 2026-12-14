@@ -818,9 +818,10 @@ describe("deploy refuses a guest with egress not verified closed (TIF-275)", () 
   });
 });
 
-// #1354 (C1 r9): a C1 run deploys the myco-agent in its own checkout, the package
-// only, over the snapshot's (src/baseline/c1-guest.ts deployMycoAgent).
-describe("deploy-to-vm --agent-only: the package in the run's checkout, nothing else (#1354)", () => {
+// #1354 (C1 r9): a C1 run deploys the myco-agent in its own checkout over the
+// snapshot's (src/baseline/c1-guest.ts deployMycoAgent). It copies guest-deploy.ps1
+// first, as every deploy does, then the package.
+describe("deploy-to-vm --agent-only: the deploy helper and the package in the run's checkout, no token, wheels or task (#1354)", () => {
   /**
    * What the run passes: the agent tree and the VM folder's ssh_config as argv.
    * VM_SSH_CONFIG points nowhere (the argv must win), and the full deploy's own
@@ -840,7 +841,7 @@ describe("deploy-to-vm --agent-only: the package in the run's checkout, nothing 
     );
   const guestAgentDir = () => join(guest, AGENT_DIR_REL);
 
-  it("copies and verifies myco_agent only, after removing the old package: no token, wheels, register or ping", {
+  it("copies guest-deploy.ps1, then copies and verifies myco_agent only, after removing the old package: no token, wheels, register or ping", {
     timeout: SLOW,
   }, async () => {
     installStubs({ scpDrops: 0 });

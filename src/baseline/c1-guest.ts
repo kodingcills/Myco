@@ -118,8 +118,8 @@ export async function cuaDriverPipeReachable(shell: C1GuestShell, vm: C1GuestVm)
 }
 
 /**
- * The per-run deploy's budget (#1354). It copies the agent package only (no wheels, no pip, no
- * task registration), but `deploy-to-vm.sh` may redo the copy up to three times with 10 s and
+ * The per-run deploy's budget (#1354). It copies the deploy helper `guest-deploy.ps1` and the
+ * agent package (no wheels, no pip, no task registration), but `deploy-to-vm.sh` may redo the copy up to three times with 10 s and
  * 20 s of backoff (TIF-220), and it first runs the guest egress check (TIF-275).
  */
 export const C1_AGENT_DEPLOY_TIMEOUT_MS = 300_000;
@@ -146,10 +146,13 @@ export function c1AgentSource(repoAgentDir: string): C1AgentSource {
 /**
  * Step 4, first (#1354): copy the agent package in the run's checkout into the guest, replacing
  * the snapshot's, before the agent is started. `deploy-to-vm.sh --agent-only` reuses the full
- * deploy's egress check, copy and manifest verification (TIF-220, TIF-275), stops any running
- * myco-agent first and removes the old package, and never touches the token, the wheels or the
- * scheduled task. It is handed no token and no environment of its own: the VM folder's
- * `ssh_config` goes in as an argument. Its stdout is dropped; its stderr reaches the operator.
+ * deploy's egress check, copy and manifest verification (TIF-220, TIF-275). On the guest it
+ * writes two things: the deploy helper `C:\Users\myco\guest-deploy.ps1` (copied first, as a
+ * full deploy does) and the package `C:\Program Files\Myco\agent\myco_agent`. Before the
+ * package copy it stops any running myco-agent and removes the old package. It never touches
+ * the token, the wheels or the scheduled task. It is handed no token and no environment of its
+ * own: the VM folder's `ssh_config` goes in as an argument. Its stdout is dropped; its stderr
+ * reaches the operator.
  * Throws if the deploy fails.
  */
 export function deployMycoAgent(shell: C1GuestShell, vm: C1GuestVm, source: C1AgentSource): void {

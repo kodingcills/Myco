@@ -78,6 +78,15 @@ def test_a_changed_source_changes_the_hash_and_a_cache_file_does_not(tmp_path):
     assert manifest_hash(pkg) != base
 
 
+def test_a_symlinked_file_or_folder_is_left_out(tmp_path):
+    # #1355 round 2, N4: the same rule as the host (test/baseline/agent-manifest.test.ts).
+    base = manifest_hash(golden_tree(tmp_path / "a"))
+    pkg = golden_tree(tmp_path / "b")
+    os.symlink(os.path.join(pkg, "ops.py"), os.path.join(pkg, "link.py"))
+    os.symlink(os.path.join(pkg, "sub"), os.path.join(pkg, "linkdir"), target_is_directory=True)
+    assert manifest_hash(pkg) == base
+
+
 def test_the_agent_reports_its_own_hash_in_ping():
     response = handle_request(
         b'{"id": 1, "token": "t", "op": "ping", "params": {}}', FakeBackend(), "t"

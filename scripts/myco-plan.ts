@@ -35,7 +35,7 @@
  * (`guest.preflight`) and stops after the agent's identity check, then closes the tunnel. It
  * reads no key, plan or policy config and runs no step.
  *
- * #1354: both deploy the myco-agent at this checkout's commit to the guest (`agent/`, through
+ * #1354: both deploy the myco-agent in this checkout to the guest (`agent/`, through
  * `agent/bootstrap/deploy-to-vm.sh --agent-only`) before starting it, and refuse an agent that
  * reports another manifest hash. `agentIdentity` puts both hashes in the run trace.
  *

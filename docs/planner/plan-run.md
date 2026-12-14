@@ -1154,17 +1154,21 @@ snapshot (2026-11-22), which lacks #1351's `foreground()`: the run started the a
 install, and the install is whatever the snapshot holds. "The run's checkout" here means the
 `agent/` tree of the checkout `myco` runs from, as it is on disk: its working tree, uncommitted
 edits included, not the commit. The deploy copies that tree and the hash covers it, so the two
-always agree; on a clean checkout it is the commit's tree. Now the run's once-per-run set-up:
+agree for every regular file; on a clean checkout it is the commit's tree. A symlink in the
+package is the exception: the host's hash leaves it out, while scp follows it and copies its
+target, so the guest's hash can differ, and the run then halts (fail closed). The package holds
+no symlink. Now the run's once-per-run set-up:
 
 1. hashes `agent/myco_agent/**` in the run's checkout (`src/baseline/agent-manifest.ts`: one
    `<sha256>  myco_agent/<path>` line per file, sorted by path, `__pycache__` and `.pyc`/`.pyo`
    left out, then the sha256 of those lines);
 2. deploys that tree over the snapshot's, after the driver check and before the agent starts:
    `agent/bootstrap/deploy-to-vm.sh --agent-only <repo>/agent <vm>/ssh_config`. It is the full
-   deploy's egress check (TIF-275), copy and manifest verification with retries (TIF-220), for
-   the `myco_agent` package only. On the guest it first stops every running myco-agent
-   (`python.exe -m myco_agent`) and removes the old package (`guest-deploy.ps1 -Stage
-   prepare-agent`). It writes no token (the guest's own stays; the run still reads it, ruling
+   deploy's egress check (TIF-275), copy and manifest verification with retries (TIF-220). On
+   the guest it writes two things: first the deploy helper `C:\Users\myco\guest-deploy.ps1` (as
+   a full deploy does, on every copy attempt), then the `myco_agent` package, the only tree it
+   verifies. Before the package copy it stops every running myco-agent (`python.exe -m
+   myco_agent`) and removes the old package (`guest-deploy.ps1 -Stage prepare-agent`). It writes no token (the guest's own stays; the run still reads it, ruling
    3(b)), installs no wheels and registers no task. It is handed no token and no environment of
    its own; its stderr reaches the operator, never the trace;
 3. starts the agent, reads the token, opens the tunnel and pings, as before;
@@ -1334,9 +1338,17 @@ myco plan preflight --guest-vm <dir> --evidence-root <dir>
    channel is opened, nothing is written on the host, and the VM is never reset.
 
 **The preflight is not read-only on the guest (#1354).** Its `agent-deploy` stage stops every
-running `python.exe -m myco_agent` and replaces `C:\Program Files\Myco\agent\myco_agent` with
-this checkout's package. That is its only guest write; it writes no token, installs no wheels and
-registers no task.
+running `python.exe -m myco_agent` and writes two things on the guest:
+
+- the deploy helper `C:\Users\myco\guest-deploy.ps1`, copied on every copy attempt (up to 3),
+  replacing any copy there;
+- the agent package `C:\Program Files\Myco\agent\myco_agent`, after removing the old one
+  (`C:\Program Files\Myco\agent` is created first if it is missing).
+
+The deploy writes no token, installs no wheels and registers no task. The `agent-start` stage is
+unchanged by #1354: it starts the agent through the guest's `C:\myco\bin\run-interactive.ps1`,
+which (as `docs/env/vm-toolchain/guest/run-interactive.ps1` is written) registers a scheduled
+task named `myco-agent`, or replaces one of that name, and starts it.
 
 It prints one `myco.planner.preflight-result/1` document on stdout:
 `{ schema, exit: { code, name }, passed: [<stage>...], failed: <stage> | null, agent }`, where

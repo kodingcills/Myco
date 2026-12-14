@@ -239,8 +239,8 @@ export type C1GuestPreflight = (vmDir: string) => Promise<C1PreflightReport>;
 
 /**
  * The once-per-run guest set-up, shared by a run's first `connect` and by `preflight`, so the
- * preflight checks exactly what the run will do: the Cua driver check, the agent at the run's
- * commit deployed (#1354), myco-agent started in Session 1, the agent token read, the ssh
+ * preflight checks exactly what the run will do: the Cua driver check, the agent in the run's
+ * checkout deployed (#1354), myco-agent started in Session 1, the agent token read, the ssh
  * tunnel, the agent ping, and the agent's identity checked. `onTunnel` receives the tunnel
  * before it starts, so the caller can close it whatever happens next; `onStage` is told each
  * stage as it begins; `onIdentity` is told which agent the set-up expects as soon as it knows,
