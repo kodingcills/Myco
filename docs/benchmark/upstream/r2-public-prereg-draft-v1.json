@@ -1394,12 +1394,33 @@
         "none": "A task with no getter (6d72aad6, upstream's infeasible case, scored from the agent's last action): nothing is kept beyond the trajectory's final action."
       },
       "notKeptCodes": "SCORED_FILE_NOT_KEPT applies only when a vm_file was read (directly, or inside background_image_in_slide or audio_in_slide) and its bytes are not kept. GETTER_VALUE_NOT_KEPT applies when the kept value for any other getter type is missing. Each makes the trial ungradable; a gate-accepted DONE on it counts against the bar (fail closed). A correct accept on a task that is not file-graded needs only its own getter's kept value, so it can never count against the bar for lack of a scored file.",
-      "state": "PENDING tooling (a freeze precondition)."
+      "readings": {
+        "ruling": "Lead ruling on #1308 (issuecomment-7686136444, request outer-20261214T0300Z-fresh-g4): the builder's narrow readings stand.",
+        "runStamp": "The digests are recorded in a separate per-run manifest, <run>/osworld-scored/manifest.json, which names the run stamp's sha256 (runStampSha256). The sealed run stamp is left untouched: it is written and self-hashed before the runner starts, and the scored values exist only after DesktopEnv.evaluate.",
+        "getterIndex": "result-<i> or expected-<i>: i is the getter's position in the evaluator's result or expected list (0 for a single getter), listed in the order DesktopEnv.evaluate calls them (result-i, then expected-i)."
+      },
+      "implementation": {
+        "module": "src/osworld-route/myco_r2_scored.py",
+        "moduleSha256": "922d6adbfb2f00d0d5357b73ceee171776f93326b322917069b293a315101cbb",
+        "seam": "ScoredKeeper(run_dir, task_id, registered taskFileSha256): load_example(...) where the runner pins the HF assets (G2), then arm(env) before the episode; arm shadows evaluate on that DesktopEnv instance only, wraps the getters DesktopEnv resolved at reset, calls the class's own evaluate unchanged, keeps each called getter's value right after it returns, and writes the manifest.",
+        "test": "test/benchmark/r2-scored-keep.test.ts runs test/benchmark/r2_scored_keep_check.py over the 35 primary task configs read from the pinned snapshot (taskSelection's source, #1320) with a fake DesktopEnv and fake getters: the getter-type inventory of those configs equals keptValueByGetter's 10 keys and the module's; every primary task's called getters are kept by type, read-only, under their index, in a manifest naming the stamp's sha256, with the stamp untouched; and each not-kept code."
+      },
+      "state": "Implemented and pinned (open item 7): the keeper and its test. Not yet wired into the runner: see openItems item 7."
     },
     {
       "gap": "G2",
       "control": "Hash the task JSONs. Each run stamp records the SHA-256 of the task file as the runner read it from /opt/osworld/evaluation_examples, before and after the HF-revision rewrite; the pre-rewrite digest must equal taskSelection.tasks[].taskFileSha256, or the run is ungradable (TASK_FILE_NOT_PINNED).",
-      "state": "PENDING tooling; a freeze precondition."
+      "readings": {
+        "ruling": "Lead ruling on #1308 (issuecomment-7686136444): the builder's narrow reading stands.",
+        "afterRewrite": "hf_asset_pin.pin_example rewrites the parsed task, not file bytes, so the post-rewrite digest is the SHA-256 of the rewritten task's canonical JSON: json.dumps with sort_keys=True, ensure_ascii=False and separators (\",\", \":\"), encoded UTF-8. The pre-rewrite digest is the SHA-256 of the file's raw bytes.",
+        "runStamp": "Recorded, as G1's digests are, in <run>/osworld-scored/manifest.json (taskFile), which names the run stamp's sha256; the sealed stamp is untouched. The runner also refuses the task before setup on a mismatch (TaskFileNotPinned), and refuses a file whose bytes do not parse to the task it holds."
+      },
+      "implementation": {
+        "module": "src/osworld-route/myco_r2_scored.py",
+        "moduleSha256": "922d6adbfb2f00d0d5357b73ceee171776f93326b322917069b293a315101cbb",
+        "test": "test/benchmark/r2-scored-keep.test.ts: every primary task's file digest before the real HF rewrite equals its taskFileSha256 and after it equals the canonical-JSON digest; a changed file and a task that is not the file's are refused (TASK_FILE_NOT_PINNED). 47f7c0ce and 881deb30 are refused by the real HF pin (HF_PIN_REFUSED), the known blocker parity.plan.setupCheck records."
+      },
+      "state": "Implemented and pinned (open item 7). Not yet wired into the runner: see openItems item 7."
     },
     {
       "gap": "G3",
@@ -1408,8 +1429,25 @@
     },
     {
       "gap": "G4",
-      "control": "Isolate the Claude config dir. Each trial gets a fresh, empty Claude config directory created by the driver for that run only, never shared and never reused; the stamp records that it was empty at launch and removed at the end. The results root is mounted read-only into the runner except the run's own directory.",
-      "state": "PENDING tooling; a freeze precondition."
+      "control": "Isolate the Claude config dir. Each trial gets a fresh Claude config directory created by the driver for that trial only, never shared and never reused. At launch its only entry is the login file, which the driver script copies in (cp, mode 600); no agent reads, prints or hashes the login file's contents. The stamp records the directory's entry names at launch (exactly that one login file) and that the directory was removed at the end; no digest, size or content of the login file goes into any stamp, manifest or public artifact. Trials run one at a time. At the end of each trial, before it removes the directory, the driver checks whether the trial's login file changed; if it did, the script copies it back atomically over the operator's master copy (a temp file, then a rename). PAID_ROUTE_ENV keeps refusing every token variable, CLAUDE_CODE_OAUTH_TOKEN included. The results root is mounted read-only into the runner except the run's own directory.",
+      "reworded": {
+        "ruling": "Lead ruling outer-20261214T0300Z-fresh-g4 on #1308 (issuecomment-7686136444, 2026-12-14T03:02:22Z): option 1 (a fresh dir with the login copied in) plus this rewording; option 2 (a token through the environment) rejected.",
+        "defectFound": "#1308 issuecomment-7685480063 (2026-12-14T02:22:47Z): the route's only login is Claude Code's subscription login inside CLAUDE_CONFIG_DIR, and PAID_ROUTE_ENV refuses every token variable, so a fresh, empty config dir holds no login and every trial would be a harness fault.",
+        "was": "Each trial gets a fresh, empty Claude config directory created by the driver for that run only, never shared and never reused; the stamp records that it was empty at launch and removed at the end. The results root is mounted read-only into the runner except the run's own directory."
+      },
+      "implementation": {
+        "files": {
+          "scripts/r2-claude-config.sh": "08faca5d9cc4bd2ca483bffe6d3f897cbd65cf0b4f991d4eee2407a1a87aa92f",
+          "scripts/r1-evidence-drive.sh": "06a7c0177338a3e0b63c94748e59b59885687252b29c15f3d98043e4ffe9a3e7",
+          "scripts/r1-runner-docker.sh": "2183806f16497fa2b6e2f2756ba60a3f2948ca64cb88fe48dec6d4e37d49ba1b",
+          "src/benchmark/upstream/launch.ts": "9c2147008920dc30e0f494a2ecfcc6ab6d5e2d2166ce5f4eea3082fba7837f2b",
+          "scripts/r1-launch.ts": "cdac19bc27ba54e936d64b776e8b8d6f939691109f9a800311cb67364b8e6489"
+        },
+        "how": "R2 mode of scripts/r1-evidence-drive.sh (MYCO_R2_CLAUDE_LOGIN_FILE and MYCO_R2_CLAUDE_CONFIG_ROOT, with the runner image): after taking the VM lock, scripts/r2-claude-config.sh create makes <config root>/<run id> (refused while any earlier trial's dir is left, so trials run one at a time and no dir is reused), copies the login in as .credentials.json (cp, mode 600) and checks its entry names are exactly that file; the driver makes the run directory empty and launches with MYCO_R2_RUN_DIR (scripts/r1-runner-docker.sh mounts the results root :ro and only the run directory writable) and --run-dir-premade (the launcher writes into that directory). Once no process of the trial is left, on every exit path that reaches the sweep (normal end, a trial error, a refused or failed launch, a signal, a stamp refusal), scripts/r2-claude-config.sh finish compares the trial's login with the master (cmp), copies a changed one back atomically (cp to a temp file beside the master, mode 600, then mv), leaves an unchanged one alone, removes the dir and completes the stamp. A copy-back that fails keeps the dir (it holds the only current login), records removedAtEnd false and exits 34 with no RECORD.md line; the next trial is refused until the operator recovers it. A trial process that survives SIGKILL (exit 125) leaves the dir for the same reason. Without the R2 variables the driver, wrapper and launcher behave as before.",
+        "stamp": "drive-logs/<run id>/claude-config.json: schema myco.r2-claude-config/1, runId, entriesAtLaunch ([\".credentials.json\"]) and removedAtEnd. Nothing in it is derived from the login file's contents; whether the login changed is not recorded.",
+        "tests": "test/benchmark/r2-claude-config.test.ts (acceptance tests (a) to (e) of the ruling, on dummy login files, with a logging mv shim) and the R2 G4 blocks of test/benchmark/r1-evidence-drive-linux-runner.test.ts (the driver's normal end, a trial error with a refreshed login, a stamp refusal, a failed copy-back, the refusals, the unchanged R1 mounts, and the wrapper's mounts and refusals), test/benchmark/upstream-r1-launch.test.ts and test/benchmark/r1-launch-cli.test.ts (--run-dir-premade)."
+      },
+      "state": "Implemented and pinned (open item 7). The 2-trial plumbing check on the R2 host (trial 2 logs in after trial 1; never evidence) is the coordinator's, after C1 r8 and never during a Windows boot."
     },
     {
       "gap": "G5",
@@ -1677,6 +1715,7 @@
     "R2 gate specs written under gateSpecs.rule, their file digest in gateSpecs.specsSha256, and the arm (b) split measured and pinned.",
     "Parity plan pinned (parity.plan): sample scripts, reference environment and setup-check procedure.",
     "fidelityGapControls G1 (every keptValueByGetter type in the chosen set), G2, G4 (and G6 if any profile spec) implemented and their digests pinned.",
+    "The G1 and G2 keeper (src/osworld-route/myco_r2_scored.py) wired into the R2 runner: the runner patch calls ScoredKeeper.load_example where it pins the HF assets and arm(env) before the episode, the module is in R2's staged route-module list, and R2's grader reads <run>/osworld-scored/manifest.json (its runStampSha256 equal to the run stamp's sha256, and SCORED_FILE_NOT_KEPT, GETTER_VALUE_NOT_KEPT and TASK_FILE_NOT_PINNED as notKeptCodes and G2 state).",
     "The route checked able to emit FAIL (taskSelection.infeasibleTask), if the primary set is chosen.",
     "Lead ruling on n.minAcceptedDone and trials per task, given n.probabilities.",
     "Every v7-pinned digest re-pinned from the freezing commit; status set to frozen in a new file (r2-public-prereg-v1.json), never by editing this draft in place after it is frozen."
@@ -1740,7 +1779,15 @@
     {
       "item": 7,
       "text": "G1 (every getter type in the chosen set), G2, G4 (and G6 if needed) implemented and pinned.",
-      "status": "open"
+      "status": "open",
+      "progress": {
+        "G1": "Implemented and pinned (fidelityGapControls G1 implementation): the keeper covers all 10 getter types the primary set uses (vm_file, vm_command_line, cache_file, cloud_file, local_file, background_image_in_slide, audio_in_slide, accessibility_tree, rule, none), the inventory derived from the pinned snapshot. Open: wiring it into the runner.",
+        "G2": "Implemented and pinned (fidelityGapControls G2 implementation). Open: wiring it into the runner.",
+        "G4": "Done: implemented and pinned under the reworded control (fidelityGapControls G4), with the read-only results-root mount. The 2-trial plumbing check on the R2 host is the coordinator's and is never evidence.",
+        "G6": "Vacuous for now: no R2 gate spec exists yet (open item 5), so none reads the LibreOffice profile. Stays 'if needed' until item 5 lands.",
+        "wiring": "Open, for the freeze step. The runner calls the keeper only once the patched runner imports it: a hunk in the runner patch (load_example where it pins the HF assets, arm(env) before the episode) and the module in the staged route-module list. Both are pinned R1 surfaces: the R1 grader holds every staged module to its pin (r1-grade.ts ROUTE_MODULES) and the R1 tests apply the runner patch, so the change needs R2's own route-module list and grader read of osworld-scored/manifest.json. The item-7 builder's brief forbade changing the grader, and the pinned OSWorld source the hunk must apply to is not in its sandbox. freezePreconditions records it."
+      },
+      "ruling": "outer-20261214T0300Z-fresh-g4 (#1308 issuecomment-7686136444)"
     },
     {
       "item": 8,

@@ -13,9 +13,11 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   realpathSync,
   rmSync,
+  statSync,
   symlinkSync,
   writeFileSync,
 } from "node:fs";
@@ -240,6 +242,28 @@ case "$sub" in
       printf '%s\\n' docker "$@"
     } >> "$STUB_DIR/docker-run-calls"
     echo $$ > "$STUB_DIR/docker-run.pid"
+
+    # R2 G4: what the container finds in its Claude config dir at launch, and (when
+    # $STUB_DIR/rotate-login exists) a login refreshed inside the trial.
+    prevv=
+    for a in "$@"; do
+      if [ "$prevv" = -v ]; then
+        case "$a" in
+          *:/home/runner/.claude-config)
+            cfg=\${a%:/home/runner/.claude-config}
+            case "$cfg" in
+              /?*)
+                if [ -d "$cfg" ]; then
+                  ls -A "$cfg" > "$STUB_DIR/config-entries" 2>/dev/null || true
+                  if [ -f "$STUB_DIR/rotate-login" ]; then cat "$STUB_DIR/rotate-login" > "$cfg/.credentials.json"; fi
+                fi
+                ;;
+            esac
+            ;;
+        esac
+      fi
+      prevv=$a
+    done
 
     if python3 -I -c '
 import fcntl, sys
@@ -490,6 +514,7 @@ function fixture(opts: FixtureOptions = {}): Fixture {
   else symlinkSync(DRIVER, join(myco, "scripts/r1-evidence-drive.sh"));
   if (opts.wrapper) writeFileSync(join(myco, "scripts/r1-runner-docker.sh"), opts.wrapper);
   else symlinkSync(WRAPPER, join(myco, "scripts/r1-runner-docker.sh"));
+  symlinkSync(join(ROOT, "scripts/r2-claude-config.sh"), join(myco, "scripts/r2-claude-config.sh"));
   if (opts.registeredRunnerDigest === null)
     // The real stamp check against the committed v7 (its registered runner digest).
     symlinkSync(STAMP_CHECK, join(myco, "scripts/r1-stamp-check.ts"));
@@ -2187,6 +2212,249 @@ describe("#1198 round 3 (B3): the runner digest is bound to how the trial launch
     expect(entrypointsRequireDigestFlag(ENTRYPOINT, mutate(WRAPPER, "r1-runner-docker.sh"))).toBe(
       false,
     );
+  });
+});
+
+/**
+ * R2 G4 (lead ruling on #1308, issuecomment-7686136444): R2 mode of the driver. A dummy master
+ * login (never a real one), a config root beside the results root, and a `mv` shim that fails a
+ * rename onto the master when asked.
+ */
+interface R2Box {
+  login: string;
+  root: string;
+  env: Record<string, string>;
+}
+const R2_LOGIN = ".credentials.json";
+const MV_FAIL_SHIM = (realMv: string) => `#!/bin/bash
+if [ -n "\${FAIL_MV_TO:-}" ] && [ "\${@: -1}" = "$FAIL_MV_TO" ]; then exit 1; fi
+exec ${realMv} "$@"
+`;
+function r2Box(f: Fixture, content = "dummy-master-login"): R2Box {
+  const operator = join(f.dir, "operator");
+  const root = join(f.dir, "claude-config-root");
+  mkdirSync(operator);
+  mkdirSync(root);
+  const login = join(operator, "login.json");
+  writeFileSync(login, content, { mode: 0o600 });
+  const realMv = ["/usr/bin/mv", "/bin/mv"].find((p) => existsSync(p)) as string;
+  writeFileSync(join(f.bin, "mv"), MV_FAIL_SHIM(realMv), { mode: 0o755 });
+  return {
+    login,
+    root,
+    env: { MYCO_R2_CLAUDE_LOGIN_FILE: login, MYCO_R2_CLAUDE_CONFIG_ROOT: root },
+  };
+}
+const r2Fixture = (over: FixtureOptions = {}) =>
+  fixture({ arm: "self-check", hostPlaceholders: true, claudeConfigDir: null, ...over });
+const progressOf = (f: Fixture) =>
+  readFileSync(join(f.results, "drive-logs", RUN_ID, "progress.log"), "utf8");
+const g4Stamp = (f: Fixture) =>
+  JSON.parse(readFileSync(join(f.results, "drive-logs", RUN_ID, "claude-config.json"), "utf8"));
+
+describe("R2 G4: the driver's per-trial Claude config dir and read-only results root", SLOW, () => {
+  it("normal end: a fresh dir holding only the login, the results root read-only except the run dir, the dir removed and an unchanged login left alone", () => {
+    const f = r2Fixture();
+    const b = r2Box(f);
+    const before = statSync(b.login);
+    const r = drive(f, DRIVER, b.env);
+    expect(r.status, r.stderr).toBe(0);
+    const argv = dockerRunCalls(f)[0] as string[];
+    const trialDir = join(b.root, RUN_ID);
+    const mounts: string[] = [];
+    for (let i = 0; i < argv.length; i++) if (argv[i] === "-v") mounts.push(argv[i + 1] as string);
+    expect(mounts).toEqual([
+      "/var/run/docker.sock:/var/run/docker.sock",
+      `${f.results}:${f.results}:ro`,
+      `${f.results}/${RUN_ID}:${f.results}/${RUN_ID}`,
+      `${trialDir}:/home/runner/.claude-config`,
+    ]);
+    expect(argv.filter((a) => a === "--run-dir-premade")).toHaveLength(1);
+    // (a) what the container found in its config dir at launch: the login file only.
+    expect(readFileSync(join(f.stub, "config-entries"), "utf8")).toBe(`${R2_LOGIN}\n`);
+    // (b) the dir is gone and the root is empty; the G4 stamp says so.
+    expect(existsSync(trialDir)).toBe(false);
+    expect(readdirSync(b.root)).toEqual([]);
+    expect(g4Stamp(f)).toEqual({
+      schema: "myco.r2-claude-config/1",
+      runId: RUN_ID,
+      entriesAtLaunch: [R2_LOGIN],
+      removedAtEnd: true,
+    });
+    // (c) unchanged: the master is not written.
+    const after = statSync(b.login);
+    expect([after.ino, after.mtimeMs]).toEqual([before.ino, before.mtimeMs]);
+    expect(record(f)).toMatch(/launch exit 0, stamp sha256 /);
+    // (d) nothing the driver wrote carries the login's contents.
+    for (const text of [progressOf(f), record(f) ?? "", r.stdout, r.stderr])
+      expect(text).not.toContain("dummy-master-login");
+  });
+
+  it("a login refreshed in the trial is copied back over the master; a trial error still finishes the dir", () => {
+    const f = r2Fixture();
+    const b = r2Box(f);
+    writeFileSync(join(f.stub, "rotate-login"), "dummy-refreshed-login");
+    const r = drive(f, DRIVER, { ...b.env, STUB_EXIT: "1" });
+    expect(r.status, r.stderr).toBe(1);
+    expect(readFileSync(b.login, "utf8")).toBe("dummy-refreshed-login");
+    expect(statSync(b.login).mode & 0o777).toBe(0o600);
+    expect(readdirSync(join(f.dir, "operator"))).toEqual(["login.json"]);
+    expect(existsSync(join(b.root, RUN_ID))).toBe(false);
+    expect(g4Stamp(f)).toMatchObject({ removedAtEnd: true });
+    expect(record(f)).toMatch(/launch exit 1, stamp sha256 /);
+    expect(progressOf(f)).not.toContain("dummy-refreshed-login");
+  });
+
+  it("a stamp refusal after the launch still finishes the dir (exit 20, no RECORD.md line)", () => {
+    const f = r2Fixture({ stamp: null });
+    const b = r2Box(f);
+    const r = drive(f, DRIVER, b.env);
+    expect(r.status).toBe(20);
+    expect(existsSync(join(b.root, RUN_ID))).toBe(false);
+    expect(g4Stamp(f)).toMatchObject({ removedAtEnd: true });
+    expect(record(f)).toBeNull();
+  });
+
+  it("a failed copy-back keeps the dir and the master, exits 34 with no RECORD.md line, and the next trial is refused", () => {
+    const f = r2Fixture();
+    const b = r2Box(f);
+    writeFileSync(join(f.stub, "rotate-login"), "dummy-refreshed-login");
+    const r = drive(f, DRIVER, { ...b.env, FAIL_MV_TO: b.login });
+    expect(r.status).toBe(34);
+    expect(r.stderr).toContain("REFUSED: CLAUDE_CONFIG_FINISH_FAILED");
+    expect(readFileSync(b.login, "utf8")).toBe("dummy-master-login");
+    expect(readFileSync(join(b.root, RUN_ID, R2_LOGIN), "utf8")).toBe("dummy-refreshed-login");
+    expect(g4Stamp(f)).toMatchObject({ removedAtEnd: false });
+    expect(progressOf(f)).toContain("CLAUDE_CONFIG_FINISH_FAILED");
+    expect(record(f)).toBeNull();
+    expect(lockFree(f.lock)).toBe(true);
+    // The next trial (another run id) is refused before anything launches.
+    const next = [...f.args];
+    next[6] = "r2-next";
+    const n = spawnSync("bash", [DRIVER, ...next], {
+      encoding: "utf8",
+      timeout: 90_000,
+      env: { ...f.env, ...b.env },
+    });
+    expect(n.status).toBe(3);
+    expect(n.stderr).toContain("REFUSED: CLAUDE_CONFIG_NOT_FRESH");
+    expect(dockerRunCalls(f)).toHaveLength(1);
+    expect(existsSync(join(f.results, `r2-next-${TASK}`))).toBe(false);
+  });
+
+  it("refuses R2 mode without the runner image, beside MYCO_R1_CLAUDE_CONFIG_DIR, with unplain paths or a login under the results root, before the lock", () => {
+    const cases: [FixtureOptions, (f: Fixture, b: R2Box) => Record<string, string>, string][] = [
+      [{ runnerImage: null, arm: "no-gate" }, (_f, b) => b.env, "R2_RUNNER_IMAGE_REQUIRED"],
+      [{ claudeConfigDir: CLAUDE_CONFIG_DIR }, (_f, b) => b.env, "CLAUDE_CONFIG_MODE_CONFLICT"],
+      [
+        {},
+        (_f, b) => ({ ...b.env, MYCO_R2_CLAUDE_LOGIN_FILE: "login.json" }),
+        "R2_CLAUDE_CONFIG_INVALID",
+      ],
+      [
+        {},
+        (_f, b) => ({ ...b.env, MYCO_R2_CLAUDE_CONFIG_ROOT: `${b.root}/../x` }),
+        "R2_CLAUDE_CONFIG_INVALID",
+      ],
+      [
+        {},
+        (f, b) => ({ ...b.env, MYCO_R2_CLAUDE_CONFIG_ROOT: join(f.results, "cfg") }),
+        "R2_CLAUDE_CONFIG_IN_RESULTS",
+      ],
+    ];
+    for (const [over, envOf, code] of cases) {
+      const f = r2Fixture(over);
+      const b = r2Box(f);
+      const r = drive(f, DRIVER, envOf(f, b));
+      expect(r.status, code).toBe(2);
+      expect(r.stderr).toContain(`REFUSED: ${code}`);
+      expect(dockerRunCalls(f)).toHaveLength(0);
+      expect(existsSync(join(f.results, "drive-logs", RUN_ID))).toBe(false);
+      expect(readdirSync(b.root)).toEqual([]);
+    }
+  });
+
+  it("a signal mid-trial: the sweep stops the container, then the EXIT trap finishes the dir (exit 143)", async () => {
+    const outside = scratchDir("myco-r2-signal-");
+    const login = join(outside, "login.json");
+    const root = join(outside, "claude-config-root");
+    mkdirSync(root);
+    writeFileSync(login, "dummy-master-login", { mode: 0o600 });
+    const r = await runWithContainer("slow", "SIGTERM", {
+      MYCO_R1_CLAUDE_CONFIG_DIR: "",
+      MYCO_R2_CLAUDE_LOGIN_FILE: login,
+      MYCO_R2_CLAUDE_CONFIG_ROOT: root,
+      MYCO_R1_DRIVE_KILL_GRACE_S: "5",
+    });
+    expect(r.code).toBe(143);
+    expect(r.violations).toBe(0);
+    expect(r.freeAfter).toBe(true);
+    expect(readdirSync(root)).toEqual([]);
+    expect(g4Stamp(r.f)).toMatchObject({ entriesAtLaunch: [R2_LOGIN], removedAtEnd: true });
+    expect(r.progress).toMatch(/TRIAL_PROCESSES_GONE|INTERRUPTED/);
+    expect(r.progress.indexOf("CLAUDE_CONFIG_REMOVED")).toBeGreaterThan(
+      r.progress.indexOf("INTERRUPTED"),
+    );
+    expect(readFileSync(login, "utf8")).toBe("dummy-master-login");
+  });
+
+  it("without the R2 variables the R1 mounts are unchanged (results root read-write, no premade run dir)", () => {
+    const f = fixture({ arm: "self-check", hostPlaceholders: true });
+    const r = drive(f);
+    expect(r.status, r.stderr).toBe(0);
+    const argv = dockerRunCalls(f)[0] as string[];
+    expect(argv).toEqual(expectedDockerRunArgv(f, "self-check"));
+    expect(argv).not.toContain(`${f.results}:${f.results}:ro`);
+    expect(argv).not.toContain("--run-dir-premade");
+  });
+});
+
+describe("R2 G4: r1-runner-docker.sh MYCO_R2_RUN_DIR", () => {
+  const dry = (env: Record<string, string>, args: string[]) =>
+    spawnSync("bash", [WRAPPER, RUNNER_IMAGE, ...args], {
+      encoding: "utf8",
+      env: { PATH: process.env.PATH, MYCO_R1_DOCKER_DRY_RUN: "1", ...env },
+    });
+  const launch = ["launch", "--runner-image-digest", RUNNER_DIGEST];
+  it("mounts the results root read-only and only the premade run dir writable, and refuses anything else", () => {
+    const dir = scratchDir("myco-r2-mount-");
+    const results = join(dir, "results");
+    const run = join(results, "r2-t");
+    mkdirSync(run, { recursive: true });
+    const ok = dry({ MYCO_R2_RUN_DIR: run }, [results, "/cfg", ...launch, "--run-dir-premade"]);
+    expect(ok.status, ok.stderr).toBe(0);
+    const argv = ok.stdout.trim().split("\n");
+    const mounts = argv.flatMap((a, i) => (argv[i - 1] === "-v" ? [a] : []));
+    expect(mounts).toEqual([
+      "/var/run/docker.sock:/var/run/docker.sock",
+      `${results}:${results}:ro`,
+      `${run}:${run}`,
+      "/cfg:/home/runner/.claude-config",
+    ]);
+    for (const [env, args, code] of [
+      [{ MYCO_R2_RUN_DIR: run }, [results, "/cfg", ...launch], "RUN_DIR_PREMADE_REQUIRED"],
+      [
+        { MYCO_R2_RUN_DIR: run },
+        [results, "/cfg", ...launch, "--run-dir-premade", "--run-dir-premade"],
+        "RUN_DIR_PREMADE_REQUIRED",
+      ],
+      [
+        { MYCO_R2_RUN_DIR: join(dir, "elsewhere") },
+        [results, "/cfg", ...launch],
+        "RUN_DIR_INVALID",
+      ],
+      [{ MYCO_R2_RUN_DIR: `${run}/x` }, [results, "/cfg", ...launch], "RUN_DIR_INVALID"],
+      [
+        { MYCO_R2_RUN_DIR: join(results, "missing") },
+        [results, "/cfg", ...launch],
+        "RUN_DIR_INVALID",
+      ],
+      [{ MYCO_R2_RUN_DIR: run }, [results, "/cfg", "preflight"], "RUN_DIR_LAUNCH_ONLY"],
+    ] as const) {
+      const r = dry({ ...env }, [...args]);
+      expect(r.status, code).toBe(2);
+      expect(r.stderr).toContain(`REFUSED: ${code}`);
+    }
   });
 });
 
