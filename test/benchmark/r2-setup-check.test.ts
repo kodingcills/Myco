@@ -3,10 +3,13 @@
  *
  * Writes the 35 primary task files, read from the pinned OSWorld snapshot (each object verified
  * by its git id), into a stand-in OSWorld directory with a .git/HEAD at the pin, then runs
- * test/benchmark/r2_setup_check_check.py: fake desktops and a fake /execute over every real
- * primary task config. It fails when a broken setup (returns False or None, raises, leaves a
- * downloaded file missing, runs on another image, reads a changed task file) is not a fail, and on
- * every refusal. No Docker, no VM, no network, no model.
+ * test/benchmark/r2_setup_check_check.py: fake desktops, each with a real directory as its guest
+ * filesystem (download writes a file, mkdir makes a directory, rm removes, open needs an existing
+ * path), and a /execute answered from that directory as GNU stat would. A correct setup of every
+ * real primary task config passes; a broken one (returns False, None or another non-True value,
+ * raises, leaves a path not of the kind its config leaves there, runs on another image, reads a
+ * changed task file, has a command the rule cannot read) fails, and every refusal refuses. No
+ * Docker, no VM, no network, no model.
  */
 import { spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -55,5 +58,5 @@ it("runs every R2 primary task's real setup config through the setup check with 
   );
   expect(result.error).toBeUndefined();
   expect(result.status, result.stderr).toBe(0);
-  expect(result.stderr).toMatch(/Ran 9 tests/);
+  expect(result.stderr).toMatch(/Ran 13 tests/);
 });

@@ -4,16 +4,21 @@ argv: the script, an OSWorld stand-in directory (the 35 primary task files at th
 from the pinned snapshot by test/benchmark/r2-setup-check.test.ts, and a .git/HEAD at the pin),
 and the R2 draft. No Docker, no VM, no network, no model: the desktops, the desktop server's
 /execute and the VM lock path are fakes; osworld_parity (load_task, the task-file hash check and
-the HF pin) and the draft are real.
+the HF pin) and the draft are real. Each fake desktop's guest filesystem is a real temp directory
+that the config's own steps act on, so a path has the kind a correct setup leaves there (round 2
+F1: the earlier fake turned every opened path into a regular file).
 """
 
 from contextlib import redirect_stderr, redirect_stdout
 import importlib.util
 import io
 import json
+import hashlib
 import os
 from pathlib import Path
+import shlex
 import shutil
+import stat
 import sys
 from tempfile import TemporaryDirectory
 import unittest
@@ -94,6 +99,47 @@ class Response:
         return self.body
 
 
+# Each fake desktop's guest filesystem is a real directory under GUESTS: a guest path P lives at
+# <desktop root>/P. The image's home folders exist; everything else is made by the setup steps.
+GUESTS = TemporaryDirectory(prefix="r2-setup-guests-")
+IMAGE_DIRS = ("/home/user", "/home/user/Desktop", "/home/user/Documents")
+DOWNLOAD_BYTES = 1234
+
+# What the fake's unzip and tar write: an archive's contents are known only where a later step
+# of the config uses a file from it (5df7b33a opens a PDF from book.zip). Other archives extract
+# nothing; the setup check never looks inside them.
+ARCHIVE_CONTENTS = {"/home/user/Desktop/book.zip": ["book/Spectral Graph Theory.pdf"]}
+
+# The expected kind of every checked path that is not a non-empty regular file, read by hand
+# from the 35 real configs (written here, not derived by the script). Every other downloaded or
+# opened path of the primary set must be a "regular file".
+NOT_A_FILE = {
+    "881deb30": {"/home/user/Documents/Fundings/ecs": "directory"},  # mkdir -p, then open
+    "20236825": {"/home/user/Desktop/bubbleSort.zip": "absent"},  # unzip ... && rm -rf
+    "5df7b33a": {"/home/user/Desktop/book.zip": "absent"},  # unzip -q ... && rm
+    "869de13e": {"/home/user/Desktop/2-if-for-array.zip": "absent",  # cd; unzip; rm -rf
+                 "/home/user/Desktop/assign1-data3.zip": "absent"},
+    "f7dfbef3": {"/home/user/Desktop/doc.tar.gz": "absent"},  # tar -zxf ... && rm
+}
+
+
+def gnu_kind(path):
+    """GNU ``stat --format=%F|%s`` for a host path (no -L), or None if absent; portable."""
+    try:
+        st = os.lstat(path)
+    except (FileNotFoundError, NotADirectoryError):  # stat exits non-zero for both
+        return None
+    if stat.S_ISREG(st.st_mode):
+        kind = "regular file" if st.st_size else "regular empty file"
+    elif stat.S_ISDIR(st.st_mode):
+        kind = "directory"
+    elif stat.S_ISLNK(st.st_mode):
+        kind = "symbolic link"
+    else:
+        kind = "other"
+    return f"{kind}|{st.st_size}"
+
+
 class Fleet:
     """Fake desktops. ``faults`` maps a task id prefix to one fault for that task's desktop."""
 
@@ -130,14 +176,19 @@ class Fleet:
         assert json["shell"] is False and command[:2] == ["stat", "--format=%F|%s"], command
         path = command[2]
         env.stats.append(path)
-        if path in env.dirs:
-            return Response({"returncode": 0, "output": "directory|4096\n"})
-        if path in env.fs:
-            return Response({"returncode": 0, "output": "regular file|%d\n" % env.fs[path]})
-        return Response({"returncode": 1, "output": "", "error": "No such file"})
+        out = gnu_kind(env.host(path))
+        if out is None:
+            return Response({"returncode": 1, "output": "", "error": "No such file"})
+        return Response({"returncode": 0, "output": out + "\n"})
 
 
 class FakeEnv:
+    """A desktop whose guest filesystem is a real directory. download writes a file (its parent
+    must exist, as on the desktop server); command and execute run the shell commands that make,
+    remove or extract files (mkdir, rm, unzip, tar, cd), in order, stopping an && chain at the
+    first failure, and ignore the rest (a GUI, a terminal, history); open needs an existing path
+    and keeps its kind; launch and sleep touch no file."""
+
     def __init__(self, fleet, n):
         self.fleet = fleet
         self.provider = self
@@ -145,17 +196,90 @@ class FakeEnv:
         self.controller = self
         self.http_server = "http://fake-desktop-%d" % n
         self.image_digest = PROVIDER["imageDigest"]
-        self.fs = {}
-        self.dirs = set()
+        self.root = os.path.join(GUESTS.name, f"desktop-{id(fleet)}-{n}")
+        for d in IMAGE_DIRS:
+            os.makedirs(self.host(d))
         self.stats = []
         self.steps = None
         self.cache = None
         self.closed = False
         self.fault_name = None
 
+    def host(self, guest_path):
+        assert guest_path.startswith("/"), guest_path
+        return os.path.join(self.root, guest_path.lstrip("/"))
+
     def reset_cache_dir(self, cache):
         assert os.path.isdir(cache)
         self.cache = cache
+
+    def shell(self, step):
+        cmd = step["parameters"]["command"]
+        if isinstance(cmd, list) and cmd[:2] in (["/bin/bash", "-c"], ["bash", "-c"]):
+            cmd = cmd[2]
+        if isinstance(cmd, list):  # an argv, run as is
+            self.run_argv(cmd, "/")
+            return
+        for line in cmd.split("\n"):
+            tokens = shlex.split(line.replace("&&", " && ").replace(";", " ; "))
+            cwd, ok, argv = "/", True, []
+            for tok in tokens + [";"]:
+                if tok not in ("&&", ";"):
+                    argv.append(tok)
+                    continue
+                if argv and ok:
+                    ok, cwd = self.run_argv(argv, cwd)
+                argv = []
+                if tok == ";":
+                    ok = True
+
+    def run_argv(self, argv, cwd):
+        """One command; returns (succeeded, cwd after it)."""
+        name, args = os.path.basename(argv[0]), argv[1:]
+        opts = [a for a in args if a.startswith("-")]
+
+        def guest(a):
+            return os.path.normpath(os.path.join(cwd, a))
+        if name == "cd":
+            target = guest(args[0])
+            return os.path.isdir(self.host(target)), target
+        if name == "mkdir":
+            for a in (a for a in args if not a.startswith("-")):
+                os.makedirs(self.host(guest(a)), exist_ok="-p" in opts)
+            return True, cwd
+        if name == "rm":
+            for a in (a for a in args if not a.startswith("-")):
+                h = self.host(guest(a))
+                if os.path.isdir(h) and not os.path.islink(h):
+                    assert any("r" in o for o in opts), argv
+                    shutil.rmtree(h)
+                elif os.path.lexists(h):
+                    os.unlink(h)
+                elif not any("f" in o for o in opts):
+                    return False, cwd
+            return True, cwd
+        if name in ("unzip", "tar"):
+            rest = [a for a in args if not a.startswith("-")]
+            if name == "unzip":
+                archive = guest(rest[0])
+                dest = guest(args[args.index("-d") + 1]) if "-d" in args else cwd
+                if not os.path.isfile(self.host(archive)):
+                    return False, cwd
+                os.makedirs(self.host(dest), exist_ok=True)
+            else:
+                f_at = next(i for i, a in enumerate(args)
+                            if a.startswith("-") and not a.startswith("--") and a.endswith("f"))
+                archive = guest(args[f_at + 1])
+                dest = guest(args[args.index("-C") + 1])
+                if not (os.path.isfile(self.host(archive)) and os.path.isdir(self.host(dest))):
+                    return False, cwd
+            for member in ARCHIVE_CONTENTS.get(archive, []):
+                h = self.host(os.path.join(dest, member))
+                os.makedirs(os.path.dirname(h), exist_ok=True)
+                with open(h, "w") as f:
+                    f.write("x" * DOWNLOAD_BYTES)
+            return True, cwd
+        return True, cwd  # a GUI, a terminal, history: no file the check reads
 
     def setup(self, steps, use_proxy):
         assert use_proxy is False and self.cache is not None and not self.closed
@@ -173,33 +297,66 @@ class FakeEnv:
                             hf.PINNED_PREFIX.replace(hf.HF_REVISION, rev)
                             for rev in HF_OTHER_REVISION.values()]
                         assert any(f["url"].startswith(a) for a in allowed), f["url"]
-                    self.fs[f["path"]] = 1234
-            if step["type"] == "open":
-                # OSWorld's open needs the file; in a real setup an earlier step (a download or
-                # an unzip) made it. The fake has no shell, so an opened path is taken as made.
-                self.fs.setdefault(step["parameters"]["path"], 4321)
-        if self.fault_name == "missing":
-            last = [p for s in steps if s["type"] == "download" for p in
-                    [f["path"] for f in s["parameters"]["files"]]][-1]
-            del self.fs[last]
-        if self.fault_name == "directory":
-            # The setup left a directory, not a file, at its first downloaded path.
-            first = downloaded_paths(steps)[0]
-            del self.fs[first]
-            self.dirs.add(first)
-        if self.fault_name == "open missing":
-            # A path the setup only opens (no download writes it) is absent afterwards.
-            del self.fs[opened_only_paths(steps)[-1]]
+                    h = self.host(f["path"])
+                    if not os.path.isdir(os.path.dirname(h)):
+                        raise RuntimeError("download: no parent folder for " + f["path"])
+                    with open(h, "w") as out:
+                        out.write("x" * DOWNLOAD_BYTES)
+            elif step["type"] in ("command", "execute"):
+                self.shell(step)
+            elif step["type"] == "open" and not os.path.lexists(
+                    self.host(step["parameters"]["path"])):
+                # OSWorld's open needs the path to exist; it makes nothing and keeps its kind.
+                raise RuntimeError("open: no such path")
+        self.apply_fault(steps)
         if self.fault_name == "false":
             return False
         if self.fault_name == "none":
             return None
+        if self.fault_name == "truthy":
+            return 1
         return True
+
+    def apply_fault(self, steps):
+        f = self.fault_name
+        downloaded = downloaded_paths(steps)
+        if f == "missing":
+            # The last downloaded path the config keeps is gone after setup.
+            os.unlink(self.host([p for p in downloaded if os.path.lexists(self.host(p))][-1]))
+        elif f in ("directory", "symlink", "empty"):
+            # The setup left a directory, a symlink or a 0-byte file at its first download.
+            h = self.host(downloaded[0])
+            os.unlink(h)
+            if f == "directory":
+                os.mkdir(h)
+            elif f == "symlink":
+                os.symlink(self.host(downloaded[-1]) if len(downloaded) > 1 else self.root, h)
+            else:
+                open(h, "w").close()
+        elif f == "open missing":
+            # A path the setup only opens (no download writes it) is absent afterwards.
+            os.unlink(self.host(opened_only_paths(steps)[-1]))
+        elif f == "not removed":
+            # A downloaded archive the config removes is still there afterwards.
+            h = self.host(next(p for p in downloaded if not os.path.lexists(self.host(p))))
+            with open(h, "w") as out:
+                out.write("x")
+        elif f == "directory as file":
+            # The directory the config made and opens is a regular file afterwards.
+            h = self.host(opened_only_paths(steps)[-1])
+            shutil.rmtree(h)
+            with open(h, "w") as out:
+                out.write("x" * DOWNLOAD_BYTES)
 
     def close(self):
         self.closed = True
         if self.fault_name == "close raises":
             raise RuntimeError("cleanup")
+
+
+def duplicate_primary_id(draft):
+    primary = [t for t in draft["taskSelection"]["tasks"] if t["inPrimarySet"]]
+    primary[1]["taskId"] = primary[0]["taskId"]
 
 
 class SetupCheckTest(unittest.TestCase):
@@ -260,7 +417,14 @@ class SetupCheckTest(unittest.TestCase):
                 want += [p for p in paths if p not in want]
             self.assertEqual(env.stats, want, task["taskId"])
             self.assertEqual([f["path"] for f in rec["files"]], want)
-            self.assertTrue(all(f["present"] and f["kind"] == "regular file" for f in rec["files"]))
+            # Each path is of the kind the config leaves there (NOT_A_FILE, read by hand).
+            kinds = NOT_A_FILE.get(task["taskId"][:8], {})
+            for f in rec["files"]:
+                exp = kinds.get(f["path"], "regular file")
+                self.assertEqual((f["expected"], f["ok"]), (exp, True), f)
+                self.assertEqual(f["kind"], None if exp == "absent" else exp, f)
+                if exp == "regular file":
+                    self.assertEqual(f["bytes"], DOWNLOAD_BYTES, f)
             self.assertEqual((rec["status"], rec["codes"], rec["setupReturned"]), ("pass", [], True))
             self.assertEqual(rec["taskFileSha256"], task["taskFileSha256"])
             self.assertEqual(rec["runtimeImageDigest"], PROVIDER["imageDigest"])
@@ -271,8 +435,50 @@ class SetupCheckTest(unittest.TestCase):
         # A task with no setup steps passes with nothing to check (none hidden, none invented).
         empty = [t for t in r["tasks"] if t["steps"] == []]
         self.assertTrue(all(t["files"] == [] and t["status"] == "pass" for t in empty))
+        # Every hand-read non-file path was checked, as that kind.
+        seen = {(t["taskId"][:8], f["path"]): f["expected"] for t in r["tasks"] for f in t["files"]}
+        for prefix, kinds in NOT_A_FILE.items():
+            for path, exp in kinds.items():
+                self.assertEqual(seen.get((prefix, path)), exp, (prefix, path))
+        # The report is tied to this draft and this primary set (computed here, not by the script).
+        self.assertEqual(r["draftSha256"], hashlib.sha256(DRAFT.read_bytes()).hexdigest())
+        ids_and_files = [[t["taskId"], t["taskFileSha256"]] for t in PRIMARY]
+        self.assertEqual(r["primarySetSha256"], hashlib.sha256(json.dumps(
+            ids_and_files, sort_keys=True, separators=(",", ":")).encode()).hexdigest())
+        for stamp in ("startedAt", "finishedAt"):
+            self.assertRegex(r[stamp], r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$")
+        self.assertLessEqual(r["startedAt"], r["finishedAt"])
         # The lock file names this driver; the run released it.
         self.assertRegex(self.lock_path.read_text(), r"^\d+ r2-setup-check\n$")
+
+    def test_check_task_passes_every_real_primary_config_on_a_correct_setup(self):
+        # check_task itself, on each of the 35 real configs from the pinned snapshot, through the
+        # filesystem-backed fake: a correct setup passes. 47f7c0ce and 881deb30 pass here only
+        # through ParityShim; with the real HF pin each fails HF_ASSET_REVISION_UNPINNED and
+        # nothing else (parity.plan.setupCheck.knownBlocker).
+        fleet = Fleet()
+        make = fleet.make_env_for(str(OSWORLD), "myco-fleet")
+        with TemporaryDirectory() as cache_root:
+            for task in PRIMARY:
+                rec = check.check_task(task, str(OSWORLD), make, SHIM, fleet.post,
+                                       PROVIDER["imageDigest"], cache_root)
+                self.assertEqual((rec["status"], rec["codes"]), ("pass", []),
+                                 (task["taskId"][:8], rec["files"], rec["error"]))
+                kinds = NOT_A_FILE.get(task["taskId"][:8], {})
+                self.assertEqual({f["path"]: f["expected"] for f in rec["files"]
+                                  if f["expected"] != "regular file"}, kinds)
+                if task["taskId"][:8] in HF_OTHER_REVISION:
+                    real = check.check_task(task, str(OSWORLD), make, parity, fleet.post,
+                                            PROVIDER["imageDigest"], cache_root)
+                    self.assertEqual((real["status"], real["codes"]),
+                                     ("fail", ["HF_ASSET_REVISION_UNPINNED"]))
+        self.assertEqual(len(fleet.envs), 35)
+        self.assertTrue(all(e.closed for e in fleet.envs))
+        # 881deb30's opened directory is a directory on the fake, as it is on the desktop.
+        rec = next(f for e in fleet.envs for f in [e] if e.steps and any(
+            s["type"] == "open" and s["parameters"]["path"].endswith("/Fundings/ecs")
+            for s in e.steps))
+        self.assertTrue(os.path.isdir(rec.host("/home/user/Documents/Fundings/ecs")))
 
     def test_the_real_hf_pin_fails_two_tasks_before_any_desktop(self):
         # With the real load_task, the two tasks whose assets are at another HF revision fail
@@ -296,14 +502,18 @@ class SetupCheckTest(unittest.TestCase):
 
     def test_a_broken_setup_fails_its_task_and_the_run_and_the_rest_still_run(self):
         faults = {"00fa164e": "false", "1f18aa87": "raises", "d9b7c649": "missing",
-                  "eb303e01": "none", "7f35355e": "close raises"}
+                  "eb303e01": "none", "7f35355e": "close raises", "51f5801c": "truthy"}
         fleet = Fleet(faults)
         code, stdout, _ = self.run_check(fleet)
         self.assertEqual(code, 1)
-        self.assertEqual(stdout.split()[:2], ["FAIL", "31/35"])
+        self.assertEqual(stdout.split()[:2], ["FAIL", "30/35"])
         r = self.report()
         self.assertEqual(r["verdict"], "FAIL")
-        self.assertEqual((r["passed"], r["failed"]), (31, 4))
+        self.assertEqual((r["passed"], r["failed"]), (30, 5))
+        # A truthy return that is not True is not a successful setup.
+        self.assertEqual((by_id := {t["taskId"][:8]: t for t in r["tasks"]})["51f5801c"]["codes"],
+                         ["SETUP_RETURNED_FALSE"])
+        self.assertEqual(by_id["51f5801c"]["setupReturned"], "1")
         self.assertEqual(len(fleet.envs), 35)
         self.assertTrue(all(e.closed for e in fleet.envs))
         by = {t["taskId"][:8]: t for t in r["tasks"]}
@@ -317,7 +527,7 @@ class SetupCheckTest(unittest.TestCase):
         self.assertLessEqual(len(by["1f18aa87"]["error"]), 230)
         missing = by["d9b7c649"]
         self.assertEqual((missing["status"], missing["codes"]), ("fail", ["FILE_MISSING"]))
-        self.assertEqual([f["present"] for f in missing["files"]], [False])
+        self.assertEqual([(f["ok"], f["kind"]) for f in missing["files"]], [(False, None)])
         # A desktop that fails to close is reported, but its setup result stands.
         self.assertEqual((by["7f35355e"]["status"], by["7f35355e"]["closeError"]),
                          ("pass", "RuntimeError"))
@@ -337,17 +547,65 @@ class SetupCheckTest(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertEqual(stdout.split()[:2], ["FAIL", "33/35"])
         by = {t["taskId"]: t for t in self.report()["tasks"]}
-        for task_id, path, kind, size in (
-                (dir_task, downloaded_paths(configs[dir_task])[0], "directory", 4096),
-                (open_task, opened_only_paths(configs[open_task])[-1], None, None)):
+        for task_id, path, kind in (
+                (dir_task, downloaded_paths(configs[dir_task])[0], "directory"),
+                (open_task, opened_only_paths(configs[open_task])[-1], None)):
             rec = by[task_id]
             self.assertEqual((rec["status"], rec["codes"], rec["setupReturned"]),
                              ("fail", ["FILE_MISSING"], True), task_id)
-            bad = [f for f in rec["files"] if not f["present"]]
-            self.assertEqual(bad, [{"path": path, "present": False, "kind": kind, "bytes": size}])
+            bad = [f for f in rec["files"] if not f["ok"]]
+            self.assertEqual([(f["path"], f["expected"], f["kind"]) for f in bad],
+                             [(path, "regular file", kind)])
+            self.assertEqual(bad[0]["bytes"] is None, kind is None)
         for t in by.values():
             if t["taskId"] not in (dir_task, open_task):
                 self.assertEqual(t["status"], "pass", t["taskId"])
+
+    def test_each_path_must_be_the_kind_its_config_leaves(self):
+        # A symlink or a 0-byte file where a file is expected; a file where the config's own
+        # mkdir made the directory it opens (881deb30); an archive the config removes, still there.
+        faults = {"02ce9a50": "symlink", "09a37c51": "empty", "881deb30": "directory as file",
+                  "f7dfbef3": "not removed"}
+        fleet = Fleet(faults)
+        code, stdout, _ = self.run_check(fleet)
+        self.assertEqual((code, stdout.split()[:2]), (1, ["FAIL", "31/35"]))
+        by = {t["taskId"][:8]: t for t in self.report()["tasks"]}
+        want = {
+            "02ce9a50": ("FILE_MISSING", "/home/user/Desktop/top-10-linux-commands-for-newbies.docx",
+                         "regular file", "symbolic link"),
+            "09a37c51": ("FILE_MISSING", "/home/user/Desktop/requirment.docx", "regular file",
+                         "regular empty file"),
+            "881deb30": ("FILE_MISSING", "/home/user/Documents/Fundings/ecs", "directory",
+                         "regular file"),
+            "f7dfbef3": ("FILE_NOT_REMOVED", "/home/user/Desktop/doc.tar.gz", "absent",
+                         "regular file"),
+        }
+        for prefix, (code_, path, exp, kind) in want.items():
+            rec = by[prefix]
+            self.assertEqual((rec["status"], rec["codes"], rec["setupReturned"]),
+                             ("fail", [code_], True), prefix)
+            f = next(f for f in rec["files"] if f["path"] == path)
+            self.assertEqual((f["expected"], f["ok"], f["kind"]), (exp, False, kind), prefix)
+        for prefix, t in by.items():
+            if prefix not in faults:
+                self.assertEqual(t["status"], "pass", prefix)
+
+    def test_a_config_the_rule_cannot_read_fails_before_any_desktop(self):
+        task = PRIMARY[0]
+        for command in (["/bin/bash", "-c", "rm -rf build.zip"],  # relative, no cd before it
+                        "rm ~/x.zip", "rm /home/user/*.zip", "rm $HOME/x", "rm '/home/user/x"):
+            class Stub:
+                ParityError = parity.ParityError
+
+                def load_task(self, osworld, t, command=command):
+                    return {"config": [{"type": "execute", "parameters": {"command": command}}]}
+            fleet = Fleet()
+            with TemporaryDirectory() as cache_root:
+                rec = check.check_task(task, str(OSWORLD), fleet.make_env_for("", ""), Stub(),
+                                       fleet.post, PROVIDER["imageDigest"], cache_root)
+            self.assertEqual((rec["status"], rec["codes"]), ("fail", ["CONFIG_UNREADABLE"]), command)
+            self.assertTrue(rec["error"].startswith("ValueError: "), rec["error"])
+            self.assertEqual(fleet.envs, [], command)
 
     def test_a_desktop_on_another_image_fails_without_running_setup(self):
         # Another digest, a None digest, or no image_digest attribute at all (the script reads
@@ -428,6 +686,11 @@ class SetupCheckTest(unittest.TestCase):
             lambda d: d["taskSelection"]["tasks"][0].update(inPrimarySet=not d["taskSelection"]["tasks"][0]["inPrimarySet"]),
             lambda d: d["taskSelection"]["primaryRule"].update(count=34),
             lambda d: next(i for i in d["openItems"] if i["item"] == 3)["ruling"].update(taskSet="fallback"),
+            lambda d: next(i for i in d["openItems"] if i["item"] == 3)["ruling"].update(tasks=34),
+            lambda d: next(t for t in d["taskSelection"]["tasks"] if t["inPrimarySet"]).update(
+                excluded=True),
+            # 35 primary entries, but one id twice (the second primary entry takes the first's id).
+            duplicate_primary_id,
         ):
             d = json.loads(DRAFT.read_text(encoding="utf-8"))
             mutate(d)
@@ -464,17 +727,66 @@ class SetupCheckTest(unittest.TestCase):
             self.assertEqual(fleet.envs, [])
             self.assertFalse(self.out.exists())
 
-    def test_expected_files_reads_download_and_open_paths_only(self):
+    def test_expected_files_derives_each_kind_from_the_config_steps(self):
+        def dl(*paths):
+            return {"type": "download",
+                    "parameters": {"files": [{"url": "u", "path": p} for p in paths]}}
+
+        def op(path):
+            return {"type": "open", "parameters": {"path": path}}
+
+        def sh(command, kind="execute"):
+            return {"type": kind, "parameters": {"command": command}}
+
         steps = [
-            {"type": "command", "parameters": {"command": ["mkdir", "-p", "/home/user/x"]}},
-            {"type": "download", "parameters": {"files": [{"url": "u1", "path": "/a"},
-                                                          {"url": "u2", "path": "/b c"}]}},
-            {"type": "open", "parameters": {"path": "/a"}},
+            sh(["mkdir", "-p", "/home/user/x/"], "command"),
+            dl("/a", "/b c", "/z/k.zip", "/z/t.tgz", "/home/user/tree/f"),
+            op("/a"),
             {"type": "launch", "parameters": {"command": ["vlc", "/d"]}},
-            {"type": "open", "parameters": {"path": "/e"}},
+            op("/e"),
+            op("/home/user/x"),  # made by mkdir: a directory
+            op("/home/user"),  # an ancestor mkdir -p leaves: a directory
+            sh(["/bin/bash", "-c", "cd /z && unzip -q k.zip -d out && rm -rf k.zip"]),
+            op("/z/out"),  # an unzip -d destination: a directory
+            sh(["tar", "-xzvf", "/z/t.tgz", "-C", "/home/user/proj"]),
+            op("/home/user/proj"),  # a tar -C destination: a directory
+            sh("export A='x;y'\nrm -r /home/user/tree; echo done", "command"),
+            op("/home/user/later"),  # nothing made it: a regular file
+            sh(["mkdir", "/home/user/later"]),  # after the open: does not change it
         ]
-        self.assertEqual(check.expected_files(steps), ["/a", "/b c", "/e"])
+        self.assertEqual(check.expected_files(steps), [
+            ("/a", "regular file"), ("/b c", "regular file"), ("/z/k.zip", "absent"),
+            ("/z/t.tgz", "regular file"), ("/home/user/tree/f", "absent"),
+            ("/e", "regular file"), ("/home/user/x", "directory"), ("/home/user", "directory"),
+            ("/z/out", "directory"), ("/home/user/proj", "directory"),
+            ("/home/user/later", "regular file"),
+        ])
         self.assertEqual(check.expected_files([]), [])
+        # An opened, downloaded path stays a file even under a made directory's name.
+        self.assertEqual(check.expected_files([sh(["mkdir", "/q"]), dl("/q/f"), op("/q/f")]),
+                         [("/q/f", "regular file")])
+        # A step the rule cannot read raises, so check_task fails the task (CONFIG_UNREADABLE).
+        for bad in (["rm", "rel"], "rm ~/x", "rm /a/*", "cd $HOME", "rm '/a"):
+            with self.assertRaises(ValueError, msg=bad):
+                check.expected_files([sh(bad)])
+        # A launch, a sleep or a terminal command never makes or removes a checked path.
+        self.assertEqual(check.expected_files([dl("/a"), sh("history -c && echo > ~/.bash_history"),
+                                               {"type": "launch",
+                                                "parameters": {"command": "rm /a", "shell": True}}]),
+                         [("/a", "regular file")])
+
+    def test_kind_ok_holds_kind_and_size(self):
+        F, D, A = check.FILE, check.DIRECTORY, check.ABSENT
+        self.assertTrue(check.kind_ok(F, ("regular file", 1)))
+        for found in (None, ("regular file", 0), ("regular empty file", 0), ("directory", 4096),
+                      ("symbolic link", 9), ("regular file", None), ("fifo", 0)):
+            self.assertFalse(check.kind_ok(F, found), found)
+        self.assertTrue(check.kind_ok(D, ("directory", 4096)))
+        for found in (None, ("regular file", 5), ("symbolic link", 9)):
+            self.assertFalse(check.kind_ok(D, found), found)
+        self.assertTrue(check.kind_ok(A, None))
+        for found in (("regular file", 5), ("directory", 4096), ("regular empty file", 0)):
+            self.assertFalse(check.kind_ok(A, found), found)
 
 
 if __name__ == "__main__":

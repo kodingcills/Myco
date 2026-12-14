@@ -14,11 +14,20 @@ Per task, on a fresh myco-fleet desktop (one container per task, as the provider
   2. OSWorld's own SetupController runs the task's config, as #1316's step-3 probe ran it
      (scripts/fleet-setup-probe.py part B): reset_cache_dir, then setup(config, False);
   3. each guest path the config downloads (download.parameters.files[].path) or opens
-     (open.parameters.path) is stat'ed through the desktop server's /execute; it must be a
-     regular file.
+     (open.parameters.path) is stat'ed through the desktop server's /execute and must be of the
+     kind the config's own steps leave there (expected_files), never a kind read from the run:
+       - a downloaded path: a non-empty regular file (GNU stat %F "regular file"; a 0-byte file
+         is "regular empty file" and fails), unless a later step of the config removes it
+         (rm of the path or of a directory above it), when it must be absent;
+       - an opened path: a directory when an earlier mkdir, or an unzip -d / tar -C destination,
+         of the config made it; otherwise a non-empty regular file.
+     A config command the rule cannot read (a relative path with no cd before it, ~, $, a glob,
+     an unclosed quote) fails the task before any desktop starts: CONFIG_UNREADABLE.
 A task passes only when the runtime image digest is the R2 pin, setup returns True, nothing
-raises and every such file is present. Every other outcome is a fail with its codes. One task's
-failure never stops the rest; the report says which tasks failed and why.
+raises and every such path is of its expected kind. Every other outcome is a fail with its codes:
+FILE_MISSING when an expected file or directory is not there as that kind, FILE_NOT_REMOVED when
+a path the config removes is still there. One task's failure never stops the rest; the report
+says which tasks failed and why.
 
 Refusals, before any desktop starts (exit 2, no report): MYCO_FLEET_IMAGE is not exactly the
 draft's harness.provider.imageRef (IMAGE_NOT_R2_PIN); the OSWorld checkout is not at the pin
@@ -41,6 +50,8 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import posixpath
+import shlex
 import sys
 import tempfile
 import time
@@ -85,21 +96,114 @@ def primary_tasks(draft):
     return tasks
 
 
-def expected_files(steps):
-    """Each guest path the setup downloads or opens, in config order, once each."""
+FILE = "regular file"
+DIRECTORY = "directory"
+ABSENT = "absent"
+SHELLS = ("/bin/bash", "bash", "/bin/sh", "sh")
+TRACKED = ("cd", "mkdir", "rm", "unzip", "tar")
+
+
+def shell_commands(step):
+    """The argv of each simple command a command or execute step runs (split at ; && || |)."""
+    cmd = (step.get("parameters") or {}).get("command")
+    if isinstance(cmd, list) and len(cmd) >= 3 and cmd[0] in SHELLS and cmd[1] == "-c":
+        text = cmd[2]
+    elif isinstance(cmd, list):
+        return [[str(a) for a in cmd]]
+    elif isinstance(cmd, str):
+        text = cmd
+    else:
+        return []
     out = []
-    for step in steps:
-        params = step.get("parameters") or {}
-        if step.get("type") == "download":
-            paths = [f.get("path") for f in params.get("files") or []]
-        elif step.get("type") == "open":
-            paths = [params.get("path")]
-        else:
-            continue
-        for p in paths:
-            if p not in out:
-                out.append(p)
+    for line in text.splitlines():
+        lex = shlex.shlex(line, posix=True, punctuation_chars=";&|")
+        lex.whitespace_split = True
+        current = []
+        for tok in lex:  # an unclosed quote raises ValueError
+            if tok and set(tok) <= set(";&|"):
+                if current:
+                    out.append(current)
+                current = []
+            else:
+                current.append(tok)
+        if current:
+            out.append(current)
     return out
+
+
+def _guest_path(arg, cwd):
+    if any(c in arg for c in "~$*?[") or (not arg.startswith("/") and cwd is None):
+        raise ValueError("unreadable path in a setup command: " + arg[:80])
+    return posixpath.normpath(posixpath.join(cwd or "/", arg))
+
+
+def _ancestors(path):
+    out = []
+    while path not in ("/", ""):
+        out.append(path)
+        path = posixpath.dirname(path)
+    return out
+
+
+def expected_files(steps):
+    """``[(path, expected kind)]`` for each guest path the setup downloads or opens, in config
+    order, once each. The kind is derived from the config's own steps only (module docstring):
+    FILE, DIRECTORY, or ABSENT for a downloaded path a later step removes. ValueError when a
+    command of the config cannot be read."""
+    expected = {}  # path -> kind, in first-seen order
+    made_dirs = set()
+    for step in steps:
+        kind = step.get("type")
+        params = step.get("parameters") or {}
+        if kind == "download":
+            for f in params.get("files") or []:
+                expected[f.get("path")] = FILE
+        elif kind == "open":
+            path = params.get("path")
+            if not isinstance(path, str) or not path.startswith("/"):
+                expected.setdefault(path, FILE)  # guest_stat reports it absent
+                continue
+            norm = posixpath.normpath(path)
+            if expected.get(path) is None:
+                expected[path] = DIRECTORY if norm in made_dirs else FILE
+        elif kind in ("command", "execute"):
+            cwd = None
+            for argv in shell_commands(step):
+                name, args = posixpath.basename(argv[0]), argv[1:]
+                if name not in TRACKED:
+                    continue
+                if name == "cd":
+                    cwd = _guest_path(args[0], cwd) if args else None
+                elif name == "mkdir":
+                    for a in (a for a in args if not a.startswith("-")):
+                        made_dirs.update(_ancestors(_guest_path(a, cwd)))
+                elif name == "rm":
+                    for a in (a for a in args if not a.startswith("-")):
+                        gone = _guest_path(a, cwd)
+                        for p in expected:
+                            if isinstance(p, str) and (posixpath.normpath(p) == gone or
+                                                       p.startswith(gone + "/")):
+                                expected[p] = ABSENT
+                else:  # unzip -d DIR, tar -C DIR / --directory[=]DIR: DIR is a directory after
+                    flag = "-d" if name == "unzip" else "-C"
+                    for i, a in enumerate(args):
+                        dest = None
+                        if a in (flag, "--directory") and i + 1 < len(args):
+                            dest = args[i + 1]
+                        elif name == "tar" and a.startswith("--directory="):
+                            dest = a.partition("=")[2]
+                        if dest is not None:
+                            made_dirs.update(_ancestors(_guest_path(dest, cwd)))
+    return list(expected.items())
+
+
+def kind_ok(expected, found):
+    """Whether ``found`` (guest_stat's result) is the expected kind."""
+    if expected == ABSENT:
+        return found is None
+    if found is None or found[0] != expected:
+        return False
+    return expected != FILE or (isinstance(found[1], int) and found[1] > 0)
 
 
 def guest_stat(http_server, path, post):
@@ -131,6 +235,12 @@ def check_task(task, osworld, make_env, parity, post, pinned_digest, cache_root)
             return entry
         steps = config.get("config") or []
         entry["steps"] = [s.get("type") for s in steps]
+        try:
+            expected = expected_files(steps)
+        except ValueError as exc:  # derived before any desktop starts, never from the run
+            entry["codes"].append("CONFIG_UNREADABLE")
+            entry["error"] = f"{type(exc).__name__}: {str(exc)[:ERROR_TEXT_LIMIT]}"
+            return entry
         env = make_env()
         entry["runtimeImageDigest"] = getattr(env.provider, "image_digest", None)
         if entry["runtimeImageDigest"] != pinned_digest:
@@ -144,14 +254,15 @@ def check_task(task, osworld, make_env, parity, post, pinned_digest, cache_root)
         if returned is not True:
             entry["codes"].append("SETUP_RETURNED_FALSE")
         server = env.controller.http_server
-        for path in expected_files(steps):
+        for path, want in expected:
             found = guest_stat(server, path, post)
-            present = found is not None and found[0] == "regular file"
-            entry["files"].append({"path": path, "present": present,
+            ok = kind_ok(want, found)
+            entry["files"].append({"path": path, "expected": want, "ok": ok,
                                    "kind": found[0] if found else None,
                                    "bytes": found[1] if found else None})
-            if not present and "FILE_MISSING" not in entry["codes"]:
-                entry["codes"].append("FILE_MISSING")
+            code = "FILE_NOT_REMOVED" if want == ABSENT else "FILE_MISSING"
+            if not ok and code not in entry["codes"]:
+                entry["codes"].append(code)
         if not entry["codes"]:
             entry["status"] = "pass"
     except Exception as exc:  # noqa: BLE001 - recorded per task; the check goes on

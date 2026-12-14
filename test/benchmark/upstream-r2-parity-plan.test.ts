@@ -140,6 +140,11 @@ describe("R2 parity plan: the seeded sample re-derives from the seed and the tas
       // CPython's own _randbelow repeats an index for these seeds (verifier round 1, B4).
       { seed: 5, ids: ids200 },
       { seed: 2, ids: ids200.slice(0, 50), k: 5 },
+      // Branch boundaries (verifier round 2, N4): k 10 gives setsize 21 + 4 ** ceil(log4(30))
+      // = 85, so n 60 is the pool branch (floor would give 37: set); k 5 adds nothing, so n 30
+      // is the set branch (k >= 5 would give 37: pool).
+      { seed: 11, ids: ids200.slice(0, 60) },
+      { seed: 11, ids: ids200.slice(0, 30), k: 5 },
     ];
     const py = python(cases);
     cases.forEach((c, i) => {
@@ -226,8 +231,23 @@ describe("R2 parity plan: item 6 is recorded honestly, and stays open", () => {
     expect(setupCheck.commandVariables).toMatchObject({
       OSWORLD: expect.stringContaining(OSWORLD_PIN.commit),
     });
+    // The whole command, pinned (verifier round 2, N1): DOCKER_CONTEXT, the image, the paths.
+    expect(command).toBe(
+      `mkdir -p "$HOME/Projects/myco-runs/r2-setup-check" && cd "$OSWORLD" && DOCKER_CONTEXT=colima MYCO_FLEET_IMAGE=${R2_FLEET_IMAGE_REF} "$OSWORLD_VENV/bin/python" -I -B "$MYCO/scripts/r2-setup-check.py" --osworld . --out "$HOME/Projects/myco-runs/r2-setup-check/r2-setup-check.json"`,
+    );
     // The markdown carries the same command, verbatim.
     expect(read(DRAFT_MD)).toContain(`\n${command}\n`);
+    // The kind rule (round 2 F1, coordinator ruling): derived from the config, stated exactly.
+    for (const part of [
+      "must be of the kind the config's own steps leave there, derived from the config before the desktop starts and never from the run",
+      "a downloaded path must be a non-empty regular file (GNU stat %F 'regular file'; a 0-byte 'regular empty file', a directory or a symbolic link fails), unless a later step of the config removes it (rm of the path or of a directory above it), in which case it must be absent",
+      "an opened path must be a directory when an earlier mkdir of the config, or an unzip -d or tar -C destination, made it, and otherwise a non-empty regular file",
+      "(CONFIG_UNREADABLE)",
+      "every such path is of its expected kind (else FILE_MISSING, or FILE_NOT_REMOVED",
+    ])
+      expect(setupCheck.procedure, part).toContain(part);
+    expect(setupCheck.procedure).not.toContain("must be a regular file.");
+    expect(setupCheck.reportSchema).toContain("files (path, expected, ok, kind, bytes)");
     expect(setupCheck.failureRule).toMatch(/never dropped after it/);
     expect(setupCheck.scope).toMatch(/issue 1330/);
     // The HF-revision blocker the fakes test found is stated, and its tasks are not dropped.
@@ -237,5 +257,25 @@ describe("R2 parity plan: item 6 is recorded honestly, and stays open", () => {
     }
     expect(setupCheck.knownBlocker).toMatch(/they are not dropped/);
     expect(setupCheck.knownBlocker).toMatch(/a prediction from code, not a run/);
+    // The revisions, whole (verifier round 2, N1).
+    for (const rev of [
+      "47f7c0ce-a5fb-4100-a5e6-65cd0e7429e5 fetches its Hugging Face assets at revision 0e9ac70ded1ffb24ffb9c72cb20c16bcdcb6a836",
+      "881deb30-9549-4583-a841-8270c65f2a17 at 249d2aa77e3e3d0c0220405b251236c376044f2f",
+      "not at OSWORLD_HF_ASSETS.revision (e28460ae734cb1b33901d232cef8747c20ccd677)",
+    ])
+      expect(setupCheck.knownBlocker).toContain(rev);
+  });
+
+  it("names the item-6 PR and every tooling file exactly (verifier round 2, N1)", () => {
+    const item6 = (draft.openItems as Obj[]).find((i) => i.item === 6) as Obj;
+    expect(item6.pr).toBe("#1343");
+    expect((plan.toolingAuthor as Obj).files).toEqual([
+      "src/benchmark/upstream/r2-parity-sample.ts",
+      "scripts/r2-setup-check.py",
+      "test/benchmark/upstream-r2-parity-plan.test.ts",
+      "test/benchmark/r2-setup-check.test.ts",
+      "test/benchmark/r2_setup_check_check.py",
+      "test/benchmark/r2_parity_sample_check.py",
+    ]);
   });
 });
