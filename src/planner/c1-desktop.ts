@@ -99,8 +99,9 @@
  * - **The foreground escalation (#1350; run c1-live-001-r8).** In r8 the foreground Ctrl+S went
  *   to myco-agent's console window, which held the foreground over Calc. The guest connection
  *   now raises Calc's window by its handle and verifies the foreground before a foreground key
- *   (`connectC1`'s probe); one it cannot verify is not sent and halts
- *   `guest-foreground-unverified`. The log keeps each escalation's foreground as closed codes.
+ *   (the C1 channel's foreground probe, `src/baseline/c1.ts`); one it cannot verify is not
+ *   sent and halts `guest-foreground-unverified`. The log keeps each escalation's foreground
+ *   as closed codes.
  *
  * Known limits: nothing on the guest reads the control under a point or with focus, so every
  * click is `uncertain` (an `irreversible-action` rule holds it) and every typed text may be a
