@@ -96,6 +96,12 @@
  *   document with a typed edit still in the cell editor is judged the same way, except that only
  *   a changed copy, or the flag going true and then clearing, counts. The log also keeps each
  *   Cua attempt's answer class and the window list around each key, closed codes only, for r8.
+ * - **The foreground escalation (#1350; run c1-live-001-r8).** In r8 the foreground Ctrl+S went
+ *   to myco-agent's console window, which held the foreground over Calc. The guest connection
+ *   now raises Calc's window by its handle and verifies the foreground before a foreground key
+ *   (the C1 channel's foreground probe, `src/baseline/c1.ts`); one it cannot verify is not
+ *   sent and halts `guest-foreground-unverified`. The log keeps each escalation's foreground
+ *   as closed codes.
  *
  * Known limits: nothing on the guest reads the control under a point or with focus, so every
  * click is `uncertain` (an `irreversible-action` rule holds it) and every typed text may be a
@@ -109,6 +115,8 @@
 import { lstatSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type {
+  C1ForegroundRecord,
+  C1ForegroundSnapshot,
   C1WindowSnapshot,
   CuaAttemptClass,
   CuaOutcome,
@@ -242,6 +250,12 @@ export interface C1Channel {
      * the desktop checks it against the closed lists and logs null for anything else.
      */
     readonly attempts?: unknown;
+    /**
+     * A foreground escalation's foreground (`C1ForegroundRecord`, #1350). Raw: the desktop
+     * checks it against the closed lists. Present and not verified (or off the lists): the key
+     * was not sent, and the run halts `guest-foreground-unverified`.
+     */
+    readonly foreground?: unknown;
   }>;
   /** Cua's window list as closed codes (`C1WindowSnapshot`), or null; for the guest log only. */
   windows?(): Promise<unknown>;
@@ -368,6 +382,13 @@ export interface C1GuestActionRecord {
    * false and no edit pending, where Calc rewrites the same bytes and the log cannot tell.
    */
   readonly saveTaken: boolean | null;
+  /**
+   * A foreground escalation only (#1350): whether Calc's window was verified to hold the
+   * foreground before the key, and the foreground window at the key and right after Cua
+   * answered, as closed codes. Null for an action delivered in the background, or over a
+   * channel that does not read the foreground.
+   */
+  readonly foreground: C1ForegroundRecord | null;
 }
 
 /** One step's guest log. */
@@ -461,6 +482,10 @@ export type C1GuestSetupStage = (typeof C1_GUEST_SETUP_STAGES)[number];
  *    a document Calc flagged modified (or with a typed edit still in the cell editor), with no
  *    other Calc window (a dialog) listed before it, that did not save within the settle reads. The
  *    key was reported delivered and the Save did not happen: a delivery fault, not the agent's.
+ *  - `guest-foreground-unverified` (#1350, run c1-live-001-r8): an action the delivery layer
+ *    would only take in the foreground, where Calc's window could not be raised and verified
+ *    to hold the foreground (another window held it, or the foreground could not be read). The
+ *    key was not sent: the harness could not aim it, so it is never the agent's.
  */
 export const C1_HARNESS_FAULT_CODES = [
   "desktop-setup-task",
@@ -475,6 +500,7 @@ export const C1_HARNESS_FAULT_CODES = [
   "guest-routing-refused",
   "guest-readback",
   "guest-save-not-taken",
+  "guest-foreground-unverified",
 ] as const;
 export type C1HarnessFaultCode = (typeof C1_HARNESS_FAULT_CODES)[number];
 
@@ -601,6 +627,46 @@ function checkedWindows(value: unknown): C1WindowSnapshot | null {
   });
 }
 
+const FOREGROUND_KINDS: readonly unknown[] = ["target", "calc", "other", "none"];
+const FOREGROUND_CLASSES: readonly unknown[] = [
+  "calc-frame",
+  "calc-other",
+  "console",
+  "other",
+  "none",
+];
+
+/** One foreground snapshot, rebuilt from the closed lists; null when null or off them. */
+function checkedForegroundSnapshot(value: unknown): C1ForegroundSnapshot | null | undefined {
+  if (value === null) return null;
+  if (typeof value !== "object") return undefined;
+  const s = value as Record<string, unknown>;
+  if (!FOREGROUND_KINDS.includes(s.kind) || !FOREGROUND_CLASSES.includes(s.windowClass))
+    return undefined;
+  return Object.freeze({
+    kind: s.kind as C1ForegroundSnapshot["kind"],
+    windowClass: s.windowClass as C1ForegroundSnapshot["windowClass"],
+  });
+}
+
+/**
+ * A channel-supplied foreground record (#1350), rebuilt from the closed lists. Undefined when
+ * the channel gave none; null when it gave one off the lists (which the desktop treats as a
+ * foreground not verified: fail closed). A record that says verified must name the target or a
+ * Calc window at the key.
+ */
+function checkedForeground(value: unknown): C1ForegroundRecord | null | undefined {
+  if (value === undefined) return undefined;
+  if (value === null || typeof value !== "object") return null;
+  const f = value as Record<string, unknown>;
+  const atChord = checkedForegroundSnapshot(f.atChord);
+  const after = checkedForegroundSnapshot(f.after);
+  if (typeof f.verified !== "boolean" || atChord === undefined || after === undefined) return null;
+  if (f.verified && (atChord === null || (atChord.kind !== "target" && atChord.kind !== "calc")))
+    return null;
+  return Object.freeze({ verified: f.verified, atChord, after });
+}
+
 /** A watched file: its path relative to the run, and the same file on the guest. */
 interface WatchedFile {
   readonly to: string;
@@ -690,10 +756,11 @@ function c1Desktop(
       const outcome: unknown = delivered?.outcome;
       if (typeof outcome !== "string" || !CUA_OUTCOMES.includes(outcome))
         throw c1HarnessFault("guest-execute");
-      // The delivery layer declined a valid action: a harness cause, as both baseline arms
-      // record it (`loopEndCause`, `loop-policy.ts`). Nothing is read back and nothing lands.
-      if (outcome === "routing-refused") throw c1HarnessFault("guest-routing-refused");
-      const windowsAfter = await windows();
+      // #1350: an escalation whose foreground was not verified (or reported off the closed
+      // lists) sent no key. The harness could not aim it at Calc: a harness halt with its own
+      // code, never the agent's. Logged first, with the foreground it found, for the next run.
+      const foreground = checkedForeground(delivered.foreground);
+      let windowsAfter: C1WindowSnapshot | null = null;
       const note = (
         copy: C1GuestActionRecord["copy"],
         documentModified: boolean | null,
@@ -714,9 +781,18 @@ function c1Desktop(
             windowsBefore,
             windowsAfter,
             saveTaken,
+            foreground: foreground ?? null,
           }),
         );
       };
+      if (foreground === null || foreground?.verified === false) {
+        note("unknown", null);
+        throw c1HarnessFault("guest-foreground-unverified");
+      }
+      // The delivery layer declined a valid action: a harness cause, as both baseline arms
+      // record it (`loopEndCause`, `loop-policy.ts`). Nothing is read back and nothing lands.
+      if (outcome === "routing-refused") throw c1HarnessFault("guest-routing-refused");
+      windowsAfter = await windows();
       // The step ends on this outcome before anything lands, so nothing is read back. Kept for
       // a future ending outcome: today only `routing-refused` ends a trial, and it threw above.
       if (outcomeEndsTrial(outcome)) {

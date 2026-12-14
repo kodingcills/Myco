@@ -63,6 +63,21 @@ def kill(backend, params):
     return backend.kill(params.get("pid"), params.get("image_name"))
 
 
+@op("foreground", optional={"hwnd": int, "pid": int})
+def foreground(backend, params):
+    """#1350: the window holding the foreground. Given `hwnd` and `pid` (together), first
+    raise that window by its handle; the backend sends no key to do it."""
+    hwnd = params.get("hwnd")
+    pid = params.get("pid")
+    if (hwnd is None) != (pid is None):
+        raise OpError("BAD_REQUEST", "hwnd and pid go together")
+    if hwnd is not None and (
+        isinstance(hwnd, bool) or isinstance(pid, bool) or hwnd <= 0 or pid <= 0
+    ):
+        raise OpError("BAD_REQUEST", "hwnd and pid must be positive integers")
+    return backend.foreground(hwnd, pid)
+
+
 @op(
     "uno_eval",
     required={"call": str},

@@ -252,6 +252,72 @@ function windowEntries(result: Record<string, unknown>): Record<string, unknown>
   return undefined;
 }
 
+/**
+ * The window holding the guest's foreground, as closed codes (#1350, run c1-live-001-r8): whether
+ * it is the target window (Calc's frame, by handle and pid), another window of Calc's pid (a
+ * dialog), another process's window, or none; and its window class reduced to a closed code.
+ * No handle, pid or title is kept.
+ */
+export interface C1ForegroundSnapshot {
+  readonly kind: "target" | "calc" | "other" | "none";
+  readonly windowClass: "calc-frame" | "calc-other" | "console" | "other" | "none";
+}
+
+/**
+ * What a foreground escalation saw (#1350): whether the target's foreground was verified before
+ * the key, the foreground window when the key was sent (`atChord`, null when it could not be
+ * read), and right after Cua answered (`after`, null when not read or not readable).
+ */
+export interface C1ForegroundRecord {
+  readonly verified: boolean;
+  readonly atChord: C1ForegroundSnapshot | null;
+  readonly after: C1ForegroundSnapshot | null;
+}
+
+/**
+ * The guest's foreground, by myco-agent's `foreground` op (#1350). Given `raise`, the agent
+ * first raises that window by its handle (no key is sent to do it); either way it answers the
+ * window that holds the foreground, as `{ hwnd, pid, class }`. A throw, or any other answer, is
+ * a foreground that cannot be read.
+ */
+export type C1ForegroundProbe = (raise?: { hwnd: number; pid: number }) => Promise<unknown>;
+
+/** The console window classes (conhost, ConPTY, Windows Terminal). */
+const CONSOLE_CLASSES = [
+  "ConsoleWindowClass",
+  "PseudoConsoleWindow",
+  "CASCADIA_HOSTING_WINDOW_CLASS",
+];
+
+/** The agent's `foreground` answer as closed codes, or null when it is off-shape. Never throws. */
+export function foregroundSnapshot(
+  answer: unknown,
+  target: { pid: number; window_id: number },
+): C1ForegroundSnapshot | null {
+  const { hwnd, pid, class: cls } = record(answer);
+  if (!Number.isSafeInteger(hwnd) || (hwnd as number) < 0) return null;
+  if (!Number.isSafeInteger(pid) || (pid as number) < 0) return null;
+  if (typeof cls !== "string") return null;
+  if (hwnd === 0) return { kind: "none", windowClass: "none" };
+  const kind =
+    hwnd === target.window_id && pid === target.pid
+      ? "target"
+      : pid === target.pid
+        ? "calc"
+        : "other";
+  const windowClass =
+    cls === ""
+      ? "none"
+      : cls === "SALFRAME"
+        ? "calc-frame"
+        : cls.startsWith("SAL")
+          ? "calc-other"
+          : CONSOLE_CLASSES.includes(cls)
+            ? "console"
+            : "other";
+  return { kind, windowClass };
+}
+
 function isCalcEntry(w: Record<string, unknown>, pid: number): boolean {
   const app = typeof w.app_name === "string" ? w.app_name.toLowerCase() : "";
   return w.pid === pid || app.includes("soffice") || app.includes("calc");
@@ -282,7 +348,19 @@ export function pixelAction(input: unknown): Action {
   return action;
 }
 
-export async function connectC1(mcp: Mcp, window: { pid: number; window_id: number }) {
+/**
+ * `foreground` (#1350): the guest's foreground probe. With it, every foreground escalation first
+ * raises the target window by its handle and verifies it holds the foreground (the target, or
+ * another window of Calc's pid: a Calc dialog the target owns) before the key is sent; one it
+ * cannot verify is not sent at all, and is answered as the background attempt's
+ * `routing-refused` with `foreground.verified: false`. Without it (the C1 sweep), the escalation
+ * is unchanged and carries no `foreground` record.
+ */
+export async function connectC1(
+  mcp: Mcp,
+  window: { pid: number; window_id: number },
+  options: { readonly foreground?: C1ForegroundProbe } = {},
+) {
   // Copy the operator-supplied target. The planner cannot select or override it.
   const { pid, window_id } = window;
   if (![pid, window_id].every((id) => Number.isSafeInteger(id) && id > 0))
@@ -365,6 +443,8 @@ export async function connectC1(mcp: Mcp, window: { pid: number; window_id: numb
       verified?: boolean;
       /** Each attempt's Cua answer, as closed codes (#1344): background, then any foreground. */
       attempts: readonly CuaAttemptClass[];
+      /** An escalation's foreground, with a probe only (#1350). */
+      foreground?: C1ForegroundRecord;
     }> {
       const action = pixelAction(input);
       // One background attempt. `delivery_mode` is added here rather than in
@@ -396,6 +476,35 @@ export async function connectC1(mcp: Mcp, window: { pid: number; window_id: numb
         };
       }
 
+      // #1350 (run c1-live-001-r8): a foreground key goes to whichever window holds the
+      // foreground when it arrives. In r8 that was a console window over Calc, and Calc never saw
+      // the Save. So, with a probe, Calc's own window is raised by its handle and the foreground
+      // is read back; a key is sent only when the target (or Calc's own dialog in front of it)
+      // holds it. A probe that fails or answers off-shape is a foreground not verified.
+      const probe = options.foreground;
+      const read = async (raise?: { hwnd: number; pid: number }) => {
+        if (probe === undefined) return null;
+        try {
+          return foregroundSnapshot(await probe(raise), { pid, window_id });
+        } catch {
+          return null;
+        }
+      };
+      let atChord: C1ForegroundSnapshot | null = null;
+      if (probe !== undefined) {
+        atChord = await read({ hwnd: window_id, pid });
+        if (atChord === null || (atChord.kind !== "target" && atChord.kind !== "calc")) {
+          const { escalatable: _unsent, ...refused } = first;
+          return {
+            ...refused,
+            deliveryMode: "background",
+            escalated: false,
+            attempts: [firstClass],
+            foreground: { verified: false, atChord, after: null },
+          };
+        }
+      }
+
       // The same arguments, key and target as the background attempt, plus the mode: the
       // escalation changes nothing else (#1344).
       const foreground = await call(action.tool, {
@@ -405,11 +514,18 @@ export async function connectC1(mcp: Mcp, window: { pid: number; window_id: numb
         delivery_mode: "foreground",
       });
       const { escalatable: _alsoDrop, ...observed } = classify(foreground);
+      const attempts = [firstClass, cuaAttemptClass(foreground)];
+      if (probe === undefined)
+        return { ...observed, deliveryMode: "foreground", escalated: true, attempts };
+      // Read only, never raised again: an observation for the guest log (Cua may restore the
+      // foreground it found once it has answered).
+      const after = await read();
       return {
         ...observed,
         deliveryMode: "foreground",
         escalated: true,
-        attempts: [firstClass, cuaAttemptClass(foreground)],
+        attempts,
+        foreground: { verified: true, atChord, after },
       };
     },
   };
