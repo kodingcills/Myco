@@ -50,6 +50,7 @@ import {
   c1GuestSetupFault,
   c1PlanRefusal,
   c1WatchList,
+  commitsEdit,
   planStepScope,
 } from "../../src/planner/c1-desktop.ts";
 import {
@@ -2104,12 +2105,14 @@ describe("#1344: the save check and the Cua observations over the channel seam",
   it.each([
     ["changes nothing", true, "pristine", PLAN_RUN_EXIT.HARNESS_HALT, false],
     ["writes the edit", true, "done", PLAN_RUN_EXIT.ALL_VERIFIED, true],
+    // Was (before #1345 round 3): STEP_REFUTED, not judged. The typed edit is still pending (no
+    // Enter since), so the Save is judged, and a flag that never set is no proof it took.
     [
-      "changes nothing on an unflagged document",
+      "changes nothing on an unflagged document with the typed edit pending",
       false,
       "pristine",
-      PLAN_RUN_EXIT.STEP_REFUTED,
-      null,
+      PLAN_RUN_EXIT.HARNESS_HALT,
+      false,
     ],
   ] as const)(
     "a Save that %s (no window list, flag before %s)",
@@ -2169,6 +2172,18 @@ describe("#1344: the save check and the Cua observations over the channel seam",
     readonly flagFailsFrom?: number;
     /** A Save that does not write at once writes on this settle read (Calc acting late). */
     readonly writesOnSettle?: number;
+    /**
+     * #1345 round 3: Calc's cell editor, as `fake-c1-calc.ts` models it. Typing leaves the flag
+     * false; Enter, Tab (Shift allowed) commit a pending edit (flag set); Escape drops it; a Save
+     * that reaches Calc commits it first. Without it, typing sets the flag at once.
+     */
+    readonly cellEditor?: boolean;
+    /** Whether the n-th Save reaches Calc (commits a pending edit). Default: as it writes. */
+    readonly reaches?: (n: number) => boolean;
+    /** After a Save, the k-th settle read sets Calc's flag to `settleFlags[k - 1]` (no write). */
+    readonly settleFlags?: readonly boolean[];
+    /** Typing never reaches Calc (#1339 hypothesis 2): nothing is pending, the flag unmoved. */
+    readonly typingLost?: boolean;
   }
 
   /** Calc over the unit fake: typing sets the flag; a Save that writes or clears acts on it. */
@@ -2190,6 +2205,10 @@ describe("#1344: the save check and the Cua observations over the channel seam",
         let modified = false;
         // The settle read a Save that has not written yet started from, or null.
         let pending: number | null = null;
+        // The cell editor's uncommitted text (`cellEditor` only).
+        let editing = false;
+        // The settle read the last Save started from (`settleFlags` only).
+        let flagsFrom: number | null = null;
         return {
           ...conn,
           channel: {
@@ -2197,10 +2216,26 @@ describe("#1344: the save check and the Cua observations over the channel seam",
             async execute(action) {
               if (isSave(action)) saves += 1;
               const answer = await conn.channel.execute(action);
-              if (isType(action)) modified = true;
+              const key = (action.arguments as { key?: unknown }).key;
+              if (isType(action)) {
+                if (o.typingLost === true) {
+                  // Nothing of the text reached Calc.
+                } else if (o.cellEditor === true) editing = true;
+                else modified = true;
+              } else if (o.cellEditor === true && !isSave(action) && typeof key === "string") {
+                if (["enter", "tab", "shift+enter", "shift+tab"].includes(key) && editing)
+                  modified = true;
+                if (["enter", "tab", "shift+enter", "shift+tab", "escape"].includes(key))
+                  editing = false;
+              }
               if (isSave(action)) {
+                if ((o.reaches ?? o.writes)(saves) && editing) {
+                  editing = false;
+                  modified = true;
+                }
                 if ((o.clears ?? o.writes)(saves)) modified = false;
                 pending = o.writes(saves) ? null : settles.length;
+                flagsFrom = o.settleFlags === undefined ? null : settles.length;
               }
               return answer;
             },
@@ -2218,6 +2253,9 @@ describe("#1344: the save check and the Cua observations over the channel seam",
               modified = false;
               pending = null;
             }
+            const set =
+              flagsFrom === null ? undefined : o.settleFlags?.[settles.length - flagsFrom - 1];
+            if (set !== undefined) modified = set;
           },
         };
       },
@@ -2370,6 +2408,263 @@ describe("#1344: the save check and the Cua observations over the channel seam",
       expect(firstStep(r.trace).at(2)).toMatchObject({ windowsBefore: null, windowsAfter: null });
     },
   );
+
+  it("N2 (V04): a Save with Calc's document window not listed before it is not exempt: it halts", async () => {
+    const ws = workspace();
+    const { guest } = calcGuest({
+      writes: () => false,
+      windows: () => ({ ...WINDOWS, targetListed: false, firstListed: "other" }),
+    });
+    const r = await live(ws, canned(ONE_SAVE("ctrl+s")), guest);
+    halted(r);
+    expect(firstStep(r.trace).at(2)?.windowsBefore).toMatchObject({ targetListed: false });
+  });
+
+  it("N4 (V07): a flagged Save that clears the flag only on a later settle read, with the bytes unchanged, is taken", async () => {
+    const ws = workspace();
+    const { guest, settles } = calcGuest({
+      writes: () => false,
+      clears: () => false,
+      settleFlags: [true, false],
+    });
+    const r = await live(ws, canned(ONE_SAVE("ctrl+s")), guest);
+    expect(r.code).toBe(PLAN_RUN_EXIT.STEP_REFUTED);
+    expect(firstStep(r.trace).at(2)).toMatchObject({ saveTaken: true, documentModified: false });
+    expect(settles).toEqual([C1_SAVE_SETTLE_MS, C1_SAVE_SETTLE_MS]);
+  });
+
+  // -------------------------------------------------------------------------
+  // #1345 round 3 (C1): a Save straight from the cell editor. Calc keeps typed text in the cell
+  // editor with the flag false until a commit, and a Save that reaches Calc commits it first.
+  // -------------------------------------------------------------------------
+
+  const EDITOR = { cellEditor: true } as const;
+  const TYPED_SAVE = (...between: string[]) => [
+    reply.click(),
+    reply.type("4242"),
+    ...between.map((k) => reply.key(k)),
+    reply.key("ctrl+s"),
+    reply.done,
+  ];
+
+  it("C1: a Save from the cell editor that never reaches Calc halts (flag false before and after, copy the seed)", async () => {
+    const ws = workspace();
+    const { guest, settles } = calcGuest({ ...EDITOR, writes: () => false });
+    const r = await live(ws, canned(TYPED_SAVE()), guest);
+    halted(r);
+    const log = firstStep(r.trace);
+    expect(log.map((a) => a.saveTaken)).toEqual([null, null, false]);
+    expect(log.map((a) => a.documentModified)).toEqual([false, false, false]);
+    expect(log.at(2)?.copy).toBe("seed");
+    expect(settles).toEqual(Array(C1_SAVE_SETTLE_POLLS).fill(C1_SAVE_SETTLE_MS));
+  });
+
+  it("C1: a Save from the cell editor that Cua answered delivered-stalled and Calc never got halts", async () => {
+    const ws = workspace();
+    const { guest } = calcGuest({
+      ...EDITOR,
+      writes: () => false,
+      outcome: (a) => (isSave(a) ? "delivered-stalled" : "delivered"),
+    });
+    const r = await live(ws, canned(TYPED_SAVE()), guest);
+    halted(r);
+    expect(firstStep(r.trace).at(2)).toMatchObject({
+      outcome: "delivered-stalled",
+      saveTaken: false,
+    });
+  });
+
+  it("C1: a Meta+S (sent as Ctrl+S) from the cell editor that Calc never got halts", async () => {
+    const ws = workspace();
+    const { guest } = calcGuest({ ...EDITOR, writes: () => false });
+    const replies = [reply.click(), reply.type("4242"), reply.key("meta+s"), reply.done];
+    const r = await live(ws, canned(replies), guest);
+    halted(r);
+    expect(firstStep(r.trace).at(2)).toMatchObject({ metaSentAsCtrl: true, saveTaken: false });
+  });
+
+  it("C1 control: a Save from the cell editor that commits and writes is taken (the copy changed), with no settle wait", async () => {
+    const ws = workspace();
+    const { guest, settles } = calcGuest({ ...EDITOR, writes: () => true });
+    const r = await live(ws, canned([...TYPED_SAVE(), ...TYPED_SAVE()]), guest);
+    expect(r.code).toBe(PLAN_RUN_EXIT.ALL_VERIFIED);
+    expect(firstStep(r.trace).map((a) => a.saveTaken)).toEqual([null, null, true]);
+    expect(settles).toEqual([]);
+  });
+
+  it("C1: a Save from the cell editor that commits but writes nothing (the flag stays set) halts", async () => {
+    const ws = workspace();
+    const { guest } = calcGuest({ ...EDITOR, writes: () => false, reaches: () => true });
+    const r = await live(ws, canned(TYPED_SAVE()), guest);
+    halted(r);
+    expect(firstStep(r.trace).at(2)).toMatchObject({ saveTaken: false, documentModified: true });
+  });
+
+  it("C1: the flag set by the Save and cleared on a later settle read, the bytes unchanged, is taken", async () => {
+    const ws = workspace();
+    const { guest, settles } = calcGuest({
+      ...EDITOR,
+      writes: () => false,
+      reaches: () => true,
+      settleFlags: [true, true, false],
+    });
+    const r = await live(ws, canned(TYPED_SAVE()), guest);
+    expect(r.code).toBe(PLAN_RUN_EXIT.STEP_REFUTED);
+    expect(firstStep(r.trace).at(2)).toMatchObject({ saveTaken: true, documentModified: false });
+    expect(settles).toEqual(Array(3).fill(C1_SAVE_SETTLE_MS));
+  });
+
+  it("C1: a flag that reads true only on a settle read, then clears, is taken (true seen on any read counts)", async () => {
+    const ws = workspace();
+    const { guest, settles } = calcGuest({
+      ...EDITOR,
+      writes: () => false,
+      reaches: () => false,
+      settleFlags: [true, false],
+    });
+    const r = await live(ws, canned(TYPED_SAVE()), guest);
+    expect(r.code).toBe(PLAN_RUN_EXIT.STEP_REFUTED);
+    expect(firstStep(r.trace).at(2)).toMatchObject({ saveTaken: true });
+    expect(settles).toEqual([C1_SAVE_SETTLE_MS, C1_SAVE_SETTLE_MS]);
+  });
+
+  it("C1: a Save from the cell editor that writes late (on a settle read) is taken", async () => {
+    const ws = workspace();
+    const { guest } = calcGuest({
+      ...EDITOR,
+      writes: () => false,
+      reaches: () => true,
+      writesOnSettle: 2,
+    });
+    const r = await live(ws, canned([...TYPED_SAVE(), ...TYPED_SAVE()]), guest);
+    expect(r.code).toBe(PLAN_RUN_EXIT.ALL_VERIFIED);
+    expect(firstStep(r.trace).at(2)).toMatchObject({ saveTaken: true, copy: "changed" });
+  });
+
+  it("C1: a Save from the cell editor with a Calc dialog listed before it is logged not taken and the step goes on", async () => {
+    const ws = workspace();
+    const { guest } = calcGuest({
+      ...EDITOR,
+      writes: () => false,
+      windows: () => ({ ...WINDOWS, otherCalcWindows: 1 }),
+    });
+    const r = await live(ws, canned(TYPED_SAVE()), guest);
+    expect(r.code).toBe(PLAN_RUN_EXIT.STEP_REFUTED);
+    expect(firstStep(r.trace).at(2)?.saveTaken).toBe(false);
+  });
+
+  it("C1: a Save from the cell editor with no flag reading before it is not judged (fails open, as N1 states)", async () => {
+    const ws = workspace();
+    const { guest } = calcGuest({ ...EDITOR, writes: () => false, flagFailsFrom: 0 });
+    const r = await live(ws, canned(TYPED_SAVE()), guest);
+    expect(r.code).toBe(PLAN_RUN_EXIT.STEP_REFUTED);
+    expect(firstStep(r.trace).at(2)?.saveTaken).toBeNull();
+  });
+
+  it("C1: a Save with no edit typed in the step stays unjudged (Calc rewrites the seed's own bytes)", async () => {
+    const ws = workspace();
+    const { guest, settles } = calcGuest({ ...EDITOR, writes: () => false });
+    const r = await live(ws, canned([reply.click(), reply.key("ctrl+s"), reply.done]), guest);
+    expect(r.code).toBe(PLAN_RUN_EXIT.STEP_REFUTED);
+    expect(firstStep(r.trace).map((a) => a.saveTaken)).toEqual([null, null]);
+    expect(settles).toEqual([]);
+  });
+
+  // The typing never reached Calc, so the flag stays false whatever the keys do: whether the
+  // host still counts the edit pending decides alone whether the Save is judged.
+  it.each(["enter", "tab", "shift+enter", "shift+tab", "escape", "Return", "ESC"])(
+    "C1: %s after the typing ends the pending edit: the Save after it is not judged",
+    async (key) => {
+      const ws = workspace();
+      const { guest } = calcGuest({ ...EDITOR, typingLost: true, writes: () => false });
+      const r = await live(ws, canned(TYPED_SAVE(key)), guest);
+      expect(r.code).toBe(PLAN_RUN_EXIT.STEP_REFUTED);
+      expect(firstStep(r.trace).map((a) => a.saveTaken)).toEqual([null, null, null, null]);
+    },
+  );
+
+  it.each(["backspace", "left", "ctrl+a", "a", "f2"])(
+    "C1: %s after the typing leaves the edit pending: the Save after it is judged, and halts",
+    async (key) => {
+      const ws = workspace();
+      const { guest } = calcGuest({ ...EDITOR, typingLost: true, writes: () => false });
+      const r = await live(ws, canned(TYPED_SAVE(key)), guest);
+      halted(r);
+      expect(firstStep(r.trace).at(3)?.saveTaken).toBe(false);
+    },
+  );
+
+  it("C1: typing after a commit makes a new pending edit, judged at the Save", async () => {
+    const ws = workspace();
+    const { guest } = calcGuest({ ...EDITOR, typingLost: true, writes: () => false });
+    const replies = [
+      reply.click(),
+      reply.type("1"),
+      reply.key("enter"),
+      reply.type("4242"),
+      reply.key("ctrl+s"),
+      reply.done,
+    ];
+    const r = await live(ws, canned(replies), guest);
+    halted(r);
+    expect(firstStep(r.trace).map((a) => a.saveTaken)).toEqual([null, null, null, null, false]);
+  });
+
+  it("C1: a Save that took ends the pending edit: a second Save with nothing typed since is not judged", async () => {
+    const ws = workspace();
+    const { guest } = calcGuest({ ...EDITOR, writes: (n) => n === 1 });
+    const replies = [
+      reply.click(),
+      reply.type("4242"),
+      reply.key("ctrl+s"),
+      reply.key("ctrl+s"),
+      reply.done,
+    ];
+    const r = await live(ws, canned([...replies, ...TYPED_SAVE()]), guest);
+    expect(firstStep(r.trace).map((a) => a.saveTaken)).toEqual([null, null, true, null]);
+  });
+
+  it("C1: a Save not taken under a dialog leaves the edit pending: the next Save is judged too", async () => {
+    const ws = workspace();
+    const { guest } = calcGuest({
+      ...EDITOR,
+      writes: (n) => n === 2,
+      windows: () => ({ ...WINDOWS, otherCalcWindows: 1 }),
+    });
+    const replies = [
+      reply.click(),
+      reply.type("4242"),
+      reply.key("ctrl+s"),
+      reply.key("ctrl+s"),
+      reply.done,
+    ];
+    const r = await live(ws, canned([...replies, ...TYPED_SAVE()]), guest);
+    expect(firstStep(r.trace).map((a) => a.saveTaken)).toEqual([null, null, false, true]);
+  });
+
+  it.each([
+    ["enter", true],
+    ["return", true],
+    ["tab", true],
+    ["escape", true],
+    ["esc", true],
+    ["shift+enter", true],
+    ["Shift+Tab", true],
+    ["shift+escape", true],
+    ["ctrl+enter", false],
+    ["control+enter", false],
+    ["alt+enter", false],
+    ["meta+enter", false],
+    ["ctrl+shift+enter", false],
+    ["s", false],
+    ["backspace", false],
+    ["ctrl+s", false],
+    ["", false],
+    ["enter+", true],
+    ["notakey+enter", false],
+  ] as const)("commitsEdit(%j) is %s", (key, commits) => {
+    expect(commitsEdit(key)).toBe(commits);
+  });
 });
 
 // ---------------------------------------------------------------------------

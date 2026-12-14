@@ -718,8 +718,18 @@ the copy changes or the flag clears (`saveTaken: true`). If neither happens (`sa
 - with another Calc window listed before it (a dialog the agent or Calc opened, which takes the
   key), the Save is logged not taken and the step goes on.
 
-A Save on a document not flagged modified (an edit still in the cell editor, or no edit) is not
-judged (`saveTaken: null`): Calc may rightly write nothing new, and the log cannot tell. The
+A Save straight from the cell editor is judged too. Calc keeps typed text in the cell editor
+with the flag `false` until a commit, and a Save that reaches Calc commits the edit and writes
+it, so it has something new to write. So a Save whose flag read `false` is judged the same way
+while the step has a delivered `type_text` with no committing key since (Enter, Tab or Escape,
+with Shift at most; a Save that took also clears it). There a `false` flag proves nothing, so
+the Save takes only when the copy changes from the last read-back, or the flag reads `true` and
+then clears. Clicking another cell commits the edit and sets the flag, so the first rule covers
+that Save.
+
+A Save with no edit pending and the flag `false` is not judged (`saveTaken: null`): Calc
+rewrites the same bytes, and the log cannot tell. Nor is a Save with no flag reading before it
+(N1): it fails open, as before this check, while a missing window list fails closed. The
 policy's destructive count is unchanged: the Save chord was sent, and it is counted once.
 
 The replay and

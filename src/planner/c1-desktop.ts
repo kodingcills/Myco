@@ -92,7 +92,9 @@
  *   pid and window with only the mode added); what Cua's Windows driver then does with it is not
  *   in this repo. So a Save chord on a flagged document must change the copy or clear the flag
  *   within the settle reads, or the run halts `guest-save-not-taken` (a delivery fault, never the
- *   agent's), unless another Calc window, a dialog, was listed before it. The log also keeps each
+ *   agent's), unless another Calc window, a dialog, was listed before it. A Save on an unflagged
+ *   document with a typed edit still in the cell editor is judged the same way, except that only
+ *   a changed copy, or the flag going true and then clearing, counts. The log also keeps each
  *   Cua attempt's answer class and the window list around each key, closed codes only, for r8.
  *
  * Known limits: nothing on the guest reads the control under a point or with focus, so every
@@ -294,6 +296,19 @@ export function c1GuestKey(key: string): { readonly key: string; readonly metaAs
   return { key: [...mods, chordKeyName(chord)].join("+"), metaAsCtrl: true };
 }
 
+/**
+ * Whether a key commits or cancels the cell editor's edit in Calc: Enter, Tab or Escape, with
+ * Shift at most. Ctrl+Enter breaks the line inside the cell, so it does not.
+ */
+export function commitsEdit(key: string): boolean {
+  const chord = parseGuestChord(key);
+  return (
+    chord !== null &&
+    (chord.key === "enter" || chord.key === "tab" || chord.key === "escape") &&
+    [...chord.mods].every((m) => m === "shift")
+  );
+}
+
 /** The guest log's schema (`guestRecords()`). */
 export const C1_GUEST_LOG_SCHEMA = "myco.planner.c1-guest-log/1";
 
@@ -331,10 +346,11 @@ export interface C1GuestActionRecord {
   /** `press_key` only: the same, right after Cua answered (before any save-check wait). */
   readonly windowsAfter: C1WindowSnapshot | null;
   /**
-   * A Save chord only (#1344): whether it took. `true`: the copy changed or Calc's flag cleared
-   * within the settle reads. `false`: neither, on a document Calc had flagged modified before it.
-   * Null for every other action, and for a Save on a document not flagged modified (or with no
-   * flag reading), where Calc may rightly write nothing new and the log cannot tell.
+   * A Save chord only (#1344): whether it took. Judged when Calc's flag read true before it
+   * (taken: the copy changed or the flag cleared within the settle reads), or read false with
+   * an edit pending in the cell editor (taken: the copy changed, or the flag read true and then
+   * cleared). Null for every other action, and for a Save with no flag reading, or with the flag
+   * false and no edit pending, where Calc rewrites the same bytes and the log cannot tell.
    */
   readonly saveTaken: boolean | null;
 }
@@ -427,8 +443,8 @@ export type C1GuestSetupStage = (typeof C1_GUEST_SETUP_STAGES)[number];
  *    to route (`routing-refused`, a harness cause in both baseline arms: `loopEndCause`), and
  *    a watched file the guest failed to read back or answered with no bytes;
  *  - `guest-save-not-taken` (#1344, run c1-live-001-r7): a Save chord the channel delivered, on
- *    a document Calc flagged modified, with no other Calc window (a dialog) listed before it,
- *    that neither changed the working copy nor cleared Calc's flag within the settle reads. The
+ *    a document Calc flagged modified (or with a typed edit still in the cell editor), with no
+ *    other Calc window (a dialog) listed before it, that did not save within the settle reads. The
  *    key was reported delivered and the Save did not happen: a delivery fault, not the agent's.
  */
 export const C1_HARNESS_FAULT_CODES = [
@@ -592,6 +608,8 @@ function c1Desktop(
   },
 ): PlanDesktop {
   let screenshots = 0;
+  /** A delivered `type_text` in this step with no committing key since (the save check). */
+  let pendingEdit = false;
   /** Calc's modified flag, or null: any failure or non-boolean answer is no reading. */
   const modifiedFlag = async (conn: C1GuestConnection): Promise<boolean | null> => {
     if (conn.documentModified === undefined) return null;
@@ -707,11 +725,19 @@ function c1Desktop(
       // The save check (#1344, run c1-live-001-r7). A Save chord on a document Calc had flagged
       // modified takes when the copy changes or the flag clears. Calc acts on the key after Cua
       // has answered, so the copy and the flag are read again, a settle apart, before judging.
+      // A Save straight from the cell editor (round 3): Calc keeps typed text in the editor with
+      // the flag false until a commit, and a Save that reaches Calc commits the edit and writes
+      // it. So a Save whose flag read false is judged too while a delivered `type_text` in this
+      // step has had no committing key since. It takes only when the copy changes, or the flag
+      // reads true and then clears: a false flag alone is what it read before the Save. A Save
+      // with no pending edit stays unjudged, since Calc then rewrites the seed's own bytes.
       let saveTaken: boolean | null = null;
-      if (isSave && modifiedBefore === true) {
+      const flagged = modifiedBefore === true;
+      if (isSave && (flagged || (modifiedBefore === false && pendingEdit))) {
         const previous = log.last;
+        let flagSet = modifiedAfter === true;
         const took = () =>
-          modifiedAfter === false ||
+          ((flagged || flagSet) && modifiedAfter === false) ||
           (copy !== undefined && previous !== undefined && !Buffer.from(copy).equals(previous));
         const settle =
           conn.settle ?? ((ms: number) => new Promise<void>((done) => setTimeout(done, ms)));
@@ -720,9 +746,15 @@ function c1Desktop(
           writes = await readBack();
           copy = writes[0]?.bytes;
           modifiedAfter = await modifiedFlag(conn);
+          if (modifiedAfter === true) flagSet = true;
         }
         saveTaken = took();
       }
+      // The pending edit: set by a delivered `type_text`, cleared by a committing key (Enter, Tab
+      // or Escape, with Shift at most) or a Save that took.
+      if (action.tool === "type_text") pendingEdit = true;
+      else if (saveTaken === true || (sent !== undefined && commitsEdit(sent.key)))
+        pendingEdit = false;
       note(
         log.seed === undefined || copy === undefined
           ? "unknown"
