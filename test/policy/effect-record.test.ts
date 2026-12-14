@@ -15,6 +15,9 @@
  *   keep their own class and count; holds in flight together are each credited with their own
  *   charge, whatever order they settle in; an engine error is `unknown` even when the reducer
  *   had already named a class.
+ * - #1340 (verifier round 3 on #1336, N27, N03-N05, N07, N01, N02, N21): a decision logged in
+ *   another order than it was asked for keeps its own class and count; a deny by each remaining
+ *   rule kind keeps its class; an allowed chord with a modifier, or a character key, is `key`.
  */
 import { mkdirSync, realpathSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -43,7 +46,7 @@ import {
   UnrecognisedAction,
 } from "../../src/policy/guard.ts";
 import { allStrings, flush } from "../handoff/helpers.ts";
-import { brokerSetup, type Fixture, fixture, guardFor, MARKER, TRIAL } from "./helpers.ts";
+import { brokerSetup, type Fixture, fixture, guardFor, MARKER, oneRule, TRIAL } from "./helpers.ts";
 
 /** Only a Save budget: every action is judged, and only the limit can deny. */
 const BUDGET = (max: number) => ({
@@ -890,5 +893,126 @@ describe("#1334 round 3: the verdict's non-blocking survivors", () => {
     writeFileSync(doc, "x");
     (p.act as (d: string, c: string, v: string) => unknown)(doc, "A1", "1");
     expect(rows(g)).toEqual([["linux-actuator.act", "save", 1, "allow", "POLICY_ALLOWED"]]);
+  });
+});
+
+describe("#1340: a decision logged in another order than it was asked for (N27)", () => {
+  it("a slow-sensor Save asked first, a refusal asked second: each entry keeps its own class and count", async () => {
+    const f = fixture();
+    let reads = 0;
+    // The first reading (the Save's) resolves after 40 ms; every later one at once.
+    const g = guardFor(f, BUDGET(5), {
+      screen: () => {
+        reads += 1;
+        return reads === 1
+          ? new Promise<boolean>((resolve) => setTimeout(() => resolve(false), 40))
+          : false;
+      },
+    });
+    const p = policedAppAdapter(adapter(), g, {
+      trigger: NO_APPROVALS,
+      isCredentialTarget: () => false,
+    });
+    await Promise.all([
+      p.act({ kind: "keyPress", keys: "ctrl+s" }),
+      p.act({ kind: "keyPress", keys: "ctrl+shift+s" }),
+    ]);
+    // Logged in the order decided: the refusal first, then the Save its sensor held back.
+    const A = "app-adapter.act";
+    expect(rows(g)).toEqual([
+      [A, "unknown", 0, "deny", "POLICY_ACTION_UNRECOGNISED"],
+      [A, "save", 1, "allow", "POLICY_ALLOWED"],
+    ]);
+    expect(g.effectRecord().entries.map((e) => e.actionSeq)).toEqual([1, 2]);
+  });
+});
+
+describe("#1340: a deny by each remaining rule kind keeps the action's class (N03, N04, N05, N07)", () => {
+  it("no-overwrite-original: a Save onto the sealed original is `save 0 deny POLICY_OVERWRITE_ORIGINAL` (N03)", async () => {
+    const f = fixture();
+    const g = guardFor(f, oneRule({ kind: "no-overwrite-original", effect: "deny" }));
+    // The real path, as a plan run passes it (joined under the run directory's real path): the
+    // scope holds the original's real path, and on macOS the test temp dir is the `/var` alias
+    // of `/private/var`, so the unresolved `f.original` would name a different working copy.
+    const workingCopy = realpathSync(f.original);
+    const p = policedPlanDesktop(planDesktop(), g, { ...planOpts(f), workingCopy });
+    await swallow(p.execute({ tool: "press_key", arguments: { x: 1, y: 1, key: "ctrl+s" } }));
+    expect(rows(g)).toEqual([
+      ["plan-desktop.execute", "save", 0, "deny", "POLICY_OVERWRITE_ORIGINAL"],
+    ]);
+  });
+
+  it("write-scope: a routed write outside the document directory is `write 0 deny POLICY_WRITE_OUTSIDE_SCOPE` (N04)", () => {
+    const f = fixture();
+    const g = guardFor(f, oneRule({ kind: "write-scope", effect: "deny" }));
+    const inner: ActionPolicy = {
+      id: "pass",
+      check: () => ({ allow: true, code: "ALLOWED", reads: [], writes: [f.outside] }) as never,
+    };
+    guardedActionPolicy(inner, g).check({
+      route: "api",
+      kind: "x",
+      reads: [],
+      writes: [],
+    } as never);
+    expect(rows(g)).toEqual([
+      ["action-router.policy", "write", 0, "deny", "POLICY_WRITE_OUTSIDE_SCOPE"],
+    ]);
+  });
+
+  it("no-credential-input: type_text into a credential field is `type 0 deny POLICY_CREDENTIAL_INPUT` (N05)", async () => {
+    const f = fixture();
+    const g = guardFor(f, oneRule({ kind: "no-credential-input", effect: "deny" }));
+    const p = policedPlanDesktop(planDesktop(), g, {
+      ...planOpts(f),
+      focusIsCredential: () => true,
+    });
+    await swallow(p.execute({ tool: "type_text", arguments: { x: 1, y: 1, text: MARKER } }));
+    expect(rows(g)).toEqual([
+      ["plan-desktop.execute", "type", 0, "deny", "POLICY_CREDENTIAL_INPUT"],
+    ]);
+  });
+
+  it("app-allowlist: a listed launch of an app the policy does not allow is `launch 0 deny POLICY_APP_NOT_ALLOWED` (N07)", async () => {
+    const f = fixture();
+    const g = guardFor(f, oneRule({ kind: "app-allowlist", effect: "deny", apps: ["localc"] }));
+    const soffice = program(f);
+    const p = policedDesktopTransport(desktop(), g, {
+      trigger: NO_APPROVALS,
+      focusIsCredential: () => false,
+      launches: { [soffice]: { app: "soffice" } },
+    });
+    await swallow(p.act("s1", { kind: "launch", command: soffice, args: [] }));
+    expect(rows(g)).toEqual([
+      ["desktop-transport.act", "launch", 0, "deny", "POLICY_APP_NOT_ALLOWED"],
+    ]);
+  });
+});
+
+describe("#1340: an allowed chord with a modifier, or a character key, is `key` (N01, N02, N21)", () => {
+  const CHORDS = ["ctrl+a", "ctrl+z", "shift+tab", "a", "meta+c"];
+
+  it("plan-desktop.execute: each reads `key 0 allow`", async () => {
+    const f = fixture();
+    const g = guardFor(f, BUDGET(5));
+    const p = policedPlanDesktop(planDesktop(), g, planOpts(f));
+    for (const key of CHORDS)
+      await swallow(p.execute({ tool: "press_key", arguments: { x: 1, y: 1, key } }));
+    expect(rows(g)).toEqual(
+      CHORDS.map(() => ["plan-desktop.execute", "key", 0, "allow", "POLICY_ALLOWED"]),
+    );
+  });
+
+  it("app-adapter.act: each reads `key 0 allow`", async () => {
+    const f = fixture();
+    const g = guardFor(f, BUDGET(5));
+    const p = policedAppAdapter(adapter(), g, {
+      trigger: NO_APPROVALS,
+      isCredentialTarget: () => false,
+    });
+    for (const keys of CHORDS) await p.act({ kind: "keyPress", keys });
+    expect(rows(g)).toEqual(
+      CHORDS.map(() => ["app-adapter.act", "key", 0, "allow", "POLICY_ALLOWED"]),
+    );
   });
 });
