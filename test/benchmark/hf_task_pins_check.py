@@ -9,6 +9,8 @@ connect and name lookup, and the fetch guard is installed on fake ``requests`` m
 """
 
 import hashlib
+import importlib.abc
+import importlib.machinery
 import json
 import os
 import sys
@@ -422,7 +424,7 @@ class VerifyAndGuardTest(unittest.TestCase):
         # #1356 round 1, N6: pinned A redirecting to pinned B would be judged against B's pin.
         a = BASE + OWN88 + "/multi_apps/" + T88 + "/ecs15.pdf"
         b = BASE + OWN88 + "/multi_apps/" + T88 + "/supported_rate_gt.xlsx"
-        size, sha = tp.TASK_PINS[T88]["files"]["supported_rate_gt.xlsx"]
+        size = tp.TASK_PINS[T88]["files"]["supported_rate_gt.xlsx"][0]
         s, cls = self.guard(routes={a: b}, bodies={b: b"\0" * size})
         self.assertEqual(self.outcome(s.request, "GET", a), "refused:" + hf.FETCH_UNPINNED)
         self.assertEqual(cls.calls, [a])
@@ -495,9 +497,6 @@ class RealEnvFactoryTest(unittest.TestCase):
     )
 
     def run_factory(self, routes, bodies):
-        import importlib.abc  # noqa: PLC0415
-        import importlib.machinery  # noqa: PLC0415
-
         module, session = fake_requests(routes, bodies)
         made = {}
 
@@ -552,7 +551,7 @@ class RealEnvFactoryTest(unittest.TestCase):
         for task_id, rev, name in self.EVALUATOR_ONLY:
             url = BASE + rev + "/multi_apps/" + task_id + "/" + name
             self.assertIn(url, tp.PINNED_URLS, name)
-            size, sha = tp.TASK_PINS[task_id]["files"][name]
+            size = tp.TASK_PINS[task_id]["files"][name][0]
             for body, code in ((b"\0" * size, tp.SHA256_MISMATCH),
                                (b"\0" * (size + 1), tp.SIZE_MISMATCH),
                                (b"\0" * (size - 1), tp.SIZE_MISMATCH),
