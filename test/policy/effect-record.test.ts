@@ -931,7 +931,11 @@ describe("#1340: a deny by each remaining rule kind keeps the action's class (N0
   it("no-overwrite-original: a Save onto the sealed original is `save 0 deny POLICY_OVERWRITE_ORIGINAL` (N03)", async () => {
     const f = fixture();
     const g = guardFor(f, oneRule({ kind: "no-overwrite-original", effect: "deny" }));
-    const p = policedPlanDesktop(planDesktop(), g, { ...planOpts(f), workingCopy: f.original });
+    // The real path, as a plan run passes it (joined under the run directory's real path): the
+    // scope holds the original's real path, and on macOS the test temp dir is the `/var` alias
+    // of `/private/var`, so the unresolved `f.original` would name a different working copy.
+    const workingCopy = realpathSync(f.original);
+    const p = policedPlanDesktop(planDesktop(), g, { ...planOpts(f), workingCopy });
     await swallow(p.execute({ tool: "press_key", arguments: { x: 1, y: 1, key: "ctrl+s" } }));
     expect(rows(g)).toEqual([
       ["plan-desktop.execute", "save", 0, "deny", "POLICY_OVERWRITE_ORIGINAL"],
