@@ -61,6 +61,7 @@ import { PLAN_SCHEMA } from "../../src/planner/plan.ts";
 import { type ComputerUseModel, RealAgentRefused } from "../../src/planner/real-agent.ts";
 import { PlanHarnessFault } from "../../src/planner/run.ts";
 import { fakeClaude, okReply } from "../baseline/hcu-shell-live/helpers.ts";
+import { STALE_AGENT_MANIFEST, testManifestHash } from "../helpers/agent-manifest.ts";
 import { tempDir } from "../helpers/tmp.ts";
 import { CALC_UI, fakeCalc } from "./fake-c1-calc.ts";
 import { expectRunEndedEqualsTrace, readEventLines } from "./run-ended.ts";
@@ -89,6 +90,9 @@ const RUN_ID = "c1-run";
 /** The guest's agent token, as the fake `vssh Get-Content` returns it. Never real. */
 const TOKEN = "guest-agent-token-not-real-0123456789abcdef";
 const REPO = join(import.meta.dirname, "..", "..");
+/** #1354: the agent tree at this checkout (the run's commit) and the script that deploys it. */
+const AGENT_DIR = join(REPO, "agent");
+const DEPLOY_SCRIPT = join(AGENT_DIR, "bootstrap", "deploy-to-vm.sh");
 
 const sha256 = (bytes: string | Uint8Array) => createHash("sha256").update(bytes).digest("hex");
 const utf8 = (text: string) => Buffer.from(text, "utf8");
@@ -252,6 +256,17 @@ interface FakeOptions {
     readonly mode: "throws" | "errors" | "partial";
     readonly fromCall: number;
   };
+  /**
+   * #1354 (run c1-live-001-r9): the myco-agent that answers the ping. `deployed` (the default):
+   * the run's per-run deploy replaced the snapshot's agent, so it answers with the manifest
+   * hash of the tree the deploy copied (and, with no deploy, the snapshot's stale hash, as
+   * main's runs met it). `stale`: an agent whose code differs from the run's commit answers
+   * whatever the deploy did (it survived the deploy). `no-hash`: an agent that predates the
+   * hash answers no `agent_manifest`. `garbled`: it answers a value that is not a hash.
+   */
+  readonly guestAgent?: "deployed" | "stale" | "no-hash" | "garbled";
+  /** #1354: the per-run deploy of the agent at the run's commit fails. */
+  readonly deployFails?: boolean;
   /** The one guest set-up stage that fails (each with an error text that names a path). */
   readonly failAt?:
     | "agent-start"
@@ -278,6 +293,8 @@ function fakeGuestHost(vmDir: string, options: FakeOptions = {}) {
   let textImportDialog = false;
   let kills = 0;
   const tokens: string[] = [];
+  /** #1354: the manifest hash of the agent tree the per-run deploy copied, once it has. */
+  let deployed: string | undefined;
   /** #1350: the windows on the guest's desktop, by handle, and which holds the foreground. */
   const COVERS = {
     console: { app_name: "python.exe", title: "python.exe", pid: 5616, window_id: 90 },
@@ -407,6 +424,12 @@ function fakeGuestHost(vmDir: string, options: FakeOptions = {}) {
     execFileSync(...args: unknown[]) {
       log.push(["execFileSync", ...args]);
       const [file, argv] = args as [string, string[]];
+      // #1354: the per-run deploy (`deploy-to-vm.sh --agent-only <agent dir>`).
+      if (file === "bash" && argv[0] === DEPLOY_SCRIPT) {
+        if (options.deployFails === true) throw new Error(LEAKY);
+        deployed = testManifestHash(join(argv[2] ?? "", "myco_agent"));
+        return "DEPLOY OK (agent only)\n";
+      }
       if (file !== vssh) throw new Error("only vssh is answered");
       const command = argv[0] ?? "";
       if (command === "C:\\myco\\bin\\cua-driver.exe status")
@@ -439,7 +462,11 @@ function fakeGuestHost(vmDir: string, options: FakeOptions = {}) {
     async ping() {
       log.push(["ping"]);
       if (options.failAt === "ping") throw new Error(LEAKY);
-      return { backend: "windows" };
+      const agent = options.guestAgent ?? "deployed";
+      if (agent === "no-hash") return { agent_version: "0.1.0", backend: "windows" };
+      if (agent === "garbled") return { backend: "windows", agent_manifest: LEAKY };
+      const reported = agent === "stale" ? STALE_AGENT_MANIFEST : (deployed ?? STALE_AGENT_MANIFEST);
+      return { agent_version: "0.1.0", backend: "windows", agent_manifest: reported };
     },
     async launch(argv: string[]) {
       log.push(["launch", argv]);
@@ -677,6 +704,8 @@ async function liveShell(
   const model = canned(replies);
   const r = await shellRun(ws, liveArgs(ws, extra), {
     guest: host.guest.connect,
+    // #1354: the run's agent identity, for the trace (as scripts/myco-plan.ts passes it).
+    agentIdentity: host.guest.agentIdentity,
     client: model.client,
   });
   await host.guest.close();
@@ -2627,5 +2656,114 @@ describe("c1GuestKey: what a policy-allowed key is sent to the Windows guest as"
     "",
   ])("%j is sent exactly as given", (key) => {
     expect(c1GuestKey(key)).toEqual({ key, metaAsCtrl: false });
+  });
+});
+
+// ---------------------------------------------------------------------------
+// #1354 (run c1-live-001-r9): the run uses the myco-agent at its own commit
+// ---------------------------------------------------------------------------
+
+describe("#1354 (c1-live-001-r9): a C1 run uses the myco-agent at its own commit, or halts", () => {
+  /** The manifest hash of `agent/myco_agent/**` at this checkout: the run's commit. */
+  const AT_COMMIT = testManifestHash(join(AGENT_DIR, "myco_agent"));
+  const liveWith = async (options: FakeOptions) => {
+    const ws = workspace();
+    return { ...(await liveShell(ws, [...EDIT, ...EDIT], options)), ws };
+  };
+
+  it("REPRO: an agent whose code differs from the run's commit is refused: HARNESS_HALT (guest-setup-agent-identity), 0 model calls, both hashes in the trace (main: it runs, ALL_VERIFIED)", async () => {
+    const r = await liveWith({ guestAgent: "stale" });
+    expectSetupHalt(r, "guest-setup-agent-identity");
+    expect(r.trace.rounds).toEqual([]);
+    expect(r.trace.agent.guestAgent).toEqual({
+      expected: AT_COMMIT,
+      reported: STALE_AGENT_MANIFEST,
+      match: false,
+    });
+    // Refused before any step: no Calc, no working copy, no Cua channel.
+    expect(r.host.log.filter((e) => e[0] === "launch" || e[0] === "writeFile")).toEqual([]);
+    expect(r.host.mcpActions).toEqual([]);
+    expect(onDisk(r.ws, QTY_FILE)).toEqual(QTY_PRISTINE);
+  });
+
+  it("r9 fixed: the snapshot's stale agent is replaced by the per-run deploy at the run's commit, after the driver check and before the agent start: ALL_VERIFIED, the hashes match in the trace", async () => {
+    const r = await liveWith({});
+    expect(r.code).toBe(PLAN_RUN_EXIT.ALL_VERIFIED);
+    expect(r.trace.agent.guestAgent).toEqual({
+      expected: AT_COMMIT,
+      reported: AT_COMMIT,
+      match: true,
+    });
+    const deploy = [
+      "execFileSync",
+      "bash",
+      [DEPLOY_SCRIPT, "--agent-only", AGENT_DIR, join(r.ws.vmDir, "ssh_config")],
+      { stdio: ["ignore", "ignore", "inherit"], timeout: 300_000 },
+    ];
+    // Once per run (two steps, one deploy), between the driver check and the agent start.
+    const deploys = r.host.log.filter((e) => e[1] === "bash");
+    expect(deploys).toEqual([deploy]);
+    const at = r.host.log.findIndex((e) => e[1] === "bash");
+    const driver = r.host.log.findIndex(
+      (e) => Array.isArray(e[2]) && e[2][0] === "C:\\myco\\bin\\cua-driver.exe status",
+    );
+    const start = r.host.log.findIndex(
+      (e) => Array.isArray(e[2]) && String(e[2][0]).startsWith("& powershell"),
+    );
+    expect(driver).toBeGreaterThanOrEqual(0);
+    expect(driver).toBeLessThan(at);
+    expect(at).toBeLessThan(start);
+    // The deploy is handed no token: not in its argv, and no environment of its own.
+    expect(JSON.stringify(deploys)).not.toContain(TOKEN);
+    expect(JSON.stringify(deploys)).not.toContain("env");
+    // The identity is logged as hashes only.
+    expect(r.host.logLines).toContain(
+      `${C1_PLAN_LOG_LABEL} myco-agent at the run's commit ${AT_COMMIT}; the guest's agent reports ${AT_COMMIT}`,
+    );
+  });
+
+  it.each([
+    ["no-hash", "an agent that predates the hash (no agent_manifest)"],
+    ["garbled", "an agent that answers a value that is not a hash"],
+  ] as const)(
+    "%s: %s is refused (guest-setup-agent-identity); its answer never reaches the trace or a stream",
+    async (guestAgent) => {
+      const r = await liveWith({ guestAgent });
+      expectSetupHalt(r, "guest-setup-agent-identity");
+      expect(r.trace.agent.guestAgent).toEqual({ expected: AT_COMMIT, reported: null, match: false });
+      for (const text of [JSON.stringify(r.trace), r.stdout, r.stderr, r.host.logLines.join("\n")])
+        expect(text).not.toContain("secret-path");
+    },
+  );
+
+  it("a deploy that fails: HARNESS_HALT (guest-setup-agent-deploy), no agent started, no token read, its error text kept out", async () => {
+    const r = await liveWith({ deployFails: true });
+    expectSetupHalt(r, "guest-setup-agent-deploy");
+    expect(r.trace.agent.guestAgent).toEqual({ expected: AT_COMMIT, reported: null, match: false });
+    const commands = r.host.log.map((e) => (Array.isArray(e[2]) ? String(e[2][0]) : ""));
+    expect(commands.some((c) => c.startsWith("& powershell"))).toBe(false);
+    expect(commands).not.toContain("Get-Content C:\\ProgramData\\Myco\\agent.token");
+    expect(r.host.tokens).toEqual([]);
+    for (const text of [JSON.stringify(r.trace), r.stdout, r.stderr])
+      expect(text).not.toContain("secret-path");
+  });
+
+  it("an agent that never answers the ping: HARNESS_HALT (guest-setup-ping), the run's hash recorded, none reported", async () => {
+    const r = await liveWith({ failAt: "ping" });
+    expectSetupHalt(r, "guest-setup-ping");
+    expect(r.trace.agent.guestAgent).toEqual({ expected: AT_COMMIT, reported: null, match: false });
+  });
+
+  it("each refusal is a harness halt, never an agent outcome (CLAUDE.md section 6)", async () => {
+    for (const options of [
+      { guestAgent: "stale" },
+      { guestAgent: "no-hash" },
+      { deployFails: true },
+    ] as const) {
+      const r = await liveWith(options);
+      expect(r.code).toBe(PLAN_RUN_EXIT.HARNESS_HALT);
+      expect(r.code).not.toBe(PLAN_RUN_EXIT.AGENT_FAILED);
+      expect(r.trace.outcome).toBeNull();
+    }
   });
 });

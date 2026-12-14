@@ -30,6 +30,7 @@ import {
   planRunMain,
   planRunProcess,
 } from "../../src/planner/cli.ts";
+import { STALE_AGENT_MANIFEST, testManifestHash } from "../helpers/agent-manifest.ts";
 import { tempDir } from "../helpers/tmp.ts";
 
 const network = vi.fn(() => {
@@ -45,6 +46,10 @@ afterAll(() => {
 });
 
 const REPO = join(import.meta.dirname, "..", "..");
+/** #1354: the agent tree at this checkout (the run's commit), its hash, and its deploy script. */
+const AGENT_DIR = join(REPO, "agent");
+const AT_COMMIT = testManifestHash(join(AGENT_DIR, "myco_agent"));
+const DEPLOY_SCRIPT = join(AGENT_DIR, "bootstrap", "deploy-to-vm.sh");
 /** The guest's agent token, as the fake `vssh Get-Content` returns it. Never real. */
 const TOKEN = "guest-agent-token-not-real-preflight-0123456789";
 
@@ -71,18 +76,39 @@ function workspace() {
 }
 type Workspace = ReturnType<typeof workspace>;
 
-type FailAt = "driver" | "agent-start" | "token" | "tunnel" | "ping";
+type FailAt =
+  | "driver"
+  | "agent-deploy"
+  | "agent-start"
+  | "token"
+  | "tunnel"
+  | "ping"
+  | "agent-identity";
+
+/**
+ * #1354: the myco-agent that answers the ping. `deployed` (the default): the per-run deploy
+ * replaced the snapshot's agent, so it reports the hash of the tree the deploy copied (with no
+ * deploy, the snapshot's stale hash). `stale`: an agent at other code answers whatever the
+ * deploy did. `no-hash`: an agent that predates the hash.
+ */
+type GuestAgent = "deployed" | "stale" | "no-hash";
 
 /** A fake guest. `failAt` makes that stage fail the way a real guest would. */
-function fakeGuest(vmDir: string, failAt?: FailAt) {
+function fakeGuest(vmDir: string, failAt?: FailAt, guestAgent: GuestAgent = "deployed") {
   const vssh = join(vmDir, "scripts", "vssh");
   const log: unknown[][] = [];
   const logLines: string[] = [];
   const tokens: string[] = [];
+  let deployed: string | undefined;
   const shell = {
     execFileSync(...args: unknown[]) {
       log.push(["execFileSync", ...args]);
       const [file, argv] = args as [string, string[]];
+      if (file === "bash" && argv[0] === DEPLOY_SCRIPT) {
+        if (failAt === "agent-deploy") throw new Error(`deploy failed ${TOKEN}`);
+        deployed = testManifestHash(join(argv[2] ?? "", "myco_agent"));
+        return "";
+      }
       if (file !== vssh) throw new Error("only vssh is answered");
       const command = argv[0] ?? "";
       if (command === DRIVER)
@@ -111,7 +137,12 @@ function fakeGuest(vmDir: string, failAt?: FailAt) {
     async ping() {
       log.push(["ping"]);
       if (failAt === "ping") throw new Error(`no pong ${TOKEN}`);
-      return { backend: "windows" };
+      if (guestAgent === "no-hash") return { backend: "windows" };
+      const stale = guestAgent === "stale" || failAt === "agent-identity";
+      return {
+        backend: "windows",
+        agent_manifest: stale ? STALE_AGENT_MANIFEST : (deployed ?? STALE_AGENT_MANIFEST),
+      };
     },
     launch: refuse("launch"),
     unoEval: refuse("unoEval"),
@@ -265,6 +296,56 @@ describe("myco plan preflight: the guest end of plan run --live, with no plan, k
     for (const never of ["spawn", "launch", "unoEval", "kill", "writeFile", "readFile"])
       expect(calls).not.toContain(never);
     expect(readdirSync(ws.evidenceRoot, { recursive: true }).sort()).toEqual(before);
+  });
+});
+
+describe("#1354 (c1-live-001-r9): the preflight checks the guest runs the myco-agent at the run's commit", () => {
+  it("REPRO: an agent whose code differs from the run's commit fails the preflight at agent-identity, exit 11, both hashes printed (main: READY)", async () => {
+    const ws = workspace();
+    const host = fakeGuest(ws.vmDir, undefined, "stale");
+    const r = await preflight(ws, okArgs(ws), { preflight: host.guest.preflight });
+    expect(r.code).toBe(PLAN_PREFLIGHT_EXIT.GUEST_NOT_READY);
+    expect(r.doc.failed).toBe("agent-identity");
+    expect(r.doc.passed).toContain("ping");
+    expect(r.doc.agent).toEqual({ expected: AT_COMMIT, reported: STALE_AGENT_MANIFEST, match: false });
+    expect(r.err).toBe("myco plan preflight: GUEST_NOT_READY at agent-identity (exit 11)\n");
+    expect(host.log.at(-1)).toEqual(["tunnel.stop"]);
+  });
+
+  it("the snapshot's stale agent, replaced by the deploy at the run's commit: READY, the hashes match", async () => {
+    const ws = workspace();
+    const host = fakeGuest(ws.vmDir);
+    const r = await preflight(ws, okArgs(ws), { preflight: host.guest.preflight });
+    expect(r.code).toBe(PLAN_PREFLIGHT_EXIT.READY);
+    expect(r.doc.agent).toEqual({ expected: AT_COMMIT, reported: AT_COMMIT, match: true });
+  });
+
+  it("an agent that reports no hash: agent-identity, none reported", async () => {
+    const ws = workspace();
+    const host = fakeGuest(ws.vmDir, undefined, "no-hash");
+    const r = await preflight(ws, okArgs(ws), { preflight: host.guest.preflight });
+    expect(r.code).toBe(PLAN_PREFLIGHT_EXIT.GUEST_NOT_READY);
+    expect(r.doc.failed).toBe("agent-identity");
+    expect(r.doc.agent).toEqual({ expected: AT_COMMIT, reported: null, match: false });
+  });
+
+  it("a deploy that fails: agent-deploy, the agent never started, nothing reported", async () => {
+    const ws = workspace();
+    const host = fakeGuest(ws.vmDir, "agent-deploy");
+    const r = await preflight(ws, okArgs(ws), { preflight: host.guest.preflight });
+    expect(r.code).toBe(PLAN_PREFLIGHT_EXIT.GUEST_NOT_READY);
+    expect(r.doc.failed).toBe("agent-deploy");
+    expect(r.doc.agent).toEqual({ expected: AT_COMMIT, reported: null, match: false });
+    expect(host.log.some((c) => String(c[2]).includes("& powershell"))).toBe(false);
+    expect(r.out + r.err).not.toContain(TOKEN);
+  });
+
+  it("an agent that never answers: ping, none reported", async () => {
+    const ws = workspace();
+    const host = fakeGuest(ws.vmDir, "ping");
+    const r = await preflight(ws, okArgs(ws), { preflight: host.guest.preflight });
+    expect(r.doc.failed).toBe("ping");
+    expect(r.doc.agent).toEqual({ expected: AT_COMMIT, reported: null, match: false });
   });
 });
 
