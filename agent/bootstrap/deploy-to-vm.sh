@@ -27,8 +27,28 @@
 #        MYCO_EGRESS_SCRIPT the egress check (default: the repo's
 #                        scripts/guest-egress.sh); the deploy refuses unless it
 #                        verifies the guest's egress is closed (TIF-275).
+#
+# Agent only (#1354): agent/bootstrap/deploy-to-vm.sh --agent-only <agent-source-dir> [ssh-config]
+#   What a C1 run does at its start (src/baseline/c1-guest.ts deployMycoAgent),
+#   so the guest runs the myco-agent at the run's commit, not the snapshot's.
+#   The same egress check, copy and manifest verification as a full deploy, for
+#   the myco_agent package only. First it stops any running myco-agent and
+#   removes the guest's old package, so no file the source lacks survives.
+#   No token (the guest keeps its own), no wheels or pip, no scheduled task, no
+#   agent start and no ping: the run starts the agent and checks its manifest
+#   hash itself. ssh-config, when given, replaces VM_SSH_CONFIG.
 
 set -euo pipefail
+
+die() { echo "deploy-to-vm: $*" >&2; exit 1; }
+
+AGENT_ONLY=""
+if [ "${1:-}" = "--agent-only" ]; then
+  AGENT_ONLY=1
+  shift
+  [ -n "${1:-}" ] || die "--agent-only needs the agent source directory"
+  [ -z "${2:-}" ] || VM_SSH_CONFIG="$2"
+fi
 
 AGENT_SRC="${1:-$(cd "$(dirname "$0")/.." && pwd)}"
 VM_SSH_CONFIG="${VM_SSH_CONFIG:-$HOME/VMs/myco-win11/ssh_config}"
@@ -39,12 +59,13 @@ GUEST_TOKEN_POSIX='C:/ProgramData/Myco/agent.token'
 PORT="${MYCO_AGENT_PORT:-8765}"
 PYEXE='C:\\Program Files\\Python312-arm64\\python.exe'
 
-die() { echo "deploy-to-vm: $*" >&2; exit 1; }
-
 [ -d "$AGENT_SRC/myco_agent" ] || die "$AGENT_SRC does not look like the agent tree"
 [ -f "$AGENT_SRC/bootstrap/MycoAgent.xml" ] || die "missing $AGENT_SRC/bootstrap/MycoAgent.xml"
 [ -f "$VM_SSH_CONFIG" ] || die "missing ssh config $VM_SSH_CONFIG (VM provisioned?)"
 
+# The host-side checks below (nc, the wheels, openssl, the host token file) are
+# the full deploy's own; an agent-only deploy needs none of them (#1354).
+full_deploy_host_checks() {
 command -v nc >/dev/null || die "nc not found on PATH"
 GUEST_REQS="$AGENT_SRC/bootstrap/guest-requirements.txt"
 [ -f "$GUEST_REQS" ] || die "missing $GUEST_REQS"
@@ -78,6 +99,9 @@ if [ -e "$TOKEN_OUT" ] || [ -L "$TOKEN_OUT" ]; then
   fi
 fi
 HOST_TOKEN_TMP=""
+}  # full_deploy_host_checks
+HOST_TOKEN_TMP=""
+[ -n "$AGENT_ONLY" ] || full_deploy_host_checks
 
 # The agent and its token go into the guest only if the guest's egress is
 # proven closed (TIF-275): a reset does check it, but a deploy can follow a
@@ -90,6 +114,9 @@ EGRESS_CHECK="${MYCO_EGRESS_SCRIPT:-$(cd "$(dirname "$0")/../.." && pwd)/scripts
 [ -x "$EGRESS_CHECK" ] || die "egress check not found: '$EGRESS_CHECK'; refusing to deploy without proving the guest's egress is closed (TIF-275)"
 "$EGRESS_CHECK" verify >/dev/null || die "guest egress is not verified closed; refusing to deploy the agent and its token. Run scripts/guest-egress.sh verify for the reason (TIF-275, docs/eval-runbook.md §3.4)"
 
+# The token and the wheels are the full deploy's own (#1354): an agent-only
+# deploy leaves the guest's token as it is and installs nothing.
+full_deploy_stage_token_and_wheels() {
 # Fresh token per deploy. It never reaches argv, env, logs or stdout: it goes to
 # the guest through a mode-600 temp file, and to the host token file (TOKEN_OUT)
 # only after the deploy is verified.
@@ -131,6 +158,8 @@ stage_wheels() {
 }
 stage_wheels
 echo "==> staged $(find "$WHEELS_STAGE/wheels" -name '*.whl' | wc -l | tr -d ' ') wheels for the guest (installed offline, hash-pinned)"
+}  # full_deploy_stage_token_and_wheels
+[ -n "$AGENT_ONLY" ] || full_deploy_stage_token_and_wheels
 
 # ConnectTimeout bounds each connection attempt, so a dead sshd fails one copy
 # attempt in seconds rather than hanging until the sweep's 400s alarm.
@@ -164,6 +193,8 @@ case "$COPY_ATTEMPTS" in ''|*[!0-9]*) die "MYCO_DEPLOY_COPY_ATTEMPTS must be a p
 [ "$COPY_ATTEMPTS" -ge 1 ] || die "MYCO_DEPLOY_COPY_ATTEMPTS must be at least 1"
 case "$COPY_BACKOFF" in ''|*[!0-9]*) die "MYCO_DEPLOY_COPY_BACKOFF must be a non-negative integer, got '$COPY_BACKOFF'" ;; esac
 COPY_ROOTS=(myco_agent bootstrap pyproject.toml)
+# #1354: an agent-only deploy copies, and verifies, the package alone.
+[ -z "$AGENT_ONLY" ] || COPY_ROOTS=(myco_agent)
 
 # "<sha256>  <relative/path>" per source file, byte-sorted.
 local_manifest() {
@@ -191,6 +222,13 @@ verify_tree() {
 
 copy_once() {
   SCP "$AGENT_SRC/bootstrap/guest-deploy.ps1" "$VM_SSH_HOST:C:/Users/myco/guest-deploy.ps1" || return 1
+  if [ -n "$AGENT_ONLY" ]; then
+    # #1354: stop the running agent and remove its package, then copy the run's.
+    SSH "$VM_SSH_HOST" 'powershell -ExecutionPolicy Bypass -File C:\Users\myco\guest-deploy.ps1 -Stage prepare-agent' || return 1
+    SCP -r "$AGENT_SRC/myco_agent" "$VM_SSH_HOST:$GUEST_AGENT_DIR/" || return 1
+    verify_tree || return 1
+    return 0
+  fi
   SSH "$VM_SSH_HOST" 'powershell -ExecutionPolicy Bypass -File C:\Users\myco\guest-deploy.ps1 -Stage prepare' || return 1
   SCP -r "$AGENT_SRC/myco_agent" "$AGENT_SRC/bootstrap" "$AGENT_SRC/pyproject.toml" \
       "$WHEELS_STAGE/wheels" "$VM_SSH_HOST:$GUEST_AGENT_DIR/" || return 1
@@ -212,6 +250,12 @@ until copy_once; do
 done
 if [ "$attempt" -gt 1 ]; then
   echo "deploy-to-vm: copy succeeded on attempt $attempt/$COPY_ATTEMPTS, verified against the source (TIF-220)" >&2
+fi
+
+if [ -n "$AGENT_ONLY" ]; then
+  # #1354: the caller starts the agent and checks the manifest hash it reports.
+  echo "DEPLOY OK (agent only): the myco_agent package on the guest matches the source; no token, wheels, task or start"
+  exit 0
 fi
 
 echo "==> registering MycoAgent task and starting it in the interactive session"

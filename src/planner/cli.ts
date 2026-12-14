@@ -95,7 +95,7 @@ import {
   c1PlanRefusal,
   isC1DoneCheckKind,
 } from "./c1-desktop.ts";
-import { type C1GuestPreflight, guestVmProblem } from "./c1-guest.ts";
+import { type C1AgentIdentity, type C1GuestPreflight, guestVmProblem } from "./c1-guest.ts";
 import { type RunEventsIo, type RunEventsWriter, runEventsWriter } from "./events.ts";
 import {
   LIVE_MODEL,
@@ -277,6 +277,11 @@ export interface PlanRunLive {
    * the run needs `--guest-vm`.
    */
   readonly guest?: C1GuestConnector;
+  /**
+   * #1354: which myco-agent the guest connection met (`c1ShellGuest(...).agentIdentity`), for
+   * the trace's `agent.guestAgent`. Read only with `guest`, when the run ends.
+   */
+  readonly agentIdentity?: () => C1AgentIdentity | null;
   /** Builds the model client from the key read from `--secrets-file`. Default: `liveModelClient`. */
   readonly client?: LiveClientFactory;
   /**
@@ -934,6 +939,12 @@ interface TraceDocument {
          * working copy against its seed and Calc's modified flag.
          */
         readonly guest?: readonly C1GuestLog[];
+        /**
+         * On the C1 guest only (#1354): which myco-agent the run met, as hashes (`expected` at
+         * the run's commit, `reported` by the guest's agent, `match`); null when the run never
+         * reached the guest's set-up.
+         */
+        readonly guestAgent?: C1AgentIdentity | null;
       }
     | {
         /**
@@ -950,6 +961,7 @@ interface TraceDocument {
         readonly subscription: SubscriptionRouteRecord | null;
         readonly policy?: readonly PolicyEffectRecord[];
         readonly guest?: readonly C1GuestLog[];
+        readonly guestAgent?: C1AgentIdentity | null;
       };
   readonly exit: { readonly code: number; readonly name: PlanRunExitName };
   readonly outcome: RunOutcome | null;
@@ -1092,6 +1104,11 @@ async function runInvocation(
   let policyRecords: (() => readonly PolicyEffectRecord[]) | undefined;
   /** The C1 desktop's per-step guest logs, once it is built (#1339). */
   let guestRecords: (() => readonly C1GuestLog[]) | undefined;
+  /** #1354: which myco-agent the guest connection met, as `{ guestAgent }` for the trace. */
+  const guestAgent = (): { guestAgent?: C1AgentIdentity | null } =>
+    guestRecords === undefined || live?.agentIdentity === undefined
+      ? {}
+      : { guestAgent: live.agentIdentity() };
 
   const finish = (
     name: PlanRunExitName,
@@ -1125,6 +1142,7 @@ async function runInvocation(
               },
               ...(policyRecords === undefined ? {} : { policy: policyRecords() }),
               ...(guestRecords === undefined ? {} : { guest: guestRecords() }),
+              ...guestAgent(),
             },
           }
         : {}),
@@ -1140,6 +1158,7 @@ async function runInvocation(
               subscription: subBackend?.record() ?? null,
               ...(policyRecords === undefined ? {} : { policy: policyRecords() }),
               ...(guestRecords === undefined ? {} : { guest: guestRecords() }),
+              ...guestAgent(),
             },
           }
         : {}),
@@ -1595,10 +1614,12 @@ export const PLAN_PREFLIGHT_USAGE = `usage:
   myco plan preflight --guest-vm <dir> --evidence-root <dir>
 
 Checks the C1 guest for myco plan run --live without running anything: --guest-vm as run
-checks it, then run's own guest set-up (the Cua driver, myco-agent started in Session 1, the
-agent token read and kept in memory, the ssh tunnel, the agent ping), then the tunnel closed.
-No key, plan, approvals or policy config is read; nothing is staged, launched or written; the
-VM is never reset. Prints one myco.planner.preflight-result/1 document.
+checks it, then run's own guest set-up (the Cua driver, myco-agent at this commit deployed and
+started in Session 1, the agent token read and kept in memory, the ssh tunnel, the agent ping,
+the agent's manifest hash checked against this commit's), then the tunnel closed. No key, plan,
+approvals or policy config is read; nothing is staged or launched, and only the agent package
+is written on the guest; the VM is never reset. Prints one myco.planner.preflight-result/1
+document, with both agent hashes.
 exit: 0 ready, 3 usage, 9 failed, 11 guest not ready (a harness fault; the failed stage is
       named)
 `;
@@ -1670,6 +1691,8 @@ export async function planPreflightMain(
     exit: { code, name },
     passed: [...report.passed],
     failed: report.failed,
+    // #1354: which myco-agent the guest runs, as hashes (null if the run's tree could not be read).
+    agent: report.agent,
   };
   io.out(`${JSON.stringify(doc, null, 2)}\n`);
   io.err(

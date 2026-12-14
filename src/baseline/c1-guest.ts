@@ -14,7 +14,8 @@
  *
  * The agent token (outer-loop ruling 3, option (b)): `readAgentToken` reads it from the guest
  * over `vssh` and returns it in memory. It is never written to a host file, an environment
- * variable, an argv or a log line.
+ * variable, an argv or a log line. `deployMycoAgent` (#1354) never touches it: the agent-only
+ * deploy leaves the guest's token file as it is, and is handed no token.
  */
 import type { ChildProcess, ExecFileSyncOptions } from "node:child_process";
 import { join } from "node:path";
@@ -94,7 +95,8 @@ export function c1SweepVmDir(homedir: string): string {
 
 /** The agent calls the set-up makes (a subset of `AgentClient`). */
 export interface C1GuestAgent {
-  ping(): Promise<{ backend?: unknown }>;
+  /** `agent_manifest`: the hash of the agent's own sources (#1354, `agent-manifest.ts`). */
+  ping(): Promise<{ backend?: unknown; agent_manifest?: unknown }>;
   launch(argv: string[]): Promise<unknown>;
   /** `cell` is required by the reads that name one (`get_string`), not by `is_modified`. */
   unoEval(params: { call: string; cell?: string; socket: string }): Promise<unknown>;
@@ -113,6 +115,45 @@ export async function cuaDriverPipeReachable(shell: C1GuestShell, vm: C1GuestVm)
     } catch {}
   }
   return false;
+}
+
+/**
+ * The per-run deploy's budget (#1354). It copies the agent package only (no wheels, no pip, no
+ * task registration), but `deploy-to-vm.sh` may redo the copy up to three times with 10 s and
+ * 20 s of backoff (TIF-220), and it first runs the guest egress check (TIF-275).
+ */
+export const C1_AGENT_DEPLOY_TIMEOUT_MS = 300_000;
+
+/** Where the run's own agent tree is, and the script that copies it to the guest. */
+export interface C1AgentSource {
+  /** `<repo>/agent`: holds `myco_agent/` and `bootstrap/`. */
+  readonly dir: string;
+  /** `<repo>/agent/bootstrap/deploy-to-vm.sh`. */
+  readonly deployScript: string;
+}
+
+/** The agent tree of this checkout: the one the run's commit holds. */
+export function c1AgentSource(repoAgentDir: string): C1AgentSource {
+  return {
+    dir: repoAgentDir,
+    deployScript: join(repoAgentDir, "bootstrap", "deploy-to-vm.sh"),
+  };
+}
+
+/**
+ * Step 4, first (#1354): copy the agent package at the run's commit into the guest, replacing
+ * the snapshot's, before the agent is started. `deploy-to-vm.sh --agent-only` reuses the full
+ * deploy's egress check, copy and manifest verification (TIF-220, TIF-275), stops any running
+ * myco-agent first and removes the old package, and never touches the token, the wheels or the
+ * scheduled task. It is handed no token and no environment of its own: the VM folder's
+ * `ssh_config` goes in as an argument. Its stdout is dropped; its stderr reaches the operator.
+ * Throws if the deploy fails.
+ */
+export function deployMycoAgent(shell: C1GuestShell, vm: C1GuestVm, source: C1AgentSource): void {
+  shell.execFileSync("bash", [source.deployScript, "--agent-only", source.dir, vm.sshConfig], {
+    stdio: ["ignore", "ignore", "inherit"],
+    timeout: C1_AGENT_DEPLOY_TIMEOUT_MS,
+  });
 }
 
 /** Step 4: start myco-agent in the guest's interactive Session 1. */
@@ -149,17 +190,17 @@ export async function readAgentToken(shell: C1GuestShell, vm: C1GuestVm): Promis
   return token;
 }
 
-/** Step 5, continued: ping myco-agent, fifteen tries a second apart. */
+/** Step 5, continued: ping myco-agent, fifteen tries a second apart. Returns its answer. */
 export async function pingAgent(
   client: Pick<C1GuestAgent, "ping">,
   shell: C1GuestShell,
   label: string,
-): Promise<void> {
+): Promise<Awaited<ReturnType<C1GuestAgent["ping"]>>> {
   for (let i = 0; i < 15; i++) {
     try {
       const pong = await client.ping();
       shell.log(`${label} myco-agent ping verified:`, pong.backend);
-      return;
+      return pong;
     } catch {
       await shell.sleep(1000);
     }

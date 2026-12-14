@@ -2,12 +2,35 @@
 #   powershell -ExecutionPolicy Bypass -File guest-deploy.ps1 -Stage prepare
 #   powershell -ExecutionPolicy Bypass -File guest-deploy.ps1 -Stage register
 #   powershell -ExecutionPolicy Bypass -File guest-deploy.ps1 -Stage manifest
+#   powershell -ExecutionPolicy Bypass -File guest-deploy.ps1 -Stage prepare-agent
 # Keeps PowerShell quoting out of the bash script.
-param([Parameter(Mandatory = $true)][ValidateSet('prepare', 'register', 'manifest')] [string]$Stage)
+param([Parameter(Mandatory = $true)][ValidateSet('prepare', 'register', 'manifest', 'prepare-agent')] [string]$Stage)
 
 $ErrorActionPreference = 'Stop'
 $agentDir = 'C:\Program Files\Myco\agent'
 $tokenPath = 'C:\ProgramData\Myco\agent.token'
+
+if ($Stage -eq 'prepare-agent') {
+    # #1354: the agent-only deploy a C1 run makes at its start (deploy-to-vm.sh
+    # --agent-only). Stop every running myco-agent first (the snapshot's own,
+    # or one an earlier preflight started), so the agent the run starts next
+    # runs the copied code and owns the port; a stale agent left holding it
+    # would answer the run's ping with its own manifest hash. Then remove the
+    # old package, so no file the run's commit lacks survives the copy. Only
+    # python.exe processes started with `-m myco_agent` are stopped. The token
+    # file is left as it is.
+    $running = @(Get-CimInstance Win32_Process -Filter "Name = 'python.exe'" |
+        Where-Object { $_.CommandLine -match '-m\s+myco_agent(\s|$)' })
+    foreach ($p in $running) {
+        Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue
+        Wait-Process -Id $p.ProcessId -Timeout 10 -ErrorAction SilentlyContinue
+    }
+    New-Item -ItemType Directory -Force -Path $agentDir | Out-Null
+    $package = Join-Path $agentDir 'myco_agent'
+    if (Test-Path -LiteralPath $package) { Remove-Item -LiteralPath $package -Recurse -Force }
+    Write-Output "stopped $($running.Count) running myco-agent; removed the old package from $agentDir"
+    exit 0
+}
 
 if ($Stage -eq 'prepare') {
     New-Item -ItemType Directory -Force -Path $agentDir | Out-Null

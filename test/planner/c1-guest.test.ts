@@ -465,7 +465,8 @@ function fakeGuestHost(vmDir: string, options: FakeOptions = {}) {
       const agent = options.guestAgent ?? "deployed";
       if (agent === "no-hash") return { agent_version: "0.1.0", backend: "windows" };
       if (agent === "garbled") return { backend: "windows", agent_manifest: LEAKY };
-      const reported = agent === "stale" ? STALE_AGENT_MANIFEST : (deployed ?? STALE_AGENT_MANIFEST);
+      const reported =
+        agent === "stale" ? STALE_AGENT_MANIFEST : (deployed ?? STALE_AGENT_MANIFEST);
       return { agent_version: "0.1.0", backend: "windows", agent_manifest: reported };
     },
     async launch(argv: string[]) {
@@ -832,9 +833,17 @@ describe("--live from the shell runs on the real guest connection (fake transpor
       ["readFile", guestPath(rel)],
       ["unoEval", { call: "is_modified", socket: "2002" }],
     ];
+    // #1354: the agent at the run's commit, deployed after the driver check, before the start.
+    const deploy = [
+      "execFileSync",
+      "bash",
+      [DEPLOY_SCRIPT, "--agent-only", AGENT_DIR, join(ws.vmDir, "ssh_config")],
+      { stdio: ["ignore", "ignore", "inherit"], timeout: 300_000 },
+    ];
     expect(r.host.log).toEqual([
       ["sleep", 2000],
       vssh("C:\\myco\\bin\\cua-driver.exe status", guestOpts),
+      deploy,
       vssh(
         "& powershell -NoProfile -ExecutionPolicy Bypass -File 'C:\\myco\\bin\\run-interactive.ps1' -Exe 'C:\\Program Files\\LibreOffice\\program\\python.exe' -ArgList '-m myco_agent --host 127.0.0.1 --port 8765 --token-file C:\\ProgramData\\Myco\\agent.token --backend windows' -Name 'myco-agent' -WorkDir 'C:\\Program Files\\Myco\\agent'",
         { stdio: "ignore", timeout: 150_000 },
@@ -854,11 +863,13 @@ describe("--live from the shell runs on the real guest connection (fake transpor
     // The agent client got the token read from the guest, and nothing else did.
     expect(r.host.tokens).toEqual([TOKEN]);
     expect(r.host.logLines.every((line) => line.startsWith(C1_PLAN_LOG_LABEL))).toBe(true);
-    // No VM reset, no other program: every process start is vssh or the Cua ssh channel.
+    // No VM reset, no other program: every process start is vssh, the Cua ssh channel, or the
+    // one agent-only deploy (#1354; its exact argv is pinned above).
     const programs = r.host.log
       .filter((e) => e[0] === "execFileSync" || e[0] === "spawn")
       .map((e) => e[1]);
-    expect(new Set(programs)).toEqual(new Set([r.host.vssh, "ssh"]));
+    expect(new Set(programs)).toEqual(new Set([r.host.vssh, "ssh", "bash"]));
+    expect(r.host.log.filter((e) => e[1] === "bash")).toEqual([deploy]);
     expect(JSON.stringify(r.host.log)).not.toContain("reset-trial-vm");
   });
 
@@ -1376,8 +1387,9 @@ describe("scripts/myco-plan.ts fills the guest seam and never the desktop seam",
   const entry = readFileSync(join(REPO, "scripts", "myco-plan.ts"), "utf8");
 
   it("its source passes { guest } from c1ShellGuest, with Node's own process functions, and no desktop", () => {
+    // #1354: with the run's agent identity for the trace.
     expect(entry).toContain(
-      "planRunProcess(process.argv.slice(2), process, { guest: guest.connect })",
+      "planRunProcess(process.argv.slice(2), process, {\n      guest: guest.connect,\n      agentIdentity: guest.agentIdentity,\n    });",
     );
     expect(entry).toContain("const guest = c1ShellGuest({");
     expect(entry).toContain('import { execFileSync, spawn } from "node:child_process";');
@@ -2727,10 +2739,14 @@ describe("#1354 (c1-live-001-r9): a C1 run uses the myco-agent at its own commit
     ["garbled", "an agent that answers a value that is not a hash"],
   ] as const)(
     "%s: %s is refused (guest-setup-agent-identity); its answer never reaches the trace or a stream",
-    async (guestAgent) => {
+    async (guestAgent, _what) => {
       const r = await liveWith({ guestAgent });
       expectSetupHalt(r, "guest-setup-agent-identity");
-      expect(r.trace.agent.guestAgent).toEqual({ expected: AT_COMMIT, reported: null, match: false });
+      expect(r.trace.agent.guestAgent).toEqual({
+        expected: AT_COMMIT,
+        reported: null,
+        match: false,
+      });
       for (const text of [JSON.stringify(r.trace), r.stdout, r.stderr, r.host.logLines.join("\n")])
         expect(text).not.toContain("secret-path");
     },

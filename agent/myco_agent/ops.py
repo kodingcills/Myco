@@ -1,11 +1,17 @@
-from . import AGENT_VERSION, SESSION_ID
+from . import AGENT_MANIFEST, AGENT_VERSION, SESSION_ID
 from .protocol import OpError, op
 
 
 @op("ping")
 def ping(backend, params):
     info = backend.ping()
-    return {"agent_version": AGENT_VERSION, "session_id": SESSION_ID, **info}
+    # #1354: the manifest hash goes last, so no backend field can replace it.
+    return {
+        "agent_version": AGENT_VERSION,
+        "session_id": SESSION_ID,
+        **info,
+        "agent_manifest": AGENT_MANIFEST,
+    }
 
 
 @op("session_info")

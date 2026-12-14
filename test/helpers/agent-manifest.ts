@@ -20,7 +20,10 @@ export function testManifestHash(packageDir: string): string {
       if (entry.isDirectory()) {
         if (entry.name !== "__pycache__") walk(path, name);
       } else if (entry.isFile() && !/\.py[co]$/.test(entry.name)) {
-        rows.push([`myco_agent/${name}`, createHash("sha256").update(readFileSync(path)).digest("hex")]);
+        rows.push([
+          `myco_agent/${name}`,
+          createHash("sha256").update(readFileSync(path)).digest("hex"),
+        ]);
       }
     }
   };

@@ -438,7 +438,9 @@ const CUA_OUTCOMES: readonly string[] = [
 /**
  * The stages of opening a step's guest connection, in order (`c1ShellGuest`'s `connect`): the
  * one VM folder of the run; the once-per-run set-up (`C1_PREFLIGHT_STAGES`: the Cua driver,
- * myco-agent started, the token read, the tunnel, the ping); then per step the host working
+ * the agent at the run's commit deployed (`agent-deploy`, #1354), myco-agent started, the token
+ * read, the tunnel, the ping, and the agent checked to be the one at the run's commit
+ * (`agent-identity`, #1354: a stale agent, as C1 r9 ran, halts here)); then per step the host working
  * copy, the previous Calc ended, the working copy and the plan run's Calc profile staged and
  * read back (`stage`), Calc launched, its
  * window found, UNO readiness, the Cua MCP channel, and the C1 channel opened over it
@@ -449,10 +451,12 @@ const CUA_OUTCOMES: readonly string[] = [
 export const C1_GUEST_SETUP_STAGES = [
   "vm",
   "driver",
+  "agent-deploy",
   "agent-start",
   "token",
   "tunnel",
   "ping",
+  "agent-identity",
   "working-copy",
   "cleanup",
   "stage",

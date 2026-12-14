@@ -192,6 +192,13 @@ function readySequence(vssh: string, sshConfig: string): unknown[][] {
   return [
     ["sleep", 2000],
     ["execFileSync", vssh, [DRIVER], { encoding: "utf8", timeout: 150_000 }],
+    // #1354: the agent at the run's commit, deployed before it is started.
+    [
+      "execFileSync",
+      "bash",
+      [DEPLOY_SCRIPT, "--agent-only", AGENT_DIR, sshConfig],
+      { stdio: ["ignore", "ignore", "inherit"], timeout: 300_000 },
+    ],
     ["execFileSync", vssh, [expect.stringMatching(/^& powershell /)], expect.any(Object)],
     ["sleep", 1000],
     ["execFileSync", vssh, [TOKEN_READ], { encoding: "utf8", timeout: 150_000 }],
@@ -215,8 +222,17 @@ describe("myco plan preflight: the guest end of plan run --live, with no plan, k
       exit: { code: 0, name: "READY" },
       passed: [...C1_PREFLIGHT_STAGES],
       failed: null,
+      agent: { expected: AT_COMMIT, reported: AT_COMMIT, match: true },
     });
-    expect(C1_PREFLIGHT_STAGES).toEqual(["driver", "agent-start", "token", "tunnel", "ping"]);
+    expect(C1_PREFLIGHT_STAGES).toEqual([
+      "driver",
+      "agent-deploy",
+      "agent-start",
+      "token",
+      "tunnel",
+      "ping",
+      "agent-identity",
+    ]);
     expect(r.err).toBe("myco plan preflight: READY (exit 0)\n");
     expect(host.log).toEqual(readySequence(host.vssh, join(ws.vmDir, "ssh_config")));
     // The token went to the agent client only.
@@ -257,23 +273,39 @@ describe("myco plan preflight: the guest end of plan run --live, with no plan, k
       expect(r.code).toBe(PLAN_PREFLIGHT_EXIT.GUEST_NOT_READY);
       expect(r.code).toBe(PLAN_RUN_EXIT.HARNESS_HALT);
       expect(r.code).not.toBe(PLAN_RUN_EXIT.AGENT_FAILED);
+      // #1354: the agent hash at the run's commit is known from agent-deploy on; a hash is
+      // reported only by an agent that answered the ping (here a stale one).
+      const stage = (name: (typeof C1_PREFLIGHT_STAGES)[number]) =>
+        C1_PREFLIGHT_STAGES.indexOf(name);
       expect(r.doc).toEqual({
         schema: PREFLIGHT_RESULT_SCHEMA,
         exit: { code: 11, name: "GUEST_NOT_READY" },
         passed: C1_PREFLIGHT_STAGES.slice(0, index),
         failed: at,
+        agent:
+          index < stage("agent-deploy")
+            ? null
+            : {
+                expected: AT_COMMIT,
+                reported: at === "agent-identity" ? STALE_AGENT_MANIFEST : null,
+                match: false,
+              },
       });
       // Reports the stage, never the error text.
       expect(r.err).toBe(`myco plan preflight: GUEST_NOT_READY at ${at} (exit 11)\n`);
       const calls = host.log.map((c) => c[0]);
-      if (index < 3) expect(calls).not.toContain("newTunnel");
-      if (index < 4) expect(calls).not.toContain("ping");
-      if (index < 2) expect(host.log.some((c) => String(c[2]).includes("Get-Content"))).toBe(false);
-      if (index < 1)
+      if (index < stage("tunnel")) expect(calls).not.toContain("newTunnel");
+      if (index < stage("ping")) expect(calls).not.toContain("ping");
+      if (index < stage("token"))
+        expect(host.log.some((c) => String(c[2]).includes("Get-Content"))).toBe(false);
+      if (index < stage("agent-start"))
         expect(host.log.some((c) => String(c[2]).includes("& powershell"))).toBe(false);
+      if (index < stage("agent-deploy")) expect(host.log.some((c) => c[1] === "bash")).toBe(false);
       // Closes the tunnel it opened, ready or not.
-      expect(calls.filter((c) => c === "tunnel.stop")).toHaveLength(index >= 3 ? 1 : 0);
-      if (index >= 3) expect(calls.at(-1)).toBe("tunnel.stop");
+      expect(calls.filter((c) => c === "tunnel.stop")).toHaveLength(
+        index >= stage("tunnel") ? 1 : 0,
+      );
+      if (index >= stage("tunnel")) expect(calls.at(-1)).toBe("tunnel.stop");
     });
   }
 
@@ -286,7 +318,7 @@ describe("myco plan preflight: the guest end of plan run --live, with no plan, k
     }
   });
 
-  it("touches no guest file and opens no Cua channel, and leaves the evidence root as it was", async () => {
+  it("writes no guest file through the agent (#1354: the deploy's agent package is its only write) and opens no Cua channel, and leaves the evidence root as it was", async () => {
     const ws = workspace();
     const before = readdirSync(ws.evidenceRoot, { recursive: true }).sort();
     const host = fakeGuest(ws.vmDir);
@@ -307,7 +339,11 @@ describe("#1354 (c1-live-001-r9): the preflight checks the guest runs the myco-a
     expect(r.code).toBe(PLAN_PREFLIGHT_EXIT.GUEST_NOT_READY);
     expect(r.doc.failed).toBe("agent-identity");
     expect(r.doc.passed).toContain("ping");
-    expect(r.doc.agent).toEqual({ expected: AT_COMMIT, reported: STALE_AGENT_MANIFEST, match: false });
+    expect(r.doc.agent).toEqual({
+      expected: AT_COMMIT,
+      reported: STALE_AGENT_MANIFEST,
+      match: false,
+    });
     expect(r.err).toBe("myco plan preflight: GUEST_NOT_READY at agent-identity (exit 11)\n");
     expect(host.log.at(-1)).toEqual(["tunnel.stop"]);
   });

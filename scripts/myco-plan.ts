@@ -32,8 +32,12 @@
  *   pnpm myco-plan preflight --guest-vm <dir> --evidence-root <dir>
  *
  * `preflight` runs `run --live`'s once-per-run guest set-up through the same `c1ShellGuest`
- * (`guest.preflight`) and stops after the agent ping, then closes the tunnel. It reads no key,
- * plan or policy config and runs no step.
+ * (`guest.preflight`) and stops after the agent's identity check, then closes the tunnel. It
+ * reads no key, plan or policy config and runs no step.
+ *
+ * #1354: both deploy the myco-agent at this checkout's commit to the guest (`agent/`, through
+ * `agent/bootstrap/deploy-to-vm.sh --agent-only`) before starting it, and refuse an agent that
+ * reports another manifest hash. `agentIdentity` puts both hashes in the run trace.
  *
  * See docs/planner/plan-run.md. All logic lives in src/planner/cli.ts; `planRunProcess` never
  * rejects, so an unexpected failure exits 9 with fixed text, never with a stack trace.
@@ -67,9 +71,14 @@ try {
   else if (process.argv.includes("--model-route"))
     await planRunProcess(process.argv.slice(2), process, {
       guest: guest.connect,
+      agentIdentity: guest.agentIdentity,
       subscription: shellSubscriptionSeam(),
     });
-  else await planRunProcess(process.argv.slice(2), process, { guest: guest.connect });
+  else
+    await planRunProcess(process.argv.slice(2), process, {
+      guest: guest.connect,
+      agentIdentity: guest.agentIdentity,
+    });
 } finally {
   await guest.close().catch(() => {});
 }
