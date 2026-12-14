@@ -2094,6 +2094,22 @@ describe("#1350: the foreground record over the channel seam (closed codes, fail
     });
   });
 
+  it("verified, then Cua refuses the foreground attempt: guest-routing-refused, and today the refused key logs no action (round 1 N2)", async () => {
+    const r = await live(
+      workspace(),
+      canned([...EDIT, ...EDIT]),
+      withForeground(VERIFIED, "routing-refused"),
+    );
+    expect(r.code).toBe(PLAN_RUN_EXIT.HARNESS_HALT);
+    expect(r.trace.outcome).toBeNull();
+    expect(r.trace.refusal?.code).toBe("guest-routing-refused");
+    // Pins today's behaviour (as on main): the two background actions before it are logged,
+    // the refused key is not, so its foreground record is lost. Follow-up N2 may change this.
+    const log = firstStep(r.trace);
+    expect(log).toHaveLength(2);
+    expect(log.map((a) => a.foreground)).toEqual([null, null]);
+  });
+
   it.each([
     ["verified not a boolean", { ...VERIFIED, verified: "yes-off-list" }],
     [
@@ -2101,6 +2117,20 @@ describe("#1350: the foreground record over the channel seam (closed codes, fail
       { ...VERIFIED, atChord: { kind: "kind-off-list", windowClass: "console" } },
     ],
     ["a class off the list", { ...VERIFIED, after: { kind: "other", windowClass: "C:\\secret" } }],
+    // The two rows below exercise the snapshot's closed `kind` list on its own (round 1 B1):
+    // on `after` of a verified record, and on an unverified `atChord`, no other rule halts them.
+    [
+      "a kind off the list after the key",
+      { ...VERIFIED, after: { kind: "C:\\secret-off-list", windowClass: "console" } },
+    ],
+    [
+      "a kind off the list on an unverified record",
+      {
+        verified: false,
+        atChord: { kind: "C:\\secret-off-list", windowClass: "console" },
+        after: null,
+      },
+    ],
     [
       "verified, but another window at the key",
       { ...VERIFIED, atChord: { kind: "other", windowClass: "console" } },
