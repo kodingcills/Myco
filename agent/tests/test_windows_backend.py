@@ -327,3 +327,152 @@ def test_foreground_refuses_a_handle_that_is_not_a_window_of_the_pid(wb, monkeyp
         backend.foreground(hwnd, pid)
     assert exc.value.code == "OP_FAILED"
     assert u32.calls == []
+
+
+# ------------------------------------------------------------------ key trace (#1359)
+
+class _FakeHook:
+    """Stands in for the low-level hook thread: the events it is fed, through the real
+    recorder."""
+
+    made = []
+
+    def __init__(self, vk):
+        from myco_agent import key_trace
+
+        self.recorder = key_trace.KeyTraceRecorder(vk)
+        self.started = self.stopped = False
+        _FakeHook.made.append(self)
+
+    def start(self):
+        self.started = True
+
+    def stop(self):
+        self.stopped = True
+        return self.recorder.answer()
+
+
+def _trace_backend(wb, monkeypatch, mods=(), caret=None):
+    _FakeHook.made = []
+    monkeypatch.setattr(wb, "_KeyTraceHook", _FakeHook)
+    monkeypatch.setattr(wb, "_mods_down", lambda: list(mods))
+    monkeypatch.setattr(wb, "_foreground_caret", lambda: caret)
+    return wb.WindowsBackend.__new__(wb.WindowsBackend)
+
+
+def test_key_trace_start_and_stop_answer_closed_codes(wb, monkeypatch):
+    backend = _trace_backend(wb, monkeypatch, mods=["alt"], caret=True)
+    assert backend.key_trace_start(0x53) == {"mods_down": ["alt"], "caret": True}
+    hook = _FakeHook.made[0]
+    assert hook.started
+    hook.recorder.record(0x53, True, True)
+    hook.recorder.record(0x53, False, True)
+    assert backend.key_trace_stop() == {
+        "events": [
+            {"key": "key", "down": True, "injected": True},
+            {"key": "key", "down": False, "injected": True},
+        ],
+        "overflow": 0,
+        "mods_down": ["alt"],
+        "caret": True,
+    }
+    assert hook.stopped
+
+
+def test_key_trace_a_second_start_ends_the_first(wb, monkeypatch):
+    backend = _trace_backend(wb, monkeypatch)
+    backend.key_trace_start(0x53)
+    backend.key_trace_start(0x0D)
+    first, second = _FakeHook.made
+    assert first.stopped and not second.stopped
+    backend.key_trace_stop()
+    assert second.stopped
+
+
+def test_key_trace_stop_without_a_trace_is_op_failed(wb, monkeypatch):
+    from myco_agent.protocol import OpError
+
+    backend = _trace_backend(wb, monkeypatch)
+    with pytest.raises(OpError) as exc:
+        backend.key_trace_stop()
+    assert exc.value.code == "OP_FAILED"
+
+
+def test_key_trace_classifies_modifiers_left_right_and_generic():
+    from myco_agent import key_trace
+
+    for vk, name in [(0x11, "ctrl"), (0xA2, "ctrl"), (0xA3, "ctrl"), (0x10, "shift"),
+                     (0xA0, "shift"), (0x12, "alt"), (0xA5, "alt"), (0x5B, "win"), (0x5C, "win")]:
+        assert key_trace.key_class(vk, 0x53) == name
+    assert key_trace.key_class(0x53, 0x53) == "key"
+    assert key_trace.key_class(0x41, 0x53) == "other"
+    assert key_trace.is_down(0x0100) and key_trace.is_down(0x0104)
+    assert not key_trace.is_down(0x0101) and not key_trace.is_down(0x0105)
+    assert key_trace.is_injected(0x10) and not key_trace.is_injected(0x01)
+    assert key_trace.mods_down(lambda vk: vk in (0x11, 0x5C)) == ["ctrl", "win"]
+
+
+class _Enum:
+    def __init__(self, value):
+        self.value = value
+
+
+class _Cell:
+    def __init__(self, kind, shown, formula, service="com.sun.star.sheet.SheetCell"):
+        self._kind, self._shown, self._formula, self._service = kind, shown, formula, service
+
+    def supportsService(self, name):
+        return name == self._service
+
+    def getType(self):
+        return _Enum(self._kind)
+
+    def getString(self):
+        return self._shown
+
+    def getFormula(self):
+        return self._formula
+
+
+def _fake_uno(monkeypatch, selection):
+    from types import ModuleType, SimpleNamespace
+
+    model = SimpleNamespace(
+        CurrentController=SimpleNamespace(getSelection=lambda: selection),
+        isModified=lambda: True,
+    )
+    desktop = SimpleNamespace(getCurrentComponent=lambda: model)
+    ctx = SimpleNamespace(
+        ServiceManager=SimpleNamespace(createInstanceWithContext=lambda name, c: desktop)
+    )
+    resolver = SimpleNamespace(resolve=lambda url: ctx)
+    local = SimpleNamespace(
+        ServiceManager=SimpleNamespace(createInstanceWithContext=lambda name, c: resolver)
+    )
+    uno = ModuleType("uno")
+    uno.getComponentContext = lambda: local
+    monkeypatch.setitem(sys.modules, "uno", uno)
+
+
+@pytest.mark.parametrize(
+    "selection, kind, length, content",
+    [
+        (_Cell("TEXT", "4242", "4242"), "text", 4, "4242"),
+        (_Cell("FORMULA", "12", "=A1*2"), "formula", 2, "=A1*2"),
+        (_Cell("EMPTY", "", ""), "empty", 0, ""),
+        (_Cell("TEXT", "x", "x", service="com.sun.star.sheet.SheetCellRange"), "range", 0, ""),
+        (None, "none", 0, ""),
+    ],
+)
+def test_uno_active_cell_is_kind_length_and_digest(wb, monkeypatch, selection, kind, length, content):
+    import hashlib
+
+    _fake_uno(monkeypatch, selection)
+    backend = wb.WindowsBackend.__new__(wb.WindowsBackend)
+    answer = backend.uno_eval("active_cell", socket="2002")
+    assert answer == {
+        "call": "active_cell",
+        "kind": kind,
+        "length": length,
+        "digest": hashlib.sha256(content.encode()).hexdigest(),
+    }

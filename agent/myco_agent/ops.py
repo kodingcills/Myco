@@ -47,9 +47,32 @@ def uia_invoke(backend, params):
     )
 
 
-@op("screenshot", optional={"pid": int, "rect": list})
+#: #1359: where `screenshot` may save on the guest (`save_to`): the plan run's shot folder only.
+SHOT_ROOT = "C:\\myco\\plan-shots\\"
+_SHOT_CHARS = set("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789:\\._-")
+
+
+def _check_shot_path(path):
+    if (
+        not path.startswith(SHOT_ROOT)
+        or not path.endswith(".png")
+        or ".." in path
+        or len(path) > 200
+        or not set(path) <= _SHOT_CHARS
+    ):
+        raise OpError("BAD_REQUEST", "save_to must be a .png under the plan-shots folder")
+
+
+@op("screenshot", optional={"pid": int, "rect": list, "save_to": str})
 def screenshot(backend, params):
-    return backend.screenshot(params.get("pid"), params.get("rect"))
+    shot = backend.screenshot(params.get("pid"), params.get("rect"))
+    save_to = params.get("save_to")
+    if save_to is None:
+        return shot
+    # #1359: saved on the guest, so the PNG never crosses the tunnel; the answer is its path.
+    _check_shot_path(save_to)
+    written = backend.write_file(save_to, shot["png_b64"])
+    return {"path": save_to, "bytes": written["bytes"]}
 
 
 @op("read_file", required={"path": str})
@@ -84,13 +107,34 @@ def foreground(backend, params):
     return backend.foreground(hwnd, pid)
 
 
+@op("key_trace", required={"phase": str}, optional={"vk": int})
+def key_trace(backend, params):
+    """#1359: the guest's key trace. `start` (with `vk`, the virtual-key code of the key to
+    watch for) begins recording the key events the guest processes; `stop` ends it and answers
+    them as closed codes (`key_trace.py`). The backend sends no key."""
+    phase = params["phase"]
+    vk = params.get("vk")
+    if phase == "start":
+        if vk is None or isinstance(vk, bool) or not 1 <= vk <= 254:
+            raise OpError("BAD_REQUEST", "start needs vk, an integer 1-254")
+        return backend.key_trace_start(vk)
+    if phase == "stop":
+        if vk is not None:
+            raise OpError("BAD_REQUEST", "stop takes no vk")
+        return backend.key_trace_stop()
+    raise OpError("BAD_REQUEST", "phase must be start or stop")
+
+
 @op(
     "uno_eval",
     required={"call": str},
     optional={"sheet": str, "cell": str, "socket": str},
 )
 def uno_eval(backend, params):
-    if params["call"] not in ("get_value", "get_string", "get_error", "is_modified"):
+    # `active_cell` (#1359): the active cell's kind, shown length and content digest, no text.
+    if params["call"] not in (
+        "get_value", "get_string", "get_error", "is_modified", "active_cell"
+    ):
         raise OpError("BAD_REQUEST", "unsupported uno call")
     return backend.uno_eval(
         params["call"], params.get("sheet"), params.get("cell"), params.get("socket")

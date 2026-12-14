@@ -50,6 +50,19 @@ class OpsBackend(abc.ABC):
 
         raise OpError("OP_FAILED", "foreground is not supported by this backend")
 
+    def key_trace_start(self, vk):
+        """#1359: begin recording the key events the guest processes, watching for `vk`;
+        answers `{mods_down, caret}`. Not abstract: a backend without it answers OP_FAILED."""
+        from .protocol import OpError
+
+        raise OpError("OP_FAILED", "key_trace is not supported by this backend")
+
+    def key_trace_stop(self):
+        """#1359: end the trace; answers `{events, overflow, mods_down, caret}`."""
+        from .protocol import OpError
+
+        raise OpError("OP_FAILED", "key_trace is not supported by this backend")
+
 
 def select_backend(name=None):
     if name is None:

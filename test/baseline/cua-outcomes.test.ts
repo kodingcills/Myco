@@ -529,3 +529,204 @@ describe("#1350: a foreground escalation raises the target by its handle and ver
     });
   });
 });
+
+describe("#1359: a foreground key is wrapped in the guest's key trace, as closed codes", () => {
+  const FRAME = { hwnd: WINDOW.window_id, pid: WINDOW.pid, class: "SALFRAME" };
+  const DIGEST = "a".repeat(64);
+  const CELL = { call: "active_cell", kind: "text", length: 4, digest: DIGEST };
+  const EVENTS = [
+    { key: "ctrl", down: true, injected: true },
+    { key: "key", down: true, injected: true },
+    { key: "key", down: false, injected: true },
+    { key: "ctrl", down: false, injected: true },
+  ];
+  type Answers = {
+    start?: unknown;
+    stop?: unknown;
+    cell?: unknown[];
+    shot?: unknown;
+  };
+
+  async function run(responses: unknown[], answers: Answers = {}, foreground = true) {
+    const order: string[] = [];
+    const { mcp, calls } = stubCua(responses);
+    const traced: Mcp = {
+      request: async (method, params) => {
+        if (method === "tools/call") {
+          const p = params as { arguments: Record<string, unknown> };
+          order.push(p.arguments.delivery_mode === "foreground" ? "cua-fg" : "cua-bg");
+        }
+        return mcp.request(method, params);
+      },
+      notify: mcp.notify,
+    };
+    const answer = (value: unknown) => {
+      if (value instanceof Error) throw value;
+      return value;
+    };
+    let cells = 0;
+    const keys: string[] = [];
+    const keyTrace = {
+      start: async (key: string) => {
+        order.push("start");
+        keys.push(key);
+        return answer(answers.start ?? { mods_down: [], caret: false });
+      },
+      stop: async () => {
+        order.push("stop");
+        return answer(answers.stop ?? { events: EVENTS, overflow: 0, mods_down: [], caret: false });
+      },
+      cell: async () => {
+        order.push("cell");
+        const list = answers.cell ?? [CELL];
+        return answer(list[Math.min(cells++, list.length - 1)]);
+      },
+      shot: async () => {
+        order.push("shot");
+        return answer(answers.shot ?? { path: "C:\\myco\\plan-shots\\r\\s-k1.png" });
+      },
+    };
+    const fg = async (raise?: { hwnd: number; pid: number }) => {
+      order.push(raise === undefined ? "read" : "raise");
+      return FRAME;
+    };
+    const c1 = await connectC1(traced, WINDOW, {
+      ...(foreground ? { foreground: fg } : {}),
+      keyTrace,
+    });
+    const result = await c1.execute(KEY_ACTION);
+    return { result, calls, order, keys };
+  }
+
+  it("the cell is read before the raise, the trace runs from just before the key to just after, the foreground is read again before the slower probes", async () => {
+    const { result, order, keys, calls } = await run([BACKGROUND_UNAVAILABLE, DELIVERED]);
+    expect(order).toEqual([
+      "cua-bg",
+      "cell",
+      "raise",
+      "start",
+      "cua-fg",
+      "stop",
+      "read",
+      "cell",
+      "shot",
+    ]);
+    expect(keys).toEqual(["Ctrl+s"]);
+    // The Cua calls are unchanged: the same key and target, plus the mode.
+    expect(calls[1]?.arguments).toEqual({ ...calls[0]?.arguments, delivery_mode: "foreground" });
+    expect(result.keyTrace).toEqual({
+      events: EVENTS,
+      overflow: 0,
+      modsBefore: [],
+      modsAfter: [],
+      caretBefore: false,
+      caretAfter: false,
+      cellBefore: { kind: "text", length: 4 },
+      cellAfter: { kind: "text", length: 4 },
+      cellSame: true,
+      screenshot: "C:\\myco\\plan-shots\\r\\s-k1.png",
+    });
+    expect(JSON.stringify(result)).not.toContain(DIGEST);
+  });
+
+  it("without the foreground probe the trace still wraps the key", async () => {
+    const { result, order } = await run([BACKGROUND_UNAVAILABLE, DELIVERED], {}, false);
+    expect(order).toEqual(["cua-bg", "cell", "start", "cua-fg", "stop", "cell", "shot"]);
+    expect(result.keyTrace?.events).toEqual(EVENTS);
+  });
+
+  it("a cell that changed reads cellSame false, its lengths as counted", async () => {
+    const { result } = await run([BACKGROUND_UNAVAILABLE, DELIVERED], {
+      cell: [CELL, { ...CELL, length: 5, digest: "b".repeat(64) }],
+    });
+    expect(result.keyTrace).toMatchObject({
+      cellBefore: { kind: "text", length: 4 },
+      cellAfter: { kind: "text", length: 5 },
+      cellSame: false,
+    });
+  });
+
+  it("every probe failing still sends the key once, and the trace is all null", async () => {
+    const boom = new Error("UNKNOWN_OP C:\\Users\\secret");
+    const { result, calls } = await run([BACKGROUND_UNAVAILABLE, DELIVERED], {
+      start: boom,
+      stop: boom,
+      cell: [boom],
+      shot: boom,
+    });
+    expect(calls.map((c) => c.arguments.delivery_mode)).toEqual([undefined, "foreground"]);
+    expect(result).toMatchObject({ outcome: "delivered", deliveryMode: "foreground" });
+    expect(result.keyTrace).toEqual({
+      events: null,
+      overflow: null,
+      modsBefore: null,
+      modsAfter: null,
+      caretBefore: null,
+      caretAfter: null,
+      cellBefore: null,
+      cellAfter: null,
+      cellSame: null,
+      screenshot: null,
+    });
+    expect(JSON.stringify(result)).not.toContain("secret");
+  });
+
+  it("a trace that never started has no events, whatever stop answers", async () => {
+    const { result } = await run([BACKGROUND_UNAVAILABLE, DELIVERED], {
+      start: new Error("hook failed"),
+    });
+    expect(result.keyTrace).toMatchObject({ events: null, overflow: null, modsBefore: null });
+  });
+
+  it.each([
+    ["an event key off the list", { events: [{ key: "s", down: true, injected: true }] }],
+    ["an event with no injected flag", { events: [{ key: "key", down: true }] }],
+    ["events not a list", { events: "ctrl,s" }],
+    ["too many events", { events: Array.from({ length: 33 }, () => EVENTS[1]) }],
+    ["a negative overflow", { events: EVENTS, overflow: -1 }],
+  ])("a stop answer off the closed lists (%s) is no events", async (_label, stop) => {
+    const { result } = await run([BACKGROUND_UNAVAILABLE, DELIVERED], {
+      stop: { overflow: 0, ...stop },
+    });
+    expect(result.keyTrace).toMatchObject({ events: null, overflow: null });
+  });
+
+  it.each([
+    ["a mod off the list", { mods_down: ["ctrl", "hyper"], caret: "yes" }],
+    ["mods not a list", { mods_down: "ctrl", caret: 1 }],
+  ])("modifiers and caret off the lists (%s) read null", async (_label, start) => {
+    const { result } = await run([BACKGROUND_UNAVAILABLE, DELIVERED], { start });
+    expect(result.keyTrace).toMatchObject({ modsBefore: null, caretBefore: null });
+  });
+
+  it.each([
+    ["a kind off the list", { ...CELL, kind: "Text 4242" }],
+    ["a negative length", { ...CELL, length: -1 }],
+    ["a short digest", { ...CELL, digest: "abc" }],
+    ["the cell text itself", { ...CELL, text: "4242", digest: undefined }],
+  ])("a cell answer off the lists (%s) reads null and keeps no text", async (_label, cell) => {
+    const { result } = await run([BACKGROUND_UNAVAILABLE, DELIVERED], { cell: [cell, CELL] });
+    expect(result.keyTrace).toMatchObject({ cellBefore: null, cellSame: null });
+    expect(JSON.stringify(result)).not.toContain("4242");
+  });
+
+  it("a click (no key) and a background key are never traced", async () => {
+    for (const [action, responses] of [
+      [{ tool: "click", arguments: { x: 1, y: 2 } }, [BACKGROUND_UNAVAILABLE, DELIVERED]],
+      [KEY_ACTION, [DELIVERED]],
+    ] as const) {
+      const { mcp } = stubCua([...responses]);
+      const order: string[] = [];
+      const never = async () => {
+        order.push("probe");
+        return {};
+      };
+      const c1 = await connectC1(mcp, WINDOW, {
+        keyTrace: { start: never, stop: never, cell: never, shot: never },
+      });
+      const result = await c1.execute(action);
+      expect(order).toEqual([]);
+      expect(result).not.toHaveProperty("keyTrace");
+    }
+  });
+});

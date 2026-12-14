@@ -689,6 +689,32 @@ order. The log is `myco.planner.c1-guest-log/1`: the run and step, and per forwa
   Calc's pid, a dialog; `other`; `none`) and `windowClass` (`calc-frame`, `calc-other`,
   `console`, `other`, `none`), or null when it could not be read. No handle, pid or title is
   kept. See "The foreground escalation" below.
+- `keyTrace` (#1359; a foreground `press_key` only, else null): what myco-agent saw around the
+  key, closed codes and counts only. `events`: the key events the guest's input system
+  processed from just before the key to just after Cua answered, in order, at most 32, each
+  `{key, down, injected}` with `key` one of `ctrl`, `shift`, `alt`, `win`, `key` (the key's own
+  key) or `other`; `overflow` counts the rest. `modsBefore` and `modsAfter`: the modifiers held
+  just before and after. `caretBefore` and `caretAfter`: whether the foreground thread showed a
+  system caret. `cellBefore` and `cellAfter`: the active cell over UNO as `{kind, length}`
+  (`empty`, `value`, `text`, `formula`, `range`, `none`; the shown text's length), and
+  `cellSame`, whether its content is unchanged (compared by digest on the host; no digest or
+  text is logged). `screenshot`: the guest path of a screenshot myco-agent saved after the key,
+  under `C:\myco\plan-shots\<runId>\`. `modifier`: the verdict (see "The key trace" below).
+  `editPending`: whether the host had a typed edit pending in the cell editor at the key. Any
+  reading that failed is null.
+
+### The key trace (#1359)
+
+In run `c1-live-001-r10` a foreground `ctrl+s` went to Calc's own verified frame, Calc's flag
+was set, no dialog was up, and Calc did not save. What Cua's foreground path injects is not in
+this repo. So around each foreground key the plan run asks myco-agent to trace the guest's key
+input (`key_trace`, a low-level keyboard hook that sends nothing), and reads the active cell
+before and after. The `modifier` verdict is judged at the first key-down of the key's own key:
+`held` (exactly the chord's modifiers), `dropped` (one missing: Ctrl+S arrived as `s`),
+`extra` (another one held too), `none-needed` (a plain key), `no-key-events` (no key-down of
+the key was seen: a key posted to Calc's window rather than injected is invisible to the hook),
+or `unreadable` (no trace). `dropped` and `extra` halt `guest-chord-modifiers-wrong` unless
+the Save took. The rest never halt on their own: `guest-save-not-taken` still judges the Save.
 
 ### The foreground escalation (#1350)
 
@@ -1260,6 +1286,7 @@ coordinator ruling on #1327 round 1). It was listed as the agent's at 87aa964a.
 | A watched file's read-back fails or answers no bytes | `guest-readback` | harness |
 | A delivered Save chord on a document Calc flagged modified, with no dialog listed before it, neither changes the copy nor clears the flag within the settle reads (#1344) | `guest-save-not-taken` | harness |
 | A foreground escalation where Calc's window could not be raised and verified to hold the foreground (another window holds it, or the foreground cannot be read); the key is not sent (#1350) | `guest-foreground-unverified` | harness |
+| A foreground key whose trace shows its own key arriving without every modifier it names held (`dropped`), or with another modifier held too (`extra`), that did not save; checked before `guest-save-not-taken` (#1359) | `guest-chord-modifiers-wrong` | harness |
 | The host filesystem fails at the disk check or while the read-back lands, with any errno but ENOTDIR or ENAMETOOLONG (and ENOENT at the check) | `host-landing-io` | harness |
 | A `delivered-stalled` action (the input landed, unconfirmed) | (none) | goes on: read back and landed |
 | A watched file's read-back is over the cap | (none) | agent: `AGENT_FAILED` |

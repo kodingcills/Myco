@@ -27,7 +27,8 @@ export type AgentOp =
   | "write_file"
   | "kill"
   | "uno_eval"
-  | "foreground";
+  | "foreground"
+  | "key_trace";
 
 export interface AgentRequest {
   id: number;
@@ -501,6 +502,25 @@ export class AgentClient {
    */
   foreground(params: { hwnd?: number; pid?: number } = {}): Promise<unknown> {
     return this.request("foreground", params);
+  }
+
+  /**
+   * The guest's key trace (#1359). `start` (with the virtual-key code of the key to watch for)
+   * installs a low-level keyboard hook and answers `{ mods_down, caret }`; `stop` removes it and
+   * answers `{ events, overflow, mods_down, caret }`, each event `{ key, down, injected }` with
+   * `key` a closed code (`ctrl`, `shift`, `alt`, `win`, `key` for the watched key, `other`). The
+   * raw answer: the caller checks its shape.
+   */
+  keyTrace(params: { phase: "start"; vk: number } | { phase: "stop" }): Promise<unknown> {
+    return this.request("key_trace", params);
+  }
+
+  /**
+   * A guest-side screenshot saved on the guest at `path` (#1359): the agent answers
+   * `{ path, bytes }` and the PNG never crosses the tunnel. The raw answer.
+   */
+  screenshotTo(path: string): Promise<unknown> {
+    return this.request("screenshot", { save_to: path });
   }
 
   /** Depth-limited UIA subtree of the guest's top-level windows. */

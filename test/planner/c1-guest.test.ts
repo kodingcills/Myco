@@ -42,6 +42,8 @@ import {
   C1_PLAN_LOG_LABEL,
   type C1GuestTransport,
   type C1PlanAgent,
+  c1GuestShotPath,
+  c1KeyVk,
   c1PlanProfileDir,
   c1PlanProfileXcu,
   c1ShellGuest,
@@ -267,6 +269,18 @@ interface FakeOptions {
   readonly guestAgent?: "deployed" | "stale" | "no-hash" | "garbled";
   /** #1354: the per-run deploy of the agent in the run's checkout fails. */
   readonly deployFails?: boolean;
+  /**
+   * #1359 (run c1-live-001-r10): myco-agent's key trace (`key_trace`), its `active_cell` read and
+   * its saved screenshot. `hook` (the run's own agent): the trace sees each foreground key as
+   * `SendInput` delivers it to the guest's input system: its modifiers down, the key down and
+   * up, the modifiers up, every event injected; with `cuaKeys: "drop-mods"` only the bare key.
+   * `posted`: the trace sees no event (a key posted to the window, which a low-level hook does
+   * not see). Off (the default): an agent without the ops, so every probe fails and the
+   * guest log keeps an unreadable trace.
+   */
+  readonly keyTrace?: "hook" | "posted";
+  /** #1359: the modifiers the guest reports held before and after the key (a stuck modifier). */
+  readonly stuckMods?: readonly string[];
   /** The one guest set-up stage that fails (each with an error text that names a path). */
   readonly failAt?:
     | "agent-start"
@@ -311,6 +325,27 @@ function fakeGuestHost(vmDir: string, options: FakeOptions = {}) {
   let foreground = cover?.window_id ?? 77;
   /** Each foreground key as it arrived, and the window (by handle) that held the foreground. */
   const foregroundKeys: { key: string; to: number }[] = [];
+  /** #1359: the running key trace (the watched virtual-key code and the events it saw). */
+  let tracing: { vk: number; events: { key: string; down: boolean; injected: boolean }[] } | null =
+    null;
+  const FAKE_VK: Record<string, number> = { enter: 0x0d, escape: 0x1b, tab: 0x09 };
+  const MOD_NAME: Record<string, string> = { ctrl: "ctrl", control: "ctrl", shift: "shift" };
+  /** The events a `SendInput` of `key` gives the guest's input system, as the hook names them. */
+  const injectedEvents = (key: string) => {
+    if (tracing === null || options.keyTrace !== "hook") return;
+    const parts = key.split("+");
+    const last = (parts.pop() ?? "").toLowerCase();
+    const vk = /^[a-z]$/.test(last) ? last.toUpperCase().charCodeAt(0) : (FAKE_VK[last] ?? 0);
+    const mods = parts.map((m) => MOD_NAME[m.toLowerCase()] ?? "other");
+    const ev = (k: string, down: boolean) => ({ key: k, down, injected: true });
+    const own = vk === tracing.vk ? "key" : "other";
+    tracing.events.push(
+      ...mods.map((m) => ev(m, true)),
+      ev(own, true),
+      ev(own, false),
+      ...[...mods].reverse().map((m) => ev(m, false)),
+    );
+  };
 
   const saved =
     options.saved ??
@@ -390,6 +425,8 @@ function fakeGuestHost(vmDir: string, options: FakeOptions = {}) {
           const reached = options.cuaKeys === "drop-mods" ? (parts.at(-1) ?? key) : key;
           // #1350: a foreground key goes to the window holding the foreground.
           foregroundKeys.push({ key: reached, to: foreground });
+          // #1359: the guest's key trace sees what reached its input system.
+          injectedEvents(reached);
           // A key that went to the cover is lost: Calc never sees it.
           if (PID[foreground] === 4242 && options.keysLost !== true)
             calc.act(name, { ...args, key: reached });
@@ -484,6 +521,11 @@ function fakeGuestHost(vmDir: string, options: FakeOptions = {}) {
       log.push(["unoEval", params]);
       if (textImportDialog || options.unoNeverReady)
         throw new Error("UNO socket not answering at C:\\Users\\operator\\secret");
+      // #1359: `uno_eval active_cell` (the run's own agent only): kind, length and digest.
+      if ((params as { call?: unknown }).call === "active_cell") {
+        if (options.keyTrace === undefined) throw new Error(`BAD_REQUEST uno call ${LEAKY}`);
+        return { call: "active_cell", kind: "text", length: 4, digest: sha256("4242") };
+      }
       // `uno_eval is_modified`, as `windows_backend.py` answers it: the open document's flag.
       if ((params as { call?: unknown }).call === "is_modified") {
         if (options.unoModifiedFails === true) throw new Error(LEAKY);
@@ -522,6 +564,25 @@ function fakeGuestHost(vmDir: string, options: FakeOptions = {}) {
         class: CLASS[foreground],
         raised: params.hwnd === undefined ? null : foreground === params.hwnd,
       };
+    },
+    // #1359: myco-agent's key trace and saved screenshot (only with `keyTrace`; otherwise the
+    // agent predates them).
+    async keyTrace(params: { phase: string; vk?: number }) {
+      log.push(["keyTrace", { ...params }]);
+      if (options.keyTrace === undefined) throw new Error(`UNKNOWN_OP key_trace ${LEAKY}`);
+      const mods = options.stuckMods ?? [];
+      if (params.phase === "start") {
+        tracing = { vk: params.vk ?? 0, events: [] };
+        return { mods_down: mods, caret: false };
+      }
+      const events = tracing?.events ?? [];
+      tracing = null;
+      return { events, overflow: 0, mods_down: mods, caret: false };
+    },
+    async screenshotTo(path: string) {
+      log.push(["screenshotTo", path]);
+      if (options.keyTrace === undefined) throw new Error(`BAD_REQUEST save_to ${LEAKY}`);
+      return { path, bytes: 4 };
     },
     async writeFile(path: string, data: Buffer) {
       log.push(["writeFile", path, sha256(data)]);
@@ -2167,6 +2228,7 @@ describe("#1339: every way the model can save, with the guest log a live run rec
           "documentModified",
           "escalated",
           "foreground",
+          "keyTrace",
           "metaSentAsCtrl",
           "outcome",
           "saveTaken",
@@ -2781,5 +2843,215 @@ describe("#1354 (c1-live-001-r9): a C1 run uses the myco-agent in its own checko
       expect(r.code).not.toBe(PLAN_RUN_EXIT.AGENT_FAILED);
       expect(r.trace.outcome).toBeNull();
     }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// #1359 (run c1-live-001-r10): a Ctrl+S delivered to a verified Calc frame still doesn't save
+// ---------------------------------------------------------------------------
+
+describe("#1359 (c1-live-001-r10): the guest's key trace judges a foreground chord's modifiers", () => {
+  type Chord = Record<string, unknown> & { modifier: string };
+  type Action = Record<string, unknown> & { keyTrace: Chord | null; saveTaken: boolean | null };
+  const actions = (r: Run): Action[] => r.trace.agent.guest[0].actions;
+  const CLICK = reply.click();
+  const TYPE = reply.type("4242");
+  /** r10's actions: click, type, click, Ctrl+S (escalated to a verified foreground). */
+  const R10 = [CLICK, TYPE, CLICK, SAVE, reply.done];
+  const SHOT = `C:\\myco\\plan-shots\\${RUN_ID}\\edit-qty-k1.png`;
+  const VERIFIED = {
+    verified: true,
+    atChord: { kind: "target", windowClass: "calc-frame" },
+    after: { kind: "target", windowClass: "calc-frame" },
+  };
+  const ev = (key: string, down: boolean) => ({ key, down, injected: true });
+
+  it("REPRO (H4): r10 replayed with the foreground path dropping Ctrl: the trace sees a bare `s`, and the run halts HARNESS_HALT (guest-chord-modifiers-wrong) at the Save (main: guest-save-not-taken, no trace)", async () => {
+    const r = await liveShell(workspace(ONE_STEP), R10, { cuaKeys: "drop-mods", keyTrace: "hook" });
+    // What the guest did: the Save never reached Calc.
+    expect(r.host.calc.record.saves).toEqual([]);
+    expect(guestCopy(r)).toEqual(QTY_PRISTINE);
+    expect(r.host.foregroundKeys).toEqual([{ key: "s", to: 77 }]);
+    // A delivery fault is never an agent outcome; its code now says which.
+    expect(r.code).toBe(PLAN_RUN_EXIT.HARNESS_HALT);
+    expect(r.trace.outcome).toBeNull();
+    expect(r.trace.refusal).toEqual({
+      stage: HARNESS_FAULT_STAGE,
+      code: "guest-chord-modifiers-wrong",
+      stepId: "edit-qty",
+      detail: HARNESS_FAULT_TEXT,
+    });
+    const log = actions(r);
+    expect(log.map((a) => a.keyTrace)).toEqual([null, null, null, expect.any(Object)]);
+    const save = log[3] as Action;
+    // #1351's verified foreground and #1348's verdict are both kept beside the trace.
+    expect(save).toMatchObject({
+      deliveryMode: "foreground",
+      escalated: true,
+      foreground: VERIFIED,
+      saveTaken: false,
+    });
+    expect(save.keyTrace).toEqual({
+      events: [ev("key", true), ev("key", false)],
+      overflow: 0,
+      modsBefore: [],
+      modsAfter: [],
+      caretBefore: false,
+      caretAfter: false,
+      cellBefore: { kind: "text", length: 4 },
+      cellAfter: { kind: "text", length: 4 },
+      cellSame: true,
+      screenshot: SHOT,
+      modifier: "dropped",
+      editPending: true,
+    });
+    // The agent was asked to watch for `S` (0x53), around the one foreground key.
+    const probes = r.host.log.filter((l) => l[0] === "keyTrace" || l[0] === "screenshotTo");
+    expect(probes).toEqual([
+      ["keyTrace", { phase: "start", vk: 0x53 }],
+      ["keyTrace", { phase: "stop" }],
+      ["screenshotTo", SHOT],
+    ]);
+  });
+
+  it("control: the same run with the chord delivered whole: the trace sees Ctrl held at `s`, Calc saves, ALL_VERIFIED", async () => {
+    const r = await liveShell(workspace(ONE_STEP), R10, { cuaKeys: "faithful", keyTrace: "hook" });
+    expect(r.code).toBe(PLAN_RUN_EXIT.ALL_VERIFIED);
+    expect(r.host.calc.record.saves).toEqual(["written"]);
+    const save = actions(r)[3] as Action;
+    expect(save.saveTaken).toBe(true);
+    expect(save.keyTrace).toMatchObject({
+      events: [ev("ctrl", true), ev("key", true), ev("key", false), ev("ctrl", false)],
+      modifier: "held",
+      editPending: true,
+    });
+  });
+
+  it("the key posted rather than injected (the trace sees nothing): `no-key-events`, and #1348's halt still fires on a Save that did not take", async () => {
+    const r = await liveShell(workspace(ONE_STEP), R10, {
+      cuaKeys: "drop-mods",
+      keyTrace: "posted",
+    });
+    expect(r.code).toBe(PLAN_RUN_EXIT.HARNESS_HALT);
+    expect(r.trace.refusal?.code).toBe("guest-save-not-taken");
+    expect(actions(r)[3]?.keyTrace).toMatchObject({ events: [], modifier: "no-key-events" });
+  });
+
+  it("an agent without the probes: the trace is unreadable, nothing else changes (main's halt on a lost Save)", async () => {
+    const r = await liveShell(workspace(ONE_STEP), R10, { cuaKeys: "drop-mods" });
+    expect(r.code).toBe(PLAN_RUN_EXIT.HARNESS_HALT);
+    expect(r.trace.refusal?.code).toBe("guest-save-not-taken");
+    expect(actions(r)[3]?.keyTrace).toEqual({
+      events: null,
+      overflow: null,
+      modsBefore: null,
+      modsAfter: null,
+      caretBefore: null,
+      caretAfter: null,
+      cellBefore: null,
+      cellAfter: null,
+      cellSame: null,
+      screenshot: null,
+      modifier: "unreadable",
+      editPending: true,
+    });
+    // The key was still sent, once, in the foreground.
+    expect(r.host.foregroundKeys).toEqual([{ key: "s", to: 77 }]);
+  });
+
+  it("a modifier stuck down beside the chord's own (Ctrl+Alt+S arrives): `extra`, HARNESS_HALT (guest-chord-modifiers-wrong)", async () => {
+    const r = await liveShell(workspace(ONE_STEP), R10, {
+      cuaKeys: "drop-mods",
+      keyTrace: "hook",
+      stuckMods: ["ctrl", "alt"],
+    });
+    expect(r.code).toBe(PLAN_RUN_EXIT.HARNESS_HALT);
+    expect(r.trace.refusal?.code).toBe("guest-chord-modifiers-wrong");
+    expect(actions(r)[3]?.keyTrace).toMatchObject({
+      modsBefore: ["ctrl", "alt"],
+      modifier: "extra",
+    });
+  });
+
+  it("a stuck Ctrl with the modifier dropped still reads `held` (Calc sees Ctrl+S): the halt is #1348's, not the chord's", async () => {
+    const r = await liveShell(workspace(ONE_STEP), R10, {
+      cuaKeys: "drop-mods",
+      keyTrace: "hook",
+      stuckMods: ["ctrl"],
+    });
+    expect(r.trace.refusal?.code).toBe("guest-save-not-taken");
+    expect(actions(r)[3]?.keyTrace).toMatchObject({ modifier: "held" });
+  });
+
+  it("a non-Save chord that loses its modifier (Ctrl+Z arrives as `z`) halts too: the harness sent another key", async () => {
+    const r = await liveShell(workspace(ONE_STEP), [CLICK, reply.key("ctrl+z"), reply.done], {
+      cuaKeys: "drop-mods",
+      keyTrace: "hook",
+    });
+    expect(r.code).toBe(PLAN_RUN_EXIT.HARNESS_HALT);
+    expect(r.trace.refusal?.code).toBe("guest-chord-modifiers-wrong");
+    expect(actions(r)[1]).toMatchObject({ saveTaken: null, keyTrace: { modifier: "dropped" } });
+  });
+
+  it("a plain key needs no modifier (Enter): `none-needed`, the edit committed", async () => {
+    const r = await liveShell(
+      workspace(ONE_STEP),
+      [CLICK, TYPE, reply.key("enter"), SAVE, reply.done],
+      { cuaKeys: "faithful", keyTrace: "hook" },
+    );
+    expect(r.code).toBe(PLAN_RUN_EXIT.ALL_VERIFIED);
+    const log = actions(r);
+    expect(log[2]?.keyTrace).toMatchObject({
+      events: [ev("key", true), ev("key", false)],
+      modifier: "none-needed",
+      editPending: true,
+      screenshot: SHOT,
+    });
+    expect(log[3]?.keyTrace).toMatchObject({ modifier: "held", editPending: false });
+  });
+
+  it("a key Cua delivers in the background has no trace (`keyTrace: null`)", async () => {
+    const r = await liveShell(workspace(ONE_STEP), [CLICK, TYPE, SAVE, reply.done], {
+      keyTrace: "hook",
+    });
+    expect(r.code).toBe(PLAN_RUN_EXIT.ALL_VERIFIED);
+    expect(actions(r).map((a) => a.keyTrace)).toEqual([null, null, null]);
+    expect(r.host.log.some((l) => l[0] === "keyTrace")).toBe(false);
+  });
+
+  it.each([
+    ["ctrl+s", 0x53],
+    ["Control+S", 0x53],
+    ["meta+z", 0x5a],
+    ["ctrl+shift+7", 0x37],
+    ["enter", 0x0d],
+    ["Return", 0x0d],
+    ["escape", 0x1b],
+    ["space", 0x20],
+    ["f2", 0x71],
+    ["F12", 0x7b],
+    ["pagedown", 0x22],
+    ["ctrl+;", null],
+    ["f25", null],
+    ["ctrl+", null],
+  ] as const)("the key trace watches %s as virtual key %s", (key, vk) => {
+    expect(c1KeyVk(key)).toBe(vk);
+  });
+
+  it("a shot path is under the shot root, per run and step, and refuses an unsafe step id", () => {
+    expect(c1GuestShotPath(RUN_ID, "edit-qty", 2)).toBe(
+      `C:\\myco\\plan-shots\\${RUN_ID}\\edit-qty-k2.png`,
+    );
+    for (const bad of ["..", "a\\b", "a b", ""])
+      expect(() => c1GuestShotPath(RUN_ID, bad, 1)).toThrow();
+  });
+
+  it("the trace is closed codes and counts only: no typed text, key, digest, handle or path but the shot's", async () => {
+    const r = await liveShell(workspace(ONE_STEP), R10, { cuaKeys: "drop-mods", keyTrace: "hook" });
+    const text = JSON.stringify(r.trace.agent.guest);
+    for (const leak of ["4242", sha256("4242"), "ctrl+", '"s"', "secret-path", "SALFRAME", "csv"])
+      expect(text).not.toContain(leak);
+    // The one path kept is the shot's, under the shot root.
+    expect(text.match(/C:\\\\myco\\\\[a-z-]+/g)).toEqual(["C:\\\\myco\\\\plan-shots"]);
   });
 });
