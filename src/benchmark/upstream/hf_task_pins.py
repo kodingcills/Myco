@@ -22,10 +22,13 @@ other task keeps ``hf_asset_pin``'s rule unchanged: this module hands it every o
   ``hf_asset_pin.pin_example`` unchanged.
 - ``install_fetch_guard()``: ``hf_asset_pin``'s fetch guard, judged by ``check_hop``, which also
   accepts the 24 pinned URLs (and their same-revision resolve-cache and CDN redirect hops, as
-  ``hf_asset_pin`` accepts for its own revision). A request chain that reached one of them
-  returns only when the response body is exactly the pinned bytes: a different size raises
-  ``HF_ASSET_SIZE_MISMATCH`` and different bytes of the same size ``HF_ASSET_SHA256_MISMATCH``,
-  before the caller sees the response. A pinned file that drifts is refused, never scored.
+  ``hf_asset_pin`` accepts for its own revision). Any other Hugging Face URL that names one of
+  the two tasks, at any revision (881deb30's ``e28460ae…`` copies, or a file the table does not
+  list), is refused ``HF_FETCH_UNPINNED`` before it is sent. A request chain that reached a
+  pinned URL returns only when the response body is exactly that file's pinned bytes: a
+  different size raises ``HF_ASSET_SIZE_MISMATCH`` and different bytes of the same size
+  ``HF_ASSET_SHA256_MISMATCH``, before the caller sees the response; a chain that reaches a
+  second, different pinned URL is refused. A pinned file that drifts is refused, never scored.
 
 ``hf_asset_pin.py`` itself is not changed: its SHA-256 is pinned for R1 run stamps
 (``OSWORLD_HF_ASSETS.moduleSha256`` in pins.ts, checked by r1-grade.ts). This module is used by
@@ -196,12 +199,33 @@ def _cache_hop_ok(url, entry):
             and bool(hf._ETAG.fullmatch(pairs[1][1])))
 
 
+def _names_pinned_task(url):
+    """True for a Hugging Face URL (any hub host, the resolve cache or a CDN host) whose text,
+    percent-decoded until it no longer changes and in lower case, holds the id of a task in
+    ``TASK_PINS``: any revision, any file, any encoding of the task's directory."""
+    if not hf.is_hf_url(url):
+        return False
+    text = url
+    for _ in range(8):
+        decoded = unquote(text)
+        if decoded == text:
+            break
+        text = decoded
+    else:
+        return True  # still changing: fail closed
+    text = text.lower()
+    return any(task_id in text for task_id in TASK_PINS)
+
+
 def check_hop(url, prev=None):
     """``hf_asset_pin.check_hop``, plus the pinned URLs of ``TASK_PINS``.
 
     A pinned URL is accepted anywhere, with state ``("task", url)``. After it only its own
     resolve-cache hop (``("task-cache", url)``) or a CDN hop; after its resolve-cache hop only a
-    CDN hop. Every other hop is judged by ``hf_asset_pin.check_hop`` unchanged.
+    CDN hop. Any other Hugging Face URL that names a ``TASK_PINS`` task (``_names_pinned_task``:
+    at any revision, including ``hf_asset_pin``'s own, so 881deb30's ``e28460ae…`` copies and
+    any file the table does not list) is refused, ``HF_FETCH_UNPINNED``. Every other hop is
+    judged by ``hf_asset_pin.check_hop`` unchanged.
     """
     if isinstance(url, bytes):
         url = url.decode("utf-8", "replace")
@@ -216,6 +240,8 @@ def check_hop(url, prev=None):
     if kind in ("task", "task-cache"):
         if hf._cdn_hop_ok(url):
             return ("cdn", None)
+        raise hf.HfPinRefused(hf.FETCH_UNPINNED)
+    if _names_pinned_task(url):
         raise hf.HfPinRefused(hf.FETCH_UNPINNED)
     return hf.check_hop(url, prev)
 
@@ -258,9 +284,13 @@ def install_fetch_guard(requests_module=None):
         chain = _CHAIN.__dict__.setdefault("chains", [])
         if chain:  # a redirect hop of the chain the outer send started
             state = check_hop(url, chain[-1]["state"])
-            chain[-1]["state"] = state
             if state[0] == "task":
+                # One pinned file per chain: a pinned URL that redirects to another pinned URL
+                # would have its bytes judged against the other file's pin.
+                if chain[-1]["pinned"] not in (None, state[1]):
+                    raise hf.HfPinRefused(hf.FETCH_UNPINNED)
                 chain[-1]["pinned"] = state[1]
+            chain[-1]["state"] = state
             return original_send(self, prepared, *args, **kwargs)
         state = check_hop(url, None)
         chain.append({"state": state, "pinned": state[1] if state[0] == "task" else None})

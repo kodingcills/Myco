@@ -54,7 +54,7 @@ it("pins 47f7c0ce and 881deb30 per task, by SHA-256 and size, and refuses any dr
   );
   expect(result.error).toBeUndefined();
   expect(result.status, result.stderr).toBe(0);
-  expect(result.stderr).toMatch(/Ran 11 tests/);
+  expect(result.stderr).toMatch(/Ran 17 tests/);
 });
 
 it("leaves hf_asset_pin.py, whose digest R1 run stamps pin, byte-identical", () => {

@@ -10,6 +10,7 @@ connect and name lookup, and the fetch guard is installed on fake ``requests`` m
 
 import hashlib
 import json
+import os
 import sys
 import types
 import unittest
@@ -30,6 +31,9 @@ sys.addaudithook(no_network)
 sys.path.insert(0, UPSTREAM_DIR)
 import hf_asset_pin as hf  # noqa: E402
 import hf_task_pins as tp  # noqa: E402
+
+sys.path.insert(0, str(Path(UPSTREAM_DIR) / "fleet"))
+import osworld_parity as parity  # noqa: E402
 
 T47 = "47f7c0ce-a5fb-4100-a5e6-65cd0e7429e5"
 T88 = "881deb30-9549-4583-a841-8270c65f2a17"
@@ -349,8 +353,8 @@ class VerifyAndGuardTest(unittest.TestCase):
             BASE + "main/multi_apps/" + T88 + "/ecs15.pdf": "refused:" + hf.FETCH_UNPINNED,
             BASE + OWN88 + "/multi_apps/" + T88 + "/not-pinned.pdf": "refused:" + hf.FETCH_UNPINNED,
             BASE + OWN47 + "/multi_apps/" + T47 + "/landscape.mp4": "refused:" + hf.FETCH_UNPINNED,
-            BASE + E28 + "/multi_apps/" + T88 + "/supported_rate_gt.xlsx": b"any",
             e28_other: b"any",
+            BASE + E28 + "/multi_apps/other-task/a.xlsx": b"any",
             "https://example.invalid/a": b"any",
             "https://us.aws.cdn.hf.co/x": "refused:" + hf.FETCH_UNPINNED,
         }
@@ -359,6 +363,97 @@ class VerifyAndGuardTest(unittest.TestCase):
             self.assertEqual(self.outcome(s.request, "GET", url), want, url)
             self.assertEqual(want.startswith("refused:") if isinstance(want, str) else False,
                              refused(hf.check_fetch, url) is not None, url)
+
+    def test_no_url_to_a_pinned_tasks_dir_is_accepted_unless_it_is_a_pin(self):
+        # #1356 round 1, B1: hf_asset_pin's guard accepts any resolve URL at e28460ae, so these
+        # reached the network with no byte check. The ruling never uses 881deb30's e28460ae
+        # copies (supported_rate_gt.xlsx is its expected output) and pins only the 24 files.
+        def d(rev, task_id, name):
+            return BASE + rev + "/multi_apps/" + task_id + "/" + name
+
+        hub_alias = "https://hf.co/datasets/xlangai/ubuntu_osworld_file_cache/resolve/"
+        e28_cache = ("https://huggingface.co/api/resolve-cache/datasets/xlangai/ubuntu_osworld_file_cache/"
+                     + E28 + "/multi_apps%2F" + T88 + "%2Fsupported_rate_gt.xlsx?x=&etag=%22" + "a" * 40 + "%22")
+        urls = {
+            # the verifier's repro rows: each was accepted by hf_asset_pin's rule
+            "88 gt @e28": d(E28, T88, "supported_rate_gt.xlsx"),
+            "88 rate @e28": d(E28, T88, "supported_rate.xlsx"),
+            "88 ecs15 @e28": d(E28, T88, "ecs15.pdf"),
+            "47 unlisted @e28": d(E28, T47, "other.png"),
+            # any revision, any listed or unlisted file, any encoding of the directory
+            "88 unlisted @own": d(OWN88, T88, "other.png"),
+            "88 gt @main": d("main", T88, "supported_rate_gt.xlsx"),
+            "47 png @own47": d(OWN47, T47, "landscape_8s.png"),
+            "47 png @88": d(OWN88, T47, "landscape_8s.png"),
+            "88 gt @e28 encoded dash": d(E28, T88.replace("-", "%2D", 1), "supported_rate_gt.xlsx"),
+            "88 gt @e28 double encoded": d(E28, T88.replace("-", "%252D", 1), "supported_rate_gt.xlsx"),
+            "88 gt @e28 upper": d(E28, T88.upper(), "supported_rate_gt.xlsx"),
+            "88 gt @e28 encoded slash": BASE + E28 + "/multi_apps%2F" + T88 + "/supported_rate_gt.xlsx",
+            "88 gt @e28 alias host": hub_alias + E28 + "/multi_apps/" + T88 + "/supported_rate_gt.xlsx",
+            "88 gt @e28 cache": e28_cache,
+            "88 pinned + query": d(OWN88, T88, "supported_rate_gt.xlsx") + "?download=1",
+        }
+        for name, url in urls.items():
+            self.assertNotIn(url, tp.PINNED_URLS, name)
+            self.assertEqual(refused(tp.check_hop, url), hf.FETCH_UNPINNED, name)
+            # ... as a first hop, and as a redirect hop of any chain, never sent.
+            for prev in (("other", None), ("pinned", "libreoffice_calc/t/a.xlsx"), ("cdn", None)):
+                self.assertEqual(refused(tp.check_hop, url, prev), hf.FETCH_UNPINNED, name)
+            s, cls = self.guard(bodies={url: b"\0" * 6562})
+            self.assertEqual(self.outcome(s.request, "GET", url), "refused:" + hf.FETCH_UNPINNED, name)
+            self.assertEqual(self.outcome(s.send, Prepared(url)), "refused:" + hf.FETCH_UNPINNED, name)
+            s, cls = self.guard(routes={"https://example.invalid/a": url}, bodies={url: b"x"})
+            self.assertEqual(self.outcome(s.request, "GET", "https://example.invalid/a"),
+                             "refused:" + hf.FETCH_UNPINNED, name)
+            self.assertEqual(cls.calls, ["https://example.invalid/a"], name)
+        # The same file at its pinned revision is accepted (and then byte-checked).
+        self.assertEqual(tp.check_hop(d(OWN88, T88, "supported_rate_gt.xlsx")),
+                         ("task", d(OWN88, T88, "supported_rate_gt.xlsx")))
+        self.assertEqual(tp.check_hop(d(E28, T47, "landscape_8s.png")),
+                         ("task", d(E28, T47, "landscape_8s.png")))
+        # No other R2 primary task's Hugging Face URL names either task, so none is affected.
+        for t in PRIMARY:
+            if t["taskId"] in (T47, T88):
+                continue
+            for u in hf_urls(raw(t["taskId"])):
+                self.assertFalse(tp._names_pinned_task(u), u)
+
+    def test_a_chain_reaches_at_most_one_pinned_file(self):
+        # #1356 round 1, N6: pinned A redirecting to pinned B would be judged against B's pin.
+        a = BASE + OWN88 + "/multi_apps/" + T88 + "/ecs15.pdf"
+        b = BASE + OWN88 + "/multi_apps/" + T88 + "/supported_rate_gt.xlsx"
+        size, sha = tp.TASK_PINS[T88]["files"]["supported_rate_gt.xlsx"]
+        s, cls = self.guard(routes={a: b}, bodies={b: b"\0" * size})
+        self.assertEqual(self.outcome(s.request, "GET", a), "refused:" + hf.FETCH_UNPINNED)
+        self.assertEqual(cls.calls, [a])
+        # A non-HF start, or an hf_asset_pin chain, that redirects to one pinned URL is still
+        # judged against that URL's pin.
+        s, _ = self.guard(routes={"https://example.invalid/a": b}, bodies={b: b"\0" * size})
+        self.assertEqual(self.outcome(s.request, "GET", "https://example.invalid/a"),
+                         "refused:" + tp.SHA256_MISMATCH)
+
+    def test_the_task_cache_hop_must_have_the_recorded_query(self):
+        # #1356 round 1, N1: the resolve-cache hop's query shape and etag are judged.
+        seg = "multi_apps%2F" + T88 + "%2Fecs15.pdf"
+        qkey = ("%2Fdatasets%2Fxlangai%2Fubuntu_osworld_file_cache%2Fresolve%2F" + OWN88 + "%2F" + seg)
+        head = ("https://huggingface.co/api/resolve-cache/datasets/xlangai/ubuntu_osworld_file_cache/"
+                + OWN88 + "/" + seg)
+        good = head + "?" + qkey + "=&etag=%22" + "a" * 40 + "%22"
+        prev = ("task", self.URL)
+        with TablePatch(self.TABLE):
+            self.assertEqual(tp.check_hop(good, prev), ("task-cache", self.URL))
+            bad = {
+                "no query": head,
+                "bad etag": head + "?" + qkey + "=&etag=%22" + "g" * 40 + "%22",
+                "unquoted etag": head + "?" + qkey + "=&etag=" + "a" * 40,
+                "other key": head + "?" + qkey + "=&tag=%22" + "a" * 40 + "%22",
+                "extra pair": good + "&x=1",
+                "other resolve path": head + "?" + qkey.replace(OWN88, E28) + "=&etag=%22" + "a" * 40 + "%22",
+                "value on path": head + "?" + qkey + "=1&etag=%22" + "a" * 40 + "%22",
+                "fragment": good + "#x",
+            }
+            for name, url in bad.items():
+                self.assertEqual(refused(tp.check_hop, url, prev), hf.FETCH_UNPINNED, name)
 
     def test_install_is_idempotent_marked_and_never_shadowed(self):
         module, session = fake_requests({}, {})
@@ -384,6 +479,107 @@ class VerifyAndGuardTest(unittest.TestCase):
 
     def test_no_network(self):
         self.assertEqual(NETWORK, [])
+
+
+class RealEnvFactoryTest(unittest.TestCase):
+    """#1356 round 1, B2: the real-run entry point, ``osworld_parity.real_env_factory``, installs
+    this module's guard, so a drifted pinned file is refused on the real path too. Step 4 of
+    r2-setup-check hashes only setup downloads: each task's evaluator-only reference (881deb30's
+    expected output ``supported_rate_gt.xlsx``, 47f7c0ce's ``landscape_8s.png``) is pinned by
+    this guard alone. With a fake ``requests`` and a fake ``desktop_env.desktop_env``, as
+    osworld_fleet_check.py's #1021 B3 test does."""
+
+    EVALUATOR_ONLY = (
+        (T88, OWN88, "supported_rate_gt.xlsx"),
+        (T47, E28, "landscape_8s.png"),
+    )
+
+    def run_factory(self, routes, bodies):
+        import importlib.abc  # noqa: PLC0415
+        import importlib.machinery  # noqa: PLC0415
+
+        module, session = fake_requests(routes, bodies)
+        made = {}
+
+        class FakeDesktopEnv:
+            def __init__(self, **kwargs):
+                made.update(kwargs)
+
+        class Loader(importlib.abc.Loader):
+            def create_module(self, spec):
+                return None
+
+            def exec_module(self, mod):
+                mod.DesktopEnv = FakeDesktopEnv
+
+        class Finder(importlib.abc.MetaPathFinder):
+            def find_spec(self, name, path=None, target=None):
+                if name == "desktop_env":
+                    return importlib.machinery.ModuleSpec(name, Loader(), is_package=True)
+                if name == "desktop_env.desktop_env":
+                    return importlib.machinery.ModuleSpec(name, Loader())
+                return None
+
+        saved = {k: sys.modules.pop(k, None)
+                 for k in ("requests", "desktop_env", "desktop_env.desktop_env")}
+        saved_path = list(sys.path)
+        saved_env = os.environ.pop(parity.RECORDING_UPDATE_ENV, None)
+        finder = Finder()
+        sys.modules["requests"] = module
+        sys.meta_path.insert(0, finder)
+        try:
+            parity.real_env_factory(str(OSWORLD), "myco-fleet")()
+        finally:
+            sys.meta_path.remove(finder)
+            sys.path[:] = saved_path
+            if saved_env is not None:
+                os.environ[parity.RECORDING_UPDATE_ENV] = saved_env
+            for k, v in saved.items():
+                if v is None:
+                    sys.modules.pop(k, None)
+                else:
+                    sys.modules[k] = v
+        self.assertEqual(made.get("provider_name"), "myco-fleet")
+        return session(), session
+
+    def fetch(self, s, url):
+        try:
+            return s.request("GET", url).content
+        except hf.HfPinRefused as exc:
+            return "refused:" + exc.code
+
+    def test_the_real_factory_refuses_a_drifted_evaluator_only_file(self):
+        for task_id, rev, name in self.EVALUATOR_ONLY:
+            url = BASE + rev + "/multi_apps/" + task_id + "/" + name
+            self.assertIn(url, tp.PINNED_URLS, name)
+            size, sha = tp.TASK_PINS[task_id]["files"][name]
+            for body, code in ((b"\0" * size, tp.SHA256_MISMATCH),
+                               (b"\0" * (size + 1), tp.SIZE_MISMATCH),
+                               (b"\0" * (size - 1), tp.SIZE_MISMATCH),
+                               (b"", tp.SIZE_MISMATCH)):
+                s, cls = self.run_factory({}, {url: body})
+                self.assertEqual(self.fetch(s, url), "refused:" + code, (name, len(body)))
+                self.assertEqual(cls.calls, [url], name)
+            # ... also through the recorded CDN redirect form.
+            cdn = "https://us.aws.cdn.hf.co/xet-bridge-us/x/y?Signature=x"
+            s, _ = self.run_factory({url: cdn}, {cdn: b"\0" * size})
+            self.assertEqual(self.fetch(s, url), "refused:" + tp.SHA256_MISMATCH, name)
+
+    def test_the_real_factory_returns_exactly_the_pinned_bytes(self):
+        good = b"pinned bytes"
+        for task_id, rev, name in self.EVALUATOR_ONLY:
+            url = BASE + rev + "/multi_apps/" + task_id + "/" + name
+            table = {url: dict(tp.PINNED_URLS[url], size=len(good),
+                               sha256=hashlib.sha256(good).hexdigest())}
+            with TablePatch(table):
+                s, _ = self.run_factory({}, {url: good})
+                self.assertEqual(self.fetch(s, url), good, name)
+
+    def test_the_real_factory_refuses_881deb30s_e28460ae_expected_output(self):
+        url = BASE + E28 + "/multi_apps/" + T88 + "/supported_rate_gt.xlsx"
+        s, cls = self.run_factory({}, {url: b"\0" * 6562})
+        self.assertEqual(self.fetch(s, url), "refused:" + hf.FETCH_UNPINNED)
+        self.assertEqual(cls.calls, [])
 
 
 if __name__ == "__main__":
