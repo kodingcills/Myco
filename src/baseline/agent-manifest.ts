@@ -2,10 +2,10 @@
  * The myco-agent's identity (#1354, Track V): the manifest hash of its `myco_agent/**` sources.
  *
  * C1 r9 (`c1-live-001-r9`) ran the myco-agent frozen in the `cua-c1-base` snapshot
- * (2026-11-22), not the agent at the run's commit, so #1351's guest-side `foreground()` never
+ * (2026-11-22), not the agent in the run's checkout, so #1351's guest-side `foreground()` never
  * reached the guest. The agent now reports this hash of its own package in `ping`
  * (`agent/myco_agent/manifest.py`, `agent_manifest`), and the C1 run computes it here over the
- * package at its own commit and refuses any other answer (`src/planner/c1-guest.ts`).
+ * package in its own checkout (the working tree the deploy copies) and refuses any other answer (`src/planner/c1-guest.ts`).
  *
  * The manifest, the same on both sides: one line per regular file under the package folder,
  * `<sha256 hex>  myco_agent/<path with / separators>\n`, sorted by path; `__pycache__` folders,

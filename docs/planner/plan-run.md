@@ -1119,7 +1119,7 @@ read. Then:
 
 1. Once per run: the Cua driver check over `vssh` (six tries two seconds apart; a driver that
    never answers halts the run `HARNESS_HALT`, where the sweep only records it), the
-   myco-agent at the run's commit deployed (#1354, below), myco-agent started in the guest's
+   myco-agent in the run's checkout deployed (#1354, below), myco-agent started in the guest's
    Session 1, the agent token read from the guest, the ssh tunnel (`SshTunnel` with the
    folder's `ssh_config`), the agent ping (fifteen tries), and the agent's identity checked.
 2. Per step: the previous step's Cua channel closed and any Calc left open ended (the sweep's
@@ -1148,12 +1148,15 @@ token never goes into the environment, an argv, a log line, the run trace or the
 starts, the environment before and after, the trace file, stdout, stderr, every guest log line
 and every file the run leaves.
 
-**The myco-agent at the run's commit (#1354).** Run `c1-live-001-r9` halted
+**The myco-agent in the run's checkout (#1354).** Run `c1-live-001-r9` halted
 `guest-foreground-unverified` because the guest ran the myco-agent frozen in the `cua-c1-base`
 snapshot (2026-11-22), which lacks #1351's `foreground()`: the run started the agent from the
-install, and the install is whatever the snapshot holds. Now the run's once-per-run set-up:
+install, and the install is whatever the snapshot holds. "The run's checkout" here means the
+`agent/` tree of the checkout `myco` runs from, as it is on disk: its working tree, uncommitted
+edits included, not the commit. The deploy copies that tree and the hash covers it, so the two
+always agree; on a clean checkout it is the commit's tree. Now the run's once-per-run set-up:
 
-1. hashes `agent/myco_agent/**` at the run's commit (`src/baseline/agent-manifest.ts`: one
+1. hashes `agent/myco_agent/**` in the run's checkout (`src/baseline/agent-manifest.ts`: one
    `<sha256>  myco_agent/<path>` line per file, sorted by path, `__pycache__` and `.pyc`/`.pyo`
    left out, then the sha256 of those lines);
 2. deploys that tree over the snapshot's, after the driver check and before the agent starts:
@@ -1235,8 +1238,8 @@ coordinator ruling on #1327 round 1). It was listed as the agent's at 87aa964a.
 | The step's policy guard does not start, or the config changed after it was checked | `desktop-setup-policy` | harness |
 | A guest path cannot be built (also refused before approval) | `desktop-setup-target` | harness |
 | A step names another VM folder | `guest-setup-vm` | harness |
-| Once per run: the Cua driver, the agent deploy at the run's commit, myco-agent start, token read, tunnel, ping | `guest-setup-driver`, `-agent-deploy`, `-agent-start`, `-token`, `-tunnel`, `-ping` | harness |
-| Once per run: the guest's myco-agent reports another manifest hash than the run's commit, none, or not a hash (#1354, C1 r9) | `guest-setup-agent-identity` | harness |
+| Once per run: the Cua driver, the agent deploy in the run's checkout, myco-agent start, token read, tunnel, ping | `guest-setup-driver`, `-agent-deploy`, `-agent-start`, `-token`, `-tunnel`, `-ping` | harness |
+| Once per run: the guest's myco-agent reports another manifest hash than the agent tree in the run's checkout, none, or not a hash (#1354, C1 r9) | `guest-setup-agent-identity` | harness |
 | The host working copy is not a regular file, is over 8 MiB or changes while read | `guest-setup-working-copy` | harness |
 | The previous channel cannot be closed, or Calc left open cannot be ended (the kill throws, or reports `errors`, even with some pids in `killed`), before the working copy is written to the guest and before Calc is launched again | `guest-setup-cleanup` | harness |
 | The working copy does not land on the guest byte for byte | `guest-setup-stage` | harness |
@@ -1322,19 +1325,23 @@ myco plan preflight --guest-vm <dir> --evidence-root <dir>
    policy config is ever read.
 2. **The run's own set-up.** `c1ShellGuest(...).preflight` runs the same function a run's first
    step runs (one shared function, not a copy), in seven stages: `driver` (the Cua driver check),
-   `agent-deploy` (the myco-agent at this commit deployed, #1354), `agent-start` (myco-agent
+   `agent-deploy` (the myco-agent in this checkout deployed, #1354), `agent-start` (myco-agent
    started in Session 1), `token` (the agent token read and kept in memory, handed only to the
    agent client), `tunnel` (the ssh tunnel), `ping` (the agent ping) and `agent-identity` (the
-   manifest hash the agent reports equals this commit's). The first stage that fails ends the
+   manifest hash the agent reports equals this checkout's). The first stage that fails ends the
    preflight; no later stage runs.
 3. **The tunnel is closed**, ready or not. Nothing is staged, no Calc is launched, no Cua
-   channel is opened, nothing is written on the host, the only guest write is the agent package
-   the deploy copies, and the VM is never reset.
+   channel is opened, nothing is written on the host, and the VM is never reset.
+
+**The preflight is not read-only on the guest (#1354).** Its `agent-deploy` stage stops every
+running `python.exe -m myco_agent` and replaces `C:\Program Files\Myco\agent\myco_agent` with
+this checkout's package. That is its only guest write; it writes no token, installs no wheels and
+registers no task.
 
 It prints one `myco.planner.preflight-result/1` document on stdout:
 `{ schema, exit: { code, name }, passed: [<stage>...], failed: <stage> | null, agent }`, where
 `agent` is `{ expected, reported, match }` as in the run trace (#1354; null only when this
-commit's agent tree could not be hashed), and one line on
+checkout's agent tree could not be hashed), and one line on
 stderr: `myco plan preflight: READY (exit 0)` or `myco plan preflight: GUEST_NOT_READY at <stage>
 (exit 11)`. A failure is reported by its stage name only, never by its error text, a path or the
 token. Exits: 0 `READY`; 3 `USAGE`; 9 for an unexpected failure; 11 `GUEST_NOT_READY`, the

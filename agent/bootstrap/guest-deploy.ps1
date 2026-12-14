@@ -16,7 +16,7 @@ if ($Stage -eq 'prepare-agent') {
     # or one an earlier preflight started), so the agent the run starts next
     # runs the copied code and owns the port; a stale agent left holding it
     # would answer the run's ping with its own manifest hash. Then remove the
-    # old package, so no file the run's commit lacks survives the copy. Only
+    # old package, so no file the run's agent tree lacks survives the copy. Only
     # python.exe processes started with `-m myco_agent` are stopped. The token
     # file is left as it is.
     $running = @(Get-CimInstance Win32_Process -Filter "Name = 'python.exe'" |

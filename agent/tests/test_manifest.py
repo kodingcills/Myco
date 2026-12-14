@@ -14,17 +14,29 @@ from myco_agent.manifest import manifest_hash, manifest_lines, own_manifest
 from myco_agent.protocol import handle_request
 
 # The same files, bytes and paths as GOLDEN_FILES in test/baseline/agent-manifest.test.ts.
+# The tree tells the global sort by path from any walk order (#1355 round 1, N3):
+# - ``a.py`` sorts before ``a/x.py`` ("." < "/"), but a walk that sorts each folder visits the
+#   folder ``a`` before the file ``a.py``.
+# - ``z.py`` sorts after ``sub/...``, but ``os.walk`` yields a folder's own files before its
+#   subfolders, so without the final sort ``z.py`` comes too early.
+# - ``__pycache__`` holds a file that is not ``.pyc``, so only leaving the folder out drops it.
 GOLDEN_FILES = {
-    "__init__.py": b"A = 1\n",
-    "ops.py": b"def ping():\r\n    return 'pong'\r\n",
+    "z.py": b"last by path\n",
     "sub/deep.py": b"",
+    "ops.py": b"def ping():\r\n    return 'pong'\r\n",
+    "a/x.py": b"in the folder a\n",
+    "__init__.py": b"A = 1\n",
     "sub/Z.txt": b"upper case sorts first\n",
+    "a.py": b"beside the folder a\n",
     "__pycache__/ops.cpython-313.pyc": b"compiled, left out",
+    "__pycache__/notes.txt": b"not .pyc, left out with its folder\n",
+    "__pycache__/ops.cpython-313.pyc.1234": b"a temp file, left out with its folder",
     "sub/__pycache__/deep.cpython-313.pyc": b"compiled, left out",
+    "sub/__pycache__/notes.txt": b"not .pyc, left out with its folder\n",
     "stale.pyc": b"left out",
     "old.pyo": b"left out",
 }
-GOLDEN = "caed9cab7f00617afcfd2e65b1a7145bee1873d20592e512ac50b1b09c4cccc6"
+GOLDEN = "14e5fce2e0f55bea223593e0383f4f030269405f98524426fed6be3956affefc"
 
 PACKAGE_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "myco_agent")
 
@@ -42,9 +54,12 @@ def test_golden_tree_matches_the_host(tmp_path):
     pkg = golden_tree(tmp_path)
     assert [line.split("  ")[1] for line in manifest_lines(pkg)] == [
         "myco_agent/__init__.py",
+        "myco_agent/a.py",
+        "myco_agent/a/x.py",
         "myco_agent/ops.py",
         "myco_agent/sub/Z.txt",
         "myco_agent/sub/deep.py",
+        "myco_agent/z.py",
     ]
     assert manifest_lines(pkg)[0] == (
         hashlib.sha256(b"A = 1\n").hexdigest() + "  myco_agent/__init__.py"

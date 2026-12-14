@@ -1,9 +1,9 @@
 """The agent's own identity (#1354): a manifest hash of its ``myco_agent/**`` sources.
 
-``ping`` reports it as ``agent_manifest``. The host computes the same hash over the package at
-the run's commit (``src/baseline/agent-manifest.ts``) and refuses a C1 run whose guest agent
-reports any other hash, or none: C1 r9 ran the snapshot's 2026-11-22 agent, not the agent at its
-own commit.
+``ping`` reports it as ``agent_manifest``. The host computes the same hash over the package in
+the run's checkout, the working tree it deploys (``src/baseline/agent-manifest.ts``), and refuses
+a C1 run whose guest agent reports any other hash, or none: C1 r9 ran the snapshot's 2026-11-22
+agent, not the agent the run was started from.
 
 The manifest is one line per regular file under the package folder,
 ``<sha256 hex>  myco_agent/<path with / separators>``, each ending in ``\\n`` and sorted by

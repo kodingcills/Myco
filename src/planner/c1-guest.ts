@@ -8,11 +8,11 @@
  * It reuses the C1 sweep's guest set-up (`src/baseline/c1-guest.ts`), step for step:
  *
  * - Once per run, on the first step: the Cua driver check (refused when the driver never
- *   answers; the sweep only records it), the myco-agent at the run's commit deployed over the
+ *   answers; the sweep only records it), the myco-agent in the run's checkout deployed over the
  *   snapshot's (#1354: `deploy-to-vm.sh --agent-only`), myco-agent started in Session 1, the
  *   agent token read from the guest over `vssh`, the ssh tunnel, the agent ping, and the agent's
- *   identity: the manifest hash it reports must equal the hash of `agent/myco_agent/**` at the
- *   run's commit, or the run halts `guest-setup-agent-identity` (C1 r9 ran the snapshot's
+ *   identity: the manifest hash it reports must equal the hash of `agent/myco_agent/**` in the
+ *   run's checkout, or the run halts `guest-setup-agent-identity` (C1 r9 ran the snapshot's
  *   2026-11-22 agent, without #1351's `foreground()`). Both hashes go in the run trace
  *   (`agentIdentity`).
  * - Per step: the previous step's Cua channel closed and its Calc ended (`cleanupTrialGuest`
@@ -140,19 +140,19 @@ export interface C1ShellGuestOptions {
   readonly now?: () => number;
   /**
    * The agent tree the run deploys and checks the guest's agent against (#1354). Default: this
-   * checkout's `agent/` (`C1_RUN_AGENT_SOURCE`), the agent at the run's commit.
+   * checkout's `agent/` (`C1_RUN_AGENT_SOURCE`), the agent in the run's checkout.
    */
   readonly agentSource?: C1AgentSource;
 }
 
-/** This checkout's agent tree: the myco-agent at the run's commit (#1354). */
+/** This checkout's agent tree: the myco-agent in the run's checkout (#1354). */
 export const C1_RUN_AGENT_SOURCE: C1AgentSource = c1AgentSource(
   join(import.meta.dirname, "..", "..", "agent"),
 );
 
 /**
  * Which myco-agent the run met (#1354, run c1-live-001-r9), for the run trace and the preflight
- * output: `expected` is the manifest hash of `agent/myco_agent/**` at the run's commit,
+ * output: `expected` is the manifest hash of `agent/myco_agent/**` in the run's checkout,
  * `reported` the hash the guest's agent answered its ping with (null when it answered none, a
  * value that is not a hash, or was never reached), and `match` whether they are equal. Hashes
  * only: nothing the guest sends is kept unless it is 64 lowercase hex.
@@ -246,7 +246,7 @@ export type C1GuestPreflight = (vmDir: string) => Promise<C1PreflightReport>;
  * stage as it begins; `onIdentity` is told which agent the set-up expects as soon as it knows,
  * and again with what the agent reported.
  *
- * #1354 (run c1-live-001-r9): the agent the guest runs must be the agent at the run's commit.
+ * #1354 (run c1-live-001-r9): the agent the guest runs must be the agent in the run's checkout.
  * The run hashes its own `agent/myco_agent/**`, deploys that tree over the snapshot's, and
  * after the ping compares the hash the agent reports with its own. An agent that reports
  * another hash, none, or a value that is not a hash fails the `agent-identity` stage (fail
@@ -271,7 +271,7 @@ async function openGuestAgent(
   onStage("agent-deploy");
   const expected = agentManifestHash(join(source.dir, "myco_agent"));
   onIdentity({ expected, reported: null, match: false });
-  shell.log(`${label} Deploying myco-agent at the run's commit (${expected})...`);
+  shell.log(`${label} Deploying myco-agent in the run's checkout (${expected})...`);
   deployMycoAgent(shell, vm, source);
   onStage("agent-start");
   shell.log(`${label} Starting myco-agent in Session 1...`);
@@ -292,10 +292,10 @@ async function openGuestAgent(
   const match = reported === expected;
   onIdentity({ expected, reported, match });
   shell.log(
-    `${label} myco-agent at the run's commit ${expected}; the guest's agent reports ${reported ?? "no hash"}`,
+    `${label} myco-agent in the run's checkout ${expected}; the guest's agent reports ${reported ?? "no hash"}`,
   );
   if (!match)
-    throw new RealAgentRefused("the guest's myco-agent is not the agent at the run's commit");
+    throw new RealAgentRefused("the guest's myco-agent is not the agent in the run's checkout");
   return client;
 }
 
@@ -315,7 +315,7 @@ export function c1ShellGuest(options: C1ShellGuestOptions): {
   readonly preflight: C1GuestPreflight;
   /**
    * Which myco-agent this run met (#1354), for the run trace: null until the run's set-up has
-   * hashed the agent at its commit. `scripts/myco-plan.ts` passes it as the `agentIdentity`
+   * hashed the agent tree in its checkout. `scripts/myco-plan.ts` passes it as the `agentIdentity`
    * seam. Preflight's identity is in its own report, never here.
    */
   readonly agentIdentity: () => C1AgentIdentity | null;

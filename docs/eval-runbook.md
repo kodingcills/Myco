@@ -597,7 +597,8 @@ agent/bootstrap/deploy-to-vm.sh
 ```
 
 A C1 plan run (`myco plan run --live`) and `myco plan preflight` do not need this step for the
-agent's code: each deploys the `myco_agent` package at its own commit with
+agent's code: each deploys the `myco_agent` package in its own checkout (the working tree,
+uncommitted edits included) with
 `deploy-to-vm.sh --agent-only <repo>/agent <vm>/ssh_config` and refuses an agent that reports
 another manifest hash (#1354; `docs/planner/plan-run.md`). That mode writes no token and
 installs no wheels, so a new guest, a rotated token or a changed `guest-requirements.txt` still

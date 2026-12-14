@@ -818,9 +818,9 @@ describe("deploy refuses a guest with egress not verified closed (TIF-275)", () 
   });
 });
 
-// #1354 (C1 r9): a C1 run deploys the myco-agent at its own commit, the package
+// #1354 (C1 r9): a C1 run deploys the myco-agent in its own checkout, the package
 // only, over the snapshot's (src/baseline/c1-guest.ts deployMycoAgent).
-describe("deploy-to-vm --agent-only: the package at the run's commit, nothing else (#1354)", () => {
+describe("deploy-to-vm --agent-only: the package in the run's checkout, nothing else (#1354)", () => {
   /**
    * What the run passes: the agent tree and the VM folder's ssh_config as argv.
    * VM_SSH_CONFIG points nowhere (the argv must win), and the full deploy's own

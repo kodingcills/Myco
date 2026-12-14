@@ -90,7 +90,7 @@ const RUN_ID = "c1-run";
 /** The guest's agent token, as the fake `vssh Get-Content` returns it. Never real. */
 const TOKEN = "guest-agent-token-not-real-0123456789abcdef";
 const REPO = join(import.meta.dirname, "..", "..");
-/** #1354: the agent tree at this checkout (the run's commit) and the script that deploys it. */
+/** #1354: the agent tree in this checkout (the run's, as on disk) and the script that deploys it. */
 const AGENT_DIR = join(REPO, "agent");
 const DEPLOY_SCRIPT = join(AGENT_DIR, "bootstrap", "deploy-to-vm.sh");
 
@@ -260,12 +260,12 @@ interface FakeOptions {
    * #1354 (run c1-live-001-r9): the myco-agent that answers the ping. `deployed` (the default):
    * the run's per-run deploy replaced the snapshot's agent, so it answers with the manifest
    * hash of the tree the deploy copied (and, with no deploy, the snapshot's stale hash, as
-   * main's runs met it). `stale`: an agent whose code differs from the run's commit answers
+   * main's runs met it). `stale`: an agent whose code differs from the run's checkout answers
    * whatever the deploy did (it survived the deploy). `no-hash`: an agent that predates the
    * hash answers no `agent_manifest`. `garbled`: it answers a value that is not a hash.
    */
   readonly guestAgent?: "deployed" | "stale" | "no-hash" | "garbled";
-  /** #1354: the per-run deploy of the agent at the run's commit fails. */
+  /** #1354: the per-run deploy of the agent in the run's checkout fails. */
   readonly deployFails?: boolean;
   /** The one guest set-up stage that fails (each with an error text that names a path). */
   readonly failAt?:
@@ -833,7 +833,7 @@ describe("--live from the shell runs on the real guest connection (fake transpor
       ["readFile", guestPath(rel)],
       ["unoEval", { call: "is_modified", socket: "2002" }],
     ];
-    // #1354: the agent at the run's commit, deployed after the driver check, before the start.
+    // #1354: the agent in the run's checkout, deployed after the driver check, before the start.
     const deploy = [
       "execFileSync",
       "bash",
@@ -2672,18 +2672,18 @@ describe("c1GuestKey: what a policy-allowed key is sent to the Windows guest as"
 });
 
 // ---------------------------------------------------------------------------
-// #1354 (run c1-live-001-r9): the run uses the myco-agent at its own commit
+// #1354 (run c1-live-001-r9): the run uses the myco-agent in its own checkout
 // ---------------------------------------------------------------------------
 
-describe("#1354 (c1-live-001-r9): a C1 run uses the myco-agent at its own commit, or halts", () => {
-  /** The manifest hash of `agent/myco_agent/**` at this checkout: the run's commit. */
+describe("#1354 (c1-live-001-r9): a C1 run uses the myco-agent in its own checkout, or halts", () => {
+  /** The manifest hash of `agent/myco_agent/**` in this checkout: the run's agent tree. */
   const AT_COMMIT = testManifestHash(join(AGENT_DIR, "myco_agent"));
   const liveWith = async (options: FakeOptions) => {
     const ws = workspace();
     return { ...(await liveShell(ws, [...EDIT, ...EDIT], options)), ws };
   };
 
-  it("REPRO: an agent whose code differs from the run's commit is refused: HARNESS_HALT (guest-setup-agent-identity), 0 model calls, both hashes in the trace (main: it runs, ALL_VERIFIED)", async () => {
+  it("REPRO: an agent whose code differs from the run's checkout is refused: HARNESS_HALT (guest-setup-agent-identity), 0 model calls, both hashes in the trace (main: it runs, ALL_VERIFIED)", async () => {
     const r = await liveWith({ guestAgent: "stale" });
     expectSetupHalt(r, "guest-setup-agent-identity");
     expect(r.trace.rounds).toEqual([]);
@@ -2698,7 +2698,7 @@ describe("#1354 (c1-live-001-r9): a C1 run uses the myco-agent at its own commit
     expect(onDisk(r.ws, QTY_FILE)).toEqual(QTY_PRISTINE);
   });
 
-  it("r9 fixed: the snapshot's stale agent is replaced by the per-run deploy at the run's commit, after the driver check and before the agent start: ALL_VERIFIED, the hashes match in the trace", async () => {
+  it("r9 fixed: the snapshot's stale agent is replaced by the per-run deploy in the run's checkout, after the driver check and before the agent start: ALL_VERIFIED, the hashes match in the trace", async () => {
     const r = await liveWith({});
     expect(r.code).toBe(PLAN_RUN_EXIT.ALL_VERIFIED);
     expect(r.trace.agent.guestAgent).toEqual({
@@ -2730,7 +2730,7 @@ describe("#1354 (c1-live-001-r9): a C1 run uses the myco-agent at its own commit
     expect(JSON.stringify(deploys)).not.toContain("env");
     // The identity is logged as hashes only.
     expect(r.host.logLines).toContain(
-      `${C1_PLAN_LOG_LABEL} myco-agent at the run's commit ${AT_COMMIT}; the guest's agent reports ${AT_COMMIT}`,
+      `${C1_PLAN_LOG_LABEL} myco-agent in the run's checkout ${AT_COMMIT}; the guest's agent reports ${AT_COMMIT}`,
     );
   });
 

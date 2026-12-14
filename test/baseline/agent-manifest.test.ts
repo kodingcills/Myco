@@ -17,18 +17,33 @@ import { C1_RUN_AGENT_SOURCE } from "../../src/planner/c1-guest.ts";
 import { testManifestHash } from "../helpers/agent-manifest.ts";
 import { tempDir } from "../helpers/tmp.ts";
 
-/** The golden tree: the same files, bytes and paths as `agent/tests/test_manifest.py`. */
+/**
+ * The golden tree: the same files, bytes and paths as `agent/tests/test_manifest.py`. It tells
+ * the global sort by path from any walk order (#1355 round 1, N3):
+ * - `a.py` sorts before `a/x.py` ("." < "/"), but a walk that sorts each folder visits the
+ *   folder `a` before the file `a.py`.
+ * - `z.py` sorts after `sub/...`, but Python's `os.walk` yields a folder's own files before its
+ *   subfolders, so without the final sort `z.py` comes too early.
+ * - `__pycache__` holds a file that is not `.pyc`, so only leaving the folder out drops it.
+ * The files are written out of path order, so the folder's own listing order is not the answer.
+ */
 const GOLDEN_FILES: Record<string, string> = {
-  "__init__.py": "A = 1\n",
-  "ops.py": "def ping():\r\n    return 'pong'\r\n",
+  "z.py": "last by path\n",
   "sub/deep.py": "",
+  "ops.py": "def ping():\r\n    return 'pong'\r\n",
+  "a/x.py": "in the folder a\n",
+  "__init__.py": "A = 1\n",
   "sub/Z.txt": "upper case sorts first\n",
+  "a.py": "beside the folder a\n",
   "__pycache__/ops.cpython-313.pyc": "compiled, left out",
+  "__pycache__/notes.txt": "not .pyc, left out with its folder\n",
+  "__pycache__/ops.cpython-313.pyc.1234": "a temp file, left out with its folder",
   "sub/__pycache__/deep.cpython-313.pyc": "compiled, left out",
+  "sub/__pycache__/notes.txt": "not .pyc, left out with its folder\n",
   "stale.pyc": "left out",
   "old.pyo": "left out",
 };
-const GOLDEN = "caed9cab7f00617afcfd2e65b1a7145bee1873d20592e512ac50b1b09c4cccc6";
+const GOLDEN = "14e5fce2e0f55bea223593e0383f4f030269405f98524426fed6be3956affefc";
 
 function goldenTree(): string {
   const pkg = join(tempDir("myco-agent-manifest-"), "myco_agent");
@@ -45,9 +60,12 @@ describe("#1354: the myco-agent manifest hash", () => {
     const pkg = goldenTree();
     expect(agentManifestLines(pkg)).toEqual([
       "06edbcf4336165a271e6524025a6439c3caa3246fd0796f116772279707a5325  myco_agent/__init__.py",
+      expect.stringMatching(/^[0-9a-f]{64} {2}myco_agent\/a\.py$/),
+      expect.stringMatching(/^[0-9a-f]{64} {2}myco_agent\/a\/x\.py$/),
       expect.stringMatching(/^[0-9a-f]{64} {2}myco_agent\/ops\.py$/),
       expect.stringMatching(/^[0-9a-f]{64} {2}myco_agent\/sub\/Z\.txt$/),
       "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  myco_agent/sub/deep.py",
+      expect.stringMatching(/^[0-9a-f]{64} {2}myco_agent\/z\.py$/),
     ]);
     expect(agentManifestHash(pkg)).toBe(GOLDEN);
     expect(testManifestHash(pkg)).toBe(GOLDEN);

@@ -30,7 +30,7 @@
 #
 # Agent only (#1354): agent/bootstrap/deploy-to-vm.sh --agent-only <agent-source-dir> [ssh-config]
 #   What a C1 run does at its start (src/baseline/c1-guest.ts deployMycoAgent),
-#   so the guest runs the myco-agent at the run's commit, not the snapshot's.
+#   so the guest runs the myco-agent in the run's checkout, not the snapshot's.
 #   The same egress check, copy and manifest verification as a full deploy, for
 #   the myco_agent package only. First it stops any running myco-agent and
 #   removes the guest's old package, so no file the source lacks survives.

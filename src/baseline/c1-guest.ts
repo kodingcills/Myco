@@ -132,7 +132,10 @@ export interface C1AgentSource {
   readonly deployScript: string;
 }
 
-/** The agent tree of this checkout: the one the run's commit holds. */
+/**
+ * The agent tree of the run's checkout (#1354): its working tree as it is on disk, uncommitted
+ * edits included, not the commit. The deploy copies this tree and the manifest hash covers it.
+ */
 export function c1AgentSource(repoAgentDir: string): C1AgentSource {
   return {
     dir: repoAgentDir,
@@ -141,7 +144,7 @@ export function c1AgentSource(repoAgentDir: string): C1AgentSource {
 }
 
 /**
- * Step 4, first (#1354): copy the agent package at the run's commit into the guest, replacing
+ * Step 4, first (#1354): copy the agent package in the run's checkout into the guest, replacing
  * the snapshot's, before the agent is started. `deploy-to-vm.sh --agent-only` reuses the full
  * deploy's egress check, copy and manifest verification (TIF-220, TIF-275), stops any running
  * myco-agent first and removes the old package, and never touches the token, the wheels or the

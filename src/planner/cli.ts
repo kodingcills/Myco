@@ -68,8 +68,10 @@
  * `myco plan preflight` (`planPreflightMain`) checks the guest end of `run --live` on its own:
  * `--guest-vm` as `run` checks it, then the run's own once-per-run guest set-up through the
  * `PlanRunLive.preflight` seam (`c1ShellGuest(...).preflight`), then the tunnel closed. It reads
- * no key, plan, approvals or policy config, writes nothing on the host or the guest, and runs no
- * step. Exit 0 ready, 8 when the set-up fails (the stage named), 3 usage.
+ * no key, plan, approvals or policy config, writes nothing on the host, and runs no step. It is
+ * not read-only on the guest (#1354): its `agent-deploy` stage stops any running
+ * `python.exe -m myco_agent` and replaces the guest's agent package with this checkout's.
+ * Exit 0 ready, 11 when the set-up fails (the stage named), 3 usage.
  */
 import {
   existsSync,
@@ -940,8 +942,8 @@ interface TraceDocument {
          */
         readonly guest?: readonly C1GuestLog[];
         /**
-         * On the C1 guest only (#1354): which myco-agent the run met, as hashes (`expected` at
-         * the run's commit, `reported` by the guest's agent, `match`); null when the run never
+         * On the C1 guest only (#1354): which myco-agent the run met, as hashes (`expected` of
+         * the agent tree in the run's checkout, `reported` by the guest's agent, `match`); null when the run never
          * reached the guest's set-up.
          */
         readonly guestAgent?: C1AgentIdentity | null;
@@ -1614,11 +1616,12 @@ export const PLAN_PREFLIGHT_USAGE = `usage:
   myco plan preflight --guest-vm <dir> --evidence-root <dir>
 
 Checks the C1 guest for myco plan run --live without running anything: --guest-vm as run
-checks it, then run's own guest set-up (the Cua driver, myco-agent at this commit deployed and
-started in Session 1, the agent token read and kept in memory, the ssh tunnel, the agent ping,
-the agent's manifest hash checked against this commit's), then the tunnel closed. No key, plan,
-approvals or policy config is read; nothing is staged or launched, and only the agent package
-is written on the guest; the VM is never reset. Prints one myco.planner.preflight-result/1
+checks it, then run's own guest set-up (the Cua driver, the myco-agent in this checkout deployed
+and started in Session 1, the agent token read and kept in memory, the ssh tunnel, the agent
+ping, the agent's manifest hash checked against this checkout's), then the tunnel closed. No key,
+plan, approvals or policy config is read; nothing is staged or launched. It is not read-only on
+the guest: the deploy stops any running myco-agent and writes the agent package, its only guest
+write. The VM is never reset. Prints one myco.planner.preflight-result/1
 document, with both agent hashes.
 exit: 0 ready, 3 usage, 9 failed, 11 guest not ready (a harness fault; the failed stage is
       named)
