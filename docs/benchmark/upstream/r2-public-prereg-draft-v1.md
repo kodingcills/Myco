@@ -177,9 +177,12 @@ after it.
 
 **Known blocker, from the fakes-only test (not a run):** 47f7c0ce and 881deb30 fetch their
 Hugging Face assets at revisions `0e9ac70d…` and `249d2aa7…` of the pinned dataset, not the pinned
-revision `e28460ae…`. `hf_asset_pin` refuses both (`HF_ASSET_REVISION_UNPINNED`), so as built the
-setup check fails them, and so would any trial on them. They are not dropped; resolving it is
-outside item 6's PR (`parity.plan.setupCheck.knownBlocker`). The check covers files only: Thunderbird's donation tab (issue 1330) is outside it. If
+revision `e28460ae…`. `hf_asset_pin` refuses both (`HF_ASSET_REVISION_UNPINNED`). Per-task pins
+in the setup layer resolve it (lead ruling `outer-20261214T1220Z-881deb30`; measured evidence #1308
+issuecomment-7698068192): 47f7c0ce at `e28460ae…`, where its files are byte-identical to
+`0e9ac70d…`, and 881deb30 at its own `249d2aa7…`, each of their 24 files pinned by SHA-256 and
+size (`hf_task_pins.py`); a mismatch is refused, never scored. A trial runner that loads only
+`hf_asset_pin` still refuses both. They are not dropped (`parity.plan.setupCheck.knownBlocker`). The check covers files only: Thunderbird's donation tab (issue 1330) is outside it. If
 issue 1330's fix changes the image, the check runs again on the new pin.
 
 ## Fleet image

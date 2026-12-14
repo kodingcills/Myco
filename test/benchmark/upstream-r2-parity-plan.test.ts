@@ -267,6 +267,21 @@ describe("R2 parity plan: item 6 is recorded honestly, and stays open", () => {
       "not at OSWORLD_HF_ASSETS.revision (e28460ae734cb1b33901d232cef8747c20ccd677)",
     ])
       expect(setupCheck.knownBlocker).toContain(rev);
+    // R2 item 6 (#1308, lead ruling outer-20261214T1220Z-881deb30): the per-task pins, citing
+    // the measured evidence (anti-loop rule A), in the JSON and in the markdown.
+    for (const part of [
+      "Resolved in the setup layer by per-task pins (lead ruling outer-20261214T1220Z-881deb30; measured evidence #1308 issuecomment-7698068192)",
+      "47f7c0ce is fetched at e28460ae734cb1b33901d232cef8747c20ccd677, where its files are byte-identical to its own revision",
+      "881deb30 at its own revision 249d2aa77e3e3d0c0220405b251236c376044f2f",
+      "each of their 24 files is pinned by SHA-256 and size (src/benchmark/upstream/hf_task_pins.py",
+      "(HF_ASSET_SIZE_MISMATCH, HF_ASSET_SHA256_MISMATCH), never scored",
+      "Every other task stays at OSWORLD_HF_ASSETS.revision.",
+    ])
+      expect(setupCheck.knownBlocker, part).toContain(part);
+    expect(setupCheck.knownBlocker).not.toMatch(/outside open item 6's PR/);
+    expect(read(DRAFT_MD).replace(/\s+/g, " ")).toContain(
+      "Per-task pins in the setup layer resolve it (lead ruling `outer-20261214T1220Z-881deb30`; measured evidence #1308 issuecomment-7698068192)",
+    );
   });
 
   it("names the item-6 PR and every tooling file exactly (verifier round 2, N1)", () => {

@@ -123,6 +123,10 @@ HF_PIN_MODULE = "src/benchmark/upstream/hf_asset_pin.py"
 if UPSTREAM_DIR not in sys.path:
     sys.path.insert(0, UPSTREAM_DIR)
 import hf_asset_pin  # noqa: E402
+# R2 item 6 (#1308, lead ruling outer-20261214T1220Z-881deb30): two tasks are pinned per task, by
+# SHA-256 and size (src/benchmark/upstream/hf_task_pins.py); every other task by hf_asset_pin as
+# before. load_task pins through it and a real run installs its fetch guard.
+import hf_task_pins  # noqa: E402
 
 
 class ParityError(Exception):
@@ -250,7 +254,7 @@ def load_task(osworld_dir, task):
     with open(path, encoding="utf-8") as f:
         config = json.load(f)
     try:
-        return hf_asset_pin.pin_example(config)
+        return hf_task_pins.pin_example(config)
     except hf_asset_pin.HfPinRefused as exc:
         raise ParityError(exc.code) from None
 
@@ -302,7 +306,10 @@ def real_env_factory(osworld_dir, provider):
     for path in (HERE, osworld_dir):
         if path not in sys.path:
             sys.path.insert(0, path)
-    hf_asset_pin.install_fetch_guard()
+    try:
+        hf_task_pins.install_fetch_guard()
+    except hf_asset_pin.HfPinRefused as exc:
+        raise ParityError(exc.code) from None
     from desktop_env.desktop_env import DesktopEnv  # noqa: PLC0415 - only in a real run
 
     def make():
