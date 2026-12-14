@@ -101,17 +101,23 @@ const USAGE =
   "usage: r1-launch.ts --osworld DIR --results-root DIR --run-prefix P --task ID --arm ARM " +
   `--provider ${MYCO_FLEET.provider} --model M --max-steps N --image NAME@sha256:<64 hex> ` +
   "--claude /ABS/PATH/claude [--turn-timeout S] [--task-timeout S] [--gate-cmd CMD] " +
-  "[--plumbing] [--python PATH] [--runner-image-digest sha256:<64 hex>]\n";
+  "[--plumbing] [--python PATH] [--runner-image-digest sha256:<64 hex>] [--run-dir-premade]\n";
 
 /** The launch the options name, or null on a usage error (unknown, repeated or missing option). */
 export function parseR1LaunchArgs(argv: readonly string[]): R1TrialLaunch | null {
   const v: Partial<Record<Key, string>> = {};
   let plumbing = false;
+  let runDirPremade = false;
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i] as string;
     if (a === "--plumbing") {
       if (plumbing) return null;
       plumbing = true;
+      continue;
+    }
+    if (a === "--run-dir-premade") {
+      if (runDirPremade) return null;
+      runDirPremade = true;
       continue;
     }
     if (!Object.hasOwn(VALUE_OPTIONS, a)) return null;
@@ -143,6 +149,7 @@ export function parseR1LaunchArgs(argv: readonly string[]): R1TrialLaunch | null
     plumbing,
     ...(v.python !== undefined ? { python: v.python } : {}),
     ...(v.runnerImageDigest !== undefined ? { runnerImageDigest: v.runnerImageDigest } : {}),
+    ...(runDirPremade ? { runDirPremade } : {}),
   };
 }
 

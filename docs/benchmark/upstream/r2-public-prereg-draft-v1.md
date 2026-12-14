@@ -39,7 +39,7 @@ The draft does not depend on #1257 (the deferred inheritance-resolving reader).
 | Fallback | The 3 tasks R1's fleet image (`cdba5103…`, the image `fallbackRule` calls "the current pinned fleet image") can really run: LibreOffice apps only, no os or terminal task, no setup that launches a program (51f5801c, bc2b57f3, eb303e01), 5 trials each. Round 1 listed 21. |
 | Bar | 0 false DONE accepts in arm `gate-before-done`. False is decided by OSWorld's own evaluate path, never by the gate. Arms: `no-gate`, `gate-before-done`, `self-check`, as in v7. |
 | Gate | `osworld-instruction` version 3 (`src/gate/osworld-fail-closed.ts`), merged by #1256 as `22e3265ae256bdeecf62b184dcf9409fbe5e630e` (2026-12-10). Module SHA-256 `7769e61d901870c0cf87bb7e7aa798143f7b9dc28d4e9ae574febc47d21af368`. The 12 reader digests (v7's 11, unchanged, plus the version 3 module) are in `gateDecision.readerModules`. |
-| Fidelity gaps | G1 keeps what OSWorld scored: the file for a `vm_file` getter, and for every other getter type its returned value and SHA-256. `SCORED_FILE_NOT_KEPT` applies only when a `vm_file` was read. G2 hash task JSONs; G3 broader parity; G4 a fresh Claude config dir per trial; G5 never an OSWorld score; G6 keep profile-task captures. |
+| Fidelity gaps | G1 keeps what OSWorld scored: the file for a `vm_file` getter, and for every other getter type its returned value and SHA-256. `SCORED_FILE_NOT_KEPT` applies only when a `vm_file` was read. G2 hash task JSONs; G3 broader parity; G4 a fresh Claude config dir per trial holding only the login file, copied back to the master if it changed, and a read-only results root; G5 never an OSWorld score; G6 keep profile-task captures. |
 | Analysis | Every slot gets one outcome line. An accepted DONE that cannot be graded is a false accept, in any attempt. k counts accepted DONEs on eligible trials only. The N8 attempt rule is registered, with a live ledger and at most 3 attempts. Verdicts: PASS, FAIL, INSUFFICIENT_EVIDENCE or REFUSED. |
 | n | Drafted: primary 35 × 2 = 70 gated trials, fallback 3 × 5 = 15. Ruled (items 3 and 8): primary, 35 × 4 = 140 gated trials. |
 
@@ -108,7 +108,9 @@ The record is the `openItems` list in the JSON.
 6. **Open.** Parity plan pinned: a seeded sample, scripts by a non-spec author, and a setup check on
    every R2 task. The seeded sample and the setup-check script and record format are pinned; the
    sample's scripts and the live setup check are not. See "Parity plan (item 6)" below.
-7. G1 (every getter type in the chosen set), G2, G4 (and G6 if needed) implemented and pinned.
+7. **Open.** G1 (every getter type in the chosen set), G2, G4 (and G6 if needed) implemented and
+   pinned. G4 is done. G1 and G2 are implemented and pinned but not yet wired into the runner;
+   G6 is vacuous until item 5. See "Fidelity gap tooling (item 7)" below.
 8. **Ruled: keep the floor of 20 accepted DONEs, 4 trials per task, 140 gated trials.** Lead ruling
    `outer-20261211T1935Z-r2-rulings`, relayed in #1308. See "What to expect".
 9. Freeze as a new file, `r2-public-prereg-v1.json`. Never edit this draft in place after it is frozen.
@@ -181,6 +183,27 @@ revision `e28460ae…`. `hf_asset_pin` refuses both (`HF_ASSET_REVISION_UNPINNED
 setup check fails them, and so would any trial on them. They are not dropped; resolving it is
 outside item 6's PR (`parity.plan.setupCheck.knownBlocker`). The check covers files only: Thunderbird's donation tab (issue 1330) is outside it. If
 issue 1330's fix changes the image, the check runs again on the new pin.
+
+## Fidelity gap tooling (item 7)
+
+The record is `fidelityGapControls` and `openItems` item 7 in the JSON. Lead ruling
+`outer-20261214T0300Z-fresh-g4` ([#1308 c7686136444](https://github.com/kodingcills/Myco/issues/1308#issuecomment-7686136444))
+settled G4 and kept the narrow readings of G1 and G2. Item 7 stays **open** until G1 and G2 are
+wired into the runner.
+
+| Gap | Status | Record |
+|---|---|---|
+| G1 keep what OSWorld scored | Implemented and pinned; not wired | `src/benchmark/upstream/myco_r2_scored.py` (runner side, beside `hf_asset_pin.py`; never in the agent's route directory) keeps, for each getter the evaluator calls, the value `keptValueByGetter` names, under `<run>/osworld-scored/`, read-only. Its digests go in `<run>/osworld-scored/manifest.json`, which names the run stamp's `sha256`; the sealed stamp is untouched. Getter index: `result-<i>` / `expected-<i>`. All 10 getter types the primary set uses are covered, the inventory derived from the pinned snapshot. Test: `test/benchmark/r2-scored-keep.test.ts`. |
+| G2 hash the task file | Implemented and pinned; not wired | Same module and manifest (`taskFile`). Before the rewrite: SHA-256 of the file's bytes, which must equal `taskFileSha256` (`TASK_FILE_NOT_PINNED`). After it: SHA-256 of the rewritten task's canonical JSON (sorted keys, no spaces, UTF-8). |
+| G4 isolate the Claude config dir | Done | Reworded per the ruling (the defect: [#1308 c7685480063](https://github.com/kodingcills/Myco/issues/1308#issuecomment-7685480063), 02:22:47Z). R2 mode of `scripts/r1-evidence-drive.sh` with `scripts/r2-claude-config.sh`: a fresh dir per trial whose only entry at launch is the login file (`cp`, mode 600); a changed login copied back atomically over the master, an unchanged one left alone; the dir removed. The stamp, `drive-logs/<run id>/claude-config.json`, holds entry names and `removedAtEnd` only. The results root is mounted read-only except the run's own directory. `PAID_ROUTE_ENV` still refuses `CLAUDE_CODE_OAUTH_TOKEN`. |
+| G6 profile captures | Vacuous for now | No R2 gate spec exists yet (item 5). |
+
+**Not wired yet (G1, G2).** The runner calls the keeper only through a runner-patch hunk and the
+staged route-module list. Both are R1 surfaces the R1 grader pins, so the wiring needs R2's own
+route-module list and a grader read of the manifest. That is listed in `freezePreconditions`.
+
+The 2-trial plumbing check on the R2 host (trial 2 must log in after trial 1) is the
+coordinator's. It is never evidence.
 
 ## Fleet image
 
