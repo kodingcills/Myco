@@ -664,7 +664,24 @@ order. The log is `myco.planner.c1-guest-log/1`: the run and step, and per forwa
 - `copy`, the working copy read back after the action against the copy as staged: `seed`,
   `changed` or `unknown`;
 - `documentModified`, Calc's UNO modified flag after the action, null when that read fails
-  (which never halts or fails the run).
+  (which never halts or fails the run);
+- `cua` (#1344): each Cua attempt's answer as closed codes, the background attempt and then the
+  foreground escalation if there was one: `isError`, `code` (`background_unavailable`,
+  `background_occluded`, `background_uipi_blocked`, `tool_invocation_failed`, `other`),
+  `effect` (`applied`, `unverifiable`, `refused`, `other`), `path` (`pixel`, `key_events`,
+  `key_events_fg`), `eventKind` (`key_combo` when Cua parsed the key as a chord, or `other`),
+  `foregroundRestored` and `verified`; null when the channel gave none it could check;
+- `windowsBefore` and `windowsAfter` (#1344; a key only, else null): Cua's window list just before
+  the key and right after Cua answered: whether the Calc window the run drives is listed, the
+  number of other Calc windows (a dialog) and other windows, the kind listed first, and the kind
+  Cua marks as the foreground window (`unknown` when its entries carry no such flag). Null when
+  the list cannot be read, which never halts or fails the run;
+- `saveTaken` (#1344; a Save chord only, else null): whether the Save took. It is judged when
+  Calc's flag read `true` just before the Save, or when it read `false` while an edit typed in
+  the step (a `type_text` or a printable key) was still pending. So `saveTaken: false` with
+  `documentModified: false` is a pending-edit Save that did not take. Null when the Save was not
+  judged: no edit pending with the flag `false`, or no flag reading before it. See "The save
+  check" below.
 
 It holds no key and nothing the agent sent. Calc sets its modified flag only when a cell edit
 is committed (Enter, Tab, or a Save that reaches Calc, which commits first); text still in the
@@ -691,6 +708,45 @@ quotes the text cells). On such a build the first case of the pair reads `copy: 
 `copy: seed` after a Save means no Save wrote at all. The guest's own build is unconfirmed, so
 that reading still needs the coordinator's manual guest read of the working copy's mtime with
 no reset, as r5 and r6 had.
+
+**The save check (#1344, run c1-live-001-r7).** In r7 a Ctrl+S was reported `delivered` through
+the foreground escalation on a document Calc had flagged modified, with no dialog on screen, and
+Calc never saved. So after every Save chord on a document whose flag read `true` just before it,
+the desktop reads the working copy and the flag again, up to 10 more times 500 ms apart, until
+the copy changes or the flag clears (`saveTaken: true`). If neither happens (`saveTaken: false`):
+
+- with no other Calc window listed before the Save, the key was reported delivered and the Save
+  did not happen. That is a delivery fault, never the agent's: the run halts `HARNESS_HALT`
+  with `guest-save-not-taken`, and nothing of the action lands. With no window list at all, a
+  dialog is not known to be up, and the run halts the same way;
+- with another Calc window listed before it (a dialog the agent or Calc opened, which takes the
+  key), the Save is logged not taken and the step goes on.
+
+A Save straight from the cell editor is judged too. Calc keeps typed text in the cell editor
+with the flag `false` until a commit, and a Save that reaches Calc commits the edit and writes
+it, so it has something new to write. So a Save whose flag read `false` is judged the same way
+while the step has a pending edit: a delivered `type_text`, or a delivered `press_key` of one
+printable character or Space with Shift at most (in Calc a character key on a selected cell
+starts the same cell-editor edit), with no committing key since (Enter, Tab or Escape, with
+Shift at most; a Save that took also clears it). `delivered` and `delivered-stalled` both count.
+Other keys (arrows, F2, Backspace, any chord with Ctrl, Meta or Alt) start no pending edit, and
+a click does not end one. There a `false` flag proves nothing, so the Save takes only when the
+copy changes from the last read-back, or the flag reads `true` and then clears.
+
+That clicking another cell commits the edit and sets the flag (so that the first rule covers
+that Save) was asserted in #1341, not measured. The check does not rely on it: a click leaves
+the edit pending, since a click on a toolbar or a scrollbar does not commit, and in a formula a
+click on another cell inserts a reference instead.
+
+A Save with no edit pending and the flag `false` is not judged (`saveTaken: null`): the bytes
+may or may not change (re-quoting on the first Save, identical after), so the log cannot tell.
+That covers a Ctrl, Meta or Alt chord whose modifier the delivery dropped (r7's fault): Ctrl+Z
+sent as `z` types a `z` into the cell, but the host reads the same `delivered`, the same flag
+and the same copy as for a Ctrl+Z that arrived whole, so it cannot count that edit pending
+without also judging every unedited Save after a faithful Ctrl+Z or Ctrl+A. With an edit
+already pending, such a chord ends nothing and the Save is judged. Nor is a Save with no flag reading before it
+(N1): it fails open, as before this check, while a missing window list fails closed. The
+policy's destructive count is unchanged: the Save chord was sent, and it is counted once.
 
 The replay and
 scripted traces are unchanged: tests pin their bytes against hashes recorded with origin/main's
@@ -1140,6 +1196,7 @@ coordinator ruling on #1327 round 1). It was listed as the agent's at 87aa964a.
 | The channel throws on an action, or answers no known outcome | `guest-execute` | harness |
 | The delivery layer refuses to route a valid action (`routing-refused`) | `guest-routing-refused` | harness |
 | A watched file's read-back fails or answers no bytes | `guest-readback` | harness |
+| A delivered Save chord on a document Calc flagged modified, with no dialog listed before it, neither changes the copy nor clears the flag within the settle reads (#1344) | `guest-save-not-taken` | harness |
 | The host filesystem fails at the disk check or while the read-back lands, with any errno but ENOTDIR or ENAMETOOLONG (and ENOENT at the check) | `host-landing-io` | harness |
 | A `delivered-stalled` action (the input landed, unconfirmed) | (none) | goes on: read back and landed |
 | A watched file's read-back is over the cap | (none) | agent: `AGENT_FAILED` |

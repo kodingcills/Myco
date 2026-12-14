@@ -158,6 +158,18 @@ describe("C1 host harness", () => {
         deliveryMode: "background",
         escalated: false,
         verified: true,
+        // #1344: the one attempt's Cua answer, as closed codes.
+        attempts: [
+          {
+            isError: false,
+            code: null,
+            effect: null,
+            path: "pixel",
+            eventKind: null,
+            foregroundRestored: null,
+            verified: true,
+          },
+        ],
       });
       expect(fake.request).toHaveBeenCalledTimes(3);
       expect(fake.request).toHaveBeenLastCalledWith("tools/call", {
