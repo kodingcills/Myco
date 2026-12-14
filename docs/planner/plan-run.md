@@ -676,8 +676,12 @@ order. The log is `myco.planner.c1-guest-log/1`: the run and step, and per forwa
   number of other Calc windows (a dialog) and other windows, the kind listed first, and the kind
   Cua marks as the foreground window (`unknown` when its entries carry no such flag). Null when
   the list cannot be read, which never halts or fails the run;
-- `saveTaken` (#1344; a Save chord only, else null): whether the Save took, judged only on a
-  document Calc had flagged modified before it. See "The save check" below.
+- `saveTaken` (#1344; a Save chord only, else null): whether the Save took. It is judged when
+  Calc's flag read `true` just before the Save, or when it read `false` while an edit typed in
+  the step (a `type_text` or a printable key) was still pending. So `saveTaken: false` with
+  `documentModified: false` is a pending-edit Save that did not take. Null when the Save was not
+  judged: no edit pending with the flag `false`, or no flag reading before it. See "The save
+  check" below.
 
 It holds no key and nothing the agent sent. Calc sets its modified flag only when a cell edit
 is committed (Enter, Tab, or a Save that reaches Calc, which commits first); text still in the
@@ -721,14 +725,26 @@ the copy changes or the flag clears (`saveTaken: true`). If neither happens (`sa
 A Save straight from the cell editor is judged too. Calc keeps typed text in the cell editor
 with the flag `false` until a commit, and a Save that reaches Calc commits the edit and writes
 it, so it has something new to write. So a Save whose flag read `false` is judged the same way
-while the step has a delivered `type_text` with no committing key since (Enter, Tab or Escape,
-with Shift at most; a Save that took also clears it). There a `false` flag proves nothing, so
-the Save takes only when the copy changes from the last read-back, or the flag reads `true` and
-then clears. Clicking another cell commits the edit and sets the flag, so the first rule covers
-that Save.
+while the step has a pending edit: a delivered `type_text`, or a delivered `press_key` of one
+printable character or Space with Shift at most (in Calc a character key on a selected cell
+starts the same cell-editor edit), with no committing key since (Enter, Tab or Escape, with
+Shift at most; a Save that took also clears it). `delivered` and `delivered-stalled` both count.
+Other keys (arrows, F2, Backspace, any chord with Ctrl, Meta or Alt) start no pending edit, and
+a click does not end one. There a `false` flag proves nothing, so the Save takes only when the
+copy changes from the last read-back, or the flag reads `true` and then clears.
 
-A Save with no edit pending and the flag `false` is not judged (`saveTaken: null`): Calc
-rewrites the same bytes, and the log cannot tell. Nor is a Save with no flag reading before it
+That clicking another cell commits the edit and sets the flag (so that the first rule covers
+that Save) was asserted in #1341, not measured. The check does not rely on it: a click leaves
+the edit pending, since a click on a toolbar or a scrollbar does not commit, and in a formula a
+click on another cell inserts a reference instead.
+
+A Save with no edit pending and the flag `false` is not judged (`saveTaken: null`): the bytes
+may or may not change (re-quoting on the first Save, identical after), so the log cannot tell.
+That covers a Ctrl, Meta or Alt chord whose modifier the delivery dropped (r7's fault): Ctrl+Z
+sent as `z` types a `z` into the cell, but the host reads the same `delivered`, the same flag
+and the same copy as for a Ctrl+Z that arrived whole, so it cannot count that edit pending
+without also judging every unedited Save after a faithful Ctrl+Z or Ctrl+A. With an edit
+already pending, such a chord ends nothing and the Save is judged. Nor is a Save with no flag reading before it
 (N1): it fails open, as before this check, while a missing window list fails closed. The
 policy's destructive count is unchanged: the Save chord was sent, and it is counted once.
 

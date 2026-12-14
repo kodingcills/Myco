@@ -309,6 +309,21 @@ export function commitsEdit(key: string): boolean {
   );
 }
 
+/**
+ * Whether a key types into the cell editor in Calc, as `type_text` does: one printable character
+ * or Space, with Shift at most (#1345 round 3, D1). A chord with Ctrl, Meta or Alt is a command,
+ * and any other key without them (an arrow, F2, Backspace) is not typing: it starts no edit the
+ * save check would wait for, so an unedited Save after it stays unjudged.
+ */
+export function typesIntoCell(key: string): boolean {
+  const chord = parseGuestChord(key);
+  return (
+    chord !== null &&
+    (chord.key.startsWith("char:") || chord.key === "space") &&
+    [...chord.mods].every((m) => m === "shift")
+  );
+}
+
 /** The guest log's schema (`guestRecords()`). */
 export const C1_GUEST_LOG_SCHEMA = "myco.planner.c1-guest-log/1";
 
@@ -608,7 +623,10 @@ function c1Desktop(
   },
 ): PlanDesktop {
   let screenshots = 0;
-  /** A delivered `type_text` in this step with no committing key since (the save check). */
+  /**
+   * A delivered `type_text` or printable key in this step with no committing key since (the
+   * save check).
+   */
   let pendingEdit = false;
   /** Calc's modified flag, or null: any failure or non-boolean answer is no reading. */
   const modifiedFlag = async (conn: C1GuestConnection): Promise<boolean | null> => {
@@ -727,10 +745,11 @@ function c1Desktop(
       // has answered, so the copy and the flag are read again, a settle apart, before judging.
       // A Save straight from the cell editor (round 3): Calc keeps typed text in the editor with
       // the flag false until a commit, and a Save that reaches Calc commits the edit and writes
-      // it. So a Save whose flag read false is judged too while a delivered `type_text` in this
-      // step has had no committing key since. It takes only when the copy changes, or the flag
-      // reads true and then clears: a false flag alone is what it read before the Save. A Save
-      // with no pending edit stays unjudged, since Calc then rewrites the seed's own bytes.
+      // it. So a Save whose flag read false is judged too while an edit typed in this step (a
+      // `type_text` or a printable key) has had no committing key since. It takes only when the
+      // copy changes, or the flag reads true and then clears: a false flag alone is what it read
+      // before the Save. A Save with no pending edit stays unjudged: its bytes may or may not
+      // change (re-quoting on the first Save, identical after), so the log cannot tell.
       let saveTaken: boolean | null = null;
       const flagged = modifiedBefore === true;
       if (isSave && (flagged || (modifiedBefore === false && pendingEdit))) {
@@ -750,9 +769,13 @@ function c1Desktop(
         }
         saveTaken = took();
       }
-      // The pending edit: set by a delivered `type_text`, cleared by a committing key (Enter, Tab
-      // or Escape, with Shift at most) or a Save that took.
-      if (action.tool === "type_text") pendingEdit = true;
+      // The pending edit: set by a delivered `type_text` or a delivered printable key (one
+      // character or Space, Shift at most: `typesIntoCell`), whether Cua answered `delivered` or
+      // `delivered-stalled`; cleared by a committing key (Enter, Tab or Escape, with Shift at
+      // most) or a Save that took. Nothing else clears it: a click need not commit (a toolbar or
+      // a scrollbar does not, and in a formula a click on a cell inserts a reference).
+      if (action.tool === "type_text" || (sent !== undefined && typesIntoCell(sent.key)))
+        pendingEdit = true;
       else if (saveTaken === true || (sent !== undefined && commitsEdit(sent.key)))
         pendingEdit = false;
       note(

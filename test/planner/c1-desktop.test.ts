@@ -52,6 +52,7 @@ import {
   c1WatchList,
   commitsEdit,
   planStepScope,
+  typesIntoCell,
 } from "../../src/planner/c1-desktop.ts";
 import {
   HARNESS_FAULT_STAGE,
@@ -2184,18 +2185,27 @@ describe("#1344: the save check and the Cua observations over the channel seam",
     readonly settleFlags?: readonly boolean[];
     /** Typing never reaches Calc (#1339 hypothesis 2): nothing is pending, the flag unmoved. */
     readonly typingLost?: boolean;
+    /**
+     * #1345 round 3 (D1): a key that arrives as one character (`4`, `z`) or Space starts the cell
+     * editor's edit as typing does (`cellEditor` only), and a Save that writes writes that edit.
+     */
+    readonly charsEdit?: boolean;
+    /** r7's fault on non-Save chords: each arrives as its bare key (`ctrl+z` arrives as `z`). */
+    readonly dropMods?: boolean;
   }
 
   /** Calc over the unit fake: typing sets the flag; a Save that writes or clears acts on it. */
   function calcGuest(o: CalcOptions) {
     let saves = 0;
     const settles: number[] = [];
+    // A character key that reached the cell editor (`charsEdit` only).
+    let keyed = false;
     const base: FakeGuest = fakeGuest({
       outcome: o.outcome,
       // A Save that does not write leaves the copy as it stands.
       saved: (target, typed) =>
         o.writes(saves)
-          ? defaultSaved(target, typed)
+          ? defaultSaved(target, typed || keyed)
           : (base.files.get(target.guestStateFile) as Uint8Array),
     });
     const guest: FakeGuest = {
@@ -2223,6 +2233,11 @@ describe("#1344: the save check and the Cua observations over the channel seam",
                 } else if (o.cellEditor === true) editing = true;
                 else modified = true;
               } else if (o.cellEditor === true && !isSave(action) && typeof key === "string") {
+                const arrived = o.dropMods === true ? (key.split("+").at(-1) ?? key) : key;
+                if (o.charsEdit === true && ([...arrived].length === 1 || arrived === "space")) {
+                  editing = true;
+                  keyed = true;
+                }
                 if (["enter", "tab", "shift+enter", "shift+tab"].includes(key) && editing)
                   modified = true;
                 if (["enter", "tab", "shift+enter", "shift+tab", "escape"].includes(key))
@@ -2674,6 +2689,174 @@ describe("#1344: the save check and the Cua observations over the channel seam",
     ];
     const r = await live(ws, canned([...replies, ...TYPED_SAVE()]), guest);
     expect(firstStep(r.trace).map((a) => a.saveTaken)).toEqual([null, null, false, true]);
+  });
+
+  // #1345 round 3, D1: an edit typed with `press_key` characters is pending like `type_text`'s.
+  const KEYED = [reply.click(), reply.key("4"), reply.key("2"), reply.key("ctrl+s"), reply.done];
+  const KEYS = { ...EDITOR, charsEdit: true } as const;
+
+  it("D1 repro: an edit typed with printable keys, then a Save that never reaches Calc, halts", async () => {
+    const ws = workspace();
+    const { guest, settles } = calcGuest({ ...KEYS, writes: () => false });
+    const r = await live(ws, canned(KEYED), guest);
+    halted(r);
+    const log = firstStep(r.trace);
+    expect(log.map((a) => [a.documentModified, a.copy, a.saveTaken])).toEqual([
+      [false, "seed", null],
+      [false, "seed", null],
+      [false, "seed", null],
+      [false, "seed", false],
+    ]);
+    expect(settles).toEqual(Array(C1_SAVE_SETTLE_POLLS).fill(C1_SAVE_SETTLE_MS));
+  });
+
+  it("D1 control: the same keys, then a Save that commits and writes, is taken and the run goes on", async () => {
+    const ws = workspace();
+    const { guest, settles } = calcGuest({ ...KEYS, writes: () => true });
+    const r = await live(ws, canned([...KEYED, ...KEYED]), guest);
+    expect(r.code).toBe(PLAN_RUN_EXIT.ALL_VERIFIED);
+    expect(firstStep(r.trace).at(3)).toMatchObject({
+      documentModified: false,
+      copy: "changed",
+      saveTaken: true,
+    });
+    expect(settles).toEqual([]);
+  });
+
+  it.each(["4", "z", "A", "shift+a", "space", "Space"])(
+    "D1: the printable key %j starts a pending edit: a lost Save after it is judged, and halts",
+    async (key) => {
+      const ws = workspace();
+      const { guest } = calcGuest({ ...EDITOR, writes: () => false });
+      const replies = [reply.click(), reply.key(key), reply.key("ctrl+s"), reply.done];
+      const r = await live(ws, canned(replies), guest);
+      halted(r);
+      expect(firstStep(r.trace).map((a) => a.saveTaken)).toEqual([null, null, false]);
+    },
+  );
+
+  // N2 (W18): only typing starts an edit. With no edit, a Save's bytes may or may not change,
+  // so an unedited Save after any other key, taken or not, must stay unjudged.
+  it.each(["left", "f2", "backspace", "home", "ctrl+z", "ctrl+a", "meta+z", "shift+left"])(
+    "D1: %j starts no pending edit: the Save after it (no edit typed) is not judged",
+    async (key) => {
+      const ws = workspace();
+      const { guest, settles } = calcGuest({ ...EDITOR, writes: () => false });
+      const replies = [reply.click(), reply.key(key), reply.key("ctrl+s"), reply.done];
+      const r = await live(ws, canned(replies), guest);
+      expect(r.code).toBe(PLAN_RUN_EXIT.STEP_REFUTED);
+      expect(firstStep(r.trace).map((a) => a.saveTaken)).toEqual([null, null, null]);
+      expect(settles).toEqual([]);
+    },
+  );
+
+  it("D1: a printable key's edit is ended by Enter like typing's: the Save after it is not judged", async () => {
+    const ws = workspace();
+    // The key never reached Calc, so only the host's pending edit decides whether it is judged.
+    const { guest } = calcGuest({ ...EDITOR, writes: () => false });
+    const replies = [reply.click(), reply.key("4"), reply.key("enter"), reply.key("ctrl+s")];
+    const r = await live(ws, canned([...replies, reply.done]), guest);
+    expect(r.code).toBe(PLAN_RUN_EXIT.STEP_REFUTED);
+    expect(firstStep(r.trace).map((a) => a.saveTaken)).toEqual([null, null, null, null]);
+  });
+
+  it("D1: a printable key that Cua answered delivered-stalled still starts a pending edit", async () => {
+    const ws = workspace();
+    const { guest } = calcGuest({
+      ...KEYS,
+      writes: () => false,
+      outcome: (a) => (a.tool === "press_key" && !isSave(a) ? "delivered-stalled" : "delivered"),
+    });
+    const r = await live(ws, canned(KEYED), guest);
+    halted(r);
+    expect(firstStep(r.trace).at(3)).toMatchObject({ outcome: "delivered", saveTaken: false });
+  });
+
+  // The related path: under r7's fault, a non-Save chord loses its modifier and types its
+  // letter into the cell (Ctrl+Z arrives as `z`). With an edit already pending, it ends nothing,
+  // and the lost Save after it is judged.
+  it.each([
+    ["type_text", [reply.click(), reply.type("4242"), reply.key("ctrl+z"), reply.key("ctrl+s")]],
+    ["a printable key", [reply.click(), reply.key("4"), reply.key("ctrl+z"), reply.key("ctrl+s")]],
+  ])(
+    "D1: an edit by %s, a Ctrl+Z whose modifier was dropped, then a lost Save: judged, and halts",
+    async (_, replies) => {
+      const ws = workspace();
+      const { guest } = calcGuest({ ...KEYS, dropMods: true, writes: () => false });
+      const r = await live(ws, canned([...replies, reply.done]), guest);
+      halted(r);
+      expect(firstStep(r.trace).map((a) => a.saveTaken)).toEqual([null, null, null, false]);
+    },
+  );
+
+  // The residual the host cannot see: the dropped-modifier chord as the step's only edit. Cua
+  // answers `delivered` for both, the flag reads false (text in the cell editor never sets it)
+  // and the copy is the seed, so the two logs are equal; judging the first would judge the
+  // second, which is an unedited Save (W18's failure). Both stay unjudged: see plan-run.md.
+  it("D1 residual: Ctrl+Z dropped to `z` then a lost Save, and a faithful Ctrl+Z then a Save, log the same", async () => {
+    const replies = [reply.click(), reply.key("ctrl+z"), reply.key("ctrl+s"), reply.done];
+    const dropped = calcGuest({ ...KEYS, dropMods: true, writes: () => false });
+    const rDropped = await live(workspace(), canned(replies), dropped.guest);
+    const faithful = calcGuest({ ...KEYS, writes: () => false });
+    const rFaithful = await live(workspace(), canned(replies), faithful.guest);
+    expect(rDropped.code).toBe(PLAN_RUN_EXIT.STEP_REFUTED);
+    expect(rFaithful.code).toBe(PLAN_RUN_EXIT.STEP_REFUTED);
+    expect(firstStep(rDropped.trace)).toEqual(firstStep(rFaithful.trace));
+    expect(firstStep(rDropped.trace).map((a) => a.saveTaken)).toEqual([null, null, null]);
+  });
+
+  // D2 (W06): typing that Cua answered delivered-stalled still leaves an edit pending.
+  it("D2 (W06): typing answered delivered-stalled, then a Save that never reaches Calc, halts", async () => {
+    const ws = workspace();
+    const { guest } = calcGuest({
+      ...EDITOR,
+      writes: () => false,
+      outcome: (a) => (isType(a) ? "delivered-stalled" : "delivered"),
+    });
+    const r = await live(ws, canned(ONE_SAVE("ctrl+s")), guest);
+    halted(r);
+    const log = firstStep(r.trace);
+    expect(log.at(1)?.outcome).toBe("delivered-stalled");
+    expect(log.map((a) => a.saveTaken)).toEqual([null, null, false]);
+  });
+
+  // D2 (W12): a click does not end the pending edit (a toolbar, a scrollbar or a formula's cell
+  // reference does not commit).
+  it("D2 (W12): click, type, a click, then a Save that never reaches Calc: judged, and halts", async () => {
+    const ws = workspace();
+    const { guest } = calcGuest({ ...EDITOR, writes: () => false });
+    const replies = [
+      reply.click(),
+      reply.type("4242"),
+      reply.click(),
+      reply.key("ctrl+s"),
+      reply.done,
+    ];
+    const r = await live(ws, canned(replies), guest);
+    halted(r);
+    expect(firstStep(r.trace).map((a) => a.saveTaken)).toEqual([null, null, null, false]);
+  });
+
+  it.each([
+    ["4", true],
+    ["a", true],
+    ["A", true],
+    ["shift+a", true],
+    ["space", true],
+    ["SPACE", true],
+    ["?", true],
+    ["ctrl+a", false],
+    ["control+z", false],
+    ["meta+a", false],
+    ["alt+a", false],
+    ["ctrl+space", false],
+    ["enter", false],
+    ["left", false],
+    ["f2", false],
+    ["backspace", false],
+    ["", false],
+  ] as const)("typesIntoCell(%j) is %s", (key, types) => {
+    expect(typesIntoCell(key)).toBe(types);
   });
 
   it.each([
