@@ -3649,6 +3649,80 @@ describe("#1359: the key trace over the channel seam (closed codes, an observati
     },
   );
 
+  // #1361 round 3 (F1, F2): a capital letter's implied Shift is a needed modifier. Seen missing
+  // or with another modifier held, the run halts guest-chord-modifiers-wrong; it names no
+  // modifier, so an unverified trace (or one off the closed lists) goes on.
+  const SHIFTED = {
+    ...TRACE,
+    events: TRACE.events.map((e) => (e.key === "ctrl" ? { ...e, key: "shift" } : e)),
+  };
+  it.each([
+    ["held", SHIFTED, "held", null],
+    ["dropped", DROPPED, "dropped", "guest-chord-modifiers-wrong"],
+    ["extra", { ...SHIFTED, modsBefore: ["ctrl"] }, "extra", "guest-chord-modifiers-wrong"],
+    ["no-key-events", POSTED, "no-key-events", null],
+    ["unreadable (no events)", NO_TRACE, "unreadable", null],
+    ["unreadable (no modifiers before)", { ...SHIFTED, modsBefore: null }, "unreadable", null],
+    ["off the closed lists", { ...SHIFTED, modsBefore: ["hyper"] }, null, null],
+  ] as const)(
+    "a foreground capital letter (`A`, implied Shift), %s: the row's refusal, or it goes on",
+    async (_label, trace, modifier, code) => {
+      const r = await live(
+        workspace(),
+        canned([reply.click(), reply.key("A"), reply.done]),
+        withTrace(trace),
+      );
+      expect(firstStep(r.trace)[1]).toMatchObject({
+        saveTaken: null,
+        keyTrace: modifier === null ? null : { modifier },
+      });
+      if (code === null) {
+        expect(r.code).toBe(REFUTED);
+        expect(r.trace.refusal).toBeNull();
+      } else {
+        expect(r.code).toBe(HALT);
+        expect(r.trace.outcome).toBeNull();
+        expect(r.trace.refusal?.code).toBe(code);
+      }
+    },
+  );
+
+  it.each([
+    ["none-needed (seen)", { ...TRACE, events: DROPPED.events }, "none-needed", null],
+    ["none-needed (no events)", POSTED, "none-needed", null],
+    ["none-needed (no reading)", NO_TRACE, "none-needed", null],
+    [
+      "extra",
+      { ...TRACE, events: DROPPED.events, modsBefore: ["ctrl"] },
+      "extra",
+      "guest-chord-modifiers-wrong",
+    ],
+    ["off the closed lists", { ...TRACE, modsBefore: ["hyper"] }, null, null],
+  ] as const)(
+    "a foreground plain key (Enter), %s: the row's refusal, or it goes on",
+    async (_label, trace, modifier, code) => {
+      const r = await live(
+        workspace(),
+        canned([reply.click(), reply.key("enter"), reply.done]),
+        withTrace(trace),
+      );
+      expect(firstStep(r.trace)[1]).toMatchObject({
+        saveTaken: null,
+        keyTrace: modifier === null ? null : { modifier },
+      });
+      expect(r.code).toBe(code === null ? REFUTED : HALT);
+      expect(r.trace.refusal?.code ?? null).toBe(code);
+    },
+  );
+
+  it("a foreground Ctrl+Z from a channel that answers no trace field at all goes on (no probe was asked for; a live plan run always asks)", async () => {
+    const guest = fakeGuest({ delivery: () => ({ deliveryMode: "foreground", escalated: true }) });
+    const r = await live(workspace(), ctrlZ(), guest);
+    expect(r.code).toBe(REFUTED);
+    expect(r.trace.refusal).toBeNull();
+    expect(firstStep(r.trace)[1]).toMatchObject({ deliveryMode: "foreground", keyTrace: null });
+  });
+
   it("a Ctrl+Z delivered in the background (no trace record) is the agent's action as before", async () => {
     const r = await live(workspace(), ctrlZ(), fakeGuest());
     expect(r.code).toBe(REFUTED);

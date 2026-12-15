@@ -334,9 +334,14 @@ function fakeGuestHost(vmDir: string, options: FakeOptions = {}) {
   const injectedEvents = (key: string) => {
     if (tracing === null || options.keyTrace !== "hook") return;
     const parts = key.split("+");
-    const last = (parts.pop() ?? "").toLowerCase();
+    const raw = parts.pop() ?? "";
+    const last = raw.toLowerCase();
     const vk = /^[a-z]$/.test(last) ? last.toUpperCase().charCodeAt(0) : (FAKE_VK[last] ?? 0);
     const mods = parts.map((m) => MOD_NAME[m.toLowerCase()] ?? "other");
+    // #1361 round 3 (F2): a capital letter needs Shift, which a faithful delivery holds down
+    // with it; `drop-mods` drops it, as it drops a named modifier.
+    if (/^[A-Z]$/.test(raw) && options.cuaKeys !== "drop-mods" && !mods.includes("shift"))
+      mods.push("shift");
     const ev = (k: string, down: boolean) => ({ key: k, down, injected: true });
     const own = vk === tracing.vk ? "key" : "other";
     tracing.events.push(
@@ -3166,6 +3171,46 @@ describe("#1359 (c1-live-001-r10): the guest's key trace judges a foreground cho
     expect(r.trace.refusal?.code).toBe("guest-chord-modifiers-wrong");
     expect(actions(r)[1]?.keyTrace).toMatchObject({ modsBefore: ["ctrl"], modifier: "extra" });
   });
+
+  // #1361 round 3 (F1, F2): a capital letter names no modifier, but needs its implied Shift.
+  // The trace judges that Shift as it judges a named one: seen missing (`dropped`, round 2's
+  // X8) or with another modifier held (`extra`), the key Calc got is not the one the policy
+  // judged, and the run halts. It cannot be unverified, though: `no-key-events` (round 2's X9)
+  // and `unreadable` go on, since only a key that names a modifier halts guest-chord-unverified.
+  it.each([
+    ["held", { cuaKeys: "faithful", keyTrace: "hook" }, null],
+    ["dropped", { cuaKeys: "drop-mods", keyTrace: "hook" }, "guest-chord-modifiers-wrong"],
+    [
+      "extra",
+      { cuaKeys: "faithful", keyTrace: "hook", stuckMods: ["ctrl"] },
+      "guest-chord-modifiers-wrong",
+    ],
+    ["no-key-events", { cuaKeys: "faithful", keyTrace: "posted" }, null],
+    ["unreadable", { cuaKeys: "faithful" }, null],
+  ] as const)(
+    "a capital letter (`A`, implied Shift) in the foreground, `%s`: the row's refusal, or it goes on",
+    async (modifier, options, code) => {
+      const r = await liveShell(workspace(ONE_STEP), [CLICK, reply.key("A"), reply.done], options);
+      expect(actions(r)[1]).toMatchObject({
+        deliveryMode: "foreground",
+        saveTaken: null,
+        keyTrace: { modifier },
+      });
+      if (code === null) {
+        expect(r.trace.refusal).toBeNull();
+        expect(r.code).toBe(PLAN_RUN_EXIT.STEP_REFUTED);
+      } else {
+        expect(r.code).toBe(PLAN_RUN_EXIT.HARNESS_HALT);
+        expect(r.trace.outcome).toBeNull();
+        expect(r.trace.refusal).toEqual({
+          stage: HARNESS_FAULT_STAGE,
+          code,
+          stepId: "edit-qty",
+          detail: HARNESS_FAULT_TEXT,
+        });
+      }
+    },
+  );
 
   it("a plain key needs no modifier (Enter): `none-needed`, the edit committed", async () => {
     const r = await liveShell(

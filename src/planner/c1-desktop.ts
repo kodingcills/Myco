@@ -1080,6 +1080,8 @@ function c1Desktop(
       // save. The harness sent a different key from the one the policy judged (r7's `drop-mods`
       // shape): a delivery fault with its own code, never the agent's. Checked before the Save
       // check's halt, which it makes specific; a Save that took is not wrong, whatever the trace.
+      // Any key with a needed modifier counts, a capital letter's implied Shift included
+      // (`A` seen without Shift is `dropped`, #1361 round 3), though `A` names no modifier.
       if ((chord?.modifier === "dropped" || chord?.modifier === "extra") && saveTaken !== true)
         throw c1HarnessFault("guest-chord-modifiers-wrong");
       // A Save reported delivered that did not happen, with no Calc dialog listed before it to
