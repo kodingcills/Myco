@@ -2431,10 +2431,11 @@ describe("#1344 (c1-live-001-r7): a Ctrl+S delivered through the foreground esca
     expect(log[3]?.windowsBefore).toMatchObject({ otherCalcWindows: 1 });
   });
 
-  it("a Save on an unmodified document is not judged (Calc may rewrite it unchanged): saveTaken null, no halt", async () => {
+  it("a Save on an unmodified document is not judged (Calc may rewrite it unchanged): saveTaken null, no save-check halt; with no key trace its modifier is unverified, so it halts guest-chord-unverified (#1361 r1)", async () => {
     const ws = workspace(ONE_STEP);
     const r = await liveShell(ws, [CLICK, SAVE, reply.done], { cuaKeys: "drop-mods" });
-    expect(r.code).toBe(PLAN_RUN_EXIT.STEP_REFUTED);
+    expect(r.code).toBe(PLAN_RUN_EXIT.HARNESS_HALT);
+    expect(r.trace.refusal?.code).toBe("guest-chord-unverified");
     expect(guestLog(r).map((a) => a.saveTaken)).toEqual([null, null]);
   });
 
@@ -2514,24 +2515,61 @@ describe("#1344 (c1-live-001-r7): a Ctrl+S delivered through the foreground esca
   const VERIFIED = PLAN_RUN_EXIT.ALL_VERIFIED;
   const REFUTED = PLAN_RUN_EXIT.STEP_REFUTED;
   const PENDING = [CLICK, TYPE];
-  // (edit before the Save) x (chord spelling) x (delivery) -> (exit, saveTaken at the Save).
+  const NOT_TAKEN = "guest-save-not-taken";
+  // #1361 r1: a foreground Save from an agent without the key trace (the rows with `cuaKeys` and
+  // no `keyTrace`) has an unverified modifier, so unless the Save was seen to take it halts:
+  // #1348's code when it was seen not to, and `guest-chord-unverified` when it was not judged.
+  const UNVERIFIED = "guest-chord-unverified";
+  // (edit before the Save) x (chord spelling) x (delivery) -> (exit, saveTaken, refusal code).
   it.each([
-    ["pending", PENDING, "ctrl+s", { cuaKeys: "faithful" }, VERIFIED, true],
-    ["pending", PENDING, "ctrl+s", { cuaKeys: "drop-mods" }, HALT, false],
-    ["pending", PENDING, "control+s", { cuaKeys: "faithful" }, VERIFIED, true],
-    ["pending", PENDING, "control+s", { cuaKeys: "drop-mods" }, HALT, false],
-    ["pending", PENDING, "CTRL+s", { cuaKeys: "drop-mods" }, HALT, false],
-    ["pending", PENDING, "meta+s", { cuaKeys: "faithful" }, VERIFIED, true],
-    ["pending", PENDING, "meta+s", { cuaKeys: "drop-mods" }, HALT, false],
-    ["pending", PENDING, "ctrl+s", {}, VERIFIED, true],
-    ["pending", PENDING, "ctrl+s", { keysLost: true }, HALT, false],
-    ["pending", PENDING, "ctrl+s", { typingLost: true }, HALT, false],
-    ["pending", PENDING, "ctrl+s", { cuaKeys: "faithful", lateWrite: 2 }, VERIFIED, true],
-    ["pending", PENDING, "ctrl+s", { cuaKeys: "faithful", ignoreProfile: true }, HALT, false],
-    ["pending", PENDING, "ctrl+s", { cuaKeys: "drop-mods", unoModifiedFails: true }, REFUTED, null],
-    ["committed by Enter", [CLICK, TYPE, ENTER], "ctrl+s", { cuaKeys: "faithful" }, VERIFIED, true],
-    ["committed by Enter", [CLICK, TYPE, ENTER], "ctrl+s", { cuaKeys: "drop-mods" }, HALT, false],
-    ["committed by Enter", [CLICK, TYPE, ENTER], "ctrl+s", { keysLost: true }, REFUTED, null],
+    ["pending", PENDING, "ctrl+s", { cuaKeys: "faithful" }, VERIFIED, true, null],
+    ["pending", PENDING, "ctrl+s", { cuaKeys: "drop-mods" }, HALT, false, NOT_TAKEN],
+    ["pending", PENDING, "control+s", { cuaKeys: "faithful" }, VERIFIED, true, null],
+    ["pending", PENDING, "control+s", { cuaKeys: "drop-mods" }, HALT, false, NOT_TAKEN],
+    ["pending", PENDING, "CTRL+s", { cuaKeys: "drop-mods" }, HALT, false, NOT_TAKEN],
+    ["pending", PENDING, "meta+s", { cuaKeys: "faithful" }, VERIFIED, true, null],
+    ["pending", PENDING, "meta+s", { cuaKeys: "drop-mods" }, HALT, false, NOT_TAKEN],
+    ["pending", PENDING, "ctrl+s", {}, VERIFIED, true, null],
+    ["pending", PENDING, "ctrl+s", { keysLost: true }, HALT, false, NOT_TAKEN],
+    ["pending", PENDING, "ctrl+s", { typingLost: true }, HALT, false, NOT_TAKEN],
+    ["pending", PENDING, "ctrl+s", { cuaKeys: "faithful", lateWrite: 2 }, VERIFIED, true, null],
+    [
+      "pending",
+      PENDING,
+      "ctrl+s",
+      { cuaKeys: "faithful", ignoreProfile: true },
+      HALT,
+      false,
+      NOT_TAKEN,
+    ],
+    [
+      "pending",
+      PENDING,
+      "ctrl+s",
+      { cuaKeys: "drop-mods", unoModifiedFails: true },
+      HALT,
+      null,
+      UNVERIFIED,
+    ],
+    [
+      "committed by Enter",
+      [CLICK, TYPE, ENTER],
+      "ctrl+s",
+      { cuaKeys: "faithful" },
+      VERIFIED,
+      true,
+      null,
+    ],
+    [
+      "committed by Enter",
+      [CLICK, TYPE, ENTER],
+      "ctrl+s",
+      { cuaKeys: "drop-mods" },
+      HALT,
+      false,
+      NOT_TAKEN,
+    ],
+    ["committed by Enter", [CLICK, TYPE, ENTER], "ctrl+s", { keysLost: true }, REFUTED, null, null],
     [
       "committed by Tab",
       [CLICK, TYPE, reply.key("tab")],
@@ -2539,29 +2577,43 @@ describe("#1344 (c1-live-001-r7): a Ctrl+S delivered through the foreground esca
       { cuaKeys: "drop-mods" },
       HALT,
       false,
+      NOT_TAKEN,
     ],
     [
       "dropped by Escape",
       [CLICK, TYPE, reply.key("escape")],
       "ctrl+s",
       { cuaKeys: "faithful" },
-      REFUTED,
+      HALT,
       null,
+      UNVERIFIED,
     ],
     [
       "dropped by Escape",
       [CLICK, TYPE, reply.key("escape")],
       "ctrl+s",
       { cuaKeys: "drop-mods" },
+      HALT,
+      null,
+      UNVERIFIED,
+    ],
+    ["no edit", [CLICK], "ctrl+s", { cuaKeys: "faithful" }, HALT, null, UNVERIFIED],
+    ["no edit", [CLICK], "ctrl+s", { cuaKeys: "drop-mods" }, HALT, null, UNVERIFIED],
+    // With the run's own agent (the key trace), a held modifier on an unjudged Save goes on.
+    [
+      "dropped by Escape",
+      [CLICK, TYPE, reply.key("escape")],
+      "ctrl+s",
+      { cuaKeys: "faithful", keyTrace: "hook" },
       REFUTED,
       null,
+      null,
     ],
-    ["no edit", [CLICK], "ctrl+s", { cuaKeys: "faithful" }, REFUTED, null],
-    ["no edit", [CLICK], "ctrl+s", { cuaKeys: "drop-mods" }, REFUTED, null],
-    ["no edit", [CLICK], "control+s", { keysLost: true }, REFUTED, null],
+    ["no edit", [CLICK], "ctrl+s", { cuaKeys: "faithful", keyTrace: "hook" }, REFUTED, null, null],
+    ["no edit", [CLICK], "control+s", { keysLost: true }, REFUTED, null, null],
   ] as const)(
     "combination: edit %s, %s, delivery %j -> exit %i, saveTaken %s",
-    async (_edit, before, key, options, exit, taken) => {
+    async (_edit, before, key, options, exit, taken, code) => {
       const r = await liveShell(
         workspace(ONE_STEP),
         [...before, reply.key(key), reply.done],
@@ -2569,8 +2621,7 @@ describe("#1344 (c1-live-001-r7): a Ctrl+S delivered through the foreground esca
       );
       expect(r.code).toBe(exit);
       expect(guestLog(r).at(before.length)?.saveTaken).toBe(taken);
-      if (exit === HALT) expect(r.trace.refusal?.code).toBe("guest-save-not-taken");
-      else expect(r.trace.refusal?.code).not.toBe("guest-save-not-taken");
+      expect(r.trace.refusal?.code ?? null).toBe(code);
     },
   );
 });
@@ -2672,6 +2723,9 @@ describe("#1350 (c1-live-001-r8): a foreground-escalated Ctrl+S reaches Calc's o
       {
         cuaKeys: "faithful",
         ignoreProfile: true,
+        // #1361 r1: the run's own agent, so the Save's modifier is verified (`held`) and the
+        // dialog rule alone decides it; without the trace it halts guest-chord-unverified.
+        keyTrace: "hook",
       },
     );
     expect(r.code).toBe(PLAN_RUN_EXIT.STEP_REFUTED);
@@ -2991,6 +3045,126 @@ describe("#1359 (c1-live-001-r10): the guest's key trace judges a foreground cho
     expect(r.code).toBe(PLAN_RUN_EXIT.HARNESS_HALT);
     expect(r.trace.refusal?.code).toBe("guest-chord-modifiers-wrong");
     expect(actions(r)[1]).toMatchObject({ saveTaken: null, keyTrace: { modifier: "dropped" } });
+  });
+
+  // #1361 round 1 (B1): a foreground chord whose modifiers the trace cannot confirm is never
+  // scored against the agent. V1 and V2 are the verifier's repros; at eebc57c0 both exited 1
+  // (STEP_REFUTED) with no refusal.
+  const unverified = (r: Run) => {
+    expect(r.code).toBe(PLAN_RUN_EXIT.HARNESS_HALT);
+    expect(r.trace.outcome).toBeNull();
+    expect(r.trace.refusal).toEqual({
+      stage: HARNESS_FAULT_STAGE,
+      code: "guest-chord-unverified",
+      stepId: "edit-qty",
+      detail: HARNESS_FAULT_TEXT,
+    });
+  };
+
+  it("V1 (#1361 r1): Ctrl+Z posted with Ctrl dropped (`no-key-events`) halts HARNESS_HALT guest-chord-unverified, the key logged first (eebc57c0: STEP_REFUTED)", async () => {
+    const r = await liveShell(workspace(ONE_STEP), [CLICK, reply.key("ctrl+z"), reply.done], {
+      cuaKeys: "drop-mods",
+      keyTrace: "posted",
+    });
+    unverified(r);
+    expect(actions(r)[1]).toMatchObject({
+      saveTaken: null,
+      keyTrace: { events: [], modifier: "no-key-events" },
+    });
+  });
+
+  it("V2 (#1361 r1): Ctrl+Z from an agent without the probes (`unreadable`) halts HARNESS_HALT guest-chord-unverified (eebc57c0: STEP_REFUTED)", async () => {
+    const r = await liveShell(workspace(ONE_STEP), [CLICK, reply.key("ctrl+z"), reply.done], {
+      cuaKeys: "drop-mods",
+    });
+    unverified(r);
+    expect(actions(r)[1]).toMatchObject({ saveTaken: null, keyTrace: { modifier: "unreadable" } });
+  });
+
+  it.each([
+    ["no-key-events", { keyTrace: "posted" }],
+    ["unreadable", {}],
+  ] as const)(
+    "a non-Save chord delivered whole but `%s` halts too: the effect is not verified, so the modifier must be",
+    async (modifier, probes) => {
+      const r = await liveShell(workspace(ONE_STEP), [CLICK, reply.key("ctrl+z"), reply.done], {
+        cuaKeys: "faithful",
+        ...probes,
+      });
+      unverified(r);
+      expect(actions(r)[1]?.keyTrace).toMatchObject({ modifier });
+    },
+  );
+
+  it("a non-Save chord whose modifier the trace saw held goes on as the agent's action (`held`)", async () => {
+    const r = await liveShell(
+      workspace(ONE_STEP),
+      [CLICK, TYPE, reply.key("enter"), reply.key("ctrl+z"), reply.done],
+      { cuaKeys: "faithful", keyTrace: "hook" },
+    );
+    expect(r.trace.refusal).toBeNull();
+    expect(r.code).not.toBe(PLAN_RUN_EXIT.HARNESS_HALT);
+    expect(actions(r)[3]?.keyTrace).toMatchObject({ modifier: "held" });
+  });
+
+  it("V4 (r10's shape, posted): a Save seen not to take with no dialog keeps #1348's guest-save-not-taken, ahead of guest-chord-unverified", async () => {
+    const r = await liveShell(workspace(ONE_STEP), R10, {
+      cuaKeys: "drop-mods",
+      keyTrace: "posted",
+    });
+    expect(r.code).toBe(PLAN_RUN_EXIT.HARNESS_HALT);
+    expect(r.trace.refusal?.code).toBe("guest-save-not-taken");
+    expect(actions(r)[3]).toMatchObject({
+      saveTaken: false,
+      keyTrace: { modifier: "no-key-events" },
+    });
+  });
+
+  it.each([
+    ["no-key-events", { keyTrace: "posted" }],
+    ["unreadable", {}],
+  ] as const)(
+    "an unjudged Save (`saveTaken: null`: no edit pending, flag false) that is `%s` halts guest-chord-unverified",
+    async (modifier, probes) => {
+      const r = await liveShell(workspace(ONE_STEP), [CLICK, SAVE, reply.done], {
+        cuaKeys: "drop-mods",
+        ...probes,
+      });
+      unverified(r);
+      expect(actions(r)[1]).toMatchObject({ saveTaken: null, keyTrace: { modifier } });
+    },
+  );
+
+  it("an unjudged Save whose modifier the trace saw held goes on (`held`, `saveTaken: null`)", async () => {
+    const r = await liveShell(workspace(ONE_STEP), [CLICK, SAVE, reply.done], {
+      cuaKeys: "faithful",
+      keyTrace: "hook",
+    });
+    expect(r.trace.refusal).toBeNull();
+    expect(actions(r)[1]).toMatchObject({ saveTaken: null, keyTrace: { modifier: "held" } });
+  });
+
+  it.each([
+    ["no-key-events", { keyTrace: "posted" }],
+    ["unreadable", {}],
+  ] as const)(
+    "a Save that took is verified whatever the trace (`%s`): ALL_VERIFIED, no halt",
+    async (modifier, probes) => {
+      const r = await liveShell(workspace(ONE_STEP), R10, { cuaKeys: "faithful", ...probes });
+      expect(r.code).toBe(PLAN_RUN_EXIT.ALL_VERIFIED);
+      expect(actions(r)[3]).toMatchObject({ saveTaken: true, keyTrace: { modifier } });
+    },
+  );
+
+  it("V5 (#1361 r1 note): a plain `s` with Ctrl stuck reaches Calc as Ctrl+S: `extra`, HARNESS_HALT guest-chord-modifiers-wrong (eebc57c0: `none-needed`, STEP_REFUTED)", async () => {
+    const r = await liveShell(workspace(ONE_STEP), [CLICK, reply.key("s"), reply.done], {
+      cuaKeys: "faithful",
+      keyTrace: "hook",
+      stuckMods: ["ctrl"],
+    });
+    expect(r.code).toBe(PLAN_RUN_EXIT.HARNESS_HALT);
+    expect(r.trace.refusal?.code).toBe("guest-chord-modifiers-wrong");
+    expect(actions(r)[1]?.keyTrace).toMatchObject({ modsBefore: ["ctrl"], modifier: "extra" });
   });
 
   it("a plain key needs no modifier (Enter): `none-needed`, the edit committed", async () => {

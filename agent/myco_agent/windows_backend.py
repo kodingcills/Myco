@@ -209,17 +209,18 @@ class _KeyTraceHook:
         ]
 
         def proc(code, wparam, lparam):
-            if code == 0:
-                try:
-                    info = ctypes.cast(lparam, ctypes.POINTER(KBDLLHOOKSTRUCT)).contents
-                    self.recorder.record(
-                        int(info.vkCode),
-                        key_trace.is_down(int(wparam)),
-                        key_trace.is_injected(int(info.flags)),
-                    )
-                except Exception:  # never let the trace stall the guest's input
-                    pass
-            return u32.CallNextHookEx(None, code, wparam, lparam)
+            def read_event():
+                info = ctypes.cast(lparam, ctypes.POINTER(KBDLLHOOKSTRUCT)).contents
+                return int(info.vkCode), int(info.flags)
+
+            # Never lets the trace stall or swallow the guest's input (`key_trace.hook_step`).
+            return key_trace.hook_step(
+                self.recorder,
+                code,
+                wparam,
+                read_event,
+                lambda: u32.CallNextHookEx(None, code, wparam, lparam),
+            )
 
         self._proc = hookproc(proc)  # kept alive for the hook's lifetime
         self._thread_id = _current_thread_id()

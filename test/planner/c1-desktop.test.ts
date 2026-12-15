@@ -53,6 +53,7 @@ import {
   c1WatchList,
   chordModifier,
   commitsEdit,
+  namesModifier,
   planStepScope,
   typesIntoCell,
 } from "../../src/planner/c1-desktop.ts";
@@ -3368,6 +3369,20 @@ describe("#1359: the modifier verdict on a key the guest traced", () => {
     ["a plain key", "enter", [ev("key", true), ev("key", false)], [], "none-needed"],
     ["a plain key with no trace", "enter", null, null, "none-needed"],
     ["a key the guest's parse refuses", "ctrl+", CTRL_S, [], "unreadable"],
+    // #1361 round 1 (non-blocking notes 1 and 2).
+    ["a plain key with Ctrl stuck (Calc sees Ctrl+S)", "s", BARE, ["ctrl"], "extra"],
+    ["a plain key with Ctrl pressed before it", "s", [ev("ctrl", true), ...BARE], [], "extra"],
+    ["a plain key with Ctrl released before it", "enter", [...RELEASED], [], "none-needed"],
+    ["a plain key posted (no events)", "enter", [], [], "none-needed"],
+    ["a plain key, no modifier reading", "s", BARE, null, "none-needed"],
+    [
+      "a chord with no modifier reading (not a guessed dropped)",
+      "ctrl+s",
+      BARE,
+      null,
+      "unreadable",
+    ],
+    ["a chord with no modifier reading, Ctrl seen", "ctrl+s", CTRL_S, null, "unreadable"],
   ] as const)("%s: %s", (_label, key, events, mods, expected) => {
     expect(chordModifier(key, events, mods)).toBe(expected);
   });
@@ -3410,8 +3425,18 @@ describe("#1359: the key trace over the channel seam (closed codes, an observati
    * The unit fake, with a channel that answers `keyTrace` on every key. With `flag`, Calc's
    * modified flag reads false throughout, so a Save after typing is judged by the copy.
    */
-  function withTrace(keyTrace: unknown, flag = false): FakeGuest {
-    const base = fakeGuest();
+  function withTrace(
+    keyTrace: unknown,
+    flag = false,
+    more: {
+      /** #1361 r1: the Save writes nothing (the copy stays the seed). */
+      readonly saveLost?: boolean;
+      /** #1361 r1: Cua's window list around each key (a Calc dialog listed, or not). */
+      readonly windows?: () => unknown;
+    } = {},
+  ): FakeGuest {
+    const base = fakeGuest(more.saveLost ? { saved: (target) => defaultSaved(target, false) } : {});
+    const windows = more.windows;
     return {
       ...base,
       connect: async (target) => {
@@ -3419,6 +3444,7 @@ describe("#1359: the key trace over the channel seam (closed codes, an observati
         return {
           ...conn,
           ...(flag ? { documentModified: async () => false } : {}),
+          settle: async () => {},
           channel: {
             screenshot: () => conn.channel.screenshot(),
             async execute(action) {
@@ -3426,6 +3452,7 @@ describe("#1359: the key trace over the channel seam (closed codes, an observati
               if (action.tool !== "press_key") return { ...done, keyTrace };
               return { ...done, deliveryMode: "foreground", escalated: true, keyTrace };
             },
+            ...(windows === undefined ? {} : { windows: async () => windows() }),
           },
         } as C1GuestConnection;
       },
@@ -3461,7 +3488,7 @@ describe("#1359: the key trace over the channel seam (closed codes, an observati
     });
   });
 
-  it("`extra` halts the same way; `no-key-events` and `unreadable` never halt on their own", async () => {
+  it("`extra` halts the same way; `no-key-events` and `unreadable` on a chord halt guest-chord-unverified (#1361 r1 B1)", async () => {
     const extra = await live(
       workspace(),
       canned([reply.click(), reply.key("ctrl+z"), reply.done]),
@@ -3474,11 +3501,167 @@ describe("#1359: the key trace over the channel seam (closed codes, an observati
         canned([reply.click(), reply.key("ctrl+z"), reply.done]),
         withTrace({ ...TRACE, events, overflow: events === null ? null : 0 }),
       );
-      expect(r.code).toBe(PLAN_RUN_EXIT.STEP_REFUTED);
+      expect(r.code).toBe(PLAN_RUN_EXIT.HARNESS_HALT);
+      expect(r.trace.outcome).toBeNull();
+      expect(r.trace.refusal?.code).toBe("guest-chord-unverified");
       expect(firstStep(r.trace)[1]).toMatchObject({
         keyTrace: { modifier: events === null ? "unreadable" : "no-key-events" },
       });
     }
+  });
+
+  // #1361 round 1 (B1, B2): every verdict on a foreground key, by kind of key and Save result.
+  const POSTED = { ...TRACE, events: [] };
+  const NO_TRACE = { ...TRACE, events: null, overflow: null };
+  const DIALOG = () => ({
+    targetListed: true,
+    otherCalcWindows: 1,
+    otherWindows: 0,
+    firstListed: "target",
+    foreground: "calc",
+  });
+  const NO_DIALOG = () => ({ ...DIALOG(), otherCalcWindows: 0, foreground: "target" });
+  const ctrlZ = () => canned([reply.click(), reply.key("ctrl+z"), reply.done]);
+  const HALT = PLAN_RUN_EXIT.HARNESS_HALT;
+  const REFUTED = PLAN_RUN_EXIT.STEP_REFUTED;
+
+  it.each([
+    ["held", TRACE, REFUTED, null],
+    ["dropped", DROPPED, HALT, "guest-chord-modifiers-wrong"],
+    ["extra", { ...TRACE, modsBefore: ["alt"] }, HALT, "guest-chord-modifiers-wrong"],
+    ["no-key-events", POSTED, HALT, "guest-chord-unverified"],
+    ["unreadable", NO_TRACE, HALT, "guest-chord-unverified"],
+  ] as const)(
+    "a foreground non-Save chord (Ctrl+Z), `%s`: the exit and refusal in the row",
+    async (modifier, trace, exit, code) => {
+      const r = await live(workspace(), ctrlZ(), withTrace(trace));
+      expect(r.code).toBe(exit);
+      expect(r.trace.refusal?.code ?? null).toBe(code);
+      expect(firstStep(r.trace)[1]).toMatchObject({ saveTaken: null, keyTrace: { modifier } });
+    },
+  );
+
+  it.each([
+    ["held", TRACE, REFUTED, null],
+    ["dropped", DROPPED, HALT, "guest-chord-modifiers-wrong"],
+    ["no-key-events", POSTED, HALT, "guest-chord-unverified"],
+    ["unreadable", NO_TRACE, HALT, "guest-chord-unverified"],
+  ] as const)(
+    "a foreground Save with a Calc dialog listed before it that did not take, `%s` (held: logged not taken, the step goes on; the rest halt)",
+    async (modifier, trace, exit, code) => {
+      const r = await live(
+        workspace(),
+        canned(EDIT),
+        withTrace(trace, true, { saveLost: true, windows: DIALOG }),
+      );
+      expect(r.code).toBe(exit);
+      expect(r.trace.refusal?.code ?? null).toBe(code);
+      expect(firstStep(r.trace)[2]).toMatchObject({ saveTaken: false, keyTrace: { modifier } });
+    },
+  );
+
+  it.each([
+    ["held", TRACE, "guest-save-not-taken"],
+    ["dropped", DROPPED, "guest-chord-modifiers-wrong"],
+    ["no-key-events", POSTED, "guest-save-not-taken"],
+    ["unreadable", NO_TRACE, "guest-save-not-taken"],
+  ] as const)(
+    "a foreground Save with no dialog listed that did not take, `%s`: HARNESS_HALT with the row's code",
+    async (modifier, trace, code) => {
+      const r = await live(
+        workspace(),
+        canned(EDIT),
+        withTrace(trace, true, { saveLost: true, windows: NO_DIALOG }),
+      );
+      expect(r.code).toBe(HALT);
+      expect(r.trace.refusal?.code).toBe(code);
+      expect(firstStep(r.trace)[2]).toMatchObject({ saveTaken: false, keyTrace: { modifier } });
+    },
+  );
+
+  it.each([
+    ["held", TRACE],
+    ["dropped", DROPPED],
+    ["no-key-events", POSTED],
+    ["unreadable", NO_TRACE],
+  ] as const)(
+    "a foreground Save that took (`%s`) is verified: never a halt, whatever the trace",
+    async (modifier, trace) => {
+      const r = await live(workspace(), canned([...EDIT, ...EDIT]), withTrace(trace, true));
+      expect(r.code).toBe(PLAN_RUN_EXIT.ALL_VERIFIED);
+      expect(firstStep(r.trace)[2]).toMatchObject({ saveTaken: true, keyTrace: { modifier } });
+    },
+  );
+
+  it.each([
+    ["held", TRACE, REFUTED, null],
+    ["dropped", DROPPED, HALT, "guest-chord-modifiers-wrong"],
+    ["no-key-events", POSTED, HALT, "guest-chord-unverified"],
+    ["unreadable", NO_TRACE, HALT, "guest-chord-unverified"],
+  ] as const)(
+    "an unjudged foreground Save (no flag reading: `saveTaken: null`), `%s`: the exit and refusal in the row",
+    async (modifier, trace, exit, code) => {
+      const r = await live(workspace(), canned(EDIT), withTrace(trace, false, { saveLost: true }));
+      expect(r.code).toBe(exit);
+      expect(r.trace.refusal?.code ?? null).toBe(code);
+      expect(firstStep(r.trace)[2]).toMatchObject({ saveTaken: null, keyTrace: { modifier } });
+    },
+  );
+
+  it.each([
+    ["committed (Enter before the Save)", [reply.click(), reply.type("4242"), reply.key("enter")]],
+    ["editing (typed, no commit)", [reply.click(), reply.type("4242")]],
+  ] as const)(
+    "the cell only decides whether the Save is judged: %s, an unverified Save that did not take halts",
+    async (_cell, before) => {
+      const r = await live(
+        workspace(),
+        canned([...before, reply.key("ctrl+s"), reply.done]),
+        withTrace(POSTED, true, { saveLost: true, windows: NO_DIALOG }),
+      );
+      const save = firstStep(r.trace).at(before.length);
+      expect(r.code).toBe(HALT);
+      // Editing: judged (the edit is pending) and seen not to take; committed: not judged.
+      if (before.length === 2) {
+        expect(save).toMatchObject({ saveTaken: false, keyTrace: { editPending: true } });
+        expect(r.trace.refusal?.code).toBe("guest-save-not-taken");
+      } else {
+        expect(save).toMatchObject({ saveTaken: null, keyTrace: { editPending: false } });
+        expect(r.trace.refusal?.code).toBe("guest-chord-unverified");
+      }
+    },
+  );
+
+  it.each([
+    ["enter", "none-needed"],
+    ["A", "unreadable"],
+  ] as const)(
+    "a foreground key that names no modifier (%s) never halts on the trace, unreadable or not",
+    async (key, modifier) => {
+      const r = await live(
+        workspace(),
+        canned([reply.click(), reply.key(key), reply.done]),
+        withTrace(NO_TRACE),
+      );
+      expect(r.code).toBe(REFUTED);
+      expect(r.trace.refusal).toBeNull();
+      expect(firstStep(r.trace)[1]).toMatchObject({ keyTrace: { modifier } });
+    },
+  );
+
+  it("a Ctrl+Z delivered in the background (no trace record) is the agent's action as before", async () => {
+    const r = await live(workspace(), ctrlZ(), fakeGuest());
+    expect(r.code).toBe(REFUTED);
+    expect(r.trace.refusal).toBeNull();
+    expect(firstStep(r.trace)[1]).toMatchObject({ deliveryMode: "background", keyTrace: null });
+  });
+
+  it("namesModifier: an explicit modifier only", () => {
+    for (const key of ["ctrl+z", "Control+S", "shift+tab", "meta+v", "alt+f4", "ctrl+shift+7"])
+      expect(namesModifier(key)).toBe(true);
+    for (const key of ["enter", "A", "z", "f2", "+", "ctrl+", "hyper+z", ""])
+      expect(namesModifier(key)).toBe(false);
+    expect(C1_HARNESS_FAULT_CODES).toContain("guest-chord-unverified");
   });
 
   it("a dropped modifier on a non-Save key halts guest-chord-modifiers-wrong, the key logged first", async () => {
@@ -3506,17 +3689,21 @@ describe("#1359: the key trace over the channel seam (closed codes, an observati
     ["a shot path with a space", { ...TRACE, screenshot: "C:\\myco\\plan-shots\\a b.png" }],
     ["events without overflow", { ...TRACE, overflow: null }],
     ["not an object", "4242"],
-  ])("a trace off the closed lists (%s) is logged null and never halts", async (_label, trace) => {
-    const r = await live(
-      workspace(),
-      canned([reply.click(), reply.key("ctrl+z"), reply.done]),
-      withTrace(trace),
-    );
-    expect(r.trace.refusal?.code).not.toBe("guest-chord-modifiers-wrong");
-    expect(firstStep(r.trace)[1]).toMatchObject({ keyTrace: null });
-    expect(JSON.stringify(r.trace)).not.toContain("4242");
-    expect(JSON.stringify(r.trace)).not.toContain("plan-runs\\\\x.png");
-  });
+  ])(
+    "a trace off the closed lists (%s) is logged null, never as a verdict, and the chord halts guest-chord-unverified (#1361 r1)",
+    async (_label, trace) => {
+      const r = await live(
+        workspace(),
+        canned([reply.click(), reply.key("ctrl+z"), reply.done]),
+        withTrace(trace),
+      );
+      expect(r.trace.refusal?.code).not.toBe("guest-chord-modifiers-wrong");
+      expect(r.trace.refusal?.code).toBe("guest-chord-unverified");
+      expect(firstStep(r.trace)[1]).toMatchObject({ keyTrace: null });
+      expect(JSON.stringify(r.trace)).not.toContain("4242");
+      expect(JSON.stringify(r.trace)).not.toContain("plan-runs\\\\x.png");
+    },
+  );
 
   it("extra keys on the trace, its events or its cells never reach the log", async () => {
     const leaky = {

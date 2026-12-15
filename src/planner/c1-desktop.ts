@@ -108,7 +108,9 @@
  *   channel's `keyTrace`). The log keeps them as closed codes and counts (`keyTrace`), with a
  *   verdict on the chord's modifiers (`chordModifier`). A key that arrived with a modifier the
  *   chord names missing, or with another held, and did not save, halts
- *   `guest-chord-modifiers-wrong`.
+ *   `guest-chord-modifiers-wrong`. A key that names a modifier whose trace cannot confirm it,
+ *   and that was not a Save that took, halts `guest-chord-unverified` (#1361), unless #1348's
+ *   halt already fired.
  *
  * Known limits: nothing on the guest reads the control under a point or with focus, so every
  * click is `uncertain` (an `irreversible-action` rule holds it) and every typed text may be a
@@ -419,11 +421,14 @@ export interface C1GuestActionRecord {
  * first key-down of the chord's own key in the trace, from the modifiers the guest reported held
  * before the key and the modifier events seen since:
  * - `held`: exactly the chord's modifiers; `dropped`: one of them was not held (r7's
- *   `drop-mods` shape: Ctrl+S arrives as `s`); `extra`: all of them and another one as well;
- * - `none-needed`: the key names no modifier;
+ *   `drop-mods` shape: Ctrl+S arrives as `s`); `extra`: all of them and another one as well,
+ *   including a key that needs none arriving with one held (`s` with a stuck Ctrl, #1361 r1);
+ * - `none-needed`: the key needs no modifier and arrived with none held, or was not seen;
  * - `no-key-events`: the trace saw no key-down of the key (a key posted to the window rather
  *   than injected is not seen by the trace, and nor is a key that was never sent);
- * - `unreadable`: no trace (the probe failed, or answered off the closed lists).
+ * - `unreadable`: no trace (the probe failed, or answered off the closed lists), or no reading
+ *   of the modifiers held before the key (#1361 r1: a verdict would be a guess), for a key that
+ *   needs a modifier.
  */
 export type C1ChordModifier =
   | "held"
@@ -547,6 +552,12 @@ export type C1GuestSetupStage = (typeof C1_GUEST_SETUP_STAGES)[number];
  *    Ctrl+S arrived as `s`), or with another modifier held as well (`extra`), and that did not
  *    save. The harness delivered a different key from the one the policy judged: never the
  *    agent's. It is checked before `guest-save-not-taken`, which it makes specific.
+ *  - `guest-chord-unverified` (#1361 round 1): a foreground chord that names a modifier whose
+ *    modifiers the guest's key trace could not confirm (`no-key-events` or `unreadable`, or a
+ *    trace record off the closed lists), and whose effect was not verified (a Save that took).
+ *    The harness cannot say Calc got the key the policy judged: never the agent's. It is checked
+ *    after `guest-save-not-taken`, which names an observed fault and so stays the code for a
+ *    Save seen not to take with no dialog listed.
  */
 export const C1_HARNESS_FAULT_CODES = [
   "desktop-setup-task",
@@ -563,6 +574,7 @@ export const C1_HARNESS_FAULT_CODES = [
   "guest-save-not-taken",
   "guest-foreground-unverified",
   "guest-chord-modifiers-wrong",
+  "guest-chord-unverified",
 ] as const;
 export type C1HarnessFaultCode = (typeof C1_HARNESS_FAULT_CODES)[number];
 
@@ -822,20 +834,37 @@ export function chordModifier(
   const needed = new Set<C1TraceMod>(
     [...chord.mods].map((m) => (m === "meta" ? "win" : m) as C1TraceMod),
   );
-  if (needed.size === 0) return "none-needed";
+  // A plain key (#1361 round 1): with no trace, or no reading of the modifiers held before it,
+  // there is nothing to judge, and it needs none.
+  if (needed.size === 0 && (events === null || modsBefore === null)) return "none-needed";
   if (events === null) return "unreadable";
-  const held = new Set<C1TraceMod>(modsBefore ?? []);
+  // #1361 round 1: with no reading of the modifiers held before the key, a verdict on them would
+  // be a guess (an unread stuck Ctrl would read `dropped`): no verdict.
+  if (modsBefore === null) return "unreadable";
+  const held = new Set<C1TraceMod>(modsBefore);
   for (const event of events) {
     if (event.key === "key") {
       if (!event.down) continue;
       if ([...needed].some((m) => !held.has(m))) return "dropped";
-      return held.size > needed.size ? "extra" : "held";
+      // A plain key that arrived with a modifier held (#1361 round 1: `s` with a stuck Ctrl is
+      // Ctrl+S to Calc) is `extra`, as a chord with one more modifier is.
+      if (held.size > needed.size) return "extra";
+      return needed.size === 0 ? "none-needed" : "held";
     }
     if (event.key === "other") continue;
     if (event.down) held.add(event.key);
     else held.delete(event.key);
   }
-  return "no-key-events";
+  return needed.size === 0 ? "none-needed" : "no-key-events";
+}
+
+/**
+ * Whether a key as sent names a modifier itself (`ctrl+z`, `shift+tab`), as the guest parses it
+ * (#1361 round 1). A capital letter's implied Shift (`A`) and a plain key (`enter`) name none;
+ * nor does a key the guest would refuse, which it never sends.
+ */
+export function namesModifier(key: string): boolean {
+  return parseGuestChord(key) !== null && key.split("+").filter((p) => p.trim() !== "").length > 1;
 }
 
 /** A watched file: its path relative to the run, and the same file on the guest. */
@@ -1059,6 +1088,22 @@ function c1Desktop(
       // and the step goes on; with no window list, it is not known to be up, and the run halts.
       if (saveTaken === false && !(windowsBefore !== null && windowsBefore.otherCalcWindows > 0))
         throw c1HarnessFault("guest-save-not-taken");
+      // #1361 round 1 (B1): a foreground chord that names a modifier, whose modifiers the guest's
+      // trace could not confirm (`no-key-events`: a posted key the hook cannot see, r11's
+      // favoured H4 shape; `unreadable`: the probes failed, or the channel's record was off the
+      // closed lists), and whose effect was not independently verified (a Save that took). The
+      // harness cannot say the key the policy judged is the key Calc got: a delivery fault with
+      // its own code, never the agent's. Checked after #1348's halt, which names an observed
+      // fault and so stays the more specific code for a Save seen not to take with no dialog.
+      if (
+        saveTaken !== true &&
+        sent !== undefined &&
+        namesModifier(sent.key) &&
+        (chord === null
+          ? delivered.deliveryMode === "foreground" && delivered.keyTrace !== undefined
+          : chord.modifier === "no-key-events" || chord.modifier === "unreadable")
+      )
+        throw c1HarnessFault("guest-chord-unverified");
       return { outcome: outcome as CuaOutcome, writes };
     },
   };

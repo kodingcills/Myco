@@ -77,6 +77,22 @@ class KeyTraceRecorder:
         return {"events": list(self.events), "overflow": self.overflow}
 
 
+def hook_step(recorder, code, message, read_event, call_next):
+    """One call of the low-level keyboard hook (#1361 round 1: pure, so it is tested off Windows).
+
+    For `code == 0` (HC_ACTION), records the event `read_event()` gives as `(vk, flags)`; any
+    failure there is swallowed, so the trace never stalls the guest's input. Every call, whatever
+    the code and whatever failed, answers `call_next()` (`CallNextHookEx`): the event passes on
+    unchanged, and no input is swallowed."""
+    if code == 0:
+        try:
+            vk, flags = read_event()
+            recorder.record(int(vk), is_down(int(message)), is_injected(int(flags)))
+        except Exception:
+            pass
+    return call_next()
+
+
 CELL_KINDS = ("empty", "value", "text", "formula", "range", "none")
 
 

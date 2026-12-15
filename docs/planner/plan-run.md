@@ -711,10 +711,28 @@ this repo. So around each foreground key the plan run asks myco-agent to trace t
 input (`key_trace`, a low-level keyboard hook that sends nothing), and reads the active cell
 before and after. The `modifier` verdict is judged at the first key-down of the key's own key:
 `held` (exactly the chord's modifiers), `dropped` (one missing: Ctrl+S arrived as `s`),
-`extra` (another one held too), `none-needed` (a plain key), `no-key-events` (no key-down of
-the key was seen: a key posted to Calc's window rather than injected is invisible to the hook),
-or `unreadable` (no trace). `dropped` and `extra` halt `guest-chord-modifiers-wrong` unless
-the Save took. The rest never halt on their own: `guest-save-not-taken` still judges the Save.
+`extra` (another one held too, including a plain key that arrived with one held: `s` with a
+stuck Ctrl is Ctrl+S to Calc), `none-needed` (a plain key with none held, or not seen),
+`no-key-events` (no key-down of the key was seen: a key posted to Calc's window rather than
+injected is invisible to the hook), or `unreadable` (no trace, or no reading of the modifiers
+held before the key).
+
+Only a Save that took (`saveTaken: true`) verifies a key's effect on its own; whatever the
+trace says, it never halts. Otherwise, after the key is logged, the checks run in this order:
+
+1. `dropped` or `extra`: halt `guest-chord-modifiers-wrong`.
+2. A Save seen not to take (`saveTaken: false`) with no Calc dialog listed before it: halt
+   `guest-save-not-taken` (#1344, #1348).
+3. A key that names a modifier itself (`ctrl+z`, `shift+tab`; not a plain key or a capital's
+   implied Shift), delivered in the foreground, whose verdict is `no-key-events` or `unreadable`
+   (or whose trace record was off the closed lists): halt `guest-chord-unverified` (#1361). The
+   harness cannot say Calc got the key the policy judged.
+
+Anything else goes on as the agent's action: a `held` chord, a `none-needed` plain key, a key
+delivered in the background (no trace), and a `held` Save seen not to take with a Calc dialog
+listed before it (logged `saveTaken: false`). Whether the cell was being edited or committed
+changes none of this directly: it only decides whether a Save is judged at all, through the
+pending edit (a Save with the flag false and no edit pending stays `saveTaken: null`).
 
 ### The foreground escalation (#1350)
 
@@ -1286,7 +1304,8 @@ coordinator ruling on #1327 round 1). It was listed as the agent's at 87aa964a.
 | A watched file's read-back fails or answers no bytes | `guest-readback` | harness |
 | A delivered Save chord on a document Calc flagged modified, with no dialog listed before it, neither changes the copy nor clears the flag within the settle reads (#1344) | `guest-save-not-taken` | harness |
 | A foreground escalation where Calc's window could not be raised and verified to hold the foreground (another window holds it, or the foreground cannot be read); the key is not sent (#1350) | `guest-foreground-unverified` | harness |
-| A foreground key whose trace shows its own key arriving without every modifier it names held (`dropped`), or with another modifier held too (`extra`), that did not save; checked before `guest-save-not-taken` (#1359) | `guest-chord-modifiers-wrong` | harness |
+| A foreground key whose trace shows its own key arriving without every modifier it names held (`dropped`), or with another modifier held too (`extra`, a plain key with one held included), that did not save; checked before `guest-save-not-taken` (#1359) | `guest-chord-modifiers-wrong` | harness |
+| A foreground key that names a modifier, whose trace cannot confirm it (`no-key-events`, `unreadable`, or a record off the closed lists), and that was not a Save that took; checked after `guest-save-not-taken` (#1361) | `guest-chord-unverified` | harness |
 | The host filesystem fails at the disk check or while the read-back lands, with any errno but ENOTDIR or ENAMETOOLONG (and ENOENT at the check) | `host-landing-io` | harness |
 | A `delivered-stalled` action (the input landed, unconfirmed) | (none) | goes on: read back and landed |
 | A watched file's read-back is over the cap | (none) | agent: `AGENT_FAILED` |

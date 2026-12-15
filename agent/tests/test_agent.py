@@ -397,10 +397,45 @@ def test_screenshot_saved_on_the_guest_answers_its_path_not_the_png(client, back
     "path",
     ["C:\\myco\\plan-runs\\run-1\\x.png", "C:\\myco\\plan-shots\\..\\x.png",
      "C:\\myco\\plan-shots\\run-1\\x.csv", "C:\\myco\\plan-shots\\run 1\\x.png",
-     "D:\\myco\\plan-shots\\x.png"],
+     "D:\\myco\\plan-shots\\x.png",
+     # #1361 round 1: an NTFS alternate data stream name after the root.
+     "C:\\myco\\plan-shots\\run-1\\x.png:hidden.png", "C:\\myco\\plan-shots\\x:y.png"],
 )
 def test_screenshot_save_to_outside_the_shot_folder_is_bad_request(client, backend, path):
+    shots = []
+    take = backend.screenshot
+    backend.screenshot = lambda *a: shots.append(a) or take(*a)
     r = client.request(req("screenshot", save_to=path))
     assert r["ok"] is False
     assert r["error"]["code"] == BAD_REQUEST
     assert not os.path.exists(backend.resolve(path))
+    # #1361 round 1: the path is checked before any shot is taken.
+    assert shots == []
+
+
+def test_hook_step_records_the_event_and_always_passes_it_on():
+    from myco_agent import key_trace
+
+    rec = key_trace.KeyTraceRecorder(0x53)
+    passed = object()
+    # HC_ACTION: recorded (WM_KEYDOWN, injected), and passed on.
+    assert key_trace.hook_step(rec, 0, 0x0100, lambda: (0x53, 0x10), lambda: passed) is passed
+    # A code below 0: not recorded, still passed on.
+    assert key_trace.hook_step(rec, -1, 0x0101, lambda: (0x11, 0), lambda: passed) is passed
+
+    def broken():
+        raise OSError("bad lparam")
+
+    # A read that fails is swallowed, and the event still passes on.
+    assert key_trace.hook_step(rec, 0, 0x0100, broken, lambda: passed) is passed
+    assert rec.answer() == {
+        "events": [{"key": "key", "down": True, "injected": True}],
+        "overflow": 0,
+    }
+
+
+def test_cell_answer_maps_a_kind_off_the_list_to_none():
+    from myco_agent import key_trace
+
+    assert key_trace.cell_answer("Text 4242", "4242", "4242")["kind"] == "none"
+    assert key_trace.cell_answer("formula", "", "=A1")["kind"] == "formula"

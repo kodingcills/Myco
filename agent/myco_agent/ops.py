@@ -57,6 +57,8 @@ def _check_shot_path(path):
         not path.startswith(SHOT_ROOT)
         or not path.endswith(".png")
         or ".." in path
+        # #1361 round 1: no `:` after the root (an NTFS alternate data stream name).
+        or ":" in path[len(SHOT_ROOT):]
         or len(path) > 200
         or not set(path) <= _SHOT_CHARS
     ):
@@ -65,12 +67,14 @@ def _check_shot_path(path):
 
 @op("screenshot", optional={"pid": int, "rect": list, "save_to": str})
 def screenshot(backend, params):
-    shot = backend.screenshot(params.get("pid"), params.get("rect"))
     save_to = params.get("save_to")
+    # #1361 round 1: the path is checked before the shot is taken.
+    if save_to is not None:
+        _check_shot_path(save_to)
+    shot = backend.screenshot(params.get("pid"), params.get("rect"))
     if save_to is None:
         return shot
     # #1359: saved on the guest, so the PNG never crosses the tunnel; the answer is its path.
-    _check_shot_path(save_to)
     written = backend.write_file(save_to, shot["png_b64"])
     return {"path": save_to, "bytes": written["bytes"]}
 
