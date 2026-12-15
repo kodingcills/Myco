@@ -64,8 +64,10 @@ import {
   waitUnoReady,
 } from "../baseline/c1-guest.ts";
 import { cleanupTrialGuest } from "../integration/guest-health.ts";
+import { parseGuestChord } from "../policy/chord.ts";
 import type { AgentClient, SshTunnel } from "../win/agent-client.ts";
 import {
+  C1_GUEST_SHOT_ROOT,
   C1_READ_MAX_BYTES,
   type C1GuestConnection,
   type C1GuestConnector,
@@ -125,7 +127,50 @@ export const C1_PLAN_CALC_PROFILE_XCU = [
 
 /** The agent calls the plan run makes (a subset of `AgentClient`). */
 export type C1PlanAgent = C1GuestAgent &
-  Pick<AgentClient, "readFile" | "writeFile" | "kill" | "foreground">;
+  Pick<AgentClient, "readFile" | "writeFile" | "kill" | "foreground" | "keyTrace" | "screenshotTo">;
+
+const NAMED_VK: Readonly<Record<string, number>> = {
+  enter: 0x0d,
+  escape: 0x1b,
+  backspace: 0x08,
+  tab: 0x09,
+  space: 0x20,
+  delete: 0x2e,
+  insert: 0x2d,
+  up: 0x26,
+  down: 0x28,
+  left: 0x25,
+  right: 0x27,
+  home: 0x24,
+  end: 0x23,
+  pageup: 0x21,
+  pagedown: 0x22,
+};
+
+/**
+ * The Windows virtual-key code of a key's own key (`ctrl+s` → `S`, 0x53), for the guest's key
+ * trace (#1359), or null when it has no single code here (punctuation varies by layout).
+ */
+export function c1KeyVk(key: string): number | null {
+  const chord = parseGuestChord(key);
+  if (chord === null) return null;
+  const named = NAMED_VK[chord.key];
+  if (named !== undefined) return named;
+  const f = /^f([0-9]+)$/.exec(chord.key);
+  if (f !== null) return Number(f[1]) >= 1 && Number(f[1]) <= 24 ? 0x6f + Number(f[1]) : null;
+  const c = chord.key.startsWith("char:") ? chord.key.slice("char:".length) : "";
+  if (/^[a-z]$/.test(c)) return c.toUpperCase().charCodeAt(0);
+  if (/^[0-9]$/.test(c)) return c.charCodeAt(0);
+  return null;
+}
+
+/** Where a step's `n`-th chord screenshot is saved on the guest (#1359). */
+export function c1GuestShotPath(runId: string, stepId: string, n: number): string {
+  c1GuestRunDir(runId);
+  if (!/^[A-Za-z0-9._-]{1,64}$/.test(stepId) || stepId.includes(".."))
+    throw new RealAgentRefused("not a safe step id");
+  return `${C1_GUEST_SHOT_ROOT}${runId}\\${stepId}-k${n}.png`;
+}
 
 /** The tunnel and the agent client over it. `scripts/myco-plan.ts` passes the real ones. */
 export interface C1GuestTransport {
@@ -465,8 +510,31 @@ export function c1ShellGuest(options: C1ShellGuestOptions): {
     // through myco-agent and verifies the foreground before the key (`connectC1`). myco-agent
     // runs in the interactive session that holds the foreground (its own console did in r8), so
     // Windows lets it raise Calc.
+    // #1359 (run c1-live-001-r10): around each foreground key, myco-agent traces the key events
+    // the guest processes and reads the active cell over UNO, and saves a guest screenshot
+    // after it (the host's screenshot cannot see the guest display). Observations only.
+    let shots = 0;
+    const keyTrace = {
+      start: async (key: string) => {
+        const vk = c1KeyVk(key);
+        if (vk === null) throw new Error("no virtual-key code for the key");
+        return client.keyTrace({ phase: "start", vk });
+      },
+      stop: () => client.keyTrace({ phase: "stop" }),
+      cell: () => client.unoEval({ call: "active_cell", socket: C1_UNO_SOCKET }),
+      shot: async () => {
+        shots += 1;
+        const path = c1GuestShotPath(target.runId, target.stepId, shots);
+        const answer: unknown = await client.screenshotTo(path);
+        const saved = answer !== null && typeof answer === "object" ? answer : {};
+        return { path: (saved as { path?: unknown }).path === path ? path : null };
+      },
+    };
     const c1 = await at("channel", () =>
-      connectC1(opened, window, { foreground: (raise) => client.foreground(raise ?? {}) }),
+      connectC1(opened, window, {
+        foreground: (raise) => client.foreground(raise ?? {}),
+        keyTrace,
+      }),
     );
     return {
       channel: c1,

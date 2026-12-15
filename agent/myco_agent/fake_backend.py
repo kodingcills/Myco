@@ -6,6 +6,7 @@ import threading
 import zlib
 from ntpath import basename as _basename
 
+from . import key_trace
 from .backend import OpsBackend
 
 
@@ -189,6 +190,10 @@ class FakeBackend(OpsBackend):
     def uno_eval(self, call, sheet=None, cell=None, socket=None):
         if socket is None:
             raise ConnectionError("UNO socket not reachable")
+        if call == "active_cell":
+            text = self._cell_values.get("active")
+            kind = "empty" if text is None else "text"
+            return key_trace.cell_answer(kind, text or "", text or "")
         return {"call": call, "sheet": sheet, "cell": cell,
                 "value": self._cell_values.get(cell)}
 
@@ -212,6 +217,29 @@ class FakeBackend(OpsBackend):
             raised = fg == hwnd
         owner, cls = desktop.get(fg, (0, ""))
         return {"hwnd": fg, "pid": owner, "class": cls, "raised": raised}
+
+    # --- key trace (#1359): scripted raw events, classified as the Windows hook classifies them
+
+    def set_key_events(self, events, mods_before=(), mods_after=(), caret=None):
+        """`events`: raw `(vk, down, injected)` the fake guest processes during a trace."""
+        self._key_events = list(events)
+        self._mods = (list(mods_before), list(mods_after))
+        self._caret = caret
+
+    def key_trace_start(self, vk):
+        self._tracing = key_trace.KeyTraceRecorder(vk)
+        mods = getattr(self, "_mods", ([], []))
+        return {"mods_down": mods[0], "caret": getattr(self, "_caret", None)}
+
+    def key_trace_stop(self):
+        recorder = getattr(self, "_tracing", None)
+        self._tracing = None
+        if recorder is None:
+            raise RuntimeError("no key trace is running")
+        for vk, down, injected in getattr(self, "_key_events", []):
+            recorder.record(vk, down, injected)
+        mods = getattr(self, "_mods", ([], []))
+        return {**recorder.answer(), "mods_down": mods[1], "caret": getattr(self, "_caret", None)}
 
     # --- helpers ---
 
