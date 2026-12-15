@@ -25,7 +25,7 @@ import { gunzipSync } from "node:zlib";
 import { afterAll, describe, expect, it } from "vitest";
 import { gitSnapshotReader, parseGitSnapshot } from "../../src/benchmark/upstream/git-snapshot.ts";
 import { type ParitySample, paritySampleProblems } from "../../src/benchmark/upstream/parity.ts";
-import { OSWORLD_PIN } from "../../src/benchmark/upstream/pins.ts";
+import { OSWORLD_HF_ASSETS, OSWORLD_PIN } from "../../src/benchmark/upstream/pins.ts";
 import { preregSha256 } from "../../src/benchmark/upstream/prereg.ts";
 import { R2_SNAPSHOT_PATH } from "../../src/benchmark/upstream/r2-taskset.ts";
 
@@ -46,12 +46,26 @@ const FROZEN = [
   "bb83cab4-e5c7-42c7-a67b-e46068032b86",
   "185f29bd-5da0-40a6-b69c-ba7f4e0324ef",
 ];
+/**
+ * Task 6 (coordinator's answer on #1363, option 4): its known-good copies the task's own expected
+ * output into place. GOLD_URL is the evaluator's `expected.path` at the revision
+ * `OSWORLD_HF_ASSETS.revision` pins (the task is not in hf_task_pins.TASK_PINS).
+ */
+const GOLD_COPY_TASK = "1f18aa87-af6f-41ef-9853-cdb8f32ebdea";
+const GOLD_NOTE =
+  "known-good = the task's expected output copied into place at the pinned revision; no content was read";
+const GOLD_URL = `https://huggingface.co/datasets/${OSWORLD_HF_ASSETS.repo}/resolve/${OSWORLD_HF_ASSETS.revision}/multi_apps/${GOLD_COPY_TASK}/Answer_Gold.docx`;
 /** The action kinds the loader accepts (parity.ts ACTION; DesktopEnv.step's special actions). */
 const SPECIAL = new Set(["DONE", "FAIL", "WAIT"]);
 
 const sample = JSON.parse(readFileSync(SAMPLE_PATH, "utf8")) as ParitySample & {
   authors: {
-    sequenceAuthors: { name: string; sessionRole: string }[];
+    sequenceAuthors: {
+      name: string;
+      sessionRole: string;
+      nonSpecAuthorAttestation?: string;
+      authoredAt?: string;
+    }[];
     nonSpecAuthorAttestation: string;
     authoredAt: string;
   };
@@ -59,6 +73,7 @@ const sample = JSON.parse(readFileSync(SAMPLE_PATH, "utf8")) as ParitySample & {
     taskFile: string;
     taskFileSha256: string;
     knownBadReason: string;
+    authoringNote: string;
   })[];
 };
 const reader = gitSnapshotReader(
@@ -116,6 +131,25 @@ describe("R2 parity sample v1", () => {
     }
     expect(a.nonSpecAuthorAttestation).toMatch(/never authored, edited or read any R2 gate spec/);
     expect(a.authoredAt).toMatch(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/);
+    // The continuation author (task 6's known-good) carries its own statement and date.
+    const [, second] = a.sequenceAuthors;
+    expect(second?.nonSpecAuthorAttestation).toMatch(
+      /never authored, edited or read any R2 gate spec/,
+    );
+    expect(second?.authoredAt).toMatch(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/);
+  });
+
+  it("copies task 6's expected output into place, with no open question left", () => {
+    const t = sample.tasks.find((x) => x.taskId === GOLD_COPY_TASK);
+    expect(t?.authoringNote).toBe(GOLD_NOTE);
+    const good = t?.knownGood as { action_type: string; command?: string }[];
+    expect(good.map((x) => x.action_type)).toEqual(["tool_use", "DONE"]);
+    expect(good[0]?.command).toContain(`src = '${GOLD_URL}'`);
+    expect(good[0]?.command).toContain("dst = '/home/user/Desktop/Answer.docx'");
+    // The known-bad still never touches Answer.docx's content.
+    expect(JSON.stringify(t?.knownBad)).not.toContain("huggingface");
+    expect(t?.knownBadReason).toMatch(/left unchanged/);
+    expect(readFileSync(SAMPLE_PATH, "utf8")).not.toMatch(/OPEN QUESTION/);
   });
 
   it("loads through osworld_parity.py and has the same canonical SHA-256 there", () => {
@@ -143,11 +177,15 @@ describe("R2 parity sample v1", () => {
       sha256: string;
       taskIds: string[];
       actions: Record<string, string[]>;
+      hfUrls: Record<string, string[]>;
     };
     expect(out.taskIds).toEqual(FROZEN);
     for (const id of FROZEN) {
       expect(out.actions[`${id}:known-good`]?.length, id).toBeGreaterThan(0);
       expect(out.actions[`${id}:known-bad`]?.length, id).toBeGreaterThan(0);
+      // Only 1f18aa87's known-good fetches anything: its evaluator's expected file, pinned.
+      expect(out.hfUrls[`${id}:known-good`], id).toEqual(id === GOLD_COPY_TASK ? [GOLD_URL] : []);
+      expect(out.hfUrls[`${id}:known-bad`], id).toEqual([]);
     }
     const sha = preregSha256(sample);
     expect(out.sha256).toBe(sha);

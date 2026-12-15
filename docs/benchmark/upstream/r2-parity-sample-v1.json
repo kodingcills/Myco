@@ -6,6 +6,13 @@
       {
         "name": "Claude Opus 5.5 (claude-opus-5-5)",
         "sessionRole": "R2 parity sample author: a Claude Code cloud session briefed as the sample's sole, non-spec author"
+      },
+      {
+        "name": "Claude Opus 5.5 (claude-opus-5-5)",
+        "sessionRole": "R2 parity sample continuation author: a separate Claude Code cloud session briefed as a second non-spec author, to write task 1f18aa87's known-good as the coordinator's answer on the PR directs",
+        "contribution": "Task 1f18aa87-af6f-41ef-9853-cdb8f32ebdea: knownGood and authoringNote only. Every other task, and that task's knownBad, are the first author's, unchanged.",
+        "nonSpecAuthorAttestation": "This author never authored, edited or read any R2 gate spec, the R2 pre-registration draft or its discussion, or the R2 issue threads. It read only the sample's PR (its description and comments), this file, the pinned OSWorld snapshot's task config for 1f18aa87, src/benchmark/upstream/pins.ts, osworld_parity.py, hf_asset_pin.py and hf_task_pins.py (to confirm which revision pins this task), and the sample's validation test. It downloaded no task asset or gold file and read no document content: the known-good has the guest fetch the task's own expected output at the pinned revision when the sequence runs.",
+        "authoredAt": "2026-12-15T23:09:31Z"
       }
     ],
     "nonSpecAuthorAttestation": "Every author named in sequenceAuthors never authored, edited or read any R2 gate spec, the R2 pre-registration draft's discussion or the R2 issue threads. Of the R2 pre-registration draft it read only the parity.plan.sampleScripts object quoted in its brief. Each sequence was written from its task's own config (instruction, setup and evaluator) in the pinned OSWorld snapshot, without downloading any task asset or gold file.",
@@ -145,11 +152,11 @@
       "taskFile": "evaluation_examples/examples/multi_apps/1f18aa87-af6f-41ef-9853-cdb8f32ebdea.json",
       "taskFileSha256": "6563d3f355cf4cf99d65939d42f70f5fc14533d41ff8ac88fdb37acc1d3ef353",
       "evaluator": "compare_docx_files (ignore_case, ignore_blanks): postconfig activates 'Answer.docx - LibreOffice Writer' (strict) and presses Ctrl+S; vm_file /home/user/Desktop/Answer.docx against the gold Answer_Gold.docx",
-      "authoringNote": "OPEN QUESTION, raised on the PR: no known-good can be written from this task's instruction and evaluator alone. The answers for grammar tests 2 and 3 depend on the questions inside the seed documents, which the author may not download, and the evaluator names only the gold file, not its content. This known-good only opens Answer.docx in Writer (so the strict postconfig finds its window) and is expected to score below 1.0 on the reference, making the task SEQUENCE_INVALID until the coordinator decides how it is to be authored.",
+      "authoringNote": "known-good = the task's expected output copied into place at the pinned revision; no content was read",
       "knownGood": [
         {
           "action_type": "tool_use",
-          "command": "import subprocess\nsubprocess.Popen(['soffice', '--writer', '/home/user/Desktop/Answer.docx'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)\ntime.sleep(15)\n"
+          "command": "import os, shutil, subprocess, urllib.request\nsrc = 'https://huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache/resolve/e28460ae734cb1b33901d232cef8747c20ccd677/multi_apps/1f18aa87-af6f-41ef-9853-cdb8f32ebdea/Answer_Gold.docx'\ndst = '/home/user/Desktop/Answer.docx'\nos.makedirs('/tmp/myco_parity', exist_ok=True)\ntmp = '/tmp/myco_parity/Answer_Gold.docx'\nr = urllib.request.urlopen(src, timeout=120)\nwith open(tmp, 'wb') as f:\n    shutil.copyfileobj(r, f)\nr.close()\nshutil.copyfile(tmp, dst)\nsubprocess.Popen(['soffice', '--writer', dst], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)\ntime.sleep(15)\n"
         },
         { "action_type": "DONE" }
       ],
