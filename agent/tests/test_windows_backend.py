@@ -215,10 +215,12 @@ class _FakeUser32:
     """A desktop of top-level windows by handle: {hwnd: (pid, thread, class)}, the foreground
     holder, and every call that could send input or change a window's size, recorded."""
 
-    def __init__(self, windows, foreground, takes=True, iconic=()):
+    def __init__(self, windows, foreground, takes=True, iconic=(), takes_on=1):
         self.windows = windows
         self.fg = foreground
         self.takes = takes
+        # #1352 (N-e): the raise takes effect only on this SetForegroundWindow call (1-based).
+        self.takes_on = takes_on
         self.iconic = set(iconic)
         self.calls = []
 
@@ -254,7 +256,8 @@ class _FakeUser32:
 
     def SetForegroundWindow(self, hwnd):
         self.calls.append(("SetForegroundWindow", hwnd))
-        if self.takes:
+        tries = sum(1 for c in self.calls if c[0] == "SetForegroundWindow")
+        if self.takes and tries >= self.takes_on:
             self.fg = hwnd
         return 1
 
@@ -308,6 +311,66 @@ def test_foreground_that_cannot_be_taken_reports_the_holder(wb, monkeypatch):
     backend = _foreground_backend(wb, monkeypatch, u32)
     result = backend.foreground(77, 4242, timeout_s=0.0)
     assert result == {"hwnd": 90, "pid": 5616, "class": "ConsoleWindowClass", "raised": False}
+
+
+class _Clock:
+    """#1352 (N-e): a fake monotonic clock that only `time.sleep` advances. It refuses to sleep
+    past a bound, so a loop that ignores its deadline fails the test instead of hanging it."""
+
+    def __init__(self, limit_s=30.0):
+        self.now = 1000.0
+        self.slept = []
+        self.limit_s = limit_s
+
+    def monotonic(self):
+        return self.now
+
+    def sleep(self, s):
+        self.slept.append(s)
+        if sum(self.slept) > self.limit_s:
+            raise AssertionError("the raise loop slept past any deadline")
+        self.now += s
+
+
+def _clocked_backend(wb, monkeypatch, u32):
+    backend = _foreground_backend(wb, monkeypatch, u32)
+    clock = _Clock()
+    monkeypatch.setattr("time.monotonic", clock.monotonic)
+    monkeypatch.setattr("time.sleep", clock.sleep)
+    return backend, clock
+
+
+def test_foreground_retries_a_raise_that_takes_effect_late(wb, monkeypatch):
+    # #1352 (N-e): SetForegroundWindow takes effect only on the third try. The loop waits
+    # between tries and keeps raising until the window holds the foreground, within 3 s.
+    u32 = _FakeUser32(_DESKTOP, 90, takes_on=3)
+    backend, clock = _clocked_backend(wb, monkeypatch, u32)
+    result = backend.foreground(77, 4242)
+    assert result == {"hwnd": 77, "pid": 4242, "class": "SALFRAME", "raised": True}
+    assert [c for c in u32.calls if c[0] == "SetForegroundWindow"] == [
+        ("SetForegroundWindow", 77)
+    ] * 3
+    assert clock.slept == [0.2, 0.2, 0.2]
+    names = [c[0] for c in u32.calls]
+    assert "keybd_event" not in names and "SendInput" not in names
+
+
+def test_foreground_raise_gives_up_after_its_3s_deadline(wb, monkeypatch):
+    # #1352 (N-e): a window that never takes the foreground is retried every 0.2 s until the
+    # default 3 s deadline passes, then reported not raised, with the holder named.
+    u32 = _FakeUser32(_DESKTOP, 90, takes=False)
+    backend, clock = _clocked_backend(wb, monkeypatch, u32)
+    result = backend.foreground(77, 4242)
+    assert result == {"hwnd": 90, "pid": 5616, "class": "ConsoleWindowClass", "raised": False}
+    assert set(clock.slept) == {0.2}
+    # It gives up on the first check past the deadline (start + 3 s), not before or long after.
+    assert 1003.0 < clock.now <= 1003.2 + 1e-9
+    tries = [c for c in u32.calls if c[0] == "SetForegroundWindow"]
+    assert len(tries) == len(clock.slept)
+    # Every attach to the holder's input thread is undone.
+    attaches = [c for c in u32.calls if c[0] == "AttachThreadInput"]
+    assert attaches.count(("AttachThreadInput", 22, True)) == len(tries)
+    assert attaches.count(("AttachThreadInput", 22, False)) == len(tries)
 
 
 def test_foreground_read_only_and_no_foreground(wb, monkeypatch):

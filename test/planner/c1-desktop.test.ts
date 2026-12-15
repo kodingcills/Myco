@@ -2370,6 +2370,85 @@ describe("#1344: the save check and the Cua observations over the channel seam",
     for (const leak of ["off-list", "secret", "yes-"]) expect(text).not.toContain(leak);
   });
 
+  // #1352 (#1351 round 3, B3): each value check in `checkedAttempt` and `checkedWindows`, alone.
+  // The rebuild copies a field's value, so only the closed-list or type check in front of it keeps
+  // a title string out. Each row puts an off-list value on one field only, with every other field
+  // valid, so dropping that field's check (O15, O17, O19, O21, O22, O23, O29, O30) fails its rows.
+  const TITLE = "C:\\secret-title";
+  it.each([
+    ["Y1 attempt.path", { ...ATTEMPT, path: TITLE }],
+    ["Y2 attempt.effect", { ...ATTEMPT, effect: TITLE }],
+    ["Y3 attempt.eventKind", { ...ATTEMPT, eventKind: TITLE }],
+    ["Y4 attempt.foregroundRestored", { ...ATTEMPT, foregroundRestored: TITLE }],
+    ["Y9 attempt.verified", { ...ATTEMPT, verified: TITLE }],
+  ])(
+    "%s off the list: the attempts are logged null and the title never reaches the trace",
+    async (_n, attempt) => {
+      const ws = workspace();
+      const r = await live(
+        ws,
+        canned([...EDIT, ...EDIT]),
+        observed([attempt], () => WINDOWS),
+      );
+      expect(r.code).toBe(PLAN_RUN_EXIT.ALL_VERIFIED);
+      const log = firstStep(r.trace);
+      expect(log.map((a) => a.cua)).toEqual([null, null, null]);
+      // The window list is unaffected: the check is per field, not per record.
+      expect(log.map((a) => a.windowsAfter)).toEqual([null, null, WINDOWS]);
+      expect(JSON.stringify(r.trace)).not.toContain("secret");
+    },
+  );
+
+  it.each([
+    ["Y5 windows.foreground", { ...WINDOWS, foreground: TITLE }],
+    ["Y6 windows.otherWindows", { ...WINDOWS, otherWindows: TITLE }],
+    ["Y6b windows.otherWindows negative", { ...WINDOWS, otherWindows: -1 }],
+    ["Y6c windows.otherWindows fractional", { ...WINDOWS, otherWindows: 1.5 }],
+    ["Y7 windows.otherCalcWindows", { ...WINDOWS, otherCalcWindows: TITLE }],
+    ["Y8 windows.targetListed", { ...WINDOWS, targetListed: TITLE }],
+  ])(
+    "%s off the list: the window lists are logged null and the title never reaches the trace",
+    async (_n, windows) => {
+      const ws = workspace();
+      const r = await live(
+        ws,
+        canned([...EDIT, ...EDIT]),
+        observed([ATTEMPT], () => windows),
+      );
+      expect(r.code).toBe(PLAN_RUN_EXIT.ALL_VERIFIED);
+      const log = firstStep(r.trace);
+      expect(log.map((a) => a.windowsBefore)).toEqual([null, null, null]);
+      expect(log.map((a) => a.windowsAfter)).toEqual([null, null, null]);
+      // The attempts are unaffected: the check is per field, not per record.
+      expect(log.map((a) => a.cua)).toEqual([[ATTEMPT], [ATTEMPT], [ATTEMPT]]);
+      expect(JSON.stringify(r.trace)).not.toContain("secret");
+    },
+  );
+
+  // The other side of the same checks: each list's own null or "unknown" value is accepted as is,
+  // so the rows above fail on the value, not on a check that refuses everything.
+  it("each closed list's null or unknown value is logged as is", async () => {
+    const ws = workspace();
+    const attempt = {
+      ...ATTEMPT,
+      effect: null,
+      path: null,
+      eventKind: "key_combo",
+      foregroundRestored: null,
+      verified: true,
+    };
+    const windows = { ...WINDOWS, foreground: "unknown", targetListed: false, otherWindows: 0 };
+    const r = await live(
+      ws,
+      canned([...EDIT, ...EDIT]),
+      observed([attempt], () => windows),
+    );
+    expect(r.code).toBe(PLAN_RUN_EXIT.ALL_VERIFIED);
+    const log = firstStep(r.trace);
+    expect(log.map((a) => a.cua)).toEqual([[attempt], [attempt], [attempt]]);
+    expect(log.map((a) => a.windowsAfter)).toEqual([null, null, windows]);
+  });
+
   it.each([
     ["changes nothing", true, "pristine", PLAN_RUN_EXIT.HARNESS_HALT, false],
     ["writes the edit", true, "done", PLAN_RUN_EXIT.ALL_VERIFIED, true],
