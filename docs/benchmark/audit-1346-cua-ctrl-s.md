@@ -2,7 +2,7 @@
 
 Read-only audit for issue #1346 (ruling outer-20261213T2259Z-baseline-ctrls), 2026-12-14,
 revised 2026-12-15 after #1357's round-1 findings (ruling outer-20261215T1813Z-resume) and
-#1362's round-1 findings. It uses
+#1362's round-1 and round-2 findings. It uses
 committed evidence, committed code, and the classification comments on #1224 and issue #1359
 only. Code is cited at the commit a run used where that commit is pinned; where it is not, at the
 commit that published the run, with the range over which the cited lines are unchanged. It made
@@ -45,8 +45,9 @@ answered `delivered` and Calc did not save. Why is not known.
 The shared exposure is the Cua foreground `key_combo` path itself. The C1 baseline sweep sent
 every one of its Save chords down that path.
 
-**r6's executed commit is not pinned.** No committed file records it: the extract's `identity`
-has no commit field (`docs/research/experiments/c1-arm-003/r6/ledger-extract.json`, `identity`).
+**r6's executed commit is not pinned.** Neither the extract nor its README records it: the
+extract's `identity` has no commit field (`docs/research/experiments/c1-arm-003/r6/ledger-extract.json`,
+`identity`), and `r6/README.md` names none.
 r6 completed on 2026-11-24 (`docs/m1-scorecard.md:290`), and its extract was published in
 `811dd5d` (2026-11-24T13:57:28Z). The code below is cited at `811dd5d`.
 
@@ -94,10 +95,10 @@ recoverable from committed evidence:
 | C1 baseline arm-002 | `docs/research/experiments/c1-arm-002/FINAL.md:42` | 0 of 30 (`press_key calls` 0) | yes, but never sent |
 | C1 baseline arm-003d r2 (VOID) | `docs/research/experiments/c1-arm-003/r2-void/2.json` (`transcript.deliveries`) | 1 of 5 (trial 2) | yes |
 | **C1 baseline arm-003 r6** (M1 row 7) | `docs/research/experiments/c1-arm-003/r6/ledger-extract.json`, `rows[].ctrlS` | **27 of 30** (indexes 0–12, 14–20, 22, 24–29; 204 Ctrl+S in all) | **yes** |
-| C1 plan run c1-live-001-r3 | #1224 comment 7667091885; `docs/planner/plan-run.md:1294-1296` | Save chords counted by the policy (2 sent, the 3rd denied); Meta+S not ruled out | yes |
-| **C1 plan run c1-live-001-r5** | #1224 comments 7669925927, 7670470668; `docs/planner/plan-run.md:1294-1296` | the same shape as r3; Meta+S not ruled out | **yes** |
-| **C1 plan run c1-live-001-r6** | #1224 comment 7674994517 | the same shape; Meta+S not ruled out | **yes** |
-| **C1 plan run c1-live-001-r7** | #1224 comment 7680740935 | **actionSeq 5 and 8**, Ctrl+S, foreground, escalated | **yes** |
+| C1 plan run c1-live-001-r3 | #1224 comment 7667091885; committed text in the Q3 list | Save chords counted by the policy (2 sent, the 3rd denied); Meta+S not ruled out | yes |
+| **C1 plan run c1-live-001-r5** | #1224 comments 7669925927, 7670470668; committed text in the Q3 list | the same shape as r3; Meta+S not ruled out | **yes** |
+| **C1 plan run c1-live-001-r6** | #1224 comment 7674994517; committed text in the Q3 list | the same shape; Meta+S not ruled out | **yes** |
+| **C1 plan run c1-live-001-r7** | #1224 comment 7680740935; committed text in the Q3 list | **actionSeq 5 and 8**, Ctrl+S, foreground, escalated | **yes** |
 | C1 plan runs r8, r9, r10 | #1224 comments 7689334658, 7697722240, 7715041177 | r8: 1; r9: 0 sent (guard); r10: 1 (foreground verified on Calc) | already `HARNESS_HALT` |
 | C1 plan runs r1, r2, r4 | #1224 comments 7662724646, 7669394732 | none (void before or without a Save) | n/a |
 | R1, `m2-r1-measured-v7` | `docs/research/experiments/m2-r1-measured-v7/rows.jsonl` | 0: no Cua anywhere (Q4) | no |
@@ -121,8 +122,9 @@ c1-live-001-r3, r5, r6"). r7 and r10 rule it out only for those runs.
 - **arm-003d r2 trial 2**: Ctrl+S at step 3 answered `delivered`, `foreground`, `escalated: true`
   (`r2-void/2.json`, `transcript.deliveries[2]`). The row is `refuted / modified`: Calc still
   flagged the document unsaved (`c1-arm-003d/RESULTS-5-ROWS.md:23-27`). That is the answer class
-  of r7, r8 and r10. The only Ctrl+S known to have reached Calc (the probe) was answered
-  differently: a 2000 ms stall, `tool_invocation_failed` (`c1-press-key-probe/RESULT.md:35-50`).
+  of r7, r8 and r10. The probe's Ctrl+S, which reached Calc and opened Save As, was answered
+  differently: a 2000 ms stall, `tool_invocation_failed` (`c1-press-key-probe/RESULT.md:35-50`;
+  `src/baseline/c1.ts:166-168` calls it "the only foreground Ctrl+S ever seen to reach Calc").
 - **C1 r7**: `AGENT_FAILED`. Two Ctrl+S `delivered`, `documentModified` true after each, copy
   byte-identical to the seed (sha256 `9c3d1dd5…`), no dialog. The run ended when the policy
   denied a third Save (`POLICY_DESTRUCTIVE_LIMIT`).
@@ -137,9 +139,10 @@ c1-live-001-r3, r5, r6"). r7 and r10 rule it out only for those runs.
   (b) … a valid AGENT_FAILED" (comment 7667125284). The next ruling found the third Save "can't
   be classified from the recorded traces" (ruling outer-20261213T1001Z-c1-r6, comment
   7670190979). It has no setup-fault ruling.
-- None of r3, r5 and r6 has a per-action delivery record (#1341's guest log arrived at r7).
+- r3, r5 and r6 ran before #1341, whose guest log is the plan run's per-action delivery record
+  (`docs/planner/plan-run.md:657`); r7 is the first run with it.
 
-**Verified:** none. No recorded C1 or baseline row reached `verified` through a Cua Save.
+**Verified:** none. Of the rows in Q1, none reached `verified` through a Cua Save.
 
 - The Myco arm that row 7 pairs with (`m1-013-sweep-v3`) is not a Cua path. Its Save is a guest
   helper that raises Calc by handle, checks the raise, then sends the chord and answers the format
@@ -175,17 +178,92 @@ Not affected:
   result, and if anything they err high.
 - **arm-002.** It is not counted as row 7 evidence (`docs/m1-scorecard.md:162-165`).
 - **arm-003d r2.** Its 5 rows are VOID and counted nowhere (`r2-void/README.md`).
-- **The C1 plan runs r3 to r10.** No scorecard row or demo page counts them. Their outcomes are
-  recorded in #1224's comments and, for two of them, in one committed file (below).
+- **The C1 plan runs r3 to r10.** Their outcomes are recorded in #1224's comments, and committed
+  text states several of them (the list below). None of the listed lines is a scorecard row, a
+  demo or result page, or a published number.
 
-**The one committed record of a C1 plan-run outcome on a Save.** `docs/planner/plan-run.md:1294-1296`
-says runs `c1-live-001-r3` and `r5` "ended `AGENT_FAILED` on a third Save chord", and records the
-ruling that r5's write failure was a set-up defect (outer-20261213T1018Z-r5-copy). It counts no
-number and is the design text for the plan run's Calc profile, not a result table. It does not
-say that r5's `AGENT_FAILED` is void as an agent sample, and it puts r3 beside r5 with no ruling
-of r3's own. `:734-736` describes r7's Save not taken, as the reason for the save check, but does
-not state r7's end. No committed file records r6's outcome. (`:1217` records r2's `AGENT_FAILED`,
-which had no Save; Q1.) Row C and row D propose a note there.
+**Committed text that records a C1 plan-run outcome or Save fact (r3 to r10).** Found with the
+repo-wide search below, over `docs`, `src`, `test`, `scripts` and the root `*.md` files, this
+audit excluded, each hit then read in context:
+
+```
+git grep -n -E 'c1-live-001-r[0-9]+|\br(3|5|6|7|8|9|10)\b.*(AGENT_FAILED|Save|save)' -- docs src test scripts ':!docs/benchmark/audit-1346-cua-ctrl-s.md'
+git grep -n -E '\b(r3|r5|r6|r7|r8|r9|r10)\b.*(AGENT_FAILED|HARNESS_HALT|ALL_VERIFIED|ended|denied|set-?up (fault|defect)|guest-save-not-taken|guest-foreground-unverified|halted)|(AGENT_FAILED|HARNESS_HALT).*\b(r3|r5|r6|r7|r8|r9|r10)\b' -- docs src test scripts '*.md' ':!docs/benchmark/audit-1346-cua-ctrl-s.md'
+git grep -n 'c1-live-001' -- ':!docs' ':!src' ':!test' ':!scripts'
+```
+
+The third returns nothing.
+
+Design text (`docs/planner/plan-run.md`):
+- `:1294-1296`: r3 and r5 "ended `AGENT_FAILED` on a third Save chord"; r5's copy the seed; the
+  ruling that it was a set-up defect (outer-20261213T1018Z-r5-copy). It does not say that r5's
+  `AGENT_FAILED` is void as an agent sample, and it puts r3 beside r5 with no ruling of r3's own.
+- `:733-736`: r7's Ctrl+S `delivered`, and Calc never saved (the reason for the save check). It
+  does not state r7's end.
+- `:696-698`: r8's Save "reported delivered, and Calc never saw it", with the console over Calc
+  (Facts for the coordinator, item 3).
+- `:1151-1152`: r9 halted `guest-foreground-unverified`.
+
+Code comments:
+- `src/planner/c1-guest.ts:106-109`: r3 and r5; r5's copy the seed after three Save chords; the
+  ruling.
+- `src/planner/c1-desktop.ts:89-91`: r7's foreground Ctrl+S delivered, and Calc never saved.
+  `:99-100`: r8's foreground Ctrl+S went to the console.
+- `src/baseline/c1.ts:165-166`: r7's foreground Ctrl+S `delivered` and did not save. `:479-481`:
+  r8's Save went to a console over Calc, and Calc never saw it.
+- `src/baseline/agent-manifest.ts:4-6`: r9 ran the snapshot's stale myco-agent.
+
+Test rationale:
+- `test/planner/c1-guest.test.ts:1482-1489`: r3 and r5; r5's copy the seed after three Save
+  chords; the ruling, "case (a), a set-up defect". `:1625` replays r5 (the third Save denied).
+  `:1776` calls the unanswered prompt "r5's fault" and halts it as a set-up fault.
+- `test/planner/c1-guest.test.ts:1903-1909`: "r3, r5 and r6 each ended with the third Save chord
+  denied by the save budget", the copy never written, and in r6 no Keep Current Format prompt on
+  screen. `:1940`: "The record r3, r5 and r6 share: every action allowed, then the third Save
+  denied." `:1936` replays r6 (the third Save denied). `:1943`: "Unlike r6 (and main) … the
+  copy is written."
+- `test/planner/c1-guest.test.ts:2239-2240`: r7's per-action record, ending on a third Save the
+  budget denied. `:2244`: r7 replayed halts `HARNESS_HALT` `guest-save-not-taken` ("main: it goes
+  on to AGENT_FAILED, as r7").
+- `test/planner/c1-guest.test.ts:228-230`: r8's guest read (the console over Calc). `:2524`: r8
+  replayed ("main: HARNESS_HALT guest-save-not-taken"). `:2548`: r8's window list at the Save.
+- `test/planner/fake-c1-calc.ts:13-14`: r5's copy, byte-identical to the seed after three Save
+  chords.
+
+The two searches return 88 distinct lines. Each of the rest was read, and falls in one of three
+groups:
+- **A run named only as the reason for a change or a test's set-up, with no outcome:**
+  `src/planner/c1-guest.ts:24`, `:154`, `:249`, `:439`, `:464`; `src/planner/c1-desktop.ts:53`,
+  `:485`, `:489`, `:823`; `src/baseline/c1.ts:256`; `test/planner/c1-guest.test.ts:220`, `:260`,
+  `:323`, `:778-779`, `:1321`, `:1498`, `:1591`, `:1605`, `:2228`, `:2516`, `:2675`, `:2678`,
+  `:2701`; `test/planner/c1-desktop.test.ts:2557`, `:3139`; `test/planner/fake-c1-calc.ts:3`;
+  `test/planner/preflight.test.ts:339`; `test/baseline/c1-launch-argv.test.ts:85`, `:88`, `:108`.
+- **Plan run r2, which sent no Save (Q1):** `docs/planner/plan-run.md:1193`, `:1217`, `:1363`;
+  `src/baseline/c1-guest.ts:221`; `src/planner/c1-desktop.ts:42`; `src/planner/c1-guest.ts:451`;
+  `test/baseline/c1-launch-argv.test.ts:2`, `:18`; `test/planner/c1-desktop.test.ts:925`, `:1289`,
+  `:1357`; `test/planner/c1-guest.test.ts:477`, `:719`, `:1132`, `:1202`, `:1207`;
+  `test/planner/preflight.test.ts:264`, `:272`; `test/planner/run.test.ts:289`;
+  `test/planner/subscription-agent.test.ts:2107`, `:2134`.
+- **Not a C1 plan run:** the baseline arm's r6 in `docs/m1-scorecard.md:17`, this PR's
+  `NOTE-1346.md:1` and `:18`, `test/baseline/c1-live.test.ts:526`,
+  `test/baseline/output-ceiling.test.ts:130`, `test/baseline/probe-directory.test.ts:5` and
+  `docs/research/experiments/m1-row8/NEXT-RUN.md:100`; the baseline sweep's r3 and r5 in
+  `docs/research/experiments/c1-arm-003d/R6-BUDGET-WALL.md:66`; a variable named `r3` in
+  `test/pilot/ab-stage0-cases.ts:1508`.
+
+**Q3's answer for these lines.** None is a counted result: none is in a scorecard, `README.md`,
+`CHANGELOG.md`, a demo page or a result table, and none counts a number. All are design text,
+code comments or test rationale that state the runs' ends as facts.
+- `plan-run.md:1294-1296` gets the proposal-only note in rows C and D, because it states r3's and
+  r5's `AGENT_FAILED` in the plan run's user-facing design text and says neither that r5's is void
+  nor that r3's is unconfirmed.
+- The code comments and test rationale need no note. They count nothing and claim no run was a
+  valid agent sample. `c1-guest.test.ts:2244` already treats r7's shape as a harness halt, and
+  `c1-guest.test.ts:1488`, `:1776` and `src/planner/c1-guest.ts:106-109` already call r5's fault a
+  set-up defect.
+- The r8 lines that read as the wrong-window cause are in item 3 of the facts for the coordinator.
+
+No classification in Q5 changes because of this list.
 
 ## Q4. Is R1's path different and unaffected?
 
@@ -209,17 +287,19 @@ with no escalation (`src/baseline/hcu-shell/hcu-gui.ts:158-160`). It has **no re
 so nothing in the record depends on it. Whether an HCU chord can fail to save in the same way is
 unmeasured: the cause of the Cua failure is open (#1359), so it is not known whether it is
 specific to Cua's foreground path. The pilot deploys the myco-agent and its scheduled task after
-every reset (`pilot-runbook.md:21-24`), and nothing checks that a Save was taken. That is a risk
+every reset (`pilot-runbook.md:21-24`), and the save check (`saveTaken`) is only in the plan
+run's desktop (`git grep -n saveTaken -- src scripts agent` matches `src/planner/c1-desktop.ts`
+alone). That is a risk
 to check before the first HCU run, not a defect in any recorded result.
 
 ## Q5. Classification and proposed corrections
 
 | # | Claim | Class | Why | Smallest correction |
 |---|---|---|---|---|
-| A | **C1 r7 `AGENT_FAILED`** (#1224 comment 7680740935) | **wrong** | Its record has r8's and r10's halt shape: Ctrl+S `delivered` in the foreground, `documentModified` still true, copy the seed. #1348's rule halts r7's replayed record as a harness fault at actionSeq 5 (`test/planner/c1-guest.test.ts:2244`; `docs/planner/plan-run.md:740-741`, "a delivery fault, never the agent's"). #1224 itself calls r7 "a Track V setup fault". The `AGENT_FAILED` end (third Save denied) follows from two Saves the harness did not land. §6: a harness fault is never an agent outcome. | **Proposal only (rule A):** the coordinator posts a reclassification note on #1224: r7 is `HARNESS` (a foreground Save not taken, #1350, #1359), void as an agent sample. No committed file records r7's `AGENT_FAILED`: `docs/planner/plan-run.md:734-736` describes r7's Save not taken but not its end, and `:1294-1296`, the one committed record of a C1 plan-run `AGENT_FAILED` on a Save, covers r3 and r5 only. So nothing here is edited. |
+| A | **C1 r7 `AGENT_FAILED`** (#1224 comment 7680740935) | **wrong** | Its record has r8's and r10's halt shape: Ctrl+S `delivered` in the foreground, `documentModified` still true, copy the seed. #1348's rule halts r7's replayed record as a harness fault at actionSeq 5 (`test/planner/c1-guest.test.ts:2244`; `docs/planner/plan-run.md:740-741`, "a delivery fault, never the agent's"). #1224 itself calls r7 "a Track V setup fault". The `AGENT_FAILED` end (third Save denied) follows from two Saves the harness did not land. §6: a harness fault is never an agent outcome. | **Proposal only (rule A):** the coordinator posts a reclassification note on #1224: r7 is `HARNESS` (a foreground Save not taken, #1350, #1359), void as an agent sample. Committed text records r7's end only as test rationale that already treats its shape as a harness halt (`test/planner/c1-guest.test.ts:2244`, "main: it goes on to AGENT_FAILED, as r7"), and `docs/planner/plan-run.md:733-736` describes r7's Save not taken without its end (Q3 list). Neither counts r7 as a result, so nothing here is edited. |
 | B | **M1 row 7: baseline 0/30, b = 29, p = 3.7e-9, the 27 Save rows' cause given as agent failure** (`docs/m1-scorecard.md:17`, `:29`, `:169-170`, `:281`, `:296-318`; `README.md:182`; `SAVE-DIALOG-LOOP.md:94`) | **under-explained** | Every one of the 27 rows' Save chords went through the Cua foreground `key_combo` path (`src/baseline/c1.ts@811dd5d:264-271`), the path on which r7, r8 and r10 had a `delivered` Ctrl+S that Calc did not save. But the record cannot show a Save was lost. The format prompt was live, 61 of 76 Ctrl+S in the 9 diagnosed rows were followed at once by Escape (`docs/m1-scorecard.md:314`), and step-budget rows keep no file state. Not shown wrong. But the "genuine agent failure" verdict rested on the edit landing and on key sequences. That reasoning cannot tell a Ctrl+S cancelled at a prompt from one Calc never acted on. A prompt left live counts against the baseline agent by the baseline's own design ("A save-dialog or overwrite prompt left on screen is a *baseline* failure, not a harness error", `docs/baseline/screenshot-agent.md:741`), so the prompt reading is a valid agent explanation here. In the plan run the same prompt was ruled a set-up defect (row C), because there the harness owns the Calc profile (`docs/planner/plan-run.md:1296-1298`). | **Note made in this PR:** `docs/research/experiments/c1-arm-003/r6/NOTE-1346.md`. **Proposed for the coordinator** (a recorded-claim edit, so not made here): one line in row 7's Limits cell pointing to that note. **Sensitivity:** if the 27 rows were harness faults and omitted, 3 pairs remain (indexes 13, 21 and 23; Myco verified on all three, `m1-013-sweep-v3/trials.jsonl`): b = 3, c = 0, two-sided p = 0.25, far short of the row's 30-trial design. |
-| C | **C1 r5 and r6 `AGENT_FAILED`** (#1224 comments 7669925927, 7670470668, 7674994517) | **wrong** | #1224 already ruled both setup faults: r5 "case (a)" (ruling outer-20261213T1018Z-r5-copy; `docs/planner/plan-run.md:1294-1296`, "a set-up defect") and r6 "case 3, a setup fault" (ruling outer-20261213T1518Z-r6-result). It kept both as recorded `AGENT_FAILED`. A setup fault is a harness fault, and §6 says a harness fault is never an agent outcome. The record gives no reason the ruled fault spared the agent sample: in both runs no Save ever wrote the copy (copy the seed, staging mtime), and the run ended on the third Save the fault left unsaved. The same holds for r7, classified wrong in row A. The mechanisms the rulings named are **not** ruled out for r5 or r6 themselves. In r5 the format prompt was live, and its copy read recorded no screen ("inferred, not observed", comment 7670470668); #1338 removed the prompt only from r6 on. r6 ran on `ee004a50`, before #1341's Meta→Ctrl mapping, so a Meta+S is possible (Q1). r7 and r10 rule those mechanisms out only for r7 and r10. Either way, both rulings name a set-up fault, and that is what makes `AGENT_FAILED` wrong here, whatever the fault's mechanism. The committed record of r5's outcome is `docs/planner/plan-run.md:1294-1296` (Q3); none records r6's. | **Proposal only:** the coordinator posts one reclassification note on #1224, the same as rule A: r5 and r6 are `HARNESS` (ruled setup faults), void as agent samples. **Proposed note in `plan-run.md`** (for the coordinator; not made here, and labelled as a note): one line after `:1296`, "Note (#1346): r5's `AGENT_FAILED` is a ruled set-up fault, void as an agent sample; r3's is unconfirmed as an agent outcome (`docs/benchmark/audit-1346-cua-ctrl-s.md`, Q5 rows C and D)." Why propose it: that line is the only committed place a reader meets r3's and r5's `AGENT_FAILED`, and it says neither that r5's is void nor that r3's is unconfirmed. No pre-registration is involved. |
-| D | C1 r3 `AGENT_FAILED` (#1224 comment 7667091885; `docs/planner/plan-run.md:1294-1296`) | under-explained | The same Cua path and the same end. Its first ruling kept it as a valid `AGENT_FAILED` (comment 7667125284), and a later one found the third Save "can't be classified" from the trace (comment 7670190979). It has no setup-fault ruling, no guest read and no per-action delivery record, the format prompt was live, and it ran before #1341, so Meta+S is possible (Q1). `plan-run.md:1294-1296` is the one committed record of its `AGENT_FAILED`, set beside r5's ruled set-up defect with no ruling of its own. | **Proposal only:** a note on #1224 that r3 is unconfirmed as an agent outcome, with the r5–r10 Save fault a candidate cause, and the `plan-run.md` note proposed in row C. |
+| C | **C1 r5 and r6 `AGENT_FAILED`** (#1224 comments 7669925927, 7670470668, 7674994517) | **wrong** | #1224 already ruled both setup faults: r5 "case (a)" (ruling outer-20261213T1018Z-r5-copy; `docs/planner/plan-run.md:1294-1296`, "a set-up defect") and r6 "case 3, a setup fault" (ruling outer-20261213T1518Z-r6-result). It kept both as recorded `AGENT_FAILED`. A setup fault is a harness fault, and §6 says a harness fault is never an agent outcome. Neither ruling gives a reason the ruled fault spared the agent sample: in both runs no Save ever wrote the copy (copy the seed, staging mtime), and the run ended on the third Save the fault left unsaved. The same holds for r7, classified wrong in row A. The mechanisms the rulings named are **not** ruled out for r5 or r6 themselves. In r5 the format prompt was live, and neither its trace nor its copy read recorded a screen (comment 7670470668: "The trace records no screen, so that last step is inferred, not observed"); #1338 removed the prompt only from r6 on. r6 ran on `ee004a50`, before #1341's Meta→Ctrl mapping, so a Meta+S is possible (Q1). r7 and r10 rule those mechanisms out only for r7 and r10. Either way, both rulings name a set-up fault, and that is what makes `AGENT_FAILED` wrong here, whatever the fault's mechanism. Committed text states r5's and r6's ends as design text or test rationale, and counts neither (Q3 list: `docs/planner/plan-run.md:1294-1296` for r5; `test/planner/c1-guest.test.ts:1903-1909` and `:1940` for both; `:1482-1489` and `src/planner/c1-guest.ts:106-109` for r5's facts and ruling). | **Proposal only:** the coordinator posts one reclassification note on #1224, the same as rule A: r5 and r6 are `HARNESS` (ruled setup faults), void as agent samples. **Proposed note in `plan-run.md`** (for the coordinator; not made here, and labelled as a note): one line after `:1296`, "Note (#1346): r5's `AGENT_FAILED` is a ruled set-up fault, void as an agent sample; r3's is unconfirmed as an agent outcome (`docs/benchmark/audit-1346-cua-ctrl-s.md`, Q5 rows C and D)." Why propose it: a reader of the plan run's design text meets r3's and r5's `AGENT_FAILED` there, and it says neither that r5's is void nor that r3's is unconfirmed. The code comments and test rationale in the Q3 list need no note (Q3). No pre-registration is involved. |
+| D | C1 r3 `AGENT_FAILED` (#1224 comment 7667091885; `docs/planner/plan-run.md:1294-1296`) | under-explained | The same Cua path and the same end. Its first ruling kept it as a valid `AGENT_FAILED` (comment 7667125284), and a later one found the third Save "can't be classified" from the trace (comment 7670190979). It has no setup-fault ruling, no guest read and no per-action delivery record, the format prompt was live, and it ran before #1341, so Meta+S is possible (Q1). `plan-run.md:1294-1296` states its `AGENT_FAILED` beside r5's ruled set-up defect with no ruling of its own, and `test/planner/c1-guest.test.ts:1907` and `:1940` state its end (the third Save denied) as test rationale (Q3 list). | **Proposal only:** a note on #1224 that r3 is unconfirmed as an agent outcome, with the r5–r10 Save fault a candidate cause, and the `plan-run.md` note proposed in row C. |
 | E | arm-003d r2 trial 2 `refuted / modified` | under-explained | The answer class of r7, r8 and r10. Already VOID for an unrelated cause (#340 truncation). | None needed. This audit records the second cause. |
 | F | arm-001, arm-002, R1 v7, `m2-hcu-shell-cost.ts` (per-call base) | not affected | No Cua Save was sent, or not a Cua path, or the figure does not depend on a Save (Q3 for the per-trial caveat). | none |
 
@@ -231,8 +311,9 @@ No pre-registration is edited. No result is reclassified in a committed file.
    `src/baseline/c1-trial.ts:72` calls `connectC1` with no foreground probe, and the sweep's
    prepare still starts the myco-agent console (`scripts/c1-sweep-prepare.ts:111`). r10 shows that
    even #1351's foreground verification does not make a Cua foreground Ctrl+S save. #1348's save
-   check, which turns such a Save into a harness halt, lives only in the plan run
-   (`src/planner/c1-desktop.ts`). So a new C1 baseline arm would send its Saves down the same path,
+   check, which turns such a Save into a harness halt, is in the plan run's desktop
+   (`src/planner/c1-desktop.ts`), and `git grep -n saveTaken -- src scripts agent` matches no other
+   file. So a new C1 baseline arm would send its Saves down the same path,
    and a Save not taken would again score `refuted`.
 2. **A budget row discards the file read.** `src/baseline/c1-trial.ts:159-160` replaces the judge's
    observation with `step-budget`. A row that saved, or that never saved, records the same thing,
@@ -240,7 +321,8 @@ No pre-registration is edited. No result is reclassified in a committed file.
 3. **Committed text that r10 now contradicts.** `docs/planner/plan-run.md:696-698` says that in r8
    the console "sat over Calc, the Save was reported delivered, and Calc never saw it", as the
    reason for the foreground raise. It reads as the wrong-window cause (H3), which r10 ruled out.
-   It is not a result, so this audit does not edit it.
+   It is not a result, so this audit does not edit it. The code comments
+   `src/planner/c1-desktop.ts:99-100` and `src/baseline/c1.ts:479-481` give r8 the same reading.
 
 ## Follow-up that would settle B without a run
 
