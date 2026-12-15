@@ -19,7 +19,7 @@ import os
 import subprocess
 import threading
 
-from . import AGENT_VERSION
+from . import AGENT_VERSION, key_trace
 from .protocol import OpError
 
 DEFAULT_CONNECT_TIMEOUT_MS = 5_000
@@ -143,6 +143,153 @@ def _is_timeout_error(exc):
     if isinstance(hresult, int) and hresult & 0xFFFFFFFF == 0x80040201:
         return True
     return "timeout" in str(exc).lower()
+
+
+# ------------------------------------------------------------------ key trace
+
+_WH_KEYBOARD_LL = 13
+_WM_QUIT = 0x0012
+
+
+class _KeyTraceHook:
+    """#1359: a low-level keyboard hook on its own thread, recording each key event the guest's
+    input system processes into a `key_trace.KeyTraceRecorder` (closed codes only). It passes
+    every event on unchanged (`CallNextHookEx`) and sends nothing. Input posted straight to a
+    window's queue (`PostMessage`) does not pass through it."""
+
+    def __init__(self, watched_vk):
+        self.recorder = key_trace.KeyTraceRecorder(watched_vk)
+        self._ready = threading.Event()
+        self._error = None
+        self._thread_id = None
+        self._proc = None
+        self._thread = threading.Thread(target=self._run, daemon=True)
+
+    def start(self, timeout_s=2.0):
+        self._thread.start()
+        if not self._ready.wait(timeout_s):
+            raise OpError("OP_FAILED", "key trace hook did not start")
+        if self._error is not None:
+            raise OpError("OP_FAILED", self._error)
+
+    def _run(self):
+        import ctypes.wintypes as wintypes
+
+        class KBDLLHOOKSTRUCT(ctypes.Structure):
+            _fields_ = [
+                ("vkCode", wintypes.DWORD),
+                ("scanCode", wintypes.DWORD),
+                ("flags", wintypes.DWORD),
+                ("time", wintypes.DWORD),
+                ("dwExtraInfo", ctypes.c_size_t),
+            ]
+
+        u32 = ctypes.WinDLL("user32", use_last_error=True)
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        hookproc = ctypes.WINFUNCTYPE(
+            ctypes.c_ssize_t, ctypes.c_int, wintypes.WPARAM, wintypes.LPARAM
+        )
+        u32.SetWindowsHookExW.argtypes = [
+            ctypes.c_int, hookproc, wintypes.HINSTANCE, wintypes.DWORD
+        ]
+        u32.SetWindowsHookExW.restype = ctypes.c_void_p
+        u32.CallNextHookEx.argtypes = [
+            ctypes.c_void_p, ctypes.c_int, wintypes.WPARAM, wintypes.LPARAM
+        ]
+        u32.CallNextHookEx.restype = ctypes.c_ssize_t
+        u32.UnhookWindowsHookEx.argtypes = [ctypes.c_void_p]
+        k32.GetModuleHandleW.argtypes = [wintypes.LPCWSTR]
+        k32.GetModuleHandleW.restype = wintypes.HMODULE
+        u32.GetMessageW.argtypes = [
+            ctypes.POINTER(wintypes.MSG), wintypes.HWND, wintypes.UINT, wintypes.UINT
+        ]
+        u32.PeekMessageW.argtypes = [
+            ctypes.POINTER(wintypes.MSG), wintypes.HWND, wintypes.UINT, wintypes.UINT,
+            wintypes.UINT,
+        ]
+
+        def proc(code, wparam, lparam):
+            def read_event():
+                info = ctypes.cast(lparam, ctypes.POINTER(KBDLLHOOKSTRUCT)).contents
+                return int(info.vkCode), int(info.flags)
+
+            # Never lets the trace stall or swallow the guest's input (`key_trace.hook_step`).
+            return key_trace.hook_step(
+                self.recorder,
+                code,
+                wparam,
+                read_event,
+                lambda: u32.CallNextHookEx(None, code, wparam, lparam),
+            )
+
+        self._proc = hookproc(proc)  # kept alive for the hook's lifetime
+        self._thread_id = _current_thread_id()
+        msg = wintypes.MSG()
+        # The thread's message queue exists before the stop's WM_QUIT can be posted to it.
+        u32.PeekMessageW(ctypes.byref(msg), None, 0, 0, 0)
+        hook = u32.SetWindowsHookExW(_WH_KEYBOARD_LL, self._proc, k32.GetModuleHandleW(None), 0)
+        if not hook:
+            self._error = "SetWindowsHookExW failed (err=%d)" % ctypes.get_last_error()
+            self._ready.set()
+            return
+        self._ready.set()
+        try:
+            while u32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
+                pass
+        finally:
+            u32.UnhookWindowsHookEx(hook)
+
+    def stop(self, timeout_s=2.0):
+        import time
+
+        # The hook is called as the input is processed; a short grace lets the last events of a
+        # key that was just answered reach it before the thread is told to quit.
+        time.sleep(0.15)
+        ctypes.windll.user32.PostThreadMessageW(self._thread_id, _WM_QUIT, 0, 0)
+        self._thread.join(timeout_s)
+        return self.recorder.answer()
+
+
+def _mods_down():
+    """#1359: the modifiers held now, by `GetAsyncKeyState`."""
+    u32 = ctypes.WinDLL("user32")
+    u32.GetAsyncKeyState.argtypes = [ctypes.c_int]
+    u32.GetAsyncKeyState.restype = ctypes.c_short
+    return key_trace.mods_down(lambda vk: bool(u32.GetAsyncKeyState(vk) & 0x8000))
+
+
+def _foreground_caret():
+    """#1359: whether the foreground window's thread shows a system caret (a text cursor), by
+    `GetGUIThreadInfo`; None when it cannot be read. Whether LibreOffice's cell editor shows a
+    system caret is not confirmed: r11 reads it beside the host's own pending-edit record."""
+    import ctypes.wintypes as wintypes
+
+    class GUITHREADINFO(ctypes.Structure):
+        _fields_ = [
+            ("cbSize", wintypes.DWORD),
+            ("flags", wintypes.DWORD),
+            ("hwndActive", wintypes.HWND),
+            ("hwndFocus", wintypes.HWND),
+            ("hwndCapture", wintypes.HWND),
+            ("hwndMenuOwner", wintypes.HWND),
+            ("hwndMoveSize", wintypes.HWND),
+            ("hwndCaret", wintypes.HWND),
+            ("rcCaret", wintypes.RECT),
+        ]
+
+    try:
+        u32 = _u32()
+        fg = u32.GetForegroundWindow()
+        if not fg:
+            return None
+        thread = u32.GetWindowThreadProcessId(fg, None)
+        info = GUITHREADINFO()
+        info.cbSize = ctypes.sizeof(GUITHREADINFO)
+        if not u32.GetGUIThreadInfo(thread, ctypes.byref(info)):
+            return None
+        return bool(info.hwndCaret)
+    except Exception:
+        return None
 
 
 # ------------------------------------------------------------------- backend
@@ -340,6 +487,29 @@ class WindowsBackend:
             "class": _window_class(u32, fg) if fg else "",
             "raised": raised,
         }
+
+    def key_trace_start(self, vk):
+        """#1359: hook the guest's keyboard input (a low-level hook; sends nothing) and watch for
+        `vk`. A trace still running is ended first, its events dropped. Answers the modifiers
+        held and whether the foreground thread shows a caret, just before the key."""
+        previous = getattr(self, "_key_trace", None)
+        self._key_trace = None
+        if previous is not None:
+            previous.stop()
+        hook = _KeyTraceHook(vk)
+        hook.start()
+        self._key_trace = hook
+        return {"mods_down": _mods_down(), "caret": _foreground_caret()}
+
+    def key_trace_stop(self):
+        """#1359: end the trace; answers its events as closed codes, with the modifiers held
+        and the caret just after."""
+        hook = getattr(self, "_key_trace", None)
+        self._key_trace = None
+        if hook is None:
+            raise OpError("OP_FAILED", "no key trace is running")
+        answer = hook.stop()
+        return {**answer, "mods_down": _mods_down(), "caret": _foreground_caret()}
 
     def ping(self):
         return {"backend": "windows", "agent_version": AGENT_VERSION}
@@ -687,6 +857,15 @@ class WindowsBackend:
         model = desktop.getCurrentComponent()
         if call == "is_modified":
             return {"call": call, "value": bool(model.isModified())}
+        if call == "active_cell":
+            # #1359: the active cell's kind, shown length and content digest; no text leaves.
+            selection = model.CurrentController.getSelection()
+            if selection is None:
+                return key_trace.cell_answer("none", "", "")
+            if not selection.supportsService("com.sun.star.sheet.SheetCell"):
+                return key_trace.cell_answer("range", "", "")
+            kind = str(selection.getType().value).lower()
+            return key_trace.cell_answer(kind, selection.getString(), selection.getFormula())
         sheet_obj = (
             model.Sheets.getByName(sheet)
             if sheet
