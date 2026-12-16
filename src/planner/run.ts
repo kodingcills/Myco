@@ -4,12 +4,14 @@
  * front of it. No model call, no measurement.
  *
  * The loop (`runPlan`) is deterministic. Each round it takes up to `parallel` ready steps from
- * `nextRunnable` (default 1, in the plan's topological order), runs them concurrently through
- * the injected agent and gate adapter, and waits for the entire wave to settle before deciding
- * whether to start the next round. Only a result that is `verified`, `accepted` and about that
- * very step unlocks dependents (`verifiedSteps` from slice 1). The agent's "done" claim is
- * passed to the gate as the request's `claim`, which the gate records and the oracle never
- * reads: a claim never counts by itself.
+ * `nextRunnable` (default 1, in the plan's topological order) whose case-folded gate-read paths
+ * (`stateFile`, `stateFiles`, and any `sealedFixture`) are pairwise disjoint, deferring any
+ * overlapping step to a later wave so a sibling's write can never satisfy or clobber another
+ * sibling's gate check. It runs the wave concurrently through the injected agent and gate adapter,
+ * and waits for the entire wave to settle before deciding whether to start the next round. Only a
+ * result that is `verified`, `accepted` and about that very step unlocks dependents
+ * (`verifiedSteps` from slice 1). The agent's "done" claim is passed to the gate as the request's
+ * `claim`, which the gate records and the oracle never reads: a claim never counts by itself.
  *
  * When `parallel > 1` and a step in the wave fails, faults or is not verified, siblings already
  * in flight in that wave finish and (unless their own agent threw) receive their real gate
@@ -43,6 +45,7 @@
  * operator approver has accepted every one of them.
  */
 import type { GateResult, GateVerdict, ReasonCode } from "../gate/api.ts";
+import { FAMILIES } from "../gate/families.ts";
 import {
   buildRegistry,
   createGate,
@@ -252,6 +255,79 @@ function isPositiveInteger(value: unknown): value is number {
   return typeof value === "number" && Number.isInteger(value) && value > 0;
 }
 
+/**
+ * Case-fold a relative evidence path the way a case-insensitive, normalising filesystem does
+ * (matching `foldedName` in `cli.ts`), so `List.json` and `list.json` collide on every OS.
+ */
+function foldPath(path: string): string {
+  return path.normalize("NFC").toUpperCase().toLowerCase().normalize("NFC");
+}
+
+/** True when two case-folded relative paths are equal or one lies inside the other. */
+function pathsOverlap(a: string, b: string): boolean {
+  return a === b || a.startsWith(`${b}/`) || b.startsWith(`${a}/`);
+}
+
+/**
+ * Every relative evidence path the gate reads for `step`, case-folded: `stateFile`, every entry
+ * of `family.stateFiles(spec, stateFile)` (including sealed seeds and multi-file snapshots), and
+ * `family.sealedFixture(spec)?.file` when present. Returns `null` when a step's gate-read paths
+ * cannot be determined (unknown family, missing `stateFile`, or an invalid spec on a family that
+ * reads extra files), failing closed so the step never shares a wave with a sibling.
+ */
+function stepGatePaths(step: Step): ReadonlySet<string> | null {
+  const { doneCheck } = step;
+  if (typeof doneCheck?.stateFile !== "string" || doneCheck.stateFile === "") return null;
+  const family = FAMILIES.get(doneCheck.family);
+  if (family === undefined) return null;
+  const paths = new Set<string>([foldPath(doneCheck.stateFile)]);
+  if (family.stateFiles !== undefined || family.sealedFixture !== undefined) {
+    if (family.checkSpec(doneCheck.spec) !== undefined) return null;
+    if (family.stateFiles !== undefined) {
+      for (const file of family.stateFiles(doneCheck.spec, doneCheck.stateFile))
+        paths.add(foldPath(file));
+    }
+    const fixture = family.sealedFixture?.(doneCheck.spec);
+    if (fixture !== undefined) paths.add(foldPath(fixture.file));
+  }
+  return paths;
+}
+
+/**
+ * Pick up to `parallel` ready steps in `runnable`'s topological order whose case-folded gate-read
+ * paths are pairwise disjoint. Any step whose paths overlap an earlier step in the wave (or cannot
+ * be determined) is deferred to a later wave. Always returns at least one step when `runnable` is
+ * non-empty (`runnable[0]` is always taken).
+ */
+function selectWave(runnable: readonly Step[], parallel: number): Step[] {
+  if (parallel === 1 || runnable.length <= 1) return runnable.slice(0, 1);
+  const batch: Step[] = [];
+  const claimed: string[] = [];
+  const claimedExact = new Set<string>();
+  for (const step of runnable) {
+    const paths = stepGatePaths(step);
+    if (paths === null) {
+      if (batch.length === 0) return [step];
+      continue;
+    }
+    let overlaps = false;
+    for (const path of paths) {
+      if (claimedExact.has(path) || claimed.some((seen) => pathsOverlap(path, seen))) {
+        overlaps = true;
+        break;
+      }
+    }
+    if (overlaps) continue;
+    batch.push(step);
+    for (const path of paths) {
+      claimed.push(path);
+      claimedExact.add(path);
+    }
+    if (batch.length >= parallel) break;
+  }
+  return batch;
+}
+
 interface Decision {
   readonly verdict: GateVerdict;
   readonly accepted: boolean;
@@ -318,11 +394,12 @@ async function runStep(step: Step, deps: RunDeps): Promise<StepOutcome> {
  * Run a validated plan to a typed outcome. Throws on an invalid plan, a `maxRounds` that is
  * not a positive integer, a `parallel` outside `1..MAX_PARALLEL`, or `observer` with
  * `parallel > 1` (caller bugs, never a run outcome). Each round runs up to `parallel` ready
- * steps concurrently and waits for all steps in the wave to settle; any sibling whose agent
- * returned a report receives its real gate decision. A `PlanHarnessFault` takes precedence over
- * agent/gate failures in the same wave; otherwise the first non-unlocked step in wave order sets
- * the outcome. An agent that throws never goes to the gate, adds no trace entry, and unlocks
- * nothing.
+ * steps whose case-folded gate-read paths are pairwise disjoint (deferring any overlapping step
+ * to a later wave), concurrently, and waits for all steps in the wave to settle; any sibling
+ * whose agent returned a report receives its real gate decision. A `PlanHarnessFault` takes
+ * precedence over agent/gate failures in the same wave; otherwise the first non-unlocked step in
+ * wave order sets the outcome. An agent that throws never goes to the gate, adds no trace entry,
+ * and unlocks nothing.
  */
 export async function runPlan(plan: Plan, deps: RunDeps): Promise<RunResult> {
   const valid = validatePlan(plan);
@@ -354,7 +431,7 @@ export async function runPlan(plan: Plan, deps: RunDeps): Promise<RunResult> {
         remaining: remaining(verified),
       });
 
-    const batch = runnable.slice(0, parallel);
+    const batch = selectWave(runnable, parallel);
     const observer = deps.observer;
     if (observer !== undefined) {
       // Only reachable with parallel === 1 (`batch.length === 1`).

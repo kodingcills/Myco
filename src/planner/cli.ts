@@ -232,8 +232,9 @@ Runs a plan through operator approval, then the real gate. Approval is never imp
 --parallel: max independent ready steps to run concurrently in each round (1..${MAX_PARALLEL},
         default 1). With 1, behaviour and trace are unchanged (one step per round). With n > 1
         (scripted agent only; refused with --live, --agent real --replay, or --events), each
-        round runs up to n ready steps at once and waits for every step in the round to finish
-        and (unless its agent threw) be decided before starting the next round.
+        round runs up to n ready steps with disjoint gate-read files (case-folded) at once,
+        deferring any overlapping step to a later round, and waits for every step in the round to
+        finish and (unless its agent threw) be decided before starting the next round.
 --max-rounds: max rounds (waves) the run may take (default: number of steps). Under --parallel 1
         each round is one step; under --parallel n > 1 a round is one concurrent wave of up to n
         ready steps.

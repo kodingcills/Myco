@@ -11,6 +11,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
 import type { GateResult } from "../../src/gate/api.ts";
+import { documentCsv } from "../../src/gate/calc-document.ts";
 import { fileEvidenceReader } from "../../src/gate/gate.ts";
 import {
   PLAN_PREFLIGHT_EXIT,
@@ -74,10 +75,12 @@ const approveAll: DoneCheckApprover = { review: () => ({ approved: true }) };
 
 /**
  * Deterministic N-party barrier. Resolves synchronously (via microtask) as soon as `parties`
- * callers have arrived, with zero timer dependency on the passing path. A deadlock guard rejects
- * only if fewer than `parties` arrive (e.g. sequential execution on main or a broken mutant).
+ * callers have arrived, with zero timer dependency on the passing path. A generous deadlock
+ * guard (10 s, unref'd, with the test timeout as backstop) rejects only if fewer than `parties`
+ * arrive (e.g. sequential execution on main or a broken mutant), never tripping on a slow CI
+ * gate read.
  */
-function createBarrier(parties: number, label = "barrier") {
+function createBarrier(parties: number, label = "barrier", deadlockMs = 10_000) {
   let arrived = 0;
   let passed = false;
   const waiters: Array<{ resolve: () => void; reject: (err: Error) => void }> = [];
@@ -108,7 +111,7 @@ function createBarrier(parties: number, label = "barrier") {
             timer = undefined;
             const err = new Error(`${label} deadlocked (${arrived}/${parties} arrived)`);
             for (const w of waiters.splice(0)) w.reject(err);
-          }, 250);
+          }, deadlockMs);
           timer.unref?.();
         }
       });
@@ -116,8 +119,8 @@ function createBarrier(parties: number, label = "barrier") {
   };
 }
 
-/** A single-use deferred latch with the same deadlock guard for non-passing code. */
-function createLatch(label = "latch") {
+/** A single-use deferred latch with the same generous deadlock guard for non-passing code. */
+function createLatch(label = "latch", deadlockMs = 10_000) {
   let released = false;
   const waiters: Array<{ resolve: () => void; reject: (err: Error) => void }> = [];
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -144,7 +147,7 @@ function createLatch(label = "latch") {
             timer = undefined;
             const err = new Error(`${label} deadlocked (never released)`);
             for (const w of waiters.splice(0)) w.reject(err);
-          }, 250);
+          }, deadlockMs);
           timer.unref?.();
         }
       });
@@ -918,6 +921,155 @@ describe("agent failure and harness halt while a sibling is in flight", () => {
     expect(res2.trace).toEqual([]);
   });
 
+  it("two halting siblings with different codes: first in wave order wins even when the second throws first (kills V2)", async () => {
+    const plan = makePlan([
+      { id: "a", dependsOn: [] },
+      { id: "b", dependsOn: [] },
+      { id: "c", dependsOn: ["a", "b"] },
+    ]);
+    const approval = await approvePlan(plan, approveAll);
+    if (!approval.ok) throw new Error("approval failed");
+    const root = seedTodoRoot(["a", "b", "c"]);
+    const bothStarted = createBarrier(2, "two-halts-overlap");
+    const bThrew = createLatch("b-threw-first");
+    const agentCalls: string[] = [];
+
+    const res = await runPlan(approval.plan, {
+      agent: {
+        async performStep(step) {
+          agentCalls.push(step.id);
+          await bothStarted.arrive();
+          if (step.id === "b") {
+            bThrew.release();
+            throw new PlanHarnessFault("host-landing-io");
+          }
+          await bThrew.wait();
+          throw new PlanHarnessFault("guest-setup-ping");
+        },
+      },
+      gate: planGate({ tasks: approval.tasks, reader: fileEvidenceReader(root), runId: RUN_ID }),
+      maxRounds: 3,
+      parallel: 2,
+      runId: RUN_ID,
+    });
+
+    expect(bothStarted.passed).toBe(true);
+    expect(bThrew.released).toBe(true);
+    expect(res.outcome).toEqual({ kind: "HARNESS_HALT", stepId: "a", code: "guest-setup-ping" });
+    expect(res.trace).toEqual([]);
+    expect(res.verified).toEqual([]);
+    expect(agentCalls).not.toContain("c");
+  });
+
+  it("refuted step ahead of an agent failure in wave order: refuted step sets the outcome, and two agent failures pick first in wave order (kills V4)", async () => {
+    const plan = makePlan([
+      { id: "a", dependsOn: [] },
+      { id: "b", dependsOn: [] },
+      { id: "c", dependsOn: ["a", "b"] },
+    ]);
+    const approval = await approvePlan(plan, approveAll);
+    if (!approval.ok) throw new Error("approval failed");
+
+    // Case 1: `a` is refuted by the real gate while `b` throws a regular Error (and throws first).
+    const root1 = seedTodoRoot(["a", "b", "c"]);
+    const b1 = createBarrier(2, "refuted-before-agent-failed");
+    const bThrew1 = createLatch("b-agent-failed-first");
+    const gateCalls1: string[] = [];
+    const realGate1 = planGate({
+      tasks: approval.tasks,
+      reader: fileEvidenceReader(root1),
+      runId: RUN_ID,
+    });
+    const res1 = await runPlan(approval.plan, {
+      agent: {
+        async performStep(step) {
+          await b1.arrive();
+          if (step.id === "b") {
+            bThrew1.release();
+            throw new Error("b crashed");
+          }
+          await bThrew1.wait();
+          // Leave `a` empty so the real gate refutes it.
+          return { claim: "done" };
+        },
+      },
+      gate: {
+        async check(stepId, claim) {
+          gateCalls1.push(stepId);
+          return realGate1.check(stepId, claim);
+        },
+      },
+      maxRounds: 3,
+      parallel: 2,
+      runId: RUN_ID,
+    });
+    expect(b1.passed).toBe(true);
+    expect(bThrew1.released).toBe(true);
+    expect(res1.outcome).toEqual({ kind: "STEP_REFUTED", stepId: "a" });
+    expect(gateCalls1).toEqual(["a"]);
+    expect(res1.trace.map((r) => [r.round, r.stepId, r.verdict])).toEqual([[1, "a", "refuted"]]);
+    expect(res1.verified).toEqual([]);
+
+    // Case 2: both `a` and `b` throw regular Errors (`b` throws first); `a` still wins.
+    const root2 = seedTodoRoot(["a", "b", "c"]);
+    const b2 = createBarrier(2, "two-agent-failures");
+    const bThrew2 = createLatch("b-crashed-first");
+    const res2 = await runPlan(approval.plan, {
+      agent: {
+        async performStep(step) {
+          await b2.arrive();
+          if (step.id === "b") {
+            bThrew2.release();
+            throw new Error("b crashed");
+          }
+          await bThrew2.wait();
+          throw new Error("a crashed");
+        },
+      },
+      gate: planGate({ tasks: approval.tasks, reader: fileEvidenceReader(root2), runId: RUN_ID }),
+      maxRounds: 3,
+      parallel: 2,
+      runId: RUN_ID,
+    });
+    expect(b2.passed).toBe(true);
+    expect(bThrew2.released).toBe(true);
+    expect(res2.outcome).toEqual({ kind: "AGENT_FAILED", stepId: "a" });
+    expect(res2.trace).toEqual([]);
+    expect(res2.verified).toEqual([]);
+
+    // Case 3 (CLI): bread is refuted while eggs is missing from the script (AGENT_FAILED);
+    // bread is earlier in wave order, so exit 1 (STEP_REFUTED), not exit 8 (AGENT_FAILED).
+    const dir = tempDir("myco-par-tiebreak-cli-");
+    mkdirSync(join(dir, "state"));
+    writeFileSync(join(dir, "state", "milk.json"), JSON.stringify({ items: ["milk"] }));
+    writeFileSync(join(dir, "state", "wrong.json"), JSON.stringify({ items: ["nope"] }));
+    const scriptFile = join(dir, "agent.json");
+    writeFileSync(
+      scriptFile,
+      JSON.stringify({
+        schema: "myco.planner.agent-script/1",
+        steps: {
+          milk: { claim: "done", writes: [{ to: "milk.json", from: "state/milk.json" }] },
+          bread: { claim: "done", writes: [{ to: "bread.json", from: "state/wrong.json" }] },
+        },
+      }),
+    );
+    const argv = cliArgs({ "--agent": `scripted:${scriptFile}`, "--parallel": "2" });
+    const cli = await runCli(argv);
+    expect(cli.code).toBe(PLAN_RUN_EXIT.STEP_REFUTED);
+    const trace = JSON.parse(readFileSync(flagValue(argv, "--trace"), "utf8")) as {
+      outcome: { kind: string; stepId?: string };
+      verified: string[];
+      rounds: RoundTrace[];
+    };
+    expect(trace.outcome).toEqual({ kind: "STEP_REFUTED", stepId: "bread" });
+    expect(trace.verified).toEqual(["milk"]);
+    expect(trace.rounds.map((r) => [r.round, r.stepId, r.verdict])).toEqual([
+      [1, "milk", "verified"],
+      [2, "bread", "refuted"],
+    ]);
+  });
+
   it("uncertain step while a sibling is in flight: sibling finishes and is decided, outcome STEP_UNCERTAIN", async () => {
     const plan = diamondPlan();
     const approval = await approvePlan(plan, approveAll);
@@ -1380,8 +1532,9 @@ describe("USAGE refusals (exit 3) for --parallel, with nothing written and nothi
       onRegister: () => seen.push("register"),
     });
     expect(r.code).toBe(PLAN_RUN_EXIT.USAGE);
-    expect(r.err).toContain("--parallel above 1");
-    expect(r.err).toContain("--events");
+    expect(r.err.split("\n")[0]).toBe(
+      "myco plan run: --parallel above 1 cannot be used with --events yet",
+    );
     expect(r.out).toBe("");
     expect(existsSync(trace)).toBe(false);
     expect(existsSync(eventsFile)).toBe(false);
@@ -1415,12 +1568,29 @@ describe("USAGE refusals (exit 3) for --parallel, with nothing written and nothi
       onRegister: () => seen.push("register"),
     });
     expect(r.code).toBe(PLAN_RUN_EXIT.USAGE);
-    expect(r.err).toContain("--parallel above 1");
-    expect(r.err).toContain("--replay");
+    expect(r.err.split("\n")[0]).toBe(
+      "myco plan run: --parallel above 1 is not supported with --agent real --replay yet",
+    );
     expect(r.out).toBe("");
     expect(existsSync(trace)).toBe(false);
     expect(seen).toEqual([]);
     expect(treeSnapshot(root)).toEqual(before);
+
+    // Refuses before reading the replay file (a missing replay file still gets the replay
+    // --parallel refusal rather than a trace-read error, killing V20).
+    const missingReplayArgv = cliArgs({
+      "--agent": "real",
+      "--agent-kind": "computer-use",
+      "--model": "claude-sonnet-5-5",
+      "--replay": join(tempDir("myco-par-refuse-missing-replay-"), "does-not-exist.json"),
+      "--parallel": "2",
+    });
+    const rMissing = await runCli(missingReplayArgv);
+    expect(rMissing.code).toBe(PLAN_RUN_EXIT.USAGE);
+    expect(rMissing.err.split("\n")[0]).toBe(
+      "myco plan run: --parallel above 1 is not supported with --agent real --replay yet",
+    );
+    expect(existsSync(flagValue(missingReplayArgv, "--trace"))).toBe(false);
   });
 
   it("refuses --parallel > 1 with --live (API route, with or without seam: exit 3, nothing written, no desktop opened)", async () => {
@@ -1450,8 +1620,9 @@ describe("USAGE refusals (exit 3) for --parallel, with nothing written and nothi
     for (const seam of [undefined, liveSeam]) {
       const r = await runCli(argv, {}, seam);
       expect(r.code).toBe(PLAN_RUN_EXIT.USAGE);
-      expect(r.err).toContain("--parallel above 1");
-      expect(r.err).toContain("--live");
+      expect(r.err.split("\n")[0]).toBe(
+        "myco plan run: --parallel above 1 is not supported with --live yet",
+      );
       expect(r.out).toBe("");
       expect(existsSync(trace)).toBe(false);
       expect(desktopOpened).toBe(false);
@@ -1498,8 +1669,9 @@ describe("USAGE refusals (exit 3) for --parallel, with nothing written and nothi
     for (const seam of [undefined, subSeam]) {
       const r = await runCli(argv, {}, seam);
       expect(r.code).toBe(PLAN_RUN_EXIT.USAGE);
-      expect(r.err).toContain("--parallel above 1");
-      expect(r.err).toContain("--live");
+      expect(r.err.split("\n")[0]).toBe(
+        "myco plan run: --parallel above 1 is not supported with --live yet",
+      );
       expect(r.out).toBe("");
       expect(existsSync(trace)).toBe(false);
       expect(spawned).toBe(false);
@@ -1579,5 +1751,523 @@ describe("USAGE refusals (exit 3) for --parallel, with nothing written and nothi
         observer: { stepStarted: () => {}, roundDecided: () => {} },
       }),
     ).rejects.toThrow(/observer/);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 8. B1: Steps with overlapping gate-read paths never share a parallel wave
+// ---------------------------------------------------------------------------
+
+describe("B1: overlapping gate-read paths never share a parallel wave", () => {
+  function sharedListPlan(breadFile: string, eggsFile: string): Plan {
+    const parsed = parsePlan(
+      JSON.stringify({
+        schema: PLAN_SCHEMA,
+        steps: [
+          {
+            id: "eggs",
+            instruction: "add eggs to the shared shopping list",
+            dependsOn: [],
+            doneCheck: {
+              family: "todo-items",
+              stateFile: eggsFile,
+              spec: { items: ["eggs"] },
+            },
+          },
+          {
+            id: "bread",
+            instruction: "add bread to the shared shopping list",
+            dependsOn: [],
+            doneCheck: {
+              family: "todo-items",
+              stateFile: breadFile,
+              spec: { items: ["bread"] },
+            },
+          },
+        ],
+      }),
+    );
+    if (!parsed.ok) throw new Error(`shared plan invalid: ${parsed.code}`);
+    return parsed.plan;
+  }
+
+  it("CLI (verifier B1 repro): silent bread + writing eggs on shared list.json gives STEP_UNCERTAIN on bread at --parallel 2, matching --parallel 1", async () => {
+    const work = tempDir("myco-par-b1-cli-");
+    const planFile = join(work, "plan.json");
+    writeFileSync(planFile, JSON.stringify(sharedListPlan("list.json", "list.json")));
+    mkdirSync(join(work, "state"));
+    writeFileSync(join(work, "state", "list.json"), JSON.stringify({ items: ["eggs", "bread"] }));
+    const scriptFile = join(work, "agent.json");
+    writeFileSync(
+      scriptFile,
+      JSON.stringify({
+        schema: "myco.planner.agent-script/1",
+        steps: {
+          bread: { claim: "done", writes: [] },
+          eggs: { claim: "done", writes: [{ to: "list.json", from: "state/list.json" }] },
+        },
+      }),
+    );
+
+    const callsPar1: string[] = [];
+    const argvPar1 = cliArgs({
+      "--plan": planFile,
+      "--agent": `scripted:${scriptFile}`,
+      "--run": "r1",
+      "--parallel": "1",
+    });
+    const r1 = await runCli(argvPar1, { onAgentStep: (id) => callsPar1.push(id) });
+
+    const callsPar2: string[] = [];
+    const argvPar2 = cliArgs({
+      "--plan": planFile,
+      "--agent": `scripted:${scriptFile}`,
+      "--run": "r1",
+      "--parallel": "2",
+    });
+    const r2 = await runCli(argvPar2, { onAgentStep: (id) => callsPar2.push(id) });
+
+    expect(r1.code).toBe(PLAN_RUN_EXIT.STEP_UNCERTAIN);
+    expect(r2.code).toBe(PLAN_RUN_EXIT.STEP_UNCERTAIN);
+    expect(r2.out).toBe(r1.out);
+    expect(r2.err).toBe(r1.err);
+    expect(callsPar1).toEqual(["bread"]);
+    expect(callsPar2).toEqual(["bread"]);
+
+    const trace = JSON.parse(readFileSync(flagValue(argvPar2, "--trace"), "utf8")) as {
+      outcome: { kind: string; stepId?: string };
+      verified: string[];
+      rounds: RoundTrace[];
+    };
+    expect(trace.outcome).toEqual({ kind: "STEP_UNCERTAIN", stepId: "bread" });
+    expect(trace.verified).toEqual([]);
+    expect(trace.rounds.map((r) => [r.round, r.stepId, r.verdict, r.unlocked])).toEqual([
+      [1, "bread", "uncertain", false],
+    ]);
+  });
+
+  it("runPlan (verifier B1 repro): silent bread + writing eggs on shared list.json gives STEP_UNCERTAIN on bread at parallel: 2, matching parallel: 1", async () => {
+    const plan = sharedListPlan("list.json", "list.json");
+    const approval = await approvePlan(plan, approveAll);
+    if (!approval.ok) throw new Error("approval failed");
+
+    for (const parallel of [1, 2]) {
+      const root = tempDir(`myco-par-b1-api-${parallel}-`);
+      mkdirSync(join(root, RUN_ID), { recursive: true });
+      const agentCalls: string[] = [];
+      const res = await runPlan(approval.plan, {
+        agent: {
+          performStep(step) {
+            agentCalls.push(step.id);
+            if (step.id === "eggs") {
+              writeFileSync(
+                join(root, RUN_ID, "list.json"),
+                JSON.stringify({ items: ["eggs", "bread"] }),
+              );
+            }
+            return { claim: "done" };
+          },
+        },
+        gate: planGate({ tasks: approval.tasks, reader: fileEvidenceReader(root), runId: RUN_ID }),
+        maxRounds: 2,
+        parallel,
+        runId: RUN_ID,
+      });
+      expect(res.outcome, `parallel=${parallel}`).toEqual({
+        kind: "STEP_UNCERTAIN",
+        stepId: "bread",
+      });
+      expect(res.verified, `parallel=${parallel}`).toEqual([]);
+      expect(agentCalls, `parallel=${parallel}`).toEqual(["bread"]);
+      expect(
+        res.trace.map((r) => [r.round, r.stepId, r.verdict, r.unlocked]),
+        `parallel=${parallel}`,
+      ).toEqual([[1, "bread", "uncertain", false]]);
+    }
+  });
+
+  it("reverse B1 case (runPlan + CLI): sibling full-list overwrite does not clobber honest bread on shared list.json under --parallel 2", async () => {
+    const plan = sharedListPlan("list.json", "list.json");
+    const approval = await approvePlan(plan, approveAll);
+    if (!approval.ok) throw new Error("approval failed");
+
+    // 1. runPlan level: bread writes ["bread"], eggs overwrites list.json with ["eggs"].
+    const root = tempDir("myco-par-b1-rev-api-");
+    mkdirSync(join(root, RUN_ID), { recursive: true });
+    let inFlight = 0;
+    let maxInFlight = 0;
+    const timeline: string[] = [];
+    const realGate = planGate({
+      tasks: approval.tasks,
+      reader: fileEvidenceReader(root),
+      runId: RUN_ID,
+    });
+    const apiRes = await runPlan(approval.plan, {
+      agent: {
+        performStep(step) {
+          inFlight += 1;
+          if (inFlight > maxInFlight) maxInFlight = inFlight;
+          timeline.push(`agent:${step.id}`);
+          try {
+            writeFileSync(join(root, RUN_ID, "list.json"), JSON.stringify({ items: [step.id] }));
+            return { claim: "done" };
+          } finally {
+            inFlight -= 1;
+          }
+        },
+      },
+      gate: {
+        async check(stepId, claim) {
+          const res = await realGate.check(stepId, claim);
+          timeline.push(`gate:${stepId}`);
+          return res;
+        },
+      },
+      maxRounds: 2,
+      parallel: 2,
+      runId: RUN_ID,
+    });
+    expect(maxInFlight).toBe(1);
+    expect(apiRes.outcome).toEqual({ kind: "ALL_VERIFIED" });
+    expect(apiRes.verified).toEqual(["bread", "eggs"]);
+    expect(apiRes.trace.map((r) => [r.round, r.stepId])).toEqual([
+      [1, "bread"],
+      [2, "eggs"],
+    ]);
+    expect(timeline).toEqual(["agent:bread", "gate:bread", "agent:eggs", "gate:eggs"]);
+
+    // 2. CLI level: --parallel 2 matches --parallel 1 byte-for-byte.
+    const work = tempDir("myco-par-b1-rev-cli-");
+    const planFile = join(work, "plan.json");
+    writeFileSync(planFile, JSON.stringify(plan));
+    mkdirSync(join(work, "state"));
+    writeFileSync(join(work, "state", "bread.json"), JSON.stringify({ items: ["bread"] }));
+    writeFileSync(join(work, "state", "eggs.json"), JSON.stringify({ items: ["eggs"] }));
+    const scriptFile = join(work, "agent.json");
+    writeFileSync(
+      scriptFile,
+      JSON.stringify({
+        schema: "myco.planner.agent-script/1",
+        steps: {
+          bread: { claim: "done", writes: [{ to: "list.json", from: "state/bread.json" }] },
+          eggs: { claim: "done", writes: [{ to: "list.json", from: "state/eggs.json" }] },
+        },
+      }),
+    );
+
+    const argv1 = cliArgs({
+      "--plan": planFile,
+      "--agent": `scripted:${scriptFile}`,
+      "--run": "r1",
+      "--parallel": "1",
+    });
+    const argv2 = cliArgs({
+      "--plan": planFile,
+      "--agent": `scripted:${scriptFile}`,
+      "--run": "r1",
+      "--parallel": "2",
+    });
+    const events2: string[] = [];
+    const r1 = await runCli(argv1);
+    const r2 = await runCli(argv2, {
+      onAgentStep: (id) => events2.push(`agent:${id}`),
+      onGateCheck: (id) => events2.push(`gate:${id}`),
+    });
+    expect(r1.code).toBe(PLAN_RUN_EXIT.ALL_VERIFIED);
+    expect(r2.code).toBe(PLAN_RUN_EXIT.ALL_VERIFIED);
+    expect(r2.out).toBe(r1.out);
+    expect(events2).toEqual(["agent:bread", "gate:bread", "agent:eggs", "gate:eggs"]);
+  });
+
+  it("case-fold overlap (List.json vs list.json, runPlan + CLI): never scheduled in the same wave on any OS", async () => {
+    const plan = sharedListPlan("List.json", "list.json");
+    const approval = await approvePlan(plan, approveAll);
+    if (!approval.ok) throw new Error("approval failed");
+
+    // 1. Silent bread + writing eggs (runPlan): bread ends STEP_UNCERTAIN, eggs never starts.
+    const root1 = tempDir("myco-par-b1-case-api-");
+    mkdirSync(join(root1, RUN_ID), { recursive: true });
+    const calls1: string[] = [];
+    const res1 = await runPlan(approval.plan, {
+      agent: {
+        performStep(step) {
+          calls1.push(step.id);
+          if (step.id === "eggs") {
+            writeFileSync(
+              join(root1, RUN_ID, "list.json"),
+              JSON.stringify({ items: ["eggs", "bread"] }),
+            );
+          }
+          return { claim: "done" };
+        },
+      },
+      gate: planGate({ tasks: approval.tasks, reader: fileEvidenceReader(root1), runId: RUN_ID }),
+      maxRounds: 2,
+      parallel: 2,
+      runId: RUN_ID,
+    });
+    expect(res1.outcome).toEqual({ kind: "STEP_UNCERTAIN", stepId: "bread" });
+    expect(res1.verified).toEqual([]);
+    expect(calls1).toEqual(["bread"]);
+    expect(res1.trace.map((r) => [r.round, r.stepId])).toEqual([[1, "bread"]]);
+
+    // 2. Both honest (CLI): bread writes List.json, eggs writes list.json; deferred into rounds 1 and 2.
+    const work = tempDir("myco-par-b1-case-cli-");
+    const planFile = join(work, "plan.json");
+    writeFileSync(planFile, JSON.stringify(plan));
+    mkdirSync(join(work, "state"));
+    writeFileSync(join(work, "state", "bread.json"), JSON.stringify({ items: ["bread"] }));
+    writeFileSync(join(work, "state", "eggs.json"), JSON.stringify({ items: ["eggs"] }));
+    writeFileSync(join(work, "state", "both.json"), JSON.stringify({ items: ["eggs", "bread"] }));
+
+    const silentScript = join(work, "agent-silent.json");
+    writeFileSync(
+      silentScript,
+      JSON.stringify({
+        schema: "myco.planner.agent-script/1",
+        steps: {
+          bread: { claim: "done", writes: [] },
+          eggs: { claim: "done", writes: [{ to: "list.json", from: "state/both.json" }] },
+        },
+      }),
+    );
+    const silentCalls: string[] = [];
+    const silentArgv = cliArgs({
+      "--plan": planFile,
+      "--agent": `scripted:${silentScript}`,
+      "--run": "r1",
+      "--parallel": "2",
+    });
+    const silentCli = await runCli(silentArgv, { onAgentStep: (id) => silentCalls.push(id) });
+    expect(silentCli.code).toBe(PLAN_RUN_EXIT.STEP_UNCERTAIN);
+    expect(silentCalls).toEqual(["bread"]);
+
+    const honestScript = join(work, "agent-honest.json");
+    writeFileSync(
+      honestScript,
+      JSON.stringify({
+        schema: "myco.planner.agent-script/1",
+        steps: {
+          bread: { claim: "done", writes: [{ to: "List.json", from: "state/bread.json" }] },
+          eggs: { claim: "done", writes: [{ to: "list.json", from: "state/eggs.json" }] },
+        },
+      }),
+    );
+    const honestEvents: string[] = [];
+    const honestArgv = cliArgs({
+      "--plan": planFile,
+      "--agent": `scripted:${honestScript}`,
+      "--run": "r1",
+      "--parallel": "2",
+    });
+    const honestCli = await runCli(honestArgv, {
+      onAgentStep: (id) => honestEvents.push(`agent:${id}`),
+      onGateCheck: (id) => honestEvents.push(`gate:${id}`),
+    });
+    expect(honestCli.code).toBe(PLAN_RUN_EXIT.ALL_VERIFIED);
+    expect(honestEvents).toEqual(["agent:bread", "gate:bread", "agent:eggs", "gate:eggs"]);
+    const honestTrace = JSON.parse(readFileSync(flagValue(honestArgv, "--trace"), "utf8")) as {
+      rounds: RoundTrace[];
+    };
+    expect(honestTrace.rounds.map((r) => [r.round, r.stepId])).toEqual([
+      [1, "bread"],
+      [2, "eggs"],
+    ]);
+  });
+
+  it("overlapping sealed seed or sealedFixture (case-folded) defers the second step to the next wave", async () => {
+    const fakePassGate: StepGate = {
+      check: async (stepId) =>
+        ({
+          verdict: "verified",
+          accepted: true,
+          reasonCodes: ["ORACLE_PASS"],
+          request: { taskId: stepId, runId: RUN_ID },
+        }) as unknown as GateResult,
+    };
+
+    // 1. Two independent osworld-instruction steps with disjoint stateFiles but case-folded shared seed.
+    const instructionSha = createHash("sha256").update(OFFICE_INSTRUCTION).digest("hex");
+    const seedPlan = parsePlan(
+      JSON.stringify({
+        schema: PLAN_SCHEMA,
+        steps: [
+          {
+            id: "a",
+            instruction: OFFICE_INSTRUCTION,
+            dependsOn: [],
+            doneCheck: {
+              family: "osworld-instruction",
+              stateFile: "osworld/home/user/a.pptx",
+              spec: {
+                reader: "pptx",
+                instructionSha256: instructionSha,
+                seed: "osworld/seed/home/user/Deck.pptx",
+                checks: [{ check: "pptx.text", slides: 2, shape: "title", equals: "Note" }],
+              },
+            },
+          },
+          {
+            id: "b",
+            instruction: OFFICE_INSTRUCTION,
+            dependsOn: [],
+            doneCheck: {
+              family: "osworld-instruction",
+              stateFile: "osworld/home/user/b.pptx",
+              spec: {
+                reader: "pptx",
+                instructionSha256: instructionSha,
+                seed: "osworld/seed/home/user/deck.pptx",
+                checks: [{ check: "pptx.text", slides: 2, shape: "title", equals: "Note" }],
+              },
+            },
+          },
+        ],
+      }),
+    );
+    if (!seedPlan.ok) throw new Error(`seed plan invalid: ${seedPlan.code}: ${seedPlan.detail}`);
+    const seedRes = await runPlan(seedPlan.plan, {
+      agent: { performStep: () => ({ claim: "done" }) },
+      gate: fakePassGate,
+      maxRounds: 2,
+      parallel: 2,
+      runId: RUN_ID,
+    });
+    expect(seedRes.outcome).toEqual({ kind: "ALL_VERIFIED" });
+    expect(seedRes.trace.map((r) => [r.round, r.stepId])).toEqual([
+      [1, "a"],
+      [2, "b"],
+    ]);
+
+    // 2. Two independent calc-record-edit steps with disjoint stateFiles but case-folded shared fixtureFile.
+    const calcSeed = "probe-seed";
+    const pristineSha = sha256(Buffer.from(documentCsv(calcSeed, []), "utf8"));
+    const fixturePlan = parsePlan(
+      JSON.stringify({
+        schema: PLAN_SCHEMA,
+        steps: [
+          {
+            id: "a",
+            instruction: "edit a",
+            dependsOn: [],
+            doneCheck: {
+              family: "calc-record-edit",
+              stateFile: "a.csv",
+              spec: {
+                fixtureSeed: calcSeed,
+                rowKey: "EMP-0003",
+                column: "qty",
+                newValue: "4242",
+                fixtureFile: "Fixture.csv",
+                fixtureSha256: pristineSha,
+              },
+            },
+          },
+          {
+            id: "b",
+            instruction: "edit b",
+            dependsOn: [],
+            doneCheck: {
+              family: "calc-record-edit",
+              stateFile: "b.csv",
+              spec: {
+                fixtureSeed: calcSeed,
+                rowKey: "EMP-0003",
+                column: "qty",
+                newValue: "4242",
+                fixtureFile: "fixture.csv",
+                fixtureSha256: pristineSha,
+              },
+            },
+          },
+        ],
+      }),
+    );
+    if (!fixturePlan.ok)
+      throw new Error(`fixture plan invalid: ${fixturePlan.code}: ${fixturePlan.detail}`);
+    const fixtureRes = await runPlan(fixturePlan.plan, {
+      agent: { performStep: () => ({ claim: "done" }) },
+      gate: fakePassGate,
+      maxRounds: 2,
+      parallel: 2,
+      runId: RUN_ID,
+    });
+    expect(fixtureRes.outcome).toEqual({ kind: "ALL_VERIFIED" });
+    expect(fixtureRes.trace.map((r) => [r.round, r.stepId])).toEqual([
+      [1, "a"],
+      [2, "b"],
+    ]);
+  });
+
+  it("deferring an overlapping step still runs a disjoint ready sibling concurrently in the same wave", async () => {
+    const parsed = parsePlan(
+      JSON.stringify({
+        schema: PLAN_SCHEMA,
+        steps: [
+          {
+            id: "a",
+            instruction: "add a",
+            dependsOn: [],
+            doneCheck: { family: "todo-items", stateFile: "shared.json", spec: { items: ["a"] } },
+          },
+          {
+            id: "b",
+            instruction: "add b",
+            dependsOn: [],
+            doneCheck: { family: "todo-items", stateFile: "shared.json", spec: { items: ["b"] } },
+          },
+          {
+            id: "c",
+            instruction: "add c",
+            dependsOn: [],
+            doneCheck: { family: "todo-items", stateFile: "c.json", spec: { items: ["c"] } },
+          },
+        ],
+      }),
+    );
+    if (!parsed.ok) throw new Error(`plan invalid: ${parsed.code}`);
+    const approval = await approvePlan(parsed.plan, approveAll);
+    if (!approval.ok) throw new Error("approval failed");
+    const root = tempDir("myco-par-b1-disjoint-");
+    mkdirSync(join(root, RUN_ID), { recursive: true });
+
+    // a and c MUST overlap in round 1; b is deferred until round 2 after a is decided.
+    const acOverlap = createBarrier(2, "a-and-c-overlap");
+    const timeline: string[] = [];
+    const realGate = planGate({
+      tasks: approval.tasks,
+      reader: fileEvidenceReader(root),
+      runId: RUN_ID,
+    });
+    const res = await runPlan(approval.plan, {
+      agent: {
+        async performStep(step) {
+          timeline.push(`agent:${step.id}`);
+          if (step.id === "a" || step.id === "c") await acOverlap.arrive();
+          const file = step.id === "c" ? "c.json" : "shared.json";
+          writeFileSync(join(root, RUN_ID, file), JSON.stringify({ items: [step.id] }));
+          return { claim: "done" };
+        },
+      },
+      gate: {
+        async check(stepId, claim) {
+          const out = await realGate.check(stepId, claim);
+          timeline.push(`gate:${stepId}`);
+          return out;
+        },
+      },
+      maxRounds: 2,
+      parallel: 2,
+      runId: RUN_ID,
+    });
+    expect(acOverlap.passed).toBe(true);
+    expect(res.outcome).toEqual({ kind: "ALL_VERIFIED" });
+    expect(res.verified).toEqual(["a", "c", "b"]);
+    expect(res.trace.map((r) => [r.round, r.stepId])).toEqual([
+      [1, "a"],
+      [1, "c"],
+      [2, "b"],
+    ]);
+    expect(timeline.indexOf("agent:b")).toBeGreaterThan(timeline.indexOf("gate:a"));
   });
 });
