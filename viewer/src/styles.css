@@ -1877,6 +1877,21 @@
   color: var(--color-verdict-unknown-fg);
 }
 
+/* A live alert (refused, replaced, gone, unreadable): text tokens and an icon, never a verdict
+   colour (gui-spec, "Non-verdict errors use text tokens + an icon"). */
+[data-plan-live-alert] {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--spacing-1);
+}
+
+[data-plan-live-alert] svg {
+  flex: none;
+  width: var(--icon-size);
+  height: var(--icon-size);
+  color: var(--color-text-primary);
+}
+
 [data-plan-live-retry],
 [data-plan-live-earlier] {
   color: var(--color-text-secondary);

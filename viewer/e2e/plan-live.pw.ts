@@ -1,5 +1,6 @@
 import { copyFileSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { expect, type Page, test } from "@playwright/test";
 import {
   EXAMPLE_PLAN,
@@ -21,6 +22,9 @@ import { checkOffline, html, screenshotDir } from "./support.ts";
  */
 
 type Source = { path: string; name: string };
+
+/** A run trace to open while following (any trace: opening one must stop the following). */
+const TRACE = fileURLToPath(new URL("../fixtures/plan/run-trace.json", import.meta.url));
 
 async function installPicker(page: Page, source: Source) {
   await page.exposeFunction("__mycoReadEvents", () => {
@@ -250,6 +254,7 @@ test("a file that stops growing is labelled quiet after 30 seconds, never moved 
 }) => {
   run = startPausedRun({ place, eventsName: "events.jsonl" });
   await installPicker(page, { path: run.events, name: "events.jsonl" });
+  const offline = checkOffline(page);
   await page.clock.install();
   await page.goto(`${html.href}#/plan`);
   await hold("agent:milk");
@@ -269,6 +274,7 @@ test("a file that stops growing is labelled quiet after 30 seconds, never moved 
   await expect(line).toContainText("nothing new for 30 seconds. The run has not ended");
   await expectSteps(page, { milk: "Verified", bread: "Last seen running", eggs: "Pending" });
   await shot(page, "quiet");
+  offline();
 });
 
 test("a line about another run is refused: an alert, and no step status", async ({ page }) => {
@@ -283,9 +289,104 @@ test("a line about another run is refused: an alert, and no step status", async 
   const path = join(place.out, "foreign.jsonl");
   writeFileSync(path, `${[...lines.slice(0, 4), foreign].join("\n")}\n`);
   await installPicker(page, { path, name: "foreign.jsonl" });
+  const offline = checkOffline(page);
   await page.goto(`${html.href}#/plan`);
   await openPlanAndFollow(page);
   await expect(page.getByRole("alert")).toContainText("is about run run-9, not run example");
   await expect(page.locator("[data-plan-live-status]")).toHaveCount(0);
   await shot(page, "foreign");
+  offline();
+});
+
+/** The first `n` lines a real run wrote, held at `agent:bread` (milk verified, bread started). */
+async function linesAtBread(n: number): Promise<string[]> {
+  run = startPausedRun({ place, eventsName: "events.jsonl" });
+  await hold("agent:milk");
+  run.release();
+  await hold("gate:milk");
+  run.release();
+  await hold("agent:bread");
+  return readFileSync(run.events, "utf8").trimEnd().split("\n").slice(0, n);
+}
+
+const jsonl = (lines: readonly string[]) => lines.map((l) => `${l}\n`).join("");
+
+test("round 1 repro: a file re-pointed to another run under the viewer shows no step status", async ({
+  page,
+}) => {
+  const lines = await linesAtBread(4);
+  const path = join(place.out, "picked.jsonl");
+  writeFileSync(path, jsonl(lines));
+  await installPicker(page, { path, name: "picked.jsonl" });
+  const offline = checkOffline(page);
+  await page.goto(`${html.href}#/plan`);
+  await openPlanAndFollow(page);
+  await expectSteps(page, { milk: "Verified", bread: "Pending", eggs: "Pending" });
+
+  // The same four lines, now about run-9 and with milk refuted: not the file being followed.
+  const repointed = lines.map((l, i) =>
+    JSON.stringify({
+      ...JSON.parse(l),
+      runId: "run-9",
+      ...(i === 3 ? { verdict: "refuted", accepted: false, unlocked: false } : {}),
+    }),
+  );
+  writeFileSync(path, jsonl(repointed));
+  const line = page.locator("[data-plan-live-run]");
+  await expect(line).toHaveAttribute("data-plan-live-run", "replaced");
+  await expect(page.getByRole("alert")).toContainText("picked.jsonl changed under the viewer");
+  await expect(page.getByRole("alert")).toContainText("no step status is shown");
+  await expect(page.locator("[data-plan-live-status]")).toHaveCount(0);
+  await expect(page.getByText("gate verdict verified")).toHaveCount(0);
+  await noAllCapsNoMono(page);
+  await shot(page, "replaced");
+  offline();
+});
+
+test("a truncated file under the viewer shows no step status", async ({ page }) => {
+  const lines = await linesAtBread(5);
+  const path = join(place.out, "picked.jsonl");
+  writeFileSync(path, jsonl(lines));
+  await installPicker(page, { path, name: "picked.jsonl" });
+  const offline = checkOffline(page);
+  await page.goto(`${html.href}#/plan`);
+  await openPlanAndFollow(page);
+  await expectSteps(page, { milk: "Verified", bread: "Running", eggs: "Pending" });
+  writeFileSync(path, jsonl(lines.slice(0, 3)));
+  await expect(page.locator("[data-plan-live-run]")).toHaveAttribute(
+    "data-plan-live-run",
+    "replaced",
+  );
+  await expect(page.locator("[data-plan-live-status]")).toHaveCount(0);
+  offline();
+});
+
+test("opening a new plan or a trace stops following", async ({ page }) => {
+  const lines = await linesAtBread(4);
+  const path = join(place.out, "picked.jsonl");
+  writeFileSync(path, jsonl(lines));
+  await installPicker(page, { path, name: "picked.jsonl" });
+  const offline = checkOffline(page);
+  await page.goto(`${html.href}#/plan`);
+  const gone = async () => {
+    await expect(page.locator("[data-plan-live-run]")).toHaveCount(0);
+    await expect(page.locator("[data-plan-live-status]")).toHaveCount(0);
+    await expect(page.getByText("picked.jsonl")).toHaveCount(0);
+  };
+
+  // A trace opened while following replaces the followed run.
+  await openPlanAndFollow(page);
+  await expectSteps(page, { milk: "Verified", bread: "Pending", eggs: "Pending" });
+  await page.getByLabel("Run trace to open").setInputFiles(TRACE);
+  await gone();
+
+  // So does a plan opened again while following; a later write to the file brings nothing back.
+  await page.getByRole("button", { name: "Follow a running run" }).click();
+  await expectSteps(page, { milk: "Verified", bread: "Pending", eggs: "Pending" });
+  await page.getByLabel("Plan file to open").setInputFiles(EXAMPLE_PLAN);
+  await gone();
+  writeFileSync(path, jsonl(lines.slice(0, 3)));
+  await page.waitForTimeout(1500);
+  await gone();
+  offline();
 });

@@ -8,7 +8,8 @@
  *
  * `advance` is the whole rule, pure so it can be tested without a browser: given what the file
  * holds now, it says what the screen shows. It only ever moves forward on what was written:
- *  - a file whose earlier bytes changed was replaced: following stops and nothing new is read;
+ *  - a file whose earlier bytes changed (or that got shorter) was replaced: following stops,
+ *    nothing new is read, and no step status is shown any more, as for a refused file;
  *  - a file that is gone, or can no longer be read, stops following with the last state shown
  *    as it was, labelled, never moved on;
  *  - a file that has not grown for `quietMs` while the run has not ended is labelled quiet: the
@@ -105,8 +106,13 @@ export function advance(
   return { ...state, text, read, source, grewAt: now };
 }
 
-/** The run read so far, only while the events are readable. */
+/**
+ * The run read so far, only while the events are readable and the file is still the one that
+ * was followed. A replaced (or truncated) file shows no step status at all, as a refused one:
+ * the lines it was read from are no longer what the file says.
+ */
 export function liveRun(state: FollowState): LiveRun | undefined {
+  if (state.source === "replaced") return undefined;
   return state.read?.ok ? state.read.run : undefined;
 }
 
@@ -183,7 +189,7 @@ export function liveRunLine(state: FollowState): {
   const read = state.read;
   if (state.source === "replaced")
     return {
-      text: `${state.name} changed under the viewer: the lines already read are no longer the same, so it is not the file that was being followed. Following stopped; open the events file again to follow it.`,
+      text: `${state.name} changed under the viewer: the lines already read are no longer the same, so it is not the file that was being followed. Following stopped and no step status is shown; open the events file again to follow it.`,
       alert: true,
     };
   if (read !== undefined && !read.ok)

@@ -8,7 +8,9 @@
  * fails closed, as the trace reader does (`plan-run.ts`): a line that is not JSON, a gap in
  * `seq` (a dropped event), a line about another run, a kind or field it does not know, a step
  * the plan does not have, a verdict that disagrees with itself, a step decided before it was
- * started, anything after `run-ended`, or a `run-ended` that disagrees with the rounds refuses
+ * started, anything after `run-ended`, or a `run-ended` that disagrees with the rounds (its
+ * `verified` list, ALL_VERIFIED, the step a STEP_REFUTED or STEP_UNCERTAIN names, an exit name
+ * or code `myco plan run` never ends with, an outcome of another kind) refuses
  * the whole file, and the screen shows no step status at all.
  *
  * A step is shown as verified only when its `step-decided` line says `verified`, `accepted` and
@@ -56,6 +58,28 @@ export type LiveRead =
       readonly partial: boolean;
     }
   | { readonly ok: false; readonly problem: string };
+
+/**
+ * The exits `myco plan run` ends with, and their codes (`PLAN_RUN_EXIT` in `src/planner/cli.ts`;
+ * a test keeps the two equal). A `run-ended` with any other name, or another code, is refused.
+ */
+export const PLAN_RUN_EXITS: Readonly<Record<string, number>> = {
+  ALL_VERIFIED: 0,
+  STEP_REFUTED: 1,
+  STEP_UNCERTAIN: 2,
+  USAGE: 3,
+  NO_PROGRESS: 4,
+  ROUND_LIMIT: 5,
+  APPROVAL_REJECTED: 6,
+  PLAN_INVALID: 7,
+  AGENT_FAILED: 8,
+  FAILED: 9,
+  PROPOSAL_REFUSED: 10,
+  HARNESS_HALT: 11,
+};
+
+/** The exits that name the step whose decided round stopped the run. */
+const STOPPING_EXITS: ReadonlySet<string> = new Set(["STEP_REFUTED", "STEP_UNCERTAIN"]);
 
 const COMMON = ["seq", "runId", "kind"];
 const FIELDS: Readonly<Record<string, ReadonlySet<string>>> = {
@@ -232,11 +256,20 @@ export function readRunEvents(text: string, plan: PlanGraph): LiveRead {
             throw new Refused(`${at}.outcome must be null or name its kind`);
           if (verified.length !== unlocked.length || verified.some((id, i) => id !== unlocked[i]))
             throw new Refused(`${at}.verified does not match the steps the run verified`);
+          // An unknown name looks up no code (or a non-number from Object's prototype): refused too.
+          if (PLAN_RUN_EXITS[exit.name] !== exit.code)
+            throw new Refused(`${at}.exit is not an exit myco plan run ends with`);
+          if (isObject(outcome) && outcome.kind !== exit.name)
+            throw new Refused(`${at}.outcome is ${outcome.kind}, but the run exits ${exit.name}`);
           if (exit.name === "ALL_VERIFIED" && unlocked.length !== plan.steps.length)
             throw new Refused(
               `${at} says ALL_VERIFIED, but not every step of this plan was verified`,
             );
           const stepOf = isObject(outcome) ? outcome.stepId : undefined;
+          if (STOPPING_EXITS.has(exit.name) && (stoppedAt === undefined || stepOf !== stoppedAt))
+            throw new Refused(
+              `${at} says ${exit.name}${typeof stepOf === "string" ? ` at step ${stepOf}` : ""}, but the rounds stopped at ${stoppedAt ?? "no step"}`,
+            );
           ended = {
             exitName: exit.name,
             exitCode: exit.code as number,

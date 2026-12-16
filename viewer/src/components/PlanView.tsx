@@ -1,4 +1,5 @@
 import {
+  AlertTriangle,
   Check,
   Circle,
   CircleDashed,
@@ -357,7 +358,14 @@ function LiveRunBody({ plan, state }: { plan: PlanGraph; state: FollowState }) {
         role={line.alert ? "alert" : "status"}
         aria-live="polite"
       >
-        <p data-plan-detail>{line.text}</p>
+        {line.alert ? (
+          <p data-plan-detail data-plan-live-alert>
+            <AlertTriangle aria-hidden="true" />
+            <span>{line.text}</span>
+          </p>
+        ) : (
+          <p data-plan-detail>{line.text}</p>
+        )}
         {earlier ? <p data-plan-live-earlier>{earlier}</p> : null}
       </div>
       <PlanDag plan={plan} run={undefined} live={run ? { run, state } : undefined} />
@@ -720,14 +728,23 @@ function pickEventsFile(): Promise<EventsHandle | undefined> | undefined {
   );
 }
 
-/** One fresh read of the followed file: its whole text, or that it is gone or unreadable. */
-async function readSnapshot(handle: EventsHandle): Promise<Snapshot> {
-  try {
-    const file = await handle.getFile();
-    return { kind: "read", text: await file.text() };
-  } catch (error) {
-    return (error as { name?: unknown } | null)?.name === "NotFoundError"
-      ? { kind: "gone" }
-      : { kind: "unreadable" };
+/** How many times one poll tries to read the file before calling it unreadable. */
+export const READ_ATTEMPTS = 3;
+
+/**
+ * One fresh read of the followed file: its whole text, or that it is gone or unreadable. A
+ * `File` from `getFile()` is a snapshot, and a browser may refuse to read it when the run appends
+ * in between (`NotReadableError`), so a failed read is tried again, `READ_ATTEMPTS` times in all,
+ * before following stops. A file that is gone is gone at once.
+ */
+export async function readSnapshot(handle: EventsHandle): Promise<Snapshot> {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      const file = await handle.getFile();
+      return { kind: "read", text: await file.text() };
+    } catch (error) {
+      if ((error as { name?: unknown } | null)?.name === "NotFoundError") return { kind: "gone" };
+      if (attempt >= READ_ATTEMPTS) return { kind: "unreadable" };
+    }
   }
 }

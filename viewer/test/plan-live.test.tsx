@@ -1,8 +1,15 @@
 import { readFileSync } from "node:fs";
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { type OpenedFile, PlanView } from "../src/components/PlanView.tsx";
+import { PLAN_RUN_EXIT } from "../../src/planner/cli.ts";
+import {
+  type OpenedFile,
+  PlanView,
+  READ_ATTEMPTS,
+  readSnapshot,
+} from "../src/components/PlanView.tsx";
 import { readPlan } from "../src/data/plan.ts";
+import { PLAN_RUN_EXITS } from "../src/data/plan-events.ts";
 import {
   advance,
   earlierAttempt,
@@ -55,11 +62,18 @@ function statuses(html: string): Record<string, string | undefined> {
 
 function runLine(html: string): { source: string; role: string; text: string } {
   const match =
-    /<div data-plan-status="true" data-plan-live-run="([^"]+)" role="([^"]+)"[^>]*><p data-plan-detail="true">([^<]*)<\/p>/.exec(
+    /<div data-plan-status="true" data-plan-live-run="([^"]+)" role="([^"]+)"[^>]*><p data-plan-detail="true"[^>]*>(.*?)<\/p>/.exec(
       html,
     );
   if (!match) throw new Error("no run line on the screen");
-  return { source: match[1]!, role: match[2]!, text: decode(match[3]!) };
+  return { source: match[1]!, role: match[2]!, text: decode(match[3]!.replace(/<[^>]*>/g, "")) };
+}
+
+/** No step shows any live status: what a refused or replaced file must look like. */
+function expectNoStatus(html: string) {
+  expect(statuses(html)).toEqual({ milk: undefined, bread: undefined, eggs: undefined });
+  expect(html).not.toContain("data-plan-live-status");
+  expect(html).not.toContain("gate verdict");
 }
 
 const decode = (text: string) =>
@@ -327,13 +341,51 @@ describe("#1311 B paths: a stale or foreign run is refused or labelled", () => {
   });
 
   it("a file replaced under the viewer (its earlier lines changed) is refused, and following stops", () => {
+    const before = follow(sofar(4));
+    expect(statuses(render(before)).milk).toBe("Verified");
     const other = lines.map((l) => edit(l, { runId: "run-9" }));
     const state = follow(sofar(4), { kind: "read", text: text(other) }, sofar(9));
     expect(state.source).toBe("replaced");
     const html = render(state);
     expect(runLine(html).role).toBe("alert");
     expect(runLine(html).text).toContain("changed under the viewer");
+    expect(runLine(html).text).toContain("no step status is shown");
     expect(html).not.toContain("run-9");
+    // Nothing read from the file before it changed is shown any more: no Verified, no status.
+    expectNoStatus(html);
+  });
+
+  it("round 1 repro: a file re-pointed to another run with milk refuted never keeps milk Verified", () => {
+    const repointed = [
+      ...lines.slice(0, 3).map((l) => edit(l, { runId: "run-9" })),
+      edit(lines[3]!, { runId: "run-9", verdict: "refuted", accepted: false, unlocked: false }),
+    ];
+    const state = follow(sofar(4), { kind: "read", text: text(repointed) });
+    expect(state.source).toBe("replaced");
+    const html = render(state);
+    expect(runLine(html).role).toBe("alert");
+    expectNoStatus(html);
+    expect(html).not.toContain("Verified");
+  });
+
+  it("a truncated file (a held-back half line, or whole lines, disappear) is refused the same way", () => {
+    const half = lines[5]!.slice(0, 40);
+    const lostHalf = follow({ kind: "read", text: text(lines.slice(0, 5)) + half }, sofar(5));
+    const lostLines = follow(sofar(5), sofar(3));
+    for (const state of [lostHalf, lostLines]) {
+      expect(state.source).toBe("replaced");
+      const html = render(state);
+      expect(runLine(html).role).toBe("alert");
+      expectNoStatus(html);
+      expect(html).not.toContain("Last seen running");
+    }
+  });
+
+  it("an alert carries an icon and text tokens, never a status word", () => {
+    const html = render(follow(sofar(4), sofar(3)));
+    expect(html).toMatch(
+      /<p data-plan-detail="true" data-plan-live-alert="true"><svg[^>]*aria-hidden="true"/,
+    );
   });
 
   it("an events file for another plan is refused", () => {
@@ -401,6 +453,182 @@ describe("#1311 B mutants: nothing is shown as verified unless an event says so"
     expect(runLine(render(follow({ kind: "read", text: text([...lines, after]) }))).role).toBe(
       "alert",
     );
+  });
+});
+
+/**
+ * Each fail-closed rule of the reader, isolated: every file below breaks exactly one rule and is
+ * otherwise valid, so removing that rule alone makes the file read (and its test fail).
+ */
+describe("#1311 B guards: each rule alone refuses the file, and no step shows a status", () => {
+  const refusedWith = (ls: readonly string[], problem: string) => {
+    const html = render(follow({ kind: "read", text: text(ls) }));
+    expect(runLine(html)).toMatchObject({ source: "refused", role: "alert" });
+    expect(runLine(html).text).toContain(problem);
+    expectNoStatus(html);
+  };
+  /** A run-ended line after `ls`, with these fields. */
+  const ended = (ls: readonly string[], change: Record<string, unknown>) =>
+    edit(lines[8]!, { seq: ls.length, ...change });
+
+  it("a wrong schema on run-started", () =>
+    refusedWith(
+      [edit(lines[0]!, { schema: "myco.planner.run-events/2" }), lines[1]!],
+      "schema must be myco.planner.run-events/1",
+    ));
+
+  it("a plan-approved that lists a step twice", () =>
+    refusedWith(
+      [lines[0]!, edit(lines[1]!, { steps: ["milk", "milk", "bread"] })],
+      "does not match this plan",
+    ));
+
+  it("a step started before its dependencies were verified", () =>
+    refusedWith(
+      [lines[0]!, lines[1]!, edit(lines[4]!, { seq: 2, round: 1 })],
+      "step bread started before milk was verified",
+    ));
+
+  it("a step decided before it was started", () =>
+    refusedWith(
+      [lines[0]!, lines[1]!, edit(lines[3]!, { seq: 2 })],
+      "decides a step that was not started in that round",
+    ));
+
+  it("a step started twice", () =>
+    refusedWith(
+      [...lines.slice(0, 4), edit(lines[2]!, { seq: 4, round: 2 })],
+      "starts step milk a second time",
+    ));
+
+  it("a step started after the run stopped", () => {
+    const refuted = edit(lines[5]!, { verdict: "refuted", accepted: false, unlocked: false });
+    // eggs needs only milk, which is verified: only the stop forbids starting it.
+    refusedWith(
+      [...lines.slice(0, 5), refuted, lines[6]!],
+      "starts a step after step bread stopped the run",
+    );
+  });
+
+  it("an otherwise valid line after run-ended", () => {
+    const head = lines.slice(0, 4);
+    const end = ended(head, {
+      exit: { code: 9, name: "FAILED" },
+      outcome: null,
+      verified: ["milk"],
+    });
+    // Starting bread is valid on its own (milk is verified, nothing stopped the run).
+    refusedWith([...head, end, edit(lines[4]!, { seq: 5 })], "comes after the run ended");
+  });
+
+  it("ALL_VERIFIED with a step never verified, its verified list otherwise right", () => {
+    const head = lines.slice(0, 6);
+    refusedWith(
+      [...head, ended(head, { verified: ["milk", "bread"] })],
+      "says ALL_VERIFIED, but not every step of this plan was verified",
+    );
+  });
+
+  it("a verified list that disagrees with the rounds, every step verified", () =>
+    refusedWith(
+      [...lines.slice(0, 8), edit(lines[8]!, { verified: ["milk", "bread"] })],
+      "verified does not match the steps the run verified",
+    ));
+
+  it("an exit name myco plan run never ends with", () =>
+    refusedWith(
+      [
+        ...lines.slice(0, 8),
+        edit(lines[8]!, { exit: { code: 0, name: "ALL_VERIFIED_X" }, outcome: null }),
+      ],
+      "exit is not an exit myco plan run ends with",
+    ));
+
+  it("an exit code that is not its name's", () =>
+    refusedWith(
+      [...lines.slice(0, 8), edit(lines[8]!, { exit: { code: 1, name: "ALL_VERIFIED" } })],
+      "exit is not an exit myco plan run ends with",
+    ));
+
+  it("an outcome of another kind than the exit", () =>
+    refusedWith(
+      [
+        ...lines.slice(0, 8),
+        edit(lines[8]!, { outcome: { kind: "STEP_REFUTED", stepId: "eggs" } }),
+      ],
+      "outcome is STEP_REFUTED, but the run exits ALL_VERIFIED",
+    ));
+
+  it("STEP_REFUTED at a step the rounds verified, and none stopped the run", () => {
+    const head = lines.slice(0, 6);
+    const end = ended(head, {
+      exit: { code: 1, name: "STEP_REFUTED" },
+      outcome: { kind: "STEP_REFUTED", stepId: "bread" },
+      verified: ["milk", "bread"],
+    });
+    refusedWith(
+      [...head, end],
+      "says STEP_REFUTED at step bread, but the rounds stopped at no step",
+    );
+  });
+
+  it("STEP_REFUTED with no outcome, and no step that stopped the run", () => {
+    const head = lines.slice(0, 6);
+    const end = ended(head, {
+      exit: { code: 1, name: "STEP_REFUTED" },
+      outcome: null,
+      verified: ["milk", "bread"],
+    });
+    refusedWith([...head, end], "says STEP_REFUTED, but the rounds stopped at no step");
+  });
+
+  it("STEP_REFUTED naming another step than the one that stopped the run", () => {
+    const head = [
+      ...lines.slice(0, 7),
+      edit(lines[7]!, { verdict: "refuted", accepted: false, unlocked: false }),
+    ];
+    const end = ended(head, {
+      exit: { code: 1, name: "STEP_REFUTED" },
+      outcome: { kind: "STEP_REFUTED", stepId: "milk" },
+      verified: ["milk", "bread"],
+    });
+    refusedWith([...head, end], "says STEP_REFUTED at step milk, but the rounds stopped at eggs");
+  });
+
+  it("the viewer's exit table is myco plan run's own", () => {
+    expect(PLAN_RUN_EXITS).toEqual(PLAN_RUN_EXIT);
+  });
+});
+
+describe("#1311 B: one poll's read of the picked file", () => {
+  const handle = (failures: string[]) => {
+    let calls = 0;
+    return {
+      get calls() {
+        return calls;
+      },
+      name: "events.jsonl",
+      async getFile() {
+        const failure = failures[calls++];
+        if (failure !== undefined) throw new DOMException("no read", failure);
+        return new File(["line\n"], "events.jsonl");
+      },
+    };
+  };
+
+  it("a read refused while the run appends is tried again before the file is called unreadable", async () => {
+    const twice = handle(["NotReadableError", "NotReadableError"]);
+    expect(await readSnapshot(twice)).toEqual({ kind: "read", text: "line\n" });
+    expect(twice.calls).toBe(READ_ATTEMPTS);
+    const always = handle(Array(READ_ATTEMPTS).fill("NotReadableError"));
+    expect(await readSnapshot(always)).toEqual({ kind: "unreadable" });
+    expect(always.calls).toBe(READ_ATTEMPTS);
+  });
+
+  it("a file that is gone is gone at once", async () => {
+    const gone = handle(["NotFoundError"]);
+    expect(await readSnapshot(gone)).toEqual({ kind: "gone" });
+    expect(gone.calls).toBe(1);
   });
 
   it("an ended run is not shown running, and steps it never reached say so", () => {
