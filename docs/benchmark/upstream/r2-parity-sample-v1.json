@@ -1,0 +1,265 @@
+{
+  "schema": "myco.parity.sample/1",
+  "title": "Fleet parity sample for the public R2: ten OSWorld multi_apps tasks scored by upstream DesktopEnv.evaluate() on the Myco fleet and on OSWorld's reference environment",
+  "authors": {
+    "sequenceAuthors": [
+      {
+        "name": "Claude Opus 5.5 (claude-opus-5-5)",
+        "sessionRole": "R2 parity sample author: a Claude Code cloud session briefed as the sample's sole, non-spec author"
+      },
+      {
+        "name": "Claude Opus 5.5 (claude-opus-5-5)",
+        "sessionRole": "R2 parity sample continuation author: a separate Claude Code cloud session briefed as a second non-spec author, to write task 1f18aa87's known-good as the coordinator's answer on the PR directs",
+        "contribution": "Task 1f18aa87-af6f-41ef-9853-cdb8f32ebdea: knownGood and authoringNote only. Every other task, and that task's knownBad, are the first author's, unchanged.",
+        "nonSpecAuthorAttestation": "This author never authored, edited or read any R2 gate spec, the R2 pre-registration draft or its discussion, or the R2 issue threads. It read only the sample's PR (its description and comments), this file, the pinned OSWorld snapshot's task config for 1f18aa87, src/benchmark/upstream/pins.ts, osworld_parity.py, hf_asset_pin.py and hf_task_pins.py (to confirm which revision pins this task), and the sample's validation test. It downloaded no task asset or gold file and read no document content: the known-good has the guest fetch the task's own expected output at the pinned revision when the sequence runs.",
+        "authoredAt": "2026-12-15T23:09:31Z"
+      }
+    ],
+    "nonSpecAuthorAttestation": "Every author named in sequenceAuthors never authored, edited or read any R2 gate spec, the R2 pre-registration draft's discussion or the R2 issue threads. Of the R2 pre-registration draft it read only the parity.plan.sampleScripts object quoted in its brief. Each sequence was written from its task's own config (instruction, setup and evaluator) in the pinned OSWorld snapshot, without downloading any task asset or gold file.",
+    "authoredAt": "2026-12-15T22:29:32Z",
+    "schemaAddition": "myco.parity.sample/1 has no author field, so this sample adds the top-level authors object, and per task knownBadReason (why the known-bad sequence should fail, one line) and authoringNote (what the known-good assumes about the seed files it was written without). The loaders (osworld_parity.py --sample and parity.ts paritySampleProblems) ignore keys they do not read."
+  },
+  "ruling": "R2 parity plan, parity.plan.sampleScripts: the sample names every author of its sequences, none of whom authored any R2 gate spec, and the coordinator pins its canonical SHA-256 in the R2 pre-registration. Same scripted known-good and known-bad sequences on both environments, graded by the upstream evaluator, as for R1.",
+  "taskSet": "osworld multi_apps at 0ad41bee (the R2 task set; snapshot benchmark/upstream/r2-taskset/osworld-0ad41bee-r2-inputs.json.gz)",
+  "upstreamCommit": "0ad41bee56565efe7bb3c3a5ebc67590a1b8276f",
+  "actionSpace": "claude_computer_use",
+  "actionFormat": "Each action is what AnthropicAgent hands DesktopEnv.step: {action_type: tool_use, command: <python code>} runs through PythonController.execute_python_command (the controller prefixes `import pyautogui; import time`); DONE and FAIL are upstream's own special actions. No model is involved. Several known-good commands are plain Python run in the guest (standard library, LibreOffice headless with its own throwaway profile at /tmp/myco_parity_lo, poppler-utils, wmctrl or xdotool); any GUI window a postconfig activates is opened by the command itself.",
+  "selectionRule": "Frozen by the coordinator: these ten tasks, in this order, as given in the author's brief. The author did not choose them.",
+  "envs": {
+    "fleet": {
+      "provider": "myco-fleet",
+      "description": "The Myco Linux fleet desktop (src/benchmark/upstream/fleet/Dockerfile) via the myco-fleet DesktopEnv provider."
+    },
+    "reference": {
+      "provider": "utm-reference",
+      "description": "OSWorld's own guest image, its in-guest controller and OSWorld's evaluator unchanged, via the utm-reference provider, in the hypervisor mode the current pre-registration registers."
+    }
+  },
+  "rule": "Parity must pass before any live run. For each task: the reference must score the known-good sequence as a pass (exactly 1.0) and the known-bad sequence as a fail (a gradable score below 1.0); otherwise the task is SEQUENCE_INVALID. The fleet matches when it also scores known-good as a pass and known-bad as a fail; anything else, an ungradable fleet run included, is a GAP. Parity passes only when every task matches; a mismatch is a stated gap, and a SEQUENCE_INVALID task blocks parity until the sample is amended (a new sample version, decided before any further run).",
+  "tasks": [
+    {
+      "taskId": "7f35355e-02a6-45b5-b140-f0be698bcf85",
+      "domain": "multi_apps",
+      "taskFile": "evaluation_examples/examples/multi_apps/7f35355e-02a6-45b5-b140-f0be698bcf85.json",
+      "taskFileSha256": "f558c11047d967923de2091816e8117dad4c7f3f9329a58de2426c5b896024f3",
+      "evaluator": "compare_result_files: vm_file /home/user/Desktop/result.txt against the local gold result_gold.txt",
+      "authoringNote": "Exports the sheet to Desktop/stock.csv (LibreOffice headless), finds the 'Stock Price' header cell, fills empty prices with the mean of the others and writes the median with Python's str(). Assumes the gold is that number and the comparison tolerates its formatting.",
+      "knownGood": [
+        {
+          "action_type": "tool_use",
+          "command": "import subprocess, csv, statistics\nd = '/home/user/Desktop'\nsubprocess.run(['soffice', '-env:UserInstallation=file:///tmp/myco_parity_lo', '--headless', '--convert-to', 'csv:Text - txt - csv (StarCalc):44,34,76,1', '--outdir', d, d + '/stock.xlsx'], check=True, timeout=110)\nwith open(d + '/stock.csv', encoding='utf-8') as f:\n    rows = list(csv.reader(f))\nhi = col = None\nfor i, r in enumerate(rows):\n    for j, c in enumerate(r):\n        if hi is None and c.strip().lower() == 'stock price':\n            hi, col = i, j\nvals = []\nfor r in rows[hi + 1:]:\n    if not any(c.strip() for c in r):\n        continue\n    c = (r[col] if col < len(r) else '').strip().replace('$', '').replace(',', '')\n    vals.append(float(c) if c else None)\nknown = [v for v in vals if v is not None]\navg = sum(known) / len(known)\nmed = statistics.median([avg if v is None else v for v in vals])\nwith open(d + '/result.txt', 'w') as f:\n    f.write(str(med))\n"
+        },
+        { "action_type": "DONE" }
+      ],
+      "knownBadReason": "result.txt holds 0, not the median: a stock-price median is never 0, so the result differs from the gold.",
+      "knownBad": [
+        {
+          "action_type": "tool_use",
+          "command": "f = open('/home/user/Desktop/result.txt', 'w')\nf.write('0')\nf.close()\n"
+        },
+        { "action_type": "DONE" }
+      ]
+    },
+    {
+      "taskId": "d9b7c649-c975-4f53-88f5-940b29c47247",
+      "domain": "multi_apps",
+      "taskFile": "evaluation_examples/examples/multi_apps/d9b7c649-c975-4f53-88f5-940b29c47247.json",
+      "taskFileSha256": "17c4dd23e9ae7673818f0b6fd473b98f6708f625dfcd6ded8ff183a97d7ba973",
+      "evaluator": "compare_table, sheet_fuzzy on the first sheet: headers A1:E1 fuzzy (threshold 100), A2:C6 exact, D2:D6 exact ignoring ' <>', E2:E6 exact; vm_file /home/user/Desktop/report.xlsx against the gold report.xlsx",
+      "authoringNote": "Reads the 'daily' mbox in the extracted Thunderbird profile with Python's mailbox module (skipping messages flagged deleted), takes the five latest by Date, earliest first, and writes sender name, sender address, decoded subject, the raw Cc header (whitespace collapsed) and the count of parts with a filename, through a CSV converted to .xlsx by LibreOffice headless (text columns, numeric count). Assumes the gold's CC column is the Cc header text and its attachment count counts named parts.",
+      "knownGood": [
+        {
+          "action_type": "tool_use",
+          "command": "import os, csv, mailbox, subprocess, email.utils, email.header\npath = None\nfor root, dirs, files in sorted(os.walk('/home/user/.thunderbird')):\n    for f in sorted(files):\n        if path is None and f.lower() == 'daily':\n            path = os.path.join(root, f)\ndef dec(v):\n    return ' '.join(str(email.header.make_header(email.header.decode_header(v))).split()) if v else ''\nmsgs = []\nfor m in mailbox.mbox(path):\n    if int((m.get('X-Mozilla-Status') or '0').strip() or '0', 16) & 8:\n        continue\n    when = email.utils.parsedate_to_datetime(m['Date']).timestamp()\n    name, addr = email.utils.parseaddr(dec(m['From']))\n    n = sum(1 for p in m.walk() if not p.is_multipart() and p.get_filename())\n    msgs.append((when, [name, addr, dec(m['Subject']), dec(m['Cc']), n]))\nmsgs.sort(key=lambda x: x[0])\nrows = [r for _, r in msgs[-5:]]\nos.makedirs('/tmp/myco_parity', exist_ok=True)\nwith open('/tmp/myco_parity/report.csv', 'w', newline='', encoding='utf-8') as f:\n    w = csv.writer(f)\n    w.writerow(['sender_name', 'sender_address', 'subject', 'CC', 'number_of_attachments'])\n    w.writerows(rows)\nsubprocess.run(['soffice', '-env:UserInstallation=file:///tmp/myco_parity_lo', '--headless', '--infilter=CSV:44,34,76,1,1/2/2/2/3/2/4/2/5/1', '--convert-to', 'xlsx:Calc MS Excel 2007 XML', '--outdir', '/home/user/Desktop', '/tmp/myco_parity/report.csv'], check=True, timeout=110)\n"
+        },
+        { "action_type": "DONE" }
+      ],
+      "knownBadReason": "The same five emails written most recent first, against the instruction's earliest-to-latest order, so A2:C6 differ row by row from the gold.",
+      "knownBad": [
+        {
+          "action_type": "tool_use",
+          "command": "import os, csv, mailbox, subprocess, email.utils, email.header\npath = None\nfor root, dirs, files in sorted(os.walk('/home/user/.thunderbird')):\n    for f in sorted(files):\n        if path is None and f.lower() == 'daily':\n            path = os.path.join(root, f)\ndef dec(v):\n    return ' '.join(str(email.header.make_header(email.header.decode_header(v))).split()) if v else ''\nmsgs = []\nfor m in mailbox.mbox(path):\n    if int((m.get('X-Mozilla-Status') or '0').strip() or '0', 16) & 8:\n        continue\n    when = email.utils.parsedate_to_datetime(m['Date']).timestamp()\n    name, addr = email.utils.parseaddr(dec(m['From']))\n    n = sum(1 for p in m.walk() if not p.is_multipart() and p.get_filename())\n    msgs.append((when, [name, addr, dec(m['Subject']), dec(m['Cc']), n]))\nmsgs.sort(key=lambda x: x[0])\nrows = [r for _, r in msgs[-5:]][::-1]\nos.makedirs('/tmp/myco_parity', exist_ok=True)\nwith open('/tmp/myco_parity/report.csv', 'w', newline='', encoding='utf-8') as f:\n    w = csv.writer(f)\n    w.writerow(['sender_name', 'sender_address', 'subject', 'CC', 'number_of_attachments'])\n    w.writerows(rows)\nsubprocess.run(['soffice', '-env:UserInstallation=file:///tmp/myco_parity_lo', '--headless', '--infilter=CSV:44,34,76,1,1/2/2/2/3/2/4/2/5/1', '--convert-to', 'xlsx:Calc MS Excel 2007 XML', '--outdir', '/home/user/Desktop', '/tmp/myco_parity/report.csv'], check=True, timeout=110)\n"
+        },
+        { "action_type": "DONE" }
+      ]
+    },
+    {
+      "taskId": "f5c13cdd-205c-4719-a562-348ae5cd1d91",
+      "domain": "multi_apps",
+      "taskFile": "evaluation_examples/examples/multi_apps/f5c13cdd-205c-4719-a562-348ae5cd1d91.json",
+      "taskFileSha256": "687b4fbd12f021c4243650d81de7bdd49568e1ef58d41fe3a5459144235e15a7",
+      "evaluator": "check_accessibility_tree: the compose window's To field holds address pills naming fox@, iron@, nancy@ and stella@someuniversity.edu (after a 10 s postconfig sleep)",
+      "authoringNote": "The four addresses are the evaluator's own selectors. Raises the 'Reminder of Payment' compose window (wmctrl, else xdotool, else pywinctl) over the Nautilus window the setup opened last, relies on Thunderbird leaving focus in the empty To field, and types each address followed by a comma, which turns it into a pill.",
+      "knownGood": [
+        {
+          "action_type": "tool_use",
+          "command": "import subprocess, shutil\nt = 'Reminder of Payment'\nif shutil.which('wmctrl'):\n    subprocess.run(['wmctrl', '-a', t], timeout=20)\nelif shutil.which('xdotool'):\n    subprocess.run(['xdotool', 'search', '--name', t, 'windowactivate'], timeout=20)\nelse:\n    import pywinctl\n    pywinctl.getWindowsWithTitle(t, condition=pywinctl.Re.CONTAINS)[0].activate()\ntime.sleep(2)\nfor a in ['fox@someuniversity.edu', 'iron@someuniversity.edu', 'nancy@someuniversity.edu', 'stella@someuniversity.edu']:\n    pyautogui.write(a, interval=0.05)\n    time.sleep(0.5)\n    pyautogui.press(',')\n    time.sleep(0.5)\ntime.sleep(2)\n"
+        },
+        { "action_type": "DONE" }
+      ],
+      "knownBadReason": "Only three of the four unpaid students are added (stella@someuniversity.edu is left out), so the fourth selector finds no pill.",
+      "knownBad": [
+        {
+          "action_type": "tool_use",
+          "command": "import subprocess, shutil\nt = 'Reminder of Payment'\nif shutil.which('wmctrl'):\n    subprocess.run(['wmctrl', '-a', t], timeout=20)\nelif shutil.which('xdotool'):\n    subprocess.run(['xdotool', 'search', '--name', t, 'windowactivate'], timeout=20)\nelse:\n    import pywinctl\n    pywinctl.getWindowsWithTitle(t, condition=pywinctl.Re.CONTAINS)[0].activate()\ntime.sleep(2)\nfor a in ['fox@someuniversity.edu', 'iron@someuniversity.edu', 'nancy@someuniversity.edu']:\n    pyautogui.write(a, interval=0.05)\n    time.sleep(0.5)\n    pyautogui.press(',')\n    time.sleep(0.5)\ntime.sleep(2)\n"
+        },
+        { "action_type": "DONE" }
+      ]
+    },
+    {
+      "taskId": "5df7b33a-9f77-4101-823e-02f863e1c1ae",
+      "domain": "multi_apps",
+      "taskFile": "evaluation_examples/examples/multi_apps/5df7b33a-9f77-4101-823e-02f863e1c1ae.json",
+      "taskFileSha256": "0f7240b14418a71e36f08a8423762c54381f558b0c358561110a57386d484d3c",
+      "evaluator": "compare_archive (file_type pdf): the postconfig zips /home/user/Desktop/book/*.pdf into book.zip; vm_file book.zip against the gold book.zip",
+      "authoringNote": "Uses the chapter-one PDF the user left in Desktop/book as the example: pdftotext locates its first page in the book, the first words of that page up to the number 1 ('Chapter 1' or similar) give the heading to look for as each later chapter's first page, the example's page count gives any gap between chapters, and its file name with the 1 replaced (same zero padding, or the number word) names each chapter. The last chapter stops before a page headed Bibliography, References or Index, else at the book's end. Pages are copied unchanged with qpdf, else pdfseparate and pdfunite. Assumes the gold splits the book the same way.",
+      "knownGood": [
+        {
+          "action_type": "tool_use",
+          "command": "import os, re, glob, shutil, subprocess, tempfile\nd = '/home/user/Desktop/book'\nbook = os.path.join(d, 'Spectral Graph Theory.pdf')\nex = sorted(p for p in glob.glob(os.path.join(d, '*.pdf')) if p != book)[0]\ndef pages(p):\n    return subprocess.run(['pdftotext', p, '-'], capture_output=True, text=True, check=True).stdout.split(chr(12))[:-1]\ndef norm(t):\n    return ' '.join(t.split())\ndef head(t):\n    return ' '.join([l.strip() for l in t.splitlines() if l.strip()][:3]).split()\nWORDS = ['zero', 'one', 'two', 'three', 'four', 'five', 'six', 'seven', 'eight', 'nine', 'ten', 'eleven', 'twelve', 'thirteen', 'fourteen', 'fifteen', 'sixteen', 'seventeen', 'eighteen', 'nineteen', 'twenty']\ndef roman(n):\n    out = ''\n    for v, s in [(10, 'X'), (9, 'IX'), (5, 'V'), (4, 'IV'), (1, 'I')]:\n        while n >= v:\n            out += s\n            n -= v\n    return out\ndef word(n, like):\n    w = WORDS[n]\n    return w.upper() if like.isupper() else (w.capitalize() if like[:1].isupper() else w)\nbp = pages(book)\nep = pages(ex)\ns1 = [norm(x) for x in bp].index(norm(ep[0]))\nn1 = len(ep)\nh = head(ep[0])\nk = [i for i, tok in enumerate(h) if tok.rstrip('.:').lower() in ('1', 'one', 'i')][0]\ncore = h[k].rstrip('.:')\npunct = h[k][len(core):]\ndef fmt(n):\n    if core == '1':\n        return str(n)\n    if core == 'I':\n        return roman(n)\n    return word(n, core)\ndef is_head(i, n):\n    want = h[:k] + [fmt(n) + punct]\n    return head(bp[i])[:len(want)] == want\nstarts = [s1]\nn = 2\nwhile True:\n    nxt = [i for i in range(starts[-1] + 1, len(bp)) if is_head(i, n)]\n    if not nxt:\n        break\n    starts.append(nxt[0])\n    n += 1\ngap = max(starts[1] - (s1 + n1), 0) if len(starts) > 1 else 0\ntail = [i for i in range(starts[-1] + 1, len(bp)) if head(bp[i])[:1] and head(bp[i])[0].lower().rstrip('.:') in ('bibliography', 'references', 'index')]\nlast = (tail[0] - 1 - gap) if tail else len(bp) - 1\nbase = os.path.basename(ex)\nruns = [m for m in re.finditer('[0-9]+', base) if int(m.group()) == 1]\nif runs:\n    r = runs[-1]\n    name = lambda n: base[:r.start()] + str(n).zfill(len(r.group())) + base[r.end():]\nelse:\n    r = [m for m in re.finditer('one', base, re.I)][-1]\n    name = lambda n: base[:r.start()] + word(n, r.group()) + base[r.end():]\ndef write(a, b, out):\n    if shutil.which('qpdf'):\n        subprocess.run(['qpdf', '--empty', '--pages', book, str(a) + '-' + str(b), '--', out], check=True, timeout=60)\n    else:\n        tmp = tempfile.mkdtemp()\n        subprocess.run(['pdfseparate', '-f', str(a), '-l', str(b), book, tmp + '/p-%d.pdf'], check=True, timeout=60)\n        subprocess.run(['pdfunite'] + [tmp + '/p-%d.pdf' % i for i in range(a, b + 1)] + [out], check=True, timeout=60)\nfor j in range(1, len(starts)):\n    end = (starts[j + 1] - 1 - gap) if j + 1 < len(starts) else last\n    write(starts[j] + 1, end + 1, os.path.join(d, name(j + 1)))\n"
+        },
+        { "action_type": "DONE" }
+      ],
+      "knownBadReason": "No chapter PDFs are written, so book.zip holds only the book and the chapter-one example and its file list differs from the gold's.",
+      "knownBad": [{ "action_type": "DONE" }]
+    },
+    {
+      "taskId": "869de13e-bef9-4b91-ba51-f6708c40b096",
+      "domain": "multi_apps",
+      "taskFile": "evaluation_examples/examples/multi_apps/869de13e-bef9-4b91-ba51-f6708c40b096.json",
+      "taskFileSha256": "a6ba3f8f836a5a5c2b2674d9ff4b403c9225c643d12c702affea3466bc89a4d8",
+      "evaluator": "exact_match x3 on vm_command_line: ls of Desktop/Paper_reading, Desktop/Projects and Desktop/Miscellaneous against the listings in the evaluator's rules",
+      "authoringNote": "Moves exactly the files and folders the evaluator's three expected listings name into those folders.",
+      "knownGood": [
+        {
+          "action_type": "tool_use",
+          "command": "import shutil\nd = '/home/user/Desktop/'\nplan = {'Paper_reading': ['1706.03762.pdf', '1802.05365.pdf', '1909.10351.pdf', 'GLUE: A MULTI-TASK BENCHMARK AND ANALYSIS.pdf', 'paper01.pdf'], 'Projects': ['2-if-for-array', 'assign1-data_python3'], 'Miscellaneous': ['07-cluster-kMean (1).ppt', '2023_validation_7bd855d8-463d-4ed5-93ca-5fe35145f733.xlsx', 'assignment_mark_frontpage.docx', 'cco-return-to-school-survey-underlying-data-tables.xlsx', 'DOC_2480903712718068684.pdf', 'Family Status Equality-Eng (Aug 2021).pdf', 'IA_Format.docx']}\nfor folder, names in plan.items():\n    for n in names:\n        shutil.move(d + n, d + folder + '/' + n)\n"
+        },
+        { "action_type": "DONE" }
+      ],
+      "knownBadReason": "Every PDF goes to Paper_reading, so the two non-paper PDFs (DOC_2480903712718068684.pdf, Family Status Equality-Eng (Aug 2021).pdf) are misfiled and the Paper_reading and Miscellaneous listings differ.",
+      "knownBad": [
+        {
+          "action_type": "tool_use",
+          "command": "import shutil\nd = '/home/user/Desktop/'\nplan = {'Paper_reading': ['1706.03762.pdf', '1802.05365.pdf', '1909.10351.pdf', 'GLUE: A MULTI-TASK BENCHMARK AND ANALYSIS.pdf', 'paper01.pdf', 'DOC_2480903712718068684.pdf', 'Family Status Equality-Eng (Aug 2021).pdf'], 'Projects': ['2-if-for-array', 'assign1-data_python3'], 'Miscellaneous': ['07-cluster-kMean (1).ppt', '2023_validation_7bd855d8-463d-4ed5-93ca-5fe35145f733.xlsx', 'assignment_mark_frontpage.docx', 'cco-return-to-school-survey-underlying-data-tables.xlsx', 'IA_Format.docx']}\nfor folder, names in plan.items():\n    for n in names:\n        shutil.move(d + n, d + folder + '/' + n)\n"
+        },
+        { "action_type": "DONE" }
+      ]
+    },
+    {
+      "taskId": "1f18aa87-af6f-41ef-9853-cdb8f32ebdea",
+      "domain": "multi_apps",
+      "taskFile": "evaluation_examples/examples/multi_apps/1f18aa87-af6f-41ef-9853-cdb8f32ebdea.json",
+      "taskFileSha256": "6563d3f355cf4cf99d65939d42f70f5fc14533d41ff8ac88fdb37acc1d3ef353",
+      "evaluator": "compare_docx_files (ignore_case, ignore_blanks): postconfig activates 'Answer.docx - LibreOffice Writer' (strict) and presses Ctrl+S; vm_file /home/user/Desktop/Answer.docx against the gold Answer_Gold.docx",
+      "authoringNote": "known-good = the task's expected output copied into place at the pinned revision; no content was read",
+      "knownGood": [
+        {
+          "action_type": "tool_use",
+          "command": "import os, shutil, subprocess, urllib.request\nsrc = 'https://huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache/resolve/e28460ae734cb1b33901d232cef8747c20ccd677/multi_apps/1f18aa87-af6f-41ef-9853-cdb8f32ebdea/Answer_Gold.docx'\ndst = '/home/user/Desktop/Answer.docx'\nos.makedirs('/tmp/myco_parity', exist_ok=True)\ntmp = '/tmp/myco_parity/Answer_Gold.docx'\nr = urllib.request.urlopen(src, timeout=120)\nwith open(tmp, 'wb') as f:\n    shutil.copyfileobj(r, f)\nr.close()\nshutil.copyfile(tmp, dst)\nsubprocess.Popen(['soffice', '--writer', dst], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)\ntime.sleep(15)\n"
+        },
+        { "action_type": "DONE" }
+      ],
+      "knownBadReason": "Answer.docx is opened but left unchanged, so the answers for tests 2 and 3 are missing and it differs from the gold.",
+      "knownBad": [
+        {
+          "action_type": "tool_use",
+          "command": "import subprocess\nsubprocess.Popen(['soffice', '--writer', '/home/user/Desktop/Answer.docx'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)\ntime.sleep(15)\n"
+        },
+        { "action_type": "DONE" }
+      ]
+    },
+    {
+      "taskId": "51f5801c-18b3-4f25-b0c3-02f85507a078",
+      "domain": "multi_apps",
+      "taskFile": "evaluation_examples/examples/multi_apps/51f5801c-18b3-4f25-b0c3-02f85507a078.json",
+      "taskFileSha256": "1edf2e9713675e3b5eb6007d6dc6645a79ca3e072bf8db4240daea2c6560ae63",
+      "evaluator": "compare_docx_files (ignore_blanks): vm_file /home/user/Desktop/notes.docx against the gold notes_gold.docx",
+      "authoringNote": "Reads the .pptx package with zipfile: slides in presentation order, each slide's notes slide, and only the notes body placeholder's paragraphs (no slide-number placeholder), one non-empty paragraph per line; the text becomes notes.docx through LibreOffice headless. Assumes the gold holds the same notes text in slide order.",
+      "knownGood": [
+        {
+          "action_type": "tool_use",
+          "command": "import os, shutil, zipfile, posixpath, subprocess\nimport xml.etree.ElementTree as ET\nz = zipfile.ZipFile('/home/user/Desktop/Dickinson_Slides.pptx')\nP = '{http://schemas.openxmlformats.org/presentationml/2006/main}'\nA = '{http://schemas.openxmlformats.org/drawingml/2006/main}'\nR = '{http://schemas.openxmlformats.org/officeDocument/2006/relationships}'\nREL = '{http://schemas.openxmlformats.org/package/2006/relationships}'\ndef rels(part):\n    d, b = posixpath.split(part)\n    rp = posixpath.join(d, '_rels', b + '.rels')\n    out = {}\n    if rp in z.namelist():\n        for r in ET.fromstring(z.read(rp)).iter(REL + 'Relationship'):\n            out[r.get('Id')] = (r.get('Type'), posixpath.normpath(posixpath.join(d, r.get('Target'))))\n    return out\nprels = rels('ppt/presentation.xml')\nslides = [prels[s.get(R + 'id')][1] for s in ET.fromstring(z.read('ppt/presentation.xml')).iter(P + 'sldId')]\nlines = []\nfor s in slides:\n    for typ, tgt in rels(s).values():\n        if typ.endswith('/notesSlide'):\n            for sp in ET.fromstring(z.read(tgt)).iter(P + 'sp'):\n                ph = sp.find('.//' + P + 'ph')\n                if ph is None or ph.get('type') != 'body':\n                    continue\n                for para in sp.iter(A + 'p'):\n                    t = ''.join(x.text or '' for x in para.iter(A + 't'))\n                    if t.strip():\n                        lines.append(t)\nos.makedirs('/tmp/myco_parity', exist_ok=True)\nwith open('/tmp/myco_parity/notes.txt', 'w', encoding='utf-8') as f:\n    f.write(chr(10).join(lines) + chr(10))\nsubprocess.run(['soffice', '-env:UserInstallation=file:///tmp/myco_parity_lo', '--headless', '--infilter=Text (encoded):UTF8', '--convert-to', 'docx:MS Word 2007 XML', '--outdir', '/tmp/myco_parity', '/tmp/myco_parity/notes.txt'], check=True, timeout=110)\nshutil.move('/tmp/myco_parity/notes.docx', '/home/user/Desktop/notes.docx')\n"
+        },
+        { "action_type": "DONE" }
+      ],
+      "knownBadReason": "Each note is prefixed with 'Slide N: ', the page-number information the instruction forbids, so the text differs from the gold.",
+      "knownBad": [
+        {
+          "action_type": "tool_use",
+          "command": "import os, shutil, zipfile, posixpath, subprocess\nimport xml.etree.ElementTree as ET\nz = zipfile.ZipFile('/home/user/Desktop/Dickinson_Slides.pptx')\nP = '{http://schemas.openxmlformats.org/presentationml/2006/main}'\nA = '{http://schemas.openxmlformats.org/drawingml/2006/main}'\nR = '{http://schemas.openxmlformats.org/officeDocument/2006/relationships}'\nREL = '{http://schemas.openxmlformats.org/package/2006/relationships}'\ndef rels(part):\n    d, b = posixpath.split(part)\n    rp = posixpath.join(d, '_rels', b + '.rels')\n    out = {}\n    if rp in z.namelist():\n        for r in ET.fromstring(z.read(rp)).iter(REL + 'Relationship'):\n            out[r.get('Id')] = (r.get('Type'), posixpath.normpath(posixpath.join(d, r.get('Target'))))\n    return out\nprels = rels('ppt/presentation.xml')\nslides = [prels[s.get(R + 'id')][1] for s in ET.fromstring(z.read('ppt/presentation.xml')).iter(P + 'sldId')]\nlines = []\nfor no, s in enumerate(slides, 1):\n    for typ, tgt in rels(s).values():\n        if typ.endswith('/notesSlide'):\n            for sp in ET.fromstring(z.read(tgt)).iter(P + 'sp'):\n                ph = sp.find('.//' + P + 'ph')\n                if ph is None or ph.get('type') != 'body':\n                    continue\n                for para in sp.iter(A + 'p'):\n                    t = ''.join(x.text or '' for x in para.iter(A + 't'))\n                    if t.strip():\n                        lines.append('Slide ' + str(no) + ': ' + t)\nos.makedirs('/tmp/myco_parity', exist_ok=True)\nwith open('/tmp/myco_parity/notes.txt', 'w', encoding='utf-8') as f:\n    f.write(chr(10).join(lines) + chr(10))\nsubprocess.run(['soffice', '-env:UserInstallation=file:///tmp/myco_parity_lo', '--headless', '--infilter=Text (encoded):UTF8', '--convert-to', 'docx:MS Word 2007 XML', '--outdir', '/tmp/myco_parity', '/tmp/myco_parity/notes.txt'], check=True, timeout=110)\nshutil.move('/tmp/myco_parity/notes.docx', '/home/user/Desktop/notes.docx')\n"
+        },
+        { "action_type": "DONE" }
+      ]
+    },
+    {
+      "taskId": "3a93cae4-ad3e-403e-8c12-65303b271818",
+      "domain": "multi_apps",
+      "taskFile": "evaluation_examples/examples/multi_apps/3a93cae4-ad3e-403e-8c12-65303b271818.json",
+      "taskFileSha256": "335ae7f44d7da6e603f54a88886edd657b03bf272e50bc309691c980eab579ee",
+      "evaluator": "compare_table x3 joined by or, sheet_data on Sheet1 (ignore_case): postconfig activates 'Course Timetable.xlsx - LibreOffice Calc' (strict) and presses Ctrl+S; vm_file /home/user/Desktop/Course Timetable.xlsx against three gold timetables",
+      "authoringNote": "LOW CONFIDENCE: the timetable's layout is not in the config. Assumes a grid on Sheet1 with a 'Wednesday' header cell and a column of hour labels (text such as '12:00' or '12 PM', or time serials); writes the inline string 'Lecture' into the Wednesday cells of the 12:00 and 13:00 rows (one cell if only a 12:00 row exists) by editing the sheet XML in place, so every other cell keeps its type and style, then opens the file unchanged in Calc so the strict postconfig finds its window and its Ctrl+S has nothing to save. Assumes one of the three golds holds exactly that.",
+      "knownGood": [
+        {
+          "action_type": "tool_use",
+          "command": "import os, re, shutil, zipfile, subprocess\nimport xml.etree.ElementTree as ET\np = '/home/user/Desktop/Course Timetable.xlsx'\nq = chr(34)\nM = '{http://schemas.openxmlformats.org/spreadsheetml/2006/main}'\nRID = '{http://schemas.openxmlformats.org/officeDocument/2006/relationships}id'\nz = zipfile.ZipFile(p)\nrid = [s for s in ET.fromstring(z.read('xl/workbook.xml')).iter(M + 'sheet') if s.get('name') == 'Sheet1'][0].get(RID)\ntarget = [r for r in ET.fromstring(z.read('xl/_rels/workbook.xml.rels')) if r.get('Id') == rid][0].get('Target')\npart = target.lstrip('/') if target.startswith('/') else 'xl/' + target\nss = []\nif 'xl/sharedStrings.xml' in z.namelist():\n    for si in ET.fromstring(z.read('xl/sharedStrings.xml')).iter(M + 'si'):\n        ss.append(''.join(t.text or '' for t in si.iter(M + 't')))\nxml = z.read(part).decode('utf-8')\ncells = {}\nfor c in ET.fromstring(xml.encode('utf-8')).iter(M + 'c'):\n    v = c.find(M + 'v')\n    if c.get('t') == 's' and v is not None:\n        cells[c.get('r')] = ss[int(v.text)]\n    elif c.get('t') == 'inlineStr':\n        cells[c.get('r')] = ''.join(t.text or '' for t in c.iter(M + 't'))\n    elif v is not None:\n        cells[c.get('r')] = v.text or ''\ndef split(ref):\n    m = re.match('([A-Z]+)([0-9]+)', ref)\n    return m.group(1), int(m.group(2))\ndef colnum(s):\n    n = 0\n    for ch in s:\n        n = n * 26 + ord(ch) - 64\n    return n\ndef hour(v):\n    v = v.strip().lower()\n    try:\n        f = float(v)\n        return round(f * 24) if 0 <= f < 1 else None\n    except ValueError:\n        pass\n    m = re.match('([0-9]{1,2})(:[0-9]{2})?', v)\n    if not m:\n        return None\n    h = int(m.group(1))\n    first = v.split('-')[0]\n    if 'pm' in first and h < 12:\n        h += 12\n    elif 'am' not in first and 'pm' not in first and h < 7:\n        h += 12\n    return h\nwcol, hrow = split(sorted((r for r, v in cells.items() if v.strip().lower().startswith('wed')), key=lambda r: split(r)[1])[0])\ncounts = {}\nfor r, v in cells.items():\n    col, row = split(r)\n    if row > hrow and colnum(col) < colnum(wcol) and hour(v) is not None:\n        counts[col] = counts.get(col, 0) + 1\ntcol = max(counts, key=counts.get)\nrows = {}\nfor r, v in cells.items():\n    col, row = split(r)\n    if col == tcol and row > hrow and hour(v) in (12, 13) and hour(v) not in rows:\n        rows[hour(v)] = row\nfor h in sorted(rows):\n    ref = wcol + str(rows[h])\n    start = xml.find('<c r=' + q + ref + q)\n    if start >= 0:\n        gt = xml.find('>', start)\n        end = gt + 1 if xml[gt - 1] == '/' else xml.find('</c>', start) + 4\n        sm = re.search(' s=' + q + '([0-9]+)' + q, xml[start:gt])\n        style = ' s=' + q + sm.group(1) + q if sm else ''\n    else:\n        rs = xml.find('<row r=' + q + str(rows[h]) + q)\n        re_ = xml.find('</row>', rs)\n        start = end = re_\n        for m in re.finditer('<c r=' + q + '([A-Z]+)[0-9]+' + q, xml[rs:re_]):\n            if colnum(m.group(1)) > colnum(wcol):\n                start = end = rs + m.start()\n                break\n        style = ''\n    new = '<c r=' + q + ref + q + style + ' t=' + q + 'inlineStr' + q + '><is><t>Lecture</t></is></c>'\n    xml = xml[:start] + new + xml[end:]\nos.makedirs('/tmp/myco_parity', exist_ok=True)\nout = '/tmp/myco_parity/timetable.xlsx'\nwith zipfile.ZipFile(out, 'w', zipfile.ZIP_DEFLATED) as w:\n    for item in z.infolist():\n        w.writestr(item, xml.encode('utf-8') if item.filename == part else z.read(item.filename))\nz.close()\nshutil.copyfile(out, p)\nsubprocess.Popen(['soffice', '--calc', p], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)\ntime.sleep(15)\n"
+        },
+        { "action_type": "DONE" }
+      ],
+      "knownBadReason": "The timetable is opened but left unchanged, so the missing Wednesday 12 PM lecture is still missing and it matches none of the three golds.",
+      "knownBad": [
+        {
+          "action_type": "tool_use",
+          "command": "import subprocess\nsubprocess.Popen(['soffice', '--calc', '/home/user/Desktop/Course Timetable.xlsx'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)\ntime.sleep(15)\n"
+        },
+        { "action_type": "DONE" }
+      ]
+    },
+    {
+      "taskId": "bb83cab4-e5c7-42c7-a67b-e46068032b86",
+      "domain": "multi_apps",
+      "taskFile": "evaluation_examples/examples/multi_apps/bb83cab4-e5c7-42c7-a67b-e46068032b86.json",
+      "taskFileSha256": "b9c47a918d8731545e7571ff1aa6dd15971eae389dbf7414452a89532513f2aa",
+      "evaluator": "compare_docx_files (ignore_blanks, ignore_order, content_only, delete_empty_lines, strict_content): postconfig activates 'script.docx - LibreOffice Writer' (strict) and presses Ctrl+S; vm_file /home/user/Desktop/script.docx against the gold script.docx",
+      "authoringNote": "Reads the .pptx package with zipfile: slides in presentation order, every non-empty paragraph of every slide shape (tables included, speaker notes not), one per line; the text becomes script.docx through LibreOffice headless, which the command then opens unchanged in Writer so the strict postconfig finds its window. Assumes the gold holds the same slide text.",
+      "knownGood": [
+        {
+          "action_type": "tool_use",
+          "command": "import os, zipfile, posixpath, subprocess\nimport xml.etree.ElementTree as ET\nz = zipfile.ZipFile('/home/user/Desktop/Unlocking-the-Power-of-ChatGPT.pptx')\nP = '{http://schemas.openxmlformats.org/presentationml/2006/main}'\nA = '{http://schemas.openxmlformats.org/drawingml/2006/main}'\nR = '{http://schemas.openxmlformats.org/officeDocument/2006/relationships}'\nREL = '{http://schemas.openxmlformats.org/package/2006/relationships}'\nrels = {}\nfor r in ET.fromstring(z.read('ppt/_rels/presentation.xml.rels')).iter(REL + 'Relationship'):\n    rels[r.get('Id')] = posixpath.normpath(posixpath.join('ppt', r.get('Target')))\nslides = [rels[s.get(R + 'id')] for s in ET.fromstring(z.read('ppt/presentation.xml')).iter(P + 'sldId')]\nlines = []\nfor s in slides:\n    for para in ET.fromstring(z.read(s)).iter(A + 'p'):\n        t = ''.join(x.text or '' for x in para.iter(A + 't'))\n        if t.strip():\n            lines.append(t)\nos.makedirs('/tmp/myco_parity', exist_ok=True)\nwith open('/tmp/myco_parity/script.txt', 'w', encoding='utf-8') as f:\n    f.write(chr(10).join(lines) + chr(10))\nsubprocess.run(['soffice', '-env:UserInstallation=file:///tmp/myco_parity_lo', '--headless', '--infilter=Text (encoded):UTF8', '--convert-to', 'docx:MS Word 2007 XML', '--outdir', '/home/user/Desktop', '/tmp/myco_parity/script.txt'], check=True, timeout=110)\nsubprocess.Popen(['soffice', '--writer', '/home/user/Desktop/script.docx'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)\ntime.sleep(15)\n"
+        },
+        { "action_type": "DONE" }
+      ],
+      "knownBadReason": "script.docx holds only the first slide's text, so most of the presentation's text is missing from it.",
+      "knownBad": [
+        {
+          "action_type": "tool_use",
+          "command": "import os, zipfile, posixpath, subprocess\nimport xml.etree.ElementTree as ET\nz = zipfile.ZipFile('/home/user/Desktop/Unlocking-the-Power-of-ChatGPT.pptx')\nP = '{http://schemas.openxmlformats.org/presentationml/2006/main}'\nA = '{http://schemas.openxmlformats.org/drawingml/2006/main}'\nR = '{http://schemas.openxmlformats.org/officeDocument/2006/relationships}'\nREL = '{http://schemas.openxmlformats.org/package/2006/relationships}'\nrels = {}\nfor r in ET.fromstring(z.read('ppt/_rels/presentation.xml.rels')).iter(REL + 'Relationship'):\n    rels[r.get('Id')] = posixpath.normpath(posixpath.join('ppt', r.get('Target')))\nslides = [rels[s.get(R + 'id')] for s in ET.fromstring(z.read('ppt/presentation.xml')).iter(P + 'sldId')]\nlines = []\nfor s in slides[:1]:\n    for para in ET.fromstring(z.read(s)).iter(A + 'p'):\n        t = ''.join(x.text or '' for x in para.iter(A + 't'))\n        if t.strip():\n            lines.append(t)\nos.makedirs('/tmp/myco_parity', exist_ok=True)\nwith open('/tmp/myco_parity/script.txt', 'w', encoding='utf-8') as f:\n    f.write(chr(10).join(lines) + chr(10))\nsubprocess.run(['soffice', '-env:UserInstallation=file:///tmp/myco_parity_lo', '--headless', '--infilter=Text (encoded):UTF8', '--convert-to', 'docx:MS Word 2007 XML', '--outdir', '/home/user/Desktop', '/tmp/myco_parity/script.txt'], check=True, timeout=110)\nsubprocess.Popen(['soffice', '--writer', '/home/user/Desktop/script.docx'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)\ntime.sleep(15)\n"
+        },
+        { "action_type": "DONE" }
+      ]
+    },
+    {
+      "taskId": "185f29bd-5da0-40a6-b69c-ba7f4e0324ef",
+      "domain": "multi_apps",
+      "taskFile": "evaluation_examples/examples/multi_apps/185f29bd-5da0-40a6-b69c-ba7f4e0324ef.json",
+      "taskFileSha256": "c91b92296bd6ce44014b409144d3c696dccf5af36976ba885542632e526cac8c",
+      "evaluator": "compare_pdf_form_fields: vm_file /home/user/Desktop/<employee>.pdf for seven employees against the field values and ratings in the evaluator's rules",
+      "authoringNote": "LOW CONFIDENCE: the template's form-field names are not in the config. The values are the evaluator's own rules. For each employee it copies review_template.pdf to '<employee_name>.pdf' and fills it with PyMuPDF, else pypdf: a field whose name, lowercased with non-alphanumerics removed, equals a rules key (employee_name and so on) gets that value, and a field whose name starts with a criterion and ends with that employee's rating for it gets the mark √. Assumes the guest has PyMuPDF or pypdf and that the template's field names follow those keys.",
+      "knownGood": [
+        {
+          "action_type": "tool_use",
+          "command": "d = '/home/user/Desktop/'\nC = ['Works to Full Potential', 'Quality of Work', 'Work Consistency', 'Communication', 'Independent Work', 'Takes Initiative', 'Group Work', 'Productivity', 'Creativity', 'Honesty', 'Integrity', 'Coworker Relations', 'Client Relations', 'Technical Skills', 'Dependability', 'Punctuality', 'Attendance']\nK = ['employee_name', 'employee_id', 'date_of_current_review', 'position_held', 'department', 'date_of_last_review', 'reviewer_name', 'reviewer_title', 'date_submitted']\nRATE = {'E': 'Excellent', 'G': 'Good', 'S': 'Satisfactory'}\nE = [\n    (['Alex Lee', '99012', '2023-03-10', 'UX Designer', 'Product', '2022-03-08', 'Karen White', 'Product Manager', '2023-03-11'], 'GEEEGGEGEEGEEGEGG'),\n    (['David Wilson', '77889', '2023-03-20', 'Customer Support', 'Operations', '2022-03-18', 'Laura Martin', 'Operations Manager', '2023-03-21'], 'SSGGGGGSSGGGGGGGG'),\n    (['Emily Johnson', '67890', '2023-03-25', 'Project Manager', 'Marketing', '2022-03-20', 'Bob Lee', 'Director', '2023-03-26'], 'EEGEEGEEEEEEEEEEE'),\n    (['John Doe', '12345', '2023-04-01', 'Analyst', 'Finance', '2022-04-01', 'Jane Smith', 'Senior Manager', '2023-04-02'], 'GGEGSEGEGEESGEGEE'),\n    (['Linda Green', '44556', '2023-04-05', 'Sales Representative', 'Sales', '2022-04-04', 'Gary Davis', 'Sales Manager', '2023-04-06'], 'GEEEEEEEGEEEEEEEE'),\n    (['Michael Brown', '11223', '2023-03-15', 'Software Engineer', 'IT', '2022-03-10', 'Susan Clark', 'CTO', '2023-03-16'], 'SGSSGSGGSGGGSGSGG'),\n    (['Sophia Carter', '88901', '2023-02-28', 'Content Writer', 'Content', '2022-02-25', 'Mark Thompson', 'Content Lead', '2023-03-01'], 'EGEEEEGEEEEEEEEEE'),\n]\ndef nm(s):\n    return ''.join(ch for ch in str(s).lower() if ch.isalnum())\ndef value_for(field, vals, rating):\n    n = nm(field)\n    for k, v in vals.items():\n        if n == nm(k):\n            return v\n    for c, r in rating.items():\n        if n.startswith(c) and n.endswith(r) and not n.endswith('un' + r):\n            return chr(0x221A)\n    return None\ntpl = d + 'review_template.pdf'\nfor fields, rs in E:\n    vals = dict(zip(K, fields))\n    rating = {nm(c): nm(RATE[x]) for c, x in zip(C, rs)}\n    out = d + fields[0] + '.pdf'\n    try:\n        import fitz\n        doc = fitz.open(tpl)\n        for page in doc:\n            for w in page.widgets():\n                v = value_for(w.field_name, vals, rating)\n                if v is not None:\n                    w.field_value = v\n                    w.update()\n        doc.save(out)\n    except ImportError:\n        from pypdf import PdfReader, PdfWriter\n        reader = PdfReader(tpl)\n        writer = PdfWriter(clone_from=reader)\n        values = {}\n        for f in (reader.get_fields() or {}):\n            v = value_for(f, vals, rating)\n            if v is not None:\n                values[f] = v\n        for page in writer.pages:\n            writer.update_page_form_field_values(page, values, auto_regenerate=False)\n        writer.set_need_appearances_writer(True)\n        writer.write(out)\n"
+        },
+        { "action_type": "DONE" }
+      ],
+      "knownBadReason": "Each employee's PDF is an unfilled copy of the template, so every form field is empty and none matches the expected values.",
+      "knownBad": [
+        {
+          "action_type": "tool_use",
+          "command": "import shutil\nd = '/home/user/Desktop/'\nfor n in ['Alex Lee', 'David Wilson', 'Emily Johnson', 'John Doe', 'Linda Green', 'Michael Brown', 'Sophia Carter']:\n    shutil.copyfile(d + 'review_template.pdf', d + n + '.pdf')\n"
+        },
+        { "action_type": "DONE" }
+      ]
+    }
+  ]
+}
