@@ -28,3 +28,5 @@ node_modules/.bin/tsx scripts/r1-offline-ledger.ts ~/MycoRuns/r1-measured-v7-202
 ```
 
 It prints the count per cause and the ledger path. Exit 0 means the ledger was written. Exit 1 means it was written but at least one line is `CLASSIFIER_FAILED` (that pair is ungraded; inspect it). Exit 3 means the root looks live, and nothing was written. To grade while R1 is still running, add `--copy-to <new dir>`: the tool copies RECORD.md and the recorded run directories and writes the ledger in the copy, and the live root is only read.
+
+For runs driven by `scripts/r1-supervise.sh`, per-trial limit reruns are capped at `MYCO_R1_SUPERVISE_MAX_RERUNS` (default 3) counted from `supervise/ledger.tsv`; exceeding the cap stops with exit 7 (`STOPPED_RERUN_CAP`). To resume after `STOPPED_RERUN_CAP` without deleting `supervise/ledger.tsv` entries needed for grading, restart with `--clear-rerun-cap` (which persists a per-pair ledger baseline in `supervise/rerun-cap-baselines.tsv` and grants a fresh `MYCO_R1_SUPERVISE_MAX_RERUNS` budget) or raise `MYCO_R1_SUPERVISE_MAX_RERUNS`.

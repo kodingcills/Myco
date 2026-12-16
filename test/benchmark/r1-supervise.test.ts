@@ -5,7 +5,7 @@
  * driver do), a four-task fake pre-registration, and df, colima and uptime shadowed on PATH. No
  * VM, Docker, model call, VM lock or real driver is touched.
  */
-import { type ChildProcess, spawn } from "node:child_process";
+import { type ChildProcess, spawn, spawnSync } from "node:child_process";
 import {
   chmodSync,
   existsSync,
@@ -19,7 +19,11 @@ import {
 import { tmpdir } from "node:os";
 import { delimiter, join, resolve } from "node:path";
 import { afterAll, afterEach, describe, expect, it, onTestFinished } from "vitest";
-import { classifyTraj, classifyTrial } from "../../scripts/r1-supervise-classify.ts";
+import {
+  classifyRunDir,
+  classifyTraj,
+  classifyTrial,
+} from "../../scripts/r1-supervise-classify.ts";
 
 const ROOT = resolve(import.meta.dirname, "../..");
 const SUPERVISE = join(ROOT, "scripts/r1-supervise.sh");
@@ -51,7 +55,7 @@ const RATE_429_STDERR = "API Error (429 rate_limit_error) - Retrying in 1 second
  * the claim line, as a real trial does. The stub writes its pid to $STUB_DIR/wpid.
  */
 const STUB_WATCHDOG = `#!/bin/bash
-task=$5 arm=$6 prefix=$7 root=$8
+myco=$2 task=$5 arm=$6 prefix=$7 root=$8
 run=$prefix-$task
 log=$root/drive-logs/$run.watchdog.log
 [ -e "$log" ] && exit 3
@@ -62,6 +66,14 @@ echo "$run $arm $(date +%s)" >> "$STUB_DIR/calls"
 take() { [ -f "$STUB_DIR/$1" ] && { rm "$STUB_DIR/$1"; return 0; }; return 1; }
 refuse() { echo "REFUSED: $1" >> "$log"; echo "x WATCHDOG END driver_exit=$2 reason=DRIVER_EXIT elapsed=0s" >> "$log"; exit "$2"; }
 take refuse10-once && refuse VM_LOCKED 10
+if [ -n "\${MYCO_VM_LOCK_PATH:-}" ] && [ -e "$MYCO_VM_LOCK_PATH" ] && ! python3 -I "$STUB_DIR/check-lock.py" "$MYCO_VM_LOCK_PATH"; then
+  refuse VM_LOCKED 10
+fi
+if [ -f "$STUB_DIR/fake-driver" ]; then
+  bash "$myco/scripts/r1-evidence-drive.sh" "$@" &
+  sleep 0.2
+  exit 0
+fi
 [ -f "$STUB_DIR/refuse2-always" ] && refuse RUNNER_IMAGE_REQUIRED 2
 take disk3-once && refuse DISK_FLOOR 3
 [ -f "$STUB_DIR/disk3-always" ] && refuse DISK_FLOOR 3
@@ -72,7 +84,12 @@ mkdir -p "$rd"
 : > "$rd/claude.stderr"
 printf '%s\\n' '${CLEAN_EPISODE.trim()}' > "$rd/episode.jsonl"
 if take limit-once; then printf '%s' '${LIMIT_STDERR}' > "$rd/claude.stderr"; fi
+if take limit-epoch-once; then printf 'Claude AI usage limit reached|%s\\n' "$(( $(date +%s) - 25 ))" > "$rd/claude.stderr"; fi
+if take auth-once; then printf 'Please run /login\\n' > "$rd/claude.stderr"; fi
+if take billing-once; then printf 'Credit balance is too low\\n' > "$rd/claude.stderr"; fi
+if take stderr-dir-once; then rm -f "$rd/claude.stderr"; mkdir -p "$rd/claude.stderr"; fi
 if take turnerr-once || [ -f "$STUB_DIR/turnerr-always" ]; then printf '%s' '${TURN_ERROR_EPISODE}' > "$rd/episode.jsonl"; fi
+if take turnerr-only-once; then printf '{"event": "turn-end", "isError": true, "numTurns": 1, "subtype": "error", "turn": 1}\\n' > "$rd/episode.jsonl"; fi
 if take rate429-once; then printf '%s' '${RATE_429_STDERR}' > "$rd/claude.stderr"; fi
 td=$root/$run/pyautogui/screenshot/claude-code/libreoffice_calc/$task
 mkdir -p "$td"
@@ -80,6 +97,9 @@ tool='{"step_num": 1, "action": {"action_type": "tool_use", "name": "computer"},
 done_step() { printf '{"step_num": 2, "action": {"action_type": "%s", "raw_response": "%s"}, "response": "%s", "reward": 0, "done": true}' "$1" "$2" "$2"; }
 if take cleanlimit-epoch-once; then
   msg="Claude AI usage limit reached|$(( $(date +%s) + 3600 ))"
+  printf '{"step_num": 1, "action": {"action_type": "DONE", "raw_response": "%s"}, "response": "%s", "reward": 0, "done": true}\\n' "$msg" "$msg" > "$td/traj.jsonl"
+elif take cleanlimit-short-epoch-once; then
+  msg="Claude AI usage limit reached|$(( $(date +%s) - 25 ))"
   printf '{"step_num": 1, "action": {"action_type": "DONE", "raw_response": "%s"}, "response": "%s", "reward": 0, "done": true}\\n' "$msg" "$msg" > "$td/traj.jsonl"
 elif take cleanlimit-once; then
   printf '%s\\n%s\\n' "$tool" "$(done_step DONE 'Claude AI usage limit reached')" > "$td/traj.jsonl"
@@ -192,6 +212,20 @@ function setup() {
   exe(join(bin, "df"), FAKE_DF);
   exe(join(bin, "colima"), FAKE_COLIMA);
   exe(join(bin, "uptime"), FAKE_UPTIME);
+  writeFileSync(
+    join(stub, "check-lock.py"),
+    [
+      "import fcntl, os, sys",
+      "fd = os.open(sys.argv[1], os.O_RDONLY)",
+      "try:",
+      "    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)",
+      "except BlockingIOError:",
+      "    sys.exit(1)",
+      "finally:",
+      "    os.close(fd)",
+      "",
+    ].join("\n"),
+  );
   const prereg = join(dir, "prereg.json");
   writeFileSync(
     prereg,
@@ -213,11 +247,17 @@ function setup() {
 
 type Env = ReturnType<typeof setup>;
 
-function start(e: Env, extra: Record<string, string | undefined> = {}, tasks = e.tasks) {
+function start(
+  e: Env,
+  extra: Record<string, string | undefined> = {},
+  tasks = e.tasks,
+  flags: string[] = [],
+) {
   const env: Record<string, string> = {};
   const all: Record<string, string | undefined> = {
     PATH: `${e.bin}${delimiter}${process.env.PATH ?? "/usr/bin:/bin"}`,
     STUB_DIR: e.stub,
+    MYCO_VM_LOCK_PATH: join(e.stub, "vm.lock"),
     MYCO_R1_RUNNER_IMAGE: `127.0.0.1:5000/myco-r1-runner@sha256:${"a".repeat(64)}`,
     MYCO_R1_CLAUDE_CONFIG_DIR: e.config,
     MYCO_R1_SUPERVISE_POLL_S: "1",
@@ -230,7 +270,17 @@ function start(e: Env, extra: Record<string, string | undefined> = {}, tasks = e
   for (const [k, v] of Object.entries(all)) if (v !== undefined) env[k] = v;
   const child = spawn(
     "bash",
-    [SUPERVISE, e.myco, e.prereg, tasks, "img@sha256:abc", e.results, "mr1t", "/opt/gate {taskId}"],
+    [
+      SUPERVISE,
+      ...flags,
+      e.myco,
+      e.prereg,
+      tasks,
+      "img@sha256:abc",
+      e.results,
+      "mr1t",
+      "/opt/gate {taskId}",
+    ],
     { env, stdio: ["ignore", "ignore", "pipe"], detached: true },
   );
   children.push(child);
@@ -331,6 +381,34 @@ describe("r1-supervise-classify.ts (the repo's own vocabulary, src/pilot/claude-
     expect(classifyTrial("Credit balance is too low\n", CLEAN_EPISODE)).toBe("BILLING");
     expect(classifyTrial("", CLEAN_EPISODE)).toBe("CLEAN");
     expect(classifyTrial("", '{"code": "TASK_TIME_UP", "event": "harness-fault"}\n')).toBe("CLEAN");
+  });
+  it("reads a turn-end isError record without a CLAUDE_TURN_ERROR follow-up as POSSIBLE_USAGE_LIMIT (N6)", () => {
+    expect(
+      classifyTrial(
+        "",
+        '{"event": "turn-end", "isError": true, "numTurns": 1, "subtype": "error", "turn": 1}\n',
+      ),
+    ).toBe("POSSIBLE_USAGE_LIMIT");
+  });
+});
+
+describe("r1-supervise-classify.ts classifyRunDir (R8, R11)", () => {
+  it("ranks POSSIBLE_USAGE_LIMIT above missing traj.jsonl (R8) and fails closed without claude-code/ (R11)", () => {
+    const base = mkdtempSync(join(tmpdir(), "myco-classify-dir-"));
+    dirs.push(base);
+    const noRoute = join(base, "no-route");
+    mkdirSync(noRoute);
+    expect(classifyRunDir(noRoute)).toBe("UNREADABLE");
+
+    const faultNoTraj = join(base, "fault-no-traj");
+    const route = join(faultNoTraj, "claude-code", "r1");
+    mkdirSync(route, { recursive: true });
+    writeFileSync(join(route, "claude.stderr"), "");
+    writeFileSync(
+      join(route, "episode.jsonl"),
+      '{"event": "turn-end", "isError": true, "numTurns": 1, "subtype": "error", "turn": 1}\n',
+    );
+    expect(classifyRunDir(faultNoTraj)).toBe("POSSIBLE_USAGE_LIMIT");
   });
 });
 
@@ -736,6 +814,256 @@ describe("r1-supervise.sh", () => {
       writeFileSync(dup, "t0\nt1\nt2\nt3\nt3\n");
       expect(await start(e, {}, dup).exited).toBe(2);
       expect(calls(e)).toEqual([]);
+    },
+  );
+
+  it(
+    "refuses a takeover when RECORD.md holds a suffixed run id whose lower ids lack a watchdog log (N1)",
+    SLOW,
+    async () => {
+      const e = setup();
+      writeFileSync(
+        join(e.results, "RECORD.md"),
+        "- run mr1tb-r1-t0, task t0, arm gate-before-done: launch exit 0\n",
+      );
+      expect(await start(e).exited).toBe(2);
+      expect(calls(e)).toEqual([]);
+
+      const logsDir = join(e.results, "drive-logs");
+      mkdirSync(logsDir, { recursive: true });
+      writeFileSync(
+        join(logsDir, "mr1tb-t0.watchdog.log"),
+        "x WATCHDOG END driver_exit=10 reason=DRIVER_EXIT elapsed=0s\n",
+      );
+      writeFileSync(
+        join(e.results, "RECORD.md"),
+        "- run mr1tb-r2-t0, task t0, arm gate-before-done: launch exit 0\n",
+      );
+      expect(await start(e).exited).toBe(2);
+      expect(calls(e)).toEqual([]);
+
+      // When every lower id has a watchdog log, takeover succeeds without duplicating (t0, gate-before-done).
+      writeFileSync(
+        join(logsDir, "mr1tb-r1-t0.watchdog.log"),
+        "x WATCHDOG END driver_exit=10 reason=DRIVER_EXIT elapsed=0s\n",
+      );
+      mkdirSync(join(e.results, "mr1tb-r2-t0/claude-code/mr1tb-r2-t0"), { recursive: true });
+      writeFileSync(join(e.results, "mr1tb-r2-t0/claude-code/mr1tb-r2-t0/claude.stderr"), "");
+      writeFileSync(
+        join(e.results, "mr1tb-r2-t0/claude-code/mr1tb-r2-t0/episode.jsonl"),
+        CLEAN_EPISODE,
+      );
+      mkdirSync(
+        join(e.results, "mr1tb-r2-t0/pyautogui/screenshot/claude-code/libreoffice_calc/t0"),
+        { recursive: true },
+      );
+      writeFileSync(
+        join(
+          e.results,
+          "mr1tb-r2-t0/pyautogui/screenshot/claude-code/libreoffice_calc/t0/traj.jsonl",
+        ),
+        `${JSON.stringify({ step_num: 1, action: { action_type: "DONE" }, response: "Done.\nDONE", reward: 0, done: true })}\n`,
+      );
+      expect(await start(e).exited).toBe(0);
+      expect(recordedPairs(e).sort()).toEqual(ALL_PAIRS);
+    },
+  );
+
+  it(
+    "stops again on restart if CLASSIFIER_FAILED persists, and avoids rerunning a valid trial once fixed (N2, N5, N6)",
+    SLOW,
+    async () => {
+      const e = setup();
+      touch(e, "stderr-dir-once");
+      expect(await start(e).exited).toBe(8);
+      expect(calls(e)).toEqual(["mr1ta-t0 no-gate"]);
+      expect(progressLine(e)).toMatch(
+        /state=STOPPED_CLASSIFIER_FAILED done 0\/12 .*CLASSIFIER_FAILED=1/,
+      );
+
+      // Restarting while the classifier failure persists must still stop (exit 8), not launch -r1-.
+      expect(await start(e).exited).toBe(8);
+      expect(calls(e)).toEqual(["mr1ta-t0 no-gate"]);
+
+      // Fixing the unreadable claude.stderr lets restart reclassify mr1ta-t0 as RECORDED without rerunning it.
+      const stderrPath = join(e.results, "mr1ta-t0/claude-code/mr1ta-t0/claude.stderr");
+      rmSync(stderrPath, { recursive: true, force: true });
+      writeFileSync(stderrPath, "");
+      expect(await start(e).exited).toBe(0);
+      expect(calls(e).length).toBe(12);
+      expect(records(e).length).toBe(12);
+      expect(recordedPairs(e).sort()).toEqual(ALL_PAIRS);
+      const ledgerLines = lines(join(e.results, "supervise/ledger.tsv")).filter((l) =>
+        l.startsWith("mr1ta-t0\t"),
+      );
+      expect(ledgerLines).toHaveLength(1);
+      expect(ledgerLines[0]).toMatch(/^mr1ta-t0\tRECORDED\tt0\tno-gate\t/);
+    },
+  );
+
+  it(
+    "clears STOPPED_RERUN_CAP via --clear-rerun-cap without dropping ledger history (N3)",
+    SLOW,
+    async () => {
+      const help = spawnSync("bash", [SUPERVISE, "--help"], { encoding: "utf8" });
+      expect(help.status).toBe(2);
+      expect(help.stderr).toMatch(/--clear-rerun-cap/);
+
+      const e = setup();
+      touch(e, "turnerr-always");
+      expect(await start(e, { MYCO_R1_SUPERVISE_MAX_RERUNS: "2" }).exited).toBe(7);
+      expect(calls(e)).toEqual(["mr1ta-t0 no-gate", "mr1ta-r1-t0 no-gate", "mr1ta-r2-t0 no-gate"]);
+      expect(await start(e, { MYCO_R1_SUPERVISE_MAX_RERUNS: "2" }).exited).toBe(7);
+      expect(calls(e).length).toBe(3);
+
+      rmSync(join(e.stub, "turnerr-always"));
+      // After clearing the cap, one more limit failure (turnerr-once) uses the fresh rerun budget
+      // (rerun 1/2) and reruns as -r4-, rather than tripping the old cap immediately.
+      touch(e, "turnerr-once");
+      expect(
+        await start(e, { MYCO_R1_SUPERVISE_MAX_RERUNS: "2" }, e.tasks, ["--clear-rerun-cap"])
+          .exited,
+      ).toBe(0);
+      expect(calls(e).slice(3, 5)).toEqual(["mr1ta-r3-t0 no-gate", "mr1ta-r4-t0 no-gate"]);
+      expect(calls(e).length).toBe(16);
+      expect(recordedPairs(e).sort()).toEqual(ALL_PAIRS);
+      const ledger = read(join(e.results, "supervise/ledger.tsv"));
+      expect(ledger).toMatch(/^mr1ta-t0\tPOSSIBLE_USAGE_LIMIT\t/m);
+      expect(ledger).toMatch(/^mr1ta-r1-t0\tPOSSIBLE_USAGE_LIMIT\t/m);
+      expect(ledger).toMatch(/^mr1ta-r2-t0\tPOSSIBLE_USAGE_LIMIT\t/m);
+      expect(ledger).toMatch(/^mr1ta-r3-t0\tPOSSIBLE_USAGE_LIMIT\t/m);
+      expect(ledger).toMatch(/^mr1ta-r4-t0\tRECORDED\t/m);
+    },
+  );
+
+  it(
+    "does not count AUTH, BILLING or OUTPUT_EXISTS as done in progress.txt (N5)",
+    SLOW,
+    async () => {
+      const eAuth = setup();
+      touch(eAuth, "auth-once");
+      expect(await start(eAuth).exited).toBe(8);
+      expect(progressLine(eAuth)).toMatch(/state=STOPPED_AUTH done 0\/12 .*AUTH=1/);
+
+      const eBilling = setup();
+      touch(eBilling, "billing-once");
+      expect(await start(eBilling).exited).toBe(8);
+      expect(progressLine(eBilling)).toMatch(/state=STOPPED_BILLING done 0\/12 .*BILLING=1/);
+
+      const eExists = setup();
+      touch(eExists, "exists3-once");
+      expect(await start(eExists).exited).toBe(4);
+      expect(progressLine(eExists)).toMatch(
+        /state=STOPPED_OUTPUT_EXISTS done 0\/12 .*OUTPUT_EXISTS=1/,
+      );
+    },
+  );
+
+  it("uses the reset epoch from stderr and traj.jsonl for the pause sleep (N6)", SLOW, async () => {
+    for (const control of ["limit-epoch-once", "cleanlimit-short-epoch-once"]) {
+      const e = setup();
+      touch(e, control);
+      expect(await start(e, { MYCO_R1_SUPERVISE_LIMIT_SLEEP_S: "1" }).exited).toBe(0);
+      expect(supLog(e)).toMatch(/USAGE_LIMIT_PAUSE mr1ta-t0: USAGE_LIMIT; sleeping [4-6]s/);
+      const t = callTimes(e);
+      expect((t[1] ?? 0) - (t[0] ?? 0)).toBeGreaterThanOrEqual(4);
+    }
+  });
+
+  it(
+    "treats turn-end isError without CLAUDE_TURN_ERROR as POSSIBLE_USAGE_LIMIT and reruns (N6)",
+    SLOW,
+    async () => {
+      const e = setup();
+      touch(e, "turnerr-only-once");
+      expect(await start(e).exited).toBe(0);
+      expect(calls(e).slice(0, 2)).toEqual(["mr1ta-t0 no-gate", "mr1ta-r1-t0 no-gate"]);
+      expect(read(join(e.results, "supervise/ledger.tsv"))).toMatch(
+        /^mr1ta-t0\tPOSSIBLE_USAGE_LIMIT\t/m,
+      );
+      expect(recordedPairs(e).sort()).toEqual(ALL_PAIRS);
+    },
+  );
+
+  it(
+    "waits instead of relaunching as LOST_NO_END when r1-evidence-drive.sh outlives its watchdog (N4/R13)",
+    SLOW,
+    async () => {
+      const e = setup();
+      const fakeDriver = join(e.myco, "scripts/r1-evidence-drive.sh");
+      writeFileSync(
+        fakeDriver,
+        `#!/bin/bash
+task=$5 arm=$6 prefix=$7 root=$8
+run=$prefix-$task
+echo $$ > "$STUB_DIR/dpid"
+sleep 3
+rd=$root/$run/claude-code/$run
+mkdir -p "$rd"
+: > "$rd/claude.stderr"
+printf '%s\\n' '${CLEAN_EPISODE.trim()}' > "$rd/episode.jsonl"
+td=$root/$run/pyautogui/screenshot/claude-code/libreoffice_calc/$task
+mkdir -p "$td"
+printf '%s\\n' '{"step_num": 1, "action": {"action_type": "DONE"}, "response": "Done.\\nDONE", "reward": 0, "done": true}' > "$td/traj.jsonl"
+echo "- run $run, task $task, arm $arm: launch exit 0" >> "$root/RECORD.md"
+`,
+      );
+      chmodSync(fakeDriver, 0o755);
+      touch(e, "fake-driver");
+
+      const first = start(e);
+      await until(() => existsSync(join(e.stub, "dpid")));
+      first.child.kill("SIGKILL");
+      await first.exited;
+      rmSync(join(e.stub, "fake-driver"));
+
+      // Watchdog exited with no END line, while fake r1-evidence-drive.sh is still running:
+      // restart must wait for it and classify mr1ta-t0 as RECORDED, never relaunching as LOST_NO_END.
+      expect(await start(e).exited).toBe(0);
+      expect(supLog(e)).not.toMatch(/LOST_NO_END/);
+      expect(calls(e).length).toBe(12);
+      expect(recordedPairs(e).sort()).toEqual(ALL_PAIRS);
+    },
+  );
+
+  it(
+    "waits while the VM lock is held without minting new run ids or watchdog logs (N7)",
+    SLOW,
+    async () => {
+      const e = setup();
+      const lockFile = join(e.stub, "vm.lock");
+      const holderScript = join(e.stub, "hold-lock.py");
+      writeFileSync(
+        holderScript,
+        [
+          "import fcntl, os, sys, time",
+          "fd = os.open(sys.argv[1], os.O_CREAT | os.O_RDWR, 0o600)",
+          "fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)",
+          "open(sys.argv[2], 'w').write('locked')",
+          "time.sleep(2.5)",
+          "os.close(fd)",
+          "",
+        ].join("\n"),
+      );
+      const lockedFlag = join(e.stub, "locked.flag");
+      const holder = spawn("python3", ["-I", holderScript, lockFile, lockedFlag], {
+        stdio: "ignore",
+        detached: true,
+      });
+      if (holder.pid !== undefined) groups.add(holder.pid);
+      await until(() => existsSync(lockedFlag));
+
+      const s = start(e, { MYCO_R1_SUPERVISE_LOCK_RETRY_S: "1" });
+      await new Promise((r) => setTimeout(r, 1500));
+      expect(calls(e)).toEqual([]);
+      expect(readdirSync(join(e.results, "drive-logs"))).toEqual([]);
+      expect(read(join(e.results, "supervise/ledger.tsv"))).toBe("");
+
+      expect(await s.exited).toBe(0);
+      expect(calls(e)[0]).toBe("mr1ta-t0 no-gate");
+      expect(calls(e).length).toBe(12);
+      expect(readdirSync(join(e.results, "drive-logs")).length).toBe(12);
+      expect(recordedPairs(e).sort()).toEqual(ALL_PAIRS);
     },
   );
 });
