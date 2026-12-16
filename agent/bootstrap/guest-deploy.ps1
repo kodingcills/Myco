@@ -17,10 +17,12 @@ if ($Stage -eq 'prepare-agent') {
     # runs the copied code and owns the port; a stale agent left holding it
     # would answer the run's ping with its own manifest hash. Then remove the
     # old package, so no file the run's agent tree lacks survives the copy. Only
-    # python.exe processes started with `-m myco_agent` are stopped. The token
-    # file is left as it is.
+    # python.exe processes started with `-m myco_agent` are stopped, each argument
+    # bare (LibreOffice's stub) or quoted (the python-core child it starts, #1392).
+    # The match is C1_AGENT_COMMAND_LINE_MATCH in src/baseline/c1-guest.ts, the
+    # same text (\x22 is a double quote). The token file is left as it is.
     $running = @(Get-CimInstance Win32_Process -Filter "Name = 'python.exe'" |
-        Where-Object { $_.CommandLine -match '-m\s+myco_agent(\s|$)' })
+        Where-Object { $_.CommandLine -match '\s(\x22-m\x22|-m)\s+(\x22myco_agent\x22|myco_agent)(\s|$)' })
     foreach ($p in $running) {
         Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue
         Wait-Process -Id $p.ProcessId -Timeout 10 -ErrorAction SilentlyContinue
