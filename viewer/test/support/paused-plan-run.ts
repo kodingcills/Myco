@@ -6,7 +6,7 @@
  */
 import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { isAbsolute, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Worker } from "node:worker_threads";
 
@@ -47,7 +47,7 @@ export function runPlace() {
 
 export interface RunOptions {
   readonly place: ReturnType<typeof runPlace>;
-  /** The agent script under examples/planner (default `agent.json`). */
+  /** The agent script under examples/planner, or an absolute path (default `agent.json`). */
   readonly agent?: string;
   readonly runId?: string;
   /** The events file's name in the place's output folder. */
@@ -58,6 +58,12 @@ export function startPausedRun(options: RunOptions): PausedRun {
   const { place } = options;
   const events = join(place.out, options.eventsName);
   const trace = join(place.out, `${options.eventsName}.trace.json`);
+  const agentScript =
+    options.agent === undefined
+      ? join(EXAMPLES, "agent.json")
+      : isAbsolute(options.agent)
+        ? options.agent
+        : join(EXAMPLES, options.agent);
   const argv = [
     "run",
     "--plan",
@@ -67,7 +73,7 @@ export function startPausedRun(options: RunOptions): PausedRun {
     "--run",
     options.runId ?? "example",
     "--agent",
-    `scripted:${join(EXAMPLES, options.agent ?? "agent.json")}`,
+    `scripted:${agentScript}`,
     "--approve-all",
     "--trace",
     trace,

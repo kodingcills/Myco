@@ -1,4 +1,5 @@
 import { readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { PLAN_RUN_EXIT } from "../../src/planner/cli.ts";
@@ -36,6 +37,10 @@ const plan = (() => {
   return read.plan;
 })();
 const ORDER = ["milk", "bread", "eggs"];
+/** Existing scripted agent for another plan (no `milk` entry), so the real runner throws on `milk`. */
+const THROWING_AGENT = fileURLToPath(
+  new URL("../../test/planner/fixtures/plan-run/agent-right.json", import.meta.url),
+);
 
 function render(live: FollowState, canFollow = true): string {
   return renderToStaticMarkup(
@@ -324,6 +329,23 @@ describe("#1311 B paths: interrupted, stopped or vanished, never faked", () => {
     expect(statuses(render(state)).bread).toBe("Running");
   });
 
+  it("a half-written first line with no whole lines before it is held back, not refused", () => {
+    const firstHalf = lines[0]!.slice(0, 20);
+    const partial = follow({ kind: "read", text: firstHalf });
+    expect(partial.source).toBe("following");
+    const partialHtml = render(partial);
+    expect(runLine(partialHtml).role).toBe("status");
+    expect(runLine(partialHtml).text).toContain("No event was written yet");
+    expectNoStatus(partialHtml);
+    const next = advance(partial, sofar(2), 2000, plan);
+    expect(next.source).toBe("following");
+    expect(statuses(render(next))).toEqual({
+      milk: "Pending",
+      bread: "Pending",
+      eggs: "Pending",
+    });
+  });
+
   it("an empty file waits for its first event and shows no status", () => {
     const html = render(follow({ kind: "read", text: "" }));
     expect(statuses(html)).toEqual({ milk: undefined, bread: undefined, eggs: undefined });
@@ -435,10 +457,15 @@ describe("#1311 B mutants: nothing is shown as verified unless an event says so"
   });
 
   it("an unknown kind or field is refused", () => {
-    for (const bad of [edit(lines[3]!, { kind: "step-guessed" }), edit(lines[3]!, { extra: 1 })])
-      expect(
-        runLine(render(follow({ kind: "read", text: text([...lines.slice(0, 3), bad]) }))).role,
-      ).toBe("alert");
+    for (const [bad, problem] of [
+      [edit(lines[3]!, { kind: "step-guessed" }), "has an unknown kind"],
+      [edit(lines[3]!, { extra: 1 }), "has unknown field(s): extra"],
+    ] as const) {
+      const html = render(follow({ kind: "read", text: text([...lines.slice(0, 3), bad]) }));
+      expect(runLine(html)).toMatchObject({ source: "refused", role: "alert" });
+      expect(runLine(html).text).toContain(problem);
+      expectNoStatus(html);
+    }
   });
 
   it("a run-ended that claims ALL_VERIFIED with a step never verified is refused", () => {
@@ -477,10 +504,52 @@ describe("#1311 B guards: each rule alone refuses the file, and no step shows a 
       "schema must be myco.planner.run-events/1",
     ));
 
+  it("a second run-started", () =>
+    refusedWith([lines[0]!, edit(lines[0]!, { seq: 1 })], "starts the run a second time"));
+
+  it("a second plan-approved", () =>
+    refusedWith(
+      [lines[0]!, lines[1]!, edit(lines[1]!, { seq: 2 })],
+      "approves the plan a second time",
+    ));
+
   it("a plan-approved that lists a step twice", () =>
     refusedWith(
       [lines[0]!, edit(lines[1]!, { steps: ["milk", "milk", "bread"] })],
       "does not match this plan",
+    ));
+
+  it("a plan-approved that omits a step of the plan", () =>
+    refusedWith(
+      [lines[0]!, edit(lines[1]!, { steps: ["milk", "bread"] })],
+      "does not match this plan",
+    ));
+
+  it("a plan-approved that names a step the plan does not have", () =>
+    refusedWith(
+      [lines[0]!, edit(lines[1]!, { steps: ["milk", "bread", "zzz"] })],
+      "does not match this plan",
+    ));
+
+  it("a step started before plan-approved", () =>
+    refusedWith(
+      [lines[0]!, edit(lines[2]!, { seq: 1 })],
+      "starts a step before the plan was approved",
+    ));
+
+  it("a step started while another step is undecided", () =>
+    refusedWith(
+      [...lines.slice(0, 5), edit(lines[6]!, { seq: 5, round: 3 })],
+      "starts a step while step bread is undecided",
+    ));
+
+  it("a step-started with the wrong round number", () =>
+    refusedWith([lines[0]!, lines[1]!, edit(lines[2]!, { round: 2 })], "Event 3.round must be 1"));
+
+  it("a step-started naming a step the plan does not have", () =>
+    refusedWith(
+      [lines[0]!, lines[1]!, edit(lines[2]!, { stepId: "zzz" })],
+      "names a step the plan does not have",
     ));
 
   it("a step started before its dependencies were verified", () =>
@@ -493,6 +562,42 @@ describe("#1311 B guards: each rule alone refuses the file, and no step shows a 
     refusedWith(
       [lines[0]!, lines[1]!, edit(lines[3]!, { seq: 2 })],
       "decides a step that was not started in that round",
+    ));
+
+  it("a step-decided with an unknown verdict", () =>
+    refusedWith(
+      [
+        ...lines.slice(0, 3),
+        edit(lines[3]!, { verdict: "guessed", accepted: false, unlocked: false }),
+      ],
+      "Event 4.verdict must be one of verified, refuted, uncertain",
+    ));
+
+  it("a step-decided whose accepted is not boolean", () =>
+    refusedWith(
+      [
+        ...lines.slice(0, 3),
+        edit(lines[3]!, { verdict: "refuted", accepted: "no", unlocked: false }),
+      ],
+      "Event 4.accepted must be true or false",
+    ));
+
+  it("a verified, not-accepted step-decided cannot unlock", () =>
+    refusedWith(
+      [
+        ...lines.slice(0, 3),
+        edit(lines[3]!, { verdict: "verified", accepted: false, unlocked: true }),
+      ],
+      "unlocked must be true exactly when the verdict is verified and accepted",
+    ));
+
+  it("a verified, accepted step-decided must unlock", () =>
+    refusedWith(
+      [
+        ...lines.slice(0, 3),
+        edit(lines[3]!, { verdict: "verified", accepted: true, unlocked: false }),
+      ],
+      "unlocked must be true exactly when the verdict is verified and accepted",
     ));
 
   it("a step started twice", () =>
@@ -595,6 +700,19 @@ describe("#1311 B guards: each rule alone refuses the file, and no step shows a 
     refusedWith([...head, end], "says STEP_REFUTED at step milk, but the rounds stopped at eggs");
   });
 
+  it("STEP_UNCERTAIN with no step that stopped the run", () => {
+    const head = lines.slice(0, 6);
+    const end = ended(head, {
+      exit: { code: 2, name: "STEP_UNCERTAIN" },
+      outcome: { kind: "STEP_UNCERTAIN", stepId: "bread" },
+      verified: ["milk", "bread"],
+    });
+    refusedWith(
+      [...head, end],
+      "says STEP_UNCERTAIN at step bread, but the rounds stopped at no step",
+    );
+  });
+
   it("the viewer's exit table is myco plan run's own", () => {
     expect(PLAN_RUN_EXITS).toEqual(PLAN_RUN_EXIT);
   });
@@ -648,6 +766,77 @@ describe("#1311 B: one poll's read of the picked file", () => {
     expect(statuses(html)).toEqual({ milk: "Refuted", bread: "Not reached", eggs: "Not reached" });
     expect(runLine(html).text).toBe("Run example ended: exit 1 STEP_REFUTED at step milk.");
   });
+
+  it("an ended run with a step still in flight (AGENT_FAILED, exit 8, and HARNESS_HALT, exit 11) shows Last seen running, never Running", () => {
+    const agentFailed = [
+      '{"seq":0,"runId":"example","kind":"run-started","schema":"myco.planner.run-events/1","source":"x","approval":"x"}',
+      '{"seq":1,"runId":"example","kind":"plan-approved","steps":["milk","bread","eggs"]}',
+      '{"seq":2,"runId":"example","kind":"step-started","round":1,"stepId":"milk"}',
+      '{"seq":3,"runId":"example","kind":"run-ended","exit":{"code":8,"name":"AGENT_FAILED"},"outcome":{"kind":"AGENT_FAILED","stepId":"milk"},"refusal":null,"verified":[]}',
+    ];
+    const agentState = follow({ kind: "read", text: text(agentFailed) });
+    expect(agentState.source).toBe("ended");
+    const agentHtml = render(agentState);
+    expect(runLine(agentHtml)).toEqual({
+      source: "ended",
+      role: "status",
+      text: "Run example ended: exit 8 AGENT_FAILED at step milk.",
+    });
+    expect(statuses(agentHtml)).toEqual({
+      milk: "Last seen running",
+      bread: "Not reached",
+      eggs: "Not reached",
+    });
+    expect(agentHtml).not.toContain('data-plan-live-status="Running"');
+
+    const harnessHalt = [
+      ...agentFailed.slice(0, 3),
+      '{"seq":3,"runId":"example","kind":"run-ended","exit":{"code":11,"name":"HARNESS_HALT"},"outcome":null,"refusal":{"stage":"harness","code":"host-landing-io","stepId":"milk","detail":"the harness under the agent failed (see the code); not an agent outcome (CLAUDE.md section 6)"},"verified":[]}',
+    ];
+    const haltState = follow({ kind: "read", text: text(harnessHalt) });
+    expect(haltState.source).toBe("ended");
+    const haltHtml = render(haltState);
+    expect(runLine(haltHtml)).toEqual({
+      source: "ended",
+      role: "status",
+      text: "Run example ended: exit 11 HARNESS_HALT.",
+    });
+    expect(statuses(haltHtml)).toEqual({
+      milk: "Last seen running",
+      bread: "Not reached",
+      eggs: "Not reached",
+    });
+    expect(haltHtml).not.toContain('data-plan-live-status="Running"');
+  });
+
+  it("a real run whose scripted agent throws (AGENT_FAILED, exit 8) writes a step in flight and ends showing Last seen running, never Running", async () => {
+    const { moments, code, state } = await followRun({
+      place: place(),
+      eventsName: "agent-throws.jsonl",
+      agent: THROWING_AGENT,
+    });
+    expect(code).toBe(8);
+    expect(moments.map((m) => m.at)).toEqual(["agent:milk", "end"]);
+    expect(statuses(moments[0]!.html)).toEqual({
+      milk: "Running",
+      bread: "Pending",
+      eggs: "Pending",
+    });
+    const end = moments.at(-1)!;
+    expect(state.source).toBe("ended");
+    expect(state.text.trimEnd().split("\n")).toHaveLength(4);
+    expect(runLine(end.html)).toEqual({
+      source: "ended",
+      role: "status",
+      text: "Run example ended: exit 8 AGENT_FAILED at step milk.",
+    });
+    expect(statuses(end.html)).toEqual({
+      milk: "Last seen running",
+      bread: "Not reached",
+      eggs: "Not reached",
+    });
+    expect(end.html).not.toContain('data-plan-live-status="Running"');
+  }, 60_000);
 });
 
 describe("#1311 B: the follow control", () => {
