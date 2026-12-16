@@ -54,7 +54,10 @@ const CUSTOM_XML_PROPS_TYPE =
   "application/vnd.openxmlformats-officedocument.customXmlProperties+xml";
 // The customXml directory has exactly two spellings, each exact-case: `customXml/` (Office,
 // LibreOffice) and `customXML/` (Google Docs `.docx` export, 9 of the 14 real docx seeds).
-// Any other casing is refused (OOXML_PART_UNEXPECTED / OOXML_REL_TARGET).
+// Any other casing is refused (OOXML_PART_UNEXPECTED / OOXML_REL_TARGET). Both spellings cannot
+// share a package when file names collide (OOXML_DUPLICATE_ENTRY), or if an Override or
+// relationship crosses spellings inconsistently, while distinct valid families can coexist when
+// each has its own valid targets and Overrides.
 const CUSTOM_XML_ITEM_RE = /^(?:customXml|customXML)\/item[1-9][0-9]*\.xml$/;
 const CUSTOM_XML_PROPS_RE = /^(?:customXml|customXML)\/itemProps[1-9][0-9]*\.xml$/;
 const CUSTOM_XML_RELS_RE = /^(?:customXml|customXML)\/_rels\/item[1-9][0-9]*\.xml\.rels$/;
@@ -230,6 +233,22 @@ export function openPackage(bytes: Uint8Array, mainTypes: ReadonlySet<string>): 
   }
   const overrides = kids(types, "Override", TYPES_NS);
   const defaults = kids(types, "Default", TYPES_NS);
+  // Refuse any Override whose PartName collides case-insensitively with another Override or
+  // differs from a package entry only by case, so a wrong-case Override never silently falls
+  // back to the Default for its extension.
+  const entryByLower = new Map<string, string>();
+  for (const name of entries.keys()) entryByLower.set(name.toLowerCase(), name);
+  const seenOverrides = new Set<string>();
+  for (const o of overrides) {
+    const partName = o.attrs.get("PartName");
+    if (partName === undefined || !partName.startsWith("/")) ooxmlFail("OOXML_CONTENT_TYPE");
+    const entryName = partName.slice(1);
+    const lower = entryName.toLowerCase();
+    if (seenOverrides.has(lower)) ooxmlFail("OOXML_CONTENT_TYPE");
+    seenOverrides.add(lower);
+    const exactEntry = entryByLower.get(lower);
+    if (exactEntry !== undefined && exactEntry !== entryName) ooxmlFail("OOXML_CONTENT_TYPE");
+  }
   const overrideType = (name: string): string | undefined =>
     overrides.find((o) => o.attrs.get("PartName") === `/${name}`)?.attrs.get("ContentType");
   const contentType = (name: string): string | undefined => {

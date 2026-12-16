@@ -1405,7 +1405,8 @@ describe("#1199 round 3: customXML/ (Google Docs) is the one second exact-case s
         }),
       ),
     ).toBe("OOXML_RELS");
-    // Both spellings in one package collide by case in the zip reader.
+    // Same file name under both spellings collides by case in the zip reader (distinct file
+    // names can coexist when each family has its own valid targets and Overrides).
     expect(
       docxCode(
         googleDocx({ entries: { "customXml/_rels/item1.xml.rels": VALID_CUSTOM_XML_RELS } }),
@@ -1484,5 +1485,281 @@ describe("#1199 round 3: test-gap survivors R4 and R6", () => {
     expect(
       pptxCode(patchZip(baseDeck(), { "customXml/_rels/item1.xml.rels": VALID_CUSTOM_XML_RELS })),
     ).toBe("OOXML_RELS");
+  });
+});
+
+describe("#1207: round-3 test-gap mutants (M1-M4), Override casing, and customXml/customXML coexistence", () => {
+  const palette = (entry: string) =>
+    loEdit(
+      STYLES,
+      "</styleSheet>",
+      `<colors><indexedColors>${entry}</indexedColors></colors></styleSheet>`,
+    );
+  const extRels = `${DECL_PKG}<Relationships xmlns="${PKG_REL}"><Relationship Id="rId1" Type="${OD}/hyperlink" Target="https://evil.example/" TargetMode="External"/></Relationships>`;
+
+  it("M1: refuses NBSP, U+2028, and U+FEFF between XML declaration and <?mso-contentType ?>", () => {
+    for (const ch of ["\u00a0", "\u2028", "\ufeff"]) {
+      expect(itemCodes(`${DECL_PKG}${ch}${PI}${FORMS_BODY}`), ch).toEqual(ALL_UNSUPPORTED);
+      expect(
+        docxCode(
+          googleDocx({ entries: { "customXML/item1.xml": `${DECL_PKG}${ch}${PI}${FORMS_BODY}` } }),
+        ),
+        ch,
+      ).toBe("OOXML_XML_UNSUPPORTED");
+    }
+  });
+
+  it("M2: refuses rgbColor/@rgb holding 8 hex digits, a raw newline, and trailing text", () => {
+    expect(xlsxCode(palette('<rgbColor rgb="FF000000\nextra"/>'))).toBe("XLSX_TREE_ATTRIBUTE");
+    expect(xlsxCode(palette('<rgbColor rgb="FF000000\n"/>'))).toBe("XLSX_TREE_ATTRIBUTE");
+    expect(xlsxCode(palette('<rgbColor rgb="extra\nFF000000"/>'))).toBe("XLSX_TREE_ATTRIBUTE");
+  });
+
+  it("M3: refuses customXML/_rels/item1.xml.rels when item is in customXml/ (and converse) as OOXML_RELS", () => {
+    const docLower = docxWithCustomXml(FORMS_BODY);
+    expect(
+      docxCode(
+        patchZip(docLower, {
+          "customXml/_rels/item1.xml.rels": null,
+          "customXML/_rels/item1.xml.rels": extRels,
+        }),
+      ),
+    ).toBe("OOXML_RELS");
+    expect(
+      pptxCode(
+        patchZip(pptxWithCustomXml(), {
+          "customXml/_rels/item1.xml.rels": null,
+          "customXML/_rels/item1.xml.rels": extRels,
+        }),
+      ),
+    ).toBe("OOXML_RELS");
+    expect(
+      structCode(
+        patchZip(withXlsxCustomXml(), {
+          "customXml/_rels/item1.xml.rels": null,
+          "customXML/_rels/item1.xml.rels": extRels,
+        }),
+      ),
+    ).toBe("OOXML_RELS");
+    expect(
+      docxCode(
+        googleDocx({
+          entries: {
+            "customXML/_rels/item1.xml.rels": null,
+            "customXml/_rels/item1.xml.rels": extRels,
+          },
+        }),
+      ),
+    ).toBe("OOXML_RELS");
+  });
+
+  it("M4: readXlsxDocument refuses the customXML/ family as XLSX_PART_UNEXPECTED", () => {
+    const rel = `<Relationship Id="rId4" Type="${OD}/customXml" Target="../customXML/item1.xml"/>`;
+    const override = `<Override PartName="/customXML/itemProps1.xml" ContentType="${CUSTOM_XML_PROPS_CT}"/>`;
+    const wbWithUpperCustomXml = loWith({
+      [ROOT_RELS]: editOnce(loText(ROOT_RELS), "\n</Relationships>", `${rel}\n</Relationships>`),
+      [TYPES]: editOnce(loText(TYPES), "\n</Types>", `${override}\n</Types>`),
+      "customXML/item1.xml": VALID_CUSTOM_XML_ITEM,
+      "customXML/itemProps1.xml": VALID_CUSTOM_XML_PROPS,
+      "customXML/_rels/item1.xml.rels": VALID_CUSTOM_XML_RELS,
+    });
+    expect(xlsxCode(wbWithUpperCustomXml)).toBe("XLSX_PART_UNEXPECTED");
+    expect(structCode(wbWithUpperCustomXml)).toBe("read");
+  });
+
+  it("Override casing: refuses any Override PartName differing from an entry only by case (OOXML_CONTENT_TYPE)", () => {
+    // Item is customXML/item1.xml, Override names /customXml/item1.xml (image/png or application/xml)
+    for (const ct of ["image/png", "application/xml"]) {
+      const upperDoc = patchZip(googleDocx(), {
+        "[Content_Types].xml": dec(
+          readZipEntries(googleDocx()).get("[Content_Types].xml") as Uint8Array,
+        )
+          .replace('PartName="/customXML/item1.xml"', 'PartName="/customXml/item1.xml"')
+          .replace(
+            'ContentType="application/xml" PartName="/customXml/item1.xml"',
+            `ContentType="${ct}" PartName="/customXml/item1.xml"`,
+          ),
+      });
+      expect(docxCode(upperDoc), ct).toBe("OOXML_CONTENT_TYPE");
+
+      const upperPptx = patchZip(pptxWithCustomXml({ rootTarget: "../customXML/item1.xml" }), {
+        "customXml/item1.xml": null,
+        "customXml/itemProps1.xml": null,
+        "customXml/_rels/item1.xml.rels": null,
+        "customXML/item1.xml": VALID_CUSTOM_XML_ITEM_PI,
+        "customXML/itemProps1.xml": VALID_CUSTOM_XML_PROPS,
+        "customXML/_rels/item1.xml.rels": VALID_CUSTOM_XML_RELS,
+        "[Content_Types].xml": dec(
+          readZipEntries(pptxWithCustomXml()).get("[Content_Types].xml") as Uint8Array,
+        )
+          .replace("/customXml/itemProps1.xml", "/customXML/itemProps1.xml")
+          .replace(
+            "</Types>",
+            `<Override PartName="/customXml/item1.xml" ContentType="${ct}"/></Types>`,
+          ),
+      });
+      expect(pptxCode(upperPptx), ct).toBe("OOXML_CONTENT_TYPE");
+
+      const upperStruct = loWith({
+        [ROOT_RELS]: editOnce(
+          loText(ROOT_RELS),
+          "\n</Relationships>",
+          `<Relationship Id="rId4" Type="${OD}/customXml" Target="../customXML/item1.xml"/>\n</Relationships>`,
+        ),
+        [TYPES]: editOnce(
+          loText(TYPES),
+          "\n</Types>",
+          `<Override PartName="/customXml/item1.xml" ContentType="${ct}"/><Override PartName="/customXML/itemProps1.xml" ContentType="${CUSTOM_XML_PROPS_CT}"/>\n</Types>`,
+        ),
+        "customXML/item1.xml": VALID_CUSTOM_XML_ITEM,
+        "customXML/itemProps1.xml": VALID_CUSTOM_XML_PROPS,
+        "customXML/_rels/item1.xml.rels": VALID_CUSTOM_XML_RELS,
+      });
+      expect(structCode(upperStruct), ct).toBe("OOXML_CONTENT_TYPE");
+    }
+
+    // Converse: item is customXml/item1.xml, Override names /customXML/item1.xml
+    for (const ct of ["image/png", "application/xml"]) {
+      const lowerDoc = patchZip(docxWithCustomXml(FORMS_BODY), {
+        "[Content_Types].xml": dec(
+          readZipEntries(docxWithCustomXml(FORMS_BODY)).get("[Content_Types].xml") as Uint8Array,
+        ).replace(
+          "</Types>",
+          `<Override PartName="/customXML/item1.xml" ContentType="${ct}"/></Types>`,
+        ),
+      });
+      expect(docxCode(lowerDoc), ct).toBe("OOXML_CONTENT_TYPE");
+      expect(
+        pptxCode(
+          patchZip(pptxWithCustomXml(), {
+            "[Content_Types].xml": dec(
+              readZipEntries(pptxWithCustomXml()).get("[Content_Types].xml") as Uint8Array,
+            ).replace(
+              "</Types>",
+              `<Override PartName="/customXML/item1.xml" ContentType="${ct}"/></Types>`,
+            ),
+          }),
+        ),
+        ct,
+      ).toBe("OOXML_CONTENT_TYPE");
+      expect(
+        structCode(
+          patchZip(withXlsxCustomXml(), {
+            "[Content_Types].xml": dec(
+              readZipEntries(withXlsxCustomXml()).get("[Content_Types].xml") as Uint8Array,
+            ).replace(
+              "</Types>",
+              `<Override PartName="/customXML/item1.xml" ContentType="${ct}"/></Types>`,
+            ),
+          }),
+        ),
+        ct,
+      ).toBe("OOXML_CONTENT_TYPE");
+    }
+
+    // Case-colliding duplicate Overrides on the same entry (exact + variant)
+    const dupOverrideDoc = patchZip(googleDocx(), {
+      "[Content_Types].xml": dec(
+        readZipEntries(googleDocx()).get("[Content_Types].xml") as Uint8Array,
+      ).replace(
+        "</Types>",
+        '<Override PartName="/customXml/item1.xml" ContentType="image/png"/></Types>',
+      ),
+    });
+    expect(docxCode(dupOverrideDoc)).toBe("OOXML_CONTENT_TYPE");
+
+    // Non-item part Override casing mismatch (e.g. /WORD/STYLES.XML)
+    const baseDoc = docx({ body: para(run("Hello")) });
+    expect(
+      docxCode(
+        patchZip(baseDoc, {
+          "[Content_Types].xml": editOnce(
+            dec(readZipEntries(baseDoc).get("[Content_Types].xml") as Uint8Array),
+            "/word/styles.xml",
+            "/WORD/STYLES.XML",
+          ),
+        }),
+      ),
+    ).toBe("OOXML_CONTENT_TYPE");
+
+    // readXlsxDocument refuses wrong-case Override PartName too
+    expect(xlsxCode(withXlsxCustomXml({ itemCt: "application/xml" }))).toBe("read");
+    expect(
+      xlsxCode(
+        patchZip(withXlsxCustomXml({ itemCt: "application/xml" }), {
+          "[Content_Types].xml": editOnce(
+            dec(
+              readZipEntries(withXlsxCustomXml({ itemCt: "application/xml" })).get(
+                "[Content_Types].xml",
+              ) as Uint8Array,
+            ),
+            "/customXml/item1.xml",
+            "/customXml/ITEM1.XML",
+          ),
+        }),
+      ),
+    ).toBe("XLSX_PART_UNREFERENCED");
+
+    // Positive controls: exact-case Overrides read in all readers
+    expect(docxCode(googleDocx())).toBe("read");
+    expect(pptxCode(pptxWithCustomXml({ itemCt: "application/xml" }))).toBe("read");
+    expect(structCode(withXlsxCustomXml({ itemCt: "application/xml" }))).toBe("read");
+  });
+
+  it("customXml/ and customXML/ coexist when file names differ and each family has valid targets and Overrides", () => {
+    const rels2 = `${DECL_PKG}<Relationships xmlns="${PKG_REL}"><Relationship Id="rId1" Type="${OD}/customXmlProps" Target="itemProps2.xml"/></Relationships>`;
+    const baseDoc = googleDocx();
+    const mixedDoc = patchZip(baseDoc, {
+      "_rels/.rels": dec(readZipEntries(baseDoc).get("_rels/.rels") as Uint8Array).replace(
+        "</Relationships>",
+        `<Relationship Id="rId9" Type="${OD}/customXml" Target="../customXml/item2.xml"/></Relationships>`,
+      ),
+      "[Content_Types].xml": dec(
+        readZipEntries(baseDoc).get("[Content_Types].xml") as Uint8Array,
+      ).replace(
+        "</Types>",
+        `<Override PartName="/customXml/item2.xml" ContentType="application/xml"/><Override PartName="/customXml/itemProps2.xml" ContentType="${CUSTOM_XML_PROPS_CT}"/></Types>`,
+      ),
+      "customXml/item2.xml": VALID_CUSTOM_XML_ITEM_PI,
+      "customXml/itemProps2.xml": VALID_CUSTOM_XML_PROPS,
+      "customXml/_rels/item2.xml.rels": rels2,
+    });
+    expect(docxCode(mixedDoc)).toBe("read");
+
+    const baseDeck2 = pptxWithCustomXml();
+    const mixedDeck = patchZip(baseDeck2, {
+      "_rels/.rels": dec(readZipEntries(baseDeck2).get("_rels/.rels") as Uint8Array).replace(
+        "</Relationships>",
+        `<Relationship Id="rId10" Type="${OD}/customXml" Target="../customXML/item2.xml"/></Relationships>`,
+      ),
+      "[Content_Types].xml": dec(
+        readZipEntries(baseDeck2).get("[Content_Types].xml") as Uint8Array,
+      ).replace(
+        "</Types>",
+        `<Override PartName="/customXML/item2.xml" ContentType="application/xml"/><Override PartName="/customXML/itemProps2.xml" ContentType="${CUSTOM_XML_PROPS_CT}"/></Types>`,
+      ),
+      "customXML/item2.xml": VALID_CUSTOM_XML_ITEM_PI,
+      "customXML/itemProps2.xml": VALID_CUSTOM_XML_PROPS,
+      "customXML/_rels/item2.xml.rels": rels2,
+    });
+    expect(pptxCode(mixedDeck)).toBe("read");
+
+    const baseStruct = withXlsxCustomXml();
+    const mixedStruct = patchZip(baseStruct, {
+      "_rels/.rels": dec(readZipEntries(baseStruct).get("_rels/.rels") as Uint8Array).replace(
+        "</Relationships>",
+        `<Relationship Id="rId10" Type="${OD}/customXml" Target="../customXML/item2.xml"/></Relationships>`,
+      ),
+      "[Content_Types].xml": dec(
+        readZipEntries(baseStruct).get("[Content_Types].xml") as Uint8Array,
+      ).replace(
+        "</Types>",
+        `<Override PartName="/customXML/item2.xml" ContentType="application/xml"/><Override PartName="/customXML/itemProps2.xml" ContentType="${CUSTOM_XML_PROPS_CT}"/></Types>`,
+      ),
+      "customXML/item2.xml": VALID_CUSTOM_XML_ITEM_PI,
+      "customXML/itemProps2.xml": VALID_CUSTOM_XML_PROPS,
+      "customXML/_rels/item2.xml.rels": rels2,
+    });
+    expect(structCode(mixedStruct)).toBe("read");
   });
 });
