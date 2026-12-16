@@ -282,6 +282,113 @@ export interface C1ForegroundRecord {
  */
 export type C1ForegroundProbe = (raise?: { hwnd: number; pid: number }) => Promise<unknown>;
 
+/**
+ * The guest-side probes around a foreground-escalated key (#1359, for run c1-live-001-r11). In
+ * r10 a `ctrl+s` went to a verified Calc frame and Calc did not save, and the repo cannot see
+ * what Cua's foreground path injects. So, with these probes, myco-agent watches the key events
+ * the guest's input system actually processes while Cua sends the key (a low-level keyboard
+ * hook: it sees `SendInput`/`keybd_event` input, not posted window messages), and reads the
+ * active cell over UNO before and after. Each call's answer is raw; `connectC1` reduces it to
+ * closed codes and counts (`C1KeyTrace`). Any call that throws is a reading that is missing,
+ * never a fault: the key is still sent.
+ */
+export interface C1KeyTraceProbe {
+  /** Starts the guest's key trace for this key (as sent: `ctrl+s`). */
+  start(key: string): Promise<unknown>;
+  /** Stops it and answers the events it saw. */
+  stop(): Promise<unknown>;
+  /** The active cell over UNO: its content kind, length and digest (never its text). */
+  cell(): Promise<unknown>;
+  /** A guest-side screenshot, saved on the guest; answers its guest path. */
+  shot(): Promise<unknown>;
+}
+
+/** A key event's key, as closed codes: a modifier, the key's own key, or any other key. */
+export type C1TraceKey = "ctrl" | "shift" | "alt" | "win" | "key" | "other";
+/** A modifier the guest reports held. */
+export type C1TraceMod = "ctrl" | "shift" | "alt" | "win";
+
+/** One key event the guest's input system processed during the key, in order. */
+export interface C1KeyEvent {
+  readonly key: C1TraceKey;
+  readonly down: boolean;
+  /** The event carried the injected flag (`LLKHF_INJECTED`): it came from `SendInput`. */
+  readonly injected: boolean;
+}
+
+/** The active cell over UNO, as closed codes and a count (no text). */
+export interface C1CellSnapshot {
+  readonly kind: "empty" | "value" | "text" | "formula" | "range" | "none";
+  readonly length: number;
+}
+
+/** What the chord probes saw around one foreground key (#1359), closed codes and counts only. */
+export interface C1KeyTrace {
+  /** The key events seen, in order (at most `C1_TRACE_MAX_EVENTS`); null when unreadable. */
+  readonly events: readonly C1KeyEvent[] | null;
+  /** Events seen past the cap; null when unreadable. */
+  readonly overflow: number | null;
+  /** The modifiers the guest reported held just before the key and just after. */
+  readonly modsBefore: readonly C1TraceMod[] | null;
+  readonly modsAfter: readonly C1TraceMod[] | null;
+  /** Whether the foreground thread showed a system caret before and after the key. */
+  readonly caretBefore: boolean | null;
+  readonly caretAfter: boolean | null;
+  /** The active cell before the key and after Cua answered, and whether its content is equal. */
+  readonly cellBefore: C1CellSnapshot | null;
+  readonly cellAfter: C1CellSnapshot | null;
+  readonly cellSame: boolean | null;
+  /** The guest path of the screenshot taken after the key; null when none was saved. */
+  readonly screenshot: string | null;
+}
+
+/** The trace keeps at most this many key events. */
+export const C1_TRACE_MAX_EVENTS = 32;
+const TRACE_KEYS: readonly unknown[] = ["ctrl", "shift", "alt", "win", "key", "other"];
+const TRACE_MODS: readonly unknown[] = ["ctrl", "shift", "alt", "win"];
+const CELL_KINDS: readonly unknown[] = ["empty", "value", "text", "formula", "range", "none"];
+
+function traceMods(value: unknown): readonly C1TraceMod[] | null {
+  if (!Array.isArray(value) || value.length > TRACE_MODS.length) return null;
+  if (!value.every((m) => TRACE_MODS.includes(m))) return null;
+  return Object.freeze([...new Set(value as C1TraceMod[])]);
+}
+
+function caret(value: unknown): boolean | null {
+  return typeof value === "boolean" ? value : null;
+}
+
+function cellOf(answer: unknown): { snap: C1CellSnapshot; digest: string } | null {
+  const { kind, length, digest } = record(answer);
+  if (!CELL_KINDS.includes(kind)) return null;
+  if (!Number.isSafeInteger(length) || (length as number) < 0) return null;
+  if (typeof digest !== "string" || !/^[0-9a-f]{64}$/.test(digest)) return null;
+  return {
+    snap: Object.freeze({ kind: kind as C1CellSnapshot["kind"], length: length as number }),
+    digest,
+  };
+}
+
+/** The key trace's stop answer as closed codes; null events when it is off-shape. Never throws. */
+export function traceEvents(answer: unknown): {
+  events: readonly C1KeyEvent[] | null;
+  overflow: number | null;
+} {
+  const { events, overflow } = record(answer);
+  if (!Array.isArray(events) || events.length > C1_TRACE_MAX_EVENTS)
+    return { events: null, overflow: null };
+  if (!Number.isSafeInteger(overflow) || (overflow as number) < 0)
+    return { events: null, overflow: null };
+  const out: C1KeyEvent[] = [];
+  for (const item of events) {
+    const { key, down, injected } = record(item);
+    if (!TRACE_KEYS.includes(key) || typeof down !== "boolean" || typeof injected !== "boolean")
+      return { events: null, overflow: null };
+    out.push(Object.freeze({ key: key as C1TraceKey, down, injected }));
+  }
+  return { events: Object.freeze(out), overflow: overflow as number };
+}
+
 /** The console window classes (conhost, ConPTY, Windows Terminal). */
 const CONSOLE_CLASSES = [
   "ConsoleWindowClass",
@@ -355,11 +462,16 @@ export function pixelAction(input: unknown): Action {
  * cannot verify is not sent at all, and is answered as the background attempt's
  * `routing-refused` with `foreground.verified: false`. Without it (the C1 sweep), the escalation
  * is unchanged and carries no `foreground` record.
+ *
+ * `keyTrace` (#1359): with it, a foreground `press_key` (one that is sent) is wrapped in the
+ * guest's key trace and active-cell reads, and a guest screenshot is taken after it; the answer
+ * carries them as `keyTrace` (`C1KeyTrace`). The key, its arguments and the call order of the
+ * Cua calls are unchanged. Without it, nothing is read and there is no `keyTrace`.
  */
 export async function connectC1(
   mcp: Mcp,
   window: { pid: number; window_id: number },
-  options: { readonly foreground?: C1ForegroundProbe } = {},
+  options: { readonly foreground?: C1ForegroundProbe; readonly keyTrace?: C1KeyTraceProbe } = {},
 ) {
   // Copy the operator-supplied target. The planner cannot select or override it.
   const { pid, window_id } = window;
@@ -445,6 +557,8 @@ export async function connectC1(
       attempts: readonly CuaAttemptClass[];
       /** An escalation's foreground, with a probe only (#1350). */
       foreground?: C1ForegroundRecord;
+      /** A foreground `press_key`'s key trace, with a key-trace probe only (#1359). */
+      keyTrace?: C1KeyTrace;
     }> {
       const action = pixelAction(input);
       // One background attempt. `delivery_mode` is added here rather than in
@@ -481,6 +595,20 @@ export async function connectC1(
       // the Save. So, with a probe, Calc's own window is raised by its handle and the foreground
       // is read back; a key is sent only when the target (or Calc's own dialog in front of it)
       // holds it. A probe that fails or answers off-shape is a foreground not verified.
+      // #1359 (run c1-live-001-r10): around a foreground key, the guest's own record of what
+      // arrived. Observations only: a probe that fails leaves its field null, and the key is
+      // sent either way. The active cell is read first, before the raise; the key trace starts
+      // after it, just before the key.
+      const chordProbe = action.tool === "press_key" ? options.keyTrace : undefined;
+      const attempt = async <T>(run: () => Promise<T>): Promise<T | null> => {
+        try {
+          return await run();
+        } catch {
+          return null;
+        }
+      };
+      const cellBefore = chordProbe && (await attempt(() => chordProbe.cell()));
+
       const probe = options.foreground;
       const read = async (raise?: { hwnd: number; pid: number }) => {
         if (probe === undefined) return null;
@@ -506,26 +634,55 @@ export async function connectC1(
       }
 
       // The same arguments, key and target as the background attempt, plus the mode: the
-      // escalation changes nothing else (#1344).
+      // escalation changes nothing else (#1344). With a key-trace probe (#1359), the guest's
+      // trace runs from just before the key to just after Cua answers.
+      const key = String(record(action.arguments).key);
+      const started = chordProbe && (await attempt(() => chordProbe.start(key)));
       const foreground = await call(action.tool, {
         ...record(action.arguments),
         pid,
         window_id,
         delivery_mode: "foreground",
       });
+      const stopped = chordProbe && (await attempt(() => chordProbe.stop()));
       const { escalatable: _alsoDrop, ...observed } = classify(foreground);
       const attempts = [firstClass, cuaAttemptClass(foreground)];
-      if (probe === undefined)
-        return { ...observed, deliveryMode: "foreground", escalated: true, attempts };
       // Read only, never raised again: an observation for the guest log (Cua may restore the
-      // foreground it found once it has answered).
-      const after = await read();
+      // foreground it found once it has answered). Read first, before the slower probes.
+      const after = probe === undefined ? undefined : await read();
+      let chord: C1KeyTrace | undefined;
+      if (chordProbe !== undefined) {
+        const cellAfter = await attempt(() => chordProbe.cell());
+        const shot = record(await attempt(() => chordProbe.shot())).path;
+        const cellsBefore = cellOf(cellBefore);
+        const cellsAfter = cellOf(cellAfter);
+        // A trace that never started has no events to stand for, whatever `stop` answers.
+        const trace = started === null ? { events: null, overflow: null } : traceEvents(stopped);
+        chord = Object.freeze({
+          ...trace,
+          modsBefore: traceMods(record(started).mods_down),
+          modsAfter: traceMods(record(stopped).mods_down),
+          caretBefore: caret(record(started).caret),
+          caretAfter: caret(record(stopped).caret),
+          cellBefore: cellsBefore?.snap ?? null,
+          cellAfter: cellsAfter?.snap ?? null,
+          cellSame:
+            cellsBefore === null || cellsAfter === null
+              ? null
+              : cellsBefore.digest === cellsAfter.digest,
+          screenshot: typeof shot === "string" ? shot : null,
+        });
+      }
+      const traced = chord === undefined ? {} : { keyTrace: chord };
+      if (after === undefined)
+        return { ...observed, deliveryMode: "foreground", escalated: true, attempts, ...traced };
       return {
         ...observed,
         deliveryMode: "foreground",
         escalated: true,
         attempts,
         foreground: { verified: true, atChord, after },
+        ...traced,
       };
     },
   };

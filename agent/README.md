@@ -36,12 +36,13 @@ always answers and keeps serving.
 | `launch` | `argv[]`, `cwd?` | `pid` |
 | `uia_tree` | `pid?`, `title?`, `depth?=8` | depth-limited UIA subtree |
 | `uia_invoke` | `runtime_id[]`, `action` (`invoke`\|`select`\|`set_value`), `value?` | `delivered` |
-| `screenshot` | `pid?`, `rect?[x,y,w,h]` | `png_b64` |
+| `screenshot` | `pid?`, `rect?[x,y,w,h]`, `save_to?` | `png_b64`; with `save_to` (a `.png` under `C:\myco\plan-shots\` only), the PNG is saved on the guest and the answer is `path`, `bytes` (#1359) |
 | `read_file` | `path` | `data_b64` |
 | `write_file` | `path`, `data_b64` | `bytes` |
 | `kill` | `pid?` or `image_name` | `killed[]` |
-| `uno_eval` | `call`, `sheet?`, `cell?`, `socket?` | UNO readback (`get_value`, `get_string`, `get_error`, `is_modified`) |
+| `uno_eval` | `call`, `sheet?`, `cell?`, `socket?` | UNO readback (`get_value`, `get_string`, `get_error`, `is_modified`; `active_cell`: the active cell's `kind` (`empty`, `value`, `text`, `formula`, `range`, `none`), shown `length` and the SHA-256 `digest` of its content, never its text, #1359) |
 | `foreground` | `hwnd?` and `pid?` (together) | `hwnd`, `pid`, `class` of the window holding the foreground; `raised` (null when nothing was named). Given a window, raises it by its handle first (refused unless it is a window of `pid`), sending no key, and restoring it only when minimised (#1350) |
+| `key_trace` | `phase` (`start` with `vk` 1-254, or `stop`) | `start`: a low-level keyboard hook records the key events the guest's input system processes, sending none, and answers `mods_down` (modifiers held now) and `caret` (whether the foreground thread shows a system caret). `stop`: removes it and answers `events` (at most 32, each `{key, down, injected}`, `key` one of `ctrl`, `shift`, `alt`, `win`, `key` for `vk`, `other`), `overflow`, `mods_down`, `caret`. Input posted to a window's queue is not seen (#1359) |
 
 `read_file`/`write_file` take arbitrary absolute paths by design — fixtures and
 artifacts live outside any single root. The agent is loopback-only and

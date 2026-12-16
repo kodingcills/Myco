@@ -289,3 +289,153 @@ def test_foreground_not_supported_is_op_failed():
     r = handle_request(json.dumps(req("foreground")), Bare(), TOKEN)
     assert r["ok"] is False
     assert r["error"]["code"] == "OP_FAILED"
+
+
+# ------------------------------------------------------------------ key trace (#1359)
+
+CTRL, S, ENTER = 0xA2, 0x53, 0x0D
+
+
+def test_key_trace_records_a_chord_as_closed_codes(client, backend):
+    # Ctrl+S as SendInput delivers it: Ctrl down, S down, S up, Ctrl up, every event injected.
+    backend.set_key_events(
+        [(CTRL, True, True), (S, True, True), (S, False, True), (CTRL, False, True)],
+        mods_before=[], mods_after=[], caret=False,
+    )
+    r = client.request(req("key_trace", phase="start", vk=S))
+    assert r["ok"] is True
+    assert r["result"] == {"mods_down": [], "caret": False}
+    r = client.request(req("key_trace", phase="stop"))
+    assert r["ok"] is True
+    assert r["result"] == {
+        "events": [
+            {"key": "ctrl", "down": True, "injected": True},
+            {"key": "key", "down": True, "injected": True},
+            {"key": "key", "down": False, "injected": True},
+            {"key": "ctrl", "down": False, "injected": True},
+        ],
+        "overflow": 0,
+        "mods_down": [],
+        "caret": False,
+    }
+
+
+def test_key_trace_a_dropped_modifier_shows_as_a_bare_key(client, backend):
+    backend.set_key_events([(S, True, True), (S, False, True)])
+    client.request(req("key_trace", phase="start", vk=S))
+    r = client.request(req("key_trace", phase="stop"))
+    assert [e["key"] for e in r["result"]["events"]] == ["key", "key"]
+
+
+def test_key_trace_keeps_no_character_and_caps_the_events(client, backend):
+    # Any key but the watched one and the modifiers is `other`; past the cap only counted.
+    backend.set_key_events([(0x41 + i % 26, i % 2 == 0, False) for i in range(40)])
+    client.request(req("key_trace", phase="start", vk=S))
+    r = client.request(req("key_trace", phase="stop"))
+    events = r["result"]["events"]
+    assert len(events) == 32
+    assert r["result"]["overflow"] == 8
+    assert {e["key"] for e in events} <= {"key", "other"}
+    assert all(set(e) == {"key", "down", "injected"} for e in events)
+
+
+@pytest.mark.parametrize(
+    "params",
+    [{"phase": "start"}, {"phase": "start", "vk": 0}, {"phase": "start", "vk": 255},
+     {"phase": "start", "vk": True}, {"phase": "start", "vk": "83"}, {"phase": "stop", "vk": S},
+     {"phase": "pause"}, {}],
+)
+def test_key_trace_bad_params_are_bad_request(client, params):
+    r = client.request(req("key_trace", **params))
+    assert r["ok"] is False
+    assert r["error"]["code"] == BAD_REQUEST
+
+
+def test_key_trace_stop_without_start_fails(client):
+    r = client.request(req("key_trace", phase="stop"))
+    assert r["ok"] is False
+    assert r["error"]["code"] == "OP_FAILED"
+
+
+def test_key_trace_not_supported_is_op_failed():
+    class Bare(OpsBackend):
+        ping = session_info = launch = uia_tree = uia_invoke = lambda *a, **k: None
+        screenshot = read_file = write_file = kill = uno_eval = lambda *a, **k: None
+
+    for phase in ({"phase": "start", "vk": S}, {"phase": "stop"}):
+        r = handle_request(json.dumps(req("key_trace", **phase)), Bare(), TOKEN)
+        assert r["ok"] is False
+        assert r["error"]["code"] == "OP_FAILED"
+
+
+def test_uno_eval_active_cell_answers_kind_length_and_digest_only(client, backend):
+    import hashlib
+
+    backend.set_cell_values({"active": "4242"})
+    r = client.request(req("uno_eval", call="active_cell", socket="2002"))
+    assert r["ok"] is True
+    assert r["result"] == {
+        "call": "active_cell",
+        "kind": "text",
+        "length": 4,
+        "digest": hashlib.sha256(b"4242").hexdigest(),
+    }
+    assert "4242" not in json.dumps(r)
+
+
+def test_screenshot_saved_on_the_guest_answers_its_path_not_the_png(client, backend):
+    path = "C:\\myco\\plan-shots\\run-1\\edit-qty-k1.png"
+    r = client.request(req("screenshot", save_to=path))
+    assert r["ok"] is True
+    assert r["result"]["path"] == path
+    assert r["result"]["bytes"] > 0
+    assert "png_b64" not in r["result"]
+    assert os.path.isfile(backend.resolve(path))
+
+
+@pytest.mark.parametrize(
+    "path",
+    ["C:\\myco\\plan-runs\\run-1\\x.png", "C:\\myco\\plan-shots\\..\\x.png",
+     "C:\\myco\\plan-shots\\run-1\\x.csv", "C:\\myco\\plan-shots\\run 1\\x.png",
+     "D:\\myco\\plan-shots\\x.png",
+     # #1361 round 1: an NTFS alternate data stream name after the root.
+     "C:\\myco\\plan-shots\\run-1\\x.png:hidden.png", "C:\\myco\\plan-shots\\x:y.png"],
+)
+def test_screenshot_save_to_outside_the_shot_folder_is_bad_request(client, backend, path):
+    shots = []
+    take = backend.screenshot
+    backend.screenshot = lambda *a: shots.append(a) or take(*a)
+    r = client.request(req("screenshot", save_to=path))
+    assert r["ok"] is False
+    assert r["error"]["code"] == BAD_REQUEST
+    assert not os.path.exists(backend.resolve(path))
+    # #1361 round 1: the path is checked before any shot is taken.
+    assert shots == []
+
+
+def test_hook_step_records_the_event_and_always_passes_it_on():
+    from myco_agent import key_trace
+
+    rec = key_trace.KeyTraceRecorder(0x53)
+    passed = object()
+    # HC_ACTION: recorded (WM_KEYDOWN, injected), and passed on.
+    assert key_trace.hook_step(rec, 0, 0x0100, lambda: (0x53, 0x10), lambda: passed) is passed
+    # A code below 0: not recorded, still passed on.
+    assert key_trace.hook_step(rec, -1, 0x0101, lambda: (0x11, 0), lambda: passed) is passed
+
+    def broken():
+        raise OSError("bad lparam")
+
+    # A read that fails is swallowed, and the event still passes on.
+    assert key_trace.hook_step(rec, 0, 0x0100, broken, lambda: passed) is passed
+    assert rec.answer() == {
+        "events": [{"key": "key", "down": True, "injected": True}],
+        "overflow": 0,
+    }
+
+
+def test_cell_answer_maps_a_kind_off_the_list_to_none():
+    from myco_agent import key_trace
+
+    assert key_trace.cell_answer("Text 4242", "4242", "4242")["kind"] == "none"
+    assert key_trace.cell_answer("formula", "", "=A1")["kind"] == "formula"

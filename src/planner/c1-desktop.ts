@@ -102,6 +102,15 @@
  *   (the C1 channel's foreground probe, `src/baseline/c1.ts`); one it cannot verify is not
  *   sent and halts `guest-foreground-unverified`. The log keeps each escalation's foreground
  *   as closed codes.
+ * - **The key trace (#1359; run c1-live-001-r10).** In r10 a foreground Ctrl+S went to Calc's
+ *   verified frame and still did not save. Around each foreground key, myco-agent traces the
+ *   key events the guest's input system processes and reads the active cell over UNO (the
+ *   channel's `keyTrace`). The log keeps them as closed codes and counts (`keyTrace`), with a
+ *   verdict on the chord's modifiers (`chordModifier`). A key that arrived with a modifier the
+ *   chord names missing, or with another held, and did not save, halts
+ *   `guest-chord-modifiers-wrong`. A key that names a modifier whose trace cannot confirm it,
+ *   and that was not a Save that took, halts `guest-chord-unverified` (#1361), unless #1348's
+ *   halt already fired.
  *
  * Known limits: nothing on the guest reads the control under a point or with focus, so every
  * click is `uncertain` (an `irreversible-action` rule holds it) and every typed text may be a
@@ -114,14 +123,19 @@
  */
 import { lstatSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import type {
-  C1ForegroundRecord,
-  C1ForegroundSnapshot,
-  C1WindowSnapshot,
-  CuaAttemptClass,
-  CuaOutcome,
-  DeliveryMode,
-  Screenshot,
+import {
+  type C1CellSnapshot,
+  type C1ForegroundRecord,
+  type C1ForegroundSnapshot,
+  type C1KeyEvent,
+  type C1KeyTrace,
+  type C1TraceMod,
+  type C1WindowSnapshot,
+  type CuaAttemptClass,
+  type CuaOutcome,
+  type DeliveryMode,
+  type Screenshot,
+  traceEvents,
 } from "../baseline/c1.ts";
 import { outcomeEndsTrial } from "../baseline/hcu-shell/loop-policy.ts";
 import type { Action } from "../baseline/index.ts";
@@ -256,6 +270,11 @@ export interface C1Channel {
      * was not sent, and the run halts `guest-foreground-unverified`.
      */
     readonly foreground?: unknown;
+    /**
+     * A foreground key's key trace (`C1KeyTrace`, #1359). Raw: the desktop checks it against
+     * the closed lists and logs null for anything else.
+     */
+    readonly keyTrace?: unknown;
   }>;
   /** Cua's window list as closed codes (`C1WindowSnapshot`), or null; for the guest log only. */
   windows?(): Promise<unknown>;
@@ -389,6 +408,44 @@ export interface C1GuestActionRecord {
    * channel that does not read the foreground.
    */
   readonly foreground: C1ForegroundRecord | null;
+  /**
+   * A foreground `press_key` only (#1359, for run c1-live-001-r11): what the guest's own probes
+   * saw around the key, as closed codes and counts (`C1KeyTraceRecord`). Null for any other
+   * action, over a channel without the probes, and for a record off the closed lists.
+   */
+  readonly keyTrace: C1KeyTraceRecord | null;
+}
+
+/**
+ * Whether the key the guest saw arrive had the chord's modifiers held (#1359), judged at the
+ * first key-down of the chord's own key in the trace, from the modifiers the guest reported held
+ * before the key and the modifier events seen since:
+ * - `held`: exactly the chord's modifiers; `dropped`: one of them was not held (r7's
+ *   `drop-mods` shape: Ctrl+S arrives as `s`); `extra`: all of them and another one as well,
+ *   including a key that needs none arriving with one held (`s` with a stuck Ctrl, #1361 r1);
+ * - `none-needed`: the key needs no modifier and arrived with none held, or was not seen;
+ * - `no-key-events`: the trace saw no key-down of the key (a key posted to the window rather
+ *   than injected is not seen by the trace, and nor is a key that was never sent);
+ * - `unreadable`: no trace (the probe failed, or answered off the closed lists), or no reading
+ *   of the modifiers held before the key (#1361 r1: a verdict would be a guess), for a key that
+ *   needs a modifier.
+ */
+export type C1ChordModifier =
+  | "held"
+  | "dropped"
+  | "extra"
+  | "none-needed"
+  | "no-key-events"
+  | "unreadable";
+
+/** The key trace as the guest log keeps it: the channel's trace, the verdict, and the edit. */
+export interface C1KeyTraceRecord extends C1KeyTrace {
+  readonly modifier: C1ChordModifier;
+  /**
+   * Whether the host had a typed edit pending in the cell editor at the key (a `type_text` or
+   * printable key with no committing key since: the save check's own reading).
+   */
+  readonly editPending: boolean;
 }
 
 /** One step's guest log. */
@@ -490,6 +547,17 @@ export type C1GuestSetupStage = (typeof C1_GUEST_SETUP_STAGES)[number];
  *    would only take in the foreground, where Calc's window could not be raised and verified
  *    to hold the foreground (another window held it, or the foreground could not be read). The
  *    key was not sent: the harness could not aim it, so it is never the agent's.
+ *  - `guest-chord-modifiers-wrong` (#1359, run c1-live-001-r10): a foreground chord whose key
+ *    the guest's key trace saw arrive without every modifier the chord names held (`dropped`:
+ *    Ctrl+S arrived as `s`), or with another modifier held as well (`extra`), and that did not
+ *    save. The harness delivered a different key from the one the policy judged: never the
+ *    agent's. It is checked before `guest-save-not-taken`, which it makes specific.
+ *  - `guest-chord-unverified` (#1361 round 1): a foreground chord that names a modifier whose
+ *    modifiers the guest's key trace could not confirm (`no-key-events` or `unreadable`, or a
+ *    trace record off the closed lists), and whose effect was not verified (a Save that took).
+ *    The harness cannot say Calc got the key the policy judged: never the agent's. It is checked
+ *    after `guest-save-not-taken`, which names an observed fault and so stays the code for a
+ *    Save seen not to take with no dialog listed.
  */
 export const C1_HARNESS_FAULT_CODES = [
   "desktop-setup-task",
@@ -505,6 +573,8 @@ export const C1_HARNESS_FAULT_CODES = [
   "guest-readback",
   "guest-save-not-taken",
   "guest-foreground-unverified",
+  "guest-chord-modifiers-wrong",
+  "guest-chord-unverified",
 ] as const;
 export type C1HarnessFaultCode = (typeof C1_HARNESS_FAULT_CODES)[number];
 
@@ -671,6 +741,132 @@ function checkedForeground(value: unknown): C1ForegroundRecord | null | undefine
   return Object.freeze({ verified: f.verified, atChord, after });
 }
 
+const CHORD_TRACE_MODS: readonly unknown[] = ["ctrl", "shift", "alt", "win"];
+const CHORD_CELL_KINDS: readonly unknown[] = ["empty", "value", "text", "formula", "range", "none"];
+
+/**
+ * The guest folder the chord probes save their screenshots in (#1359): `C:\myco\plan-shots\`.
+ * Outside `C:\myco\plan-runs\`, so no state file, sealed fixture or Save can name it.
+ */
+export const C1_GUEST_SHOT_ROOT = "C:\\myco\\plan-shots\\";
+
+/** A screenshot path the guest log keeps: under the shot root, `.png`, a closed charset. */
+function isShotPath(value: unknown): value is string {
+  return (
+    typeof value === "string" &&
+    value.length <= 200 &&
+    value.startsWith(C1_GUEST_SHOT_ROOT) &&
+    /^[A-Za-z0-9:\\._-]+\.png$/.test(value) &&
+    !value.includes("..")
+  );
+}
+
+function checkedTraceMods(value: unknown): readonly C1TraceMod[] | null | undefined {
+  if (value === null) return null;
+  if (!Array.isArray(value) || !value.every((m) => CHORD_TRACE_MODS.includes(m))) return undefined;
+  return Object.freeze([...new Set(value as C1TraceMod[])]);
+}
+
+function checkedCell(value: unknown): C1CellSnapshot | null | undefined {
+  if (value === null) return null;
+  if (typeof value !== "object") return undefined;
+  const c = value as Record<string, unknown>;
+  if (!CHORD_CELL_KINDS.includes(c.kind) || !count(c.length)) return undefined;
+  return Object.freeze({ kind: c.kind as C1CellSnapshot["kind"], length: c.length });
+}
+
+const nullableBoolean = (v: unknown): v is boolean | null => v === null || typeof v === "boolean";
+
+/**
+ * A channel-supplied chord trace (#1359), rebuilt field by field from the closed lists (any other
+ * key is dropped). Null when the channel gave none, or one off the lists: the trace is an
+ * observation, so an off-list one is no reading, never a verdict.
+ */
+function checkedKeyTrace(value: unknown): C1KeyTrace | null {
+  if (value === undefined || value === null || typeof value !== "object") return null;
+  const t = value as Record<string, unknown>;
+  const trace =
+    t.events === null && t.overflow === null
+      ? { events: null, overflow: null }
+      : traceEvents({ events: t.events, overflow: t.overflow });
+  if (trace.events === null && (t.events !== null || t.overflow !== null)) return null;
+  const modsBefore = checkedTraceMods(t.modsBefore);
+  const modsAfter = checkedTraceMods(t.modsAfter);
+  const cellBefore = checkedCell(t.cellBefore);
+  const cellAfter = checkedCell(t.cellAfter);
+  if (
+    modsBefore === undefined ||
+    modsAfter === undefined ||
+    cellBefore === undefined ||
+    cellAfter === undefined ||
+    !nullableBoolean(t.caretBefore) ||
+    !nullableBoolean(t.caretAfter) ||
+    !nullableBoolean(t.cellSame) ||
+    !(t.screenshot === null || isShotPath(t.screenshot))
+  )
+    return null;
+  return {
+    events: trace.events,
+    overflow: trace.overflow,
+    modsBefore,
+    modsAfter,
+    caretBefore: t.caretBefore,
+    caretAfter: t.caretAfter,
+    cellBefore,
+    cellAfter,
+    cellSame: t.cellSame,
+    screenshot: t.screenshot as string | null,
+  };
+}
+
+/**
+ * The modifier verdict for a key as sent and the trace the guest took of it (#1359;
+ * `C1ChordModifier`). Meta is the Windows key on the guest (`win`), though `c1GuestKey` has
+ * already sent an allowed Meta chord as Ctrl.
+ */
+export function chordModifier(
+  sentKey: string,
+  events: readonly C1KeyEvent[] | null,
+  modsBefore: readonly C1TraceMod[] | null,
+): C1ChordModifier {
+  const chord = parseGuestChord(sentKey);
+  if (chord === null) return "unreadable";
+  const needed = new Set<C1TraceMod>(
+    [...chord.mods].map((m) => (m === "meta" ? "win" : m) as C1TraceMod),
+  );
+  // A plain key (#1361 round 1): with no trace, or no reading of the modifiers held before it,
+  // there is nothing to judge, and it needs none.
+  if (needed.size === 0 && (events === null || modsBefore === null)) return "none-needed";
+  if (events === null) return "unreadable";
+  // #1361 round 1: with no reading of the modifiers held before the key, a verdict on them would
+  // be a guess (an unread stuck Ctrl would read `dropped`): no verdict.
+  if (modsBefore === null) return "unreadable";
+  const held = new Set<C1TraceMod>(modsBefore);
+  for (const event of events) {
+    if (event.key === "key") {
+      if (!event.down) continue;
+      if ([...needed].some((m) => !held.has(m))) return "dropped";
+      // A plain key that arrived with a modifier held (#1361 round 1: `s` with a stuck Ctrl is
+      // Ctrl+S to Calc) is `extra`, as a chord with one more modifier is.
+      if (held.size > needed.size) return "extra";
+      return needed.size === 0 ? "none-needed" : "held";
+    }
+    if (event.key === "other") continue;
+    if (event.down) held.add(event.key);
+    else held.delete(event.key);
+  }
+  return needed.size === 0 ? "none-needed" : "no-key-events";
+}
+
+/**
+ * Whether a key as sent names a modifier itself (`ctrl+z`, `shift+tab`), as the guest parses it
+ * (#1361 round 1). A capital letter's implied Shift (`A`) and a plain key (`enter`) name none;
+ * nor does a key the guest would refuse, which it never sends.
+ */
+export function namesModifier(key: string): boolean {
+  return parseGuestChord(key) !== null && key.split("+").filter((p) => p.trim() !== "").length > 1;
+}
+
 /** A watched file: its path relative to the run, and the same file on the guest. */
 interface WatchedFile {
   readonly to: string;
@@ -764,6 +960,17 @@ function c1Desktop(
       // lists) sent no key. The harness could not aim it at Calc: a harness halt with its own
       // code, never the agent's. Logged first, with the foreground it found, for the next run.
       const foreground = checkedForeground(delivered.foreground);
+      // #1359: a foreground key's key trace, with the verdict on its modifiers and the edit
+      // the host had pending at the key (before this action changes it).
+      const trace = isKey ? checkedKeyTrace(delivered.keyTrace) : null;
+      const chord: C1KeyTraceRecord | null =
+        trace === null || sent === undefined
+          ? null
+          : Object.freeze({
+              ...trace,
+              modifier: chordModifier(sent.key, trace.events, trace.modsBefore),
+              editPending: pendingEdit,
+            });
       let windowsAfter: C1WindowSnapshot | null = null;
       const note = (
         copy: C1GuestActionRecord["copy"],
@@ -786,6 +993,7 @@ function c1Desktop(
             windowsAfter,
             saveTaken,
             foreground: foreground ?? null,
+            keyTrace: chord,
           }),
         );
       };
@@ -868,12 +1076,36 @@ function c1Desktop(
         saveTaken,
       );
       log.last = copy;
+      // #1359: the guest saw the chord's key arrive with the wrong modifiers held, and it did not
+      // save. The harness sent a different key from the one the policy judged (r7's `drop-mods`
+      // shape): a delivery fault with its own code, never the agent's. Checked before the Save
+      // check's halt, which it makes specific; a Save that took is not wrong, whatever the trace.
+      // Any key with a needed modifier counts, a capital letter's implied Shift included
+      // (`A` seen without Shift is `dropped`, #1361 round 3), though `A` names no modifier.
+      if ((chord?.modifier === "dropped" || chord?.modifier === "extra") && saveTaken !== true)
+        throw c1HarnessFault("guest-chord-modifiers-wrong");
       // A Save reported delivered that did not happen, with no Calc dialog listed before it to
       // have taken the key: a delivery fault, never the agent's (CLAUDE.md section 6). Nothing of
       // the action lands. With a dialog up (the agent's or Calc's), the Save is logged not taken
       // and the step goes on; with no window list, it is not known to be up, and the run halts.
       if (saveTaken === false && !(windowsBefore !== null && windowsBefore.otherCalcWindows > 0))
         throw c1HarnessFault("guest-save-not-taken");
+      // #1361 round 1 (B1): a foreground chord that names a modifier, whose modifiers the guest's
+      // trace could not confirm (`no-key-events`: a posted key the hook cannot see, r11's
+      // favoured H4 shape; `unreadable`: the probes failed, or the channel's record was off the
+      // closed lists), and whose effect was not independently verified (a Save that took). The
+      // harness cannot say the key the policy judged is the key Calc got: a delivery fault with
+      // its own code, never the agent's. Checked after #1348's halt, which names an observed
+      // fault and so stays the more specific code for a Save seen not to take with no dialog.
+      if (
+        saveTaken !== true &&
+        sent !== undefined &&
+        namesModifier(sent.key) &&
+        (chord === null
+          ? delivered.deliveryMode === "foreground" && delivered.keyTrace !== undefined
+          : chord.modifier === "no-key-events" || chord.modifier === "unreadable")
+      )
+        throw c1HarnessFault("guest-chord-unverified");
       return { outcome: outcome as CuaOutcome, writes };
     },
   };
