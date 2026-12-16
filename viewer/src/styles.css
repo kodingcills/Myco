@@ -1842,6 +1842,62 @@
   color: var(--color-verdict-unknown-fg);
 }
 
+/* A followed run's live step status (issue 1311, part B): glyph + word, and the verdict colours only
+   for a decided step. Pending, Running and the rest stay neutral text: never green while running. */
+[data-plan-live-status] {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--spacing-1);
+  font-weight: 600;
+  color: var(--color-text-primary);
+}
+
+[data-plan-live-status] svg {
+  flex: none;
+  width: var(--icon-size);
+  height: var(--icon-size);
+}
+
+[data-plan-live-status="Pending"],
+[data-plan-live-status="Not reached"],
+[data-plan-live-status="Last seen running"] {
+  color: var(--color-text-secondary);
+}
+
+[data-plan-live-status="Verified"] {
+  color: var(--color-verdict-verified-fg);
+}
+
+[data-plan-live-status="Refuted"] {
+  color: var(--color-verdict-failed-fg);
+}
+
+[data-plan-live-status="Uncertain"],
+[data-plan-live-status="Not accepted"] {
+  color: var(--color-verdict-unknown-fg);
+}
+
+/* A live alert (refused, replaced, gone, unreadable): text tokens and an icon, never a verdict
+   colour (gui-spec, "Non-verdict errors use text tokens + an icon"). */
+[data-plan-live-alert] {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--spacing-1);
+}
+
+[data-plan-live-alert] svg {
+  flex: none;
+  width: var(--icon-size);
+  height: var(--icon-size);
+  color: var(--color-text-primary);
+}
+
+[data-plan-live-retry],
+[data-plan-live-earlier] {
+  color: var(--color-text-secondary);
+  overflow-wrap: anywhere;
+}
+
 [data-plan-verdict-detail] {
   color: var(--color-text-secondary);
   font-size: var(--text-small);
