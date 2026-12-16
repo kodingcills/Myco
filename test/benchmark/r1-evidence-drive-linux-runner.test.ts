@@ -2771,7 +2771,7 @@ describe("R2 G4: r1-runner-docker.sh MYCO_R2_RUN_DIR", () => {
  * the R2 host as the issue found it: R2's images only in the colima default profile's context,
  * and no colima-myco-r1 context at all.
  */
-const R2_ENDPOINT = "unix:///Users/operator/.colima/default/docker.sock";
+const R2_ENDPOINT = "unix:///var/run/colima-default/docker.sock";
 const R1_CONTEXT = "colima-myco-r1";
 const TAGGED_RUNNER_IMAGE = `${RUNNER_REPO}:835160e1@${RUNNER_DIGEST}`;
 type ContextStore = Record<string, { endpoint: string; images: string[] }>;
@@ -3068,7 +3068,7 @@ describe("#1368: R2 mode takes an explicit docker context", SLOW, () => {
       r2LaunchesInItsContext(DRIVER, {
         ...R2_HOST,
         [R1_CONTEXT]: {
-          endpoint: "unix:///Users/operator/.colima/myco-r1/docker.sock",
+          endpoint: "unix:///var/run/colima-myco-r1/docker.sock",
           images: [],
         },
       }),
