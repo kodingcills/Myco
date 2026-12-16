@@ -23,7 +23,7 @@ export interface InboxFile {
 }
 
 /** Regular, visible files in `dir`, sorted by name, each with its SHA-256. */
-export function scanInbox(dir: string, cache: Map<string, string> = new Map()): InboxFile[] {
+export function scanInbox(dir: string, _cache: Map<string, string> = new Map()): InboxFile[] {
   const out: InboxFile[] = [];
   const entries = readdirSync(dir, { withFileTypes: true })
     .filter((d) => !d.isDirectory() && NAME.test(d.name))
@@ -34,12 +34,9 @@ export function scanInbox(dir: string, cache: Map<string, string> = new Map()): 
     const st = lstatSync(path);
     // lstat, not stat: a symlink is never followed out of the inbox.
     if (!st.isFile() || st.size > MAX_INBOX_FILE_BYTES) continue;
-    const ck = `${path}\0${st.size}\0${st.mtimeMs}\0${st.ino}`;
-    let digest = cache.get(ck);
-    if (!digest) {
-      digest = createHash("sha256").update(readFileSync(path)).digest("hex");
-      cache.set(ck, digest);
-    }
+    // Always hash the bytes directly: coarse filesystem timestamp ticks can leave size, mtime,
+    // ctime and inode unchanged across in-place same-size rewrites, making stat-keyed cache hits stale.
+    const digest = createHash("sha256").update(readFileSync(path)).digest("hex");
     out.push({ name, sha256: digest });
   }
   return out;

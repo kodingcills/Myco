@@ -7,17 +7,19 @@ import {
   chmodSync,
   existsSync,
   linkSync,
+  lstatSync,
   mkdirSync,
   readFileSync,
   realpathSync,
   renameSync,
   symlinkSync,
   unlinkSync,
+  utimesSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { main, parseArgs } from "../../src/archive/cli.ts";
 import {
   type ArchiveOptions,
@@ -35,6 +37,32 @@ import {
 import { parseUtmctlList } from "../../src/archive/macos-probe.ts";
 import { acquireVmLock } from "../../src/integration/vm-lock.ts";
 import { trackedMkdtempSync } from "../helpers/tmp.ts";
+
+const pinnedStats = vi.hoisted(() => new Map<string, { mtimeMs: number; ctimeMs: number }>());
+
+vi.mock("node:fs", async (importOriginal) => {
+  const real = await importOriginal<typeof import("node:fs")>();
+  const lstatSync = ((...args: Parameters<typeof real.lstatSync>) => {
+    const st = (real.lstatSync as (...a: unknown[]) => ReturnType<typeof real.lstatSync>)(...args);
+    const pin = pinnedStats.get(String(args[0]));
+    if (!pin || !st || typeof st !== "object") return st;
+    return Object.assign(Object.create(Object.getPrototypeOf(st)), st, pin);
+  }) as typeof real.lstatSync;
+  return { ...real, default: { ...real, lstatSync }, lstatSync };
+});
+
+vi.mock("node:fs/promises", async (importOriginal) => {
+  const real = await importOriginal<typeof import("node:fs/promises")>();
+  const lstat = (async (...args: Parameters<typeof real.lstat>) => {
+    const st = await (
+      real.lstat as (...a: unknown[]) => Promise<Awaited<ReturnType<typeof real.lstat>>>
+    )(...args);
+    const pin = pinnedStats.get(String(args[0]));
+    if (!pin || !st || typeof st !== "object") return st;
+    return Object.assign(Object.create(Object.getPrototypeOf(st)), st, pin);
+  }) as typeof real.lstat;
+  return { ...real, default: { ...real, lstat }, lstat };
+});
 
 // A fake Drive account name, built at run time so no account-like literal sits in the source.
 const ACCOUNT = ["qzq", "owner", "x7"].join("");
@@ -643,6 +671,115 @@ describe("archive integrity regressions", () => {
     expect(readFileSync(file, "utf8")).toBe("new");
     expect(readFileSync(join(f.archive, "runs/r1/a.bin"), "utf8")).toBe("old");
     expect(existsSync(join(f.archive, MANIFEST_FILE))).toBe(false);
+  });
+
+  it.each(["evict", "isEvicted"] as const)(
+    "keeps same-size source edits made during %s even when mtime and ctime do not advance (coarse FS tick)",
+    async (step) => {
+      const f = fixture();
+      const file = f.write("runs/r1/a.bin", "old");
+      const stBefore = lstatSync(file);
+      pinnedStats.set(file, { mtimeMs: stBefore.mtimeMs, ctimeMs: stBefore.ctimeMs });
+      try {
+        const evict = f.probes.evict;
+        const isEvicted = f.probes.isEvicted;
+        f.probes.evict = async (target) => {
+          if (step === "evict") {
+            writeFileSync(file, "new");
+            utimesSync(file, stBefore.atime, stBefore.mtime);
+          }
+          await evict(target);
+        };
+        f.probes.isEvicted = async (target) => {
+          if (step === "isEvicted") {
+            writeFileSync(file, "new");
+            utimesSync(file, stBefore.atime, stBefore.mtime);
+          }
+          return isEvicted(target);
+        };
+        const report = await runArchive(f.options({ apply: true, sources: [file] }));
+        expect(report.failed).toEqual([{ path: "~/runs/r1/a.bin", reason: "source_changed" }]);
+        expect(report.archived).toEqual([]);
+        expect(readFileSync(file, "utf8")).toBe("new");
+        expect(readFileSync(join(f.archive, "runs/r1/a.bin"), "utf8")).toBe("old");
+        expect(existsSync(join(f.archive, MANIFEST_FILE))).toBe(false);
+        expect(existsSync(join(f.home, ".myco/archive", MANIFEST_FILE))).toBe(false);
+        expect(existsSync(join(f.home, "runs/r1", LOCAL_INDEX_FILE))).toBe(false);
+      } finally {
+        pinnedStats.delete(file);
+      }
+    },
+  );
+
+  it("keeps same-size source edits made after final hash even when mtime and ctime do not advance", async () => {
+    const f = fixture();
+    const file = f.write("runs/r1/a.bin", "old");
+    const stBefore = lstatSync(file);
+    pinnedStats.set(file, { mtimeMs: stBefore.mtimeMs, ctimeMs: stBefore.ctimeMs });
+    let reads = 0;
+    try {
+      const report = await runArchive(
+        f.options({
+          apply: true,
+          sources: [file],
+          async hashFile(path) {
+            const hash = await sha256File(path);
+            if (path === file && ++reads === 2) {
+              writeFileSync(file, "new");
+              utimesSync(file, stBefore.atime, stBefore.mtime);
+            }
+            return hash;
+          },
+        }),
+      );
+      expect(report.failed).toEqual([{ path: "~/runs/r1/a.bin", reason: "source_changed" }]);
+      expect(report.archived).toEqual([]);
+      expect(readFileSync(file, "utf8")).toBe("new");
+    } finally {
+      pinnedStats.delete(file);
+    }
+  });
+
+  it("refuses when the source file or its parent becomes a symlink during evict", async () => {
+    // 1. Source file replaced by a symlink to an identical-content target.
+    const f1 = fixture();
+    const file1 = f1.write("runs/r1/a.bin", "old");
+    const target1 = f1.write("runs/other/copy.bin", "old");
+    const evict1 = f1.probes.evict;
+    f1.probes.evict = async (t) => {
+      unlinkSync(file1);
+      symlinkSync(target1, file1);
+      await evict1(t);
+    };
+    const r1 = await runArchive(f1.options({ apply: true, sources: [file1] }));
+    expect(r1.failed).toEqual([{ path: "~/runs/r1/a.bin", reason: "source_changed" }]);
+    expect(readFileSync(target1, "utf8")).toBe("old");
+
+    // 2. Parent directory replaced by a symlink (same inode + same bytes, only realpath differs).
+    const f2 = fixture();
+    const file2 = f2.write("runs/r1/a.bin", "old");
+    const movedDir = join(f2.home, "runs/r1-moved");
+    const evict2 = f2.probes.evict;
+    f2.probes.evict = async (t) => {
+      renameSync(join(f2.home, "runs/r1"), movedDir);
+      symlinkSync(movedDir, join(f2.home, "runs/r1"));
+      await evict2(t);
+    };
+    const r2 = await runArchive(f2.options({ apply: true, sources: [file2] }));
+    expect(r2.failed).toEqual([{ path: "~/runs/r1/a.bin", reason: "source_changed" }]);
+    expect(readFileSync(join(movedDir, "a.bin"), "utf8")).toBe("old");
+
+    // 3. Source file replaced by a broken symlink (lstat succeeds -> source_changed, not stat_failed).
+    const f3 = fixture();
+    const file3 = f3.write("runs/r1/a.bin", "old");
+    const evict3 = f3.probes.evict;
+    f3.probes.evict = async (t) => {
+      unlinkSync(file3);
+      symlinkSync(join(f3.home, "missing-target"), file3);
+      await evict3(t);
+    };
+    const r3 = await runArchive(f3.options({ apply: true, sources: [file3] }));
+    expect(r3.failed).toEqual([{ path: "~/runs/r1/a.bin", reason: "source_changed" }]);
   });
 
   it("rejects a different final source hash even when metadata matches", async () => {

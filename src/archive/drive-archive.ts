@@ -949,7 +949,7 @@ export async function runArchive(options: ArchiveOptions): Promise<ArchiveReport
         return;
       }
     }
-    if (!sourceStillMatches()) return;
+    if (!(await sourceStillMatches())) return;
     if (!targetStillMatches(targetCheck.info)) return;
 
     const entry: ManifestEntry = {
@@ -985,7 +985,7 @@ export async function runArchive(options: ArchiveOptions): Promise<ArchiveReport
       return;
     }
     if (!targetStillMatches(targetCheck.info)) return;
-    if (!sourceStillMatches()) return;
+    if (!(await sourceStillMatches())) return;
     try {
       rmSync(item.abs);
     } catch {
@@ -1011,15 +1011,34 @@ export async function runArchive(options: ArchiveOptions): Promise<ArchiveReport
       return false;
     }
 
-    function sourceStillMatches(): boolean {
+    async function sourceStillMatches(): Promise<boolean> {
       let current: Stats;
       try {
-        current = lstatSync(item.abs);
+        current = await lstat(item.abs);
       } catch {
         fail("stat_failed");
         return false;
       }
       if (!sameFile(before, current) || resolveRealPath(item.abs) !== item.abs) {
+        fail("source_changed");
+        return false;
+      }
+      // Verify the source bytes directly too: on coarse-mtime filesystems an in-place
+      // same-size rewrite within one timestamp tick leaves dev/ino/size/mtimeMs/ctimeMs unchanged.
+      let digest: string;
+      let after: Stats;
+      try {
+        digest = await sha256File(item.abs);
+        after = await lstat(item.abs);
+      } catch {
+        fail("source_changed");
+        return false;
+      }
+      if (
+        digest !== sourceHash ||
+        !sameFile(before, after) ||
+        resolveRealPath(item.abs) !== item.abs
+      ) {
         fail("source_changed");
         return false;
       }
