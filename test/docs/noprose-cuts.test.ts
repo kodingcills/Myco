@@ -267,11 +267,11 @@ const cuts = readCuts();
 describe("the §7 table reader fails closed (round 2 verifier, B1)", () => {
   const text = auditText();
   const ROW = "| `docs/ci.md` no persisted credentials | **cut** |";
-  const HOSTED = "| `docs/ci.md` GitHub-hosted runners only | keep |";
-  const HOSTED_CUT = "| `docs/ci.md` GitHub-hosted runners only | **cut** |";
+  const KEPT = "| `docs/ci.md` no untrusted interpolation | keep |";
+  const KEPT_CUT = "| `docs/ci.md` no untrusted interpolation | **cut** |";
   const ENTRY = /,\n {2}\{\n {4}"row": "`docs\/ci\.md` no persisted credentials",[\s\S]*?\n {2}\}/;
-  const hostedLine = (t: string) =>
-    t.split("\n").find((l) => l.startsWith(HOSTED_CUT) || l.startsWith(HOSTED)) as string;
+  const keptLine = (t: string) =>
+    t.split("\n").find((l) => l.startsWith(KEPT_CUT) || l.startsWith(KEPT)) as string;
 
   it("reads the real table", () => {
     expect(readTable(text).length).toBeGreaterThan(0);
@@ -284,24 +284,24 @@ describe("the §7 table reader fails closed (round 2 verifier, B1)", () => {
   });
 
   it("a keep row relabelled **cut** with one leading space throws", () => {
-    const t = swap(text, `\n${HOSTED}`, `\n ${HOSTED_CUT}`);
+    const t = swap(text, `\n${KEPT}`, `\n ${KEPT_CUT}`);
     expect(() => readTable(t)).toThrow(/malformed §7 table line/);
   });
 
   it("a keep row relabelled **cut** with its leading `| ` removed throws", () => {
-    const t = swap(text, `\n${HOSTED}`, `\n${HOSTED_CUT.slice(2)}`);
+    const t = swap(text, `\n${KEPT}`, `\n${KEPT_CUT.slice(2)}`);
     expect(() => readTable(t)).toThrow(/malformed §7 table line/);
   });
 
   it("a **cut** row moved into a second table after the list throws", () => {
-    const row = swap(hostedLine(text), HOSTED, HOSTED_CUT);
-    const moved = swap(text, `\n${hostedLine(text)}`, "");
+    const row = swap(keptLine(text), KEPT, KEPT_CUT);
+    const moved = swap(text, `\n${keptLine(text)}`, "");
     const t = `${moved.trimEnd()}\n\n${HEADER}\n|---|---|---|---|---|---|\n${row}\n`;
     expect(() => readTable(t)).toThrow(/outside the one table|after <!-- noprose-cuts -->/);
   });
 
   it("a second table before the list, or a stray `|` line, throws", () => {
-    const row = hostedLine(text);
+    const row = keptLine(text);
     const two = swap(text, `\n${row}`, `\n${row}\n\n${HEADER}\n|---|---|---|---|---|---|`);
     expect(() => readTable(two)).toThrow(/outside the one table/);
     const stray = swap(text, `\n${MARK}`, `\nsee a | b\n\n${MARK}`);
@@ -316,9 +316,9 @@ describe("no-prose P2-6/P2-7 cuts (docs/agent-text-audit.md §7)", () => {
     for (const t of table) expect(DECISIONS, `${t.row}: ${t.decision}`).toContain(t.decision);
   });
 
-  it("§7 has 14 rows, 2 of them **cut** (a forgotten row or cut fails here)", () => {
+  it("§7 has 14 rows, 5 of them **cut** (a forgotten row or cut fails here)", () => {
     expect(table.map((t) => t.decision)).toHaveLength(14);
-    expect(table.filter((t) => t.decision === "**cut**")).toHaveLength(2);
+    expect(table.filter((t) => t.decision === "**cut**")).toHaveLength(5);
   });
 
   it("every path a §7 row names exists, with no line number; each Row cell starts with one", () => {

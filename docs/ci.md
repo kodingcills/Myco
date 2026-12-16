@@ -419,11 +419,7 @@ text, such as a backslash in a double-quoted scalar (a Windows path, a regex); w
 such a value in single quotes. Rule list and rationale:
 [docs/security/public-release-safety.md](security/public-release-safety.md) (M2-14).
 
-- **Least privilege.** Each workflow sets `permissions: contents: read` at the top
-  level and no job widens it. Caching and artifact upload use the runner's Actions
-  runtime token, not `GITHUB_TOKEN` scopes.
-- **Pinned actions.** Every third-party action is pinned to a full commit SHA with
-  its version in a comment. To update one, resolve the new tag's commit
+- **Pinned actions.** To update a pinned action, resolve the new tag's commit
   (`git ls-remote https://github.com/OWNER/REPO 'refs/tags/vX.Y.Z^{}' 'refs/tags/vX.Y.Z'`;
   use the `^{}` line when present) and update the SHA and the comment together.
   `dtolnay/rust-toolchain` has no release tags; pin a commit on its `master` branch
@@ -431,8 +427,6 @@ such a value in single quotes. Rule list and rationale:
 - **No untrusted interpolation.** Event data (`github.base_ref`,
   `github.event.before`, dispatch inputs) reaches scripts through `env:`, not
   `${{ }}` inside `run:`.
-- **GitHub-hosted runners only.** No self-hosted runner is used, so fork code never
-  runs on maintainer hardware.
 - **One source per required check (#836).** Branch protection matches required checks
   by name, so each required name (`scripts/ci-required-checks.json` plus `attribution
   guard`) must be reported by exactly one job, in one workflow file under

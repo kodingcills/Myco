@@ -18,24 +18,36 @@ Rules:
   pull-request-target   no workflow is triggered by `pull_request_target`. It runs with
                         the base repo's secrets and a write token; with PR code checked
                         out that is a takeover. Myco uses `pull_request` only.
-  runner                every job's `runs-on` resolves to GitHub-hosted labels only
-                        (`ubuntu-*`, `macos-*`, `windows-*`). `self-hosted`, any other
-                        label, a runner `group:`, and an expression the script cannot
-                        resolve all fail. `${{ matrix.<key> }}` is resolved from the
-                        job's literal `strategy.matrix` (values and `include`).
+  runner                every job's `runs-on` resolves to an exact allowlisted standard
+                        GitHub-hosted label (`HOSTED_LABELS`), as a single string or a
+                        one-element list of strings. `self-hosted`, any custom label even
+                        with an `ubuntu-`/`macos-`/`windows-` prefix, runner `group:`/`labels:`
+                        objects, multi-label lists, empty lists, non-strings, duplicate/unsure
+                        job keys, and any `runs-on` or `strategy.matrix` expression or
+                        non-literal `include` the script cannot resolve all fail (#1335 B1).
+                        `${{ matrix.<key> }}` is resolved only from a fully literal
+                        `strategy.matrix` via `matrix_combos`.
   workflow-run-write    a workflow triggered by `workflow_run` holds no write
                         permission, at the top level or in any job.
-  top-level-permissions every workflow sets top-level `permissions` to `{}` or a mapping
-                        whose values are all `read` or `none` (no `read-all`,
-                        `write-all` or `write`). Without it the token gets the
-                        repository default, which may be write.
-  job-permissions       no job widens its token to `write`, `write-all` or `read-all`.
+  top-level-permissions every workflow sets top-level `permissions` to `{contents: read}`
+                        or `{}` (exact; no other read or write scopes, no `read-all`,
+                        `write-all`, null, or non-mapping; #1335 B3). Without it the token
+                        gets the repository default, which may be write.
+  job-permissions       every job-level `permissions` (when present) is a subset of the
+                        top-level granted permissions (`{}` or narrowing a top-level scope
+                        to `none`; never adding or widening any scope, including from `{}`
+                        to `read`, and never `write`, `write-all`, `read-all`, null, or a
+                        non-mapping; #1335 B3).
   unpinned-action       every `uses:` of a step or a reusable-workflow job is local
                         (`./...`), `docker://...@sha256:<64 hex>`, or
                         `owner/repo[/path]@<40-hex commit SHA>`. A tag or branch can be
                         moved to new code after review.
-  pin-comment           a SHA-pinned `uses:` line carries a trailing `# <version>`
-                        comment, so a reviewer can see what the SHA is.
+  pin-comment           every SHA-pinned `uses:` (in any YAML spelling: quoted/escaped/
+                        explicit key, flow map, block scalar, next-line value, alias, or
+                        duplicate key, located via composed YAML node marks) sits on one
+                        line with a trailing `# vX.Y.Z` version comment (or an explicitly
+                        listed untagged-action comment such as `dtolnay/rust-toolchain`'s
+                        `# master branch commit`; #1335 B2).
   required-check-unique (#836) each required check name (`scripts/ci-required-checks.json`
                         under --root, plus `attribution guard`) is reported by exactly
                         one check run: one job, in one workflow file, in one matrix
@@ -127,12 +139,36 @@ import yaml
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
-HOSTED_LABEL = re.compile(r"^(ubuntu|macos|windows)-[A-Za-z0-9][A-Za-z0-9._-]*$")
-MATRIX_EXPR = re.compile(r"^\$\{\{\s*matrix\.([A-Za-z0-9_-]+)\s*\}\}$")
+# Exact allowlist of official standard GitHub-hosted runner labels (#1335 B1).
+# Prefix matching (`ubuntu-*`, `macos-*`, `windows-*`) is unsafe: GitHub routes a job to a
+# self-hosted runner by any matching custom label alone.
+HOSTED_LABELS = frozenset({
+    "ubuntu-latest",
+    "ubuntu-24.04",
+    "ubuntu-24.04-arm",
+    "ubuntu-22.04",
+    "ubuntu-22.04-arm",
+    "macos-latest",
+    "macos-15",
+    "macos-15-intel",
+    "macos-14",
+    "macos-13",
+    "windows-latest",
+    "windows-2025",
+    "windows-2022",
+    "windows-11-arm",
+})
+MATRIX_EXPR = re.compile(r"^\$\{\{\s*matrix\.([A-Za-z0-9_-]+)\s*\}\}$", re.IGNORECASE)
 SHA_PIN = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+(/[^@\s]+)?@[0-9a-f]{40}$")
 DOCKER_PIN = re.compile(r"^docker://[^@\s]+@sha256:[0-9a-f]{64}$")
-USES_LINE = re.compile(r"^\s*(-\s+)?uses:\s*['\"]?([^\s'\"#]+)['\"]?\s*(#.*)?$")
-READ_ONLY = {"read", "none"}
+# Pin version comment format (#1335 B2): a concrete release tag (`vX.Y.Z`, with optional
+# prerelease suffix). Actions whose upstream repo has no release tags (docs/ci.md) get an
+# explicit per-action entry instead of loosening the check for every pin.
+VERSION_COMMENT = re.compile(r"^v\d+\.\d+\.\d+(?:-[0-9A-Za-z]+(?:\.[0-9A-Za-z-]+)*)?$")
+UNTAGGED_ACTION_COMMENTS = {
+    "dtolnay/rust-toolchain": re.compile(r"^master branch commit$"),
+}
+PIN_TAIL_COMMENT = re.compile(r"^[ \t]+#(.*)$")
 
 # The required-check list ci.yml's checks come from (scripts/ci-required-green.ts and
 # test/ci-hygiene/test_ci_plan.py read it too), and the sixth required check, which
@@ -294,54 +330,98 @@ def has_write(perms: object) -> bool:
     return False
 
 
-def check_top_permissions(doc: dict, where: str, res: Result) -> None:
+def check_top_permissions(doc: dict, where: str, res: Result) -> dict[str, str]:
+    """(#1335 B3) Top-level `permissions` must be `{contents: read}` or `{}`. Returns the
+    effective granted read scopes (`{"contents": "read"}` or `{}`) for job checks."""
+    if any(isinstance(k, Unsure) and k.text != TOP_LEVEL_ON for k in doc):
+        res.add("top-level-permissions", where, "workflow has a duplicate or unsure top-level key; `permissions` cannot be read")
+        return {}
     if "permissions" not in doc:
         res.add("top-level-permissions", where, "no top-level `permissions`; set `contents: read`")
-        return
+        return {}
     perms = doc["permissions"]
-    if perms is None or perms == {}:
-        return
-    if isinstance(perms, dict):
-        bad = {k: v for k, v in perms.items() if v not in READ_ONLY}
-        if bad:
-            res.add("top-level-permissions", where, f"not read-only: {sorted(bad.items())}")
-        return
-    res.add("top-level-permissions", where, f"`permissions: {perms}` is not least-privilege")
+    if not isinstance(perms, dict):
+        res.add("top-level-permissions", where, f"`permissions: {perms}` must be `{{contents: read}}` or `{{}}`")
+        return {}
+    if any(isinstance(k, Unsure) or isinstance(v, Unsure) for k, v in perms.items()):
+        res.add("top-level-permissions", where, "`permissions` holds a duplicate, tagged, or YAML 1.1-only entry")
+        return {}
+    if perms == {}:
+        return {}
+    if perms == {"contents": "read"}:
+        return {"contents": "read"}
+    res.add("top-level-permissions", where, f"`permissions: {perms}` must be `{{contents: read}}` or `{{}}`")
+    return {}
 
 
-def check_job_permissions(job: dict, where: str, res: Result) -> None:
+def check_job_permissions(job: dict, top_granted: dict[str, str], where: str, res: Result) -> None:
+    """(#1335 B3) A job's `permissions` (when present) must be a subset of top-level granted
+    permissions (`{}` or narrowing a top-level scope to `none`, never adding or widening a scope)."""
+    if any(isinstance(k, Unsure) for k in job):
+        res.add("job-permissions", where, "job has a duplicate or unsure key; `permissions` cannot be read")
+        return
     if "permissions" not in job:
         return
     perms = job["permissions"]
-    if perms in ("write-all", "read-all") or has_write(perms):
-        res.add("job-permissions", where, f"job widens the token: `permissions: {perms}`")
+    if not isinstance(perms, dict):
+        res.add("job-permissions", where, f"job widens or obscures the token: `permissions: {perms}`")
+        return
+    if any(isinstance(k, Unsure) or isinstance(v, Unsure) for k, v in perms.items()):
+        res.add("job-permissions", where, "job `permissions` holds a duplicate, tagged, or YAML 1.1-only entry")
+        return
+    for scope, level in perms.items():
+        if not isinstance(scope, str) or not isinstance(level, str):
+            res.add("job-permissions", where, f"job `permissions` entry `{scope}: {level}` is not text")
+            return
+        if level == "none":
+            if scope not in top_granted:
+                res.add("job-permissions", where, f"job `permissions` names `{scope}` outside top-level `permissions`")
+                return
+            continue
+        if top_granted.get(scope) != level:
+            res.add(
+                "job-permissions",
+                where,
+                f"job widens the token beyond top-level `permissions` ({top_granted}): `{scope}: {level}`",
+            )
+            return
 
 
 def matrix_values(job: dict, key: str) -> list | None:
-    matrix = (job.get("strategy") or {}).get("matrix")
-    if not isinstance(matrix, dict):
+    """(#1335 B1) Every literal value `matrix.<key>` can take across the job's matrix
+    combinations. Fails closed (returns None) whenever the matrix is not fully literal
+    (`matrix_combos` is None or empty) or any combination lacks `key`."""
+    strategy = job.get("strategy")
+    if not isinstance(strategy, dict) or "matrix" not in strategy:
         return None
-    values = matrix.get(key)
-    if values is not None and not isinstance(values, list):
+    combos = matrix_combos(job)
+    if not combos:
         return None
-    out = list(values or [])
-    for entry in matrix.get("include") or []:
-        if isinstance(entry, dict) and key in entry:
-            out.append(entry[key])
-    return out or None
+    out: list = []
+    for combo in combos:
+        hits = [v for k, v in combo.items() if str(k).casefold() == key.casefold()]
+        if len(hits) != 1:
+            return None
+        out.append(hits[0])
+    return out
 
 
 def runner_labels(value: object) -> list[str] | None:
-    """Flatten one runs-on value to its labels, or None if it is not a plain label set."""
+    """Flatten one runs-on value to a single hosted-label candidate, or None if it is not a
+    string or a one-element list of strings (runner groups, empty lists, and multi-label
+    lists fail closed: no standard GitHub-hosted runner takes multiple labels)."""
     if isinstance(value, str):
         return [value]
-    if isinstance(value, list) and all(isinstance(v, str) for v in value):
-        return list(value)
+    if isinstance(value, list) and len(value) == 1 and isinstance(value[0], str):
+        return [value[0]]
     return None
 
 
 def check_runner(job: dict, where: str, res: Result) -> None:
-    if "uses" in job:  # a reusable-workflow call has no runner of its own
+    if any(isinstance(k, Unsure) for k in job):
+        res.add("runner", where, "job has a duplicate or unsure key; `runs-on` cannot be read")
+        return
+    if "uses" in job and "runs-on" not in job:  # a reusable-workflow call has no runner of its own
         return
     runs_on = job.get("runs-on")
     if runs_on is None:
@@ -358,11 +438,11 @@ def check_runner(job: dict, where: str, res: Result) -> None:
     for cand in candidates:
         labels = runner_labels(cand)
         if labels is None:
-            res.add("runner", where, f"`runs-on: {cand}` is not a GitHub-hosted label (runner group?)")
+            res.add("runner", where, f"`runs-on: {cand}` is not a single GitHub-hosted label")
             continue
         for label in labels:
-            if not HOSTED_LABEL.match(label):
-                res.add("runner", where, f"`{label}` is not a GitHub-hosted runner label")
+            if label not in HOSTED_LABELS:
+                res.add("runner", where, f"`{label}` is not an official GitHub-hosted runner label")
 
 
 def scalar_text(value: object) -> object:
@@ -466,8 +546,8 @@ def matrix_combos(job: dict) -> list[dict] | None:
     matrix = strategy["matrix"]
     if not isinstance(matrix, dict) or holds_expression(matrix):
         return None
-    include = matrix.get("include") or []
-    exclude = matrix.get("exclude") or []
+    include = [] if matrix.get("include") is None else matrix.get("include")
+    exclude = [] if matrix.get("exclude") is None else matrix.get("exclude")
     if not isinstance(include, list) or not isinstance(exclude, list):
         return None
     if not all(isinstance(e, dict) for e in include + exclude):
@@ -705,13 +785,101 @@ def check_uses(ref: object, where: str, res: Result, job_level: bool = False) ->
         res.add("unpinned-action", where, f"`{ref}` is not pinned to a full commit SHA")
 
 
-def check_pin_comments(text: str, rel: str, res: Result) -> None:
-    for n, line in enumerate(text.splitlines(), 1):
-        m = USES_LINE.match(line)
-        if m and re.search(r"@[0-9a-f]{40}$", m.group(2)):
-            comment = (m.group(3) or "").lstrip("#").strip()
-            if not comment:
-                res.add("pin-comment", f"{rel}:{n}", f"`{m.group(2)}` has no `# <version>` comment")
+def mapping_pairs(node: yaml.MappingNode, seen: set[int] | None = None):
+    """Every (key_node, value_node) pair of a composed mapping, following `<<` merges."""
+    if seen is None:
+        seen = set()
+    if id(node) in seen:
+        return
+    seen.add(id(node))
+    for k, v in node.value:
+        yield k, v
+        if isinstance(k, yaml.ScalarNode) and k.value == "<<":
+            if isinstance(v, yaml.MappingNode):
+                yield from mapping_pairs(v, seen)
+            elif isinstance(v, yaml.SequenceNode):
+                for item in v.value:
+                    if isinstance(item, yaml.MappingNode):
+                        yield from mapping_pairs(item, seen)
+
+
+def uses_nodes(root: yaml.Node | None, rel: str, workflow: bool):
+    """Every `(key_node, val_node, where)` for a job-level or step-level `uses` entry in
+    the composed YAML tree, regardless of key quoting, escapes, explicit `?`, flow syntax,
+    or duplicate keys."""
+    if not isinstance(root, yaml.MappingNode):
+        return
+    if workflow:
+        for tk, tv in mapping_pairs(root):
+            if not (isinstance(tk, yaml.ScalarNode) and tk.value == "jobs" and isinstance(tv, yaml.MappingNode)):
+                continue
+            for jid_node, job_node in mapping_pairs(tv):
+                if not isinstance(job_node, yaml.MappingNode):
+                    continue
+                jid = jid_node.value if isinstance(jid_node, yaml.ScalarNode) else "<key>"
+                jwhere = f"{rel} job {jid}"
+                for jk, jv in mapping_pairs(job_node):
+                    if not isinstance(jk, yaml.ScalarNode):
+                        continue
+                    if jk.value == "uses":
+                        yield jk, jv, jwhere
+                    elif jk.value == "steps" and isinstance(jv, yaml.SequenceNode):
+                        for i, step_node in enumerate(jv.value, 1):
+                            if not isinstance(step_node, yaml.MappingNode):
+                                continue
+                            for sk, sv in mapping_pairs(step_node):
+                                if isinstance(sk, yaml.ScalarNode) and sk.value == "uses":
+                                    yield sk, sv, f"{jwhere} step {i}"
+    else:
+        for tk, tv in mapping_pairs(root):
+            if not (isinstance(tk, yaml.ScalarNode) and tk.value == "runs" and isinstance(tv, yaml.MappingNode)):
+                continue
+            for rk, rv in mapping_pairs(tv):
+                if isinstance(rk, yaml.ScalarNode) and rk.value == "steps" and isinstance(rv, yaml.SequenceNode):
+                    for i, step_node in enumerate(rv.value, 1):
+                        if not isinstance(step_node, yaml.MappingNode):
+                            continue
+                        for sk, sv in mapping_pairs(step_node):
+                            if isinstance(sk, yaml.ScalarNode) and sk.value == "uses":
+                                yield sk, sv, f"{rel} step {i}"
+
+
+def is_valid_pin_comment(ref: str, comment: str) -> bool:
+    if VERSION_COMMENT.fullmatch(comment):
+        return True
+    slug = ref.split("@", 1)[0].lower()
+    special = UNTAGGED_ACTION_COMMENTS.get(slug)
+    return special is not None and special.fullmatch(comment) is not None
+
+
+def check_pin_comments(text: str, rel: str, res: Result, workflow: bool = True) -> None:
+    """(#1335 B2) Every SHA-pinned `uses` (in any YAML spelling) must sit on one line with a
+    trailing `# vX.Y.Z` version comment (or an explicitly listed untagged-action comment)."""
+    root = compose(text, rel)
+    for k_node, v_node, where in uses_nodes(root, rel, workflow):
+        if not isinstance(v_node, yaml.ScalarNode):
+            continue
+        ref = v_node.value
+        if not SHA_PIN.match(ref):
+            continue
+        line_no = v_node.start_mark.line + 1
+        at = f"{rel}:{line_no}"
+        single_line = (
+            v_node.style not in ("|", ">")
+            and k_node.start_mark.line == k_node.end_mark.line == v_node.start_mark.line == v_node.end_mark.line
+            and v_node.start_mark.index > k_node.end_mark.index
+        )
+        if not single_line:
+            res.add("pin-comment", at, f"`{ref}` ({where}) must be a single-line `uses: <ref> # <version>` pin")
+            continue
+        tail = re.split(r"[\r\n]", text[v_node.end_mark.index:], maxsplit=1)[0]
+        m = PIN_TAIL_COMMENT.fullmatch(tail)
+        if not m:
+            res.add("pin-comment", at, f"`{ref}` ({where}) has no trailing `# <version>` comment")
+            continue
+        comment = m.group(1).strip(" \t")
+        if not comment or not is_valid_pin_comment(ref, comment):
+            res.add("pin-comment", at, f"`{ref}` ({where}) comment `# {comment}` is not a version (`# vX.Y.Z`)")
 
 
 def check_steps(steps: object, where: str, res: Result) -> None:
@@ -992,12 +1160,23 @@ def load(path: str, rel: str) -> tuple[dict, str]:
 
 def check_workflow(path: str, rel: str, res: Result, runs: list[CheckRun]) -> None:
     doc, text = load(path, rel)
+    sure = sure_load(text, rel)
+    if not isinstance(sure, dict):
+        raise ValueError(f"{rel}: not a mapping")
     res.workflows += 1
     on = triggers(doc)
     if "pull_request_target" in on:
         res.add("pull-request-target", rel, "triggered by `pull_request_target`; use `pull_request`")
-    check_top_permissions(doc, rel, res)
+    top_granted = check_top_permissions(sure, rel, res)
     jobs = doc.get("jobs") or {}
+    sure_jobs = sure.get("jobs") if isinstance(sure.get("jobs"), dict) else {}
+    if not isinstance(jobs, dict):
+        res.add("runner", rel, "`jobs` is not a mapping")
+        res.add("job-permissions", rel, "`jobs` is not a mapping")
+        jobs = {}
+    elif any(isinstance(k, Unsure) for k in sure_jobs):
+        res.add("runner", rel, "`jobs` has a duplicate or unsure key; job runners cannot be read")
+        res.add("job-permissions", rel, "`jobs` has a duplicate or unsure key; job permissions cannot be read")
     if "workflow_run" in on:
         holders = [rel] if has_write(doc.get("permissions")) or "permissions" not in doc else []
         holders += [
@@ -1012,12 +1191,17 @@ def check_workflow(path: str, rel: str, res: Result, runs: list[CheckRun]) -> No
         if not isinstance(job, dict):
             res.add("runner", where, "job is not a mapping")
             continue
-        check_job_permissions(job, where, res)
-        check_runner(job, where, res)
+        sure_job = sure_jobs.get(jid)
+        if not isinstance(sure_job, dict):
+            res.add("runner", where, "job cannot be read for certain")
+            res.add("job-permissions", where, "job cannot be read for certain")
+        else:
+            check_job_permissions(sure_job, top_granted, where, res)
+            check_runner(sure_job, where, res)
         if "uses" in job:
             check_uses(job["uses"], where, res, job_level=True)
         check_steps(job.get("steps"), where, res)
-    check_pin_comments(text, rel, res)
+    check_pin_comments(text, rel, res, workflow=True)
     check_workflow_security(text, rel, res)
     runs += workflow_check_runs(text, rel)
 
@@ -1063,7 +1247,7 @@ def check_action(path: str, rel: str, res: Result) -> None:
         image = runs.get("image")
         if isinstance(image, str) and image.startswith("docker://"):
             check_uses(image, rel, res)
-    check_pin_comments(text, rel, res)
+    check_pin_comments(text, rel, res, workflow=False)
     check_no_secrets(text, rel, res)
     sure = sure_load(text, rel)
     check_sure_reading(sure, rel, res, workflow=False)
