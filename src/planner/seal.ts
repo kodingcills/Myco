@@ -27,11 +27,15 @@
  * 3. The seal is the run directory's FIRST seal, not whatever is on disk when a later run
  *    starts (B2-R3, #1263; outer-loop ruling 2026-12-10 07:00Z: the evidence root at run start
  *    is not set-up trust). `sealReferences` keeps the first seal of `<evidenceRoot>/<runId>`
- *    (by its real path) in a seal store outside every evidence root, written once. Only a run
- *    the operator marks as the first (`SealOptions.firstRun`) writes it: nothing in the run
- *    directory can prove it was never used, so a first seal is asked for, never assumed
- *    (verifier round 1 of #1265, B1). A run whose reference files differ from the first seal,
- *    or whose first seal is missing, unreadable or cannot be kept, verifies nothing.
+ *    (by its real path) in a seal store outside every evidence root, written once. Every run on
+ *    a run directory also records that real path as used in the seal store (#1292), whether the
+ *    run seals, reads no reference file, or is refused. Only a run the operator marks as the
+ *    first (`SealOptions.firstRun`) writes the first seal, and only when the run directory is
+ *    neither marked nor recorded as used: nothing in the run directory can prove it was never
+ *    used, so a first seal is asked for, never assumed (verifier round 1 of #1265, B1), and a
+ *    removed marker never makes a used directory usable for `--first-run`. A run whose reference
+ *    files differ from the first seal, or whose first seal or used record is missing, unreadable
+ *    or cannot be kept, verifies nothing.
  */
 import { createHash } from "node:crypto";
 import {
@@ -158,6 +162,8 @@ export const SEAL_STORE_ENV = "MYCO_PLANNER_SEAL_STORE";
 
 export const FIRST_SEAL_SCHEMA = "myco.planner.first-seal/1";
 
+export const USED_RUN_SCHEMA = "myco.planner.used-run/1";
+
 /**
  * The file every sealing run leaves in the run directory. Its presence says the run directory
  * was used before, so a run that asks for a first seal (`firstRun`) there is refused. It only
@@ -225,6 +231,18 @@ function parseFirstSeal(text: string, runDir: string): Map<string, string | null
   return digests;
 }
 
+/** Whether a used-run record is well formed and for `runDir`. */
+function parseUsedRun(text: string, runDir: string): boolean {
+  let raw: unknown;
+  try {
+    raw = JSON.parse(text);
+  } catch {
+    return false;
+  }
+  if (!isPlainObject(raw) || Object.keys(raw).sort().join(",") !== "runDir,schema") return false;
+  return raw.schema === USED_RUN_SCHEMA && raw.runDir === runDir;
+}
+
 class SealRefused extends Error {
   constructor(
     readonly problem: ReferenceProblem,
@@ -280,9 +298,63 @@ function checkReachable(runDir: string, realRunDir: string, file: string): void 
 }
 
 /**
+ * Verify an existing used-run record in the store. Fails closed if it is not a regular file,
+ * cannot be read, or does not match `realRunDir`.
+ */
+function verifyUsedRun(record: string, realRunDir: string): void {
+  let stat: ReturnType<typeof lstatSync>;
+  try {
+    stat = lstatSync(record);
+  } catch {
+    throw unreadable("the run directory's used record could not be read");
+  }
+  if (!stat.isFile()) throw unreadable("the run directory's used record is not readable");
+  let text: string;
+  try {
+    text = readFileSync(record, "utf8");
+  } catch {
+    throw unreadable("the run directory's used record could not be read");
+  }
+  if (!parseUsedRun(text, realRunDir))
+    throw unreadable("the run directory's used record is not readable");
+}
+
+/**
+ * Record `realRunDir` as used in the seal store, or verify its existing record. Returns whether
+ * the run directory was already recorded as used before this call.
+ */
+function recordUsed(record: string, realRunDir: string): boolean {
+  let exists = true;
+  try {
+    lstatSync(record);
+  } catch (error) {
+    if ((error as { code?: unknown }).code !== "ENOENT")
+      throw unreadable("the run directory's used record could not be read");
+    exists = false;
+  }
+  if (exists) {
+    verifyUsedRun(record, realRunDir);
+    return true;
+  }
+  const usedText = `${JSON.stringify({ schema: USED_RUN_SCHEMA, runDir: realRunDir })}\n`;
+  try {
+    writeFileSync(record, usedText, { flag: "wx", mode: 0o444 });
+    return false;
+  } catch (error) {
+    if ((error as { code?: unknown }).code === "EEXIST") {
+      verifyUsedRun(record, realRunDir);
+      return true;
+    }
+    throw unreadable("the run directory's used record could not be written");
+  }
+}
+
+/**
  * The run directory's first seal: written once, only by a run the operator marks as the
- * first (`firstRun`), never overwritten. Every other run's digests must match it file for
- * file. Throws `SealRefused` when they do not, when it is missing, or when it cannot be kept.
+ * first (`firstRun`), never overwritten. Every run directory is also recorded as used in the
+ * store (even if refused or reading no reference files). Every other run's digests must match
+ * the first seal file for file. Throws `SealRefused` when they do not, when it is missing, or
+ * when it or the used record cannot be kept.
  */
 function firstSeal(
   root: string,
@@ -298,19 +370,22 @@ function firstSeal(
   // directory is refused by mistake-proofing even when this run is refused.
   const marker = join(realRunDir, SEALED_MARKER);
   let markedBefore = true;
+  let markerProblem: unknown;
   try {
     lstatSync(marker);
-  } catch {
-    markedBefore = false;
+  } catch (error) {
+    if ((error as { code?: unknown }).code !== "ENOENT") markerProblem = error;
+    else markedBefore = false;
   }
-  if (!markedBefore)
-    writeFileSync(marker, "used by myco plan run; see docs/planner/plan-run.md\n", {
-      flag: "wx",
-    });
-  // A run that reads no reference evidence has nothing to tie to a first seal.
-  if (!firstRun && now.size === 0) return;
-  if (firstRun && markedBefore)
-    throw unreadable("a first run was asked for on a run directory that was used before");
+  if (!markedBefore) {
+    try {
+      writeFileSync(marker, "used by myco plan run; see docs/planner/plan-run.md\n", {
+        flag: "wx",
+      });
+    } catch (error) {
+      markerProblem = error;
+    }
+  }
 
   mkdirSync(store, { recursive: true, mode: 0o700 });
   const realRoot = realpathSync(root);
@@ -322,10 +397,20 @@ function firstSeal(
     [realRunDir, realStore],
   ] as const)
     if (within(a, b)) throw unreadable("the seal store and the evidence root overlap");
+
+  const dirKey = createHash("sha256").update(realRunDir).digest("hex");
+  const usedBefore = recordUsed(join(realStore, `${dirKey}.used.json`), realRunDir);
+  if (markerProblem !== undefined) throw markerProblem;
+
+  if (firstRun && (markedBefore || usedBefore))
+    throw unreadable("a first run was asked for on a run directory that was used before");
   if (linksIntoStore(realRunDir, realStore))
     throw unreadable("a symlink in the run directory reaches the seal store");
+  // A run that reads no reference evidence (and is not `--first-run`) has nothing to tie to a
+  // first seal, though it has already been recorded as used in the store above.
+  if (!firstRun && now.size === 0) return;
 
-  const record = join(realStore, `${createHash("sha256").update(realRunDir).digest("hex")}.json`);
+  const record = join(realStore, `${dirKey}.json`);
   const compare = (text: string) => {
     const first = parseFirstSeal(text, realRunDir);
     if (first === undefined) throw unreadable("the run directory's first seal is not readable");
@@ -344,8 +429,11 @@ function firstSeal(
   };
   let text: string | undefined;
   try {
+    const stat = lstatSync(record);
+    if (!stat.isFile()) throw unreadable("the run directory's first seal is not readable");
     text = readFileSync(record, "utf8");
   } catch (error) {
+    if (error instanceof SealRefused) throw error;
     if ((error as { code?: unknown }).code !== "ENOENT")
       throw unreadable("the run directory's first seal could not be read");
   }
@@ -392,9 +480,11 @@ function writeOnce(
  * acts on any step. It reads every registered reference file's digest, then ties them to the
  * run directory's first seal in the seal store (`SealOptions.store`):
  *
+ * - Every run records the run directory as used in the seal store (`<sha256>.used.json`), whether
+ *   the run seals, reads no reference file, or is refused.
  * - A run with `firstRun` writes the run directory's first seal (once, never overwritten). It
- *   is refused when the store already holds one for the run directory, or the run directory
- *   carries `SEALED_MARKER` from an earlier run.
+ *   is refused when the store already holds one or a used record for the run directory, or the
+ *   run directory carries `SEALED_MARKER` from an earlier run.
  * - Every other run on the same run directory (the same real path of
  *   `<evidenceRoot>/<runId>`) must find every reference file in that first seal with the same
  *   digest. It never writes a first seal.

@@ -13,7 +13,20 @@
  * - #1264 notes 1 and 2: the gate-read rule refuses a result that does not show the seed read,
  *   and the fresh read after the gate catches a seed changed once the gate has decided.
  */
-import { mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync } from "node:fs";
+import { createHash } from "node:crypto";
+import {
+  chmodSync,
+  linkSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  symlinkSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -37,6 +50,7 @@ import {
   SEAL_STORE_ENV,
   SEALED_MARKER,
   sealReferences,
+  sealRefusal,
 } from "../../src/planner/seal.ts";
 import { ap, pptx, rPr, type SlideParts, solid, sp } from "../gate/ooxml-fixtures.ts";
 import {
@@ -82,7 +96,16 @@ function tempDir(prefix: string): string {
 /** The first seals in this test's store: one file per sealed run directory. */
 const sealsInStore = () => {
   try {
-    return readdirSync(store);
+    return readdirSync(store).filter((name) => !name.endsWith(".used.json"));
+  } catch {
+    return [];
+  }
+};
+
+/** The used-run records in this test's store: one file per used run directory. */
+const usedInStore = () => {
+  try {
+    return readdirSync(store).filter((name) => name.endsWith(".used.json"));
   } catch {
     return [];
   }
@@ -374,6 +397,7 @@ describe("#1279: an unreadable input file exits 3 (usage), never 9, on every age
           expect(onDisk(ws, SEED_FILE)).toEqual(SEED);
           expect(exists(join(ws.evidenceRoot, RUN_ID, SEALED_MARKER))).toBe(false);
           expect(sealsInStore()).toEqual([]);
+          expect(usedInStore()).toEqual([]);
         });
 
   it("the process entry: a missing --plan sets exit code 3, not 9, on every agent path", async () => {
@@ -505,6 +529,7 @@ describe("#1266 N1: a run whose seal is refused stops before the worker acts", (
     expect(trace.rounds).toEqual([]);
     expect(trace.verified).toEqual([]);
     expect(sealsInStore()).toEqual([]);
+    expect(usedInStore()).toHaveLength(1);
 
     expect(again.code).toBe(PLAN_RUN_EXIT.STEP_UNCERTAIN);
     expect(again.seen.agent).toEqual([]);
@@ -661,12 +686,14 @@ describe("#1266 N2: a firstRun field in a file or the environment never causes a
   it("first-run variables in the environment", async () => {
     const ws = workspace();
     notSealed(await withFirstRunEnv(() => planRun(ws, { firstRun: false })));
+    expect(usedInStore()).toHaveLength(1);
   });
 
   it("control: --first-run itself writes exactly one first seal", async () => {
     const ws = workspace();
     expect((await planRun(ws)).code).toBe(PLAN_RUN_EXIT.ALL_VERIFIED);
     expect(sealsInStore()).toHaveLength(1);
+    expect(usedInStore()).toHaveLength(1);
   });
 });
 
@@ -755,5 +782,415 @@ describe("#1264 note 2: planGate's fresh read after the gate catches a seed chan
     const result = await gate.check("title-note", "done");
     expect(result.verdict).toBe("verified");
     expect(result.accepted).toBe(true);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// #1292 (#1266 option 2): the seal store records every run directory as used
+// ---------------------------------------------------------------------------
+
+describe("#1292: the seal store records every run directory as used", () => {
+  it("repro (sealReferences): a refused seal, marker removed by hand, then firstRun: true on the same directory is refused", async () => {
+    const root = tempDir("myco-plan-1292-seal-");
+    seedEvidence(root);
+    const parsed = parsePlan(JSON.stringify(PLAN));
+    if (!parsed.ok) throw new Error(`expected ok, got ${parsed.code}`);
+    const tasks = buildRegistry(planTaskEntries(parsed.plan));
+    const reader = fileEvidenceReader(root);
+
+    const first = await sealReferences(tasks, reader, RUN_ID, {
+      evidenceRoot: root,
+      store,
+      firstRun: false,
+    });
+    expect(sealRefusal(first)).toMatchObject({ code: "FIXTURE_UNREADABLE" });
+
+    // Remove the run-directory marker by hand; the seal store itself must still refuse firstRun.
+    rmSync(join(root, RUN_ID, SEALED_MARKER), { force: true });
+
+    const second = await sealReferences(tasks, reader, RUN_ID, {
+      evidenceRoot: root,
+      store,
+      firstRun: true,
+    });
+    expect(sealRefusal(second)).toMatchObject({ code: "FIXTURE_UNREADABLE" });
+    expect(sealsInStore().filter((name) => !name.endsWith(".used.json"))).toEqual([]);
+  });
+
+  it("repro (myco plan run): a refused seal, marker removed by hand, then --first-run on the same directory is refused before acting", async () => {
+    const ws = workspace();
+    const agentFile = redAgent(ws);
+    const first = await planRun(ws, { agentFile, firstRun: false });
+    expect(first.code).toBe(PLAN_RUN_EXIT.STEP_UNCERTAIN);
+    expect(first.seen.agent).toEqual([]);
+
+    // Remove the marker by hand and forge the seed/deck to verify the second guard stops it.
+    rmSync(join(ws.evidenceRoot, RUN_ID, SEALED_MARKER), { force: true });
+    put(ws.evidenceRoot, join(RUN_ID, SEED_FILE), RED_SEED);
+    put(ws.evidenceRoot, join(RUN_ID, FILE), RED_SEED);
+
+    const second = await planRun(ws, { agentFile, firstRun: true });
+    expect(second.code).toBe(PLAN_RUN_EXIT.STEP_UNCERTAIN);
+    expect(second.seen.agent).toEqual([]);
+    const trace = JSON.parse(second.out);
+    expect(trace.refusal).toMatchObject({ stage: "seal", code: "FIXTURE_UNREADABLE" });
+    expect(trace.verified).toEqual([]);
+    expect(sealsInStore()).toEqual([]);
+    expect(usedInStore()).toHaveLength(1);
+  });
+
+  function officeTasks() {
+    const parsed = parsePlan(JSON.stringify(PLAN));
+    if (!parsed.ok) throw new Error(`expected ok, got ${parsed.code}`);
+    return buildRegistry(planTaskEntries(parsed.plan));
+  }
+
+  function noRefPlan() {
+    return {
+      schema: PLAN.schema,
+      steps: [{ ...PLAN.steps[1], dependsOn: [] }],
+    };
+  }
+
+  function noRefTasks() {
+    const parsed = parsePlan(JSON.stringify(noRefPlan()));
+    if (!parsed.ok) throw new Error(`expected ok, got ${parsed.code}`);
+    return buildRegistry(planTaskEntries(parsed.plan));
+  }
+
+  it("a directory with a valid first seal, marker removed by hand, then --first-run is refused; a plain retry still verifies", async () => {
+    const ws = workspace();
+    const first = await planRun(ws, { firstRun: true });
+    expect(first.code).toBe(PLAN_RUN_EXIT.ALL_VERIFIED);
+
+    // Reset deck to seed and delete the run-directory marker by hand.
+    put(ws.evidenceRoot, join(RUN_ID, FILE), SEED);
+    rmSync(join(ws.evidenceRoot, RUN_ID, SEALED_MARKER), { force: true });
+
+    const secondFirstRun = await planRun(ws, { firstRun: true });
+    expect(secondFirstRun.code).toBe(PLAN_RUN_EXIT.STEP_UNCERTAIN);
+    expect(secondFirstRun.seen.agent).toEqual([]);
+    expect(secondFirstRun.err).not.toContain(ws.evidenceRoot);
+    expect(secondFirstRun.err).not.toContain(store);
+
+    // Normal retry without --first-run still verifies against the stored first seal.
+    const retry = await planRun(ws, { firstRun: false });
+    expect(retry.code).toBe(PLAN_RUN_EXIT.ALL_VERIFIED);
+    expect(retry.seen.agent).toEqual(["title-note", "log-done"]);
+  });
+
+  it("a directory with a refused --first-run (hard-linked seed, or symlink into store), marker and link removed, then --first-run is refused", async () => {
+    // Case A: refused by checkReachable (hard-linked seed).
+    const ws = workspace();
+    const hardTarget = join(ws.evidenceRoot, RUN_ID, "osworld/home/user/Desktop/hard.pptx");
+    put(ws.evidenceRoot, join(RUN_ID, "osworld/home/user/Desktop/hard.pptx"), SEED);
+    const seedPath = join(ws.evidenceRoot, RUN_ID, SEED_FILE);
+    rmSync(seedPath);
+    linkSync(hardTarget, seedPath);
+
+    const refusedHard = await planRun(ws, { firstRun: true });
+    expect(refusedHard.code).toBe(PLAN_RUN_EXIT.STEP_UNCERTAIN);
+    expect(refusedHard.seen.agent).toEqual([]);
+
+    // Clean up the hard link and delete the marker, then retry --first-run.
+    rmSync(hardTarget);
+    rmSync(join(ws.evidenceRoot, RUN_ID, SEALED_MARKER), { force: true });
+    const afterHard = await planRun(ws, { firstRun: true });
+    expect(afterHard.code).toBe(PLAN_RUN_EXIT.STEP_UNCERTAIN);
+    expect(afterHard.seen.agent).toEqual([]);
+
+    // Case B: refused by linksIntoStore (symlink into store), via sealReferences.
+    const linkStore = tempDir("myco-plan-1292-link-store-dir-");
+    const root = tempDir("myco-plan-1292-link-store-");
+    seedEvidence(root);
+    const tasks = officeTasks();
+    const reader = fileEvidenceReader(root);
+    const linkInRun = join(root, RUN_ID, "osworld/home/user/link-to-store");
+    symlinkSync(linkStore, linkInRun);
+
+    const refusedLink = await sealReferences(tasks, reader, RUN_ID, {
+      evidenceRoot: root,
+      store: linkStore,
+      firstRun: true,
+    });
+    expect(sealRefusal(refusedLink)).toMatchObject({ code: "FIXTURE_UNREADABLE" });
+    expect(readdirSync(linkStore).filter((name) => !name.endsWith(".used.json"))).toEqual([]);
+
+    // Remove both the symlink and the marker; a later firstRun: true is still refused.
+    unlinkSync(linkInRun);
+    rmSync(join(root, RUN_ID, SEALED_MARKER), { force: true });
+    const afterLink = await sealReferences(tasks, reader, RUN_ID, {
+      evidenceRoot: root,
+      store: linkStore,
+      firstRun: true,
+    });
+    expect(sealRefusal(afterLink)).toMatchObject({ code: "FIXTURE_UNREADABLE" });
+    expect(readdirSync(linkStore).filter((name) => !name.endsWith(".used.json"))).toEqual([]);
+  });
+
+  it("a no-reference-file run records used in the store: marker deleted and seed forged, later --first-run is refused, while a plain no-ref retry still verifies", async () => {
+    // End-to-end myco plan run: run 1 uses a no-reference plan, then worker forges seed and deletes marker.
+    const ws = workspace(noRefPlan());
+    put(
+      ws.work,
+      "agent-noref.json",
+      JSON.stringify({
+        schema: "myco.planner.agent-script/1",
+        steps: { "log-done": { claim: "done", writes: [STORE_WRITE] } },
+      }),
+    );
+    const noRefAgent = join(ws.work, "agent-noref.json");
+    const first = await planRun(ws, { agentFile: noRefAgent, firstRun: false });
+    expect(first.code).toBe(PLAN_RUN_EXIT.ALL_VERIFIED);
+    expect(sealsInStore()).toEqual([]);
+    expect(usedInStore()).toHaveLength(1);
+
+    // Control: a plain retry of the no-reference plan still verifies.
+    put(ws.evidenceRoot, join(RUN_ID, "store.json"), JSON.stringify({ items: [] }));
+    const plainRetry = await planRun(ws, { agentFile: noRefAgent, firstRun: false });
+    expect(plainRetry.code).toBe(PLAN_RUN_EXIT.ALL_VERIFIED);
+
+    // Now forge the seed, delete the marker, and try --first-run with the office plan: refused!
+    rmSync(join(ws.evidenceRoot, RUN_ID, SEALED_MARKER), { force: true });
+    put(ws.evidenceRoot, join(RUN_ID, SEED_FILE), RED_SEED);
+    put(ws.evidenceRoot, join(RUN_ID, FILE), RED_SEED);
+    const forgedOffice = await planRun(ws, { agentFile: redAgent(ws), firstRun: true });
+    expect(forgedOffice.code).toBe(PLAN_RUN_EXIT.STEP_UNCERTAIN);
+    expect(forgedOffice.seen.agent).toEqual([]);
+    expect(sealsInStore()).toEqual([]);
+
+    // Direct sealReferences check for no-reference-file plan too.
+    const root = tempDir("myco-plan-1292-noref-api-");
+    seedEvidence(root);
+    const reader = fileEvidenceReader(root);
+    const apiFirst = await sealReferences(noRefTasks(), reader, RUN_ID, {
+      evidenceRoot: root,
+      store,
+      firstRun: false,
+    });
+    expect(sealRefusal(apiFirst)).toBeUndefined();
+    rmSync(join(root, RUN_ID, SEALED_MARKER), { force: true });
+    const apiSecond = await sealReferences(officeTasks(), reader, RUN_ID, {
+      evidenceRoot: root,
+      store,
+      firstRun: true,
+    });
+    expect(sealRefusal(apiSecond)).toMatchObject({ code: "FIXTURE_UNREADABLE" });
+  });
+
+  it("marker never written (read-only runDir) or marker replaced still records used and refuses later --first-run", async () => {
+    const root = tempDir("myco-plan-1292-nomarker-");
+    seedEvidence(root);
+    const runDir = join(root, RUN_ID);
+    const tasks = officeTasks();
+    const reader = fileEvidenceReader(root);
+
+    // Make runDir read-only so SEALED_MARKER cannot be written on the first call.
+    chmodSync(runDir, 0o555);
+    try {
+      const first = await sealReferences(tasks, reader, RUN_ID, {
+        evidenceRoot: root,
+        store,
+        firstRun: true,
+      });
+      expect(sealRefusal(first)).toMatchObject({ code: "FIXTURE_UNREADABLE" });
+    } finally {
+      chmodSync(runDir, 0o755);
+    }
+    expect(exists(join(runDir, SEALED_MARKER))).toBe(false);
+
+    // Now runDir is writable and has no marker; firstRun: true must still be refused via store.
+    const second = await sealReferences(tasks, reader, RUN_ID, {
+      evidenceRoot: root,
+      store,
+      firstRun: true,
+    });
+    expect(sealRefusal(second)).toMatchObject({ code: "FIXTURE_UNREADABLE" });
+    expect(sealsInStore()).toEqual([]);
+
+    // Replace the marker with an arbitrary file; still refused.
+    writeFileSync(join(runDir, SEALED_MARKER), "forged marker\n");
+    const third = await sealReferences(tasks, reader, RUN_ID, {
+      evidenceRoot: root,
+      store,
+      firstRun: true,
+    });
+    expect(sealRefusal(third)).toMatchObject({ code: "FIXTURE_UNREADABLE" });
+  });
+
+  it("symlink or alternate spelling pointing to the same real directory is refused via the same canonical key", async () => {
+    const ws = workspace();
+    const first = await planRun(ws, { firstRun: false });
+    expect(first.code).toBe(PLAN_RUN_EXIT.STEP_UNCERTAIN);
+
+    rmSync(join(ws.evidenceRoot, RUN_ID, SEALED_MARKER), { force: true });
+
+    // Alternate spelling of evidenceRoot (../<basename>) in myco plan run --first-run.
+    const sub = join(ws.evidenceRoot, "sub");
+    mkdirSync(sub);
+    const altRoot = join(sub, "..");
+    const altWs: Workspace = { ...ws, evidenceRoot: altRoot };
+    const altRun = await planRun(altWs, { firstRun: true });
+    expect(altRun.code).toBe(PLAN_RUN_EXIT.STEP_UNCERTAIN);
+    expect(altRun.seen.agent).toEqual([]);
+
+    // Symlinked evidenceRoot in myco plan run --first-run.
+    rmSync(join(ws.evidenceRoot, RUN_ID, SEALED_MARKER), { force: true });
+    const rootLink = join(ws.work, "evidence-link");
+    symlinkSync(ws.evidenceRoot, rootLink);
+    const linkedWs: Workspace = { ...ws, evidenceRoot: rootLink };
+    const linkedRun = await planRun(linkedWs, { firstRun: true });
+    expect(linkedRun.code).toBe(PLAN_RUN_EXIT.STEP_UNCERTAIN);
+    expect(linkedRun.seen.agent).toEqual([]);
+
+    // Symlinked run directory under another evidenceRoot via sealReferences.
+    rmSync(join(ws.evidenceRoot, RUN_ID, SEALED_MARKER), { force: true });
+    const otherRoot = tempDir("myco-plan-1292-symlink-root-");
+    symlinkSync(join(ws.evidenceRoot, RUN_ID), join(otherRoot, RUN_ID));
+    const symlinked = await sealReferences(officeTasks(), fileEvidenceReader(otherRoot), RUN_ID, {
+      evidenceRoot: otherRoot,
+      store,
+      firstRun: true,
+    });
+    expect(sealRefusal(symlinked)).toMatchObject({ code: "FIXTURE_UNREADABLE" });
+    expect(sealsInStore()).toEqual([]);
+  });
+
+  it("retry (without --first-run) on a directory that previously had only a refused seal stays refused", async () => {
+    const ws = workspace();
+    const first = await planRun(ws, { firstRun: false });
+    expect(first.code).toBe(PLAN_RUN_EXIT.STEP_UNCERTAIN);
+
+    // Retry with marker kept.
+    const retry1 = await planRun(ws, { firstRun: false });
+    expect(retry1.code).toBe(PLAN_RUN_EXIT.STEP_UNCERTAIN);
+    expect(retry1.seen.agent).toEqual([]);
+
+    // Retry with marker removed.
+    rmSync(join(ws.evidenceRoot, RUN_ID, SEALED_MARKER), { force: true });
+    const retry2 = await planRun(ws, { firstRun: false });
+    expect(retry2.code).toBe(PLAN_RUN_EXIT.STEP_UNCERTAIN);
+    expect(retry2.seen.agent).toEqual([]);
+    expect(sealsInStore()).toEqual([]);
+  });
+
+  it("store write/read failure or corrupt used record fails closed without leaking host paths", async () => {
+    const tasks = officeTasks();
+
+    // 1. Unwritable store (path traverses a regular file -> mkdirSync fails even as root).
+    const blocker = join(tempDir("myco-plan-1292-badstore-"), "file");
+    writeFileSync(blocker, "not a dir");
+    const badStore = join(blocker, "seals");
+    const root1 = tempDir("myco-plan-1292-unwritable-");
+    seedEvidence(root1);
+    const unwritable = await sealReferences(tasks, fileEvidenceReader(root1), RUN_ID, {
+      evidenceRoot: root1,
+      store: badStore,
+      firstRun: true,
+    });
+    const unwritableRefusal = sealRefusal(unwritable);
+    expect(unwritableRefusal).toMatchObject({ code: "FIXTURE_UNREADABLE" });
+    expect(unwritableRefusal?.detail).not.toContain(root1);
+    expect(unwritableRefusal?.detail).not.toContain(badStore);
+
+    // 2. Read-only store directory fails closed when a used record cannot be written,
+    // including for a no-reference-file run (firstRun: false, now.size === 0).
+    const roStore = tempDir("myco-plan-1292-rostore-");
+    const root2 = tempDir("myco-plan-1292-ro-");
+    seedEvidence(root2);
+    chmodSync(roStore, 0o555);
+    try {
+      const roSeal = await sealReferences(tasks, fileEvidenceReader(root2), RUN_ID, {
+        evidenceRoot: root2,
+        store: roStore,
+        firstRun: true,
+      });
+      const roRefusal = sealRefusal(roSeal);
+      expect(roRefusal).toMatchObject({ code: "FIXTURE_UNREADABLE" });
+      expect(roRefusal?.detail).not.toContain(root2);
+      expect(roRefusal?.detail).not.toContain(roStore);
+
+      const roNoRef = await sealReferences(noRefTasks(), fileEvidenceReader(root2), RUN_ID, {
+        evidenceRoot: root2,
+        store: roStore,
+        firstRun: false,
+      });
+      expect(sealRefusal(roNoRef)).toMatchObject({ code: "FIXTURE_UNREADABLE" });
+    } finally {
+      chmodSync(roStore, 0o755);
+    }
+
+    // 3. Corrupt, wrong-runDir, directory, and symlinked used records fail closed on both
+    // firstRun and retry (including on a directory that already has a valid first seal).
+    const makeUsedPath = (root: string) => {
+      const key = createHash("sha256")
+        .update(realpathSync(join(root, RUN_ID)))
+        .digest("hex");
+      return join(store, `${key}.used.json`);
+    };
+
+    const cases: Array<[string, (usedPath: string, realRunDir: string) => void]> = [
+      ["corrupt JSON", (p) => writeFileSync(p, "{not json")],
+      [
+        "wrong runDir",
+        (p) =>
+          writeFileSync(
+            p,
+            JSON.stringify({ schema: "myco.planner.used-run/1", runDir: "/elsewhere" }),
+          ),
+      ],
+      [
+        "wrong schema",
+        (p) =>
+          writeFileSync(
+            p,
+            JSON.stringify({ schema: "myco.planner.used-run/99", runDir: "/whatever" }),
+          ),
+      ],
+      ["directory", (p) => mkdirSync(p)],
+      [
+        "symlink to valid used JSON",
+        (p, realRunDir) => {
+          const target = join(tempDir("myco-plan-1292-symtarget-"), "used.json");
+          writeFileSync(
+            target,
+            JSON.stringify({ schema: "myco.planner.used-run/1", runDir: realRunDir }),
+          );
+          symlinkSync(target, p);
+        },
+      ],
+    ];
+
+    for (const [label, corrupt] of cases) {
+      const root = tempDir("myco-plan-1292-corrupt-");
+      seedEvidence(root);
+      const reader = fileEvidenceReader(root);
+      // Seal validly first so retry (firstRun: false) would otherwise succeed.
+      const valid = await sealReferences(tasks, reader, RUN_ID, {
+        evidenceRoot: root,
+        store,
+        firstRun: true,
+      });
+      expect(sealRefusal(valid), label).toBeUndefined();
+
+      const usedPath = makeUsedPath(root);
+      rmSync(usedPath, { recursive: true, force: true });
+      corrupt(usedPath, realpathSync(join(root, RUN_ID)));
+
+      for (const firstRun of [true, false]) {
+        rmSync(join(root, RUN_ID, SEALED_MARKER), { force: true });
+        const seal = await sealReferences(tasks, reader, RUN_ID, {
+          evidenceRoot: root,
+          store,
+          firstRun,
+        });
+        const refusal = sealRefusal(seal);
+        expect(refusal, `${label} firstRun=${firstRun}`).toMatchObject({
+          code: "FIXTURE_UNREADABLE",
+        });
+        expect(refusal?.detail).not.toContain(root);
+        expect(refusal?.detail).not.toContain(store);
+      }
+    }
   });
 });

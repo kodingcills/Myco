@@ -585,21 +585,28 @@ describe("myco plan propose: --out and side effects", () => {
   });
 
   it("propose registers, approves, seals and runs nothing", async () => {
-    const root = tmpdir();
-    const walk = (dir: string): string[] =>
-      readdirSync(dir, { withFileTypes: true }).flatMap((e) => {
-        const p = join(dir, e.name);
-        return e.isDirectory() ? [relative(root, p), ...walk(p)] : [relative(root, p)];
-      });
-    const args = argv();
-    const before = new Set(walk(root));
-    const r = await propose(args, [reply(PLAN_TEXT)]);
-    expect(r.code).toBe(0);
-    const added = walk(root).filter((p) => !before.has(p));
-    expect(added).toEqual([relative(root, flag(args, "--out"))]);
-    expect(gateBuilt).not.toHaveBeenCalled();
-    expect(sealed).not.toHaveBeenCalled();
-    expect(readdirSync(process.env.MYCO_PLANNER_SEAL_STORE as string)).toEqual([]);
+    const emptyStore = tempDir("myco-propose-seals-empty-");
+    const prevStore = process.env.MYCO_PLANNER_SEAL_STORE;
+    process.env.MYCO_PLANNER_SEAL_STORE = emptyStore;
+    try {
+      const root = tmpdir();
+      const walk = (dir: string): string[] =>
+        readdirSync(dir, { withFileTypes: true }).flatMap((e) => {
+          const p = join(dir, e.name);
+          return e.isDirectory() ? [relative(root, p), ...walk(p)] : [relative(root, p)];
+        });
+      const args = argv();
+      const before = new Set(walk(root));
+      const r = await propose(args, [reply(PLAN_TEXT)]);
+      expect(r.code).toBe(0);
+      const added = walk(root).filter((p) => !before.has(p));
+      expect(added).toEqual([relative(root, flag(args, "--out"))]);
+      expect(gateBuilt).not.toHaveBeenCalled();
+      expect(sealed).not.toHaveBeenCalled();
+      expect(readdirSync(emptyStore)).toEqual([]);
+    } finally {
+      process.env.MYCO_PLANNER_SEAL_STORE = prevStore;
+    }
   });
 
   it("flag errors exit 3 before the key is read", async () => {
