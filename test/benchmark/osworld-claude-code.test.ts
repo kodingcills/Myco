@@ -600,11 +600,24 @@ describe("harness faults are never agent outcomes (#954 item 1)", () => {
     expect(R.shim.relayFaults).toEqual({
       notJson: "SHIM_ERROR RELAY_REPLY_MALFORMED",
       notResult: "SHIM_ERROR RELAY_REPLY_MALFORMED",
+      empty: "SHIM_ERROR RELAY_REPLY_MALFORMED",
       codes: ["RELAY_UNAVAILABLE", "RELAY_REPLY_TOO_LARGE", "RELAY_REPLY_MALFORMED"],
     });
     expect(R.shim.latched).toEqual({
       first: { content: [{ type: "text", text: "SHIM_ERROR RELAY_UNAVAILABLE" }], isError: true },
       next: { content: [{ type: "text", text: "SHIM_ERROR RELAY_UNAVAILABLE" }], isError: true },
+      relayed: 1,
+      steps: 0,
+    });
+    expect(R.shim.latchedMalformed).toEqual({
+      first: {
+        content: [{ type: "text", text: "SHIM_ERROR RELAY_REPLY_MALFORMED" }],
+        isError: true,
+      },
+      next: {
+        content: [{ type: "text", text: "SHIM_ERROR RELAY_REPLY_MALFORMED" }],
+        isError: true,
+      },
       relayed: 1,
       steps: 0,
     });
