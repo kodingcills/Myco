@@ -15,7 +15,7 @@
  */
 
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -47,6 +47,7 @@ import {
   SUBSCRIPTION_SPAWN_UNAVAILABLE,
   type SubscriptionSeam,
 } from "../../src/planner/cli.ts";
+import type { RunEventsIo } from "../../src/planner/events.ts";
 import { LIVE_MODEL } from "../../src/planner/live-agent.ts";
 import type { DesktopEffect, PlanDesktop } from "../../src/planner/real-agent.ts";
 import { type AgentStep, PlanHarnessFault } from "../../src/planner/run.ts";
@@ -285,7 +286,10 @@ async function run(
   ws: Workspace,
   agentArgs: readonly string[],
   live: PlanRunLive | undefined,
-  opts: { readonly firstRun?: boolean } = {},
+  opts: {
+    readonly firstRun?: boolean;
+    readonly eventsIo?: (traceFile: string) => RunEventsIo;
+  } = {},
 ) {
   const seen = { agent: [] as string[], gate: [] as string[], registered: [] as string[] };
   const hooks: PlanRunHooks = {
@@ -316,6 +320,8 @@ async function run(
     { out: (t) => (out += t), err: (t) => (err += t) },
     hooks,
     live,
+    undefined,
+    opts.eventsIo?.(traceFile),
   );
   return { code, trace: out === "" ? null : JSON.parse(out), out, err, seen, traceFile };
 }
@@ -331,6 +337,7 @@ async function subRun(
     dirs?: ReturnType<typeof workdirs>;
     seam?: Partial<SubscriptionSeam>;
     firstRun?: boolean;
+    eventsIo?: (traceFile: string) => RunEventsIo;
   } = {},
 ) {
   const desk = fakeDesktop();
@@ -341,7 +348,10 @@ async function subRun(
       desktop: desk.desktop,
       subscription: { ...seam(claude, opts.env, opts.sleeps, opts.dirs), ...opts.seam },
     },
-    opts.firstRun === undefined ? {} : { firstRun: opts.firstRun },
+    {
+      ...(opts.firstRun === undefined ? {} : { firstRun: opts.firstRun }),
+      ...(opts.eventsIo === undefined ? {} : { eventsIo: opts.eventsIo }),
+    },
   );
   return { ...r, desk };
 }
@@ -2385,7 +2395,11 @@ describe("#1311 A: the subscription route with --events; a halt stays HARNESS_HA
   /** A subscription-route run with `--events <out>/events.jsonl`. */
   async function eventsRun(
     claude: ReturnType<typeof fakeClaude>,
-    opts: { env?: Record<string, string | undefined>; firstRun?: boolean } = {},
+    opts: {
+      env?: Record<string, string | undefined>;
+      firstRun?: boolean;
+      eventsIo?: (traceFile: string) => RunEventsIo;
+    } = {},
   ) {
     const ws = workspace();
     const eventsFile = join(tempDir("myco-plan-sub-events-"), "events.jsonl");
@@ -2603,6 +2617,70 @@ describe("#1311 A: the subscription route with --events; a halt stays HARNESS_HA
     expectEventsEqualTrace(r.events, r.trace);
     expect(r.seen.agent).toEqual([]);
     expect(claude.calls).toEqual([]);
+  });
+
+  it("V6 (#1328 B1): HARNESS_HALT (exit 11) writes the full readable trace before run-ended, and no trace exists on intermediate lines", async () => {
+    const bad = secondStepHalts[0]?.[1];
+    expect(bad).toBeDefined();
+    const traceAtRunEnded: unknown[] = [];
+    const traceOnMidLines: { kind: string; exists: boolean }[] = [];
+    const r = await eventsRun(
+      fakeClaude([...ok(EDIT), bad as NonNullable<typeof bad>, ...ok(LOG)]),
+      {
+        eventsIo: (traceFile) => ({
+          append: (fd, line) => {
+            const parsed = JSON.parse(line) as Event;
+            if (parsed.kind === "run-ended") {
+              traceAtRunEnded.push(JSON.parse(readFileSync(traceFile, "utf8")));
+            } else if (parsed.kind !== "run-started") {
+              traceOnMidLines.push({ kind: parsed.kind, exists: existsSync(traceFile) });
+            }
+            writeFileSync(fd, line);
+          },
+        }),
+      },
+    );
+    expect(r.code).toBe(PLAN_RUN_EXIT.HARNESS_HALT);
+    const finalTrace = JSON.parse(readFileSync(r.traceFile, "utf8"));
+    expect(traceAtRunEnded).toEqual([finalTrace]);
+    expect(traceOnMidLines.length).toBeGreaterThan(0);
+    for (const seen of traceOnMidLines) expect(seen.exists, seen.kind).toBe(false);
+    expectEventsEqualTrace(r.events, r.trace);
+    noKeyRead();
+  });
+
+  it("V7 (#1328 B3): a stopped events file on HARNESS_HALT (exit 11) keeps exit 11, stdout, trace, and prepends the stop line to stderr", async () => {
+    const bad = secondStepHalts[0]?.[1];
+    expect(bad).toBeDefined();
+    const eventsFile = join(tempDir("myco-plan-sub-events-"), "events.jsonl");
+    let calls = 0;
+    const r = await subRun(
+      workspace(),
+      fakeClaude([...ok(EDIT), bad as NonNullable<typeof bad>, ...ok(LOG)]),
+      {
+        extra: ["--events", eventsFile],
+        eventsIo: () => ({
+          append: () => {
+            calls += 1;
+            throw new Error("disk full");
+          },
+        }),
+      },
+    );
+    const plain = await subRun(
+      workspace(),
+      fakeClaude([...ok(EDIT), bad as NonNullable<typeof bad>, ...ok(LOG)]),
+    );
+    expect(calls).toBe(1);
+    expect(readFileSync(eventsFile, "utf8")).toBe("");
+    expect(r.code).toBe(PLAN_RUN_EXIT.HARNESS_HALT);
+    expect(r.code).toBe(plain.code);
+    expect(r.out).toBe(plain.out);
+    expect(r.err).toBe(
+      `myco plan run: the events file stopped at seq 0; the trace is the record\n${plain.err}`,
+    );
+    expect(readFileSync(r.traceFile).equals(readFileSync(plain.traceFile))).toBe(true);
+    noKeyRead();
   });
 });
 
