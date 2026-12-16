@@ -1273,7 +1273,17 @@ no symlink. Now the run's once-per-run set-up:
    myco_agent`) and removes the old package (`guest-deploy.ps1 -Stage prepare-agent`). It writes no token (the guest's own stays; the run still reads it, ruling
    3(b)), installs no wheels and registers no task. It is handed no token and no environment of
    its own; its stderr reaches the operator, never the trace;
-3. starts the agent, reads the token, opens the tunnel and pings, as before;
+3. checks that the deploy's stop left no myco-agent (`python.exe` or `pythonw.exe` with
+   `-m myco_agent`) and nothing listening on port 8765, or halts `guest-setup-agent-stopped`
+   (#1365, C1 r11 found two agent trees on the port); then starts the agent with no window:
+   the task runs hidden Windows PowerShell, which starts the agent with
+   `Start-Process -WindowStyle Hidden -PassThru` and waits on that process alone with
+   `Wait-Process` (`C1_AGENT_START_COMMAND`), so the agent's console cannot take the foreground
+   (r11: `atChord` was that console), and the task ends when the deploy's stop kills the agent
+   even if Calc, which the agent launched, is still open (never `Start-Process -Wait`, which
+   waits on every descendant, #1367 round 1); reads the token, opens
+   the tunnel and pings, as before; then checks that exactly one agent tree runs and that it
+   alone listens on the port, or halts `guest-setup-agent-unique`;
 4. compares the hash the agent reports in its ping (`agent_manifest`, computed by
    `agent/myco_agent/manifest.py` when the agent starts) with its own. Another hash, none, or a
    value that is not a hash halts the run `HARNESS_HALT` `guest-setup-agent-identity`; a deploy
@@ -1345,6 +1355,8 @@ coordinator ruling on #1327 round 1). It was listed as the agent's at 87aa964a.
 | A guest path cannot be built (also refused before approval) | `desktop-setup-target` | harness |
 | A step names another VM folder | `guest-setup-vm` | harness |
 | Once per run: the Cua driver, the agent deploy in the run's checkout, myco-agent start, token read, tunnel, ping | `guest-setup-driver`, `-agent-deploy`, `-agent-start`, `-token`, `-tunnel`, `-ping` | harness |
+| Once per run: a myco-agent is still running, or something still listens on port 8765, after the deploy's stop, or that read fails (#1365, C1 r11) | `guest-setup-agent-stopped` | harness |
+| Once per run: after the ping, not exactly one myco-agent tree runs, or not exactly one process (an agent's) listens on port 8765, or that read fails (#1365, C1 r11) | `guest-setup-agent-unique` | harness |
 | Once per run: the guest's myco-agent reports another manifest hash than the agent tree in the run's checkout, none, or not a hash (#1354, C1 r9) | `guest-setup-agent-identity` | harness |
 | The host working copy is not a regular file, is over 8 MiB or changes while read | `guest-setup-working-copy` | harness |
 | The previous channel cannot be closed, or Calc left open cannot be ended (the kill throws, or reports `errors`, even with some pids in `killed`), before the working copy is written to the guest and before Calc is launched again | `guest-setup-cleanup` | harness |
@@ -1432,10 +1444,13 @@ myco plan preflight --guest-vm <dir> --evidence-root <dir>
    `--approve-all`, `--policy-config` and the rest) is refused, so no key, plan, approvals or
    policy config is ever read.
 2. **The run's own set-up.** `c1ShellGuest(...).preflight` runs the same function a run's first
-   step runs (one shared function, not a copy), in seven stages: `driver` (the Cua driver check),
-   `agent-deploy` (the myco-agent in this checkout deployed, #1354), `agent-start` (myco-agent
-   started in Session 1), `token` (the agent token read and kept in memory, handed only to the
-   agent client), `tunnel` (the ssh tunnel), `ping` (the agent ping) and `agent-identity` (the
+   step runs (one shared function, not a copy), in nine stages: `driver` (the Cua driver check),
+   `agent-deploy` (the myco-agent in this checkout deployed, #1354), `agent-stopped` (no
+   myco-agent left and port 8765 free after the deploy's stop, #1365), `agent-start` (myco-agent
+   started in Session 1 with no window, #1365), `token` (the agent token read and kept in
+   memory, handed only to the agent client), `tunnel` (the ssh tunnel), `ping` (the agent ping),
+   `agent-unique` (exactly one agent tree, and it alone listens on the port, #1365) and
+   `agent-identity` (the
    manifest hash the agent reports equals this checkout's). The first stage that fails ends the
    preflight; no later stage runs.
 3. **The tunnel is closed**, ready or not. Nothing is staged, no Calc is launched, no Cua

@@ -47,6 +47,8 @@ import { isAbsolute, join, relative, sep } from "node:path";
 import { agentManifestHash, reportedAgentManifest } from "../baseline/agent-manifest.ts";
 import { connectC1 } from "../baseline/c1.ts";
 import {
+  agentNotUnique,
+  agentsNotStopped,
   C1_UNO_SOCKET,
   type C1AgentSource,
   type C1GuestAgent,
@@ -60,6 +62,7 @@ import {
   launchCalc,
   pingAgent,
   readAgentToken,
+  readMycoAgents,
   startMycoAgent,
   waitUnoReady,
 } from "../baseline/c1-guest.ts";
@@ -261,10 +264,12 @@ function hostWorkingCopy(path: string): Buffer {
 export const C1_PREFLIGHT_STAGES = [
   "driver",
   "agent-deploy",
+  "agent-stopped",
   "agent-start",
   "token",
   "tunnel",
   "ping",
+  "agent-unique",
   "agent-identity",
 ] as const;
 export type C1PreflightStage = (typeof C1_PREFLIGHT_STAGES)[number];
@@ -297,6 +302,12 @@ export type C1GuestPreflight = (vmDir: string) => Promise<C1PreflightReport>;
  * another hash, none, or a value that is not a hash fails the `agent-identity` stage (fail
  * closed: `guest-setup-agent-identity` in a run), and a deploy that fails, or a tree that
  * cannot be hashed, fails `agent-deploy`. Both are harness faults, never an agent outcome.
+ *
+ * #1365 (run c1-live-001-r11): the agent starts with no window (`C1_AGENT_START_COMMAND`), and
+ * exactly one runs. After the deploy's stop the guest must show no myco-agent process and
+ * nothing listening on port 8765, or `agent-stopped` fails; after the ping it must show one
+ * agent tree, and that agent alone listening on the port, or `agent-unique` fails. A read that
+ * fails or answers anything else fails its stage too (fail closed). Harness faults, as above.
  */
 async function openGuestAgent(
   shell: C1GuestShell,
@@ -318,6 +329,11 @@ async function openGuestAgent(
   onIdentity({ expected, reported: null, match: false });
   shell.log(`${label} Deploying myco-agent in the run's checkout (${expected})...`);
   deployMycoAgent(shell, vm, source);
+  // #1365 (run c1-live-001-r11): the deploy's stop must leave no myco-agent and a free port,
+  // or the agent started next is not the only one (r11 found two agent trees on port 8765).
+  onStage("agent-stopped");
+  const left = agentsNotStopped(readMycoAgents(shell, vm));
+  if (left !== null) throw new RealAgentRefused(left);
   onStage("agent-start");
   shell.log(`${label} Starting myco-agent in Session 1...`);
   startMycoAgent(shell, vm);
@@ -332,6 +348,10 @@ async function openGuestAgent(
   onStage("ping");
   const client = transport.overTunnel(tunnel, { token });
   const pong = await pingAgent(client, shell, label);
+  // #1365: exactly one agent answers on the port: one agent tree, and it alone listens.
+  onStage("agent-unique");
+  const extra = agentNotUnique(readMycoAgents(shell, vm));
+  if (extra !== null) throw new RealAgentRefused(extra);
   onStage("agent-identity");
   const reported = reportedAgentManifest(pong);
   const match = reported === expected;
