@@ -2,11 +2,11 @@
 
 Make existing desktop software reliably executable by AI agents: **verified operations, recoverable execution, reusable procedural knowledge.**
 
-Agents can already touch desktop software. The unsolved problem is *trust* — knowing whether a click actually changed the application, and being able to undo it when it did not. Myco's answer is to treat the desktop as a program: read authoritative app state, drive it through guarded steps, and decide success **only** from persisted state that the agent cannot write.
+Agents can already touch desktop software. The open problem Myco works on is *trust*: knowing whether a click changed the application, and being able to undo it when it did not ([docs/product/vision.md](docs/product/vision.md)). Myco treats the desktop as a program: it reads app state, drives the app through guarded steps, and decides success from the saved state, not from the agent's report. That the agent cannot write the state the verdict reads is M2 row R4, which is still PENDING.
 
-**Where this is going:** Myco is solving desktop use for agents broadly: letting AI agents operate real desktop software reliably, recoverably and at scale. Verified completion, the gate that checks whether a task really persisted, is the first proven piece, not the whole product. See the roadmap in [docs/product/vision.md](docs/product/vision.md).
+**The aim** ([docs/product/vision.md](docs/product/vision.md)) is desktop use for agents in general: AI agents operating real desktop software reliably and recoverably. Verified completion, the gate that checks whether a task's result was saved, is the first piece with a measured record (M1), not the whole product.
 
-**Status: Milestone 2 in progress.** M1 (verified, recoverable `calc-record-edit` execution on real LibreOffice Calc in Windows 11 ARM64) was signed off on 2026-11-25; [docs/m1-scorecard.md](docs/m1-scorecard.md) is its record. M2 is building a planner on top of the gate: a goal becomes a plan, and each step of the plan is checked on a desktop. None of M2's eight acceptance rows is DONE yet. [docs/m2-scorecard.md](docs/m2-scorecard.md) is the status of record, not this page. The first measured row, R1, **missed its pre-registered bar**: see [M2 status](#m2-status). What runs today, and what does not run yet, is in [What runs today](#what-runs-today).
+**Status: Milestone 2 in progress.** M1 (verified, recoverable `calc-record-edit` execution on real LibreOffice Calc in Windows 11 ARM64) was signed off on 2026-11-25; [docs/m1-scorecard.md](docs/m1-scorecard.md) is its record. M2 is building a planner on top of the gate: a goal becomes a plan, and each step of the plan is checked on a desktop. None of M2's eight acceptance rows is DONE yet. [docs/m2-scorecard.md](docs/m2-scorecard.md) is the status of record, not this page. The first measured row, R1, **missed its pre-registered bar**, and the first real live plan run on the Windows guest **has not passed yet**: see [M2 status](#m2-status) and [Not working or not verified yet](#not-working-or-not-verified-yet). What runs today is in [What runs today](#what-runs-today).
 
 ---
 
@@ -32,7 +32,7 @@ What each line shows:
 
 - **The gate demo.** The demo exits 0 and prints `DEMO: PASS`. Its verdicts are mock, not
   evidence.
-- **`myco-linux --demo`** is the real proof, on Linux. A real headless LibreOffice Calc edits a
+- **`myco-linux --demo`** runs on a real app, on Linux. A real headless LibreOffice Calc edits a
   spreadsheet, and Myco's oracle reads the saved file. An agent that says it saved but did not
   gets `REFUTED`. It exits 0 when every scenario gets its expected verdict. It needs Linux with
   LibreOffice Calc and Python-UNO; [linux-path.md](docs/product/linux-path.md) has the install
@@ -46,13 +46,16 @@ What each line shows:
   each step's saved file before the next step runs. Nothing is driven on a desktop here. Drop
   `> /dev/null` to see the run trace, which is JSON. The walkthrough is in
   [docs/planner/plan-run.md](docs/planner/plan-run.md#try-it).
-- **`myco init`** wires the gate into your project's `.mcp.json` and `.codex/config.toml`, and
-  touches nothing outside the project. Run again, it changes nothing. On Linux it also checks
-  for LibreOffice Calc and Python-UNO, and exits 1 if either is missing (the configs are still
-  written). Details: [docs/product/setup.md](docs/product/setup.md).
+- **`myco init`** wires the gate into your project's `.mcp.json` and `.codex/config.toml`. It
+  writes nothing outside the project unless you ask for that twice. A second run reports both
+  files `unchanged` and writes nothing. On Linux it also checks for LibreOffice Calc and
+  Python-UNO, and exits 1 if either is missing (the configs are still written). Details:
+  [docs/product/setup.md](docs/product/setup.md).
 
 CI's `newcomer path (ubuntu-latest)` job clones the repo and runs the block above, verbatim,
-on a clean runner (`test/init/newcomer-path.test.ts`).
+on a clean runner (`test/init/newcomer-path.test.ts`). It is not a required check: it runs on
+a pull request that changes this README, the planner example, or a Linux-path or init file
+(`scripts/ci-plan.py`).
 
 To see the gate demo in a local page (frame slider and verdict timeline):
 
@@ -81,7 +84,7 @@ the step counts as done. The order is: get a plan, approve its done-checks, run 
   ([examples/planner/recorded-goal.json](examples/planner/recorded-goal.json)).
 - Ask the live model with `myco plan propose`. It makes **one metered call**, needs a key file
   and a spend cap, and writes a recording for `myco plan run --recorded`. It is not part of the
-  quickstart, and it has not been called live yet. Its usage, which makes no call:
+  quickstart, and no scorecard row cites a live call of it. Its usage, which makes no call:
 
 ```sh
 pnpm myco plan propose --help    # prints the usage and exits 3; no model call
@@ -119,15 +122,26 @@ Open `viewer/dist/myco-viewer.html#/plan` in a browser. Today the screen shows:
 
 The viewer calls no model and has no planner of its own. It reads files.
 
-**A pre-run check** (`myco plan preflight`, [#1310](https://github.com/kodingcills/Myco/pull/1310))
-is not on main yet, so it is not described here.
+**Follow a run as it happens.** `myco plan run --events <file>` appends one JSON line per run
+event (`myco.planner.run-events/1`) while the run goes; without it the trace is unchanged
+([docs/planner/plan-run.md, The events file](docs/planner/plan-run.md#the-events-file)).
+
+**Check the guest first.** `myco plan preflight --guest-vm <dir> --evidence-root <dir>` checks
+the Windows guest end of `--live` on its own, with no key, no plan and no model call
+([docs/planner/plan-run.md, Checking the guest first](docs/planner/plan-run.md#checking-the-guest-first)).
+It needs the Windows VM.
 
 **On Linux.** Everything above runs on Linux as written. Linux also runs the verify loop against
 a real headless LibreOffice Calc (`pnpm myco-linux --demo`, in the quickstart), with no VM and
-no model; public CI runs it on every pull request.
+no model. CI's `linux path (ubuntu-latest)` job runs it on a pull request that changes a
+Linux-path or init file; it is not a required check (`.github/workflows/ci.yml`).
 [docs/product/linux-path.md](docs/product/linux-path.md) has the install lines and the expected
-output. Driving a desktop from a plan (`myco plan run --live`) is Windows-guest only today: it
-needs the Windows VM, a key and a spend cap, and has not been run on a real guest yet.
+output. Driving a desktop from a plan (`myco plan run --live`) is Windows-guest only today. It
+needs the Windows VM, and either a key file and a spend cap (the API route) or the operator's
+Claude subscription (`--model-route subscription`, which reads no key)
+([docs/planner/plan-run.md, The subscription route](docs/planner/plan-run.md#the-subscription-route)).
+It has been run on the real C1 guest, and no run has passed yet: see
+[Not working or not verified yet](#not-working-or-not-verified-yet).
 
 ---
 
@@ -155,16 +169,39 @@ checks need, so R1 could not pass on this pack whatever the count. The evidence 
 own account of what was not recorded, is
 [docs/research/experiments/m2-r1-measured-v7/](docs/research/experiments/m2-r1-measured-v7/README.md).
 
-**The re-measurement is drafted, not frozen and not run.** A second pre-registration for the
+**The re-measurement is a draft: not frozen and not run.** A second pre-registration for the
 false-done gate (called R2 in its own file; it is not the scorecard's row R2, the head-to-head)
 is a draft:
 [docs/benchmark/upstream/r2-public-prereg-draft-v1.md](docs/benchmark/upstream/r2-public-prereg-draft-v1.md).
-It lists nine open items before it can be frozen. No trial has run under it, and none may until
-it is frozen as a new file. The draft itself expects too few accepted DONEs to reach its
-proposed floor on either task set, so its likely verdict as drafted is insufficient evidence.
+Its header says no trial may run under it until it is frozen as a new file. Of its nine items
+before a freeze, two are done (1 and 4), two are ruled (3 and 8), three are open (2, 6 and 7),
+and two are not started (5, and 9, the freeze itself). As ruled, it plans 35 tasks × 4 trials,
+140 gated trials, and its own model gives P(at least 20 accepted DONEs) = 0.91 at that size.
+That is a planning estimate, not a result.
 
 Rows R2 to R8 are PENDING with no evidence. The quickstart and the planner path above are
 rehearsals against fixture state, never M2 evidence.
+
+---
+
+## Not working or not verified yet
+
+- **The real C1 live plan run has not passed.** `myco plan run --live` has been run on the real
+  C1 Windows guest, and no run has ended with its plan verified. The record of those runs is in
+  [docs/planner/plan-run.md](docs/planner/plan-run.md), which names runs `c1-live-001-r2`, `r3`
+  and `r5` (ended `AGENT_FAILED` on faults later treated as harness or set-up defects) and `r7`
+  to `r10` (no Save took effect in any of them; `r8` to `r10` halted with a harness code, exit
+  11 `HARNESS_HALT`, which is never an agent outcome). Recent runs are halting on harness
+  faults that are being fixed; the work is open in
+  [#1224](https://github.com/kodingcills/Myco/issues/1224). The latest fix records the guest's
+  key input around each Save (`docs/planner/plan-run.md`, "The key trace (#1359)").
+- **R1 missed its bar** (above), and **R2 to R8 have no evidence** (PENDING). That includes R4,
+  verdict integrity (the agent cannot write the oracle, fixtures, ground truth or run
+  artifacts), and R8, reach (a Linux path in public CI, the published benchmark and a
+  90-second demo). Parts of R8 exist in the tree, such as the Linux path and its CI job, but
+  the row is not scored.
+- **The R2 re-measurement draft is not frozen and has not run** (above).
+- **`myco plan propose`** makes a live model call, and no scorecard row cites one.
 
 ---
 
@@ -198,8 +235,8 @@ is the status of record. Nothing below is an M2 result.
 | Surface | Runs today | Not live yet |
 |---|---|---|
 | **Gate** (`myco-gate`, `src/gate/`) | Decides `verified` / `refuted` / `uncertain` from the saved file alone, as an MCP server your agent calls; mock demo and the Linux Calc path above | — |
-| **Planner** (`myco plan run`, `myco plan propose`, [docs/planner/plan-run.md](docs/planner/plan-run.md)) | A plan from a file, or from a **recorded** model reply to a goal, goes through operator approval of every done-check, then runs step by step against the real gate | `myco plan propose` is one metered live call that writes a `myco.planner.recording/1` file for `myco plan run --recorded`; it needs a key and a spend cap and **has not been called live yet**, so the runnable path stays the recorded one |
-| **Agents** (`src/planner/agents.ts`, `src/planner/real-agent.ts`, `src/planner/live-agent.ts`) | A scripted agent (fixture state per step), or a **replayed** real-agent trace. `--live` drives the live model on the C1 Windows guest, Calc steps only, every action policed ([docs/planner/plan-run.md](docs/planner/plan-run.md#the-guest-connection)) | `--live` needs the Windows VM, a key and a spend cap, and **has not been run on a real guest yet**; tests cover it with fakes only |
+| **Planner** (`myco plan run`, `myco plan propose`, `myco plan preflight`, [docs/planner/plan-run.md](docs/planner/plan-run.md)) | A plan from a file, or from a **recorded** model reply to a goal, goes through operator approval of every done-check, then runs step by step against the real gate. `--events <file>` writes the run's events as it goes | `myco plan propose` is one metered live call that writes a `myco.planner.recording/1` file for `myco plan run --recorded`; it needs a key and a spend cap, and no scorecard row cites a live call, so the quickstart uses the recorded path. `myco plan preflight` checks the Windows guest and needs the VM |
+| **Agents** (`src/planner/agents.ts`, `src/planner/real-agent.ts`, `src/planner/live-agent.ts`, `src/planner/subscription-agent.ts`) | A scripted agent (fixture state per step), or a **replayed** real-agent trace. `--live` drives the live model on the C1 Windows guest, Calc steps only, every action policed ([docs/planner/plan-run.md](docs/planner/plan-run.md#the-guest-connection)), through the API route or the subscription route | `--live` needs the Windows VM. It has been run on the real C1 guest and **no run has passed yet** ([#1224](https://github.com/kodingcills/Myco/issues/1224)); tests cover it with fakes only |
 | **Live desktops** | The Docker fleet (one Linux desktop per container, [host requirements](docs/benchmark/upstream/host-requirements.md)) or the Windows 11 VM ([docs/product/quickstart.md](docs/product/quickstart.md)) | Needs the Docker fleet or the Windows VM; not on a bare checkout |
 | **Canvas / live view** (`viewer/`, [viewer/desktop-streams.md](viewer/desktop-streams.md)) | The built viewer streams a running fleet desktop on loopback, view-only until the operator takes over | Needs a running fleet desktop; its scenario names and timeline are example data |
 | **Watch and verify** (`myco-watch`, `myco verify`, `myco clip`) | A local page over mock or recorded runs; read-only re-verification of a recorded run | — |
@@ -217,7 +254,7 @@ The rest of the tree, from M1 on:
 | **Viewer** (`viewer/`) | Static UI over recorded runs and evidence. The `#/plan` route shows the recorded milk / eggs / bread planner example as a DAG, each step with its done-check; each step's verdict from a recorded run of it; and your own plan file and run trace, opened with the file pickers. No model call | No |
 | **Dogfood** (`dogfood/`) | `myco-todo`, a small app with a seeded persistence bug, for end-to-end checks | Partly |
 
-Core invariant: **`ActResult` never claims goal success, and the runner never decides task success.** Only the verifier, reading persisted state, produces a `verified` verdict — and the eval harness independently recomputes ground truth to catch a verifier that rubber-stamps.
+Core design rule: **an action's result is not a task verdict.** `ActResult` has three outcomes, `delivered_verified`, `delivered_unverified` and `failed`, and none of them is goal success (`src/core/adapter.ts`). A `verified` verdict comes from the verifier reading persisted state, and the eval harness recomputes ground truth on its own to catch a verifier that rubber-stamps.
 
 ---
 
@@ -276,7 +313,7 @@ Retained evidence is committed so a number can be re-checked without a VM:
 python3 scripts/m1-scorecard.py docs/research/experiments/m1-013-sweep-v3/trials.jsonl
 ```
 
-That is the check that matters: the claim in the scorecard can be regenerated from committed data in one command. **Observed 2026-11-25: exit 0, `29/30 verified, MEETS NUMERIC THRESHOLD`, Wilson 95% 0.83–0.99 — the scorecard's headline number, regenerated from the committed `trials.jsonl` with no VM.**
+So the claim in the scorecard can be regenerated from committed data in one command. **Observed 2026-11-25: exit 0, `29/30 verified, MEETS NUMERIC THRESHOLD`, Wilson 95% 0.83–0.99 — the scorecard's headline number, regenerated from the committed `trials.jsonl` with no VM.**
 
 The rest of the scorecard is held the same way:
 
@@ -339,9 +376,9 @@ docs/             see below
 
 ## Contributing
 
-Read [AGENTS.md](AGENTS.md) and [docs/coordination/CONTRIBUTING-agents.md](docs/coordination/CONTRIBUTING-agents.md) before opening a PR. They carry the rules that came out of M1 the hard way — verification tiers, git sync, targeted testing, and the requirement that a PR carries a TIF issue id.
+Read [AGENTS.md](AGENTS.md) and [docs/coordination/CONTRIBUTING-agents.md](docs/coordination/CONTRIBUTING-agents.md) before opening a PR. They carry the rules that came out of M1: verification tiers, git sync, targeted testing, and the requirement that a PR carries a TIF issue id.
 
-Two rules worth stating on the front page because they are the ones that cost the most:
+Two of those rules, stated here too:
 
 - **Never claim success from an agent's report.** A verdict comes from persisted state, and a `refuted` row is a result, not a failure of the harness.
 - **Never record a simulated or unaudited run as evidence.** If a number cannot be re-derived from committed data, it does not go in the scorecard.
