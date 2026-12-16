@@ -26,9 +26,11 @@
  * (`url`) server has only the fields the quoted sources cover checked; its other fields are
  * accepted unchecked.
  *
- * Two checks are not Cursor rules, and their messages say so:
+ * Three checks are not Cursor rules, and their messages say so:
  *   - the `myco-gate` entry (MYCO_REQUIREMENT): a config must hold exactly one, equal to the
  *     builder's; other servers, command or remote, are allowed and checked as such;
+ *   - refusing a server with both `command` and `url` (MYCO_BOTH_COMMAND_AND_URL_RULING):
+ *     the quoted sources do not say whether one entry may hold both, so the validator refuses it;
  *   - the frontmatter reader accepts only the YAML subset documented at `parseFrontmatter`,
  *     and refuses any frontmatter it cannot read with certainty instead of guessing.
  */
@@ -72,7 +74,9 @@ export const CURSOR_REMOTE_TYPES: readonly string[] = ["http", "sse"];
 
 /**
  * mcp, "Config interpolation": "Cursor resolves variables in these fields". The STDIO table's
- * own `envFile` example is `"${workspaceFolder}/.env"`, so `envFile` is checked as well.
+ * own `envFile` example is `"${workspaceFolder}/.env"`, so `envFile` is checked as well, and
+ * the static OAuth section says "`auth` values support the same interpolation as other fields",
+ * so string values inside `auth` are checked as well.
  */
 export const CURSOR_INTERPOLATED_FIELDS: readonly string[] = [
   "command",
@@ -85,6 +89,10 @@ export const CURSOR_INTERPOLATED_FIELDS: readonly string[] = [
 /** The source of the `myco-gate` entry checks, which are Myco's requirement, not Cursor's. */
 export const MYCO_REQUIREMENT =
   "Myco requirement, not a Cursor rule: coordinator ruling 2026-12-11 on PR #1275";
+
+/** The source of refusing a server with both `command` and `url`, which is Myco's ruling, not Cursor's. */
+export const MYCO_BOTH_COMMAND_AND_URL_RULING =
+  "Myco ruling, not a Cursor rule: coordinator ruling 2026-12-11 on PR #1275, round 3 ruling 1";
 
 /** mcp, "Config interpolation": the supported variables besides `${env:NAME}`. */
 export const CURSOR_INTERPOLATION_VARIABLES: readonly string[] = [
@@ -254,7 +262,8 @@ function checkType(
 
 /**
  * One server: a command (STDIO) server has `command` and no `url`; a remote server has `url`
- * and no `command`. A server with both, or with neither, is refused.
+ * and no `command`. A server with both (Myco ruling, not a Cursor rule), or with neither
+ * (quoted rules require `command` or `url`), is refused.
  */
 function checkServer(where: string, server: unknown, problems: Problems): void {
   if (!isRecord(server)) {
@@ -265,7 +274,7 @@ function checkServer(where: string, server: unknown, problems: Problems): void {
   const hasUrl = server.url !== undefined;
   if (hasCommand && hasUrl)
     problems.push(
-      `${where}: has both "command" and "url"; a server is either a command (STDIO) server with "command" or a remote server with "url", not both (${cite(CURSOR_DOCS.mcp)})`,
+      `${where}: has both "command" and "url"; refusing rather than guessing whether it is a command (STDIO) server or a remote server (${MYCO_BOTH_COMMAND_AND_URL_RULING})`,
     );
   else if (!(hasCommand || hasUrl))
     problems.push(
@@ -275,10 +284,21 @@ function checkServer(where: string, server: unknown, problems: Problems): void {
   else checkStdioServer(where, server, problems);
 }
 
+/** Checks `${…}` interpolation on any string (including arrays and nested objects) inside `auth`. */
+function checkAuthInterpolation(where: string, value: unknown, problems: Problems): void {
+  if (typeof value === "string") checkInterpolation(where, value, problems);
+  else if (Array.isArray(value))
+    for (const [i, item] of value.entries())
+      checkAuthInterpolation(`${where}[${i}]`, item, problems);
+  else if (isRecord(value))
+    for (const [key, entry] of Object.entries(value))
+      checkAuthInterpolation(`${where}.${key}`, entry, problems);
+}
+
 /**
  * A remote server: `url` a non-empty string, `headers` (if present) names to strings, `auth`
- * (if present) an object, `type` (if present) "http" or "sse"; `${…}` checked in `url` and
- * `headers`, which the interpolation section lists. Its other fields are accepted unchecked.
+ * (if present) an object, `type` (if present) "http" or "sse"; `${…}` checked in `url`,
+ * `headers` values, and string values inside `auth`. Its other fields are accepted unchecked.
  */
 function checkRemoteServer(
   where: string,
@@ -301,8 +321,11 @@ function checkRemoteServer(
       for (const [name, value] of Object.entries(server.headers))
         checkInterpolation(`${where}.headers.${name}`, value as string, problems);
   }
-  if (server.auth !== undefined && !isRecord(server.auth))
-    problems.push(`${where}.auth: must be an object (${cite(CURSOR_DOCS.mcp)})`);
+  if (server.auth !== undefined) {
+    if (!isRecord(server.auth))
+      problems.push(`${where}.auth: must be an object (${cite(CURSOR_DOCS.mcp)})`);
+    else checkAuthInterpolation(`${where}.auth`, server.auth, problems);
+  }
 }
 
 function checkStdioServer(
@@ -449,8 +472,9 @@ function plainScalar(text: string): Scalar {
   if (/^[-+]?\.?\d/.test(text)) {
     if (/^-?\d+(?:\.\d+)?$/.test(text)) return Number(text);
     // No YAML version reads a value with a blank inside as a number; only a YAML 1.1 timestamp
-    // (it starts with a date) can hold one. So "3 rules for done" is a string.
-    if (/[ \t]/.test(text) && !/^\d{4}-\d\d?-\d\d?/.test(text)) return text;
+    // (it starts with a date, which Psych also accepts with a leading sign) can hold one. So
+    // "3 rules for done" is a string.
+    if (/[ \t]/.test(text) && !/^[-+]?\d{4}-\d\d?-\d\d?/.test(text)) return text;
     throw new FrontmatterSyntax(
       `plain "${text}" starts like a number but is not a plain decimal; quote it`,
     );
@@ -598,9 +622,9 @@ const SKIPPED_LINE = /^[ \t]*(?:#.*)?$/;
  * A plain word that a YAML reader may type as a boolean, null or float (yes and on in YAML
  * 1.1; True, NULL, .inf in both 1.1 and 1.2) is refused, since this reader does not type it.
  * A plain value that starts like a number but is not a plain decimal is refused when it has no
- * blank inside (0x1F, 1e3, 2026-12-11) or starts with a date (a possible YAML 1.1 timestamp,
- * such as 2026-12-11 10:00:00); with a blank inside otherwise it is a string in every YAML version
- * ("3 rules for done").
+ * blank inside (0x1F, 1e3, 2026-12-11) or starts with a date (a possible YAML 1.1 or Psych
+ * timestamp, such as 2026-12-11 10:00:00 or -2026-12-11 10:00:00); with a blank inside
+ * otherwise it is a string in every YAML version ("3 rules for done").
  */
 function parseFrontmatter(
   block: string,
