@@ -4,8 +4,15 @@
  * `src/baseline/c1-guest.ts`, so a test that compares against them pins the exact text.
  */
 
-/** What the hidden PowerShell runs: the agent, started hidden, waited on. */
+/**
+ * What the hidden PowerShell runs: the agent, started hidden, and that process alone waited on
+ * (#1367 round 1, B2: never `Start-Process -Wait`, which waits on every descendant, Calc too).
+ */
 export const PINNED_HIDDEN_START =
+  "$p = Start-Process -FilePath 'C:\\Program Files\\LibreOffice\\program\\python.exe' -ArgumentList '-m myco_agent --host 127.0.0.1 --port 8765 --token-file C:\\ProgramData\\Myco\\agent.token --backend windows' -WorkingDirectory 'C:\\Program Files\\Myco\\agent' -WindowStyle Hidden -PassThru; Wait-Process -Id $p.Id";
+
+/** The hidden start round 1 sent (b6e94a5e): `Start-Process -Wait`, a job-object wait (B2). */
+export const ROUND1_JOB_WAIT_START =
   "Start-Process -FilePath 'C:\\Program Files\\LibreOffice\\program\\python.exe' -ArgumentList '-m myco_agent --host 127.0.0.1 --port 8765 --token-file C:\\ProgramData\\Myco\\agent.token --backend windows' -WorkingDirectory 'C:\\Program Files\\Myco\\agent' -WindowStyle Hidden -Wait";
 
 /** The guest command that starts myco-agent (#1365): hidden PowerShell, the start encoded. */

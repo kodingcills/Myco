@@ -1225,8 +1225,11 @@ no symlink. Now the run's once-per-run set-up:
    `-m myco_agent`) and nothing listening on port 8765, or halts `guest-setup-agent-stopped`
    (#1365, C1 r11 found two agent trees on the port); then starts the agent with no window:
    the task runs hidden Windows PowerShell, which starts the agent with
-   `Start-Process -WindowStyle Hidden -Wait` (`C1_AGENT_START_COMMAND`), so the agent's
-   console cannot take the foreground (r11: `atChord` was that console); reads the token, opens
+   `Start-Process -WindowStyle Hidden -PassThru` and waits on that process alone with
+   `Wait-Process` (`C1_AGENT_START_COMMAND`), so the agent's console cannot take the foreground
+   (r11: `atChord` was that console), and the task ends when the deploy's stop kills the agent
+   even if Calc, which the agent launched, is still open (never `Start-Process -Wait`, which
+   waits on every descendant, #1367 round 1); reads the token, opens
    the tunnel and pings, as before; then checks that exactly one agent tree runs and that it
    alone listens on the port, or halts `guest-setup-agent-unique`;
 4. compares the hash the agent reports in its ping (`agent_manifest`, computed by

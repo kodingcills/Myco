@@ -284,6 +284,11 @@ interface FakeOptions {
   readonly startedAgents?: number;
   readonly processRead?: "throws" | "garbled";
   /**
+   * #1367 round 1, B1: only the read after the ping (`agent-unique`) fails (`throws`) or
+   * answers something that is not the read (`garbled`); the read after the stop answers.
+   */
+  readonly processReadAfterPing?: "throws" | "garbled";
+  /**
    * #1359 (run c1-live-001-r10): myco-agent's key trace (`key_trace`), its `active_cell` read and
    * its saved screenshot. `hook` (the run's own agent): the trace sees each foreground key as
    * `SendInput` delivers it to the guest's input system: its modifiers down, the key down and
@@ -325,6 +330,8 @@ function fakeGuestHost(vmDir: string, options: FakeOptions = {}) {
   let deployed: string | undefined;
   /** #1365: the myco-agent trees running on the guest (the snapshot's own, before the deploy). */
   let agents = 1;
+  /** #1367 round 1, B1: how many process reads the guest has answered so far. */
+  let processReads = 0;
   /** #1350: the windows on the guest's desktop, by handle, and which holds the foreground. */
   const COVERS = {
     console: { app_name: "python.exe", title: "python.exe", pid: 5616, window_id: 90 },
@@ -501,8 +508,14 @@ function fakeGuestHost(vmDir: string, options: FakeOptions = {}) {
       }
       // #1365: the guest's read of its myco-agent processes and port listeners.
       if (command === PINNED_AGENT_PROCESS_QUERY) {
+        processReads += 1;
         if (options.processRead === "throws") throw new Error(LEAKY);
         if (options.processRead === "garbled") return `${LEAKY}\r\n`;
+        // The run reads twice: after the deploy's stop, then after the ping (#1367 round 1, B1).
+        if (processReads >= 2) {
+          if (options.processReadAfterPing === "throws") throw new Error(LEAKY);
+          if (options.processReadAfterPing === "garbled") return `${LEAKY}\r\n`;
+        }
         return agentProcessAnswer(agents);
       }
       if (command === "Get-Content C:\\ProgramData\\Myco\\agent.token") {
@@ -3005,6 +3018,35 @@ describe("#1365 (c1-live-001-r11): the run's agent starts with no window, and is
     },
   );
 
+  // #1367 round 1, B1 (mutant M22: a failed read at agent-unique swallowed, the run went on).
+  it.each([
+    ["throws", "a read after the ping that fails"],
+    ["garbled", "a read after the ping that answers something else"],
+  ] as const)(
+    "fail closed (round 1, B1): only the read after the ping %s: HARNESS_HALT (guest-setup-agent-unique), after the ping, before the identity check and any step; its text never leaks (%s)",
+    async (processReadAfterPing, _what) => {
+      const r = await liveWith({ processReadAfterPing });
+      expectSetupHalt(r, "guest-setup-agent-unique");
+      const c = commands(r);
+      // The read after the stop answered: the agent was started and pinged.
+      expect(c.filter((cmd) => cmd === PINNED_AGENT_PROCESS_QUERY)).toHaveLength(2);
+      expect(c.filter((cmd) => cmd.startsWith("& powershell"))).toEqual([PINNED_AGENT_START]);
+      expect(r.host.log.some((e) => e[0] === "ping")).toBe(true);
+      // Refused before the identity check and before any step.
+      expect(r.trace.agent.guestAgent).toEqual({
+        expected: testManifestHash(join(AGENT_DIR, "myco_agent")),
+        reported: null,
+        match: false,
+      });
+      expect(r.host.log.filter((e) => e[0] === "launch" || e[0] === "writeFile")).toEqual([]);
+      expect(r.host.mcpActions).toEqual([]);
+      expect(r.trace.outcome).toBeNull();
+      expect(r.model.state.messages).toBe(0);
+      for (const text of [JSON.stringify(r.trace), r.stdout, r.stderr, r.host.logLines.join("\n")])
+        expect(text).not.toContain("secret-path");
+    },
+  );
+
   it("no agent left running after the start (it died): HARNESS_HALT (guest-setup-agent-unique)", async () => {
     const r = await liveWith({ startedAgents: 0 });
     expectSetupHalt(r, "guest-setup-agent-unique");
@@ -3016,6 +3058,8 @@ describe("#1365 (c1-live-001-r11): the run's agent starts with no window, and is
       { survivors: 2 },
       { startedAgents: 2 },
       { processRead: "throws" },
+      { processReadAfterPing: "throws" },
+      { processReadAfterPing: "garbled" },
     ] as const) {
       const r = await liveWith(options);
       expect(r.code).toBe(PLAN_RUN_EXIT.HARNESS_HALT);

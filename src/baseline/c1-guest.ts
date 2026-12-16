@@ -188,10 +188,18 @@ export const C1_GUEST_POWERSHELL = "C:\\Windows\\System32\\WindowsPowerShell\\v1
  *
  * Now the task runs Windows PowerShell with its own window hidden, and it starts the agent
  * with `Start-Process -WindowStyle Hidden`: the agent's console is created hidden, so it cannot
- * take the foreground. `-Wait` keeps the task attached to the live agent, as the direct start
- * did (a task whose process ends has its process tree torn down, `guest-deploy.ps1`).
+ * take the foreground. The PowerShell then waits on the started process alone
+ * (`-PassThru` and `Wait-Process -Id`), so the task stays Running while that process lives
+ * (a task whose process ends has its process tree torn down, `guest-deploy.ps1`) and ends when
+ * the deploy's stop kills it.
+ *
+ * Never `Start-Process -Wait` (#1367 round 1, B2): in Windows PowerShell 5.1 it waits on a job
+ * object holding every descendant of the agent, Calc included (Calc is launched through the
+ * agent's `launch` op), so with Calc left open after a run the task would stay Running after
+ * the deploy's stop, `run-interactive.ps1`'s `-MultipleInstances IgnoreNew` start would be
+ * ignored, and every later run would halt at the ping.
  */
-export const C1_AGENT_HIDDEN_START = `Start-Process -FilePath '${C1_AGENT_PYTHON}' -ArgumentList '${C1_AGENT_ARGS}' -WorkingDirectory '${C1_AGENT_WORKDIR}' -WindowStyle Hidden -Wait`;
+export const C1_AGENT_HIDDEN_START = `$p = Start-Process -FilePath '${C1_AGENT_PYTHON}' -ArgumentList '${C1_AGENT_ARGS}' -WorkingDirectory '${C1_AGENT_WORKDIR}' -WindowStyle Hidden -PassThru; Wait-Process -Id $p.Id`;
 
 /** A script as PowerShell's `-EncodedCommand` takes it: base64 of its UTF-16LE text. */
 export function powershellEncoded(script: string): string {
@@ -259,7 +267,12 @@ function pidList(text: string | undefined): number[] {
 export function parseAgentProcesses(answer: string): C1AgentProcesses {
   const match = PROCESS_READ.exec(answer.replace(/\r?\n$/, ""));
   if (match === null) throw new Error("the agent process read has not the expected shape");
-  return { pids: pidList(match[1]), roots: pidList(match[2]), listeners: pidList(match[3]) };
+  const found = { pids: pidList(match[1]), roots: pidList(match[2]), listeners: pidList(match[3]) };
+  // Every root is an agent process (the query picks roots from the agent pids); an answer
+  // where one is not is inconsistent, so it cannot show how many agents run (#1367 round 1).
+  if (!found.roots.every((root) => found.pids.includes(root)))
+    throw new Error("the agent process read is not consistent");
+  return found;
 }
 
 /** Read the guest's myco-agent processes and port listeners (#1365). Throws on any failure. */

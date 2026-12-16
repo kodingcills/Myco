@@ -452,6 +452,8 @@ def test_reuse_address_is_off_on_windows_so_a_second_agent_cannot_share_the_port
 
 
 def test_a_second_agent_on_a_port_in_use_fails_to_bind(server):
-    # The port the first agent holds cannot be taken by a second one.
+    # The port the first agent holds cannot be taken by a second one. On POSIX this held before
+    # #1365 too (SO_REUSEADDR never shares a listening port there); only the reuse_address("nt")
+    # test above covers the Windows change, which this Linux run cannot exercise.
     with pytest.raises(OSError):
         AgentServer(HOST, server.server_address[1], TOKEN, FakeBackend())

@@ -107,13 +107,16 @@ const NOT_A_HASH = "C:\\Users\\operator\\secret-path";
 /**
  * A fake guest. `failAt` makes that stage fail the way a real guest would: `agent-stopped`, a
  * myco-agent survives the deploy's stop (`survivors`, default 1, #1365); `agent-unique`, the
- * start leaves two agents on the port.
+ * start leaves two agents on the port. `processRead` (#1367 round 1, B1): the guest's process
+ * read at that one stage fails (`throws`) or answers something that is not the read
+ * (`garbled`); the read at the other stage answers.
  */
 function fakeGuest(
   vmDir: string,
   failAt?: FailAt,
   guestAgent: GuestAgent = "deployed",
   survivors = 1,
+  processRead?: { at: "agent-stopped" | "agent-unique"; as: "throws" | "garbled" },
 ) {
   const vssh = join(vmDir, "scripts", "vssh");
   const log: unknown[][] = [];
@@ -122,6 +125,8 @@ function fakeGuest(
   let deployed: string | undefined;
   /** #1365: the myco-agent trees on the guest (the snapshot's own, before the deploy). */
   let agents = 1;
+  /** #1367 round 1, B1: how many process reads the guest has answered so far. */
+  let processReads = 0;
   const shell = {
     execFileSync(...args: unknown[]) {
       log.push(["execFileSync", ...args]);
@@ -141,7 +146,16 @@ function fakeGuest(
         agents += failAt === "agent-unique" ? 2 : 1;
         return Buffer.from("");
       }
-      if (command === PINNED_AGENT_PROCESS_QUERY) return agentProcessAnswer(agents);
+      if (command === PINNED_AGENT_PROCESS_QUERY) {
+        // The set-up reads twice: after the deploy's stop, then after the ping.
+        processReads += 1;
+        const stage = processReads === 1 ? "agent-stopped" : "agent-unique";
+        if (processRead?.at === stage) {
+          if (processRead.as === "throws") throw new Error(`process read failed ${NOT_A_HASH}`);
+          return `${NOT_A_HASH}\r\n`;
+        }
+        return agentProcessAnswer(agents);
+      }
       if (command === TOKEN_READ) return failAt === "token" ? "" : `${TOKEN}\r\n`;
       throw new Error("unexpected guest command");
     },
@@ -401,6 +415,57 @@ describe("#1365 (c1-live-001-r11): the preflight starts the agent with no window
     // The tunnel it opened is closed.
     expect(host.log.at(-1)).toEqual(["tunnel.stop"]);
   });
+
+  // #1367 round 1, B1 (mutant M22): a process read that fails, at either stage, fails it closed.
+  it.each([
+    ["throws", "fails"],
+    ["garbled", "answers something that is not the read"],
+  ] as const)(
+    "fail closed (round 1, B1): the read after the deploy's stop %s (%s): GUEST_NOT_READY at agent-stopped, exit 11, no agent started; its text never leaks",
+    async (as, _what) => {
+      const ws = workspace();
+      const host = fakeGuest(ws.vmDir, undefined, "deployed", 1, { at: "agent-stopped", as });
+      const r = await preflight(ws, okArgs(ws), { preflight: host.guest.preflight });
+      expect(r.code).toBe(PLAN_PREFLIGHT_EXIT.GUEST_NOT_READY);
+      expect(r.code).toBe(PLAN_RUN_EXIT.HARNESS_HALT);
+      expect(r.doc.failed).toBe("agent-stopped");
+      expect(r.doc.passed).toEqual(["driver", "agent-deploy"]);
+      expect(r.err).toBe("myco plan preflight: GUEST_NOT_READY at agent-stopped (exit 11)\n");
+      expect(host.log.some((c) => String(c[2]).includes("& powershell"))).toBe(false);
+      expect(host.tokens).toEqual([]);
+      for (const text of [r.out, r.err, ...host.logLines])
+        expect(text).not.toContain("secret-path");
+    },
+  );
+
+  it.each([
+    ["throws", "fails"],
+    ["garbled", "answers something that is not the read"],
+  ] as const)(
+    "fail closed (round 1, B1): only the read after the ping %s (%s): GUEST_NOT_READY at agent-unique, exit 11, before the identity check; its text never leaks",
+    async (as, _what) => {
+      const ws = workspace();
+      const host = fakeGuest(ws.vmDir, undefined, "deployed", 1, { at: "agent-unique", as });
+      const r = await preflight(ws, okArgs(ws), { preflight: host.guest.preflight });
+      expect(r.code).toBe(PLAN_PREFLIGHT_EXIT.GUEST_NOT_READY);
+      expect(r.code).toBe(PLAN_RUN_EXIT.HARNESS_HALT);
+      expect(r.doc.failed).toBe("agent-unique");
+      expect(r.doc.passed).toEqual([
+        "driver",
+        "agent-deploy",
+        "agent-stopped",
+        "agent-start",
+        "token",
+        "tunnel",
+        "ping",
+      ]);
+      expect(r.doc.agent).toEqual({ expected: AT_COMMIT, reported: null, match: false });
+      expect(r.err).toBe("myco plan preflight: GUEST_NOT_READY at agent-unique (exit 11)\n");
+      expect(host.log.at(-1)).toEqual(["tunnel.stop"]);
+      for (const text of [r.out, r.err, ...host.logLines])
+        expect(text).not.toContain("secret-path");
+    },
+  );
 });
 
 describe("#1354 (c1-live-001-r9): the preflight checks the guest runs the myco-agent in the run's checkout", () => {

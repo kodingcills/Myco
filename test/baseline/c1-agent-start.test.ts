@@ -4,7 +4,8 @@
  * the guest held two agent process trees on port 8765.
  *
  * Pinned here: the exact guest command that starts the agent (no console window: hidden
- * PowerShell runs `Start-Process -WindowStyle Hidden -Wait`; LibreOffice's bundle has no
+ * PowerShell runs `Start-Process -WindowStyle Hidden -PassThru` and waits on that process alone,
+ * #1367 round 1 B2; LibreOffice's bundle has no
  * `pythonw.exe` the repo documents), the exact guest read of the agent processes, and the two
  * decisions on it: none left after the deploy's stop, exactly one after the ping.
  */
@@ -26,6 +27,7 @@ import {
   PINNED_AGENT_PROCESS_QUERY,
   PINNED_AGENT_START,
   PINNED_HIDDEN_START,
+  ROUND1_JOB_WAIT_START,
 } from "../helpers/c1-agent-start.ts";
 
 const VM = { vssh: "/vm/scripts/vssh", sshConfig: "/vm/ssh_config" };
@@ -80,10 +82,23 @@ describe("#1365: the C1 guest agent starts with no console window", () => {
     const script = encodedScript(C1_AGENT_START_COMMAND);
     expect(script).toBe(PINNED_HIDDEN_START);
     expect(script).toContain(" -WindowStyle Hidden");
-    expect(script).toContain(" -Wait");
     expect(script).toContain(
       "-ArgumentList '-m myco_agent --host 127.0.0.1 --port 8765 --token-file C:\\ProgramData\\Myco\\agent.token --backend windows'",
     );
+  });
+
+  // #1367 round 1, B2: `Start-Process -Wait` in Windows PowerShell 5.1 waits on a job object
+  // holding every descendant of the agent, Calc included (launched through the agent's `launch`
+  // op). With Calc left open the `myco-agent` task would outlive the deploy's stop, and
+  // `run-interactive.ps1`'s `-MultipleInstances IgnoreNew` start would be ignored next run.
+  it("REPRO (round 1, B2): the task waits on the agent process alone, never Start-Process -Wait's job of every descendant", () => {
+    const script = encodedScript(C1_AGENT_START_COMMAND);
+    expect(script).not.toBe(ROUND1_JOB_WAIT_START);
+    expect(script).not.toMatch(/ -Wait(\s|;|$)/);
+    expect(script).toMatch(
+      /^\$p = Start-Process .* -WindowStyle Hidden -PassThru; Wait-Process -Id \$p\.Id$/,
+    );
+    expect(encodedScript(PINNED_AGENT_START)).toBe(PINNED_HIDDEN_START);
   });
 
   it("no double quote in either guest command (the guest's sshd hands each to PowerShell as one argument)", () => {
@@ -127,6 +142,9 @@ describe("#1365: exactly one agent", () => {
     ["a pid of 0", "pids=0 roots= listeners="],
     ["a negative pid", "pids=-4 roots= listeners="],
     ["two lines", "pids= roots= listeners=\r\npids= roots= listeners="],
+    // #1367 round 1 (non-blocking note): a root that is not an agent pid is inconsistent.
+    ["a root that is not an agent process", "pids=5892,5893 roots=4000 listeners=5893"],
+    ["a root with no agent processes at all", "pids= roots=5892 listeners="],
     ["an error text", "Get-CimInstance : Access denied C:\\Users\\operator\\secret-path"],
   ])("fail closed: a read of %s throws, and never echoes it", (_what, answer) => {
     let message = "";
