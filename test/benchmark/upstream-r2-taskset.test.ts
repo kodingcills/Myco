@@ -509,9 +509,34 @@ describe("R2 task set pinned (draft open item 4)", () => {
         () => [`RELATED_APPS_DIFFER ${id("00fa164e")}`],
       ],
       [
-        "relatedApps: reordered",
-        (d) => (task(d, "00fa164e").relatedApps as string[]).reverse(),
+        "relatedApps: an empty-string entry added",
+        (d) => (task(d, "00fa164e").relatedApps as string[]).push(""),
         () => [`RELATED_APPS_DIFFER ${id("00fa164e")}`],
+      ],
+      [
+        "relatedApps: trailing slash on entry",
+        (d) => {
+          const apps = task(d, "00fa164e").relatedApps as string[];
+          apps[apps.length - 1] = `${apps.at(-1)}/`;
+        },
+        () => [`RELATED_APPS_DIFFER ${id("00fa164e")}`],
+      ],
+      [
+        "taskFile: leading ./",
+        (d) => (task(d, "00fa164e").taskFile = `./${task(d, "00fa164e").taskFile as string}`),
+        () => [`TASK_FILE_DIFFERS ${id("00fa164e")}`],
+      ],
+      [
+        "hash: sha256: prefix",
+        (d) =>
+          (task(d, "00fa164e").taskFileSha256 =
+            `sha256:${task(d, "00fa164e").taskFileSha256 as string}`),
+        () => [`HASH_DIFFERS ${id("00fa164e")}`],
+      ],
+      [
+        "upstream.repo: trailing .git",
+        (d) => ((sel(d).upstream as Obj).repo = `${(sel(d).upstream as Obj).repo as string}.git`),
+        () => ["UPSTREAM_PIN_DIFFERS"],
       ],
       [
         "excluded: one reason dropped",
@@ -616,6 +641,18 @@ describe("R2 task set pinned (draft open item 4)", () => {
         () => [text("0c825995", "SETUP_NEEDS_CREDENTIALS", "credential steps")],
       ],
       [
+        "credential steps: reversed order",
+        (d) => (reasons(d, "0c825995").SETUP_NEEDS_CREDENTIALS = "config steps login, googledrive"),
+        () => [text("0c825995", "SETUP_NEEDS_CREDENTIALS", "credential steps")],
+      ],
+      [
+        "credential steps: a step repeated",
+        (d) =>
+          (reasons(d, "0c825995").SETUP_NEEDS_CREDENTIALS =
+            "config steps googledrive, login, login"),
+        () => [text("0c825995", "SETUP_NEEDS_CREDENTIALS", "credential steps")],
+      ],
+      [
         "credential steps: trailing words",
         (d) =>
           (reasons(d, "0c825995").SETUP_NEEDS_CREDENTIALS =
@@ -699,6 +736,39 @@ describe("R2 task set pinned (draft open item 4)", () => {
         liveText("3e3fc409", "unreadable clause"),
       ],
       [
+        "hosts: single host repeated",
+        live("3e3fc409", "hosts www.imdb.com, www.imdb.com; chrome in related_apps"),
+        liveText("3e3fc409", "hosts"),
+      ],
+      [
+        "hosts: last host repeated",
+        live(
+          "22a4636f",
+          "hosts news.google.com, www.deepl.com, x.com, x.com; chrome in related_apps",
+        ),
+        liveText("22a4636f", "hosts"),
+      ],
+      [
+        "hosts: one host in mixed case",
+        live("22a4636f", "hosts News.Google.com, www.deepl.com, x.com; chrome in related_apps"),
+        liveText("22a4636f", "hosts"),
+      ],
+      [
+        "hosts: single host in mixed case",
+        live("3e3fc409", "host www.IMDb.com; chrome in related_apps"),
+        liveText("3e3fc409", "hosts"),
+      ],
+      [
+        "hosts: joined with no space after comma",
+        live("22a4636f", "hosts news.google.com,www.deepl.com,x.com; chrome in related_apps"),
+        liveText("22a4636f", "hosts"),
+      ],
+      [
+        "hosts: joined with two spaces after comma",
+        live("22a4636f", "hosts news.google.com,  www.deepl.com, x.com; chrome in related_apps"),
+        liveText("22a4636f", "hosts"),
+      ],
+      [
         "host location: 'in the instruction' dropped",
         live("deec51c9", "host arxiv.org; chrome in related_apps"),
         liveText("deec51c9", "host location"),
@@ -769,6 +839,21 @@ describe("R2 task set pinned (draft open item 4)", () => {
         liveText("2373b66a", "installs"),
       ],
       [
+        "installs: package in mixed case",
+        live("2373b66a", "config runs apt-get update and apt-get install Sysstat"),
+        liveText("2373b66a", "installs"),
+      ],
+      [
+        "installs: extra space inside stated install",
+        live("2373b66a", "config runs apt-get update and apt-get install  sysstat"),
+        liveText("2373b66a", "unreadable clause", "installs"),
+      ],
+      [
+        "installs: trailing space on stated install",
+        live("2373b66a", "config runs apt-get update and apt-get install sysstat "),
+        liveText("2373b66a", "installs"),
+      ],
+      [
         "installs: another program word",
         live("2373b66a", "config runs apt-get update and apt install sysstat"),
         liveText("2373b66a", "installs"),
@@ -836,6 +921,16 @@ describe("R2 task set pinned (draft open item 4)", () => {
       [
         "statement: a zero-count reason listed",
         (d) => restate(d, "-5 NEEDS_LIVE_SITE, by", "-5 NEEDS_LIVE_SITE, -0 NEEDS_PROXY, by"),
+        () => [stmt("by first reason")],
+      ],
+      [
+        "statement: a first reason repeated",
+        (d) => restate(d, "-5 NEEDS_LIVE_SITE, by", "-5 NEEDS_LIVE_SITE, -5 NEEDS_LIVE_SITE, by"),
+        () => [stmt("by first reason")],
+      ],
+      [
+        "statement: a reason name in lower case",
+        (d) => restate(d, "-4 SETUP_NEEDS_CREDENTIALS", "-4 setup_needs_credentials"),
         () => [stmt("by first reason")],
       ],
       [
@@ -945,6 +1040,41 @@ describe("R2 task set pinned (draft open item 4)", () => {
             "d938262c5c833), 5bc63fb9 (ee3f35a58f218a9d14552ee168348a463c8f55cef01ac8ccdc51981543bcae23).",
           ),
         () => ["FALLBACK_DERIVATION_DIFFERS fallbackRule.derivation"],
+      ],
+      [
+        "derivation: the last pair repeated",
+        (d) =>
+          derivation(
+            d,
+            "d938262c5c833).",
+            "d938262c5c833), eb303e01 (d5a85d2e1c9fb50581ab56f434b48ea8db9ec9e416004cda8dad938262c5c833).",
+          ),
+        () => ["FALLBACK_DERIVATION_DIFFERS fallbackRule.derivation"],
+      ],
+      [
+        "derivation: an id in upper case",
+        (d) => derivation(d, "51f5801c (", "51F5801C ("),
+        () => ["FALLBACK_DERIVATION_UNREADABLE fallbackRule.derivation"],
+      ],
+      [
+        "derivation: a hash in upper case",
+        (d) =>
+          derivation(
+            d,
+            "1edf2e9713675e3b5eb6007d6dc6645a79ca3e072bf8db4240daea2c6560ae63",
+            "1EDF2E9713675E3B5EB6007D6DC6645A79CA3E072BF8DB4240DAEA2C6560AE63",
+          ),
+        () => ["FALLBACK_DERIVATION_UNREADABLE fallbackRule.derivation"],
+      ],
+      [
+        "derivation: an id and hash in upper case",
+        (d) =>
+          derivation(
+            d,
+            "51f5801c (taskFileSha256 1edf2e9713675e3b5eb6007d6dc6645a79ca3e072bf8db4240daea2c6560ae63)",
+            "51F5801C (taskFileSha256 1EDF2E9713675E3B5EB6007D6DC6645A79CA3E072BF8DB4240DAEA2C6560AE63)",
+          ),
+        () => ["FALLBACK_DERIVATION_UNREADABLE fallbackRule.derivation"],
       ],
       [
         "derivation: a pair unreadable",
@@ -1712,7 +1842,10 @@ describe("R2 task set pinned (draft open item 4)", () => {
         { ...app, id: "a-6", config: [cmd(["pip", "install", "x", "y"], "execute")] },
         // The program word and `install` are whole words. (Whether `pip3 install` or
         // `apt-get -y install` are the stated forms is an open reading for the freeze step, by
-        // the coordinator's ruling; this test asserts neither way.)
+        // the coordinator's ruling; this test asserts neither way. Additional B23 open readings left
+        // for the freeze step alongside N1, R2, R6, R7, R12, R14 and R22 — each absent at the pin —
+        // are P12 [upper-case URL scheme `HTTPS://`], P15 [`parameters.command` in a step type
+        // other than `command`/`execute`/`launch`], and P20 [hyphenated `socat-wrapper`].)
         { ...app, id: "a-word", config: [cmd("myapt install x; apt-getter install y")] },
         { ...app, id: "a-x-pip", config: [cmd("x-pip install y")] },
         { ...app, id: "a-installer", config: [cmd("pip installer x")] },
@@ -1784,6 +1917,9 @@ describe("R2 task set pinned (draft open item 4)", () => {
       ).toEqual([]);
       expect(reasonTextProblems(r, "config runs apt-get install -y x", ev("a-3"))).toEqual([]);
       expect(reasonTextProblems(r, "config runs apt-get install x", ev("a-3"))).toEqual([
+        "installs",
+      ]);
+      expect(reasonTextProblems(r, "config runs apt-get install -y  x", ev("a-3"))).toEqual([
         "installs",
       ]);
       // An install's arguments end where its shell command ends.
@@ -2031,11 +2167,11 @@ describe("R2 task set pinned (draft open item 4)", () => {
    */
   describe("generated matrix 1: every compared field × every value shape × every position", () => {
     // Matrix 1's sizes, as literal numbers (checked by "the axes are complete" below).
-    // 84 positions × 17 shapes = 1428 = 1001 cells + 343 n/a by type + 84 n/a for no change.
+    // 84 positions × 19 shapes = 1596 = 1089 cells + 417 n/a by type + 90 n/a for no change.
     const M1_POSITIONS = 84;
-    const M1_CELLS = 1001;
-    const M1_NA_BY_TYPE = 343;
-    const M1_NA_UNCHANGED = 84;
+    const M1_CELLS = 1089;
+    const M1_NA_BY_TYPE = 417;
+    const M1_NA_UNCHANGED = 90;
     /** shape → [n/a by type, n/a for no change]. */
     const M1_NA_BY_SHAPE: Record<string, [number, number]> = {
       "changed up": [4, 0],
@@ -2047,8 +2183,10 @@ describe("R2 task set pinned (draft open item 4)", () => {
       boolean: [10, 0],
       "array-wrapped": [0, 0],
       "entries array-wrapped": [69, 3],
+      "last entry repeated": [74, 3],
       object: [0, 0],
       "leading space": [0, 3],
+      "trailing space": [0, 3],
       "case up": [19, 13],
       "case down": [29, 38],
       normalised: [46, 18],
@@ -2111,11 +2249,13 @@ describe("R2 task set pinned (draft open item 4)", () => {
       "boolean",
       "array-wrapped",
       "entries array-wrapped",
+      "last entry repeated",
       "object",
       // A lenient comparison's own axes (round 3): trimming, case-folding, normalising, and
       // prefix, suffix or substring matching. For a list they change its last entry (normalised:
       // every entry); for an object, its last key; for a text or free text, the whole text.
       "leading space",
+      "trailing space",
       "case up",
       "case down",
       "normalised",
@@ -2134,6 +2274,7 @@ describe("R2 task set pinned (draft open item 4)", () => {
     /** A string change; SAME where it changes nothing. */
     const STRING_CHANGES: Partial<Record<Shape, (s: string) => string>> = {
       "leading space": (s) => ` ${s}`,
+      "trailing space": (s) => `${s} `,
       "case up": (s) => s.toUpperCase(),
       "case down": (s) => s.toLowerCase(),
       normalised: (s) =>
@@ -2144,6 +2285,7 @@ describe("R2 task set pinned (draft open item 4)", () => {
     };
     type Round3Shape =
       | "leading space"
+      | "trailing space"
       | "case up"
       | "case down"
       | "normalised"
@@ -2199,18 +2341,25 @@ describe("R2 task set pinned (draft open item 4)", () => {
           string: () => changeString(shape, v as string),
           list: () => (shape === "trailing slash" ? NA : changeList(shape, v as string[])),
           object: () => (shape === "trailing slash" ? NA : changeKey(shape, v as Obj)),
-          // A number has no case, slash or characters to drop: only a leading space (a string).
-          number: () => (shape === "leading space" ? ` ${v as number}` : NA),
+          // A number has no case, slash or characters to drop: only a leading or trailing space (a string).
+          number: () =>
+            shape === "leading space"
+              ? ` ${v as number}`
+              : shape === "trailing space"
+                ? `${v as number} `
+                : NA,
           boolean: () =>
             shape === "leading space"
               ? ` ${String(v)}`
-              : shape === "case up"
-                ? String(v).toUpperCase()
-                : NA,
-          // A reason text: leading space and letter case (a character dropped or added is
+              : shape === "trailing space"
+                ? `${String(v)} `
+                : shape === "case up"
+                  ? String(v).toUpperCase()
+                  : NA,
+          // A reason text: leading/trailing space and letter case (a character dropped or added is
           // "changed up" and "changed down", which give exactly one clause code).
           text: () =>
-            ["leading space", "case up", "case down"].includes(shape)
+            ["leading space", "trailing space", "case up", "case down"].includes(shape)
               ? changeString(shape, v as string)
               : NA,
           free: () =>
@@ -2229,6 +2378,7 @@ describe("R2 task set pinned (draft open item 4)", () => {
             string: `${s} `,
             number: s.length,
             "entries array-wrapped": NA,
+            "last entry repeated": NA,
           }[shape];
         },
         boolean: () =>
@@ -2238,6 +2388,7 @@ describe("R2 task set pinned (draft open item 4)", () => {
             string: String(v),
             number: Number(v),
             "entries array-wrapped": NA,
+            "last entry repeated": NA,
           })[shape],
         number: () => {
           const n = v as number;
@@ -2247,6 +2398,7 @@ describe("R2 task set pinned (draft open item 4)", () => {
             string: String(n),
             number: n + 0.5,
             "entries array-wrapped": NA,
+            "last entry repeated": NA,
           }[shape];
         },
         list: () => {
@@ -2257,6 +2409,7 @@ describe("R2 task set pinned (draft open item 4)", () => {
             string: xs.join(", "),
             number: xs.length,
             "entries array-wrapped": xs.length === 0 ? SAME : xs.map((x) => [x]),
+            "last entry repeated": xs.length === 0 ? SAME : [...xs, xs.at(-1)],
           }[shape];
         },
         object: () => {
@@ -2275,6 +2428,7 @@ describe("R2 task set pinned (draft open item 4)", () => {
             number: keys.length,
             "entries array-wrapped":
               keys.length === 0 ? SAME : Object.fromEntries(keys.map((k) => [k, [o[k]]])),
+            "last entry repeated": NA,
           }[shape];
         },
         text: () => {
@@ -2285,6 +2439,7 @@ describe("R2 task set pinned (draft open item 4)", () => {
             string: NA,
             number: s.length,
             "entries array-wrapped": NA,
+            "last entry repeated": NA,
           }[shape];
         },
         // A free text: a trailing word, a leading word.
@@ -2295,6 +2450,7 @@ describe("R2 task set pinned (draft open item 4)", () => {
             string: NA,
             number: 1,
             "entries array-wrapped": NA,
+            "last entry repeated": NA,
           })[shape],
       };
       return table[kind]();
@@ -2603,6 +2759,7 @@ describe("R2 task set pinned (draft open item 4)", () => {
           "changed down": [stmt("primary sentence unreadable")],
           // It must open with "Primary: " and end with the pinned tail, by exact text.
           "leading space": [stmt("primary sentence unreadable")],
+          "trailing space": ["STATEMENT_TAIL_DIFFERS"],
           "first char dropped": [stmt("primary sentence unreadable")],
           "last char dropped": ["STATEMENT_TAIL_DIFFERS"],
           "case up": [
@@ -2628,6 +2785,7 @@ describe("R2 task set pinned (draft open item 4)", () => {
           "changed down": ["DERIVATION_TEXT_DIFFERS"],
           // The pinned head and tail are exact text; "Remaining:" is read as written.
           "leading space": ["DERIVATION_TEXT_DIFFERS"],
+          "trailing space": ["DERIVATION_TEXT_DIFFERS"],
           "first char dropped": ["DERIVATION_TEXT_DIFFERS"],
           "last char dropped": ["DERIVATION_TEXT_DIFFERS"],
           "case up": [
@@ -2658,6 +2816,7 @@ describe("R2 task set pinned (draft open item 4)", () => {
           "changed up": [],
           "changed down": [],
           "leading space": [],
+          "trailing space": [],
           "first char dropped": [],
           "last char dropped": [],
           "case down": [],
@@ -2668,6 +2827,7 @@ describe("R2 task set pinned (draft open item 4)", () => {
         "changed up": [],
         "changed down": [],
         "leading space": [],
+        "trailing space": [],
         "last char dropped": [],
       }),
       // "0 of the 56 candidate ids " opens the text: dropping its "0" leaves no count to read.
@@ -2681,6 +2841,7 @@ describe("R2 task set pinned (draft open item 4)", () => {
           "changed up": [],
           "changed down": [],
           "leading space": [],
+          "trailing space": [],
           "last char dropped": [],
           "case down": [],
         },
@@ -2810,7 +2971,7 @@ describe("R2 task set pinned (draft open item 4)", () => {
       // Literal sizes (cells + n/a = positions × shapes holds whatever is dropped, so it is not
       // the check; these numbers are). Moving one shape of one field to n/a, or collapsing two
       // positions, changes one of them.
-      expect(SHAPES).toHaveLength(17);
+      expect(SHAPES).toHaveLength(19);
       expect(fieldCount).toBe(42);
       expect(positionCells).toBe(M1_POSITIONS);
       expect(cells).toHaveLength(M1_CELLS);
@@ -2836,12 +2997,13 @@ describe("R2 task set pinned (draft open item 4)", () => {
       }
       // n/a by type only where the shape is the field's own type or has no meaning for it.
       const byType: Record<Kind, Shape[]> = {
-        string: ["entries array-wrapped"],
+        string: ["entries array-wrapped", "last entry repeated"],
         boolean: [
           "changed up",
           "changed down",
           "boolean",
           "entries array-wrapped",
+          "last entry repeated",
           "case down",
           "normalised",
           "trailing slash",
@@ -2850,6 +3012,7 @@ describe("R2 task set pinned (draft open item 4)", () => {
         ],
         number: [
           "entries array-wrapped",
+          "last entry repeated",
           "case up",
           "case down",
           "normalised",
@@ -2858,16 +3021,23 @@ describe("R2 task set pinned (draft open item 4)", () => {
           "last char dropped",
         ],
         list: ["trailing slash"],
-        object: ["trailing slash"],
+        object: ["last entry repeated", "trailing slash"],
         text: [
           "string",
           "entries array-wrapped",
+          "last entry repeated",
           "normalised",
           "trailing slash",
           "first char dropped",
           "last char dropped",
         ],
-        free: ["string", "entries array-wrapped", "normalised", "trailing slash"],
+        free: [
+          "string",
+          "entries array-wrapped",
+          "last entry repeated",
+          "normalised",
+          "trailing slash",
+        ],
       };
       for (const name of notApplicable) {
         const [field, shape] = name.split(" | ") as [string, Shape];
@@ -2880,7 +3050,13 @@ describe("R2 task set pinned (draft open item 4)", () => {
         string: ["case up", "case down", "normalised"],
         boolean: [],
         number: [],
-        list: ["changed up", "changed down", "entries array-wrapped", ...ROUND3_SHAPES],
+        list: [
+          "changed up",
+          "changed down",
+          "entries array-wrapped",
+          "last entry repeated",
+          ...ROUND3_SHAPES,
+        ],
         object: ["changed up", "changed down", "entries array-wrapped", ...ROUND3_SHAPES],
         text: ["case up", "case down"],
         free: ["case up", "case down"],
@@ -3278,6 +3454,37 @@ describe("R2 task set pinned (draft open item 4)", () => {
         ),
       );
 
+    // NEEDS_PROXY: proxy: true anywhere other than top-level task.proxy does not count (B22).
+    block = "proxy placements";
+    add(
+      "NEEDS_PROXY: proxy true under evaluator | not read",
+      { related_apps: ["calc"], config: [F], evaluator: { proxy: true } },
+      excludedIs([]),
+    );
+    for (const p of STEP_PLACEMENTS) {
+      add(
+        `NEEDS_PROXY: proxy true as step key | ${p} | not read`,
+        { related_apps: ["calc"], ...place(p, { type: "sleep", proxy: true, parameters: {} }, "") },
+        excludedIs([]),
+      );
+      add(
+        `NEEDS_PROXY: proxy true inside step parameters | ${p} | not read`,
+        { related_apps: ["calc"], ...place(p, { type: "sleep", parameters: { proxy: true } }, "") },
+        excludedIs([]),
+      );
+    }
+    for (const p of ["evaluator.expected", "evaluator.result", "evaluator.options"] as const)
+      add(
+        `NEEDS_PROXY: proxy true under ${p} | not read`,
+        { related_apps: ["calc"], ...place(p, { proxy: true }, "") },
+        excludedIs([]),
+      );
+    add(
+      "NEEDS_PROXY: proxy true in instruction | not read",
+      { related_apps: ["calc"], ...place("instruction", {}, "proxy: true") },
+      excludedIs([]),
+    );
+
     // Precedence: every non-empty set of reasons gives them in the draft's order.
     block = "precedence";
     const TRIGGER: Record<string, Obj> = {
@@ -3342,6 +3549,10 @@ describe("R2 task set pinned (draft open item 4)", () => {
       ["libreoffice \t impress", true],
       ["Impress", true],
       ["libreoffice_base", false],
+      ["libreoffice-calc", false],
+      ["libreoffice.calc", false],
+      ["libreoffice-writer", false],
+      ["libreoffice.impress", false],
       [" calc", false],
       ["calc ", false],
       ["os", false],
@@ -3460,6 +3671,18 @@ describe("R2 task set pinned (draft open item 4)", () => {
         "open /home/user/a.json",
         inConfig,
       ],
+      [
+        "an open path with trailing space (/home/user/a.xlsx )",
+        open("/home/user/a.xlsx "),
+        "open /home/user/a.xlsx ",
+        inConfig,
+      ],
+      [
+        "an open path with spaces around ( /home/user/a.xlsx )",
+        open(" /home/user/a.xlsx "),
+        "open  /home/user/a.xlsx ",
+        inConfig,
+      ],
       ["an open with no path", { type: "open", parameters: {} }, "open", inConfig],
       [
         "a program named in an open path (not a command)",
@@ -3512,6 +3735,29 @@ describe("R2 task set pinned (draft open item 4)", () => {
         add(
           `unlisted step type: ${type} | ${p} | in, no reason`,
           { related_apps: ["calc"], ...place(p, { type, parameters: {} }, type) },
+          both(excludedIs([]), (set, id) => expect(set.fallback.includes(id)).toBe(true)),
+        );
+
+    // Step types in another letter case or with spaces around them are not the named step types
+    // ("login", "launch", "open") (B23 pinned).
+    const STEP_TYPE_VARIANTS: [string, Obj][] = [
+      [" login", { type: " login", parameters: {} }],
+      ["login ", { type: "login ", parameters: {} }],
+      ["Launch", { type: "Launch", parameters: {} }],
+      ["LAUNCH", { type: "LAUNCH", parameters: {} }],
+      [" launch", { type: " launch", parameters: {} }],
+      ["launch ", { type: "launch ", parameters: {} }],
+      ["Open (.json)", { type: "Open", parameters: { path: "/home/user/a.json" } }],
+      ["OPEN (.json)", { type: "OPEN", parameters: { path: "/home/user/a.json" } }],
+      [" open (.json)", { type: " open", parameters: { path: "/home/user/a.json" } }],
+      ["open  (.json)", { type: "open ", parameters: { path: "/home/user/a.json" } }],
+    ];
+    block = "step-type case and spaces × placements";
+    for (const [label, step] of STEP_TYPE_VARIANTS)
+      for (const p of PLACEMENTS)
+        add(
+          `step-type variant: ${label} | ${p} | in, no reason`,
+          { related_apps: ["calc"], ...place(p, step, label) },
           both(excludedIs([]), (set, id) => expect(set.fallback.includes(id)).toBe(true)),
         );
 
@@ -3597,20 +3843,22 @@ describe("R2 task set pinned (draft open item 4)", () => {
         // (8 programs × launch × 2 forms × 3 config steps) the launch clause alone decides.
         "step type × command form": 312,
         "proxy shapes": 7,
+        "proxy placements": 15,
         precedence: 15, // 2^4 - 1
         "candidateRule entries × entry position": 57, // 19 × 3
-        "fallbackRule entries × entry position": 72, // 24 × 3
+        "fallbackRule entries × entry position": 84, // 28 × 3
         "chrome entries × entry position": 24, // 8 × 3
         "candidateRule listing": 3,
-        "fallbackRule clauses × placements": 270, // 30 × 9
+        "fallbackRule clauses × placements": 288, // 32 × 9
         "unlisted step types × placements": 108, // 12 × 9
+        "step-type case and spaces × placements": 90, // 10 × 9
         "URL under an unread key": 14, // 7 keys × 2 forms
         "hosts × placements": 45, // 5 × 9
       };
       const byBlock: Record<string, number> = {};
       for (const c of cells) byBlock[c.block] = (byBlock[c.block] ?? 0) + 1;
       expect(byBlock).toEqual(M2_BLOCKS);
-      expect(cells).toHaveLength(1053);
+      expect(cells).toHaveLength(1188);
       expect(PLACEMENTS).toHaveLength(9);
       expect(CONFIG_PLACEMENTS).toHaveLength(3);
       expect(STEP_PLACEMENTS).toHaveLength(5);
