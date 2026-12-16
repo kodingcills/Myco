@@ -2859,9 +2859,7 @@ function r2RefusedWith(c: R2RefusalCase, driver = DRIVER): boolean {
     readdirSync(b.root).length === 0;
   if (!common) return false;
   if (!c.afterLock)
-    return (
-      dockerContextOps(f).length === 0 && !existsSync(join(f.results, "drive-logs", RUN_ID))
-    );
+    return dockerContextOps(f).length === 0 && !existsSync(join(f.results, "drive-logs", RUN_ID));
   const refusals = readDriverRefusals(f.results);
   return (
     refusals.total === 1 &&
@@ -3016,7 +3014,11 @@ function r1RefusesStrayR2Context(driver = DRIVER): boolean {
 
 /** A tag+digest runner reference is refused with its own code before the lock, in R1 mode too. */
 function refusesTagAndDigest(driver = DRIVER): boolean {
-  const f = fixture({ arm: "self-check", hostPlaceholders: true, runnerImage: TAGGED_RUNNER_IMAGE });
+  const f = fixture({
+    arm: "self-check",
+    hostPlaceholders: true,
+    runnerImage: TAGGED_RUNNER_IMAGE,
+  });
   const r = drive(f, driver);
   return (
     r.status === 2 &&
@@ -3065,7 +3067,10 @@ describe("#1368: R2 mode takes an explicit docker context", SLOW, () => {
     expect(
       r2LaunchesInItsContext(DRIVER, {
         ...R2_HOST,
-        [R1_CONTEXT]: { endpoint: "unix:///Users/operator/.colima/myco-r1/docker.sock", images: [] },
+        [R1_CONTEXT]: {
+          endpoint: "unix:///Users/operator/.colima/myco-r1/docker.sock",
+          images: [],
+        },
       }),
     ).toBe(true);
   });
@@ -3266,7 +3271,7 @@ describe("#1368: named mutants", SLOW, () => {
     const m = mutant(
       "strip-tag",
       "*:*) refuse RUNNER_IMAGE_TAG_AND_DIGEST 2 ;;",
-      '*:*) runner_image=${runner_repo%:*}@${runner_image##*@} ;;',
+      "*:*) runner_image=${runner_repo%:*}@${runner_image##*@} ;;",
     );
     expect(refusesTagAndDigest(m)).toBe(false);
   });
