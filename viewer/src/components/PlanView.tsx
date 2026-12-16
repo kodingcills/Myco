@@ -1,10 +1,36 @@
-import { Check, CircleHelp, FolderOpen, Minus, X } from "lucide-react";
+import {
+  AlertTriangle,
+  Check,
+  Circle,
+  CircleDashed,
+  CircleDot,
+  CircleHelp,
+  FolderOpen,
+  Minus,
+  X,
+} from "lucide-react";
 import { type ChangeEvent, type FormEvent, useEffect, useMemo, useRef, useState } from "react";
 import planText from "../../../examples/planner/plan.json?raw";
 import recordingText from "../../../examples/planner/recorded-goal.json?raw";
 import runTraceText from "../../fixtures/plan/run-trace.json?raw";
 import { ensureGeneralSansStylesheet } from "../canvas/canvas-palette.ts";
 import { doneCheckText, type PlanGraph, readPlan, readRecordedGoal } from "../data/plan.ts";
+import type { LiveRun } from "../data/plan-events.ts";
+import {
+  advance,
+  earlierAttempt,
+  earlierLine,
+  type FollowState,
+  isFollowing,
+  type LiveStepDisplay,
+  liveRun,
+  liveRunLine,
+  liveStepDisplay,
+  POLL_MS,
+  retryNote,
+  type Snapshot,
+  startFollow,
+} from "../data/plan-follow.ts";
 import { type PlanRun, type PlanRunRead, readPlanRun, verdictDisplay } from "../data/plan-run.ts";
 
 /** Where the recorded example lives on main; shown to the operator verbatim. */
@@ -19,10 +45,15 @@ export interface OpenedFile {
   readonly text: string | undefined;
 }
 
-/** The operator's own plan and run trace; either may be missing while the other is open. */
+/**
+ * The operator's own plan, and either the run trace `myco plan run` wrote for it or the events
+ * file a running `myco plan run` is writing (followed live); any may be missing.
+ */
 export interface OpenedRun {
   readonly plan?: OpenedFile | undefined;
   readonly trace?: OpenedFile | undefined;
+  /** The events file being followed, read against `plan` (issue 1311, part B). */
+  readonly live?: FollowState | undefined;
 }
 
 export type OpenKind = "plan" | "trace";
@@ -52,6 +83,10 @@ export interface PlanViewProps {
   readonly onOpen?: (kind: OpenKind, file: File) => void;
   /** Leaves the opened files and goes back to the bundled example. */
   readonly onShowExample?: () => void;
+  /** Picks a running run's events file and follows it; the caller keeps re-reading it. */
+  readonly onFollow?: () => void;
+  /** False when this browser cannot re-read a picked file as it grows. */
+  readonly canFollow?: boolean;
 }
 
 /**
@@ -73,7 +108,10 @@ export function PlanView({
   opened,
   onOpen,
   onShowExample,
+  onFollow,
+  canFollow = true,
 }: PlanViewProps) {
+  const follow = { onFollow, canFollow };
   const recorded = useMemo(() => readRecordedGoal(recording), [recording]);
   const plan = useMemo(() => readPlan(text), [text]);
   const run = useMemo(
@@ -92,7 +130,7 @@ export function PlanView({
           <h1 data-plan-title>Your plan run</h1>
         </header>
         <main data-plan-main>
-          <RunOpener opened={opened} onOpen={onOpen} onShowExample={onShowExample} />
+          <RunOpener opened={opened} onOpen={onOpen} onShowExample={onShowExample} {...follow} />
           <OpenedRunBody opened={opened} />
         </main>
       </div>
@@ -104,7 +142,7 @@ export function PlanView({
         <h1 data-plan-title>Plan a goal</h1>
       </header>
       <main data-plan-main>
-        <RunOpener opened={undefined} onOpen={onOpen} onShowExample={onShowExample} />
+        <RunOpener opened={undefined} onOpen={onOpen} onShowExample={onShowExample} {...follow} />
         <form data-plan-goal onSubmit={submit}>
           <label data-plan-label htmlFor="plan-goal">
             Goal
@@ -158,11 +196,17 @@ function RunOpener({
   opened,
   onOpen,
   onShowExample,
+  onFollow,
+  canFollow,
 }: {
   opened: OpenedRun | undefined;
   onOpen: ((kind: OpenKind, file: File) => void) | undefined;
   onShowExample: (() => void) | undefined;
+  onFollow: (() => void) | undefined;
+  canFollow: boolean;
 }) {
+  const planText = opened?.plan?.text;
+  const planReady = useMemo(() => planText !== undefined && readPlan(planText).ok, [planText]);
   const planInput = useRef<HTMLInputElement>(null);
   const traceInput = useRef<HTMLInputElement>(null);
   const picked = (kind: OpenKind) => (event: ChangeEvent<HTMLInputElement>) => {
@@ -187,6 +231,12 @@ function RunOpener({
           <FolderOpen aria-hidden="true" />
           Open run trace
         </button>
+        {canFollow ? (
+          <button data-canvas-btn type="button" disabled={!planReady} onClick={onFollow}>
+            <CircleDot aria-hidden="true" />
+            Follow a running run
+          </button>
+        ) : null}
         {opened ? (
           <button data-canvas-btn data-ghost="true" type="button" onClick={onShowExample}>
             Show the recorded example
@@ -205,6 +255,23 @@ function RunOpener({
           <span data-plan-strong>{opened.trace.name}</span>
         </p>
       ) : null}
+      {opened?.live ? (
+        <p data-plan-opened-file>
+          <span data-plan-muted>Events file </span>
+          <span data-plan-strong>{opened.live.name}</span>
+        </p>
+      ) : null}
+      {canFollow ? (
+        <p data-plan-muted>
+          To follow a run while it runs, open its plan, then pick the events file myco plan run is
+          writing. The viewer re-reads only that file, in this browser.
+        </p>
+      ) : (
+        <p data-plan-muted>
+          This browser cannot re-read a file as it grows, so it cannot follow a running run. Open
+          the run trace when the run ends, or use a browser that can (Chrome or Edge).
+        </p>
+      )}
       <input
         ref={planInput}
         hidden
@@ -247,10 +314,13 @@ function OpenedRunBody({ opened }: { opened: OpenedRun }) {
   if (plan === undefined)
     return (
       <p data-plan-status role="status">
-        Open the plan file this run trace was written for.
+        {opened.live
+          ? "Open the plan file this run was started with."
+          : "Open the plan file this run trace was written for."}
       </p>
     );
   if (!plan.ok) return <Problem title="Can't read this plan" detail={plan.problem} />;
+  if (opened.live) return <LiveRunBody plan={plan.plan} state={opened.live} />;
   return (
     <>
       {traceFile === undefined ? (
@@ -267,6 +337,38 @@ function OpenedRunBody({ opened }: { opened: OpenedRun }) {
         </p>
       ) : null}
       <PlanDag plan={plan.plan} run={run?.ok ? run.run : undefined} />
+    </>
+  );
+}
+
+/**
+ * A running run, followed from its events file. Every status comes from the events written so
+ * far (`plan-events.ts`); when the events cannot be read against this plan, no step shows any
+ * status at all.
+ */
+function LiveRunBody({ plan, state }: { plan: PlanGraph; state: FollowState }) {
+  const line = liveRunLine(state);
+  const earlier = earlierLine(state);
+  const run = liveRun(state);
+  return (
+    <>
+      <div
+        data-plan-status
+        data-plan-live-run={state.source}
+        role={line.alert ? "alert" : "status"}
+        aria-live="polite"
+      >
+        {line.alert ? (
+          <p data-plan-detail data-plan-live-alert>
+            <AlertTriangle aria-hidden="true" />
+            <span>{line.text}</span>
+          </p>
+        ) : (
+          <p data-plan-detail>{line.text}</p>
+        )}
+        {earlier ? <p data-plan-live-earlier>{earlier}</p> : null}
+      </div>
+      <PlanDag plan={plan} run={undefined} live={run ? { run, state } : undefined} />
     </>
   );
 }
@@ -344,6 +446,29 @@ function StepVerdictLine({ display }: { display: ReturnType<typeof verdictDispla
   );
 }
 
+const LIVE_GLYPHS = {
+  Pending: Circle,
+  Running: CircleDot,
+  "Last seen running": CircleDashed,
+  "Not reached": Minus,
+  ...VERDICT_GLYPHS,
+} as const;
+
+/** A step's live status: glyph, word and colour together; `Running` is never green. */
+function LiveStepLine({ display, note }: { display: LiveStepDisplay; note: string | undefined }) {
+  const Icon = LIVE_GLYPHS[display.label];
+  return (
+    <div data-plan-verdict-block>
+      <p data-plan-live-status={display.label}>
+        <Icon aria-hidden="true" />
+        <span>{display.label}</span>
+      </p>
+      <p data-plan-verdict-detail>{display.detail}</p>
+      {note ? <p data-plan-live-retry>{note}</p> : null}
+    </div>
+  );
+}
+
 function Problem({ title, detail }: { title: string; detail: string }) {
   return (
     <div data-plan-status role="alert">
@@ -356,10 +481,13 @@ function Problem({ title, detail }: { title: string; detail: string }) {
 function PlanDag({
   plan,
   run,
+  live,
 }: {
   plan: PlanGraph;
   /** The recorded run, only when its trace was read and matched this plan. */
   run: PlanRun | undefined;
+  /** The followed run, only while its events are readable against this plan. */
+  live?: { run: LiveRun; state: FollowState } | undefined;
 }) {
   const columns = Math.max(...plan.layer.values()) + 1;
   // Steps in column order, keeping the file's order within a column.
@@ -428,6 +556,16 @@ function PlanDag({
               </p>
               <p data-plan-done-check>{doneCheckText(step.doneCheck)}</p>
               {run ? <StepVerdictLine display={verdictDisplay(run.verdicts.get(step.id))} /> : null}
+              {live ? (
+                <LiveStepLine
+                  display={liveStepDisplay(
+                    live.run.steps.get(step.id) ?? { kind: "pending" },
+                    live.state,
+                    live.run,
+                  )}
+                  note={retryNote(step.id, live.state, live.run)}
+                />
+              ) : null}
             </li>
           ))}
         </ol>
@@ -452,17 +590,77 @@ export function PlanApp() {
   useEffect(() => {
     ensureGeneralSansStylesheet();
   }, []);
+  // The events file being followed: a read-only handle to the one file the operator picked.
+  const followed = useRef<{ id: number; handle: EventsHandle } | undefined>(undefined);
+  const followCount = useRef(0);
+  const [followId, setFollowId] = useState(0);
+  const stopFollowing = () => {
+    followed.current = undefined;
+    setFollowId(++followCount.current);
+  };
   const open = (kind: OpenKind, file: File) => {
     const pick = ++picks.current[kind];
+    // A new plan or a finished trace replaces whatever was being followed.
+    stopFollowing();
     file.text().then(
       (text) => settle(text),
       () => settle(undefined),
     );
     function settle(text: string | undefined) {
       if (picks.current[kind] !== pick) return;
-      setOpened((previous) => ({ ...previous, [kind]: { name: file.name, text } }));
+      setOpened((previous) => ({
+        ...previous,
+        [kind]: { name: file.name, text },
+        live: undefined,
+      }));
     }
   };
+  const follow = () => {
+    const pick = pickEventsFile();
+    if (pick === undefined) return;
+    pick.then(
+      (handle) => {
+        if (handle === undefined) return;
+        const id = ++followCount.current;
+        followed.current = { id, handle };
+        setOpened((previous) => ({
+          ...previous,
+          trace: undefined,
+          live: startFollow(
+            handle.name,
+            Date.now(),
+            previous?.live ? earlierAttempt(previous.live) : undefined,
+          ),
+        }));
+        setFollowId(id);
+      },
+      () => {},
+    );
+  };
+  const live = opened?.live;
+  const active = live !== undefined && isFollowing(live);
+  useEffect(() => {
+    const current = followed.current;
+    if (!active || current === undefined || current.id !== followId) return;
+    let busy = false;
+    const poll = () => {
+      if (busy) return;
+      busy = true;
+      readSnapshot(current.handle).then((snapshot) => {
+        busy = false;
+        if (followed.current !== current) return;
+        setOpened((previous) => {
+          if (previous?.live === undefined || previous.plan?.text === undefined) return previous;
+          const plan = readPlan(previous.plan.text);
+          if (!plan.ok) return previous;
+          return { ...previous, live: advance(previous.live, snapshot, Date.now(), plan.plan) };
+        });
+      });
+    };
+    poll();
+    const timer = setInterval(poll, POLL_MS);
+    return () => clearInterval(timer);
+  }, [active, followId]);
   return (
     <PlanView
       planText={planText}
@@ -480,8 +678,73 @@ export function PlanApp() {
       onShowExample={() => {
         picks.current.plan++;
         picks.current.trace++;
+        stopFollowing();
         setOpened(undefined);
       }}
+      onFollow={follow}
+      canFollow={canFollow()}
     />
   );
+}
+
+/** The part of a File System Access file handle the viewer uses: its name, and a fresh read. */
+export interface EventsHandle {
+  readonly name: string;
+  getFile(): Promise<File>;
+}
+
+type OpenFilePicker = (options: {
+  multiple: false;
+  types: { description: string; accept: Record<string, string[]> }[];
+}) => Promise<EventsHandle[]>;
+
+function picker(): OpenFilePicker | undefined {
+  const found = (globalThis as { showOpenFilePicker?: unknown }).showOpenFilePicker;
+  return typeof found === "function" ? (found as OpenFilePicker).bind(globalThis) : undefined;
+}
+
+function canFollow(): boolean {
+  return picker() !== undefined;
+}
+
+/**
+ * Asks the operator for the events file. Resolves `undefined` when they cancel; `undefined`
+ * itself when this browser has no picker that can re-read a file.
+ */
+function pickEventsFile(): Promise<EventsHandle | undefined> | undefined {
+  const pick = picker();
+  if (pick === undefined) return undefined;
+  return pick({
+    multiple: false,
+    types: [
+      {
+        description: "Run events",
+        accept: { "application/x-ndjson": [".jsonl", ".ndjson"], "text/plain": [".jsonl"] },
+      },
+    ],
+  }).then(
+    (handles) => handles[0],
+    () => undefined,
+  );
+}
+
+/** How many times one poll tries to read the file before calling it unreadable. */
+export const READ_ATTEMPTS = 3;
+
+/**
+ * One fresh read of the followed file: its whole text, or that it is gone or unreadable. A
+ * `File` from `getFile()` is a snapshot, and a browser may refuse to read it when the run appends
+ * in between (`NotReadableError`), so a failed read is tried again, `READ_ATTEMPTS` times in all,
+ * before following stops. A file that is gone is gone at once.
+ */
+export async function readSnapshot(handle: EventsHandle): Promise<Snapshot> {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      const file = await handle.getFile();
+      return { kind: "read", text: await file.text() };
+    } catch (error) {
+      if ((error as { name?: unknown } | null)?.name === "NotFoundError") return { kind: "gone" };
+      if (attempt >= READ_ATTEMPTS) return { kind: "unreadable" };
+    }
+  }
 }

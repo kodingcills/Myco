@@ -1619,4 +1619,43 @@ Rules:
 - **A retry gets a new file.** Retrying the same run directory takes a new `--events`
   path, as it takes a new `--trace`.
 
-Part B of #1311 is the viewer's `#/plan` following this file live.
+### Following the run in the viewer
+
+The viewer's `#/plan` follows this file live (#1311 part B). Open the plan the run was started
+with, press **Follow a running run** and pick the events file. The browser keeps a read-only
+handle to that one file (File System Access) and re-reads it every second. There is no server,
+nothing is uploaded, and the page knows only the file's name, never its path. Browsers without
+that picker (Firefox, Safari) say they cannot follow a run; open the trace when it ends.
+
+The screen shows only what the file holds at that moment. The reader is
+`viewer/src/data/plan-events.ts`, and the follow rules are in `viewer/src/data/plan-follow.ts`.
+
+- Each step is **Pending** until its `step-started`, **Running** until its `step-decided`, and
+  then shows that line's verdict. It shows **Verified** only when the line is verified,
+  accepted and unlocked. A step the run never reached says **Not reached** once `run-ended` is
+  read.
+- A last line with no newline yet is still being written. It is not read until it is whole.
+- `run-ended` ends the following. An ended run is never shown as running.
+- If the file has not grown for 30 seconds and the run has not ended, the screen says so: the
+  run may still be working, or it may have been interrupted. The running step then says
+  **Last seen running**. If the file disappears or can no longer be read, the screen shows an
+  alert and the last state as it was, and stops following. A read that fails is tried up to 3
+  times in one poll before the file is called unreadable, because a browser can refuse a read
+  while the run appends.
+- The whole file is refused, and no step shows any status, if any of these holds: a line is
+  not JSON, `seq` has a gap, a line is about another run, a kind or field is unknown, the
+  schema is not `myco.planner.run-events/1`, the approved steps are not exactly the plan's, a
+  step is not in the plan, a step starts twice, before its dependencies were verified or after
+  the run stopped, a step is decided before it started, a verdict disagrees with itself,
+  something comes after `run-ended`, or `run-ended` disagrees with the rounds. It disagrees
+  when its `verified` list is not the steps the rounds verified, when it says ALL_VERIFIED
+  with a step unverified, when its exit name and code are not ones `myco plan run` ends with,
+  when its outcome is of another kind, or when a STEP_REFUTED or STEP_UNCERTAIN names a step
+  other than the one whose round stopped the run.
+- The same holds when the lines already read change, or the file gets shorter: then the file
+  was replaced. Following stops, and no step shows any status, not even one read before.
+- Every alert (refused, replaced, gone or unreadable) carries an icon and uses text colours,
+  never a verdict colour.
+- Following a new events file after an earlier one is labelled. With the same run id, it is
+  a **retry**, and a step the earlier file left refuted or uncertain says so. With another run
+  id, it is a different run, and nothing from the earlier file is shown.
