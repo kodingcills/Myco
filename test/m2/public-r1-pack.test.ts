@@ -655,4 +655,60 @@ describe("the committed public-R1 pack", () => {
     },
     T,
   );
+
+  it(
+    "pins the parity-not-supplied note in the R1 row and refuses bare parity codes (#1253)",
+    () => {
+      const parityNote =
+        '; pre-run parity result was not supplied as an input to this public-R1 pack, so the PARITY codes mean "parity not supplied", not "parity failed"';
+      const expectedClause = `v7 analysis refused (PREREG_INVALID:PARITY_SAMPLE_MISMATCH, PARITY_NOT_PASSED, N_MISMATCH:gate-before-done${parityNote})`;
+      const doc = readFileSync(join(REPO, "docs/m2-scorecard.md"), "utf8");
+      const r1 = doc.split("\n").find((l) => l.startsWith("| R1 |"))!;
+      expect(r1).toContain(expectedClause);
+      const run = (text: string) => {
+        const dir = mkdtempSync(join(tmpdir(), "m2-public-r1-parity-"));
+        dirs.push(dir);
+        writeFileSync(join(dir, "doc.md"), text);
+        return spawnSync(
+          "python3",
+          ["scripts/m2-scorecard-check.py", "--doc", join(dir, "doc.md")],
+          {
+            cwd: REPO,
+            encoding: "utf8",
+            timeout: T,
+          },
+        );
+      };
+      expect(run(doc).status).toBe(0);
+      // Old bare-codes wording (parity note dropped) must fail the scorecard check.
+      const bareCodes = run(doc.replace(parityNote, ""));
+      expect(bareCodes.status).toBe(1);
+      expect(bareCodes.stderr).toMatch(/MISMATCH R1: recomputed figures/);
+      // Weakening the contrast ("parity not supplied" -> "parity failed") must fail too.
+      const weakened = run(
+        doc.replace('"parity not supplied", not "parity failed"', '"parity failed"'),
+      );
+      expect(weakened.status).toBe(1);
+      expect(weakened.stderr).toMatch(/MISMATCH R1: recomputed figures/);
+    },
+    T,
+  );
+
+  it(
+    "caveats the misreadable OSWorld spots as gate false-accept measurements, not OSWorld scores (#1253)",
+    () => {
+      const plan = readFileSync(join(REPO, "docs/product/m2-plan-draft.md"), "utf8");
+      const f1 = plan.split("\n").find((l) => l.startsWith("| F1 |"))!;
+      expect(f1).toContain("91–105 of 361 OSWorld-Verified tasks");
+      expect(f1).toContain("gate false-accept measurement, not an OSWorld score");
+      const packReadme = readFileSync(
+        join(REPO, "docs/research/experiments/m2-r1-measured-v7/README.md"),
+        "utf8",
+      );
+      expect(packReadme).toContain("gate false-accept measurement");
+      expect(packReadme).toContain("not an OSWorld score");
+      expect(packReadme).toContain("per-arm grader pass counts derived from `rows.jsonl`");
+    },
+    T,
+  );
 });

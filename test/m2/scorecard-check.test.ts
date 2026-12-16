@@ -189,6 +189,9 @@ describe("m2-scorecard-check: the committed skeleton", () => {
       expect(r.stderr).toBe("");
       expect(r.status).toBe(0);
       expect(r.stdout).toContain("M2 SCORECARD CHECK OK");
+      expect(r.stdout).toContain(
+        'pre-run parity result was not supplied as an input to this public-R1 pack, so the PARITY codes mean "parity not supplied", not "parity failed"',
+      );
       expect(r.stdout).toMatch(/rows: 0 DONE, 1 NOT DONE, 7 PENDING/);
       expect(r.stdout).toMatch(/\d+ ok, 0 mismatch, 0 unattributed/);
     },

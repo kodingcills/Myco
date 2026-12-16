@@ -345,6 +345,11 @@ def ineligible(inel: dict) -> str:
 
 
 ARM_B_GROUPS = ("decidable", "uncertainOnRealFiles", "uncertain", "unsupported", "profileFamily")
+PARITY_NOT_SUPPLIED_CODES = ("PREREG_INVALID:PARITY_SAMPLE_MISMATCH", "PARITY_NOT_PASSED")
+PARITY_NOT_SUPPLIED_NOTE = (
+    'pre-run parity result was not supplied as an input to this public-R1 pack, '
+    'so the PARITY codes mean "parity not supplied", not "parity failed"'
+)
 
 
 def figures_r1_public(result: dict) -> str:
@@ -353,11 +358,18 @@ def figures_r1_public(result: dict) -> str:
     as v7 counts a missing trial, and the process fields the run did not record."""
     r1 = result["r1"]
     a, g = r1["analysis"], r1["gate"]
+    manifest = result.get("manifest") or {}
+    parity_note = (
+        f"; {PARITY_NOT_SUPPLIED_NOTE}"
+        if "parityAssessment" in manifest and manifest["parityAssessment"] is None
+        and any(c in a["reasons"] for c in PARITY_NOT_SUPPLIED_CODES)
+        else ""
+    )
     codes = ", ".join(f"{c} {n}" for c, n in g["ungradedByCode"].items())
     split = a.get("armBSplit")
     groups = ("; false accepts by group: " + ", ".join(
         f"{k} {split[k]['falseAccepts']} of {split[k]['trials']}" for k in ARM_B_GROUPS)) if split else ""
-    return (f"v7 analysis {a['verdict']} ({', '.join(a['reasons'])}); "
+    return (f"v7 analysis {a['verdict']} ({', '.join(a['reasons'])}{parity_note}); "
             f"gate-before-done: {g['graded']} graded of {g['registered']} registered, {g['ungraded']} ungraded"
             + (f" ({codes})" if codes else "") + " with no row, as v7 counts a missing trial; "
             f"{g['claimedDone']} claimed DONE, {g['acceptedDone']} DONE accepted, {g['falseAccepts']} false DONE "
