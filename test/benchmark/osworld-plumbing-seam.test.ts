@@ -16,7 +16,7 @@ import { spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { afterAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { PLUMBING_GATE_CODES, PLUMBING_ROUTE_AUDIT } from "../../scripts/osworld-plumbing.ts";
 import {
   evaluateOsworldPlumbingRun,
@@ -28,11 +28,17 @@ import { socketTempDir } from "../helpers/tmp.ts";
 import { writePinnedRunStamp } from "./upstream-fixture.ts";
 
 const ROOT = resolve(import.meta.dirname, "..", "..");
-const work = mkdtempSync(join(tmpdir(), "myco-plumbing-seam-"));
-afterAll(() => rmSync(work, { recursive: true, force: true }));
+let work: string | undefined;
+beforeAll(() => {
+  work = mkdtempSync(join(tmpdir(), "myco-plumbing-seam-"));
+});
+afterAll(() => {
+  if (work !== undefined) rmSync(work, { recursive: true, force: true });
+});
 
 /** Plan a run directory, run one real gated episode in it, then run the real plumbing check. */
 function seam(scenario: "pass" | "never-connected") {
+  if (work === undefined) throw new Error("work dir not initialized");
   // Named by the run id, as the R1 launcher names it (#1091).
   const dir = join(work, scenario, `plumb-${PLUMBING_DEFAULT_TASK}`);
   const plan = planOsworldPlumbing({

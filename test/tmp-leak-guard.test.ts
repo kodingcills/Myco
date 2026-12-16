@@ -186,6 +186,90 @@ describe("startLeakGuard / finish", () => {
     guard.finish();
     expect(() => guard.finish()).toThrow(/twice/);
   });
+
+  test("cleanup() removes the guard root and outside dirs, restores env, and is idempotent", () => {
+    const env: NodeJS.ProcessEnv = { TMPDIR: "/prev" };
+    const guard = startLeakGuard({ env, base });
+    mkdirSync(join(guard.root, "leaked-during-interrupted-run"));
+    const outside = mkdtempSync("/tmp/mlc-");
+    writeFileSync(join(outside, "relay.sock"), "x");
+    recordOutsideDir(outside, env);
+    guard.cleanup();
+    guard.cleanup();
+    expect(existsSync(guard.root)).toBe(false);
+    expect(existsSync(outside)).toBe(false);
+    expect(env.TMPDIR).toBe("/prev");
+    expect(env[GUARD_ROOT_ENV]).toBeUndefined();
+  });
+
+  test("startLeakGuard sweeps stale guard roots whose owner PID is dead, leaving live and unrelated dirs alone", async () => {
+    const finished = spawnSync(process.execPath, ["--version"]);
+    const deadPid = finished.pid;
+    expect(deadPid).toBeGreaterThan(0);
+
+    const staleRoot = join(base, `${GUARD_PREFIX}dead1`);
+    mkdirSync(staleRoot);
+    writeFileSync(join(staleRoot, GUARD_SENTINEL), `${deadPid}\n`);
+    const staleReadOnly = join(staleRoot, "ro-leak");
+    mkdirSync(staleReadOnly);
+    writeFileSync(join(staleReadOnly, "x.txt"), "x");
+    chmodSync(staleReadOnly, 0o555);
+    const staleOutside = mkdtempSync("/tmp/mls-");
+    writeFileSync(join(staleOutside, "stale.sock"), "x");
+    writeFileSync(join(staleRoot, OUTSIDE_LEDGER), `${staleOutside}\n`);
+
+    const liveChild = spawn(process.execPath, ["-e", "setTimeout(() => {}, 30000)"], {
+      stdio: "ignore",
+    });
+    const liveOutside = mkdtempSync("/tmp/mll-");
+    const liveRoot = join(base, `${GUARD_PREFIX}live1`);
+    const noSentinel = join(base, `${GUARD_PREFIX}nosentinel`);
+    const badPidRoot = join(base, `${GUARD_PREFIX}badpid`);
+    const symTarget = join(base, "real-target");
+    const symGuard = join(base, `${GUARD_PREFIX}symlink`);
+    const symSentinelRoot = join(base, `${GUARD_PREFIX}symsent`);
+    const outsidePidFile = join(base, "pid-file");
+    try {
+      expect(liveChild.pid).toBeGreaterThan(0);
+      mkdirSync(liveRoot);
+      writeFileSync(join(liveRoot, GUARD_SENTINEL), `${liveChild.pid}\n`);
+      writeFileSync(join(liveRoot, OUTSIDE_LEDGER), `${liveOutside}\n`);
+
+      mkdirSync(noSentinel);
+      writeFileSync(join(noSentinel, "keep.txt"), "x");
+
+      mkdirSync(badPidRoot);
+      writeFileSync(join(badPidRoot, GUARD_SENTINEL), "not-a-pid\n");
+
+      mkdirSync(symTarget);
+      writeFileSync(join(symTarget, GUARD_SENTINEL), `${deadPid}\n`);
+      symlinkSync(symTarget, symGuard);
+
+      mkdirSync(symSentinelRoot);
+      writeFileSync(outsidePidFile, `${deadPid}\n`);
+      symlinkSync(outsidePidFile, join(symSentinelRoot, GUARD_SENTINEL));
+
+      const guard = startLeakGuard({ env: {}, base });
+      try {
+        expect(existsSync(staleRoot)).toBe(false);
+        expect(existsSync(staleOutside)).toBe(false);
+        expect(existsSync(liveRoot)).toBe(true);
+        expect(existsSync(liveOutside)).toBe(true);
+        expect(existsSync(noSentinel)).toBe(true);
+        expect(existsSync(badPidRoot)).toBe(true);
+        expect(existsSync(symGuard)).toBe(true);
+        expect(existsSync(symTarget)).toBe(true);
+        expect(existsSync(symSentinelRoot)).toBe(true);
+      } finally {
+        guard.finish();
+      }
+    } finally {
+      liveChild.kill("SIGKILL");
+      await new Promise((r) => liveChild.on("exit", r));
+      rmSync(staleOutside, { recursive: true, force: true });
+      rmSync(liveOutside, { recursive: true, force: true });
+    }
+  });
 });
 
 describe("test/helpers/tmp.ts", () => {
@@ -317,6 +401,90 @@ describe("openFileSandbox", () => {
     expect(readdirSync(outer)).toEqual([]);
     expect(workerEnv.TMPDIR).toBe(guard.root);
     expect(() => guard.finish()).toThrow(/TMPDIR was changed/);
+  });
+
+  // N1 (#1233): wholesale replacement of host.env (process.env = { ... }).
+  test("wholesale host.env replacement with a leak fails, removes the leak, and restores host.env", async () => {
+    const env: NodeJS.ProcessEnv = {};
+    const guard = startLeakGuard({ env, base });
+    const host = { env: { ...env } };
+    const workerEnv = host.env;
+    const sandbox = openFileSandbox(workerEnv, host);
+    const outer = join(base, "outer-wholesale-leak");
+    mkdirSync(outer);
+    writeFileSync(join(outer, "keep.txt"), "x");
+    const saved = host.env;
+    host.env = { ...saved, TMPDIR: outer };
+    mkdirSync(join(outer, "myco-wholesale-leak-1"));
+    host.env = saved;
+    expect(host.env).toBe(saved);
+    expect(host.env.TMPDIR).toBe(sandbox.dir);
+    await expect(sandbox.close("test/wholesale.test.ts")).rejects.toThrow(
+      /test\/wholesale\.test\.ts pointed TMPDIR at .*outer-wholesale-leak outside its sandbox and left 1 entry there: \[myco-wholesale-leak-1\] \(removed\)/,
+    );
+    expect(readdirSync(outer)).toEqual(["keep.txt"]);
+    expect(host.env).toBe(workerEnv);
+    expect(workerEnv.TMPDIR).toBe(guard.root);
+    expect(() => guard.finish()).toThrow(/outside its sandbox/);
+  });
+
+  test("wholesale host.env replacement restored without a leak passes", async () => {
+    const env: NodeJS.ProcessEnv = {};
+    const guard = startLeakGuard({ env, base });
+    const host = { env: { ...env } };
+    const sandbox = openFileSandbox(host.env, host);
+    const outer = join(base, "outer-wholesale-clean");
+    mkdirSync(outer);
+    const saved = host.env;
+    host.env = { ...saved, TMPDIR: outer };
+    const scratch = join(outer, "scratch");
+    mkdirSync(scratch);
+    rmSync(scratch, { recursive: true });
+    host.env = saved;
+    expect(await sandbox.close("test/wholesale-clean.test.ts")).toBe(0);
+    expect(guard.finish().leaked).toEqual([]);
+  });
+
+  test("unrestored wholesale host.env replacement fails with TMPDIR changed and removes its leak", async () => {
+    const env: NodeJS.ProcessEnv = {};
+    const guard = startLeakGuard({ env, base });
+    const host = { env: { ...env } };
+    const workerEnv = host.env;
+    const sandbox = openFileSandbox(workerEnv, host);
+    const outer = join(base, "outer-wholesale-unrestored");
+    mkdirSync(outer);
+    host.env = { ...host.env, TMPDIR: outer };
+    mkdirSync(join(outer, "myco-wholesale-unrestored-1"));
+    const close = sandbox.close("test/wholesale-unrestored.test.ts");
+    await expect(close).rejects.toThrow(
+      /TMPDIR was changed during test\/wholesale-unrestored\.test\.ts/,
+    );
+    await expect(close).rejects.toThrow(
+      /left 1 entry there: \[myco-wholesale-unrestored-1\] \(removed\)/,
+    );
+    expect(readdirSync(outer)).toEqual([]);
+    expect(host.env).toBe(workerEnv);
+    expect(workerEnv.TMPDIR).toBe(guard.root);
+    expect(() => guard.finish()).toThrow(/TMPDIR was changed/);
+  });
+
+  test("wholesale host.env replacement followed by property write tracks both", async () => {
+    const env: NodeJS.ProcessEnv = {};
+    const guard = startLeakGuard({ env, base });
+    const host = { env: { ...env } };
+    const sandbox = openFileSandbox(host.env, host);
+    const outer = join(base, "outer-wholesale-follow");
+    mkdirSync(outer);
+    const saved = host.env;
+    host.env = { ...saved };
+    host.env.TMPDIR = outer;
+    mkdirSync(join(outer, "myco-follow-leak"));
+    host.env = saved;
+    await expect(sandbox.close("test/wholesale-follow.test.ts")).rejects.toThrow(
+      /left 1 entry there: \[myco-follow-leak\] \(removed\)/,
+    );
+    expect(readdirSync(outer)).toEqual([]);
+    expect(() => guard.finish()).toThrow(/outside its sandbox/);
   });
 
   test("new entries in a shared temp root are reported, never removed", async () => {
@@ -1136,6 +1304,94 @@ describe("guard end to end", () => {
     }
   }, 180_000);
 
+  // N1 (#1233): wholesale process.env replacement with a child inheriting the copy.
+  test("worker test that replaces process.env wholesale and leaks via a child fails, and the leak is removed", () => {
+    const outerTmp = mkdtempSync(join(tmpdir(), "myco-outer-replace-"));
+    try {
+      const { status, out } = runFixture("replace-env.fixture.ts", {
+        LEAK_GUARD_SANDBOX: "1",
+        LEAK_GUARD_OUTER_TMP: outerTmp,
+        LEAK_GUARD_REPLACE_LEAK: "1",
+      });
+      expect(status, out).toBe(1);
+      expect(out).toMatch(
+        /replace-env\.fixture\.ts pointed TMPDIR at \S+ outside its sandbox and left 1 entry there: \[myco-replace-env-leak-\w+\] \(removed\)/,
+      );
+      expect(readdirSync(outerTmp)).toEqual([]);
+    } finally {
+      rmSync(outerTmp, { recursive: true, force: true });
+    }
+  }, 180_000);
+
+  test("worker test that replaces process.env wholesale without a leak passes", () => {
+    const outerTmp = mkdtempSync(join(tmpdir(), "myco-outer-replace-"));
+    try {
+      const { status, out } = runFixture("replace-env.fixture.ts", {
+        LEAK_GUARD_SANDBOX: "1",
+        LEAK_GUARD_OUTER_TMP: outerTmp,
+      });
+      expect(status, out).toBe(0);
+      expect(out).not.toContain("outside its sandbox");
+      expect(readdirSync(outerTmp)).toEqual([]);
+    } finally {
+      rmSync(outerTmp, { recursive: true, force: true });
+    }
+  }, 180_000);
+
+  // N2 (#1233): a run interrupted by SIGTERM or SIGINT cleans its guard root and socket dirs.
+  for (const [signal, expectedExit] of [
+    ["SIGTERM", 143],
+    ["SIGINT", 130],
+  ] as const) {
+    test(`run interrupted by ${signal} leaves zero stale guard roots or /tmp socket dirs`, async () => {
+      const isolatedTmp = mkdtempSync(join(tmpdir(), "myco-n2-signal-"));
+      const readyFile = join(isolatedTmp, "ready");
+      const prefix = `mlsi${process.pid % 1000}-${signal.toLowerCase()}-`;
+      const leftovers = () => readdirSync("/tmp").filter((n) => n.startsWith(prefix));
+      try {
+        expect(leftovers()).toEqual([]);
+        const child = spawn(vitest, ["run", "--config", config], {
+          cwd: repo,
+          stdio: ["ignore", "pipe", "pipe"],
+          env: {
+            ...process.env,
+            TMPDIR: isolatedTmp,
+            CI: "1",
+            LEAK_GUARD_FIXTURE: "signal-interrupt.fixture.ts",
+            LEAK_GUARD_SANDBOX: "1",
+            LEAK_GUARD_SOCKET_PREFIX: prefix,
+            LEAK_GUARD_READY_FILE: readyFile,
+          },
+        });
+        let output = "";
+        child.stdout?.on("data", (d) => {
+          output += String(d);
+        });
+        child.stderr?.on("data", (d) => {
+          output += String(d);
+        });
+        const exited = new Promise<{ code: number | null; sig: NodeJS.Signals | null }>((res) => {
+          child.on("exit", (code, sig) => res({ code, sig }));
+        });
+        for (let i = 0; i < 600 && !existsSync(readyFile); i += 1) {
+          await new Promise((r) => setTimeout(r, 25));
+        }
+        expect(existsSync(readyFile), output).toBe(true);
+        child.kill(signal);
+        const { code, sig } = await exited;
+        expect(code === expectedExit || sig === signal, `code=${code} sig=${sig}\n${output}`).toBe(
+          true,
+        );
+        const remainingRoots = readdirSync(isolatedTmp).filter((n) => n.startsWith(GUARD_PREFIX));
+        expect(remainingRoots).toEqual([]);
+        expect(leftovers()).toEqual([]);
+      } finally {
+        for (const n of leftovers()) rmSync(join("/tmp", n), { recursive: true, force: true });
+        rmSync(isolatedTmp, { recursive: true, force: true });
+      }
+    }, 180_000);
+  }
+
   // B3 (round 2): with a -t filter that matches nothing vitest runs no hooks,
   // so a socket dir made at module scope is never removed by its file.
   describe.skipIf(process.platform === "win32")("a -t filter that matches nothing", () => {
@@ -1182,6 +1438,11 @@ describe("guard end to end", () => {
           "run",
           "test/benchmark/osworld-claude-code-shutdown.test.ts",
           "test/benchmark/osworld-claude-code.test.ts",
+          "test/benchmark/osworld-plumbing-seam.test.ts",
+          "test/benchmark/r1-evidence-drive.test.ts",
+          "test/benchmark/r1-launch-cli.test.ts",
+          "test/benchmark/upstream-r1-launch-e2e.test.ts",
+          "test/parallel/pool.test.ts",
           "-t",
           "zz-no-such-test-name",
         ],
@@ -1189,7 +1450,7 @@ describe("guard end to end", () => {
       );
       const out = `${res.stdout}\n${res.stderr}`;
       expect(res.status, out).toBe(0);
-      expect(out).toMatch(/skipped/);
+      expect(out).toMatch(/7 skipped/);
       expect(out).not.toContain("tmp-leak-guard: per-file sandboxes removed");
       expect(out).not.toContain("leaked by tests");
       expect(out).not.toContain("outside dir for unix sockets");

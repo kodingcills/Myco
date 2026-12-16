@@ -30,7 +30,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
-import { afterAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { runOsworldPlumbingCli } from "../../scripts/osworld-plumbing.ts";
 import {
   parseR1LaunchArgs,
@@ -74,8 +74,17 @@ import {
   TASK,
 } from "./upstream-r1-launch-fakes.ts";
 
-const work = realpathSync(mkdtempSync(join(tmpdir(), "myco-r1-launch-cli-")));
-afterAll(() => rmSync(work, { recursive: true, force: true }));
+let work: string | undefined;
+beforeAll(() => {
+  work = realpathSync(mkdtempSync(join(tmpdir(), "myco-r1-launch-cli-")));
+});
+afterAll(() => {
+  if (work !== undefined) rmSync(work, { recursive: true, force: true });
+});
+function workDir(): string {
+  if (work === undefined) throw new Error("work dir not initialized");
+  return work;
+}
 let n = 0;
 
 const GATE_CMD = "myco-gate {taskId} {runId}";
@@ -86,9 +95,10 @@ const MODULE_DIGESTS = Object.fromEntries(
 
 /** A fresh trial location: the synthetic checkout, the results root and the claude path. */
 function trial() {
-  const base = join(work, `trial-${n++}`);
+  const root = workDir();
+  const base = join(root, `trial-${n++}`);
   return {
-    osworld: fakeCheckout(work),
+    osworld: fakeCheckout(root),
     results: join(base, "results-root"),
     claude: join(base, "bin", "claude"),
   };
@@ -117,7 +127,7 @@ function argv(t: ReturnType<typeof trial>, change: Record<string, string | null>
 }
 
 function cli(args: readonly string[], run?: (inv: RunnerInvocation) => number) {
-  const runner = patchedRunner(work);
+  const runner = patchedRunner(workDir());
   const calls: RunnerInvocation[] = [];
   let text = "";
   const code = runR1LaunchCli(
@@ -137,7 +147,7 @@ function cli(args: readonly string[], run?: (inv: RunnerInvocation) => number) {
 const runDirOf = (t: ReturnType<typeof trial>) => join(t.results, `plumb-${TASK}`);
 
 function executable(t: ReturnType<typeof trial>, args: string[]) {
-  const fakeDir = mkdtempSync(join(work, "process-"));
+  const fakeDir = mkdtempSync(join(workDir(), "process-"));
   const python = join(fakeDir, "fake-python");
   const fake = join(ROOT, "test/benchmark/r1-launch-fake-process.ts");
   const tsx = join(ROOT, "node_modules/tsx/dist/cli.mjs");
