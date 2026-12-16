@@ -162,10 +162,25 @@ export class PlannerHalt extends Error {
   }
 }
 
+/** The per-trial failure codes `SubscriptionPlannerFailure` can carry. */
+export type SubscriptionPlannerFailureCode =
+  | "planner-error-result"
+  | "planner-transport-error"
+  | "planner-spawn-failed"
+  | "planner-timeout";
+
+/** The failure code of each per-trial fault class; anything unmapped falls through to halt. */
+const PER_TRIAL_CODE: Readonly<
+  Partial<Record<SubscriptionFaultClass, SubscriptionPlannerFailureCode>>
+> = {
+  "error-result": "planner-error-result",
+  "transport-error": "planner-transport-error",
+};
+
 /** A per-trial planner failure (not a halt). `code` feeds the two-identical-failures rule. */
 export class SubscriptionPlannerFailure extends Error {
   constructor(
-    readonly code: string,
+    readonly code: SubscriptionPlannerFailureCode,
     message: string,
   ) {
     super(`${code}: ${message}`);
@@ -298,8 +313,11 @@ export function readPlannerCall(
   // classified with stderr (N2); an unmapped structured error falls back to the text (#607 B2).
   const cls = failedCallClass(all, last, stderr, stdout, code);
   if (cls !== null) {
-    if (PER_TRIAL_CLASSES.has(cls))
-      throw new SubscriptionPlannerFailure(`planner-${cls}`, `the CLI call failed (${cls})`);
+    if (PER_TRIAL_CLASSES.has(cls)) {
+      const failureCode = PER_TRIAL_CODE[cls];
+      if (failureCode !== undefined)
+        throw new SubscriptionPlannerFailure(failureCode, `the CLI call failed (${cls})`);
+    }
     if (cls === "rate-limit")
       throw new PlannerTransient("the CLI reported a transient rate limit or overload");
     throw new PlannerHalt(
@@ -325,22 +343,32 @@ export function readPlannerCall(
         `the CLI returned a clean result with no decision whose text or stderr names a ${undecided} fault; no retry`,
       );
   }
-  const init = all.find((m) => m.type === "system" && m.subtype === "init");
-  if (init === undefined || typeof init.apiKeySource !== "string")
+  const inits = all.filter((m) => m.type === "system" && m.subtype === "init");
+  if (inits.length === 0)
     throw new PlannerHalt(
       "planner-auth-source-unknown",
       "no system/init event naming apiKeySource; refusing to assume the subscription",
     );
-  if (init.apiKeySource !== SUBSCRIPTION_KEY_SOURCE)
-    throw new PlannerHalt(
-      "planner-api-key-path",
-      "the CLI authenticated with an API credential, not the subscription",
-    );
-  if (init.model !== HCU_PLANNER_MODEL)
-    throw new PlannerHalt(
-      "planner-model-mismatch",
-      `the CLI ran ${String(init.model)}, not ${HCU_PLANNER_MODEL}`,
-    );
+  // Check auth source on every system/init event before checking model so a missing or non-none
+  // auth source on any init event always fails closed ahead of a model mismatch (#1321 item 5).
+  for (const init of inits) {
+    if (typeof init.apiKeySource !== "string")
+      throw new PlannerHalt(
+        "planner-auth-source-unknown",
+        "no system/init event naming apiKeySource; refusing to assume the subscription",
+      );
+    if (init.apiKeySource !== SUBSCRIPTION_KEY_SOURCE)
+      throw new PlannerHalt(
+        "planner-api-key-path",
+        "the CLI authenticated with an API credential, not the subscription",
+      );
+  }
+  for (const init of inits)
+    if (init.model !== HCU_PLANNER_MODEL)
+      throw new PlannerHalt(
+        "planner-model-mismatch",
+        `the CLI ran ${String(init.model)}, not ${HCU_PLANNER_MODEL}`,
+      );
   const tokens = parseUsage(result.usage);
   const usage: Usage = {};
   if (tokens !== null) {

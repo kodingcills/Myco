@@ -71,6 +71,7 @@ import {
 } from "../helpers/c1-agent-start.ts";
 import { tempDir } from "../helpers/tmp.ts";
 import { CALC_UI, fakeCalc } from "./fake-c1-calc.ts";
+import { NO_ENV_READ_PATTERN, PLAN_PATH_NO_ENV_FILES } from "./no-env-read.ts";
 import { expectRunEndedEqualsTrace, readEventLines } from "./run-ended.ts";
 
 // ---------------------------------------------------------------------------
@@ -1021,18 +1022,10 @@ describe("the agent token stays in memory (ruling 3(b))", () => {
   });
 
   it("the repo has no --guest-token-file flag and no token env read on the plan path", () => {
-    for (const rel of [
-      "src/planner/cli.ts",
-      // #1224 round 2 (verifier N1): the subscription route's module reads no environment
-      // either; only the shell seam (scripts/myco-plan-subscription.ts) does.
-      "src/planner/subscription-agent.ts",
-      "src/planner/c1-guest.ts",
-      "src/baseline/c1-guest.ts",
-      "scripts/myco-plan.ts",
-    ]) {
+    for (const rel of PLAN_PATH_NO_ENV_FILES) {
       const text = readFileSync(join(REPO, rel), "utf8");
       expect(text, rel).not.toContain("--guest-token-file");
-      expect(text, rel).not.toMatch(/process\.env|MYCO_AGENT_TOKEN|fromEnv/);
+      expect(text, rel).not.toMatch(NO_ENV_READ_PATTERN);
     }
   });
 });

@@ -63,6 +63,7 @@ import {
   openSubscriptionTransport,
   PlannerHalt,
   PlannerTransient,
+  PROBE_SCREENSHOT,
   parseStream,
   readPlannerCall,
   SUBSCRIPTION_KEY_SOURCE,
@@ -133,8 +134,16 @@ const COMPLETE_STOP_REASONS: readonly unknown[] = ["end_turn", "stop_sequence"];
 /** What the trace may record as a served model id: a short id, never free text. */
 const MODEL_ID = /^[A-Za-z0-9][A-Za-z0-9._:@[\]-]{0,127}$/;
 
-/** The halt codes this route can end a run with. */
-export type SubscriptionHaltCode = PlannerHalt["code"] | "planner-rate-limit" | string;
+/** The closed set of halt codes this route can end a run or probe with (#1321 item 7). */
+export type SubscriptionHaltCode =
+  | PlannerHalt["code"]
+  | SubscriptionPlannerFailure["code"]
+  | "planner-rate-limit"
+  | "planner-refusal"
+  | "planner-output-truncated"
+  | "planner-output-unmeasured"
+  | "planner-stop-reason-unknown"
+  | "planner-input-unbuildable";
 
 /**
  * A route fault: the run halts with `code` (`HARNESS_HALT`), never as an agent outcome. Its
@@ -172,7 +181,7 @@ export interface SubscriptionRouteRecord {
   readonly promptTokens: number;
   readonly completionTokens: number;
   /** The halt that ended the run, or null. */
-  readonly halt: { readonly code: string; readonly detail: string } | null;
+  readonly halt: { readonly code: SubscriptionHaltCode; readonly detail: string } | null;
 }
 
 /**
@@ -212,6 +221,14 @@ function seamShapeProblem(env: SubscriptionEnv): string | undefined {
     if (!CHILD_ENV_ALLOWLIST.includes(name) || !names.has(name) || typeof value !== "string")
       return bad;
   return undefined;
+}
+
+/**
+ * The seam's shape check on its own: refusal text when `env` is not names plus allowlisted
+ * values, else undefined. Fixed text: quotes no name and no value.
+ */
+export function subscriptionSeamProblem(env: SubscriptionEnv): string | undefined {
+  return seamShapeProblem(env);
 }
 
 /**
@@ -335,24 +352,15 @@ export function openSubscriptionModel(opts: SubscriptionModelOptions): Subscript
   const sleep = opts.sleep ?? ((ms: number) => sleepMs(ms).then(() => undefined));
   const decides = (text: string) => subscriptionReplyDecision(text) !== undefined;
   const servedModels = new Set<string>();
-  /** Record the model a call's init event names (closed: a short id only). */
-  const noteServedModel = (events: readonly Record<string, unknown>[]) => {
-    for (const event of events)
-      if (
-        event.type === "system" &&
-        event.subtype === "init" &&
-        typeof event.model === "string" &&
-        MODEL_ID.test(event.model)
-      )
-        servedModels.add(event.model);
-  };
+  const noteServedModel = (events: readonly Record<string, unknown>[]) =>
+    collectServedModels(events, servedModels);
   let calls = 0;
   let transientRetries = 0;
   let promptTokens = 0;
   let completionTokens = 0;
   let halt: SubscriptionRouteHalt | undefined;
 
-  const stop = (code: string, detail: string): never => {
+  const stop = (code: SubscriptionHaltCode, detail: string): never => {
     halt = new SubscriptionRouteHalt(code, detail);
     throw halt;
   };
@@ -460,6 +468,146 @@ export function openSubscriptionModel(opts: SubscriptionModelOptions): Subscript
         }
       },
     },
+  };
+}
+
+/** Record every short model id named on a `system/init` event (never free text). */
+function collectServedModels(events: readonly Record<string, unknown>[], into: Set<string>): void {
+  for (const event of events)
+    if (
+      event.type === "system" &&
+      event.subtype === "init" &&
+      typeof event.model === "string" &&
+      MODEL_ID.test(event.model)
+    )
+      into.add(event.model);
+}
+
+/**
+ * Closed outcome of `myco plan preflight --probe-subscription` (#1321 item 3). Holds closed
+ * fields only: no env values, no paths, no reply text.
+ */
+export interface SubscriptionProbeResult {
+  readonly ok: boolean;
+  readonly requestedModel: typeof SUBSCRIPTION_MODEL;
+  /** Short model ids reported on `system/init` when the call passed auth check. */
+  readonly servedModels: readonly string[];
+  /** `"none"` only when every `system/init` event verified `apiKeySource: "none"`, else null. */
+  readonly apiKeySource: typeof SUBSCRIPTION_KEY_SOURCE | null;
+  /** Closed halt code when the probe failed, else null. */
+  readonly haltCode: SubscriptionHaltCode | null;
+}
+
+const PROBE_INSTRUCTION = 'Probe only: reply with {"claim":"failure"}.';
+
+/**
+ * Parent-environment check for `--probe-subscription`, by NAME only (`subscriptionPreflight`).
+ * Returns a closed failure result when any API-key or other-provider variable is set, else null.
+ */
+export function probeSubscriptionPreflight(
+  envNames: readonly string[],
+): SubscriptionProbeResult | null {
+  const refused = preflightRefusal(envNames);
+  if (refused === undefined) return null;
+  return {
+    ok: false,
+    requestedModel: SUBSCRIPTION_MODEL,
+    servedModels: [],
+    apiKeySource: null,
+    haltCode: refused.code,
+  };
+}
+
+/**
+ * Opt-in subscription probe for `myco plan preflight --probe-subscription` (#1321 item 3):
+ * checks the parent environment by name (`subscriptionPreflight`), then makes ONE headless
+ * Claude Code call in a fresh empty working directory (removed after the call) verifying
+ * `apiKeySource: "none"` and served model `SUBSCRIPTION_MODEL` on every `system/init` event.
+ * Never retries; fails closed with a `SubscriptionHaltCode` and leaks no env values, paths or
+ * reply text. Throws `SubscriptionSeamRefused` when the seam shape itself is malformed.
+ */
+export async function probeSubscription(
+  opts: SubscriptionModelOptions,
+): Promise<SubscriptionProbeResult> {
+  if (HCU_PLANNER_MODEL !== SUBSCRIPTION_MODEL)
+    throw new Error("the subscription transport's model is not the API route's model");
+  const shape = seamShapeProblem(opts);
+  if (shape !== undefined) throw new SubscriptionSeamRefused(shape);
+  const envFailure = probeSubscriptionPreflight(opts.envNames);
+  if (envFailure !== null) return envFailure;
+  const env = transportEnv(opts);
+  const callTimeoutMs = opts.callTimeoutMs ?? DEFAULT_CALL_TIMEOUT_MS;
+  let input: string;
+  try {
+    input = streamJsonUserMessage(PROBE_SCREENSHOT, `${PROMPT}\nTask: ${PROBE_INSTRUCTION}`);
+  } catch {
+    return {
+      ok: false,
+      requestedModel: SUBSCRIPTION_MODEL,
+      servedModels: [],
+      apiKeySource: null,
+      haltCode: "planner-input-unbuildable",
+    };
+  }
+  const decides = (text: string) => subscriptionReplyDecision(text) !== undefined;
+  const fail = (
+    haltCode: SubscriptionHaltCode,
+    servedModels: readonly string[] = [],
+    apiKeySource: typeof SUBSCRIPTION_KEY_SOURCE | null = null,
+  ): SubscriptionProbeResult => ({
+    ok: false,
+    requestedModel: SUBSCRIPTION_MODEL,
+    servedModels,
+    apiKeySource,
+    haltCode,
+  });
+  let events: Record<string, unknown>[] = [];
+  let cwd: string | undefined;
+  try {
+    cwd = opts.workdir.make();
+    const ran = await openSubscriptionTransport({
+      spawn: opts.spawn,
+      command: opts.command,
+      env,
+      cwd,
+      callTimeoutMs,
+    }).call(input);
+    events = parseStream(ran.stdout) ?? [];
+    readPlannerCall(ran.stdout, ran.stderr, ran.code, () => null, decides);
+  } catch (error) {
+    if (error instanceof PlannerHalt) {
+      if (error.code === "planner-model-mismatch") {
+        const models = new Set<string>();
+        collectServedModels(events, models);
+        return fail(error.code, [...models].sort(), SUBSCRIPTION_KEY_SOURCE);
+      }
+      return fail(error.code);
+    }
+    if (error instanceof PlannerTransient) return fail("planner-rate-limit");
+    if (error instanceof SubscriptionPlannerFailure) return fail(error.code);
+    return fail("planner-fault-unknown");
+  } finally {
+    if (cwd !== undefined) {
+      try {
+        opts.workdir.remove(cwd);
+      } catch {}
+    }
+  }
+  const models = new Set<string>();
+  collectServedModels(events, models);
+  const servedModels = [...models].sort();
+  const stops = stopReasons(events);
+  if (stops.includes("refusal"))
+    return fail("planner-refusal", servedModels, SUBSCRIPTION_KEY_SOURCE);
+  const output = reportedOutputTokens(events);
+  if (stops.includes("max_tokens") || (output !== undefined && output > OUTPUT_CEILING))
+    return fail("planner-output-truncated", servedModels, SUBSCRIPTION_KEY_SOURCE);
+  return {
+    ok: true,
+    requestedModel: SUBSCRIPTION_MODEL,
+    servedModels,
+    apiKeySource: SUBSCRIPTION_KEY_SOURCE,
+    haltCode: null,
   };
 }
 

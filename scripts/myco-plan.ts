@@ -63,9 +63,15 @@ const guest = c1ShellGuest({
 });
 
 try {
-  // `preflight` gets the guest check only; every other subcommand gets the guest connection.
+  // `preflight` gets the guest check only, plus the subscription seam only when
+  // `--probe-subscription` is explicitly passed; every other subcommand gets the guest connection.
   if (process.argv[2] === "preflight")
-    await planRunProcess(process.argv.slice(2), process, { preflight: guest.preflight });
+    await planRunProcess(process.argv.slice(2), process, {
+      preflight: guest.preflight,
+      ...(process.argv.includes("--probe-subscription")
+        ? { subscription: shellSubscriptionSeam() }
+        : {}),
+    });
   // The subscription seam is handed in only when the route flag is given, so the API route's
   // call is unchanged; the flag's value is still checked by the command itself.
   else if (process.argv.includes("--model-route"))

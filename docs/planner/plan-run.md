@@ -981,11 +981,14 @@ below is that constant's text):
 - retries: a transient 429 / 529 / overload is retried on the same turn after 30, 60 and 120 s, at most 3 times per run, then halts planner-rate-limit; the API route never retries
 - credentials: construction refuses when any API-key or other-provider variable is set in the environment (by name, subscriptionPreflight), only the environment's names and the allowlisted variables' values cross into src/planner, the child gets only those allowlisted variables, and every call must report apiKeySource none; the API route reads its key from --secrets-file only
 
-**Entry points.** `planRunMain` / `planRunProcess` (`myco plan run`) is the only one the route
+**Entry points.** `planRunMain` / `planRunProcess` (`myco plan run`) is the run entry the route
 covers; `scripts/myco-plan.ts` reaches it with the guest and subscription seams.
-`myco plan preflight` checks the guest only and makes no model call on either route.
+Plain `myco plan preflight` checks the guest only and makes no model call on either route; passing
+the opt-in `--probe-subscription` flag (#1321 item 3) also checks the parent environment for
+API-key variables and makes one headless Claude Code probe call verifying `apiKeySource: "none"`
+and served model `claude-sonnet-5-5` (see [Checking the guest first](#checking-the-guest-first)).
 `myco plan propose` stays API-only (`LiveProposer`, its own text-only Messages client); the
-route flag is not one of its flags and is refused there.
+route flag and `--probe-subscription` are refused there.
 
 **The real C1 run** (an operator step, not a test; it is the measurement this route exists for).
 On the host that holds the C1 VM, with Claude Code logged in on the subscription (`claude`
@@ -1016,7 +1019,9 @@ tail -f "$OUT/progress.log"
 `$PLAN` is a Calc plan (Calc done-checks only), `$POLICY` the host policy config outside the
 evidence root, `$APPROVALS` the operator's approvals file, and `$RUN_ID` a fresh set-up run
 directory under `$EVIDENCE_ROOT` (hence `--first-run`). Exit 11 means the subscription stopped
-the run (quota, auth, billing, rate limit): report the halt code from `trace.json`'s `refusal`;
+the run (quota, auth, billing, rate limit, a cut-off `planner-output-truncated`, a refusal
+`planner-refusal`, an unreadable end `planner-output-unmeasured` / `planner-stop-reason-unknown`,
+or a transport, input or guest harness fault): report the halt code from `trace.json`'s `refusal`;
 it is not an agent result. A watchdog kill leaves no trace file: the run is void, not a
 failure of the agent.
 
@@ -1383,10 +1388,12 @@ the operator writes a policy config or approvals, reads a key or uses a `--first
 directory:
 
 ```
-myco plan preflight --guest-vm <dir> --evidence-root <dir>
+myco plan preflight --guest-vm <dir> --evidence-root <dir> [--probe-subscription]
 ```
 
-1. **Arguments** (exit 3, no guest command). Both flags are required, once each. `--guest-vm`
+1. **Arguments** (exit 3, no guest command). `--guest-vm` and `--evidence-root` are required, once
+   each; `--probe-subscription` is optional (boolean flag, at most once; refused on `run` and
+   `propose`). `--guest-vm`
    is checked exactly as `run` checks it (`guestVmProblem`, against `--evidence-root`), with the
    same messages. Every `run` and `propose` flag (`--secrets-file`, `--live`, `--plan`,
    `--approve-all`, `--policy-config` and the rest) is refused, so no key, plan, approvals or
@@ -1403,6 +1410,19 @@ myco plan preflight --guest-vm <dir> --evidence-root <dir>
    preflight; no later stage runs.
 3. **The tunnel is closed**, ready or not. Nothing is staged, no Calc is launched, no Cua
    channel is opened, nothing is written on the host, and the VM is never reset.
+4. **Opt-in subscription probe (`--probe-subscription`, #1321 item 3).** Without this flag,
+   `myco plan preflight` makes zero model calls and its output is byte-for-byte unchanged. With
+   `--probe-subscription`, it first checks the parent environment by name (`subscriptionPreflight`,
+   never reading values) before touching the guest: any API-key or other-provider variable halts
+   immediately with exit 11 (`SUBSCRIPTION_NOT_READY`, `api-key-path-configured`). Once the guest
+   stages pass, it makes one headless Claude Code probe call in a fresh empty working directory
+   (removed afterwards) verifying `apiKeySource: "none"` and served model `claude-sonnet-5-5` on
+   every `system/init` event. Any halt (auth source, model mismatch, timeout, spawn/transport/error
+   result, quota, billing, auth, rate limit, refusal) fails closed with exit 11
+   (`SUBSCRIPTION_NOT_READY`) and a closed `SubscriptionHaltCode`, never leaking env values,
+   paths or reply text. The output JSON adds `"subscription": { ok, requestedModel, servedModels,
+   apiKeySource, haltCode }` (or `null` when the guest failed before the probe ran) and appends
+   `"subscription-probe"` to `passed` on success.
 
 **The preflight is not read-only on the guest (#1354).** Its `agent-deploy` stage stops every
 running `python.exe -m myco_agent` and writes two things on the guest:
