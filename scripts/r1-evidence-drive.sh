@@ -153,7 +153,8 @@
 #   checks below, the runner launch through scripts/r1-runner-docker.sh, the sweep's container
 #   inspect, kill and rm, and the keeper's inspects) goes to it. It then reads the context's
 #   docker endpoint (`docker context inspect`; refused with R2_DOCKER_CONTEXT_NOT_FOUND if that
-#   fails or names no endpoint) and records both as the run record of the daemon used: a
+#   fails or names no endpoint, or one with whitespace, a control character, a quote or a
+#   backslash) and records both as the run record of the daemon used: a
 #   `DOCKER_CONTEXT context <name> endpoint <endpoint>` line in drive-logs/<run id>/progress.log
 #   and drive-logs/<run id>/docker-context.json (schema myco.r2-docker-context/1: runId,
 #   context, endpoint). Before the launch it checks, in that context, that the fleet image
@@ -603,8 +604,9 @@ r2_image_present() {
 if [ -n "$r2" ]; then
   docker_endpoint=$(docker_bounded context inspect --format '{{.Endpoints.docker.Host}}' \
     "$DOCKER_CONTEXT" 2>/dev/null) || refuse R2_DOCKER_CONTEXT_NOT_FOUND 2
-  # One URL with nothing JSON would have to escape (a backslash is literal inside brackets).
-  endpoint_re='^[A-Za-z][A-Za-z0-9+.-]*://[^[:space:]"\]+$'
+  # One URL with nothing JSON would have to escape: no whitespace, control character, quote or
+  # backslash (a backslash is literal inside brackets).
+  endpoint_re='^[A-Za-z][A-Za-z0-9+.-]*://[^[:space:][:cntrl:]"\]+$'
   [[ $docker_endpoint =~ $endpoint_re ]] || refuse R2_DOCKER_CONTEXT_NOT_FOUND 2
   printf '{"schema":"myco.r2-docker-context/1","runId":"%s","context":"%s","endpoint":"%s"}\n' \
     "$run_id" "$DOCKER_CONTEXT" "$docker_endpoint" > "$logs_dir/docker-context.json"

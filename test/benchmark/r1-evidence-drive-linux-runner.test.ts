@@ -204,6 +204,8 @@ while True:
  * - `error-inspect`: `inspect` prints the file contents to stderr and exits 1.
  * - `fail-kill`: `kill` and `rm` print daemon error and exit 1 without killing the container.
  * - `ghost-container`: `inspect` reports `true`; `kill` and `rm` exit 0 without killing.
+ * - `stopped-container`: an exited container `--rm` has not removed yet (#1368 round 2 B1):
+ *   `inspect` reports `false` until `rm` (in a context the stub knows) removes it, and the flag.
  */
 const STUB_DOCKER = `#!/bin/bash
 set -u
@@ -384,6 +386,10 @@ except BlockingIOError:
       echo true
       exit 0
     fi
+    if [ -f "$STUB_DIR/stopped-container" ]; then
+      echo false
+      exit 0
+    fi
     pidfile="$STUB_DIR/container-$cname.pid"
     if [ -f "$pidfile" ]; then
       cpid=$(cat "$pidfile")
@@ -441,6 +447,10 @@ except BlockingIOError:
       exit 1
     fi
     if [ -f "$STUB_DIR/ghost-container" ]; then
+      exit 0
+    fi
+    if [ -f "$STUB_DIR/stopped-container" ]; then
+      rm -f "$STUB_DIR/stopped-container"
       exit 0
     fi
     pidfile="$STUB_DIR/container-$cname.pid"
@@ -3058,6 +3068,62 @@ async function r2SignalSweepInContext(driver = DRIVER): Promise<boolean> {
   );
 }
 
+/**
+ * #1368 round 2 (B1): the trial ends and leaves an exited container that `--rm` has not removed
+ * yet (`stopped-container`). The sweep's `rm -f` of it goes to the R2 context, as every docker
+ * call of the trial does. A short grace keeps a mutant's failing sweep inside the drive timeout.
+ */
+function r2StoppedContainerRemovedInContext(driver = DRIVER): boolean {
+  const f = r2Fixture({ env: { MYCO_R1_DRIVE_KILL_GRACE_S: "1" } });
+  contextStore(f, R2_HOST);
+  writeFileSync(join(f.stub, "stopped-container"), "");
+  const b = r2Box(f);
+  const r = drive(f, driver, b.env);
+  const ops = dockerContextOps(f);
+  const sweep = [
+    `container inspect -f {{.State.Running}} ${CONTAINER_NAME}`,
+    `rm -f ${CONTAINER_NAME}`,
+    `container inspect -f {{.State.Running}} ${CONTAINER_NAME}`,
+  ].map((op) => `${R2_CONTEXT} ${op}`);
+  return (
+    r.status === 0 &&
+    dockerRunCalls(f).length === 1 &&
+    JSON.stringify(ops.slice(-3)) === JSON.stringify(sweep) &&
+    allIn(ops, R2_CONTEXT) &&
+    !existsSync(join(f.stub, "stopped-container")) &&
+    record(f) !== null &&
+    lockFree(f.lock)
+  );
+}
+
+/**
+ * #1368 round 2 (note 2): endpoints JSON would have to escape. docker-context.json is written
+ * with printf, so the endpoint regex is what keeps it valid JSON.
+ */
+const UNSAFE_ENDPOINTS: [string, string][] = [
+  ["a double quote", 'unix:///var/run/a"b.sock'],
+  ["a backslash", "unix:///var/run/a\\b.sock"],
+  ["a control character (0x01)", "unix:///var/run/a\u0001b.sock"],
+  ["a control character (0x1b)", "unix:///var/run/a\u001bb.sock"],
+];
+/** An unsafe endpoint is refused (R2_DOCKER_CONTEXT_NOT_FOUND) and no docker-context.json is written. */
+function r2RefusesUnsafeEndpoint(endpoint: string, driver = DRIVER): boolean {
+  const f = r2Fixture();
+  contextStore(f, { [R2_CONTEXT]: { endpoint, images: [FLEET_IMAGE, RUNNER_IMAGE] } });
+  const b = r2Box(f);
+  const r = drive(f, driver, b.env);
+  return (
+    r.status === 2 &&
+    r.stderr.includes("REFUSED: R2_DOCKER_CONTEXT_NOT_FOUND\n") &&
+    !existsSync(join(f.results, "drive-logs", RUN_ID, "docker-context.json")) &&
+    !progressOf(f).includes("DOCKER_CONTEXT context ") &&
+    dockerRunCalls(f).length === 0 &&
+    record(f) === null &&
+    lockFree(f.lock) &&
+    readdirSync(b.root).length === 0
+  );
+}
+
 describe("#1368: R2 mode takes an explicit docker context", SLOW, () => {
   it("repro: an R2 trial whose images exist only in another context than colima-myco-r1 reaches the launch in its context", () => {
     // At 835160e1 the driver inspected colima-myco-r1 (absent here) and refused with
@@ -3134,6 +3200,37 @@ describe("#1368: R2 mode takes an explicit docker context", SLOW, () => {
     expect(await r2SignalSweepInContext()).toBe(true);
   });
 
+  it("the sweep's rm -f of an exited container --rm has not removed goes to the R2 context (round 2 B1)", () => {
+    expect(r2StoppedContainerRemovedInContext()).toBe(true);
+  });
+
+  it.each(UNSAFE_ENDPOINTS)(
+    "an endpoint with %s is refused (R2_DOCKER_CONTEXT_NOT_FOUND) and no docker-context.json is written (round 2 note 2)",
+    (_label, endpoint) => {
+      expect(r2RefusesUnsafeEndpoint(endpoint)).toBe(true);
+    },
+  );
+
+  it("the endpoints docker uses besides unix sockets are accepted and recorded as valid JSON (round 2 note 2)", () => {
+    for (const endpoint of [
+      "tcp://127.0.0.1:2376",
+      "ssh://runner@r2-host:22",
+      "npipe:////./pipe/docker_engine",
+    ]) {
+      const f = r2Fixture();
+      contextStore(f, { [R2_CONTEXT]: { endpoint, images: [FLEET_IMAGE, RUNNER_IMAGE] } });
+      const b = r2Box(f);
+      const r = drive(f, DRIVER, b.env);
+      expect(r.status, `${endpoint}: ${r.stderr}`).toBe(0);
+      expect(contextRecord(f)).toEqual({
+        schema: "myco.r2-docker-context/1",
+        runId: RUN_ID,
+        context: R2_CONTEXT,
+        endpoint,
+      });
+    }
+  });
+
   it("the keeper's docker inspects go to the R2 context (a container that survives docker kill, exit 125)", async () => {
     const f = r2Fixture({ env: { MYCO_R1_DRIVE_KILL_GRACE_S: "1" } });
     const b = r2Box(f);
@@ -3159,6 +3256,10 @@ describe("#1368: R1 mode keeps colima-myco-r1", SLOW, () => {
     expect(r1ExactContextSequence()).toBe(true);
     // A DOCKER_CONTEXT in the operator's environment does not change it.
     expect(r1ExactContextSequence(DRIVER, { DOCKER_CONTEXT: R2_CONTEXT })).toBe(true);
+    // R1 is unchanged with DOCKER_HOST set too: only R2 mode refuses it (round 2 note 1).
+    expect(r1ExactContextSequence(DRIVER, { DOCKER_HOST: "unix:///var/run/docker.sock" })).toBe(
+      true,
+    );
   });
 
   it("an R1 host launch makes no docker call", () => {
@@ -3330,6 +3431,35 @@ describe("#1368: named mutants", SLOW, () => {
     expect(r2RecordsContext(m)).toBe(false);
     const j = mutant("json-unrecorded", '> "$logs_dir/docker-context.json"', "> /dev/null");
     expect(r2RecordsContext(j)).toBe(false);
+  });
+
+  it("mutant V05: the sweep's rm -f of a stopped container not in the context fails the stopped-container test", () => {
+    const m = mutant(
+      "rm-stopped-off-context",
+      'if docker_bounded rm -f "$runner_container" >/dev/null 2>&1; then',
+      'if DOCKER_CONTEXT=colima-myco-r1 docker_bounded rm -f "$runner_container" >/dev/null 2>&1; then',
+    );
+    expect(r2StoppedContainerRemovedInContext(m)).toBe(false);
+  });
+
+  it("mutant V09: the endpoint regex loosened fails the unsafe-endpoint refusals", () => {
+    const m = mutant(
+      "endpoint-loosened",
+      "endpoint_re='^[A-Za-z][A-Za-z0-9+.-]*://[^[:space:][:cntrl:]\"\\]+$'",
+      "endpoint_re='^[A-Za-z][A-Za-z0-9+.-]*://.+$'",
+    );
+    for (const [label, endpoint] of UNSAFE_ENDPOINTS)
+      expect(r2RefusesUnsafeEndpoint(endpoint, m), label).toBe(false);
+  });
+
+  it("mutant V10: DOCKER_HOST refused in R1 mode too fails the R1 exact-sequence test with DOCKER_HOST set", () => {
+    const m = mutant(
+      "docker-host-refused-in-r1",
+      'elif [ -n "$r2_docker_context" ]; then\n',
+      'elif [ -n "${DOCKER_HOST:-}" ]; then\n  refuse R2_DOCKER_HOST_SET 2\nelif [ -n "$r2_docker_context" ]; then\n',
+    );
+    expect(r1ExactContextSequence(m)).toBe(true);
+    expect(r1ExactContextSequence(m, { DOCKER_HOST: "unix:///var/run/docker.sock" })).toBe(false);
   });
 });
 
