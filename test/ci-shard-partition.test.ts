@@ -1,8 +1,9 @@
 /**
- * The macOS CI shards are a partition of the test files (#1238).
+ * The ubuntu and macOS CI shards are a partition of the test files (#1238, #1268).
  *
- * `check-macos-shard` runs `vitest run --exclude test/discovery/s0-live-launcher.test.ts
- * --shard "$SHARD/$SHARDS"` with SHARDS=2. Which files each shard runs is decided by the
+ * `check-ubuntu-shard` and `check-macos-shard` run `vitest run --exclude
+ * test/discovery/s0-live-launcher.test.ts --shard "$SHARD/$SHARDS"` with SHARDS=2. Which
+ * files each shard runs is decided by the
  * sequencer vitest.config.ts configures (test/setup/duration-sequencer.ts). This test
  * asks vitest itself to glob the file list that command sees, runs the configured
  * sequencer's `shard()` once per shard index, and checks that the shards together are
