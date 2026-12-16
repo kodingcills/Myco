@@ -31,6 +31,11 @@ import {
   planRunProcess,
 } from "../../src/planner/cli.ts";
 import { STALE_AGENT_MANIFEST, testManifestHash } from "../helpers/agent-manifest.ts";
+import {
+  agentProcessAnswer,
+  PINNED_AGENT_PROCESS_QUERY,
+  PINNED_AGENT_START,
+} from "../helpers/c1-agent-start.ts";
 import { tempDir } from "../helpers/tmp.ts";
 
 const network = vi.fn(() => {
@@ -79,10 +84,12 @@ type Workspace = ReturnType<typeof workspace>;
 type FailAt =
   | "driver"
   | "agent-deploy"
+  | "agent-stopped"
   | "agent-start"
   | "token"
   | "tunnel"
   | "ping"
+  | "agent-unique"
   | "agent-identity";
 
 /**
@@ -97,19 +104,36 @@ type GuestAgent = "deployed" | "stale" | "no-hash" | "garbled";
 /** The `garbled` agent's answer: it must never reach the preflight's output or log. */
 const NOT_A_HASH = "C:\\Users\\operator\\secret-path";
 
-/** A fake guest. `failAt` makes that stage fail the way a real guest would. */
-function fakeGuest(vmDir: string, failAt?: FailAt, guestAgent: GuestAgent = "deployed") {
+/**
+ * A fake guest. `failAt` makes that stage fail the way a real guest would: `agent-stopped`, a
+ * myco-agent survives the deploy's stop (`survivors`, default 1, #1365); `agent-unique`, the
+ * start leaves two agents on the port. `processRead` (#1367 round 1, B1): the guest's process
+ * read at that one stage fails (`throws`) or answers something that is not the read
+ * (`garbled`); the read at the other stage answers.
+ */
+function fakeGuest(
+  vmDir: string,
+  failAt?: FailAt,
+  guestAgent: GuestAgent = "deployed",
+  survivors = 1,
+  processRead?: { at: "agent-stopped" | "agent-unique"; as: "throws" | "garbled" },
+) {
   const vssh = join(vmDir, "scripts", "vssh");
   const log: unknown[][] = [];
   const logLines: string[] = [];
   const tokens: string[] = [];
   let deployed: string | undefined;
+  /** #1365: the myco-agent trees on the guest (the snapshot's own, before the deploy). */
+  let agents = 1;
+  /** #1367 round 1, B1: how many process reads the guest has answered so far. */
+  let processReads = 0;
   const shell = {
     execFileSync(...args: unknown[]) {
       log.push(["execFileSync", ...args]);
       const [file, argv] = args as [string, string[]];
       if (file === "bash" && argv[0] === DEPLOY_SCRIPT) {
         if (failAt === "agent-deploy") throw new Error(`deploy failed ${TOKEN}`);
+        agents = failAt === "agent-stopped" ? survivors : 0;
         deployed = testManifestHash(join(argv[2] ?? "", "myco_agent"));
         return "";
       }
@@ -119,7 +143,18 @@ function fakeGuest(vmDir: string, failAt?: FailAt, guestAgent: GuestAgent = "dep
         return failAt === "driver" ? "not running\n" : "Cua Driver daemon is running\n";
       if (command.startsWith("& powershell")) {
         if (failAt === "agent-start") throw new Error(`agent start failed ${TOKEN}`);
+        agents += failAt === "agent-unique" ? 2 : 1;
         return Buffer.from("");
+      }
+      if (command === PINNED_AGENT_PROCESS_QUERY) {
+        // The set-up reads twice: after the deploy's stop, then after the ping.
+        processReads += 1;
+        const stage = processReads === 1 ? "agent-stopped" : "agent-unique";
+        if (processRead?.at === stage) {
+          if (processRead.as === "throws") throw new Error(`process read failed ${NOT_A_HASH}`);
+          return `${NOT_A_HASH}\r\n`;
+        }
+        return agentProcessAnswer(agents);
       }
       if (command === TOKEN_READ) return failAt === "token" ? "" : `${TOKEN}\r\n`;
       throw new Error("unexpected guest command");
@@ -204,13 +239,17 @@ function readySequence(vssh: string, sshConfig: string): unknown[][] {
       [DEPLOY_SCRIPT, "--agent-only", AGENT_DIR, sshConfig],
       { stdio: ["ignore", "ignore", "inherit"], timeout: 300_000 },
     ],
-    ["execFileSync", vssh, [expect.stringMatching(/^& powershell /)], expect.any(Object)],
+    // #1365: no agent left after the deploy's stop; the agent started with no window.
+    ["execFileSync", vssh, [PINNED_AGENT_PROCESS_QUERY], { encoding: "utf8", timeout: 150_000 }],
+    ["execFileSync", vssh, [PINNED_AGENT_START], { stdio: "ignore", timeout: 150_000 }],
     ["sleep", 1000],
     ["execFileSync", vssh, [TOKEN_READ], { encoding: "utf8", timeout: 150_000 }],
     ["newTunnel", { configFile: sshConfig }],
     ["tunnel.start"],
     ["overTunnel"],
     ["ping"],
+    // #1365: exactly one agent on the port.
+    ["execFileSync", vssh, [PINNED_AGENT_PROCESS_QUERY], { encoding: "utf8", timeout: 150_000 }],
     ["tunnel.stop"],
   ];
 }
@@ -232,10 +271,12 @@ describe("myco plan preflight: the guest end of plan run --live, with no plan, k
     expect(C1_PREFLIGHT_STAGES).toEqual([
       "driver",
       "agent-deploy",
+      "agent-stopped",
       "agent-start",
       "token",
       "tunnel",
       "ping",
+      "agent-unique",
       "agent-identity",
     ]);
     expect(r.err).toBe("myco plan preflight: READY (exit 0)\n");
@@ -334,6 +375,97 @@ describe("myco plan preflight: the guest end of plan run --live, with no plan, k
       expect(calls).not.toContain(never);
     expect(readdirSync(ws.evidenceRoot, { recursive: true }).sort()).toEqual(before);
   });
+});
+
+describe("#1365 (c1-live-001-r11): the preflight starts the agent with no window and checks it is the only one", () => {
+  it("REPRO: a clean start sends the no-window start and finds one agent: READY (main: the console python.exe start)", async () => {
+    const ws = workspace();
+    const host = fakeGuest(ws.vmDir);
+    const r = await preflight(ws, okArgs(ws), { preflight: host.guest.preflight });
+    expect(r.code).toBe(PLAN_PREFLIGHT_EXIT.READY);
+    const commands = host.log.map((c) => (Array.isArray(c[2]) ? String(c[2][0]) : ""));
+    expect(commands.filter((c) => c.startsWith("& powershell"))).toEqual([PINNED_AGENT_START]);
+    expect(commands.filter((c) => c === PINNED_AGENT_PROCESS_QUERY)).toHaveLength(2);
+  });
+
+  it.each([1, 2])(
+    "REPRO: %i stale agent(s) left after the deploy's stop: GUEST_NOT_READY at agent-stopped, exit 11, no agent started (main: READY)",
+    async (survivors) => {
+      const ws = workspace();
+      const host = fakeGuest(ws.vmDir, "agent-stopped", "deployed", survivors);
+      const r = await preflight(ws, okArgs(ws), { preflight: host.guest.preflight });
+      expect(r.code).toBe(PLAN_PREFLIGHT_EXIT.GUEST_NOT_READY);
+      expect(r.code).toBe(PLAN_RUN_EXIT.HARNESS_HALT);
+      expect(r.doc.failed).toBe("agent-stopped");
+      expect(r.doc.passed).toEqual(["driver", "agent-deploy"]);
+      expect(r.err).toBe("myco plan preflight: GUEST_NOT_READY at agent-stopped (exit 11)\n");
+      expect(host.log.some((c) => String(c[2]).includes("& powershell"))).toBe(false);
+      expect(host.tokens).toEqual([]);
+    },
+  );
+
+  it("REPRO: two agents on the port after the start: GUEST_NOT_READY at agent-unique, exit 11, before the identity check (main: READY)", async () => {
+    const ws = workspace();
+    const host = fakeGuest(ws.vmDir, "agent-unique");
+    const r = await preflight(ws, okArgs(ws), { preflight: host.guest.preflight });
+    expect(r.code).toBe(PLAN_PREFLIGHT_EXIT.GUEST_NOT_READY);
+    expect(r.doc.failed).toBe("agent-unique");
+    expect(r.doc.agent).toEqual({ expected: AT_COMMIT, reported: null, match: false });
+    expect(r.err).toBe("myco plan preflight: GUEST_NOT_READY at agent-unique (exit 11)\n");
+    // The tunnel it opened is closed.
+    expect(host.log.at(-1)).toEqual(["tunnel.stop"]);
+  });
+
+  // #1367 round 1, B1 (mutant M22): a process read that fails, at either stage, fails it closed.
+  it.each([
+    ["throws", "fails"],
+    ["garbled", "answers something that is not the read"],
+  ] as const)(
+    "fail closed (round 1, B1): the read after the deploy's stop %s (%s): GUEST_NOT_READY at agent-stopped, exit 11, no agent started; its text never leaks",
+    async (as, _what) => {
+      const ws = workspace();
+      const host = fakeGuest(ws.vmDir, undefined, "deployed", 1, { at: "agent-stopped", as });
+      const r = await preflight(ws, okArgs(ws), { preflight: host.guest.preflight });
+      expect(r.code).toBe(PLAN_PREFLIGHT_EXIT.GUEST_NOT_READY);
+      expect(r.code).toBe(PLAN_RUN_EXIT.HARNESS_HALT);
+      expect(r.doc.failed).toBe("agent-stopped");
+      expect(r.doc.passed).toEqual(["driver", "agent-deploy"]);
+      expect(r.err).toBe("myco plan preflight: GUEST_NOT_READY at agent-stopped (exit 11)\n");
+      expect(host.log.some((c) => String(c[2]).includes("& powershell"))).toBe(false);
+      expect(host.tokens).toEqual([]);
+      for (const text of [r.out, r.err, ...host.logLines])
+        expect(text).not.toContain("secret-path");
+    },
+  );
+
+  it.each([
+    ["throws", "fails"],
+    ["garbled", "answers something that is not the read"],
+  ] as const)(
+    "fail closed (round 1, B1): only the read after the ping %s (%s): GUEST_NOT_READY at agent-unique, exit 11, before the identity check; its text never leaks",
+    async (as, _what) => {
+      const ws = workspace();
+      const host = fakeGuest(ws.vmDir, undefined, "deployed", 1, { at: "agent-unique", as });
+      const r = await preflight(ws, okArgs(ws), { preflight: host.guest.preflight });
+      expect(r.code).toBe(PLAN_PREFLIGHT_EXIT.GUEST_NOT_READY);
+      expect(r.code).toBe(PLAN_RUN_EXIT.HARNESS_HALT);
+      expect(r.doc.failed).toBe("agent-unique");
+      expect(r.doc.passed).toEqual([
+        "driver",
+        "agent-deploy",
+        "agent-stopped",
+        "agent-start",
+        "token",
+        "tunnel",
+        "ping",
+      ]);
+      expect(r.doc.agent).toEqual({ expected: AT_COMMIT, reported: null, match: false });
+      expect(r.err).toBe("myco plan preflight: GUEST_NOT_READY at agent-unique (exit 11)\n");
+      expect(host.log.at(-1)).toEqual(["tunnel.stop"]);
+      for (const text of [r.out, r.err, ...host.logLines])
+        expect(text).not.toContain("secret-path");
+    },
+  );
 });
 
 describe("#1354 (c1-live-001-r9): the preflight checks the guest runs the myco-agent in the run's checkout", () => {
