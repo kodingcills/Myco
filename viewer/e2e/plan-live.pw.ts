@@ -8,6 +8,13 @@ import {
   runPlace,
   startPausedRun,
 } from "../test/support/paused-plan-run.ts";
+import {
+  expectCleanDagEdges,
+  expectDagUsesViewport,
+  expectNoRawCodes,
+  expectRealExampleButton,
+  expectTextContrastAA,
+} from "./plan-checks.ts";
 import { checkOffline, html, screenshotDir } from "./support.ts";
 
 /**
@@ -84,8 +91,19 @@ async function noAllCapsNoMono(page: Page) {
   }
 }
 
-const shot = (page: Page, name: string) =>
-  page.screenshot({ path: join(screenshotDir, `plan-live-${name}-1440.png`) });
+const EXAMPLE_EDGES: readonly (readonly [string, string])[] = [
+  ["milk", "eggs"],
+  ["milk", "bread"],
+];
+
+const shot = async (page: Page, name: string) => {
+  await expectNoRawCodes(page);
+  await expectTextContrastAA(page);
+  await expectRealExampleButton(page);
+  await expectCleanDagEdges(page, EXAMPLE_EDGES);
+  await expectDagUsesViewport(page);
+  await page.screenshot({ path: join(screenshotDir, `plan-live-${name}-1440.png`) });
+};
 
 let place: ReturnType<typeof runPlace>;
 let run: PausedRun | undefined;
@@ -145,7 +163,7 @@ test("repro: the screen follows a running run step by step, in order, while it r
   expect(await run.next()).toMatchObject({ kind: "done", code: 0 });
   await expectSteps(page, { milk: "Verified", bread: "Verified", eggs: "Verified" });
   await expect(line).toHaveAttribute("data-plan-live-run", "ended");
-  await expect(line).toHaveText("Run example ended: exit 0 ALL_VERIFIED.");
+  await expect(line).toHaveText("Run example ended: All steps verified (exit 0).");
   await expect(page.locator('[data-plan-live-status="Running"]')).toHaveCount(0);
   await expect(page.getByRole("alert")).toHaveCount(0);
   await shot(page, "ended");
@@ -191,7 +209,7 @@ test("refuted, then retried: the refuted step is followed to its retry on a new 
   expect(await run.next()).toMatchObject({ kind: "done", code: 1 });
   await expectSteps(page, { milk: "Verified", bread: "Verified", eggs: "Refuted" });
   await expect(page.locator("[data-plan-live-run]")).toHaveText(
-    "Run example ended: exit 1 STEP_REFUTED at step eggs.",
+    "Run example ended: Refuted at eggs (exit 1).",
   );
   await shot(page, "refuted");
   await run.stop();
@@ -206,7 +224,7 @@ test("refuted, then retried: the refuted step is followed to its retry on a new 
   }
   await page.getByRole("button", { name: "Follow a running run" }).click();
   await expect(page.locator("[data-plan-live-earlier]")).toHaveText(
-    "Retry of run example: the earlier events file, first.jsonl, ended STEP_REFUTED at step eggs.",
+    "Retry of run example: the earlier events file, first.jsonl, ended Refuted at eggs.",
   );
   await expectSteps(page, { milk: "Verified", bread: "Verified", eggs: "Running" });
   await expect(page.locator("[data-plan-live-retry]")).toHaveText(
@@ -219,7 +237,7 @@ test("refuted, then retried: the refuted step is followed to its retry on a new 
   expect(await run.next()).toMatchObject({ kind: "done", code: 0 });
   await expect(step(page, "eggs")).toHaveText("Verified");
   await expect(page.locator("[data-plan-live-run] [data-plan-detail]")).toHaveText(
-    "Run example ended: exit 0 ALL_VERIFIED.",
+    "Run example ended: All steps verified (exit 0).",
   );
   offline();
 });

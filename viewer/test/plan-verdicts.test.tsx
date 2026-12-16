@@ -2,6 +2,7 @@ import { readFileSync } from "node:fs";
 import { renderToStaticMarkup } from "react-dom/server";
 import { expect, test } from "vitest";
 import { PlanView } from "../src/components/PlanView.tsx";
+import { formatExitPhrase, planCodeLabel, UNKNOWN_CODE_LABEL } from "../src/data/plan-codes.ts";
 
 /**
  * #1296: each node on `#/plan` shows the verdict a recorded plan run gives that step. The
@@ -80,7 +81,8 @@ function verdictOf(html: string, stepId: string) {
 }
 
 function expectedDetail(round: Round): string {
-  const reasons = round.reasonCodes.length > 0 ? `: ${round.reasonCodes.join(", ")}` : "";
+  const reasons =
+    round.reasonCodes.length > 0 ? ` — ${round.reasonCodes.map(planCodeLabel).join(" · ")}` : "";
   const accepted = round.verdict === "verified" && !round.accepted ? ", not accepted" : "";
   return `Round ${round.round}, gate verdict ${round.verdict}${accepted}${reasons}`;
 }
@@ -166,12 +168,30 @@ test("each node shows the verdict the recorded run gives that step, with the tra
 });
 
 test("the screen says the verdicts come from a recorded run and that no model is called", () => {
-  const text = textOf(render(traceText));
+  const html = render(traceText);
+  const text = textOf(html);
   expect(text).toContain("Recorded run");
   expect(text).toContain("No model is called");
   expect(text).toContain("viewer/fixtures/plan/run-trace.json");
   expect(text).toContain(`run ${trace.runId}`);
-  expect(text).toContain(`exit ${trace.exit.code} ${trace.exit.name}`);
+  expect(text).toContain(`${formatExitPhrase(trace.exit.name)} (exit ${trace.exit.code})`);
+  // Raw code stays only in a title attribute, never in visible text.
+  expect(text).not.toMatch(/[A-Z]{2,}_[A-Z]/);
+  expect(html).toContain(`title="${trace.exit.name}"`);
+  expect(html).toContain('title="ORACLE_PASS"');
+});
+
+test("an unknown reason code renders a neutral sentence-case fallback and keeps the raw code in title (#1394)", () => {
+  const withUnknown = variant((t) => {
+    t.rounds[0]!.reasonCodes = ["ORACLE_PASS", "FUTURE_CUSTOM_CODE"];
+  });
+  const html = render(withUnknown);
+  const milk = verdictOf(html, "milk");
+  expect(milk.detail).toBe(
+    `Round 1, gate verdict verified — Checked: passed · ${UNKNOWN_CODE_LABEL}`,
+  );
+  expect(textOf(html)).not.toMatch(/[A-Z]{2,}_[A-Z]/);
+  expect(nodeHtml(html, "milk")).toContain('title="FUTURE_CUSTOM_CODE"');
 });
 
 test("a refuted step shows Refuted, never Verified, and a step the run never reached shows no verdict", () => {
@@ -246,4 +266,37 @@ test("a trace that contradicts itself is refused rather than shown as verified",
     render(variant((t) => (t.rounds[2]!.stepId = "bread"))),
     "decides step bread more than once",
   );
+});
+
+test("a trace where a step runs before a dependency was verified shows an error and no verdicts (#1300)", () => {
+  // bread depends on milk; running bread in round 1 before milk is verified in round 2 must fail.
+  const outOfOrder = variant((t) => {
+    const [milk, bread, eggs] = [t.rounds[0]!, t.rounds[1]!, t.rounds[2]!];
+    t.rounds = [
+      { ...bread, round: 1 },
+      { ...milk, round: 2 },
+      { ...eggs, round: 3 },
+    ];
+    t.verified = ["bread", "milk", "eggs"];
+  });
+  expectRefused(render(outOfOrder), "step bread ran before milk was verified");
+
+  // milk refuted (not unlocked) in round 1, then bread ran in round 2 must also fail.
+  const depNotUnlocked = variant((t) => {
+    const [milk, bread] = [t.rounds[0]!, t.rounds[1]!];
+    t.exit = { code: 1, name: "STEP_REFUTED" };
+    t.outcome = { kind: "STEP_REFUTED", stepId: "milk" };
+    t.rounds = [
+      {
+        ...milk,
+        verdict: "refuted",
+        accepted: false,
+        unlocked: false,
+        reasonCodes: ["ORACLE_FAIL"],
+      },
+      { ...bread, round: 2 },
+    ];
+    t.verified = ["bread"];
+  });
+  expectRefused(render(depNotUnlocked), "step bread ran before milk was verified");
 });

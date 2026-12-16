@@ -9,12 +9,21 @@ import {
   Minus,
   X,
 } from "lucide-react";
-import { type ChangeEvent, type FormEvent, useEffect, useMemo, useRef, useState } from "react";
+import {
+  type ChangeEvent,
+  type FormEvent,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import planText from "../../../examples/planner/plan.json?raw";
 import recordingText from "../../../examples/planner/recorded-goal.json?raw";
 import runTraceText from "../../fixtures/plan/run-trace.json?raw";
 import { ensureGeneralSansStylesheet } from "../canvas/canvas-palette.ts";
 import { doneCheckText, type PlanGraph, readPlan, readRecordedGoal } from "../data/plan.ts";
+import { type CodedSegment, formatExitPhrase, replaceCodesInText } from "../data/plan-codes.ts";
 import type { LiveRun } from "../data/plan-events.ts";
 import {
   advance,
@@ -31,7 +40,13 @@ import {
   type Snapshot,
   startFollow,
 } from "../data/plan-follow.ts";
-import { type PlanRun, type PlanRunRead, readPlanRun, verdictDisplay } from "../data/plan-run.ts";
+import {
+  type PlanRun,
+  type PlanRunRead,
+  readPlanRun,
+  type VerdictDisplay,
+  verdictDisplay,
+} from "../data/plan-run.ts";
 
 /** Where the recorded example lives on main; shown to the operator verbatim. */
 export const PLAN_SOURCE = "examples/planner/plan.json";
@@ -161,20 +176,20 @@ export function PlanView({
         </form>
         <section data-plan-note aria-label="About this plan">
           <p>
-            <span data-plan-strong>Recorded example.</span> No model is called here: the viewer
-            shows the plan recorded in {PLAN_SOURCE} for the goal recorded in {RECORDING_SOURCE}.
+            <span data-plan-strong>Recorded example.</span> No model is called —{" "}
+            <span data-plan-strong>Recorded run.</span> Verdicts come from an offline scripted run.
+            {recorded.ok ? (
+              <>
+                {" "}
+                Recorded goal: <span data-plan-recorded-goal>{recorded.goal}</span>
+              </>
+            ) : null}
           </p>
-          <p>
-            <span data-plan-strong>Recorded run.</span> Each step's verdict comes from the trace in{" "}
-            {RUN_TRACE_SOURCE}, recorded offline by myco plan run with the example's scripted agent.
-            The real gate decided each step against fixture state; nothing runs here.
+          <p data-plan-files>
+            <span>{PLAN_SOURCE}</span>
+            <span>{RECORDING_SOURCE}</span>
+            <span>{RUN_TRACE_SOURCE}</span>
           </p>
-          {recorded.ok ? (
-            <p>
-              <span data-plan-muted>Recorded goal </span>
-              <span data-plan-recorded-goal>{recorded.goal}</span>
-            </p>
-          ) : null}
         </section>
         <PlanBody
           goal={goal}
@@ -215,63 +230,67 @@ function RunOpener({
     event.currentTarget.value = "";
     if (file) onOpen?.(kind, file);
   };
+  const hasFiles = Boolean(opened?.plan || opened?.trace || opened?.live);
   return (
     <section data-plan-open aria-label="Open your own run">
-      <p>
-        <span data-plan-strong>Open your own run.</span> Open a plan file and the run trace that
-        myco plan run wrote for it. The files are read in this browser only: nothing is uploaded and
-        no model call is made.
-      </p>
-      <div data-plan-open-actions>
-        <button data-canvas-btn type="button" onClick={() => planInput.current?.click()}>
-          <FolderOpen aria-hidden="true" />
-          Open plan
-        </button>
-        <button data-canvas-btn type="button" onClick={() => traceInput.current?.click()}>
-          <FolderOpen aria-hidden="true" />
-          Open run trace
-        </button>
-        {canFollow ? (
-          <button data-canvas-btn type="button" disabled={!planReady} onClick={onFollow}>
-            <CircleDot aria-hidden="true" />
-            Follow a running run
+      <div data-plan-open-bar>
+        <p data-plan-explainer>
+          <span data-plan-strong>Open your own run.</span>{" "}
+          {canFollow
+            ? "Read local plan, trace or live events in this browser — nothing is uploaded and no model call is made."
+            : "This browser cannot re-read a file as it grows; open a plan and finished run trace (nothing is uploaded and no model call is made)."}
+        </p>
+        <div data-plan-open-actions>
+          <button data-canvas-btn type="button" onClick={() => planInput.current?.click()}>
+            <FolderOpen aria-hidden="true" />
+            Open plan
           </button>
-        ) : null}
-        {opened ? (
-          <button data-canvas-btn data-ghost="true" type="button" onClick={onShowExample}>
-            Show the recorded example
+          <button data-canvas-btn type="button" onClick={() => traceInput.current?.click()}>
+            <FolderOpen aria-hidden="true" />
+            Open run trace
           </button>
-        ) : null}
+          {canFollow ? (
+            <button
+              data-canvas-btn
+              type="button"
+              disabled={!planReady}
+              title={
+                planReady
+                  ? undefined
+                  : "Open a plan first, then pick the events file myco plan run is writing"
+              }
+              onClick={onFollow}
+            >
+              <CircleDot aria-hidden="true" />
+              Follow a running run
+            </button>
+          ) : null}
+          {opened ? (
+            <button data-canvas-btn type="button" onClick={onShowExample}>
+              Show the recorded example
+            </button>
+          ) : null}
+        </div>
       </div>
-      {opened?.plan ? (
-        <p data-plan-opened-file>
-          <span data-plan-muted>Plan file </span>
-          <span data-plan-strong>{opened.plan.name}</span>
+      {hasFiles ? (
+        <p data-plan-files>
+          {opened?.plan ? (
+            <span data-plan-opened-file>
+              Plan file <span data-plan-strong>{opened.plan.name}</span>
+            </span>
+          ) : null}
+          {opened?.trace ? (
+            <span data-plan-opened-file>
+              Run trace <span data-plan-strong>{opened.trace.name}</span>
+            </span>
+          ) : null}
+          {opened?.live ? (
+            <span data-plan-opened-file>
+              Events file <span data-plan-strong>{opened.live.name}</span>
+            </span>
+          ) : null}
         </p>
       ) : null}
-      {opened?.trace ? (
-        <p data-plan-opened-file>
-          <span data-plan-muted>Run trace </span>
-          <span data-plan-strong>{opened.trace.name}</span>
-        </p>
-      ) : null}
-      {opened?.live ? (
-        <p data-plan-opened-file>
-          <span data-plan-muted>Events file </span>
-          <span data-plan-strong>{opened.live.name}</span>
-        </p>
-      ) : null}
-      {canFollow ? (
-        <p data-plan-muted>
-          To follow a run while it runs, open its plan, then pick the events file myco plan run is
-          writing. The viewer re-reads only that file, in this browser.
-        </p>
-      ) : (
-        <p data-plan-muted>
-          This browser cannot re-read a file as it grows, so it cannot follow a running run. Open
-          the run trace when the run ends, or use a browser that can (Chrome or Edge).
-        </p>
-      )}
       <input
         ref={planInput}
         hidden
@@ -333,7 +352,11 @@ function OpenedRunBody({ opened }: { opened: OpenedRun }) {
       ) : null}
       {run?.ok ? (
         <p data-plan-muted data-plan-run-line>
-          Run {run.run.runId}, exit {run.run.exitCode} {run.run.exitName}
+          Run {run.run.runId} ·{" "}
+          <span data-plan-code title={run.run.exitName}>
+            {formatExitPhrase(run.run.exitName)}
+          </span>{" "}
+          (exit {run.run.exitCode})
         </p>
       ) : null}
       <PlanDag plan={plan.plan} run={run?.ok ? run.run : undefined} />
@@ -361,12 +384,20 @@ function LiveRunBody({ plan, state }: { plan: PlanGraph; state: FollowState }) {
         {line.alert ? (
           <p data-plan-detail data-plan-live-alert>
             <AlertTriangle aria-hidden="true" />
-            <span>{line.text}</span>
+            <span>
+              <CodedText segments={line.segments} />
+            </span>
           </p>
         ) : (
-          <p data-plan-detail>{line.text}</p>
+          <p data-plan-detail>
+            <CodedText segments={line.segments} />
+          </p>
         )}
-        {earlier ? <p data-plan-live-earlier>{earlier}</p> : null}
+        {earlier ? (
+          <p data-plan-live-earlier>
+            <CodedText segments={earlier.segments} />
+          </p>
+        ) : null}
       </div>
       <PlanDag plan={plan} run={undefined} live={run ? { run, state } : undefined} />
     </>
@@ -402,7 +433,7 @@ function PlanBody({
           Only the recorded goal has a plan, and the viewer does not propose new ones.
         </p>
         {onUseRecorded ? (
-          <button data-canvas-btn data-ghost="true" type="button" onClick={onUseRecorded}>
+          <button data-canvas-btn type="button" onClick={onUseRecorded}>
             Use the recorded goal
           </button>
         ) : null}
@@ -416,7 +447,11 @@ function PlanBody({
       ) : null}
       {run?.ok ? (
         <p data-plan-muted data-plan-run-line>
-          Recorded run {run.run.runId}, exit {run.run.exitCode} {run.run.exitName}
+          Recorded run {run.run.runId} ·{" "}
+          <span data-plan-code title={run.run.exitName}>
+            {formatExitPhrase(run.run.exitName)}
+          </span>{" "}
+          (exit {run.run.exitCode})
         </p>
       ) : null}
       <PlanDag plan={plan.plan} run={run?.ok ? run.run : undefined} />
@@ -432,6 +467,55 @@ const VERDICT_GLYPHS = {
   "No verdict": Minus,
 } as const;
 
+/** Renders plain sentence-case segments while keeping each raw code only in its `title`. */
+function CodedText({ segments }: { segments: readonly CodedSegment[] }) {
+  const seen = new Map<string, number>();
+  return (
+    <>
+      {segments.map((segment) => {
+        const base = `${segment.code ?? "text"}:${segment.text}`;
+        const count = (seen.get(base) ?? 0) + 1;
+        seen.set(base, count);
+        const key = `${base}#${count}`;
+        return segment.code === undefined ? (
+          <span key={key}>{segment.text}</span>
+        ) : (
+          <span key={key} data-plan-code title={segment.code}>
+            {segment.text}
+          </span>
+        );
+      })}
+    </>
+  );
+}
+
+/** Renders a step's verdict detail line with mapped reason codes and raw codes in `title`. */
+function VerdictDetail({ display }: { display: Pick<VerdictDisplay, "prefix" | "reasons"> }) {
+  const seen = new Map<string, number>();
+  return (
+    <p data-plan-verdict-detail>
+      {display.prefix}
+      {display.reasons.length > 0 ? (
+        <>
+          {" — "}
+          {display.reasons.map((reason, index) => {
+            const count = (seen.get(reason.code) ?? 0) + 1;
+            seen.set(reason.code, count);
+            return (
+              <span key={`${reason.code}#${count}`}>
+                {index > 0 ? " · " : null}
+                <span data-plan-code title={reason.code}>
+                  {reason.label}
+                </span>
+              </span>
+            );
+          })}
+        </>
+      ) : null}
+    </p>
+  );
+}
+
 /** A step's recorded verdict: glyph, word and colour together, never colour alone. */
 function StepVerdictLine({ display }: { display: ReturnType<typeof verdictDisplay> }) {
   const Icon = VERDICT_GLYPHS[display.label];
@@ -441,7 +525,7 @@ function StepVerdictLine({ display }: { display: ReturnType<typeof verdictDispla
         <Icon aria-hidden="true" />
         <span>{display.label}</span>
       </p>
-      <p data-plan-verdict-detail>{display.detail}</p>
+      <VerdictDetail display={display} />
     </div>
   );
 }
@@ -463,7 +547,7 @@ function LiveStepLine({ display, note }: { display: LiveStepDisplay; note: strin
         <Icon aria-hidden="true" />
         <span>{display.label}</span>
       </p>
-      <p data-plan-verdict-detail>{display.detail}</p>
+      <VerdictDetail display={display} />
       {note ? <p data-plan-live-retry>{note}</p> : null}
     </div>
   );
@@ -473,9 +557,29 @@ function Problem({ title, detail }: { title: string; detail: string }) {
   return (
     <div data-plan-status role="alert">
       <h2 data-plan-title>{title}</h2>
-      <p data-plan-detail>{detail}</p>
+      <p data-plan-detail>
+        <CodedText segments={replaceCodesInText(detail)} />
+      </p>
     </div>
   );
+}
+
+interface MeasuredBox {
+  readonly left: number;
+  readonly right: number;
+  readonly midY: number;
+}
+
+interface MeasuredGrid {
+  readonly width: number;
+  readonly height: number;
+  readonly boxes: ReadonlyMap<string, MeasuredBox>;
+}
+
+/** Orthogonal right-edge-to-left-edge SVG connector path between two step cards. */
+function orthogonalEdgePath(x1: number, y1: number, x2: number, y2: number): string {
+  const mx = (x1 + x2) / 2;
+  return `M ${x1} ${y1} H ${mx} V ${y2} H ${x2}`;
 }
 
 function PlanDag({
@@ -489,6 +593,9 @@ function PlanDag({
   /** The followed run, only while its events are readable against this plan. */
   live?: { run: LiveRun; state: FollowState } | undefined;
 }) {
+  const gridRef = useRef<HTMLDivElement>(null);
+  const svgRef = useRef<SVGSVGElement>(null);
+  const [measured, setMeasured] = useState<MeasuredGrid | undefined>(undefined);
   const columns = Math.max(...plan.layer.values()) + 1;
   // Steps in column order, keeping the file's order within a column.
   const placed = plan.steps
@@ -502,7 +609,53 @@ function PlanDag({
     used.set(column, row + 1);
   }
   const rows = Math.max(...used.values());
-  const centre = (id: string) => [(plan.layer.get(id) ?? 0) + 0.5, (rowOf.get(id) ?? 0) + 0.5];
+
+  const layoutKey = `${plan.steps.map((s) => s.id).join(",")}:${run?.runId ?? ""}:${live?.run.events ?? 0}:${live?.state.source ?? ""}`;
+
+  // Measure real card edges relative to the SVG's own coordinate box so connectors always leave
+  // the source card's exact right edge and enter the target card's exact left edge.
+  useLayoutEffect(() => {
+    const grid = gridRef.current;
+    const svg = svgRef.current;
+    if (!grid || !svg || layoutKey === "") return;
+    const measure = () => {
+      const s = svg.getBoundingClientRect();
+      if (s.width === 0 || s.height === 0) return;
+      const boxes = new Map<string, MeasuredBox>();
+      for (const el of grid.querySelectorAll<HTMLLIElement>("li[data-plan-node][data-step-id]")) {
+        const id = el.dataset.stepId;
+        if (!id) continue;
+        const r = el.getBoundingClientRect();
+        boxes.set(id, {
+          left: r.left - s.left,
+          right: r.right - s.left,
+          midY: (r.top + r.bottom) / 2 - s.top,
+        });
+      }
+      setMeasured({ width: s.width, height: s.height, boxes });
+    };
+    measure();
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(measure);
+    observer.observe(grid);
+    observer.observe(svg);
+    for (const el of grid.querySelectorAll("li[data-plan-node]")) observer.observe(el);
+    return () => observer.disconnect();
+  }, [layoutKey]);
+
+  // Deterministic logical right/left card ports for SSR before layout measurement runs.
+  const logicalBox = (id: string): MeasuredBox => {
+    const col = plan.layer.get(id) ?? 0;
+    const row = rowOf.get(id) ?? 0;
+    return {
+      left: col * 100 + 8,
+      right: (col + 1) * 100 - 8,
+      midY: row * 100 + 50,
+    };
+  };
+
+  const viewWidth = measured ? measured.width : columns * 100;
+  const viewHeight = measured ? measured.height : rows * 100;
   const label = plan.edges.length
     ? `Dependencies: ${plan.edges.map(([from, to]) => `${from} to ${to}`).join(", ")}`
     : "Dependencies: none";
@@ -512,24 +665,26 @@ function PlanDag({
         {plan.steps.length} {plan.steps.length === 1 ? "step" : "steps"}, left to right in
         dependency order
       </p>
-      <div data-plan-grid>
+      <div data-plan-grid ref={gridRef}>
         <svg
+          ref={svgRef}
           data-plan-edges
           role="img"
           aria-label={label}
-          viewBox={`0 0 ${columns} ${rows}`}
-          preserveAspectRatio="none"
+          viewBox={`0 0 ${viewWidth} ${viewHeight}`}
+          preserveAspectRatio={measured ? "xMinYMin meet" : "none"}
         >
           {plan.edges.map(([from, to]) => {
-            const [x1, y1] = centre(from);
-            const [x2, y2] = centre(to);
+            const fromBox = measured?.boxes.get(from) ?? logicalBox(from);
+            const toBox = measured?.boxes.get(to) ?? logicalBox(to);
             return (
-              <line
+              <path
                 key={`${from}->${to}`}
-                x1={x1}
-                y1={y1}
-                x2={x2}
-                y2={y2}
+                data-plan-edge
+                data-edge-from={from}
+                data-edge-to={to}
+                d={orthogonalEdgePath(fromBox.right, fromBox.midY, toBox.left, toBox.midY)}
+                fill="none"
                 vectorEffect="non-scaling-stroke"
               />
             );
@@ -545,6 +700,7 @@ function PlanDag({
           {placed.map(({ step, column }) => (
             <li
               data-plan-node
+              data-step-id={step.id}
               key={step.id}
               aria-label={`Step ${step.id}`}
               style={{ gridColumn: column + 1, gridRow: (rowOf.get(step.id) ?? 0) + 1 }}
