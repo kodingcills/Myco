@@ -6,6 +6,7 @@ connection and gain nothing from an event loop.
 """
 
 import json
+import os
 import socketserver
 import threading
 
@@ -34,8 +35,16 @@ class _Handler(socketserver.StreamRequestHandler):
                 return
 
 
+def reuse_address(os_name):
+    """#1365 (C1 r11 found two agents on port 8765): whether the listening socket sets
+    SO_REUSEADDR. On POSIX it only lets a restarted agent rebind a port in TIME_WAIT. On Windows
+    it lets a second socket bind a port another is already listening on, so a second agent would
+    start beside the first; there it is off, and a second agent's bind fails instead."""
+    return os_name != "nt"
+
+
 class AgentServer(socketserver.ThreadingTCPServer):
-    allow_reuse_address = True
+    allow_reuse_address = reuse_address(os.name)
     daemon_threads = True
     # default backlog of 5 refuses connections under connect bursts
     request_queue_size = 64

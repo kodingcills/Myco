@@ -28,6 +28,7 @@ import { RESET_SNAPSHOT } from "../../src/baseline/c1-trial.ts";
 import manifest from "../../src/baseline/sweep-v3.json" with { type: "json" };
 import { generateFixture } from "../../src/tasks/fixture.ts";
 import { groundTruth } from "../../src/tasks/intent.ts";
+import { PINNED_AGENT_START } from "../helpers/c1-agent-start.ts";
 
 const HOME = "/home/operator";
 const VSSH = `${HOME}/VMs/myco-win11/scripts/vssh`;
@@ -44,8 +45,9 @@ const CSV_SHA = createHash("sha256")
   .digest("hex");
 
 const STATUS = "C:\\myco\\bin\\cua-driver.exe status";
-const AGENT =
-  "& powershell -NoProfile -ExecutionPolicy Bypass -File 'C:\\myco\\bin\\run-interactive.ps1' -Exe 'C:\\Program Files\\LibreOffice\\program\\python.exe' -ArgList '-m myco_agent --host 127.0.0.1 --port 8765 --token-file C:\\ProgramData\\Myco\\agent.token --backend windows' -Name 'myco-agent' -WorkDir 'C:\\Program Files\\Myco\\agent'";
+// #1365 (C1 r11): the agent starts with no console window (was: LibreOffice's console
+// python.exe as the task's program, which held the foreground).
+const AGENT = PINNED_AGENT_START;
 const TOKEN_READ = "Get-Content C:\\ProgramData\\Myco\\agent.token";
 const LIST = "C:\\myco\\bin\\cua-driver.exe call list_windows '{}'";
 const GUEST = { encoding: "utf8", timeout: 150_000 };
