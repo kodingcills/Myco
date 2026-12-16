@@ -162,15 +162,136 @@ export function deployMycoAgent(shell: C1GuestShell, vm: C1GuestVm, source: C1Ag
   });
 }
 
-/** Step 4: start myco-agent in the guest's interactive Session 1. */
+/** LibreOffice's bundled Python, the only one that imports pyuno (`guest-deploy.ps1`). */
+export const C1_AGENT_PYTHON = "C:\\Program Files\\LibreOffice\\program\\python.exe";
+
+/** myco-agent's own arguments, as every start on the guest passes them. */
+export const C1_AGENT_ARGS =
+  "-m myco_agent --host 127.0.0.1 --port 8765 --token-file C:\\ProgramData\\Myco\\agent.token --backend windows";
+
+/** Where the agent package lives on the guest, and the agent's working directory. */
+export const C1_AGENT_WORKDIR = "C:\\Program Files\\Myco\\agent";
+
+/** The guest port myco-agent listens on (loopback only). */
+export const C1_AGENT_PORT = 8765;
+
+/** Windows PowerShell on the guest, by its full path. */
+export const C1_GUEST_POWERSHELL = "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe";
+
+/**
+ * #1365 (run c1-live-001-r11): what the scheduled task runs to start myco-agent with no
+ * visible window. LibreOffice's `python.exe` is a console program (the bundle has no
+ * `pythonw.exe` that the repo documents; its `python.exe` is a stub that re-runs the bundled
+ * `python-core` interpreter as a child, docs/coordination/m1-state.md), so started directly by
+ * the task it opened a console window in Session 1, and in r11 that console held the
+ * foreground when the Save chord was due (`atChord: {kind: other, windowClass: console}`).
+ *
+ * Now the task runs Windows PowerShell with its own window hidden, and it starts the agent
+ * with `Start-Process -WindowStyle Hidden`: the agent's console is created hidden, so it cannot
+ * take the foreground. `-Wait` keeps the task attached to the live agent, as the direct start
+ * did (a task whose process ends has its process tree torn down, `guest-deploy.ps1`).
+ */
+export const C1_AGENT_HIDDEN_START = `Start-Process -FilePath '${C1_AGENT_PYTHON}' -ArgumentList '${C1_AGENT_ARGS}' -WorkingDirectory '${C1_AGENT_WORKDIR}' -WindowStyle Hidden -Wait`;
+
+/** A script as PowerShell's `-EncodedCommand` takes it: base64 of its UTF-16LE text. */
+export function powershellEncoded(script: string): string {
+  return Buffer.from(script, "utf16le").toString("base64");
+}
+
+/**
+ * The guest command that starts myco-agent in Session 1 (#1365): the guest's own
+ * `run-interactive.ps1` (it registers a task with an interactive principal, so the agent runs
+ * on the user's desktop), handed hidden PowerShell as the program and the hidden start as an
+ * encoded command, so no quoting survives three shells. Still `& powershell` first, as before.
+ */
+export const C1_AGENT_START_COMMAND = `& powershell -NoProfile -ExecutionPolicy Bypass -File 'C:\\myco\\bin\\run-interactive.ps1' -Exe '${C1_GUEST_POWERSHELL}' -ArgList '-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -EncodedCommand ${powershellEncoded(C1_AGENT_HIDDEN_START)}' -Name 'myco-agent' -WorkDir '${C1_AGENT_WORKDIR}'`;
+
+/** Step 4: start myco-agent in the guest's interactive Session 1, with no window (#1365). */
 export function startMycoAgent(shell: C1GuestShell, vm: C1GuestVm): void {
-  shell.execFileSync(
-    vm.vssh,
-    [
-      "& powershell -NoProfile -ExecutionPolicy Bypass -File 'C:\\myco\\bin\\run-interactive.ps1' -Exe 'C:\\Program Files\\LibreOffice\\program\\python.exe' -ArgList '-m myco_agent --host 127.0.0.1 --port 8765 --token-file C:\\ProgramData\\Myco\\agent.token --backend windows' -Name 'myco-agent' -WorkDir 'C:\\Program Files\\Myco\\agent'",
-    ],
-    { stdio: "ignore", timeout: C1_GUEST_TIMEOUT_MS },
-  );
+  shell.execFileSync(vm.vssh, [C1_AGENT_START_COMMAND], {
+    stdio: "ignore",
+    timeout: C1_GUEST_TIMEOUT_MS,
+  });
+}
+
+/**
+ * #1365: the guest read of every running myco-agent and of what listens on its port. An agent
+ * is a `python.exe` or `pythonw.exe` process started with `-m myco_agent` (the same match the
+ * deploy's stop uses, `guest-deploy.ps1 -Stage prepare-agent`). One agent is one process tree:
+ * LibreOffice's stub and the `python-core` child it starts. So `roots` are the agent processes
+ * whose parent is not an agent process. `listeners` are the processes listening on port 8765.
+ * No double quote anywhere: the guest's sshd hands the command to PowerShell as one argument.
+ * Answers one line, `pids=<ids> roots=<ids> listeners=<ids>`, each a comma-separated list of
+ * process ids (empty when there are none). Plain text, not `ConvertTo-Json`, whose arrays
+ * Windows PowerShell 5.1 can wrap as `{value, Count}`.
+ */
+export const C1_AGENT_PROCESS_QUERY = [
+  "$a = @(Get-CimInstance Win32_Process | Where-Object { ($_.Name -eq 'python.exe' -or $_.Name -eq 'pythonw.exe') -and $_.CommandLine -match '-m\\s+myco_agent(\\s|$)' })",
+  "$p = @($a | ForEach-Object { [int]$_.ProcessId })",
+  "$r = @($a | Where-Object { $p -notcontains [int]$_.ParentProcessId } | ForEach-Object { [int]$_.ProcessId })",
+  `$l = @(Get-NetTCPConnection -LocalPort ${C1_AGENT_PORT} -State Listen -ErrorAction SilentlyContinue | ForEach-Object { [int]$_.OwningProcess } | Sort-Object -Unique)`,
+  "Write-Output ('pids=' + ($p -join ',') + ' roots=' + ($r -join ',') + ' listeners=' + ($l -join ','))",
+].join("; ");
+
+/** What `C1_AGENT_PROCESS_QUERY` found on the guest. */
+export interface C1AgentProcesses {
+  /** Every myco-agent process (stubs and their interpreters). */
+  readonly pids: readonly number[];
+  /** One per agent process tree: the number of agents running. */
+  readonly roots: readonly number[];
+  /** The processes listening on port 8765. */
+  readonly listeners: readonly number[];
+}
+
+const PROCESS_READ =
+  /^pids=((?:[1-9][0-9]{0,9})(?:,[1-9][0-9]{0,9})*)? roots=((?:[1-9][0-9]{0,9})(?:,[1-9][0-9]{0,9})*)? listeners=((?:[1-9][0-9]{0,9})(?:,[1-9][0-9]{0,9})*)?$/;
+
+function pidList(text: string | undefined): number[] {
+  if (text === undefined) return [];
+  return [...new Set(text.split(",").map(Number))];
+}
+
+/**
+ * Parse the guest's answer to `C1_AGENT_PROCESS_QUERY`. Fail closed: anything but exactly one
+ * line of that shape throws (a guest that answers nothing, or something else, cannot show
+ * there is one agent). Never echoes what it was given.
+ */
+export function parseAgentProcesses(answer: string): C1AgentProcesses {
+  const match = PROCESS_READ.exec(answer.replace(/\r?\n$/, ""));
+  if (match === null) throw new Error("the agent process read has not the expected shape");
+  return { pids: pidList(match[1]), roots: pidList(match[2]), listeners: pidList(match[3]) };
+}
+
+/** Read the guest's myco-agent processes and port listeners (#1365). Throws on any failure. */
+export function readMycoAgents(shell: C1GuestShell, vm: C1GuestVm): C1AgentProcesses {
+  const answer = shell.execFileSync(vm.vssh, [C1_AGENT_PROCESS_QUERY], {
+    encoding: "utf8",
+    timeout: C1_GUEST_TIMEOUT_MS,
+  });
+  return parseAgentProcesses(String(answer));
+}
+
+/**
+ * #1365: after the deploy's stop, before the agent is started. Null when no myco-agent process
+ * is left and nothing listens on port 8765; otherwise why not. In r11 the guest held two agent
+ * trees on the port after the deploy, so the agent the run started was not the only one.
+ */
+export function agentsNotStopped(found: C1AgentProcesses): string | null {
+  if (found.pids.length > 0) return "a myco-agent survived the deploy's stop";
+  if (found.listeners.length > 0) return "something still listens on the agent port";
+  return null;
+}
+
+/**
+ * #1365: after the agent answers its ping. Null when exactly one agent tree runs and exactly
+ * one process listens on port 8765, and that process is one of the agent's; otherwise why not.
+ */
+export function agentNotUnique(found: C1AgentProcesses): string | null {
+  if (found.roots.length !== 1) return "not exactly one myco-agent runs";
+  if (found.listeners.length !== 1) return "not exactly one process listens on the agent port";
+  if (!found.pids.includes(found.listeners[0] as number))
+    return "the agent port is held by a process that is not the myco-agent";
+  return null;
 }
 
 /**

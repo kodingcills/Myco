@@ -439,3 +439,19 @@ def test_cell_answer_maps_a_kind_off_the_list_to_none():
 
     assert key_trace.cell_answer("Text 4242", "4242", "4242")["kind"] == "none"
     assert key_trace.cell_answer("formula", "", "=A1")["kind"] == "formula"
+
+
+def test_reuse_address_is_off_on_windows_so_a_second_agent_cannot_share_the_port():
+    # #1365 (C1 r11): two agents listened on 8765. On Windows SO_REUSEADDR lets a second
+    # socket bind a port another already listens on, so the agent never sets it there.
+    from myco_agent.server import reuse_address
+
+    assert reuse_address("nt") is False
+    assert reuse_address("posix") is True
+    assert AgentServer.allow_reuse_address is reuse_address(os.name)
+
+
+def test_a_second_agent_on_a_port_in_use_fails_to_bind(server):
+    # The port the first agent holds cannot be taken by a second one.
+    with pytest.raises(OSError):
+        AgentServer(HOST, server.server_address[1], TOKEN, FakeBackend())

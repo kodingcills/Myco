@@ -64,6 +64,11 @@ import { type ComputerUseModel, RealAgentRefused } from "../../src/planner/real-
 import { PlanHarnessFault } from "../../src/planner/run.ts";
 import { fakeClaude, okReply } from "../baseline/hcu-shell-live/helpers.ts";
 import { STALE_AGENT_MANIFEST, testManifestHash } from "../helpers/agent-manifest.ts";
+import {
+  agentProcessAnswer,
+  PINNED_AGENT_PROCESS_QUERY,
+  PINNED_AGENT_START,
+} from "../helpers/c1-agent-start.ts";
 import { tempDir } from "../helpers/tmp.ts";
 import { CALC_UI, fakeCalc } from "./fake-c1-calc.ts";
 import { expectRunEndedEqualsTrace, readEventLines } from "./run-ended.ts";
@@ -270,6 +275,15 @@ interface FakeOptions {
   /** #1354: the per-run deploy of the agent in the run's checkout fails. */
   readonly deployFails?: boolean;
   /**
+   * #1365 (run c1-live-001-r11): how many myco-agent trees survive the deploy's stop (default
+   * 0), and how many the agent start leaves running (default 1, two when a start was doubled).
+   * `processRead`: the guest's read of the agent processes fails (`throws`) or answers
+   * something that is not the read (`garbled`).
+   */
+  readonly survivors?: number;
+  readonly startedAgents?: number;
+  readonly processRead?: "throws" | "garbled";
+  /**
    * #1359 (run c1-live-001-r10): myco-agent's key trace (`key_trace`), its `active_cell` read and
    * its saved screenshot. `hook` (the run's own agent): the trace sees each foreground key as
    * `SendInput` delivers it to the guest's input system: its modifiers down, the key down and
@@ -309,6 +323,8 @@ function fakeGuestHost(vmDir: string, options: FakeOptions = {}) {
   const tokens: string[] = [];
   /** #1354: the manifest hash of the agent tree the per-run deploy copied, once it has. */
   let deployed: string | undefined;
+  /** #1365: the myco-agent trees running on the guest (the snapshot's own, before the deploy). */
+  let agents = 1;
   /** #1350: the windows on the guest's desktop, by handle, and which holds the foreground. */
   const COVERS = {
     console: { app_name: "python.exe", title: "python.exe", pid: 5616, window_id: 90 },
@@ -469,6 +485,8 @@ function fakeGuestHost(vmDir: string, options: FakeOptions = {}) {
       // #1354: the per-run deploy (`deploy-to-vm.sh --agent-only <agent dir>`).
       if (file === "bash" && argv[0] === DEPLOY_SCRIPT) {
         if (options.deployFails === true) throw new Error(LEAKY);
+        // The deploy's stop: every agent ends, unless some survive it (#1365).
+        agents = options.survivors ?? 0;
         deployed = testManifestHash(join(argv[2] ?? "", "myco_agent"));
         return "DEPLOY OK (agent only)\n";
       }
@@ -478,7 +496,14 @@ function fakeGuestHost(vmDir: string, options: FakeOptions = {}) {
         return options.driver ?? "Cua Driver daemon is running\n";
       if (command.startsWith("& powershell")) {
         if (options.failAt === "agent-start") throw new Error(LEAKY);
+        agents += options.startedAgents ?? 1;
         return Buffer.from("");
+      }
+      // #1365: the guest's read of its myco-agent processes and port listeners.
+      if (command === PINNED_AGENT_PROCESS_QUERY) {
+        if (options.processRead === "throws") throw new Error(LEAKY);
+        if (options.processRead === "garbled") return `${LEAKY}\r\n`;
+        return agentProcessAnswer(agents);
       }
       if (command === "Get-Content C:\\ProgramData\\Myco\\agent.token") {
         if (options.failAt === "token") throw new Error(LEAKY);
@@ -910,16 +935,17 @@ describe("--live from the shell runs on the real guest connection (fake transpor
       ["sleep", 2000],
       vssh("C:\\myco\\bin\\cua-driver.exe status", guestOpts),
       deploy,
-      vssh(
-        "& powershell -NoProfile -ExecutionPolicy Bypass -File 'C:\\myco\\bin\\run-interactive.ps1' -Exe 'C:\\Program Files\\LibreOffice\\program\\python.exe' -ArgList '-m myco_agent --host 127.0.0.1 --port 8765 --token-file C:\\ProgramData\\Myco\\agent.token --backend windows' -Name 'myco-agent' -WorkDir 'C:\\Program Files\\Myco\\agent'",
-        { stdio: "ignore", timeout: 150_000 },
-      ),
+      // #1365: no agent left after the deploy's stop, then the agent started with no window.
+      vssh(PINNED_AGENT_PROCESS_QUERY, guestOpts),
+      vssh(PINNED_AGENT_START, { stdio: "ignore", timeout: 150_000 }),
       ["sleep", 1000],
       vssh("Get-Content C:\\ProgramData\\Myco\\agent.token", guestOpts),
       ["newTunnel", { configFile: join(ws.vmDir, "ssh_config") }],
       ["tunnel.start"],
       ["overTunnel"],
       ["ping"],
+      // #1365: exactly one agent on the port.
+      vssh(PINNED_AGENT_PROCESS_QUERY, guestOpts),
       ...step(QTY_FILE, QTY_PRISTINE, true),
       ...step(STEPS_FILE, STEPS_PRISTINE, false),
       // close(): the last Cua channel, then the tunnel.
@@ -2901,6 +2927,101 @@ describe("#1354 (c1-live-001-r9): a C1 run uses the myco-agent in its own checko
       expect(r.code).toBe(PLAN_RUN_EXIT.HARNESS_HALT);
       expect(r.code).not.toBe(PLAN_RUN_EXIT.AGENT_FAILED);
       expect(r.trace.outcome).toBeNull();
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// #1365 (run c1-live-001-r11): no console window, and exactly one agent on the port
+// ---------------------------------------------------------------------------
+
+describe("#1365 (c1-live-001-r11): the run's agent starts with no window, and is the only one", () => {
+  const liveWith = async (options: FakeOptions) => {
+    const ws = workspace();
+    return { ...(await liveShell(ws, [...EDIT, ...EDIT], options)), ws };
+  };
+  const commands = (r: Awaited<ReturnType<typeof liveWith>>) =>
+    r.host.log.map((e) => (Array.isArray(e[2]) ? String(e[2][0]) : ""));
+
+  it("REPRO: the run starts the agent with the no-window command (main: LibreOffice's console python.exe)", async () => {
+    const r = await liveWith({});
+    expect(r.code).toBe(PLAN_RUN_EXIT.ALL_VERIFIED);
+    const starts = commands(r).filter((c) => c.startsWith("& powershell"));
+    expect(starts).toEqual([PINNED_AGENT_START]);
+  });
+
+  it("a clean start: the read after the stop shows none, the read after the ping shows one, ALL_VERIFIED", async () => {
+    const r = await liveWith({});
+    expect(r.code).toBe(PLAN_RUN_EXIT.ALL_VERIFIED);
+    const c = commands(r);
+    const reads = c.flatMap((cmd, i) => (cmd === PINNED_AGENT_PROCESS_QUERY ? [i] : []));
+    expect(reads).toHaveLength(2);
+    const start = c.findIndex((cmd) => cmd.startsWith("& powershell"));
+    const ping = r.host.log.findIndex((e) => e[0] === "ping");
+    const deploy = r.host.log.findIndex((e) => e[1] === "bash");
+    expect(deploy).toBeLessThan(reads[0] as number);
+    expect(reads[0]).toBeLessThan(start);
+    expect(ping).toBeLessThan(reads[1] as number);
+  });
+
+  it.each([
+    [1, "REPRO: one stale agent left after the deploy's stop"],
+    [2, "two stale agents left after the deploy's stop"],
+  ] as const)(
+    "%i survivor(s): %s: HARNESS_HALT (guest-setup-agent-stopped), the agent never started, no token read (main: it runs)",
+    async (survivors, _what) => {
+      const r = await liveWith({ survivors });
+      expectSetupHalt(r, "guest-setup-agent-stopped");
+      expect(commands(r).some((c) => c.startsWith("& powershell"))).toBe(false);
+      expect(r.host.tokens).toEqual([]);
+      expect(r.host.mcpActions).toEqual([]);
+      expect(onDisk(r.ws, QTY_FILE)).toEqual(QTY_PRISTINE);
+    },
+  );
+
+  it("REPRO: two agents on the port after the start (r11: two trees on 8765): HARNESS_HALT (guest-setup-agent-unique), before the identity check and any step (main: it runs)", async () => {
+    const r = await liveWith({ startedAgents: 2 });
+    expectSetupHalt(r, "guest-setup-agent-unique");
+    // Refused before the identity check: the run's hash is known, none was compared.
+    expect(r.trace.agent.guestAgent).toEqual({
+      expected: testManifestHash(join(AGENT_DIR, "myco_agent")),
+      reported: null,
+      match: false,
+    });
+    expect(r.host.log.filter((e) => e[0] === "launch" || e[0] === "writeFile")).toEqual([]);
+    expect(r.host.mcpActions).toEqual([]);
+  });
+
+  it.each([
+    ["throws", "guest-setup-agent-stopped"],
+    ["garbled", "guest-setup-agent-stopped"],
+  ] as const)(
+    "fail closed: a process read that %s halts (%s); its text never reaches the trace, a stream or the log",
+    async (processRead, code) => {
+      const r = await liveWith({ processRead });
+      expectSetupHalt(r, code);
+      for (const text of [JSON.stringify(r.trace), r.stdout, r.stderr, r.host.logLines.join("\n")])
+        expect(text).not.toContain("secret-path");
+    },
+  );
+
+  it("no agent left running after the start (it died): HARNESS_HALT (guest-setup-agent-unique)", async () => {
+    const r = await liveWith({ startedAgents: 0 });
+    expectSetupHalt(r, "guest-setup-agent-unique");
+  });
+
+  it("each is a harness halt, never an agent outcome (CLAUDE.md section 6)", async () => {
+    for (const options of [
+      { survivors: 1 },
+      { survivors: 2 },
+      { startedAgents: 2 },
+      { processRead: "throws" },
+    ] as const) {
+      const r = await liveWith(options);
+      expect(r.code).toBe(PLAN_RUN_EXIT.HARNESS_HALT);
+      expect(r.code).not.toBe(PLAN_RUN_EXIT.AGENT_FAILED);
+      expect(r.trace.outcome).toBeNull();
+      expect(r.model.state.messages).toBe(0);
     }
   });
 });
