@@ -24,7 +24,14 @@ import {
   type TestSpecification,
   type Vitest,
 } from "vitest/node";
-import { assignShards, loadTimings, specPath, TIMINGS_FILE } from "./setup/duration-sequencer.ts";
+import {
+  assignShards,
+  loadTimings,
+  specPath,
+  TIMINGS_FILE,
+  timingsFileForPlatform,
+  UBUNTU_TIMINGS_FILE,
+} from "./setup/duration-sequencer.ts";
 
 const REPO = resolve(import.meta.dirname, "..");
 // The CI `Test` step's first command, and the shard count the job sets.
@@ -82,15 +89,22 @@ afterAll(async () => {
   await vitest?.close();
 });
 
-describe("macOS shards: every test file runs in exactly one shard (#1238)", () => {
+describe("CI shards: every test file runs in exactly one shard (#1238, #1268)", () => {
   it("vitest.config.ts configures the duration sequencer", () => {
     expect((vitest.config.sequence.sequencer as SequencerCtor).name).toBe("DurationSequencer");
   });
 
-  it("the shard job runs the command this test models", () => {
+  it("picks ubuntu timings on Linux and macOS timings otherwise", () => {
+    expect(timingsFileForPlatform("linux")).toBe(UBUNTU_TIMINGS_FILE);
+    expect(timingsFileForPlatform("darwin")).toBe(TIMINGS_FILE);
+    expect(timingsFileForPlatform("win32")).toBe(TIMINGS_FILE);
+  });
+
+  it("both shard jobs run the command this test models", () => {
     const ci = readFileSync(join(REPO, ".github/workflows/ci.yml"), "utf8");
-    expect(ci).toContain(`pnpm exec vitest run --exclude ${CI_EXCLUDE} --shard "$SHARD/$SHARDS"`);
-    expect(ci).toMatch(new RegExp(`^ {6}SHARDS: ${SHARDS}$`, "m"));
+    const cmd = `pnpm exec vitest run --exclude ${CI_EXCLUDE} --shard "$SHARD/$SHARDS"`;
+    expect(ci.split(cmd).length - 1).toBe(2);
+    expect(ci.match(new RegExp(`^ {6}SHARDS: ${SHARDS}$`, "gm"))).toHaveLength(2);
   });
 
   it("the CI command's file list is the real suite, without the forked launcher test", () => {
@@ -111,19 +125,25 @@ describe("macOS shards: every test file runs in exactly one shard (#1238)", () =
     for (const count of [1, 3, 4]) expectPartition(await shardPaths(Ctor, specs, count), paths);
   });
 
-  it("the committed timings balance the two shards' measured time to within 5%", () => {
-    const timings = loadTimings(REPO);
-    expect(timings, `${TIMINGS_FILE} is missing or malformed`).not.toBeNull();
-    const assigned = assignShards(paths, timings, SHARDS);
-    let a = 0;
-    let b = 0;
-    for (const p of paths) {
-      const ms = timings?.[p] ?? 0;
-      if (assigned.get(p) === 1) a += ms;
-      else b += ms;
-    }
-    expect(Math.abs(a - b) / Math.max(a, b)).toBeLessThan(0.05);
-  });
+  for (const [label, file] of [
+    ["macOS", TIMINGS_FILE],
+    ["ubuntu", UBUNTU_TIMINGS_FILE],
+  ] as const) {
+    it(`the committed ${label} timings balance the two shards' measured time to within 5%`, () => {
+      const timings = loadTimings(REPO, file);
+      expect(timings, `${file} is missing or malformed`).not.toBeNull();
+      const assigned = assignShards(paths, timings, SHARDS);
+      expect([...assigned.keys()].sort()).toEqual([...paths].sort());
+      let a = 0;
+      let b = 0;
+      for (const p of paths) {
+        const ms = timings?.[p] ?? 0;
+        if (assigned.get(p) === 1) a += ms;
+        else b += ms;
+      }
+      expect(Math.abs(a - b) / Math.max(a, b)).toBeLessThan(0.05);
+    });
+  }
 });
 
 describe("duration split fallbacks (#1238)", () => {

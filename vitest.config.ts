@@ -7,9 +7,9 @@ import DurationSequencer from "./test/setup/duration-sequencer.ts";
 // - test/setup/tmp-leak-guard.ts + test/setup/tmp-cleanup.ts: every test file
 //   gets its own temp dir, removed after the file, and the run fails if
 //   anything is still left in the temp dir at the end (#1202).
-// - test/setup/duration-sequencer.ts: `--shard k/N` splits files by measured macOS
-//   duration instead of by path hash, so the macOS CI shards take about the same
-//   time (#1238). Without `--shard` it changes nothing.
+// - test/setup/duration-sequencer.ts: `--shard k/N` splits files by measured per-OS
+//   duration instead of by path hash, so the CI shards take about the same
+//   time (#1238, #1268). Without `--shard` it changes nothing.
 // - test/setup/no-network.ts: a test file that reaches a host other than this
 //   machine fails (CLAUDE.md §7: tests use fakes, no network).
 // - test/setup/no-ssh.ts: a test file that starts an `ssh` or `vssh` child (the real C1 guest

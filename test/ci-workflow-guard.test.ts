@@ -711,11 +711,23 @@ function ciJob(key: string): string {
   return lines.slice(start, end).join("\n");
 }
 
-describe("the parser checker runs in the required check jobs (#1280 round 3)", () => {
-  for (const key of ["check", "check-macos-shard"]) {
+describe("the parser checker runs in the required check jobs (#1280 round 3, #1268)", () => {
+  for (const key of ["check-ubuntu-shard", "check-macos-shard"]) {
     it(`${key}: the parser steps, verbatim, with no key that could skip or excuse them`, () => {
       const job = ciJob(key);
       expect(job.split(PARSER_STEPS).length - 1).toBe(1);
+      expect(job).not.toMatch(/continue-on-error|^ {4}defaults:|^ {6}shell:|^ {8}shell:/m);
+    });
+  }
+
+  for (const [report, shard] of [
+    ["check", "check-ubuntu-shard"],
+    ["check-macos", "check-macos-shard"],
+  ] as const) {
+    it(`${report}: requires ${shard} to succeed, with no key that could excuse failure`, () => {
+      const job = ciJob(report);
+      expect(job).toContain(`needs: [plan, ${shard}]`);
+      expect(job).toContain(`SHARDS_RESULT: ${gha(`needs.${shard}.result`)}`);
       expect(job).not.toMatch(/continue-on-error|^ {4}defaults:|^ {6}shell:|^ {8}shell:/m);
     });
   }

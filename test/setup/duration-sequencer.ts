@@ -4,7 +4,7 @@ import { relative, resolve } from "node:path";
 import { BaseSequencer, type TestSpecification } from "vitest/node";
 
 /**
- * vitest sequencer that splits `--shard k/N` by measured file duration (#1238).
+ * vitest sequencer that splits `--shard k/N` by measured file duration (#1238, #1268).
  *
  * vitest's own `--shard` sorts files by a hash of their path and cuts the list into
  * equal counts, so the slow files land wherever the hash puts them: on main the macOS
@@ -12,20 +12,26 @@ import { BaseSequencer, type TestSpecification } from "vitest/node";
  * shard as follows, and only `shard()` changes; the run order inside a shard is
  * vitest's own (`sort()` is inherited).
  *
- * - Files with a duration in `macos-shard-timings.json` (median macOS times from main's
- *   CI logs, written by scripts/macos-shard-timings.py): longest first, each to the
- *   shard with the least measured time so far (ties: lower shard, then path order).
+ * - Files with a duration in the platform's timings file (`ubuntu-shard-timings.json` on
+ *   Linux, `macos-shard-timings.json` otherwise; written by scripts/macos-shard-timings.py):
+ *   longest first, each to the shard with the least measured time so far (ties: lower
+ *   shard, then path order).
  * - Files with no duration (new since the timings were taken): vitest's own split
  *   among themselves (path hash order, equal counts per shard).
  * - No timings file, or one that does not parse: vitest's own split for every file.
  *
  * Every file gets exactly one shard index, so the shards are a partition of whatever
  * file list vitest hands over (test/ci-shard-partition.test.ts checks the real list).
- * The split depends only on the file list and the timings file, so every shard runner
- * computes the same assignment.
+ * The split depends only on the file list, the runner OS and its timings file, so every
+ * shard runner on that OS computes the same assignment.
  */
 
 export const TIMINGS_FILE = "test/setup/macos-shard-timings.json";
+export const UBUNTU_TIMINGS_FILE = "test/setup/ubuntu-shard-timings.json";
+
+export function timingsFileForPlatform(platform: NodeJS.Platform = process.platform): string {
+  return platform === "linux" ? UBUNTU_TIMINGS_FILE : TIMINGS_FILE;
+}
 
 export type Timings = Readonly<Record<string, number>>;
 
@@ -98,7 +104,7 @@ export default class DurationSequencer extends BaseSequencer {
     if (!shard) return files;
     const assigned = assignShards(
       files.map((spec) => specPath(root, spec)),
-      loadTimings(root),
+      loadTimings(root, timingsFileForPlatform()),
       shard.count,
     );
     return files.filter((spec) => assigned.get(specPath(root, spec)) === shard.index);

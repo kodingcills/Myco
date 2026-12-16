@@ -241,9 +241,25 @@ function glob(g: string): RegExp {
 const NARROW_STEP = "Test (core smoke, safety set, directory-scanning tests and doc tests)";
 const NARROW_RUN = "pnpm exec vitest run $SMOKE $SAFETY $SCANNERS $DOC_TESTS";
 
+/** The job that executes `jobKey`'s steps: `jobKey` itself, or its shard job when it is
+ * an aggregate report job (verifying the report job requires the shard job to succeed). */
+function stepsJob(jobKey: string): string[] {
+  const lines = job(jobKey);
+  if (jobKey === "check") {
+    const text = lines.join("\n");
+    if (text.includes("needs: [plan, check-ubuntu-shard]")) {
+      expect(text).toContain("needs.check-ubuntu-shard.result");
+      expect(text).toContain('if [ "$SHARDS_RESULT" != "success" ]; then');
+      expect(text).toContain("exit 1");
+      return job("check-ubuntu-shard");
+    }
+  }
+  return lines;
+}
+
 /** Whether step `name` of job `jobKey` runs unconditionally and its `unittest discover` selects `guard`. */
 function stepRunsGuard(jobKey: string, name: string, guard: string): void {
-  const lines = step(job(jobKey), name);
+  const lines = step(stepsJob(jobKey), name);
   expect(
     lines.some((l) => /^ {8}(if|continue-on-error):/.test(l)),
     "the step is conditional",
@@ -354,10 +370,10 @@ describe("no-prose P2-6/P2-7 cuts (docs/agent-text-audit.md §7)", () => {
         for (const g of guards.filter((x) => x.endsWith(".py")))
           stepRunsGuard("check", lastStep, g);
         for (const s of ticks(t.guard).filter((x) => x.startsWith("scripts/")))
-          expect(step(job("check"), lastStep).join("\n"), `${t.row}: ${s}`).toContain(s);
+          expect(step(stepsJob("check"), lastStep).join("\n"), `${t.row}: ${s}`).toContain(s);
       }
       if (t.job.includes("`pnpm lint` (every mode but docs)")) {
-        const lint = step(job("check"), "Lint");
+        const lint = step(stepsJob("check"), "Lint");
         expect(lint).toContain("        if: env.MODE != 'docs'");
         expect(lint).toContain("        run: pnpm lint");
       }
@@ -409,7 +425,7 @@ describe("no-prose P2-6/P2-7 cuts (docs/agent-text-audit.md §7)", () => {
         const listed = lists.flatMap((k) => (plan()[k] ?? "").split(" "));
         expect(listed).toContain(c.guard);
         // In every mode but full (which runs every test) the required job runs those lists.
-        const run = step(job("check"), NARROW_STEP);
+        const run = step(stepsJob("check"), NARROW_STEP);
         expect(run).toContain("        if: env.MODE != 'full'");
         for (const k of lists) expect(run.join("\n")).toContain(`\${{ needs.plan.outputs.${k} }}`);
         expect(run.join("\n")).toContain(NARROW_RUN);
