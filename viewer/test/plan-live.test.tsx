@@ -1,0 +1,438 @@
+import { readFileSync } from "node:fs";
+import { renderToStaticMarkup } from "react-dom/server";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { type OpenedFile, PlanView } from "../src/components/PlanView.tsx";
+import { readPlan } from "../src/data/plan.ts";
+import {
+  advance,
+  earlierAttempt,
+  type FollowState,
+  QUIET_MS,
+  type Snapshot,
+  startFollow,
+} from "../src/data/plan-follow.ts";
+import { EXAMPLE_PLAN, runPlace, startPausedRun } from "./support/paused-plan-run.ts";
+
+/**
+ * #1311 part B: `#/plan` follows a running `myco plan run --events <file>` live. Every run here is
+ * the real command over `examples/planner/` with its scripted agent and the real gate (no model,
+ * no network, $0), held at each agent and gate hook, so the screen is checked while the run is in
+ * progress, not only after it ends. At every moment the screen is built from exactly what the
+ * events file holds then, through the same reader and follower the app polls with.
+ */
+
+const planText = readFileSync(EXAMPLE_PLAN, "utf8");
+const planFile: OpenedFile = { name: "plan.json", text: planText };
+const plan = (() => {
+  const read = readPlan(planText);
+  if (!read.ok) throw new Error(read.problem);
+  return read.plan;
+})();
+const ORDER = ["milk", "bread", "eggs"];
+
+function render(live: FollowState, canFollow = true): string {
+  return renderToStaticMarkup(
+    <PlanView
+      planText={undefined}
+      recordingText={undefined}
+      goal=""
+      opened={{ plan: planFile, live }}
+      canFollow={canFollow}
+    />,
+  );
+}
+
+/** Each step's live status word on the screen; `undefined` when the node shows none. */
+function statuses(html: string): Record<string, string | undefined> {
+  const out: Record<string, string | undefined> = {};
+  for (const item of html.split("<li").slice(1)) {
+    const id = /aria-label="Step ([^"]+)"/.exec(item)?.[1];
+    if (id === undefined) continue;
+    out[id] = /data-plan-live-status="([^"]+)"/.exec(item)?.[1];
+  }
+  return out;
+}
+
+function runLine(html: string): { source: string; role: string; text: string } {
+  const match =
+    /<div data-plan-status="true" data-plan-live-run="([^"]+)" role="([^"]+)"[^>]*><p data-plan-detail="true">([^<]*)<\/p>/.exec(
+      html,
+    );
+  if (!match) throw new Error("no run line on the screen");
+  return { source: match[1]!, role: match[2]!, text: decode(match[3]!) };
+}
+
+const decode = (text: string) =>
+  text.replaceAll("&#x27;", "'").replaceAll("&quot;", '"').replaceAll("&amp;", "&");
+
+const read = (path: string): Snapshot => ({ kind: "read", text: readFileSync(path, "utf8") });
+
+const places: ReturnType<typeof runPlace>[] = [];
+afterAll(() => {
+  for (const place of places.splice(0)) place.close();
+});
+function place() {
+  const p = runPlace();
+  places.push(p);
+  return p;
+}
+
+interface Moment {
+  readonly at: string;
+  readonly html: string;
+  readonly state: FollowState;
+}
+
+/**
+ * Runs the command, held at every hook. At each hold (and once at the end) the follower reads the
+ * events file as it is at that moment, and the screen is rendered from it.
+ */
+async function followRun(
+  options: Parameters<typeof startPausedRun>[0],
+  earlier?: FollowState,
+): Promise<{ moments: Moment[]; code: number; state: FollowState }> {
+  const run = startPausedRun(options);
+  const moments: Moment[] = [];
+  let now = 0;
+  let state = startFollow(options.eventsName, now, earlier ? earlierAttempt(earlier) : undefined);
+  try {
+    for (;;) {
+      const message = await run.next();
+      now += 1;
+      state = advance(state, read(run.events), now, plan);
+      moments.push({
+        at: message.kind === "held" ? message.at : "end",
+        html: render(state),
+        state,
+      });
+      if (message.kind === "done") return { moments, code: message.code, state };
+      run.release();
+    }
+  } finally {
+    await run.stop();
+  }
+}
+
+/** Every distinct status a step showed, in the order it showed them. */
+function history(moments: readonly Moment[], stepId: string): (string | undefined)[] {
+  const seen: (string | undefined)[] = [];
+  for (const m of moments) {
+    const s = statuses(m.html)[stepId];
+    if (seen.at(-1) !== s) seen.push(s);
+  }
+  return seen;
+}
+
+describe("#1311 B repro: a running myco plan run is followed live, in order, while it runs", () => {
+  let moments: Moment[];
+  let code: number;
+  beforeAll(async () => {
+    ({ moments, code } = await followRun({ place: place(), eventsName: "events.jsonl" }));
+  }, 60_000);
+
+  it("shows each step's status change in order at every hold of the run, before it ends", () => {
+    expect(code).toBe(0);
+    expect(moments.map((m) => m.at)).toEqual([
+      "agent:milk",
+      "gate:milk",
+      "agent:bread",
+      "gate:bread",
+      "agent:eggs",
+      "gate:eggs",
+      "end",
+    ]);
+    const at = (name: string) => statuses(moments.find((m) => m.at === name)!.html);
+    // The run starts: the first step runs, the others wait.
+    expect(at("agent:milk")).toEqual({ milk: "Running", bread: "Pending", eggs: "Pending" });
+    // The gate is being asked, but its verdict is not written yet: no verdict is shown.
+    expect(at("gate:milk")).toEqual({ milk: "Running", bread: "Pending", eggs: "Pending" });
+    expect(at("agent:bread")).toEqual({ milk: "Verified", bread: "Running", eggs: "Pending" });
+    expect(at("gate:bread")).toEqual({ milk: "Verified", bread: "Running", eggs: "Pending" });
+    expect(at("agent:eggs")).toEqual({ milk: "Verified", bread: "Verified", eggs: "Running" });
+    expect(at("gate:eggs")).toEqual({ milk: "Verified", bread: "Verified", eggs: "Running" });
+    expect(at("end")).toEqual({ milk: "Verified", bread: "Verified", eggs: "Verified" });
+    for (const id of ORDER) {
+      const seen = history(moments, id);
+      expect(seen.at(-2)).toBe("Running");
+      expect(seen.at(-1)).toBe("Verified");
+    }
+    expect(history(moments, "bread")).toEqual(["Pending", "Running", "Verified"]);
+    expect(history(moments, "eggs")).toEqual(["Pending", "Running", "Verified"]);
+  });
+
+  it("says the run is in progress at every hold, and ended ALL_VERIFIED only at the end", () => {
+    for (const m of moments.slice(0, -1)) {
+      expect(runLine(m.html)).toMatchObject({ source: "following", role: "status" });
+      expect(runLine(m.html).text).toMatch(/^Run example, \d+ events so far\. Following/);
+    }
+    const end = runLine(moments.at(-1)!.html);
+    expect(end).toEqual({
+      source: "ended",
+      role: "status",
+      text: "Run example ended: exit 0 ALL_VERIFIED.",
+    });
+    // An ended run is never shown as running, and following stops: a later read changes nothing.
+    expect(moments.at(-1)!.html).not.toContain('data-plan-live-status="Running"');
+    const last = moments.at(-1)!.state;
+    expect(advance(last, { kind: "gone" }, 99, plan)).toBe(last);
+  });
+
+  it("shows no key, token or host path: only the file's name", () => {
+    for (const m of moments) {
+      expect(m.html).not.toContain("/tmp");
+      expect(m.html).not.toContain(process.cwd());
+      expect(m.html).not.toMatch(/token|secret|api[_-]?key/i);
+    }
+  });
+});
+
+describe("#1311 B paths: refuted, then retried", () => {
+  let first: Awaited<ReturnType<typeof followRun>>;
+  let retry: Awaited<ReturnType<typeof followRun>>;
+  beforeAll(async () => {
+    const p = place();
+    first = await followRun({
+      place: p,
+      eventsName: "first.jsonl",
+      agent: "agent-eggs-slips.json",
+    });
+    retry = await followRun({ place: p, eventsName: "retry.jsonl" }, first.state);
+  }, 60_000);
+
+  it("a step refuted: shown running while the gate decides, then Refuted, and the run ends STEP_REFUTED", () => {
+    expect(first.code).toBe(1);
+    const held = first.moments.find((m) => m.at === "gate:eggs")!;
+    expect(statuses(held.html).eggs).toBe("Running");
+    const end = first.moments.at(-1)!;
+    expect(statuses(end.html)).toEqual({ milk: "Verified", bread: "Verified", eggs: "Refuted" });
+    expect(runLine(end.html)).toEqual({
+      source: "ended",
+      role: "status",
+      text: "Run example ended: exit 1 STEP_REFUTED at step eggs.",
+    });
+    expect(history(first.moments, "eggs")).toEqual(["Pending", "Running", "Refuted"]);
+  });
+
+  it("the retry (same run, a new events file) is labelled a retry, and the refuted step is retried to Verified", () => {
+    expect(retry.code).toBe(0);
+    for (const m of retry.moments)
+      expect(m.html).toContain(
+        "Retry of run example: the earlier events file, first.jsonl, ended STEP_REFUTED at step eggs.",
+      );
+    const held = retry.moments.find((m) => m.at === "agent:eggs")!;
+    expect(statuses(held.html).eggs).toBe("Running");
+    expect(held.html).toContain("Retried: first.jsonl ended with it refuted in round 3");
+    expect(history(retry.moments, "eggs")).toEqual(["Pending", "Running", "Verified"]);
+    expect(runLine(retry.moments.at(-1)!.html).text).toBe(
+      "Run example ended: exit 0 ALL_VERIFIED.",
+    );
+  });
+
+  it("a different run followed after is labelled as another run, never as a retry", () => {
+    const other = { ...first.state, earlier: { ...earlierAttempt(first.state)!, runId: "run-9" } };
+    const html = render(other);
+    expect(html).toContain(
+      "This is run example, a different run from run run-9 in first.jsonl. Nothing from first.jsonl is shown here.",
+    );
+    expect(html).not.toContain("Retried:");
+  });
+});
+
+/** The lines of a real ALL_VERIFIED run of the example, for the paths below. */
+let lines: string[];
+beforeAll(async () => {
+  const { state } = await followRun({ place: place(), eventsName: "lines.jsonl" });
+  lines = state.text.slice(0, -1).split("\n");
+  expect(lines).toHaveLength(9);
+}, 60_000);
+
+const text = (ls: readonly string[]) => ls.map((l) => `${l}\n`).join("");
+const edit = (line: string, change: Record<string, unknown>) =>
+  JSON.stringify({ ...JSON.parse(line), ...change });
+/** Follow `snapshots` in turn, one second apart. */
+function follow(...snapshots: Snapshot[]): FollowState {
+  let state = startFollow("events.jsonl", 0);
+  for (const [i, s] of snapshots.entries()) state = advance(state, s, (i + 1) * 1000, plan);
+  return state;
+}
+const sofar = (n: number): Snapshot => ({ kind: "read", text: text(lines.slice(0, n)) });
+
+describe("#1311 B paths: interrupted, stopped or vanished, never faked", () => {
+  it("the run starts: before any step, every step is Pending", () => {
+    const html = render(follow(sofar(2)));
+    expect(statuses(html)).toEqual({ milk: "Pending", bread: "Pending", eggs: "Pending" });
+    expect(runLine(html).source).toBe("following");
+  });
+
+  it("the file stops growing with no run-ended: labelled quiet, the running step is only 'last seen running'", () => {
+    let state = follow(sofar(5));
+    state = advance(state, sofar(5), 1000 + QUIET_MS - 1, plan);
+    expect(state.source).toBe("following");
+    state = advance(state, sofar(5), 1000 + QUIET_MS, plan);
+    const html = render(state);
+    expect(statuses(html)).toEqual({
+      milk: "Verified",
+      bread: "Last seen running",
+      eggs: "Pending",
+    });
+    expect(runLine(html).source).toBe("quiet");
+    expect(runLine(html).text).toContain("The run has not ended");
+    expect(runLine(html).text).toContain("may have been interrupted");
+    // New lines bring it back to following.
+    state = advance(state, sofar(6), 1000 + QUIET_MS + 1, plan);
+    expect(state.source).toBe("following");
+    expect(statuses(render(state)).bread).toBe("Verified");
+  });
+
+  it("the file disappears mid-run: an alert, the last state as it was, and following stops", () => {
+    const state = follow(sofar(5), { kind: "gone" }, sofar(9));
+    const html = render(state);
+    expect(state.source).toBe("gone");
+    expect(runLine(html).role).toBe("alert");
+    expect(runLine(html).text).toContain("is gone and the run never ended in it");
+    expect(statuses(html)).toEqual({
+      milk: "Verified",
+      bread: "Last seen running",
+      eggs: "Pending",
+    });
+  });
+
+  it("the file can no longer be read: an alert, and nothing moves on", () => {
+    const state = follow(sofar(5), { kind: "unreadable" }, sofar(9));
+    expect(state.source).toBe("unreadable");
+    expect(runLine(render(state)).role).toBe("alert");
+    expect(statuses(render(state)).bread).toBe("Last seen running");
+  });
+
+  it("a last line still being written is held back, never guessed", () => {
+    const half = lines[5]!.slice(0, 40);
+    const state = follow({ kind: "read", text: text(lines.slice(0, 5)) + half });
+    expect(statuses(render(state)).bread).toBe("Running");
+  });
+
+  it("an empty file waits for its first event and shows no status", () => {
+    const html = render(follow({ kind: "read", text: "" }));
+    expect(statuses(html)).toEqual({ milk: undefined, bread: undefined, eggs: undefined });
+    expect(runLine(html).text).toContain("No event was written yet");
+  });
+});
+
+describe("#1311 B paths: a stale or foreign run is refused or labelled", () => {
+  it("a line about another run refuses the whole file: an alert, and no step status at all", () => {
+    const bad = [...lines.slice(0, 4), edit(lines[4]!, { runId: "run-9" })];
+    const html = render(follow({ kind: "read", text: text(bad) }));
+    expect(runLine(html).role).toBe("alert");
+    expect(runLine(html).text).toContain("is about run run-9, not run example");
+    expect(statuses(html)).toEqual({ milk: undefined, bread: undefined, eggs: undefined });
+  });
+
+  it("a file replaced under the viewer (its earlier lines changed) is refused, and following stops", () => {
+    const other = lines.map((l) => edit(l, { runId: "run-9" }));
+    const state = follow(sofar(4), { kind: "read", text: text(other) }, sofar(9));
+    expect(state.source).toBe("replaced");
+    const html = render(state);
+    expect(runLine(html).role).toBe("alert");
+    expect(runLine(html).text).toContain("changed under the viewer");
+    expect(html).not.toContain("run-9");
+  });
+
+  it("an events file for another plan is refused", () => {
+    const bad = [lines[0]!, edit(lines[1]!, { steps: ["root", "sink"] })];
+    const html = render(follow({ kind: "read", text: text(bad) }));
+    expect(runLine(html).text).toContain("does not match this plan");
+    expect(html).not.toContain("data-plan-live-status");
+  });
+});
+
+describe("#1311 B mutants: nothing is shown as verified unless an event says so", () => {
+  it("no verdict before its event: step-started alone shows Running", () => {
+    expect(statuses(render(follow(sofar(3)))).milk).toBe("Running");
+  });
+
+  it("a refuted step is never shown verified, and an unlocked refuted line is refused", () => {
+    const refuted = edit(lines[3]!, { verdict: "refuted", accepted: false, unlocked: false });
+    expect(
+      statuses(render(follow({ kind: "read", text: text([...lines.slice(0, 3), refuted]) }))).milk,
+    ).toBe("Refuted");
+    const lying = edit(lines[3]!, { verdict: "refuted" });
+    const html = render(follow({ kind: "read", text: text([...lines.slice(0, 3), lying]) }));
+    expect(runLine(html).role).toBe("alert");
+    expect(html).not.toContain('data-plan-live-status="Verified"');
+  });
+
+  it("verified but not accepted is shown Not accepted, never Verified", () => {
+    const line = edit(lines[3]!, { accepted: false, unlocked: false });
+    expect(
+      statuses(render(follow({ kind: "read", text: text([...lines.slice(0, 3), line]) }))).milk,
+    ).toBe("Not accepted");
+  });
+
+  it("a dropped event (a gap in seq) is not swallowed: the file is refused", () => {
+    const html = render(
+      follow({ kind: "read", text: text([...lines.slice(0, 3), ...lines.slice(4, 6)]) }),
+    );
+    expect(runLine(html).role).toBe("alert");
+    expect(runLine(html).text).toContain("Event seq 3 is missing");
+    expect(html).not.toContain("data-plan-live-status");
+  });
+
+  it("a malformed event is not swallowed: the file is refused", () => {
+    const html = render(follow({ kind: "read", text: text([...lines.slice(0, 3), "{not json"]) }));
+    expect(runLine(html).text).toContain("Event 4 is not valid JSON");
+    expect(html).not.toContain("data-plan-live-status");
+  });
+
+  it("an unknown kind or field is refused", () => {
+    for (const bad of [edit(lines[3]!, { kind: "step-guessed" }), edit(lines[3]!, { extra: 1 })])
+      expect(
+        runLine(render(follow({ kind: "read", text: text([...lines.slice(0, 3), bad]) }))).role,
+      ).toBe("alert");
+  });
+
+  it("a run-ended that claims ALL_VERIFIED with a step never verified is refused", () => {
+    const end = edit(lines[8]!, { seq: 5, verified: ["milk", "bread"] });
+    const html = render(follow({ kind: "read", text: text([...lines.slice(0, 5), end]) }));
+    expect(runLine(html).role).toBe("alert");
+    expect(html).not.toContain("ended: exit 0");
+  });
+
+  it("anything after run-ended is refused", () => {
+    const after = edit(lines[2]!, { seq: 9 });
+    expect(runLine(render(follow({ kind: "read", text: text([...lines, after]) }))).role).toBe(
+      "alert",
+    );
+  });
+
+  it("an ended run is not shown running, and steps it never reached say so", () => {
+    const decided = edit(lines[3]!, {
+      verdict: "refuted",
+      accepted: false,
+      unlocked: false,
+      reasonCodes: [],
+    });
+    const end = edit(lines[8]!, {
+      seq: 4,
+      exit: { code: 1, name: "STEP_REFUTED" },
+      outcome: { kind: "STEP_REFUTED", stepId: "milk" },
+      verified: [],
+    });
+    const html = render(follow({ kind: "read", text: text([...lines.slice(0, 3), decided, end]) }));
+    expect(statuses(html)).toEqual({ milk: "Refuted", bread: "Not reached", eggs: "Not reached" });
+    expect(runLine(html).text).toBe("Run example ended: exit 1 STEP_REFUTED at step milk.");
+  });
+});
+
+describe("#1311 B: the follow control", () => {
+  it("a browser that cannot re-read a file says so and offers no follow button", () => {
+    const html = render(follow(sofar(2)), false);
+    expect(html).toContain("This browser cannot re-read a file as it grows");
+    expect(html).not.toContain("Follow a running run");
+  });
+
+  it("with no plan open, the follow button is disabled", () => {
+    const html = renderToStaticMarkup(
+      <PlanView planText={undefined} recordingText={undefined} goal="" opened={{}} />,
+    );
+    expect(html).toMatch(/<button[^>]*disabled=""[^>]*>.*Follow a running run/);
+  });
+});
