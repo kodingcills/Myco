@@ -133,8 +133,11 @@ It needs the Windows VM.
 
 **On Linux.** Everything above runs on Linux as written. Linux also runs the verify loop against
 a real headless LibreOffice Calc (`pnpm myco-linux --demo`, in the quickstart), with no VM and
-no model. CI's `linux path (ubuntu-latest)` job runs it on a pull request that changes a
-Linux-path or init file; it is not a required check (`.github/workflows/ci.yml`).
+no model. CI's `linux path (ubuntu-latest)` job runs it; it is not a required check. When the
+CI plan narrows the run (targeted, docs or affected mode), the job runs if the pull request
+changes a path in `LINUX_PATH`: the Linux-path and init sources, scripts and tests, this
+README, or the planner example. A plan that does not narrow runs it too
+(`.github/workflows/ci.yml`, job `linux-path`; `scripts/ci-plan.py`).
 [docs/product/linux-path.md](docs/product/linux-path.md) has the install lines and the expected
 output. Driving a desktop from a plan (`myco plan run --live`) is Windows-guest only today. It
 needs the Windows VM, and either a key file and a spend cap (the API route) or the operator's
@@ -187,14 +190,29 @@ rehearsals against fixture state, never M2 evidence.
 ## Not working or not verified yet
 
 - **The real C1 live plan run has not passed.** `myco plan run --live` has been run on the real
-  C1 Windows guest, and no run has ended with its plan verified. The record of those runs is in
-  [docs/planner/plan-run.md](docs/planner/plan-run.md), which names runs `c1-live-001-r2`, `r3`
-  and `r5` (ended `AGENT_FAILED` on faults later treated as harness or set-up defects) and `r7`
-  to `r10` (no Save took effect in any of them; `r8` to `r10` halted with a harness code, exit
-  11 `HARNESS_HALT`, which is never an agent outcome). Recent runs are halting on harness
-  faults that are being fixed; the work is open in
-  [#1224](https://github.com/kodingcills/Myco/issues/1224). The latest fix records the guest's
-  key input around each Save (`docs/planner/plan-run.md`, "The key trace (#1359)").
+  C1 Windows guest, and no run has ended with its plan verified. The work is open in
+  [#1224](https://github.com/kodingcills/Myco/issues/1224), whose comments record the runs
+  cited below. Some of those runs:
+  - `c1-live-001-r2` and `r5` ended `AGENT_FAILED` on faults later treated as a harness fault
+    (r2) and a set-up defect (r5) ([docs/planner/plan-run.md](docs/planner/plan-run.md), "Harness
+    faults on the C1 guest" and "Saving a `.csv`").
+  - `r3` ended `AGENT_FAILED` and stands as recorded. #1224 ruled it a valid `AGENT_FAILED`
+    ([comment](https://github.com/kodingcills/Myco/issues/1224#issuecomment-7667125284)), and
+    the #1346 audit calls it unconfirmed as an agent outcome
+    ([docs/benchmark/audit-1346-cua-ctrl-s.md](docs/benchmark/audit-1346-cua-ctrl-s.md#q5-classification-and-proposed-corrections),
+    Q5 row D).
+  - In `r7` to `r11` no Save took effect
+    ([r7](https://github.com/kodingcills/Myco/issues/1224#issuecomment-7680740935) ended
+    `AGENT_FAILED`, which #1224 calls a Track V setup fault). `r8` to `r11` halted with a
+    harness code, exit 11 `HARNESS_HALT`, which is never an agent outcome:
+    [r8](https://github.com/kodingcills/Myco/issues/1224#issuecomment-7689334658),
+    [r9](https://github.com/kodingcills/Myco/issues/1224#issuecomment-7697722240),
+    [r10](https://github.com/kodingcills/Myco/issues/1224#issuecomment-7715041177) and
+    [r11](https://github.com/kodingcills/Myco/issues/1224#issuecomment-7754438122). `r11` ran on
+    `58b72108`, which has #1361, and halted `guest-foreground-unverified`: the foreground at the
+    Save chord was a console window, not Calc, so no chord was sent.
+  - The fix now open is [#1365](https://github.com/kodingcills/Myco/issues/1365): the
+    myco-agent's own console window holds the foreground. C1 `r12` waits on it.
 - **R1 missed its bar** (above), and **R2 to R8 have no evidence** (PENDING). That includes R4,
   verdict integrity (the agent cannot write the oracle, fixtures, ground truth or run
   artifacts), and R8, reach (a Linux path in public CI, the published benchmark and a
@@ -216,7 +234,7 @@ payloads and `clean-base` snapshots live outside the repo. The numbers below are
 |---|---|
 | 3. Reliability | 29/30 verified |
 | 4. Failure detection | 0 false successes |
-| 7. Baseline | Myco 29/30 verified vs the screenshot baseline 0/30, on the same 30 tasks paired by index; p = 3.73e-9 |
+| 7. Baseline | Myco 29/30 verified vs the screenshot baseline 0/30, on the same 30 tasks paired by index; p = 3.73e-9. The #1346 audit calls the cause recorded for the baseline's 27 Save rows under-explained, not shown wrong ([NOTE-1346](docs/research/experiments/c1-arm-003/r6/NOTE-1346.md); [audit, Q5 row B](docs/benchmark/audit-1346-cua-ctrl-s.md#q5-classification-and-proposed-corrections)) |
 | 8. Reproducibility | a fresh operator's sweep: 28/30 verified; the corrupted suite: 18/18 recorded and eligible, 0 false successes |
 
 Recompute every number from committed artifacts, with no VM:
