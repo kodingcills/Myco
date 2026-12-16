@@ -1519,9 +1519,12 @@ without approval.
   order, and selects up to `n` of them whose case-folded gate-read paths (`stateFile`, every
   path in `stateFiles` including sealed seeds and multi-file snapshots, and any
   `sealedFixture`) are pairwise disjoint (neither equal nor one nested under another). If a
-  ready step's gate-read paths overlap an earlier step already chosen for the wave — or cannot
-  be determined on a hand-built plan — it is deferred to a later wave while non-overlapping
-  ready steps can still join the current wave. The runner executes the wave concurrently (each
+  ready step's gate-read paths overlap an earlier step already chosen for the wave, it is
+  deferred to a later wave while non-overlapping ready steps can still join the current wave.
+  A step whose gate-read paths cannot be determined (possible only on a hand-built plan: an
+  unknown family, or an invalid spec on a family that reads extra files) never shares a wave:
+  it is deferred while the wave has another step, and runs alone when it is first in the
+  ready set, so a wave is never empty. The runner executes the wave concurrently (each
   step with its own agent invocation and its own gate decision) and waits for every step in the
   wave to settle before deciding whether to start the next round. `--max-rounds` counts rounds
   (waves), not individual step invocations: on `examples/planner/plan.json` (`milk` -> `bread`,
@@ -1555,8 +1558,13 @@ without approval.
   rule guarantees that two steps with overlapping case-folded gate-read paths (`stateFile`,
   `stateFiles`, or `sealedFixture`) never run in the same wave; the later step in topological
   order is deferred to a later wave. A sibling's write therefore cannot satisfy or overwrite
-  another sibling's gate-read file while both are in flight, and plans whose steps share a
-  state file keep `--parallel 1` ordering and outcomes. Unregistered scratch paths under the
+  another sibling's gate-read file while both are in flight: no step is ever verified by
+  another step's write. Deferral does not preserve `--parallel 1` order. A later disjoint step
+  can run ahead of a deferred one, so the order in which steps run, and so which step stops a
+  run, can differ from `--parallel 1`, as it already can for plain parallelism. For example,
+  with `a` and `b` on `list.json` and `c` on `c.json`, where only `a` writes: `--parallel 1`
+  runs `a` then `b` and stops `STEP_REFUTED` on `b`; `--parallel 2` runs `a` and `c` together
+  and stops `STEP_UNCERTAIN` on `c`, and `b` never runs. Unregistered scratch paths under the
   run directory are not isolated between siblings in a wave, though the gate only reads
   registered paths.
 - **Refusals (exit 3 `USAGE`, nothing run, nothing written):**

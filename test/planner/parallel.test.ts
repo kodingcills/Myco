@@ -38,6 +38,7 @@ import {
   type StepAgent,
   type StepGate,
 } from "../../src/planner/run.ts";
+import { crossAppSpecFor } from "../../src/tasks/cross-app.ts";
 import { socketTempDir, tempDir } from "../helpers/tmp.ts";
 import { treeSnapshot } from "../watch/helpers.ts";
 import {
@@ -2269,5 +2270,317 @@ describe("B1: overlapping gate-read paths never share a parallel wave", () => {
       [2, "b"],
     ]);
     expect(timeline.indexOf("agent:b")).toBeGreaterThan(timeline.indexOf("gate:a"));
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Round 2 findings: every documented deferral rule has its own test
+// ---------------------------------------------------------------------------
+
+describe("deferral rules (round 2): non-seal stateFiles, nesting, undeterminable paths, reordering", () => {
+  const passGate: StepGate = {
+    check: async (stepId) =>
+      ({
+        verdict: "verified",
+        accepted: true,
+        reasonCodes: ["ORACLE_PASS"],
+        request: { taskId: stepId, runId: RUN_ID },
+      }) as unknown as GateResult,
+  };
+
+  function parsedPlan(steps: readonly unknown[]): Plan {
+    const parsed = parsePlan(JSON.stringify({ schema: PLAN_SCHEMA, steps }));
+    if (!parsed.ok) throw new Error(`plan invalid: ${parsed.code}: ${parsed.detail}`);
+    return parsed.plan;
+  }
+
+  const todoStep = (id: string, stateFile: string, items: readonly string[] = [id]) => ({
+    id,
+    instruction: `add ${id}`,
+    dependsOn: [],
+    doneCheck: { family: "todo-items", stateFile, spec: { items } },
+  });
+
+  /** Run with the always-pass gate and return the [round, stepId] pairs. */
+  async function passRounds(plan: Plan, parallel: number) {
+    const res = await runPlan(plan, {
+      agent: { performStep: () => ({ claim: "done" }) },
+      gate: passGate,
+      maxRounds: plan.steps.length,
+      parallel,
+      runId: RUN_ID,
+    });
+    return { outcome: res.outcome, rounds: res.trace.map((r) => [r.round, r.stepId]) };
+  }
+
+  // R2-1: cross-app-steps lists eight non-seal snapshot files (`step-1/sheet.csv` …). Another
+  // step may register one of them as its own stateFile, so they must be claimed (kills M1:
+  // claiming only stateFiles entries under osworld/seed/).
+  const crossAppSharedPlan = () =>
+    parsedPlan([
+      todoStep("t", "step-1/sheet.csv", ["t"]),
+      {
+        id: "xa",
+        instruction: "do the cross-app task",
+        dependsOn: [],
+        doneCheck: {
+          family: "cross-app-steps",
+          stateFile: "end/sheet.csv",
+          spec: crossAppSpecFor("probe-seed"),
+        },
+      },
+    ]);
+
+  it("R2-1 runPlan: a step whose stateFile is another step's non-seal stateFiles entry is never verified by that step's write (parallel 2 matches parallel 1)", async () => {
+    const plan = crossAppSharedPlan();
+    const approval = await approvePlan(plan, approveAll);
+    if (!approval.ok) throw new Error("approval failed");
+    for (const parallel of [1, 2]) {
+      const root = tempDir(`myco-par-r21-api-${parallel}-`);
+      mkdirSync(join(root, RUN_ID), { recursive: true });
+      const calls: string[] = [];
+      const res = await runPlan(approval.plan, {
+        agent: {
+          performStep(step) {
+            calls.push(step.id);
+            if (step.id === "xa") {
+              mkdirSync(join(root, RUN_ID, "step-1"), { recursive: true });
+              writeFileSync(
+                join(root, RUN_ID, "step-1", "sheet.csv"),
+                JSON.stringify({ items: ["t"] }),
+              );
+            }
+            return { claim: "done" };
+          },
+        },
+        gate: planGate({ tasks: approval.tasks, reader: fileEvidenceReader(root), runId: RUN_ID }),
+        maxRounds: 2,
+        parallel,
+        runId: RUN_ID,
+      });
+      expect(res.outcome, `parallel=${parallel}`).toEqual({ kind: "STEP_UNCERTAIN", stepId: "t" });
+      expect(res.verified, `parallel=${parallel}`).toEqual([]);
+      expect(calls, `parallel=${parallel}`).toEqual(["t"]);
+      expect(
+        res.trace.map((r) => [r.round, r.stepId, r.verdict]),
+        `parallel=${parallel}`,
+      ).toEqual([[1, "t", "uncertain"]]);
+    }
+  });
+
+  it("R2-1 CLI: xa writing step-1/sheet.csv never verifies t at --parallel 2 (exit 2, verified [], same as --parallel 1)", async () => {
+    const work = tempDir("myco-par-r21-cli-");
+    const planFile = join(work, "plan.json");
+    writeFileSync(planFile, JSON.stringify(crossAppSharedPlan()));
+    mkdirSync(join(work, "state"));
+    writeFileSync(join(work, "state", "t.json"), JSON.stringify({ items: ["t"] }));
+    const scriptFile = join(work, "agent.json");
+    writeFileSync(
+      scriptFile,
+      JSON.stringify({
+        schema: "myco.planner.agent-script/1",
+        steps: {
+          t: { claim: "done", writes: [] },
+          xa: { claim: "done", writes: [{ to: "step-1/sheet.csv", from: "state/t.json" }] },
+        },
+      }),
+    );
+    for (const parallel of ["1", "2"]) {
+      const calls: string[] = [];
+      const argv = cliArgs({
+        "--plan": planFile,
+        "--agent": `scripted:${scriptFile}`,
+        "--run": "r1",
+        "--parallel": parallel,
+      });
+      const r = await runCli(argv, { onAgentStep: (id) => calls.push(id) });
+      const trace = JSON.parse(readFileSync(flagValue(argv, "--trace"), "utf8")) as {
+        outcome: unknown;
+        verified: string[];
+        rounds: RoundTrace[];
+      };
+      expect(r.code, `--parallel ${parallel}: ${r.err}`).toBe(PLAN_RUN_EXIT.STEP_UNCERTAIN);
+      expect(calls, `--parallel ${parallel}`).toEqual(["t"]);
+      expect(trace.outcome).toEqual({ kind: "STEP_UNCERTAIN", stepId: "t" });
+      expect(trace.verified).toEqual([]);
+      expect(trace.rounds.map((x) => [x.round, x.stepId, x.verdict])).toEqual([
+        [1, "t", "uncertain"],
+      ]);
+    }
+  });
+
+  // R2-2: nesting. A path and a path nested under it overlap, in both claim orders and across
+  // letter case (kills M4 `a === b`, M5 one-way nesting, M25 exact-set-only wave check).
+  it("R2-2 nesting: steps on d/x.json and d (and on D and d/x.json) run in different rounds at parallel: 2", async () => {
+    for (const [first, second] of [
+      ["d/x.json", "d"],
+      ["d", "d/x.json"],
+      ["D", "d/x.json"],
+      ["d/x.json", "D"],
+    ] as const) {
+      const plan = parsedPlan([todoStep("a", first), todoStep("b", second)]);
+      const { outcome, rounds } = await passRounds(plan, 2);
+      expect(outcome, `${first} then ${second}`).toEqual({ kind: "ALL_VERIFIED" });
+      expect(rounds, `${first} then ${second}`).toEqual([
+        [1, "a"],
+        [2, "b"],
+      ]);
+    }
+    // Control: a sibling path that only shares a prefix string (d vs dx.json) is disjoint.
+    const control = await passRounds(parsedPlan([todoStep("a", "d"), todoStep("b", "dx.json")]), 2);
+    expect(control.rounds).toEqual([
+      [1, "a"],
+      [1, "b"],
+    ]);
+  });
+
+  // R2-2: undeterminable paths. validatePlan does not check done-checks, so a hand-built plan
+  // can carry an unknown family or an invalid spec (kills M8, M9, M10).
+  const handStep = (id: string, family: string, stateFile: string, spec: unknown) =>
+    ({
+      id,
+      instruction: `do ${id}`,
+      dependsOn: [] as string[],
+      doneCheck: { family, stateFile, spec },
+    }) as unknown as Plan["steps"][number];
+
+  it("R2-2 undeterminable: two unknown-family steps around a valid one at parallel: 3 run one step per round", async () => {
+    const plan: Plan = {
+      schema: PLAN_SCHEMA,
+      steps: [
+        handStep("a", "no-such-family", "a.json", {}),
+        handStep("b", "todo-items", "b.json", { items: ["b"] }),
+        handStep("c", "no-such-family", "c.json", {}),
+      ],
+    };
+    const { outcome, rounds } = await passRounds(plan, 3);
+    expect(outcome).toEqual({ kind: "ALL_VERIFIED" });
+    expect(rounds).toEqual([
+      [1, "a"],
+      [2, "b"],
+      [3, "c"],
+    ]);
+  });
+
+  it("R2-2 undeterminable: an undeterminable first step never yields an empty wave", async () => {
+    const plan: Plan = {
+      schema: PLAN_SCHEMA,
+      steps: [
+        handStep("a", "no-such-family", "a.json", {}),
+        handStep("b", "no-such-family", "b.json", {}),
+      ],
+    };
+    const { outcome, rounds } = await passRounds(plan, 2);
+    expect(outcome).toEqual({ kind: "ALL_VERIFIED" });
+    expect(rounds).toEqual([
+      [1, "a"],
+      [2, "b"],
+    ]);
+  });
+
+  it("R2-2 undeterminable: an invalid spec on a family that reads extra files is deferred, never joined to a wave", async () => {
+    // Invalid calc-record-edit spec that still names a fixture: if the scheduler trusted it,
+    // its paths would be {b.csv, f.csv}, disjoint from a.json and c.json.
+    const plan: Plan = {
+      schema: PLAN_SCHEMA,
+      steps: [
+        handStep("a", "todo-items", "a.json", { items: ["a"] }),
+        handStep("b", "calc-record-edit", "b.csv", {
+          fixtureFile: "f.csv",
+          fixtureSha256: "0".repeat(64),
+        }),
+        handStep("c", "todo-items", "c.json", { items: ["c"] }),
+      ],
+    };
+    const { outcome, rounds } = await passRounds(plan, 3);
+    expect(outcome).toEqual({ kind: "ALL_VERIFIED" });
+    expect(rounds).toEqual([
+      [1, "a"],
+      [1, "c"],
+      [2, "b"],
+    ]);
+  });
+
+  // Fold pinning (round-2 notes M6/M7). The scheduler folds with NFC and upper-then-lower, so
+  // a composed and a decomposed name, and U+017F (long s) against "s", are treated as one path.
+  // Worker writes are ASCII-only, so this only ever costs parallelism (conservative). Source
+  // stays ASCII: the names are written with \u escapes.
+  it("fold: NFC and upper-then-lower case folding defer U+00E9 vs e+U+0301 and U+017F vs s to separate rounds", async () => {
+    for (const [first, second] of [
+      ["\u00e9.json", "e\u0301.json"],
+      ["\u017f.json", "s.json"],
+    ] as const) {
+      const plan: Plan = {
+        schema: PLAN_SCHEMA,
+        steps: [
+          handStep("a", "todo-items", first, { items: ["a"] }),
+          handStep("b", "todo-items", second, { items: ["b"] }),
+        ],
+      };
+      const { rounds } = await passRounds(plan, 2);
+      expect(rounds, JSON.stringify([first, second])).toEqual([
+        [1, "a"],
+        [2, "b"],
+      ]);
+    }
+  });
+
+  // R2-3: deferral takes a later disjoint step ahead of the deferred one, so which step stops a
+  // run can differ from parallel 1. What holds: no step is verified by another step's write,
+  // and overlapping steps never share a wave.
+  it("R2-3 documented reordering: a and b on list.json, c on c.json: parallel 1 stops on b (STEP_REFUTED), parallel 2 and 3 stop on c (STEP_UNCERTAIN)", async () => {
+    const plan = parsedPlan([
+      todoStep("a", "list.json"),
+      todoStep("b", "list.json"),
+      todoStep("c", "c.json"),
+    ]);
+    const approval = await approvePlan(plan, approveAll);
+    if (!approval.ok) throw new Error("approval failed");
+    const run = async (parallel: number) => {
+      const root = tempDir(`myco-par-r23-${parallel}-`);
+      mkdirSync(join(root, RUN_ID), { recursive: true });
+      const calls: string[] = [];
+      const res = await runPlan(approval.plan, {
+        agent: {
+          performStep(step) {
+            calls.push(step.id);
+            if (step.id === "a")
+              writeFileSync(join(root, RUN_ID, "list.json"), JSON.stringify({ items: ["a"] }));
+            return { claim: "done" };
+          },
+        },
+        gate: planGate({ tasks: approval.tasks, reader: fileEvidenceReader(root), runId: RUN_ID }),
+        maxRounds: 3,
+        parallel,
+        runId: RUN_ID,
+      });
+      return { res, calls };
+    };
+
+    const one = await run(1);
+    expect(one.res.outcome).toEqual({ kind: "STEP_REFUTED", stepId: "b" });
+    expect(one.res.verified).toEqual(["a"]);
+    expect(one.calls).toEqual(["a", "b"]);
+    expect(one.res.trace.map((r) => [r.round, r.stepId, r.verdict])).toEqual([
+      [1, "a", "verified"],
+      [2, "b", "refuted"],
+    ]);
+
+    for (const parallel of [2, 3]) {
+      const many = await run(parallel);
+      expect(many.res.outcome, `parallel=${parallel}`).toEqual({
+        kind: "STEP_UNCERTAIN",
+        stepId: "c",
+      });
+      expect(many.res.verified, `parallel=${parallel}`).toEqual(["a"]);
+      expect(many.calls, `parallel=${parallel}`).toEqual(["a", "c"]);
+      expect(
+        many.res.trace.map((r) => [r.round, r.stepId, r.verdict]),
+        `parallel=${parallel}`,
+      ).toEqual([
+        [1, "a", "verified"],
+        [1, "c", "uncertain"],
+      ]);
+    }
   });
 });
