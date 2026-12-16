@@ -167,11 +167,13 @@ The planner adds two fail-closed rules (`src/planner/seal.ts`, outer-loop ruling
 They only ever withhold `verified`, never grant it:
 
 - **A done-check that could name a seed must name one.** If the gate would accept the same
-  spec with a `seed` and would then read it, a spec without one is refused. `parsePlan`
-  refuses it (`DONE_CHECK_UNDECIDABLE`, exit 7), so `--plan`, `--recorded` and `--approvals`
-  all stop before anything is registered. `approvePlan` refuses a hand-built plan that skipped
-  parsing (`PLAN_INVALID`). `runPlan` and `planGate` answer such a step `uncertain` whatever the
-  gate says. Without a seed the gate skips its seed comparison and the deck audit's seed rules.
+  spec with a `seed` and would then read it, a spec without one is refused (`seed` must be an
+  own enumerable property of `spec`, so an inherited `seed` on a hand-built plan never passes).
+  `parsePlan` refuses it (`DONE_CHECK_UNDECIDABLE`, exit 7), so `--plan`, `--recorded` and
+  `--approvals` all stop before anything is registered. `approvePlan` refuses a hand-built plan
+  that skipped parsing (`PLAN_INVALID`). `runPlan` and `planGate` answer such a step `uncertain`
+  whatever the gate says. Without a seed the gate skips its seed comparison and the deck audit's
+  seed rules.
 - **Reference evidence belongs to the set-up, not the worker.** A reference file is one a
   task registers under `osworld/seed/`. `myco plan run` builds the scripted agent with a write
   guard from the approved registry. The agent may not write anything under `osworld/seed/`,
@@ -215,7 +217,46 @@ They only ever withhold `verified`, never grant it:
 `stateFile` must be `end/sheet.csv`. Every `cross-app-steps` step in one run reads the same
 snapshots, so a plan should have at most one.
 
-`libreoffice-profile` is not allowed yet.
+`libreoffice-profile` (the standalone oracle family) is not allowed yet.
+
+### Known limits (office and reference-evidence rules)
+
+Pinned in `test/planner/hardening.test.ts` (#1264):
+
+- **Reference-file checks live in `planGate`.** `runPlan` itself enforces only the
+  seed-must-be-named rule (`missingSeedProblem`). The reference-file digest checks
+  (`gateReadProblem`, `referenceProblem`) and first-seal refusal (`sealRefusal`) live in
+  `planGate`. In this repository, `myco plan run` (`src/planner/cli.ts`) is the only caller of
+  `runPlan` (apart from `runApprovedPlan`'s library helper in `src/planner/run.ts`), and
+  `planGate` is the only gate `cli.ts` passes to `runPlan`. A library caller passing another
+  `StepGate` to `runPlan` gets the seed-must-be-named rule, not the reference-file or
+  first-seal checks.
+- **A forged seed that makes the gate answer `refuted` ends `STEP_REFUTED`, not
+  `STEP_UNCERTAIN`.** `planGate`'s planner-side rules (`withheld` in `src/planner/run.ts`) only
+  turn a `verified` (or `accepted: true`) result into `uncertain`; `refuted` and `uncertain`
+  pass through unchanged. If a forged or altered seed causes the gate to answer `refuted` (for
+  example, an in-place save matching the forged seed byte for byte), the run ends
+  `STEP_REFUTED` (exit 1) rather than `STEP_UNCERTAIN` (exit 2). The step is still not verified
+  and no dependent runs.
+- **`PlanGateConfig.onDecision` sees the gate's `verified` before `planGate` withholds it.**
+  `planGate` forwards `onDecision` directly to `createGate`, so a library caller that records
+  decisions through `onDecision` receives the gate's operator copy—including `verified`—before
+  `planGate` applies its reference-file, seed or first-seal rules to withhold it to
+  `uncertain`. `myco plan run` passes no `onDecision`, so its trace and `--events` file always
+  show the withheld result.
+- **Two office steps editing the same file in place against one seed cannot both verify.** The
+  sealed seed stays fixed at the set-up's original bytes for the whole run and is never
+  re-sealed after a step verifies. When two `osworld-instruction` steps each check a separate
+  in-place edit to the same `stateFile` against that seed, the second step is compared against
+  the original seed, sees the first step's edit outside its own checks, and ends `refuted` or
+  `uncertain`. Two steps sharing a seed while writing different `stateFile`s both verify, as
+  does a second step whose checks cover the cumulative diff from the original seed.
+- **An `osworld-instruction` spec with `reader: "libreoffice-profile"` has no seed.** The
+  separate `libreoffice-profile` oracle family is not in `PLANNER_DONE_CHECK_KINDS`, but
+  `osworld-instruction` allows `reader: "libreoffice-profile"` (reading
+  `osworld/libreoffice/registrymodifications.xcu`). The gate itself forbids `spec.seed` on that
+  reader (`src/gate/osworld-instruction.ts`), so the seed-must-be-named rule does not apply to
+  it (same as R1); it parses, approves and runs with no reference-file seal.
 
 ## The first seal
 

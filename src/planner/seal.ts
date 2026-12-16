@@ -64,9 +64,13 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
  */
 export function missingSeedProblem(familyId: string, spec: unknown): string | undefined {
   const family = FAMILIES.get(familyId);
-  if (family === undefined || !isPlainObject(spec) || spec.seed !== undefined) return undefined;
-  if (family.checkSpec(spec) !== undefined) return undefined;
-  const withSeed = { ...spec, seed: PROBE_SEED };
+  if (family === undefined || !isPlainObject(spec)) return undefined;
+  // Copy own enumerable properties so a prototype-inherited (or non-enumerable) `seed` on a
+  // hand-built plan cannot satisfy `spec.seed` or fool `checkSpec` (#1264 note 5).
+  const own = { ...spec };
+  if (Object.hasOwn(own, "seed") && own.seed !== undefined) return undefined;
+  if (family.checkSpec(own) !== undefined) return undefined;
+  const withSeed = { ...own, seed: PROBE_SEED };
   if (family.checkSpec(withSeed) !== undefined) return undefined;
   // Only a family that would then read the seed as evidence needs one.
   if (!(family.stateFiles?.(withSeed, PROBE_SEED) ?? []).includes(PROBE_SEED)) return undefined;
