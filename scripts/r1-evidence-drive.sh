@@ -141,6 +141,30 @@
 #   refused with exit 34 (CLAUDE_CONFIG_FINISH_FAILED) and no RECORD.md line. When a trial
 #   process survives SIGKILL (exit 125), finish is not run: the dir stays, and the next R2
 #   trial is refused until the operator recovers it.
+# - R2 docker context (#1368, lead ruling outer-20261216T0317Z-r2-docker-context): R2 mode also
+#   requires MYCO_R2_DOCKER_CONTEXT, the name of the docker context that holds R2's pinned fleet
+#   image (IMAGE) and the runner image (a name only: [A-Za-z0-9][A-Za-z0-9._-]*). Unset in R2
+#   mode it is refused with R2_DOCKER_CONTEXT_REQUIRED, malformed with
+#   R2_DOCKER_CONTEXT_INVALID, and with DOCKER_HOST set (which docker lets override any
+#   DOCKER_CONTEXT) with R2_DOCKER_HOST_SET, all exit 2 before the lock. Set outside R2 mode it
+#   is refused with R2_DOCKER_CONTEXT_WITHOUT_R2_MODE (exit 2, before the lock): R1 mode always
+#   uses colima-myco-r1, and a stray R2 context is never silently ignored. After taking the lock
+#   the driver exports DOCKER_CONTEXT as that context, so every docker call of the trial (the
+#   checks below, the runner launch through scripts/r1-runner-docker.sh, the sweep's container
+#   inspect, kill and rm, and the keeper's inspects) goes to it. It then reads the context's
+#   docker endpoint (`docker context inspect`; refused with R2_DOCKER_CONTEXT_NOT_FOUND if that
+#   fails or names no endpoint) and records both as the run record of the daemon used: a
+#   `DOCKER_CONTEXT context <name> endpoint <endpoint>` line in drive-logs/<run id>/progress.log
+#   and drive-logs/<run id>/docker-context.json (schema myco.r2-docker-context/1: runId,
+#   context, endpoint). Before the launch it checks, in that context, that the fleet image
+#   exists (`docker image inspect IMAGE`; R2_FLEET_IMAGE_MISSING) and that the runner image
+#   exists (R2_RUNNER_IMAGE_MISSING), then resolves the runner digest as in runner mode. Any
+#   other failure of those inspects (a timeout, an unreachable daemon) is R2_DOCKER_UNREACHABLE.
+#   All are exit 2 and logged REFUSED in progress.log, with no launch.
+# - Runner reference: MYCO_R1_RUNNER_IMAGE is REPO@sha256:<64 hex>, resolved against the
+#   image's RepoDigests by REPO. A reference that also carries a tag (REPO:TAG@sha256:...) is
+#   refused in every mode before the lock (RUNNER_IMAGE_TAG_AND_DIGEST, exit 2): docker ignores
+#   the tag of a digest reference, so the tag is never checked, and RepoDigests never lists it.
 #
 # Exit: the launch's exit code (0 ran, 1 runner failed, 2 launcher refusal, 124 stopped at the
 # wall cap) when the stamp is accepted; 2 usage; 3 run directory, output or disk refusal; 10
@@ -219,11 +243,15 @@ runner_image=${MYCO_R1_RUNNER_IMAGE:-}
 claude_config_dir=${MYCO_R1_CLAUDE_CONFIG_DIR:-}
 r2_login=${MYCO_R2_CLAUDE_LOGIN_FILE:-}
 r2_config_root=${MYCO_R2_CLAUDE_CONFIG_ROOT:-}
+r2_docker_context=${MYCO_R2_DOCKER_CONTEXT:-}
 r2=
 if [ -n "$r2_login" ] || [ -n "$r2_config_root" ]; then
   r2=1
   [ -n "$runner_image" ] || refuse R2_RUNNER_IMAGE_REQUIRED 2
   [ -z "$claude_config_dir" ] || refuse CLAUDE_CONFIG_MODE_CONFLICT 2
+  [ -n "$r2_docker_context" ] || refuse R2_DOCKER_CONTEXT_REQUIRED 2
+  [[ $r2_docker_context =~ $segment ]] || refuse R2_DOCKER_CONTEXT_INVALID 2
+  [ -z "${DOCKER_HOST:-}" ] || refuse R2_DOCKER_HOST_SET 2
   for p in "$r2_login" "$r2_config_root"; do
     case "$p" in
       /?*) ;;
@@ -233,6 +261,8 @@ if [ -n "$r2_login" ] || [ -n "$r2_config_root" ]; then
       */../* | */./* | *:* | *//*) refuse R2_CLAUDE_CONFIG_INVALID 2 ;;
     esac
   done
+elif [ -n "$r2_docker_context" ]; then
+  refuse R2_DOCKER_CONTEXT_WITHOUT_R2_MODE 2
 fi
 if [ "$arm" = "$SELF_CHECK_ARM" ] && [ -z "$runner_image" ]; then
   refuse RUNNER_IMAGE_REQUIRED 2
@@ -241,6 +271,12 @@ osworld=
 python=$3
 if [ -n "$runner_image" ]; then
   [[ $runner_image =~ $digest_ref ]] || refuse RUNNER_IMAGE_NOT_DIGEST_PINNED 2
+  # The repository's last path component never carries a tag (a registry's :port comes before
+  # the first slash, so it is not in that component).
+  runner_repo=${runner_image%@sha256:*}
+  case "${runner_repo##*/}" in
+    *:*) refuse RUNNER_IMAGE_TAG_AND_DIGEST 2 ;;
+  esac
   if [ -z "$r2" ]; then
     [ -n "$claude_config_dir" ] || refuse CLAUDE_CONFIG_DIR_MISSING 2
     case "$claude_config_dir" in
@@ -546,8 +582,38 @@ if [ "$kill_grace" != "$KILL_GRACE_DEFAULT_S" ]; then
   note "KILL_GRACE_OVERRIDE ${kill_grace}s"
   overrides="$overrides, kill grace override ${kill_grace} s"
 fi
-export DOCKER_CONTEXT=colima-myco-r1
+if [ -n "$r2" ]; then
+  export DOCKER_CONTEXT=$r2_docker_context
+else
+  export DOCKER_CONTEXT=colima-myco-r1
+fi
 cd "$myco"
+
+# R2 mode (#1368): the context's endpoint is recorded, then both images are checked in it.
+# r2_image_present REF MISSING_CODE refuses unless docker finds REF in DOCKER_CONTEXT.
+r2_image_present() {
+  local err status=0
+  err=$(docker_bounded image inspect --format '{{.Id}}' "$1" 2>&1 >/dev/null) || status=$?
+  if [ "$status" = 0 ]; then return 0; fi
+  case "$err" in
+    *"No such image"*) refuse "$2" 2 ;;
+    *) refuse R2_DOCKER_UNREACHABLE 2 ;;
+  esac
+}
+if [ -n "$r2" ]; then
+  docker_endpoint=$(docker_bounded context inspect --format '{{.Endpoints.docker.Host}}' \
+    "$DOCKER_CONTEXT" 2>/dev/null) || refuse R2_DOCKER_CONTEXT_NOT_FOUND 2
+  # One URL with nothing JSON would have to escape (a backslash is literal inside brackets).
+  endpoint_re='^[A-Za-z][A-Za-z0-9+.-]*://[^[:space:]"\]+$'
+  [[ $docker_endpoint =~ $endpoint_re ]] || refuse R2_DOCKER_CONTEXT_NOT_FOUND 2
+  printf '{"schema":"myco.r2-docker-context/1","runId":"%s","context":"%s","endpoint":"%s"}\n' \
+    "$run_id" "$DOCKER_CONTEXT" "$docker_endpoint" > "$logs_dir/docker-context.json"
+  note "DOCKER_CONTEXT context $DOCKER_CONTEXT endpoint $docker_endpoint"
+  r2_image_present "$image" R2_FLEET_IMAGE_MISSING
+  note "FLEET_IMAGE_PRESENT $image"
+  r2_image_present "$runner_image" R2_RUNNER_IMAGE_MISSING
+  note "RUNNER_IMAGE_PRESENT $runner_image"
+fi
 
 # #1186 round 2 (pre-registration v7, harness.runner.runnerImageDigest): the runner image digest
 # the launcher seals in the run stamp is the one docker resolved, never only the requested

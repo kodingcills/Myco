@@ -209,6 +209,51 @@ const STUB_DOCKER = `#!/bin/bash
 set -u
 echo "$*" >> "$STUB_DIR/docker-ops"
 sub=\${1:-}
+# #1368: every call's DOCKER_CONTEXT, beside its argv.
+echo "\${DOCKER_CONTEXT:-<unset>} $*" >> "$STUB_DIR/docker-context-ops"
+# #1368: a context store. With $STUB_DIR/contexts present, a DOCKER_CONTEXT that names no file
+# there fails every command, as real docker does; \`context inspect NAME\` prints NAME's file (its
+# endpoint). Without it, \`context inspect NAME\` answers a fake unix endpoint for NAME.
+ctx=\${DOCKER_CONTEXT:-default}
+if [ -d "$STUB_DIR/contexts" ] && [ ! -f "$STUB_DIR/contexts/$ctx" ]; then
+  echo "context \\"$ctx\\": context not found: no such file or directory" >&2
+  exit 1
+fi
+if [ "$sub" = context ]; then
+  if [ "\${2:-}" != inspect ]; then echo "stub docker: unexpected: $*" >&2; exit 1; fi
+  name=\${@: -1}
+  if [ -d "$STUB_DIR/contexts" ]; then
+    if [ ! -f "$STUB_DIR/contexts/$name" ]; then echo "context \\"$name\\" does not exist" >&2; exit 1; fi
+    cat "$STUB_DIR/contexts/$name"
+  else
+    printf 'unix:///var/run/fake-%s.sock\\n' "$name"
+  fi
+  exit 0
+fi
+# #1368: per-context images. With $STUB_DIR/image-store present, an image exists in a context only
+# when $STUB_DIR/image-store/<context> lists its reference: \`image inspect\` of any other
+# reference fails as docker's does, and \`run\` refuses an absent digest reference.
+in_store() {
+  [ ! -d "$STUB_DIR/image-store" ] || grep -qxF -- "$1" "$STUB_DIR/image-store/$ctx" 2>/dev/null
+}
+if [ "$sub" = image ] && [ "\${2:-}" = inspect ]; then
+  if [ -f "$STUB_DIR/daemon-unreachable" ]; then
+    echo "Cannot connect to the Docker daemon at unix:///var/run/docker.sock" >&2
+    exit 1
+  fi
+  if ! in_store "\${@: -1}"; then
+    echo "Error response from daemon: No such image: \${@: -1}" >&2
+    exit 1
+  fi
+fi
+if [ "$sub" = run ] && [ -d "$STUB_DIR/image-store" ]; then
+  for a in "$@"; do
+    if [[ $a =~ ^[a-z0-9].*@sha256:[0-9a-f]{64}$ ]] && ! in_store "$a"; then
+      echo "Unable to find image '$a' locally" >&2
+      exit 125
+    fi
+  done
+fi
 if [ "$sub" = image ]; then
   # #1198 round 2: the driver's runner digest resolution, \`docker image inspect --format
   # '{{json .RepoDigests}}' REF\`. Answers $STUB_DIR/repo-digests if present, else the requested
@@ -2248,6 +2293,13 @@ interface R2Box {
   env: Record<string, string>;
 }
 const R2_LOGIN = ".credentials.json";
+/** #1368: the docker context R2 trials name (the colima default profile's, as on the R2 host). */
+const R2_CONTEXT = "colima";
+/** The lines of the stub docker's `<DOCKER_CONTEXT> <argv>` log, one per docker call. */
+function dockerContextOps(f: Fixture): string[] {
+  const path = join(f.stub, "docker-context-ops");
+  return existsSync(path) ? readFileSync(path, "utf8").split("\n").filter(Boolean) : [];
+}
 const MV_FAIL_SHIM = (realMv: string) => `#!/bin/bash
 if [ -n "\${FAIL_MV_TO:-}" ] && [ "\${@: -1}" = "$FAIL_MV_TO" ]; then exit 1; fi
 exec ${realMv} "$@"
@@ -2265,7 +2317,11 @@ function r2Box(f: Fixture, content = "dummy-master-login"): R2Box {
   return {
     login,
     root,
-    env: { MYCO_R2_CLAUDE_LOGIN_FILE: login, MYCO_R2_CLAUDE_CONFIG_ROOT: root },
+    env: {
+      MYCO_R2_CLAUDE_LOGIN_FILE: login,
+      MYCO_R2_CLAUDE_CONFIG_ROOT: root,
+      MYCO_R2_DOCKER_CONTEXT: R2_CONTEXT,
+    },
   };
 }
 const r2Fixture = (over: FixtureOptions = {}) =>
@@ -2506,9 +2562,16 @@ describe("R2 G4: the driver's per-trial Claude config dir and read-only results 
       MYCO_R1_CLAUDE_CONFIG_DIR: "",
       MYCO_R2_CLAUDE_LOGIN_FILE: login,
       MYCO_R2_CLAUDE_CONFIG_ROOT: root,
+      MYCO_R2_DOCKER_CONTEXT: R2_CONTEXT,
       MYCO_R1_DRIVE_KILL_GRACE_S: "5",
     });
     expect(r.code).toBe(143);
+    // #1368: every docker call of the trial, the signal sweep's kill and inspects included, went
+    // to the R2 context.
+    const ops = dockerContextOps(r.f);
+    expect(ops.some((l) => l.startsWith(`${R2_CONTEXT} kill --signal=TERM `))).toBe(true);
+    expect(ops.some((l) => l.startsWith(`${R2_CONTEXT} container inspect `))).toBe(true);
+    expect(ops.filter((l) => !l.startsWith(`${R2_CONTEXT} `))).toEqual([]);
     expect(r.violations).toBe(0);
     expect(r.freeAfter).toBe(true);
     expect(readdirSync(root)).toEqual([]);
@@ -2698,6 +2761,570 @@ describe("R2 G4: r1-runner-docker.sh MYCO_R2_RUN_DIR", () => {
       expect(r.status, code).toBe(2);
       expect(r.stderr).toContain(`REFUSED: ${code}`);
     }
+  });
+});
+
+/**
+ * #1368 (lead ruling outer-20261216T0317Z-r2-docker-context): R2 mode names its docker context
+ * (MYCO_R2_DOCKER_CONTEXT), checks both images in it before the launch and records the context
+ * and its endpoint; R1 mode keeps colima-myco-r1. The stub docker's context store stands in for
+ * the R2 host as the issue found it: R2's images only in the colima default profile's context,
+ * and no colima-myco-r1 context at all.
+ */
+const R2_ENDPOINT = "unix:///Users/operator/.colima/default/docker.sock";
+const R1_CONTEXT = "colima-myco-r1";
+const TAGGED_RUNNER_IMAGE = `${RUNNER_REPO}:835160e1@${RUNNER_DIGEST}`;
+type ContextStore = Record<string, { endpoint: string; images: string[] }>;
+const R2_HOST: ContextStore = {
+  [R2_CONTEXT]: { endpoint: R2_ENDPOINT, images: [FLEET_IMAGE, RUNNER_IMAGE] },
+};
+function contextStore(f: Fixture, store: ContextStore): void {
+  mkdirSync(join(f.stub, "contexts"));
+  mkdirSync(join(f.stub, "image-store"));
+  for (const [name, c] of Object.entries(store)) {
+    writeFileSync(join(f.stub, "contexts", name), c.endpoint ? `${c.endpoint}\n` : "");
+    writeFileSync(join(f.stub, "image-store", name), c.images.map((i) => `${i}\n`).join(""));
+  }
+}
+const contextRecord = (f: Fixture) =>
+  JSON.parse(readFileSync(join(f.results, "drive-logs", RUN_ID, "docker-context.json"), "utf8"));
+const allIn = (ops: string[], ctx: string) =>
+  ops.length > 0 && ops.every((l) => l.startsWith(`${ctx} `));
+
+/** The R2 trial on the R2 host reaches the launch, and every docker call goes to its context. */
+function r2LaunchesInItsContext(
+  driver = DRIVER,
+  store: ContextStore = R2_HOST,
+  env: Record<string, string> = {},
+): boolean {
+  const f = r2Fixture({ env });
+  contextStore(f, store);
+  const b = r2Box(f);
+  const r = drive(f, driver, b.env);
+  const ops = dockerContextOps(f);
+  return (
+    r.status === 0 &&
+    dockerRunCalls(f).length === 1 &&
+    allIn(ops, R2_CONTEXT) &&
+    ops.some((l) => l.startsWith(`${R2_CONTEXT} container inspect `)) &&
+    record(f) !== null &&
+    lockFree(f.lock)
+  );
+}
+
+/** The R2 trial's run record names the context and its endpoint, before the launch. */
+function r2RecordsContext(driver = DRIVER): boolean {
+  const f = r2Fixture();
+  contextStore(f, R2_HOST);
+  const b = r2Box(f);
+  if (drive(f, driver, b.env).status !== 0) return false;
+  const progress = progressOf(f);
+  const line = `DOCKER_CONTEXT context ${R2_CONTEXT} endpoint ${R2_ENDPOINT}`;
+  if (!existsSync(join(f.results, "drive-logs", RUN_ID, "docker-context.json"))) return false;
+  return (
+    progress.includes(line) &&
+    progress.indexOf(line) < progress.indexOf("LAUNCH_START") &&
+    JSON.stringify(contextRecord(f)) ===
+      JSON.stringify({
+        schema: "myco.r2-docker-context/1",
+        runId: RUN_ID,
+        context: R2_CONTEXT,
+        endpoint: R2_ENDPOINT,
+      })
+  );
+}
+
+interface R2RefusalCase {
+  code: string;
+  /** Refused after the lock (logged REFUSED in progress.log), or before it (no docker call). */
+  afterLock: boolean;
+  store?: ContextStore;
+  env?: Record<string, string>;
+  opts?: FixtureOptions;
+  flags?: string[];
+}
+/** The R2 trial is refused with `code` (exit 2): no launch, no record, the lock free, no config dir. */
+function r2RefusedWith(c: R2RefusalCase, driver = DRIVER): boolean {
+  const f = r2Fixture(c.opts);
+  if (c.store) contextStore(f, c.store);
+  for (const flag of c.flags ?? []) writeFileSync(join(f.stub, flag), "");
+  const b = r2Box(f);
+  const r = drive(f, driver, { ...b.env, ...c.env });
+  const common =
+    r.status === 2 &&
+    r.stderr.includes(`REFUSED: ${c.code}\n`) &&
+    dockerRunCalls(f).length === 0 &&
+    record(f) === null &&
+    lockFree(f.lock) &&
+    readdirSync(b.root).length === 0;
+  if (!common) return false;
+  if (!c.afterLock)
+    return (
+      dockerContextOps(f).length === 0 && !existsSync(join(f.results, "drive-logs", RUN_ID))
+    );
+  const refusals = readDriverRefusals(f.results);
+  return (
+    refusals.total === 1 &&
+    refusals.byCode[c.code] === 1 &&
+    allIn(dockerContextOps(f), c.env?.MYCO_R2_DOCKER_CONTEXT ?? R2_CONTEXT) &&
+    !progressOf(f).includes("CLAUDE_CONFIG_CREATED")
+  );
+}
+
+const R2_BEFORE_LOCK: [string, R2RefusalCase][] = [
+  [
+    "no context",
+    { code: "R2_DOCKER_CONTEXT_REQUIRED", afterLock: false, env: { MYCO_R2_DOCKER_CONTEXT: "" } },
+  ],
+  [
+    "a context name with a space",
+    {
+      code: "R2_DOCKER_CONTEXT_INVALID",
+      afterLock: false,
+      env: { MYCO_R2_DOCKER_CONTEXT: "colima default" },
+    },
+  ],
+  [
+    "a context name that is an option",
+    { code: "R2_DOCKER_CONTEXT_INVALID", afterLock: false, env: { MYCO_R2_DOCKER_CONTEXT: "-H" } },
+  ],
+  [
+    "DOCKER_HOST set (docker lets it override the context)",
+    {
+      code: "R2_DOCKER_HOST_SET",
+      afterLock: false,
+      env: { DOCKER_HOST: "unix:///var/run/docker.sock" },
+    },
+  ],
+  [
+    "a tag+digest runner reference",
+    {
+      code: "RUNNER_IMAGE_TAG_AND_DIGEST",
+      afterLock: false,
+      store: R2_HOST,
+      opts: { runnerImage: TAGGED_RUNNER_IMAGE },
+    },
+  ],
+];
+const R2_AFTER_LOCK: [string, R2RefusalCase][] = [
+  [
+    "a context docker does not have",
+    {
+      code: "R2_DOCKER_CONTEXT_NOT_FOUND",
+      afterLock: true,
+      store: { other: { endpoint: R2_ENDPOINT, images: [FLEET_IMAGE, RUNNER_IMAGE] } },
+    },
+  ],
+  [
+    "a context with no docker endpoint",
+    {
+      code: "R2_DOCKER_CONTEXT_NOT_FOUND",
+      afterLock: true,
+      store: { [R2_CONTEXT]: { endpoint: "", images: [FLEET_IMAGE, RUNNER_IMAGE] } },
+    },
+  ],
+  [
+    "the fleet image missing in the context",
+    {
+      code: "R2_FLEET_IMAGE_MISSING",
+      afterLock: true,
+      store: {
+        [R2_CONTEXT]: { endpoint: R2_ENDPOINT, images: [RUNNER_IMAGE] },
+        [R1_CONTEXT]: { endpoint: "unix:///r1.sock", images: [FLEET_IMAGE, RUNNER_IMAGE] },
+      },
+    },
+  ],
+  [
+    "the runner image missing in the context",
+    {
+      code: "R2_RUNNER_IMAGE_MISSING",
+      afterLock: true,
+      store: {
+        [R2_CONTEXT]: { endpoint: R2_ENDPOINT, images: [FLEET_IMAGE] },
+        [R1_CONTEXT]: { endpoint: "unix:///r1.sock", images: [FLEET_IMAGE, RUNNER_IMAGE] },
+      },
+    },
+  ],
+  [
+    "a runner digest docker does not list (the repository holds another)",
+    {
+      code: "R2_RUNNER_IMAGE_MISSING",
+      afterLock: true,
+      store: R2_HOST,
+      opts: { runnerImage: `${RUNNER_REPO}@${OTHER_RUNNER_DIGEST}` },
+    },
+  ],
+  [
+    "a runner whose RepoDigests list no entry for its repository",
+    {
+      code: "RUNNER_IMAGE_NOT_RESOLVED",
+      afterLock: true,
+      store: R2_HOST,
+      opts: { repoDigests: `["other/repo@${RUNNER_DIGEST}"]\n` },
+    },
+  ],
+  [
+    "an unreachable daemon",
+    {
+      code: "R2_DOCKER_UNREACHABLE",
+      afterLock: true,
+      store: R2_HOST,
+      flags: ["daemon-unreachable"],
+    },
+  ],
+];
+
+/** An R1 runner trial: exactly these docker calls, every one with DOCKER_CONTEXT colima-myco-r1. */
+function r1ExactContextSequence(driver = DRIVER, env: Record<string, string> = {}): boolean {
+  const f = fixture({ arm: "self-check", hostPlaceholders: true });
+  const r = drive(f, driver, env);
+  if (r.status !== 0) return false;
+  const run = (dockerRunCalls(f)[0] ?? []).slice(1).join(" ");
+  const expected = [
+    `image inspect --format {{json .RepoDigests}} ${RUNNER_IMAGE}`,
+    `run --rm --entrypoint stat -v /var/run/docker.sock:/s ${RUNNER_IMAGE} -c %g /s`,
+    run,
+    `container inspect -f {{.State.Running}} ${CONTAINER_NAME}`,
+  ].map((op) => `${R1_CONTEXT} ${op}`);
+  return (
+    run === expectedDockerRunArgv(f, "self-check").slice(1).join(" ") &&
+    JSON.stringify(dockerContextOps(f)) === JSON.stringify(expected) &&
+    !existsSync(join(f.results, "drive-logs", RUN_ID, "docker-context.json"))
+  );
+}
+
+/** R1 mode with MYCO_R2_DOCKER_CONTEXT set is refused before the lock, runner or host launch. */
+function r1RefusesStrayR2Context(driver = DRIVER): boolean {
+  for (const opts of [
+    { arm: "self-check", hostPlaceholders: true },
+    { arm: "no-gate", runnerImage: null, claudeConfigDir: null },
+  ] as FixtureOptions[]) {
+    const f = fixture(opts);
+    const r = drive(f, driver, { MYCO_R2_DOCKER_CONTEXT: R2_CONTEXT });
+    if (
+      r.status !== 2 ||
+      !r.stderr.includes("REFUSED: R2_DOCKER_CONTEXT_WITHOUT_R2_MODE\n") ||
+      dockerContextOps(f).length !== 0 ||
+      hostCalls(f).length !== 0 ||
+      existsSync(join(f.results, "drive-logs", RUN_ID)) ||
+      !lockFree(f.lock)
+    )
+      return false;
+  }
+  return true;
+}
+
+/** A tag+digest runner reference is refused with its own code before the lock, in R1 mode too. */
+function refusesTagAndDigest(driver = DRIVER): boolean {
+  const f = fixture({ arm: "self-check", hostPlaceholders: true, runnerImage: TAGGED_RUNNER_IMAGE });
+  const r = drive(f, driver);
+  return (
+    r.status === 2 &&
+    r.stderr.includes("REFUSED: RUNNER_IMAGE_TAG_AND_DIGEST\n") &&
+    dockerContextOps(f).length === 0 &&
+    !existsSync(join(f.results, "drive-logs", RUN_ID)) &&
+    r2RefusedWith(R2_BEFORE_LOCK[4]?.[1] as R2RefusalCase, driver)
+  );
+}
+
+/** The R2 signal sweep (SIGTERM mid-trial): its kill and inspects all go to the R2 context. */
+async function r2SignalSweepInContext(driver = DRIVER): Promise<boolean> {
+  const outside = scratchDir("myco-r2-ctx-signal-");
+  const login = join(outside, "login.json");
+  const root = join(outside, "claude-config-root");
+  mkdirSync(root);
+  writeFileSync(login, "dummy-master-login", { mode: 0o600 });
+  const r = await runWithContainer(
+    "slow",
+    "SIGTERM",
+    {
+      MYCO_R1_CLAUDE_CONFIG_DIR: "",
+      MYCO_R2_CLAUDE_LOGIN_FILE: login,
+      MYCO_R2_CLAUDE_CONFIG_ROOT: root,
+      MYCO_R2_DOCKER_CONTEXT: R2_CONTEXT,
+      MYCO_R1_DRIVE_KILL_GRACE_S: "5",
+    },
+    { driver },
+  );
+  const ops = dockerContextOps(r.f);
+  return (
+    r.code === 143 &&
+    r.freeAfter &&
+    ops.some((l) => l === `${R2_CONTEXT} kill --signal=TERM ${CONTAINER_NAME}`) &&
+    ops.some((l) => l.startsWith(`${R2_CONTEXT} container inspect `)) &&
+    allIn(ops, R2_CONTEXT)
+  );
+}
+
+describe("#1368: R2 mode takes an explicit docker context", SLOW, () => {
+  it("repro: an R2 trial whose images exist only in another context than colima-myco-r1 reaches the launch in its context", () => {
+    // At 835160e1 the driver inspected colima-myco-r1 (absent here) and refused with
+    // RUNNER_IMAGE_NOT_RESOLVED within a second.
+    expect(r2LaunchesInItsContext()).toBe(true);
+    // A stale colima-myco-r1 that still exists but holds neither image changes nothing.
+    expect(
+      r2LaunchesInItsContext(DRIVER, {
+        ...R2_HOST,
+        [R1_CONTEXT]: { endpoint: "unix:///Users/operator/.colima/myco-r1/docker.sock", images: [] },
+      }),
+    ).toBe(true);
+  });
+
+  it("the exact R2 docker sequence: context, fleet image, runner image, digest, launch, sweep; all in the R2 context", () => {
+    const f = r2Fixture();
+    contextStore(f, R2_HOST);
+    const b = r2Box(f);
+    const r = drive(f, DRIVER, b.env);
+    expect(r.status, r.stderr).toBe(0);
+    const run = (dockerRunCalls(f)[0] as string[]).slice(1).join(" ");
+    expect(dockerContextOps(f)).toEqual(
+      [
+        `context inspect --format {{.Endpoints.docker.Host}} ${R2_CONTEXT}`,
+        `image inspect --format {{.Id}} ${FLEET_IMAGE}`,
+        `image inspect --format {{.Id}} ${RUNNER_IMAGE}`,
+        `image inspect --format {{json .RepoDigests}} ${RUNNER_IMAGE}`,
+        `run --rm --entrypoint stat -v /var/run/docker.sock:/s ${RUNNER_IMAGE} -c %g /s`,
+        run,
+        `container inspect -f {{.State.Running}} ${CONTAINER_NAME}`,
+      ].map((op) => `${R2_CONTEXT} ${op}`),
+    );
+    const progress = progressOf(f);
+    const order = [
+      "LOCK_ACQUIRED",
+      `DOCKER_CONTEXT context ${R2_CONTEXT} endpoint ${R2_ENDPOINT}`,
+      `FLEET_IMAGE_PRESENT ${FLEET_IMAGE}`,
+      `RUNNER_IMAGE_PRESENT ${RUNNER_IMAGE}`,
+      `RUNNER_IMAGE_RESOLVED requested ${RUNNER_DIGEST} resolved ${RUNNER_DIGEST}`,
+      "CLAUDE_CONFIG_CREATED",
+      "LAUNCH_START",
+    ].map((mark) => progress.indexOf(mark));
+    expect(order.every((i) => i >= 0)).toBe(true);
+    expect([...order].sort((a, b) => a - b)).toEqual(order);
+  });
+
+  it("the run record names the context and its docker endpoint (progress.log and docker-context.json)", () => {
+    expect(r2RecordsContext()).toBe(true);
+  });
+
+  it.each(R2_BEFORE_LOCK)("refuses %s before the lock, with no docker call", (_label, c) => {
+    expect(r2RefusedWith(c)).toBe(true);
+  });
+
+  it.each(R2_AFTER_LOCK)(
+    "refuses %s before the launch, logged REFUSED in progress.log",
+    (_label, c) => {
+      expect(r2RefusedWith(c)).toBe(true);
+    },
+  );
+
+  it("a refusal after the context is read still records the context and endpoint", () => {
+    const f = r2Fixture();
+    contextStore(f, { [R2_CONTEXT]: { endpoint: R2_ENDPOINT, images: [RUNNER_IMAGE] } });
+    const b = r2Box(f);
+    expect(drive(f, DRIVER, b.env).status).toBe(2);
+    expect(contextRecord(f)).toMatchObject({ context: R2_CONTEXT, endpoint: R2_ENDPOINT });
+  });
+
+  it("the signal sweep's docker kill and inspects go to the R2 context", async () => {
+    expect(await r2SignalSweepInContext()).toBe(true);
+  });
+
+  it("the keeper's docker inspects go to the R2 context (a container that survives docker kill, exit 125)", async () => {
+    const f = r2Fixture({ env: { MYCO_R1_DRIVE_KILL_GRACE_S: "1" } });
+    const b = r2Box(f);
+    writeFileSync(join(f.stub, "ghost-container"), "");
+    const r = drive(f, DRIVER, b.env);
+    expect(r.status, r.stderr).toBe(125);
+    const atExit = dockerContextOps(f).length;
+    await sleep(1500);
+    expect(lockFree(f.lock)).toBe(false);
+    rmSync(join(f.stub, "ghost-container"));
+    await waitForLockFree(f.lock, 15_000);
+    const ops = dockerContextOps(f);
+    expect(ops.length).toBeGreaterThan(atExit);
+    expect(ops.slice(atExit).some((l) => l.startsWith(`${R2_CONTEXT} container inspect `))).toBe(
+      true,
+    );
+    expect(allIn(ops, R2_CONTEXT)).toBe(true);
+  });
+});
+
+describe("#1368: R1 mode keeps colima-myco-r1", SLOW, () => {
+  it("an R1 runner trial makes exactly its four docker calls, each with DOCKER_CONTEXT colima-myco-r1", () => {
+    expect(r1ExactContextSequence()).toBe(true);
+    // A DOCKER_CONTEXT in the operator's environment does not change it.
+    expect(r1ExactContextSequence(DRIVER, { DOCKER_CONTEXT: R2_CONTEXT })).toBe(true);
+  });
+
+  it("an R1 host launch makes no docker call", () => {
+    const f = fixture({
+      arm: "no-gate",
+      runnerImage: null,
+      claudeConfigDir: null,
+      stamp: stampJson({ arm: "no-gate", runnerHost: DARWIN_HOST, runnerImageDigest: null }),
+    });
+    expect(drive(f).status).toBe(0);
+    expect(dockerContextOps(f)).toEqual([]);
+  });
+
+  it("R1 mode with MYCO_R2_DOCKER_CONTEXT set is refused (R2_DOCKER_CONTEXT_WITHOUT_R2_MODE) before the lock", () => {
+    expect(r1RefusesStrayR2Context()).toBe(true);
+  });
+});
+
+describe("#1368: runner references", SLOW, () => {
+  it("repo@sha256 resolves against RepoDigests (registry host:port allowed), in R2 mode", () => {
+    expect(RUNNER_REPO).toMatch(/^127\.0\.0\.1:55097\//);
+    expect(r2LaunchesInItsContext()).toBe(true);
+  });
+
+  it("repo:tag@sha256 is refused with RUNNER_IMAGE_TAG_AND_DIGEST before the lock, in R1 and R2 mode", () => {
+    expect(refusesTagAndDigest()).toBe(true);
+  });
+
+  it("a digest docker does not list is still refused (R2_RUNNER_IMAGE_MISSING in R2; RUNNER_IMAGE_NOT_RESOLVED in R1)", () => {
+    expect(r2RefusedWith(R2_AFTER_LOCK[4]?.[1] as R2RefusalCase)).toBe(true);
+    const f = fixture({
+      arm: "self-check",
+      hostPlaceholders: true,
+      runnerImage: `${RUNNER_REPO}@${OTHER_RUNNER_DIGEST}`,
+      repoDigests: `["${RUNNER_IMAGE}"]\n`,
+    });
+    writeFileSync(join(f.stub, "image-inspect-fail"), "");
+    const r = drive(f);
+    expect(r.status).toBe(2);
+    expect(r.stderr).toContain("REFUSED: RUNNER_IMAGE_NOT_RESOLVED\n");
+    expect(dockerRunCalls(f)).toHaveLength(0);
+  });
+});
+
+describe("#1368: named mutants", SLOW, () => {
+  const source = readFileSync(DRIVER, "utf8");
+  function mutant(name: string, from: string, to: string): string {
+    expect(source.includes(from), `${name}: mutation target not found`).toBe(true);
+    const path = join(scratchDir("myco-1368-mutant-"), `${name}.sh`);
+    writeFileSync(path, source.replace(from, to));
+    return path;
+  }
+  const refusal = (table: [string, R2RefusalCase][], code: string) =>
+    table.find(([, c]) => c.code === code)?.[1] as R2RefusalCase;
+
+  it("mutant: R2 mode left on the R1 context fails the repro", () => {
+    const m = mutant(
+      "r2-on-r1-context",
+      "export DOCKER_CONTEXT=$r2_docker_context",
+      "export DOCKER_CONTEXT=colima-myco-r1",
+    );
+    expect(r2LaunchesInItsContext(m)).toBe(false);
+  });
+
+  it("mutant: the sweep's container inspect not in the context fails the repro", () => {
+    const m = mutant(
+      "inspect-off-context",
+      "out=$(docker_bounded container inspect",
+      "out=$(DOCKER_CONTEXT=colima-myco-r1 docker_bounded container inspect",
+    );
+    // The control passes with the same short grace; the mutant's sweep then fails within it.
+    const grace = { MYCO_R1_DRIVE_KILL_GRACE_S: "1" };
+    expect(r2LaunchesInItsContext(DRIVER, R2_HOST, grace)).toBe(true);
+    expect(r2LaunchesInItsContext(m, R2_HOST, grace)).toBe(false);
+  });
+
+  it("mutant: the sweep's TERM kill not in the context fails the signal-sweep test", async () => {
+    const m = mutant(
+      "kill-off-context",
+      'docker_bounded kill --signal=TERM "$runner_container"',
+      'DOCKER_CONTEXT=colima-myco-r1 docker_bounded kill --signal=TERM "$runner_container"',
+    );
+    expect(await r2SignalSweepInContext(m)).toBe(false);
+  });
+
+  it("mutant: the fleet image check skipped fails the fleet-missing refusal", () => {
+    const m = mutant("no-fleet-check", 'r2_image_present "$image" R2_FLEET_IMAGE_MISSING', ":");
+    expect(r2RefusedWith(refusal(R2_AFTER_LOCK, "R2_FLEET_IMAGE_MISSING"), m)).toBe(false);
+  });
+
+  it("mutant: the runner image check skipped fails the runner-missing refusal", () => {
+    const m = mutant(
+      "no-runner-check",
+      'r2_image_present "$runner_image" R2_RUNNER_IMAGE_MISSING',
+      ":",
+    );
+    expect(r2RefusedWith(refusal(R2_AFTER_LOCK, "R2_RUNNER_IMAGE_MISSING"), m)).toBe(false);
+  });
+
+  it("mutant: a missing image refused under the generic RUNNER_IMAGE_NOT_RESOLVED fails the fleet-missing refusal", () => {
+    const m = mutant(
+      "generic-code",
+      '*"No such image"*) refuse "$2" 2 ;;',
+      '*"No such image"*) refuse RUNNER_IMAGE_NOT_RESOLVED 2 ;;',
+    );
+    expect(r2RefusedWith(refusal(R2_AFTER_LOCK, "R2_FLEET_IMAGE_MISSING"), m)).toBe(false);
+  });
+
+  it("mutant: the tag stripped silently fails the tag+digest refusal", () => {
+    const m = mutant(
+      "strip-tag",
+      "*:*) refuse RUNNER_IMAGE_TAG_AND_DIGEST 2 ;;",
+      '*:*) runner_image=${runner_repo%:*}@${runner_image##*@} ;;',
+    );
+    expect(refusesTagAndDigest(m)).toBe(false);
+  });
+
+  it("mutant: the R1 context changed fails the R1 exact-sequence test", () => {
+    const m = mutant(
+      "r1-context-changed",
+      "  export DOCKER_CONTEXT=colima-myco-r1\n",
+      "  export DOCKER_CONTEXT=colima\n",
+    );
+    expect(r1ExactContextSequence(m)).toBe(false);
+  });
+
+  it("mutant: R1 mode taking the R2 context variable fails the stray-context refusal", () => {
+    const m = mutant(
+      "r1-takes-r2-context",
+      "  refuse R2_DOCKER_CONTEXT_WITHOUT_R2_MODE 2\n",
+      "  :\n",
+    );
+    expect(r1RefusesStrayR2Context(m)).toBe(false);
+  });
+
+  it("mutant: the context requirement dropped fails the no-context refusal", () => {
+    const m = mutant(
+      "context-optional",
+      '[ -n "$r2_docker_context" ] || refuse R2_DOCKER_CONTEXT_REQUIRED 2',
+      ":",
+    );
+    expect(r2RefusedWith(refusal(R2_BEFORE_LOCK, "R2_DOCKER_CONTEXT_REQUIRED"), m)).toBe(false);
+  });
+
+  it("mutant: DOCKER_HOST allowed fails the DOCKER_HOST refusal", () => {
+    const m = mutant(
+      "docker-host-allowed",
+      '[ -z "${DOCKER_HOST:-}" ] || refuse R2_DOCKER_HOST_SET 2',
+      ":",
+    );
+    expect(r2RefusedWith(refusal(R2_BEFORE_LOCK, "R2_DOCKER_HOST_SET"), m)).toBe(false);
+  });
+
+  it("mutant: an empty endpoint accepted fails the no-endpoint refusal", () => {
+    const m = mutant(
+      "endpoint-unchecked",
+      "[[ $docker_endpoint =~ $endpoint_re ]] || refuse R2_DOCKER_CONTEXT_NOT_FOUND 2",
+      ":",
+    );
+    expect(r2RefusedWith(R2_AFTER_LOCK[1]?.[1] as R2RefusalCase, m)).toBe(false);
+  });
+
+  it("mutant: the context not recorded fails the run-record test", () => {
+    const m = mutant(
+      "context-unrecorded",
+      'note "DOCKER_CONTEXT context $DOCKER_CONTEXT endpoint $docker_endpoint"',
+      ":",
+    );
+    expect(r2RecordsContext(m)).toBe(false);
+    const j = mutant("json-unrecorded", '> "$logs_dir/docker-context.json"', "> /dev/null");
+    expect(r2RecordsContext(j)).toBe(false);
   });
 });
 
