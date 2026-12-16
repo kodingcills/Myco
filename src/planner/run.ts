@@ -3,28 +3,39 @@
  * step, with every step's done-check decided by the gate, and the operator-approval seam in
  * front of it. No model call, no measurement.
  *
- * The loop (`runPlan`) is deterministic. Each round it takes the first step `nextRunnable`
- * offers (the plan's topological order), asks the injected agent to perform it, then asks the
- * injected gate adapter to decide that step's done-check. Only a result that is `verified`,
- * `accepted` and about that very step unlocks dependents (`verifiedSteps` from slice 1). The
- * agent's "done" claim is passed to the gate as the request's `claim`, which the gate records
- * and the oracle never reads: a claim never counts by itself.
+ * The loop (`runPlan`) is deterministic. Each round it takes up to `parallel` ready steps from
+ * `nextRunnable` (default 1, in the plan's topological order), runs them concurrently through
+ * the injected agent and gate adapter, and waits for the entire wave to settle before deciding
+ * whether to start the next round. Only a result that is `verified`, `accepted` and about that
+ * very step unlocks dependents (`verifiedSteps` from slice 1). The agent's "done" claim is
+ * passed to the gate as the request's `claim`, which the gate records and the oracle never
+ * reads: a claim never counts by itself.
  *
- * The run stops at the first step that is not verified, with a typed outcome:
+ * When `parallel > 1` and a step in the wave fails, faults or is not verified, siblings already
+ * in flight in that wave finish and (unless their own agent threw) receive their real gate
+ * decision; no next round starts. A `PlanHarnessFault` takes precedence over any agent or gate
+ * outcome in the wave (CLAUDE.md section 6); otherwise the first non-unlocked step in wave
+ * (topological) order sets the outcome. Every step that reached the gate is recorded in `trace`
+ * with its wave's `round` number, in wave order; a step is recorded in `verified` only when its
+ * own gate decision is `verified` and `accepted`.
+ *
+ * The run stops at the first round in which any step is not verified, with a typed outcome:
  *  - `ALL_VERIFIED`: every step has a verified, accepted gate result.
  *  - `STEP_REFUTED`: the gate refuted the step (its state does not meet the done-check).
  *  - `STEP_UNCERTAIN`: anything else (unreadable, missing or corrupt state, an inconsistent
  *    result, a result about another step, an adapter that threw). Never treated as verified.
  *  - `NO_PROGRESS`: steps remain but none is runnable. Unreachable for a validated plan under
  *    this stop-at-first-failure policy; kept as a fail-closed guard, never a silent loop.
- *  - `ROUND_LIMIT`: `maxRounds` rounds ran and steps remain.
+ *  - `ROUND_LIMIT`: `maxRounds` rounds (waves) ran and steps remain.
  *  - `AGENT_FAILED`: the agent threw while performing a step (slice 3, #1249 note 2). The
- *    rounds before it stay in the trace; that step is never sent to the gate.
+ *    rounds before it (and any sibling decided in the same wave) stay in the trace; the failed
+ *    step is never sent to the gate.
  *  - `HARNESS_HALT`: the harness under the agent failed while the agent performed a step (a
  *    `PlanHarnessFault`, e.g. the guest or desktop could not be set up). A harness fault is
  *    never an agent outcome (CLAUDE.md section 6): the run stops, with the fault's closed code,
- *    the rounds before it, and no gate call for that step. Any other throw is `AGENT_FAILED`.
- * Every round that reached the gate, including the one that stops the run, is in the trace.
+ *    the rounds before it (and any sibling decided in the same wave), and no gate call for that
+ *    step. Any other throw is `AGENT_FAILED`.
+ * Every step that reached the gate, including those in the round that stops the run, is in the trace.
  *
  * Trust: the agent is given only the step's id and instruction, never its done-check (the
  * gate's split: the agent being gated never sends or sees the spec). The done-checks of a
@@ -41,10 +52,12 @@ import {
 } from "../gate/gate.ts";
 import {
   type DoneCheck,
+  MAX_PLAN_STEPS,
   nextRunnable,
   type Plan,
   plannerFamilies,
   planTaskEntries,
+  type Step,
   validatePlan,
   verifiedSteps,
 } from "./plan.ts";
@@ -84,12 +97,20 @@ export interface StepGate {
   check(stepId: string, claim: string): Promise<GateResult>;
 }
 
+/** Maximum concurrent steps per round (`runPlan` and `--parallel`): matches `MAX_PLAN_STEPS`. */
+export const MAX_PARALLEL = MAX_PLAN_STEPS;
+
 /** `runPlan`'s dependencies. */
 export interface RunDeps {
   readonly agent: StepAgent;
   readonly gate: StepGate;
-  /** The most rounds (one step each) the run may take. A positive integer. */
+  /** The most rounds (waves of up to `parallel` ready steps) the run may take. A positive integer. */
   readonly maxRounds: number;
+  /**
+   * Maximum ready steps to run concurrently in each round. A positive integer up to
+   * `MAX_PARALLEL` (default 1: one step per round, sequential).
+   */
+  readonly parallel?: number;
   /**
    * The run every gate result must be about. When given, a result whose `request.runId`
    * differs is `uncertain` (GATE_RESULT_WRONG_RUN), like a result about another step.
@@ -99,7 +120,8 @@ export interface RunDeps {
    * Told about each round as it happens (#1311): `stepStarted` before the agent acts,
    * `roundDecided` with a frozen copy of the round's trace entry once the gate has decided it.
    * It only watches: a throw or a rejected promise from it is ignored, it is never awaited, and
-   * it cannot change a verdict, an unlock, the outcome or the trace.
+   * it cannot change a verdict, an unlock, the outcome or the trace. Supported only with
+   * `parallel === 1` (concurrent events come in a follow-up).
    */
   readonly observer?: RunObserver;
 }
@@ -259,18 +281,59 @@ async function decide(
   return { verdict: result.verdict, accepted: result.accepted, reasonCodes: result.reasonCodes };
 }
 
+type StepOutcome =
+  | {
+      readonly kind: "decided";
+      readonly stepId: string;
+      readonly claim: string;
+      readonly result: Decision;
+    }
+  | { readonly kind: "agent-failed"; readonly stepId: string }
+  | { readonly kind: "harness-halt"; readonly stepId: string; readonly code: string };
+
+/** Run one step (agent, then gate if the agent returned a report) without rejecting. */
+async function runStep(step: Step, deps: RunDeps): Promise<StepOutcome> {
+  let report: AgentReport;
+  try {
+    report = await deps.agent.performStep({ id: step.id, instruction: step.instruction });
+  } catch (error) {
+    // A harness fault is never an agent outcome (CLAUDE.md section 6); only its closed code
+    // is kept. Anything else the agent threw is the agent's failure on this step.
+    if (error instanceof PlanHarnessFault)
+      return { kind: "harness-halt", stepId: step.id, code: error.code };
+    return { kind: "agent-failed", stepId: step.id };
+  }
+  const claim = typeof report?.claim === "string" ? report.claim : "";
+  const decided = await decide(deps.gate, step.id, claim, deps.runId);
+  // A hand-built plan can skip parsePlan: a done-check that omits its sealed seed never
+  // unlocks, whatever the gate adapter says (`seal.ts`).
+  const result: Decision =
+    missingSeedProblem(step.doneCheck.family, step.doneCheck.spec) === undefined
+      ? decided
+      : { verdict: "uncertain", accepted: false, reasonCodes: [DONE_CHECK_UNSEALED] };
+  return { kind: "decided", stepId: step.id, claim, result };
+}
+
 /**
- * Run a validated plan to a typed outcome. Throws on an invalid plan or a `maxRounds` that is
- * not a positive integer (caller bugs, never a run outcome). An agent that throws ends the run
- * as AGENT_FAILED for that step, with the trace of the rounds before it; that round has no
- * gate result, so it adds no trace entry and unlocks nothing. A `PlanHarnessFault` thrown the
- * same way ends it as HARNESS_HALT instead, with the fault's code.
+ * Run a validated plan to a typed outcome. Throws on an invalid plan, a `maxRounds` that is
+ * not a positive integer, a `parallel` outside `1..MAX_PARALLEL`, or `observer` with
+ * `parallel > 1` (caller bugs, never a run outcome). Each round runs up to `parallel` ready
+ * steps concurrently and waits for all steps in the wave to settle; any sibling whose agent
+ * returned a report receives its real gate decision. A `PlanHarnessFault` takes precedence over
+ * agent/gate failures in the same wave; otherwise the first non-unlocked step in wave order sets
+ * the outcome. An agent that throws never goes to the gate, adds no trace entry, and unlocks
+ * nothing.
  */
 export async function runPlan(plan: Plan, deps: RunDeps): Promise<RunResult> {
   const valid = validatePlan(plan);
   if (!valid.ok) throw new Error(`runPlan: invalid plan (${valid.code}: ${valid.detail})`);
   if (!isPositiveInteger(deps.maxRounds))
     throw new Error("runPlan: maxRounds must be a positive integer");
+  const parallel = deps.parallel ?? 1;
+  if (!isPositiveInteger(parallel) || parallel > MAX_PARALLEL)
+    throw new Error(`runPlan: parallel must be an integer between 1 and ${MAX_PARALLEL}`);
+  if (parallel > 1 && deps.observer !== undefined)
+    throw new Error("runPlan: observer is not supported with parallel > 1");
   const trace: RoundTrace[] = [];
   const results = new Map<string, Pick<GateResult, "verdict" | "accepted">>();
   const order: string[] = [];
@@ -282,8 +345,8 @@ export async function runPlan(plan: Plan, deps: RunDeps): Promise<RunResult> {
     const verified = verifiedSteps(results);
     if (verified.size === plan.steps.length) return finish({ kind: "ALL_VERIFIED" });
     const runnable = nextRunnable(plan, verified);
-    const step = runnable[0];
-    if (step === undefined) return finish({ kind: "NO_PROGRESS", remaining: remaining(verified) });
+    if (runnable.length === 0)
+      return finish({ kind: "NO_PROGRESS", remaining: remaining(verified) });
     if (round > deps.maxRounds)
       return finish({
         kind: "ROUND_LIMIT",
@@ -291,50 +354,62 @@ export async function runPlan(plan: Plan, deps: RunDeps): Promise<RunResult> {
         remaining: remaining(verified),
       });
 
+    const batch = runnable.slice(0, parallel);
     const observer = deps.observer;
-    const stepId = step.id;
-    if (observer !== undefined) tell(() => observer.stepStarted(round, stepId));
-    let report: AgentReport;
-    try {
-      report = await deps.agent.performStep({ id: step.id, instruction: step.instruction });
-    } catch (error) {
-      // A harness fault is never an agent outcome (CLAUDE.md section 6); only its closed code
-      // is kept. Anything else the agent threw is the agent's failure on this step.
-      if (error instanceof PlanHarnessFault)
-        return finish({ kind: "HARNESS_HALT", stepId: step.id, code: error.code });
-      return finish({ kind: "AGENT_FAILED", stepId: step.id });
-    }
-    const claim = typeof report?.claim === "string" ? report.claim : "";
-    const decided = await decide(deps.gate, step.id, claim, deps.runId);
-    // A hand-built plan can skip parsePlan: a done-check that omits its sealed seed never
-    // unlocks, whatever the gate adapter says (`seal.ts`).
-    const result: Decision =
-      missingSeedProblem(step.doneCheck.family, step.doneCheck.spec) === undefined
-        ? decided
-        : { verdict: "uncertain", accepted: false, reasonCodes: [DONE_CHECK_UNSEALED] };
-    results.set(step.id, result);
-    const unlocked = verifiedSteps(results).has(step.id);
-    if (unlocked) order.push(step.id);
-    const decidedRound: RoundTrace = {
-      round,
-      stepId: step.id,
-      claim,
-      verdict: result.verdict,
-      accepted: result.accepted,
-      reasonCodes: [...result.reasonCodes],
-      unlocked,
-    };
-    trace.push(decidedRound);
     if (observer !== undefined) {
-      const seen = frozenRound(decidedRound);
-      tell(() => observer.roundDecided(seen));
+      // Only reachable with parallel === 1 (`batch.length === 1`).
+      const stepId = (batch[0] as Step).id;
+      tell(() => observer.stepStarted(round, stepId));
     }
-    if (unlocked) continue;
-    return finish(
-      result.verdict === "refuted"
-        ? { kind: "STEP_REFUTED", stepId: step.id }
-        : { kind: "STEP_UNCERTAIN", stepId: step.id },
-    );
+
+    const settled = await Promise.all(batch.map((step) => runStep(step, deps)));
+
+    let harnessHalt: Extract<RunOutcome, { kind: "HARNESS_HALT" }> | undefined;
+    let firstFailure:
+      | Extract<RunOutcome, { kind: "AGENT_FAILED" | "STEP_REFUTED" | "STEP_UNCERTAIN" }>
+      | undefined;
+
+    for (const stepResult of settled) {
+      if (stepResult.kind === "harness-halt") {
+        if (harnessHalt === undefined)
+          harnessHalt = {
+            kind: "HARNESS_HALT",
+            stepId: stepResult.stepId,
+            code: stepResult.code,
+          };
+        continue;
+      }
+      if (stepResult.kind === "agent-failed") {
+        if (firstFailure === undefined)
+          firstFailure = { kind: "AGENT_FAILED", stepId: stepResult.stepId };
+        continue;
+      }
+      results.set(stepResult.stepId, stepResult.result);
+      const unlocked = verifiedSteps(results).has(stepResult.stepId);
+      if (unlocked) order.push(stepResult.stepId);
+      const decidedRound: RoundTrace = {
+        round,
+        stepId: stepResult.stepId,
+        claim: stepResult.claim,
+        verdict: stepResult.result.verdict,
+        accepted: stepResult.result.accepted,
+        reasonCodes: [...stepResult.result.reasonCodes],
+        unlocked,
+      };
+      trace.push(decidedRound);
+      if (observer !== undefined) {
+        const seen = frozenRound(decidedRound);
+        tell(() => observer.roundDecided(seen));
+      }
+      if (!unlocked && firstFailure === undefined)
+        firstFailure =
+          stepResult.result.verdict === "refuted"
+            ? { kind: "STEP_REFUTED", stepId: stepResult.stepId }
+            : { kind: "STEP_UNCERTAIN", stepId: stepResult.stepId };
+    }
+
+    if (harnessHalt !== undefined) return finish(harnessHalt);
+    if (firstFailure !== undefined) return finish(firstFailure);
   }
 }
 
@@ -516,6 +591,8 @@ export interface ApprovedRunDeps {
   /** Builds the gate adapter from the approved registry (e.g. `planGate`). Called only on approval. */
   readonly makeGate: (tasks: TaskRegistry) => StepGate;
   readonly maxRounds: number;
+  /** Maximum ready steps to run concurrently per round (default 1). */
+  readonly parallel?: number;
   /** As `RunDeps.runId`: every gate result must be about this run. */
   readonly runId?: string;
 }
@@ -538,6 +615,7 @@ export async function runApprovedPlan(
     agent: deps.agent,
     gate: deps.makeGate(approval.tasks),
     maxRounds: deps.maxRounds,
+    ...(deps.parallel === undefined ? {} : { parallel: deps.parallel }),
     ...(deps.runId === undefined ? {} : { runId: deps.runId }),
   });
   return { approved: true, ...run };
