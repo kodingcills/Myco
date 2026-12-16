@@ -13,7 +13,6 @@ import { Worker } from "node:worker_threads";
 const REPO = fileURLToPath(new URL("../../../", import.meta.url));
 export const EXAMPLES = join(REPO, "examples", "planner");
 export const EXAMPLE_PLAN = join(EXAMPLES, "plan.json");
-const CLI = new URL("../../../src/planner/cli.ts", import.meta.url).href;
 const WORKER = new URL("./paused-plan-run.worker.mjs", import.meta.url);
 
 export type Held = { readonly kind: "held"; readonly at: string };
@@ -78,7 +77,7 @@ export function startPausedRun(options: RunOptions): PausedRun {
   const shared = new SharedArrayBuffer(4);
   const gate = new Int32Array(shared);
   const worker = new Worker(WORKER, {
-    workerData: { cli: CLI, argv, shared },
+    workerData: { argv, shared },
     // tsx would otherwise keep a compile cache in the temp dir, outside the run's own place.
     env: { ...process.env, MYCO_PLANNER_SEAL_STORE: place.seals, TSX_DISABLE_CACHE: "1" },
   });

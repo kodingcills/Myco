@@ -6,7 +6,7 @@ import { parentPort, workerData } from "node:worker_threads";
 import { register } from "tsx/esm/api";
 
 register();
-const { planRunMain } = await import(workerData.cli);
+const { planRunMain } = await import("../../../src/planner/cli.ts");
 const gate = new Int32Array(workerData.shared);
 
 const hold = (at) => {
