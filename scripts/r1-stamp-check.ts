@@ -2,11 +2,23 @@
  * The run-stamp check for scripts/r1-evidence-drive.sh (#1158 round 2, B2). The driver runs it
  * after the launch and writes a RECORD.md line only when it exits 0:
  *
- *   tsx scripts/r1-stamp-check.ts RUN_DIR RUN_ID TASK_ID ARM LAUNCHED
+ *   tsx scripts/r1-stamp-check.ts RUN_DIR RUN_ID TASK_ID ARM LAUNCHED [MODE]
  *
  * LAUNCHED is what the driver itself did (#1186 round 3, B3): `host` for a launch on the host,
  * or the runner digest (`sha256:<64 hex>`) it resolved with `docker image inspect` and passed to
  * the launcher. The stamp must match it (exit 33 otherwise).
+ *
+ * MODE (#1399) is the driver's mode and chooses the pre-registration the check holds the trial
+ * to: omitted or `r1`, R1's `R1_CURRENT_PREREG` (as before #1399); `r2`, R2's `R2_CURRENT_PREREG`
+ * (src/benchmark/upstream/prereg.ts). Anything else is usage (exit 2). Only the driver chooses it,
+ * on argv; nothing the runner writes (the run dir, the stamp or the ledger) is consulted. Before
+ * any check the script writes one line on stderr naming what it read, which the driver copies to
+ * the run's progress.log:
+ *
+ *   STAMP_PREREG mode <r1|r2> file <repo path> sha256 <file sha256> status <status|none>
+ *     fleet <imageDigest|absent|invalid> runner <runnerImageDigest|absent|invalid>
+ *
+ * (one line). The file's SHA-256 is of the exact bytes the checks below parse.
  *
  * The stamp is checked exactly as the grader checks it (`runStampProblems` in
  * src/benchmark/upstream/r1-grade.ts: schema, the `runStampSha256` digest, run, task, result
@@ -37,11 +49,18 @@
  *      `harness.runner.runnerImageDigest`, or that registration is not a `sha256:<64 hex>`
  *      string, so the placeholder PENDING_REBUILD_FROM_MAIN refuses every runner trial. Only a
  *      proven host launch of arm (a) or (b) records null and is not held to the registration)
+ *   35 RUNNER_IMAGE_DIGEST_NOT_IN_PREREG (#1399, MODE r2 only: the R2 pre-registration has no
+ *      `harness.runner.runnerImageDigest` field at all, as the unfrozen draft has none; every
+ *      check of 33 that needs no registration still runs first and refuses 33. Fail closed: no
+ *      R2 runner trial passes until the R2 pre-registration pins a runner digest)
  *   2  usage
+ *
+ * In "the current pre-registration" above, read the file MODE chooses.
  */
+import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { basename, join, resolve } from "node:path";
-import { R1_CURRENT_PREREG } from "../src/benchmark/upstream/prereg.ts";
+import { R1_CURRENT_PREREG, R2_CURRENT_PREREG } from "../src/benchmark/upstream/prereg.ts";
 import {
   DESKTOP_LEDGER_FILE,
   RUN_STAMP_FILE,
@@ -68,6 +87,7 @@ const REFUSALS = {
   RUNNER_HOST_NOT_LINUX: 31,
   RUNNER_USERNS_BLOCKED: 32,
   RUNNER_IMAGE_DIGEST_NOT_REGISTERED: 33,
+  RUNNER_IMAGE_DIGEST_NOT_IN_PREREG: 35,
 } as const;
 
 function refuse(code: keyof typeof REFUSALS): never {
@@ -75,11 +95,53 @@ function refuse(code: keyof typeof REFUSALS): never {
   process.exit(REFUSALS[code]);
 }
 
-const [runDir, runId, taskId, arm, launched, ...extra] = process.argv.slice(2);
-if (!runDir || !runId || !taskId || !arm || launched === undefined || extra.length > 0) {
-  process.stderr.write("Usage: r1-stamp-check.ts RUN_DIR RUN_ID TASK_ID ARM LAUNCHED\n");
+const [runDir, runId, taskId, arm, launched, mode = "r1", ...extra] = process.argv.slice(2);
+if (
+  !runDir ||
+  !runId ||
+  !taskId ||
+  !arm ||
+  launched === undefined ||
+  (mode !== "r1" && mode !== "r2") ||
+  extra.length > 0
+) {
+  process.stderr.write("Usage: r1-stamp-check.ts RUN_DIR RUN_ID TASK_ID ARM LAUNCHED [r1|r2]\n");
   process.exit(2);
 }
+
+// #1399: the pre-registration the driver's mode names, read once; the hash and the checks below
+// both use these bytes.
+const preregPath = mode === "r2" ? R2_CURRENT_PREREG : R1_CURRENT_PREREG;
+const preregBytes = readFileSync(join(REPO_ROOT, preregPath));
+const prereg = JSON.parse(preregBytes.toString("utf8")) as {
+  status?: unknown;
+  harness?: { provider?: { imageDigest?: unknown }; runner?: { runnerImageDigest?: unknown } };
+};
+const SHA256_DIGEST = /^sha256:[0-9a-f]{64}$/;
+const runnerSection: unknown = prereg.harness?.runner;
+const runnerPinned =
+  !!runnerSection &&
+  typeof runnerSection === "object" &&
+  !Array.isArray(runnerSection) &&
+  Object.hasOwn(runnerSection, "runnerImageDigest");
+const shown = (present: boolean, v: unknown) =>
+  !present ? "absent" : typeof v === "string" && SHA256_DIGEST.test(v) ? v : "invalid";
+const fleetDigest = prereg.harness?.provider?.imageDigest;
+const preregLine = [
+  "STAMP_PREREG mode",
+  mode,
+  "file",
+  preregPath,
+  "sha256",
+  createHash("sha256").update(preregBytes).digest("hex"),
+  "status",
+  typeof prereg.status === "string" && /^[a-z]+$/.test(prereg.status) ? prereg.status : "none",
+  "fleet",
+  shown(fleetDigest !== undefined, fleetDigest),
+  "runner",
+  shown(runnerPinned, prereg.harness?.runner?.runnerImageDigest),
+].join(" ");
+process.stderr.write(`${preregLine}\n`);
 
 let text: string;
 try {
@@ -115,10 +177,6 @@ if (
 )
   refuse("RECORDING_UPDATE_NOT_OFF");
 if (problems.length > 0) refuse("STAMP_INVALID");
-
-const prereg = JSON.parse(readFileSync(join(REPO_ROOT, R1_CURRENT_PREREG), "utf8")) as {
-  harness?: { provider?: { imageDigest?: unknown }; runner?: { runnerImageDigest?: unknown } };
-};
 
 // v6: every desktop the run started ran the pre-registered fleet image digest.
 let ledger: string | null = null;
@@ -179,6 +237,15 @@ if (arm === "self-check") {
 // or on arm (c), a malformed or contradictory `runnerHost`, a driver mismatch, a registration
 // mismatch, or a registration that is not a sha256 digest (the placeholder) refuses. It runs
 // after arm (c)'s runnerHost check, so a non-Linux or missing runnerHost still reads 31 or 32.
+// #1399: an R2 pre-registration with no runner digest field (the unfrozen draft) fails closed
+// with its own code, after the checks that need no registration (the stamp against LAUNCHED as
+// the only digest it may name), which still read 33. R1 mode is unchanged: a v7 without the
+// field refuses 33 as before.
+if (mode === "r2" && !runnerPinned) {
+  if (runnerImageProblems(stamp, launched, { launched }).length > 0)
+    refuse("RUNNER_IMAGE_DIGEST_NOT_REGISTERED");
+  refuse("RUNNER_IMAGE_DIGEST_NOT_IN_PREREG");
+}
 if (runnerImageProblems(stamp, prereg.harness?.runner?.runnerImageDigest, { launched }).length > 0)
   refuse("RUNNER_IMAGE_DIGEST_NOT_REGISTERED");
 

@@ -2884,7 +2884,15 @@ describe("r1-public-prereg-v6.json (lead rulings 2026-12-07 15:2xZ, 17:0xZ, 17:1
           [join(ROOT, "scripts/r1-stamp-check.ts"), runDir, "r1-x-t", "t", "no-gate", "host"],
           { cwd: ROOT, encoding: "utf8", timeout: 30_000 },
         );
-        return { status: r.status, stderr: r.stderr };
+        // #1399: the check first names the pre-registration it read, here R1's exact bytes
+        // (called as before, with no mode); the refusal code follows it.
+        const v7Bytes = readFileSync(join(ROOT, R1_CURRENT_PREREG));
+        const v7 = JSON.parse(v7Bytes.toString("utf8")) as {
+          harness: { provider: { imageDigest: string }; runner: { runnerImageDigest: string } };
+        };
+        const preregLine = `STAMP_PREREG mode r1 file ${R1_CURRENT_PREREG} sha256 ${createHash("sha256").update(v7Bytes).digest("hex")} status frozen fleet ${v7.harness.provider.imageDigest} runner ${v7.harness.runner.runnerImageDigest}\n`;
+        expect(r.stderr.startsWith(preregLine), r.stderr).toBe(true);
+        return { status: r.status, stderr: r.stderr.slice(preregLine.length) };
       } finally {
         rmSync(dirname(runDir), { recursive: true, force: true });
       }
