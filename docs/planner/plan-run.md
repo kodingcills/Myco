@@ -679,12 +679,20 @@ order. The log is `myco.planner.c1-guest-log/1`: the run and step, and per forwa
   `background_occluded`, `background_uipi_blocked`, `tool_invocation_failed`, `other`),
   `effect` (`applied`, `unverifiable`, `refused`, `other`), `path` (`pixel`, `key_events`,
   `key_events_fg`), `eventKind` (`key_combo` when Cua parsed the key as a chord, or `other`),
-  `foregroundRestored` and `verified`; null when the channel gave none it could check;
+  `foregroundRestored` and `verified`; null when the channel gave none it could check. Beside
+  `code: "other"` only, `unlistedCode` (#1406) keeps the code Cua sent, lowercased, every
+  character outside `a-z0-9_` replaced by `_`, at most 48 characters. On an error answer only,
+  `note` keeps Cua's message text, non-printable characters replaced by spaces, whitespace
+  collapsed, at most 160 characters. Both are for the operator: they live only here, in the
+  guest log, and the agent's reply stays the closed outcome code;
 - `windowsBefore` and `windowsAfter` (#1344; a key only, else null): Cua's window list just before
   the key and right after Cua answered: whether the Calc window the run drives is listed, the
   number of other Calc windows (a dialog) and other windows, the kind listed first, and the kind
   Cua marks as the foreground window (`unknown` when its entries carry no such flag). Null when
-  the list cannot be read, which never halts or fails the run;
+  the list cannot be read, which never halts or fails the run. A list Cua refused (an error
+  answer, #1406) is `{refused}` instead: the refusal as one `cua` attempt class, with its
+  `code`, any `unlistedCode` and its `note`, checked the same way. It is still no list: the save
+  check treats it as null. Like the attempts' fields, it is for the operator only;
 - `saveTaken` (#1344; a Save chord only, else null): whether the Save took. It is judged when
   Calc's flag read `true` just before the Save, or when it read `false` while an edit typed in
   the step (a `type_text` or a printable key) was still pending. So `saveTaken: false` with
@@ -709,8 +717,24 @@ order. The log is `myco.planner.c1-guest-log/1`: the run and step, and per forwa
   `cellSame`, whether its content is unchanged (compared by digest on the host; no digest or
   text is logged). `screenshot`: the guest path of a screenshot myco-agent saved after the key,
   under `C:\myco\plan-shots\<runId>\`. `modifier`: the verdict (see "The key trace" below).
-  `editPending`: whether the host had a typed edit pending in the cell editor at the key. Any
-  reading that failed is null.
+  `editPending`: whether the host had a typed edit pending in the cell editor at the key.
+  `modifiedBefore` and `modifiedAfter`, `cellMoved`, `focusBefore` and `focusAfter`, and
+  `arrival` (#1344): see "The key trace" below. Any reading that failed is null.
+
+### Keys as Cua takes them (#1344)
+
+Cua's `press_key` takes one key name in `key` and the modifiers in a separate `modifiers` array
+(`ctrl`, `shift`, `alt`, `win`); the schema is pinned in
+`test/baseline/fixtures/cua-press-key-schema.json`. Key probe 3 found the harness sending
+`key: "ctrl+s"`, which Cua's foreground path typed as a plain `s`. So the Cua channel now sends a
+chord as `{key: "s", modifiers: ["ctrl"]}`, on the background attempt and the foreground
+escalation alike, and a named key by Cua's name (`enter` as `return`). Meta sent as Ctrl (#1339)
+reaches Cua as `modifiers: ["ctrl"]`. A key Cua cannot express halts `guest-key-unmapped`
+before anything is sent.
+
+A chord with Ctrl, Alt or Win is sent without `x`/`y`: in Cua's schema a point means "click
+there, then send the key", and a click before a chord can move the cell or end an edit before
+the chord arrives. A plain key and a Shift-only chord keep the point, as before.
 
 ### The key trace (#1359)
 
@@ -722,11 +746,25 @@ before and after. The `modifier` verdict is judged at the first key-down of the 
 `held` (exactly the modifiers the key needs), `dropped` (one missing: Ctrl+S arrived as `s`),
 `extra` (another one held too, including a plain key that arrived with one held: `s` with a
 stuck Ctrl is Ctrl+S to Calc), `none-needed` (a plain key with none held, or with no key-down
-seen, no trace or no reading), `no-key-events` (no key-down of the key was seen: a key posted to
-Calc's window rather than injected is invisible to the hook), or `unreadable` (no trace, or no
-reading of the modifiers held before the key). The modifiers a key needs are the ones it names
-plus a capital letter's implied Shift: `A` needs Shift, so it can be `held`, `dropped`, `extra`,
-`no-key-events` or `unreadable`, never `none-needed`.
+seen, no trace or no reading), `hook-saw-none` (the hook saw no key-down of the key; #1344
+renamed it from `no-key-events`), or `unreadable` (no trace, or no reading of the modifiers
+held before the key). The modifiers a key needs are the ones it names plus a capital letter's
+implied Shift: `A` needs Shift, so it can be `held`, `dropped`, `extra`, `hook-saw-none` or
+`unreadable`, never `none-needed`.
+
+`hook-saw-none` does not mean nothing arrived. Key probe 3 (#1344) recorded 0 hook events for
+keys that visibly landed: Cua's foreground path posts keys to the window, and the hook never
+sees a posted key. So the trace also reads, before and after each foreground key, effects that
+a delivered key leaves whether or not the hook saw it: Calc's modified flag (`modifiedBefore`,
+`modifiedAfter`), the active cell's address (`cellMoved`, by digest), and the UI Automation
+control type of the focused element (`focusBefore`, `focusAfter`, a number in 50000-50040),
+beside the caret and the cell digest it already read. The record's `arrival` sums them up:
+`hook-saw-key` (the hook saw the key's own key-down), `effect-seen` (the hook saw nothing, but
+the flag, cell, address, focus or caret changed: delivered, whatever its effect), `no-effect-seen`
+(every reading was taken and none changed: not delivered, or delivered with no visible effect),
+or `unreadable` (some reading is missing and none changed). `arrival` is observation only: it is
+logged and it never lifts or adds a halt. A chord whose `modifier` is `hook-saw-none` still
+halts `guest-chord-unverified` unless it is a Save that took.
 
 Only a Save that took (`saveTaken: true`) verifies a key's effect on its own; whatever the
 trace says, it never halts. Otherwise, after the key is logged, the checks run in this order:
@@ -737,12 +775,12 @@ trace says, it never halts. Otherwise, after the key is logged, the checks run i
 2. A Save seen not to take (`saveTaken: false`) with no Calc dialog listed before it: halt
    `guest-save-not-taken` (#1344, #1348).
 3. A key that names a modifier itself (`ctrl+z`, `shift+tab`; not a plain key or a capital's
-   implied Shift), delivered in the foreground, whose verdict is `no-key-events` or `unreadable`
+   implied Shift), delivered in the foreground, whose verdict is `hook-saw-none` or `unreadable`
    (or whose trace record was off the closed lists): halt `guest-chord-unverified` (#1361). The
    harness cannot say Calc got the key the policy judged.
 
 Anything else goes on as the agent's action: a `held` chord, a `none-needed` plain key, a
-capital letter that is `held`, `no-key-events` or `unreadable`, a plain key or a capital whose
+capital letter that is `held`, `hook-saw-none` or `unreadable`, a plain key or a capital whose
 trace record was off the closed lists (neither names a modifier, so check 3 does not apply), a
 key delivered in the background (no trace), and a `held` Save seen not to take with a Calc
 dialog listed before it (logged `saveTaken: false`). Whether the cell was being edited or
@@ -1092,7 +1130,10 @@ myco-agent file reader. Rulings on #1224 (outer loop 2026-12-11 04:20Z and 06:02
   chord the policy ALLOWED with its Meta written as Ctrl (`c1GuestKey`: `cmd+s` goes to Cua as
   `ctrl+s`), and the guest does what the policy counted. Ctrl and Meta together is never
   allowed, so the rewrite cannot turn a refused chord into an allowed one; every other action
-  is sent as it came. The C1 sweep (the API arm) is not policed and is unchanged.
+  is sent as it came. The C1 sweep (the API arm) is not policed and is unchanged: it sends a
+  Meta, Cmd or Super chord as Cua's `modifiers: ["win"]` (#1344), so an API-arm Cmd+S reaches
+  Windows as Win+S, not Calc's Save. A head-to-head that compares the two arms must say so in its
+  like-for-like note.
 - **The policy scope (ruling 2).** `documentDir` is the guest run folder, judged through its
   host side, the run directory `<evidence-root>/<runId>/`, where every captured file lands at
   the same relative path. `originalDocument` is the step's sealed fixture there
@@ -1327,12 +1368,13 @@ coordinator ruling on #1327 round 1). It was listed as the agent's at 87aa964a.
 | The step's first screenshot fails | `guest-setup-screenshot` | harness |
 | A later screenshot fails | `guest-screenshot` | harness |
 | The channel throws on an action, or answers no known outcome | `guest-execute` | harness |
-| The delivery layer refuses to route a valid action (`routing-refused`) | `guest-routing-refused` | harness |
+| A key the policy allows that Cua's `press_key` cannot express (one key name plus a `modifiers` array: no `backspace`, `insert`, F13 and up, or punctuation); checked before anything is sent, so nothing lands (#1344) | `guest-key-unmapped` | harness |
+| The delivery layer refuses to route a valid action (`routing-refused`); the action is logged first, with Cua's answer, read back as nothing (#1406) | `guest-routing-refused` | harness |
 | A watched file's read-back fails or answers no bytes | `guest-readback` | harness |
 | A delivered Save chord on a document Calc flagged modified, with no dialog listed before it, neither changes the copy nor clears the flag within the settle reads (#1344) | `guest-save-not-taken` | harness |
 | A foreground escalation where Calc's window could not be raised and verified to hold the foreground (another window holds it, or the foreground cannot be read); the key is not sent (#1350) | `guest-foreground-unverified` | harness |
 | A foreground key whose trace shows its own key arriving without every modifier it needs held (`dropped`: one it names, or a capital letter's implied Shift, so `A` seen without Shift halts too), or with another modifier held too (`extra`, a plain key with one held included), that did not save; checked before `guest-save-not-taken` (#1359) | `guest-chord-modifiers-wrong` | harness |
-| A foreground key that names a modifier, whose trace cannot confirm it (`no-key-events`, `unreadable`, or a record off the closed lists), and that was not a Save that took; checked after `guest-save-not-taken` (#1361) | `guest-chord-unverified` | harness |
+| A foreground key that names a modifier, whose trace cannot confirm it (`hook-saw-none`, `unreadable`, or a record off the closed lists), and that was not a Save that took; checked after `guest-save-not-taken` (#1361) | `guest-chord-unverified` | harness |
 | The host filesystem fails at the disk check or while the read-back lands, with any errno but ENOTDIR or ENAMETOOLONG (and ENOENT at the check) | `host-landing-io` | harness |
 | A `delivered-stalled` action (the input landed, unconfirmed) | (none) | goes on: read back and landed |
 | A watched file's read-back is over the cap | (none) | agent: `AGENT_FAILED` |
