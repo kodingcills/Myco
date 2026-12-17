@@ -3801,7 +3801,8 @@ interface PreregTrial {
   r2RegisteredRunnerDigest?: string;
   stampCheck?: string;
   driver?: string;
-  stamp?: string;
+  /** The stub stamp; null: none written (default: a valid stamp for the arm). */
+  stamp?: string | null;
 }
 interface PreregResult {
   status: number | null;
@@ -4038,6 +4039,12 @@ describe("#1399: the stamp check reads the pre-registration of the driver's mode
     expect(r2DraftStampMismatchStill33()).toBe(true);
   });
 
+  it("a stamp refusal before the pre-registration is read (20) logs STAMP_PREREG none", () => {
+    const t = preregTrial({ mode: "r2", ledgerDigest: R2_FLEET_DIGEST, stamp: null });
+    expect(t.status, t.stderr).toBe(20);
+    expect(t.preregLine).toBe("STAMP_PREREG none");
+  });
+
   it("the stamp check refuses any MODE but r1 or r2 as usage (exit 2)", () => {
     for (const mode of ["r3", "", "R2", "r2 "]) {
       const r = spawnSync(
@@ -4139,7 +4146,7 @@ describe("#1399: named mutants", SLOW, () => {
   it("mutant: the binding checks skipped before 35 fails the still-33 test", () => {
     const m = checkMutant(
       "r2-unpinned-no-binding",
-      '  if (runnerImageProblems(stamp, launched, { launched }).length > 0)\n    refuse("RUNNER_IMAGE_DIGEST_NOT_REGISTERED");\n',
+      '  if (runnerImageProblems(stamp, launched, driverDid).length > 0)\n    refuse("RUNNER_IMAGE_DIGEST_NOT_REGISTERED");\n',
       "",
     );
     expect(r2DraftStampMismatchStill33({ stampCheck: m })).toBe(false);
@@ -4155,7 +4162,7 @@ describe("#1399: named mutants", SLOW, () => {
   });
 
   it("mutant: the STAMP_PREREG line not copied to progress.log fails the R2 pass test", () => {
-    const m = driverMutant("no-prereg-note", 'note "${stamp_prereg:-STAMP_PREREG unknown}"', ":");
+    const m = driverMutant("no-prereg-note", 'note "${stamp_prereg:-STAMP_PREREG none}"', ":");
     expect(r2PassesOnR2Digest({ driver: m })).toBe(false);
   });
 

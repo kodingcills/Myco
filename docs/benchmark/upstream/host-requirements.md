@@ -160,7 +160,8 @@ MYCO_R1_CLAUDE_CONFIG_DIR=<claude config dir> \
     file.
   - The check's stderr is kept in `drive-logs/<run id>/stamp-check.log`. Its `STAMP_PREREG` line
     (mode, file, the file's SHA-256, its status and the digests it registers) is copied to
-    `progress.log`, on a refusal too.
+    `progress.log`, on a refusal too. The check reads the file only once the stamp itself has
+    passed, so a refusal from 20 to 29 logs `STAMP_PREREG none`.
 - **Arms (a) (`no-gate`) and (b) (`gate-before-done`)** are unaffected when
   `MYCO_R1_RUNNER_IMAGE` is unset, and may also run through the Linux runner image when set.
 

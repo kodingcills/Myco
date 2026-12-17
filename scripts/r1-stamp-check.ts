@@ -11,9 +11,10 @@
  * MODE (#1399) is the driver's mode and chooses the pre-registration the check holds the trial
  * to: omitted or `r1`, R1's `R1_CURRENT_PREREG` (as before #1399); `r2`, R2's `R2_CURRENT_PREREG`
  * (src/benchmark/upstream/prereg.ts). Anything else is usage (exit 2). Only the driver chooses it,
- * on argv; nothing the runner writes (the run dir, the stamp or the ledger) is consulted. Before
- * any check the script writes one line on stderr naming what it read, which the driver copies to
- * the run's progress.log:
+ * on argv; nothing the runner writes (the run dir, the stamp or the ledger) is consulted. It
+ * reads the file where it always read R1's, once the stamp itself has passed (codes 20 to 29
+ * come first and read none), and then writes one line on stderr naming what it read, which the
+ * driver copies to the run's progress.log:
  *
  *   STAMP_PREREG mode <r1|r2> file <repo path> sha256 <file sha256> status <status|none>
  *     fleet <imageDigest|absent|invalid> runner <runnerImageDigest|absent|invalid>
@@ -109,39 +110,9 @@ if (
   process.exit(2);
 }
 
-// #1399: the pre-registration the driver's mode names, read once; the hash and the checks below
-// both use these bytes.
+// #1399: the pre-registration the driver's mode names. It is read where R1's always was, once
+// the stamp itself has passed (so a refusal from 20 to 29 reads none).
 const preregPath = mode === "r2" ? R2_CURRENT_PREREG : R1_CURRENT_PREREG;
-const preregBytes = readFileSync(join(REPO_ROOT, preregPath));
-const prereg = JSON.parse(preregBytes.toString("utf8")) as {
-  status?: unknown;
-  harness?: { provider?: { imageDigest?: unknown }; runner?: { runnerImageDigest?: unknown } };
-};
-const SHA256_DIGEST = /^sha256:[0-9a-f]{64}$/;
-const runnerSection: unknown = prereg.harness?.runner;
-const runnerPinned =
-  !!runnerSection &&
-  typeof runnerSection === "object" &&
-  !Array.isArray(runnerSection) &&
-  Object.hasOwn(runnerSection, "runnerImageDigest");
-const shown = (present: boolean, v: unknown) =>
-  !present ? "absent" : typeof v === "string" && SHA256_DIGEST.test(v) ? v : "invalid";
-const fleetDigest = prereg.harness?.provider?.imageDigest;
-const preregLine = [
-  "STAMP_PREREG mode",
-  mode,
-  "file",
-  preregPath,
-  "sha256",
-  createHash("sha256").update(preregBytes).digest("hex"),
-  "status",
-  typeof prereg.status === "string" && /^[a-z]+$/.test(prereg.status) ? prereg.status : "none",
-  "fleet",
-  shown(fleetDigest !== undefined, fleetDigest),
-  "runner",
-  shown(runnerPinned, prereg.harness?.runner?.runnerImageDigest),
-].join(" ");
-process.stderr.write(`${preregLine}\n`);
 
 let text: string;
 try {
@@ -177,6 +148,38 @@ if (
 )
   refuse("RECORDING_UPDATE_NOT_OFF");
 if (problems.length > 0) refuse("STAMP_INVALID");
+
+// #1399: read once; the hash and the checks below both use these bytes.
+const preregBytes = readFileSync(join(REPO_ROOT, preregPath));
+const prereg = JSON.parse(preregBytes.toString("utf8")) as {
+  status?: unknown;
+  harness?: { provider?: { imageDigest?: unknown }; runner?: { runnerImageDigest?: unknown } };
+};
+const SHA256_DIGEST = /^sha256:[0-9a-f]{64}$/;
+const runnerSection: unknown = prereg.harness?.runner;
+const runnerPinned =
+  !!runnerSection &&
+  typeof runnerSection === "object" &&
+  !Array.isArray(runnerSection) &&
+  Object.hasOwn(runnerSection, "runnerImageDigest");
+const shown = (present: boolean, v: unknown) =>
+  !present ? "absent" : typeof v === "string" && SHA256_DIGEST.test(v) ? v : "invalid";
+const fleetDigest = prereg.harness?.provider?.imageDigest;
+const preregLine = [
+  "STAMP_PREREG mode",
+  mode,
+  "file",
+  preregPath,
+  "sha256",
+  createHash("sha256").update(preregBytes).digest("hex"),
+  "status",
+  typeof prereg.status === "string" && /^[a-z]+$/.test(prereg.status) ? prereg.status : "none",
+  "fleet",
+  shown(fleetDigest !== undefined, fleetDigest),
+  "runner",
+  shown(runnerPinned, prereg.harness?.runner?.runnerImageDigest),
+].join(" ");
+process.stderr.write(`${preregLine}\n`);
 
 // v6: every desktop the run started ran the pre-registered fleet image digest.
 let ledger: string | null = null;
@@ -242,7 +245,8 @@ if (arm === "self-check") {
 // the only digest it may name), which still read 33. R1 mode is unchanged: a v7 without the
 // field refuses 33 as before.
 if (mode === "r2" && !runnerPinned) {
-  if (runnerImageProblems(stamp, launched, { launched }).length > 0)
+  const driverDid = { launched };
+  if (runnerImageProblems(stamp, launched, driverDid).length > 0)
     refuse("RUNNER_IMAGE_DIGEST_NOT_REGISTERED");
   refuse("RUNNER_IMAGE_DIGEST_NOT_IN_PREREG");
 }

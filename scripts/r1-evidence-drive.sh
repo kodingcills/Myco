@@ -115,7 +115,8 @@
 #   freezing swaps that constant. The check's stderr is kept in drive-logs/<run id>/
 #   stamp-check.log, and its `STAMP_PREREG mode ... file ... sha256 ...` line (the file, its
 #   SHA-256, its status and the digests it registers) is copied to progress.log before the
-#   result, on a refusal too (`STAMP_PREREG unknown` if the check wrote none).
+#   result, on a refusal too (`STAMP_PREREG none` if the check read none: it reads the file
+#   only once the stamp itself has passed, so refusals 20 to 29 read none).
 # - Runner mode (#1186 round 2): after taking the lock and before the launch, the driver reads
 #   the runner image's RepoDigests with `docker image inspect` and passes the digest docker
 #   resolved for the requested repository to the launcher as --runner-image-digest, which seals
@@ -770,14 +771,15 @@ if [ -n "$runner_image" ]; then launched_as=$runner_digest; fi
 # R2's (R2_CURRENT_PREREG) with a trailing `r2`; R1 mode passes nothing more, so it reads
 # R1_CURRENT_PREREG as before. The check's stderr is kept in the run's drive log
 # (stamp-check.log), and its STAMP_PREREG line (which file, its SHA-256, the digests it
-# registers) is copied to progress.log, on a refusal too.
+# registers) is copied to progress.log, on a refusal too; `STAMP_PREREG none` when the check
+# refused before reading one (20 to 29).
 stamp_args=("$run_dir" "$run_id" "$task" "$arm" "$launched_as")
 if [ -n "$r2" ]; then stamp_args+=(r2); fi
 stamp_status=0
 stamp=$("$tsx" "$myco/scripts/r1-stamp-check.ts" "${stamp_args[@]}" 2>"$logs_dir/stamp-check.log") ||
   stamp_status=$?
 stamp_prereg=$(grep -m 1 '^STAMP_PREREG ' "$logs_dir/stamp-check.log" 2>/dev/null) || stamp_prereg=
-note "${stamp_prereg:-STAMP_PREREG unknown}"
+note "${stamp_prereg:-STAMP_PREREG none}"
 case "$stamp_status" in
   0) ;;
   20) refuse STAMP_MISSING 20 ;;
