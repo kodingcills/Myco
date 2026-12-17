@@ -884,8 +884,15 @@ They refuse the following as STATE_CORRUPT:
 - a file over 16 MiB;
 - an empty file;
 - bytes that are not UTF-8;
-- a control character other than tab, line feed and carriage return;
+- a control character other than tab, line feed and carriage return (C0, DEL and C1, NEL
+  among them);
+- a Unicode line or paragraph separator (U+2028, U+2029);
 - a carriage return without a line feed after it.
+
+Line ends count exactly. Most editors save a final line end, so `text.equals` on a file saved
+as `hello` plus a line end refutes `"hello"` unless the spec's text ends with `\n` or sets
+`collapseWhitespace`. `csv.table` with `rows` refutes a trailing blank line, which is an
+empty record.
 
 Neither reader takes a `seed`.
 
@@ -894,13 +901,13 @@ New check kinds:
 | Kind | Reader | Parameters | Holds when |
 |---|---|---|---|
 | `docx.tableCell` | `docx` | `table` (a number among the body's top-level tables, or `{ "header": text }`: the one table whose first row has a cell with that text), `row` (row 1 is the first row), `col` (a number, or the text of a first-row cell), `text` | The cell's text (its paragraphs joined with `\n`) equals `text` exactly. |
-| `docx.highlight` | `docx` | `text`, optional `color` (an exact hex, `A\|B`, or a colour class) | Every character of every occurrence of `text`, except spaces, carries a highlight (`w:highlight`, or shading `w:shd`, which is how LibreOffice exports highlighting). With `color`, the highlight is that colour. |
+| `docx.highlight` | `docx` | `text`, optional `color` (an exact hex, `A\|B`, or a colour class) | Every character of every occurrence of `text`, except spaces, carries a highlight (`w:highlight`, or a plain-fill shading `w:shd w:val="clear"`, which is how LibreOffice exports highlighting). Occurrences are searched in the body, its tables, and every header and footer. With `color`, the highlight is that colour. Without `color`, white (`w:highlight w:val="white"` or a white fill) is not a highlight. |
 | `docx.mediaDigest` | `docx` | `sha256` | A picture in the body, a header or a footer has bytes with that SHA-256. |
 | `pptx.mediaDigest` | `pptx` | `sha256`, optional `slides` | A picture or a media part on the selected slides (every slide when omitted) has bytes with that SHA-256. |
 | `xlsx.headerRow` | `xlsx-document` | `columns`, optional `row` (default 1) | The first worksheet's row holds exactly `columns`, in order, from column A, and nothing after them. |
 | `csv.table` | `csv` | `delimiter` (`,` `;` tab `\|`), `quoting` (`rfc4180` or `none`), `header`, optional `rows` | Read with that delimiter and quoting, the first record equals `header` exactly. With `rows`, the remaining records equal `rows` exactly, in order. |
 | `text.equals` | `text` | `text`, optional `caseInsensitive`, `collapseWhitespace` | The whole file equals `text`. |
-| `text.lineContains` | `text` | `text`, the same options | Some line contains `text`. |
+| `text.lineContains` | `text` | `text` (no line feed or carriage return in it), the same options | Some line contains `text`. |
 | `text.lineCount` | `text` | `lines` | The file has that many lines. A final line end does not start another line. |
 
 Comparison is exact unless a check says otherwise: whitespace, case and line ends all count.
@@ -911,20 +918,39 @@ Fail closed. A check answers unknown (the task: `uncertain`) when it cannot judg
 - a table with merged cells (`w:gridSpan` above 1, `w:vMerge`, `w:hMerge`, `w:gridBefore`,
   `w:gridAfter`), a nested table, ragged rows, or an ambiguous header;
 - a cell the layout walk cannot place in the reader's model;
-- a header cell the workbook reader does not render;
-- a highlight value outside Word's palette;
+- a header-row cell the workbook reader does not render, in the listed columns or after them
+  (a formula with no cached value, an error);
+- a highlight value outside Word's palette, a shading fill that is not hex, or an occurrence of
+  `text` that is only whitespace;
+- shading the gate cannot read: the pinned reader keeps a run shading's fill but not its
+  pattern, so version 4 reads every run shading's `w:val` in the body, styles, headers and
+  footers itself. If any is `nil`, no shading counts as a highlight (unknown). If any is a
+  pattern (`solid`, `pctNN`, stripes) or names none, the colour shown is not the fill, so
+  neither a shading nor its absence counts (unknown);
+- an occurrence of the highlight's `text` in a footnote, endnote or comment, where the reader
+  keeps no formatting;
+- `slides: "only"` on a deck of more than one slide;
 - a picture the reader cannot hash (linked, or with no embedded bytes);
 - a CSV record the stated dialect cannot read: the file ends inside quotes, a quote sits inside
   an unquoted field, or text follows a closing quote.
 
 A missing table, row, column or text, or a document with no picture, provably differs.
 
+Locating a table by `{ "header": text }` or a column by its header text compares the first-row
+cell's text after trimming spaces at both ends. The checked cell's own text is compared
+exactly.
+
+`docx.highlight` with a colour class never verifies: version 3's COLOR_CLASS rule turns any
+verified answer with a colour class into uncertain. Name an exact hex (or `A|B`) to verify.
+
 Highlighting on pptx is not offered: the pinned pptx reader does not read `a:highlight`.
 `xlsx.headerRow` reads the first worksheet only, as every `xlsx-document` check does.
 
 With a `seed`, the seed diff and version 3's audit leave out the new kinds' targets on both
 sides, as they do for the older kinds:
-- `docx.tableCell`: the checked cell (its text and its paragraphs);
+- `docx.tableCell`: the checked cell's text only. Its paragraphs stay in the comparison with
+  their text blanked, so a picture, a field or a note reference added inside the checked cell
+  still differs from the seed (#1415 round 1, B1);
 - `xlsx.headerRow`: the checked header row;
 - `docx.mediaDigest`: pictures with the checked digest;
 - `pptx.mediaDigest`: on the slides it names, pictures and media parts with the checked digest,
@@ -933,6 +959,10 @@ sides, as they do for the older kinds:
 Everything else must still match the seed. A checked cell that cannot be placed on both sides
 makes the diff unknown. That includes a table the instruction creates: the diff then answers
 uncertain, never verified.
+
+A picture whose digest a `docx.mediaDigest` or `pptx.mediaDigest` check names is left out
+everywhere the check reaches. So the seed diff does not see a duplicate or a moved copy of that
+picture.
 
 **Capture.** Each spec's `stateFile` is the guest path of the document, under
 `osworld/home/user/`, or the captured profile. The path comes from the task setup's own

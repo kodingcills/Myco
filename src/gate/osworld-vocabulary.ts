@@ -8,8 +8,10 @@
  *                      column by number or by header text) holds exactly the given text;
  *   xlsx.headerRow     the first worksheet's header row (row 1, or the named row) holds exactly
  *                      the listed column names, in order, from column A, and nothing after them;
- *   docx.highlight     every occurrence of the named text in a docx carries a highlight, of a
- *                      named colour class or exact value (any highlight when none is named);
+ *   docx.highlight     every occurrence of the named text in a docx (body, tables, headers,
+ *                      footers) carries a visible highlight, of a named colour class or exact
+ *                      value (any but white when none is named); shading counts only as a
+ *                      plain fill (`DocxShading`);
  *   docx.mediaDigest   a docx holds a picture whose bytes hash to the given SHA-256;
  *   pptx.mediaDigest   a pptx holds a picture or a media part whose bytes hash to the given
  *                      SHA-256, optionally on the named slides;
@@ -53,6 +55,7 @@ import {
 import type { OracleFamily, OracleOutput } from "./families.ts";
 import {
   childElements,
+  descendants,
   kid,
   kids,
   nsAttr,
@@ -163,6 +166,8 @@ const rows: Validator = (v) =>
   Array.isArray(v) &&
   v.every((r) => Array.isArray(r) && r.length > 0 && r.every((x) => typeof x === "string"));
 const fields: Validator = (v) => Array.isArray(v) && v.length > 0 && v.every(text);
+/** Text within one line: non-empty, no line feed or carriage return. */
+const lineText: Validator = (v) => str(v) && !/[\r\n]/.test(v as string);
 
 // ---------------------------------------------------------------------------
 // Shared helpers
@@ -251,10 +256,24 @@ export interface DocxTableLayout {
   readonly cells: readonly (readonly (readonly number[])[])[];
 }
 
+/**
+ * What the run-level shading (`w:rPr/w:shd`) in the package's body, styles, headers and footers
+ * lets the gate read. The pinned reader keeps only a shading's fill, not its pattern (`w:val`),
+ * so the pattern is read here, package-wide:
+ *   `clear`    every run shading is a plain fill (`w:val="clear"`): its fill is the colour shown;
+ *   `nil`      some run shading is `nil` (none shown), the rest plain: a fill the reader reports
+ *              may belong to a `nil` one, so no shading counts as a highlight;
+ *   `pattern`  some run shading is a pattern (`solid`, `pctNN`, stripes) or names none: the
+ *              colour shown is not the fill, and may be there with no fill at all, so neither a
+ *              shading nor its absence can be read.
+ */
+export type DocxShading = "clear" | "nil" | "pattern";
+
 export interface DocxModel {
   readonly doc: DocxDocument;
   /** Undefined when the layout walk does not agree with the reader's model (then unknown). */
   readonly layout: readonly DocxTableLayout[] | undefined;
+  readonly shading: DocxShading;
 }
 
 const DOCX_MAIN_TYPES: ReadonlySet<string> = new Set([
@@ -262,12 +281,45 @@ const DOCX_MAIN_TYPES: ReadonlySet<string> = new Set([
   "application/vnd.openxmlformats-officedocument.wordprocessingml.template.main+xml",
 ]);
 
+/** Read a docx into version 4's model: the pinned reader's document, its tables' layout, its shading. */
+export function readDocxModel(bytes: Uint8Array): DocxModel {
+  const doc = readDocxDocument(bytes);
+  const pkg = openPackage(bytes, DOCX_MAIN_TYPES);
+  return { doc, layout: scanDocxLayout(pkg, doc), shading: scanShading(pkg) };
+}
+
+function scanShading(pkg: ReturnType<typeof openPackage>): DocxShading {
+  const parts = [
+    pkg.main,
+    ...[...pkg.rels(pkg.main).values()]
+      .filter((r) => !r.external && /\/(styles|header|footer)$/.test(r.type))
+      .map((r) => r.target),
+  ];
+  let out: DocxShading = "clear";
+  for (const name of parts) {
+    const root = pkg.xml(name);
+    if (!root) continue;
+    for (const d of descendants(root)) {
+      if (d.local !== "rPr" || d.ns !== W_NS) continue;
+      for (const s of kids(d, "shd", W_NS)) {
+        const val = nsAttr(s, W_NS, "val");
+        if (val === "clear") continue;
+        if (val === "nil") out = "nil";
+        else return "pattern";
+      }
+    }
+  }
+  return out;
+}
+
 /**
  * Walk the body in the docx reader's own order (`readBlocks`: paragraphs, tables row by row
  * and cell by cell, content controls and custom XML), numbering paragraphs as it pushes them.
  */
-function scanDocxLayout(bytes: Uint8Array, doc: DocxDocument): DocxTableLayout[] | undefined {
-  const pkg = openPackage(bytes, DOCX_MAIN_TYPES);
+function scanDocxLayout(
+  pkg: ReturnType<typeof openPackage>,
+  doc: DocxDocument,
+): DocxTableLayout[] | undefined {
   const body = kid(pkg.xml(pkg.main), "body", W_NS);
   if (!body) ooxmlFail("DOCX_PART");
   let para = 0;
@@ -381,14 +433,29 @@ const HIGHLIGHT_HEX: Readonly<Record<string, string>> = {
   lightGray: "C0C0C0",
 };
 
-/** A run's highlight: `none`, an upper-case hex, or `unknown` (a value the gate cannot map). */
-function highlightOf(value: string | undefined): string {
-  if (value === undefined || value === "none") return "none";
+/**
+ * A run's highlight as shown: `none`, an upper-case hex, or `unknown` (a value the gate cannot
+ * map, or shading whose pattern makes the reader's value unreliable: `DocxShading`).
+ */
+function highlightOf(value: string | undefined, shading: DocxShading): string {
+  if (value === undefined || value === "none") return shading === "pattern" ? "unknown" : "none";
   if (value.startsWith("shd:")) {
+    if (shading !== "clear") return "unknown";
     const fill = value.slice(4).toUpperCase();
     return HEX6.test(fill) ? fill : "unknown";
   }
   return HIGHLIGHT_HEX[value] ?? "unknown";
+}
+
+/** White on the page's white: not a highlight anyone sees, unless the check names white. */
+const WHITE = "FFFFFF";
+
+/** A note paragraph's text (elements as line breaks), to find the named text there. */
+function noteTexts(doc: DocxDocument): string[] {
+  const { footnotes, endnotes, comments } = doc.notes;
+  return [...footnotes, ...endnotes, ...comments].flatMap((n) =>
+    n.paragraphs.map((p) => p.map((tok) => (typeof tok === "string" ? tok : "\n")).join("")),
+  );
 }
 
 function docxPictures(doc: DocxDocument): string[] {
@@ -442,10 +509,12 @@ export const VOCABULARY_CHECKS: Readonly<Record<string, KindDef>> = {
   "docx.highlight": kind<DocxModel>({
     reader: "docx",
     params: { text: str, "color?": color },
-    run({ doc }, p) {
+    run({ doc, shading }, p) {
       const needle = p.text as string;
       const out: Outcome[] = [];
-      for (const q of doc.paragraphs) {
+      // Every occurrence: the body, its tables, every header and footer.
+      const parts = (s: DocxSection) => [...s.headers, ...s.footers].flatMap((f) => f.paragraphs);
+      for (const q of [...doc.paragraphs, ...doc.sections.flatMap(parts)]) {
         const cs = q.runs.flatMap((r) => [...r.text].map((ch) => ({ ch, run: r })));
         const flat = cs.map((c) => c.ch).join("");
         const width = [...needle].length;
@@ -457,14 +526,17 @@ export const VOCABULARY_CHECKS: Readonly<Record<string, KindDef>> = {
             const c = cs[i] as (typeof cs)[number];
             // A space between highlighted words is not judged: only the characters shown.
             if (/\s/.test(c.ch)) continue;
-            const h = highlightOf(c.run.props.highlight);
+            const h = highlightOf(c.run.props.highlight, shading);
             if (h === "none") each.push("differs");
             else if (h === "unknown") each.push("unknown");
-            else each.push(p.color === undefined ? "holds" : colorOutcome(h, p.color as string));
+            else if (p.color === undefined) each.push(h === WHITE ? "differs" : "holds");
+            else each.push(colorOutcome(h, p.color as string));
           }
           out.push(each.length === 0 ? "unknown" : all(each));
         }
       }
+      // Footnotes, endnotes and comments: the reader keeps no formatting there.
+      if (noteTexts(doc).some((t) => t.includes(needle))) out.push("unknown");
       return out.length === 0 ? "differs" : all(out);
     },
   }),
@@ -549,7 +621,7 @@ export const VOCABULARY_CHECKS: Readonly<Record<string, KindDef>> = {
   }),
   "text.lineContains": kind<TextDocument>({
     reader: "text",
-    params: { text: str, "caseInsensitive?": isTrue, "collapseWhitespace?": isTrue },
+    params: { text: lineText, "caseInsensitive?": isTrue, "collapseWhitespace?": isTrue },
     run(doc, p) {
       const norm = normalizer(p);
       const needle = norm(p.text as string);
@@ -674,10 +746,8 @@ function readModel(bytes: Uint8Array, reader: VocabularyReaderId): Model {
     switch (reader) {
       case "xlsx-document":
         return readXlsxDocument(bytes);
-      case "docx": {
-        const doc = readDocxDocument(bytes);
-        return { doc, layout: scanDocxLayout(bytes, doc) };
-      }
+      case "docx":
+        return readDocxModel(bytes);
       case "pptx":
         return readPptxDocument(bytes);
       case "csv":
@@ -728,15 +798,35 @@ function withoutHeaderRows(sheets: SheetStructure[], checks: readonly Check[]): 
   return [{ ...first, cells }, ...rest];
 }
 
-/** A docx model without the checked table cells and the checked pictures; undefined: a cell cannot be placed. */
+/**
+ * A checked cell's paragraph with its text left out and everything else kept: its pictures,
+ * fields and note references stay, so the seed diff still sees one added there (#1415 round 1
+ * B1). Positions within the paragraph (`before`) are the cell's text, so they are left out too.
+ */
+function textBlanked(p: DocxParagraph): DocxParagraph {
+  return {
+    ...p,
+    runs: [],
+    text: "",
+    textOutsideFields: "",
+    fieldsAt: p.fieldsAt.map((f) => ({ ...f, before: "" })),
+    noteRefs: p.noteRefs.map((r) => ({ ...r, before: "" })),
+    imagesAt: p.imagesAt.map((img) => ({ ...img, before: "" })),
+  };
+}
+
+/**
+ * A docx model without the checked table cells' text and without the checked pictures;
+ * undefined: a cell cannot be placed.
+ */
 function docxWithoutTargets(model: DocxModel, checks: readonly Check[]): DocxDocument | undefined {
   const { doc, layout } = model;
-  const drop = new Set<number>();
+  const blankParas = new Set<number>();
   const blank = new Set<string>();
   for (const c of of(checks, "docx.tableCell")) {
     const at = locateCell(model, c as Record<string, unknown>);
     if (typeof at === "string" || !layout) return undefined;
-    for (const i of layout[at.table]?.cells[at.row]?.[at.col] ?? []) drop.add(i);
+    for (const i of layout[at.table]?.cells[at.row]?.[at.col] ?? []) blankParas.add(i);
     blank.add(`${at.table}/${at.row}/${at.col}`);
   }
   const digests = new Set(of(checks, "docx.mediaDigest").map((c) => c.sha256 as string));
@@ -746,7 +836,7 @@ function docxWithoutTargets(model: DocxModel, checks: readonly Check[]): DocxDoc
       : { ...p, imagesAt: p.imagesAt.filter((img) => !digests.has(img.sha256)) };
   return {
     ...doc,
-    paragraphs: doc.paragraphs.flatMap((p, i) => (drop.has(i) ? [] : [strip(p)])),
+    paragraphs: doc.paragraphs.map((p, i) => strip(blankParas.has(i) ? textBlanked(p) : p)),
     tables: doc.tables.map((t, k) => ({
       rows: t.rows.map((r, ri) => r.map((cell, ci) => (blank.has(`${k}/${ri}/${ci}`) ? "" : cell))),
     })),
@@ -828,11 +918,7 @@ function sealDiff(
           checks,
         );
       case "docx": {
-        const sealDoc = readDocxDocument(seal);
-        const a = docxWithoutTargets(
-          { doc: sealDoc, layout: scanDocxLayout(seal, sealDoc) },
-          checks,
-        );
+        const a = docxWithoutTargets(readDocxModel(seal), checks);
         const b = docxWithoutTargets(model as DocxModel, checks);
         if (!a || !b)
           return { outcome: "unknown", why: "a checked table cell cannot be placed on both sides" };

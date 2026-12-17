@@ -8,9 +8,10 @@
  *  - a file over the gate's state-file cap (16 MiB, the cap of the Writer and Impress readers);
  *  - an empty file (nothing to judge, and a truncated save looks the same);
  *  - bytes that are not UTF-8 (a workbook, a zip, a Latin-1 file);
- *  - a control character other than tab, line feed and carriage return (binary content), and
- *    a carriage return not followed by a line feed (an old Mac line end: the line count is
- *    ambiguous).
+ *  - a control character other than tab, line feed and carriage return (binary content: a C0
+ *    or C1 control, or DEL), a Unicode line or paragraph separator (U+2028, U+2029), and a
+ *    carriage return not followed by a line feed (an old Mac line end): the line count would
+ *    be ambiguous.
  * One leading UTF-8 byte-order mark is dropped; nothing else is changed. Whitespace, case and
  * line ends are kept exactly as saved.
  *
@@ -45,9 +46,12 @@ export interface TextDocument {
   readonly text: string;
 }
 
-// C0 controls other than tab (09), line feed (0A) and carriage return (0D), and DEL.
+// C0 controls other than tab (09), line feed (0A) and carriage return (0D), DEL, the C1
+// controls (80-9F, NEL among them), and the Unicode line and paragraph separators (2028, 2029):
+// some tools end a line at NEL, 2028 or 2029, `textLines` does not, so the line count would be
+// ambiguous (#1415 round 1, note 3).
 // biome-ignore lint/suspicious/noControlCharactersInRegex: the reader refuses exactly these.
-const CONTROL = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/;
+const CONTROL = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F\u2028\u2029]/;
 
 /** Read a saved text file. Throws `TextError` (a code only) on anything it refuses. */
 export function readTextDocument(bytes: Uint8Array): TextDocument {

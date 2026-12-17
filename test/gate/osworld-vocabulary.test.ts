@@ -36,7 +36,7 @@ import {
   textLines,
 } from "../../src/gate/text-document.ts";
 import { tempRoot, writeState } from "./helpers.ts";
-import { ap, docx, docxPic, para, pic, pptx, run, sp, xlsx } from "./ooxml-fixtures.ts";
+import { ap, docx, docxPic, font, para, pic, pptx, run, sp, xlsx } from "./ooxml-fixtures.ts";
 
 const enc = (s: string) => new TextEncoder().encode(s);
 const sha = (b: Uint8Array) => createHash("sha256").update(b).digest("hex");
@@ -265,6 +265,131 @@ describe("docx.tableCell: a table cell holds exactly the given text", () => {
     });
     expect(r.verdict).toBe("uncertain");
   });
+
+  // Round 1 B1: the checked cell's text is left out of the seed diff, its pictures are not.
+  describe("with a sealed seed: a picture added inside the checked cell is not left out (round 1 B1)", () => {
+    const tr = (cells: string) => `<w:tr>${cells}</w:tr>`;
+    const picCell = (t: string) => `<w:tc><w:p>${run(t)}${docxPic("rIdImg1")}</w:p></w:tc>`;
+    const images = { rIdImg1: { target: "image1.png", bytes: PNG_A } };
+    const table = (row2: string) =>
+      `${para(run("Intro"))}<w:tbl>${tr(tc("Name") + tc("Score"))}${tr(row2)}</w:tbl>`;
+    const seedBytes = docx({ body: `${table(tc("Ann") + tc(""))}${para(run("End"))}` });
+    const seal = { [SEED.docx]: seedBytes };
+    const judgeSaved = (body: string, withImages = true) =>
+      verdictOf(
+        "docx",
+        [cell()],
+        docx({ body, ...(withImages ? { images } : {}) }),
+        seal,
+        SEED.docx,
+      );
+
+    it("refuted: a picture inline in the checked cell", async () => {
+      expect(await judgeSaved(`${table(tc("Ann") + picCell("42"))}${para(run("End"))}`)).toBe(
+        "refuted",
+      );
+    });
+
+    it("refuted: a picture in its own paragraph of the checked cell, after the text", async () => {
+      // The cell's text is then "42\n", so the check itself refutes; pinned either way.
+      const own = `<w:tc>${para(run("42"))}<w:p>${docxPic("rIdImg1")}</w:p></w:tc>`;
+      expect(await judgeSaved(`${table(tc("Ann") + own)}${para(run("End"))}`)).toBe("refuted");
+    });
+
+    it("refuted (controls): the same picture in the End paragraph or the unchecked neighbour cell", async () => {
+      expect(
+        await judgeSaved(
+          `${table(tc("Ann") + tc("42"))}<w:p>${run("End")}${docxPic("rIdImg1")}</w:p>`,
+        ),
+      ).toBe("refuted");
+      expect(await judgeSaved(`${table(picCell("Ann") + tc("42"))}${para(run("End"))}`)).toBe(
+        "refuted",
+      );
+    });
+
+    it("verified: the cell's text alone changes; a picture the seed's cell already holds may stay", async () => {
+      expect(await judgeSaved(`${table(tc("Ann") + tc("42"))}${para(run("End"))}`, false)).toBe(
+        "verified",
+      );
+      const sealWithPic = {
+        [SEED.docx]: docx({ body: `${table(tc("Ann") + picCell(""))}${para(run("End"))}`, images }),
+      };
+      const saved = docx({
+        body: `${table(tc("Ann") + picCell("42"))}${para(run("End"))}`,
+        images,
+      });
+      expect(await verdictOf("docx", [cell()], saved, sealWithPic, SEED.docx)).toBe("verified");
+      // ... but not be removed.
+      const removed = docx({ body: `${table(tc("Ann") + tc("42"))}${para(run("End"))}` });
+      expect(await verdictOf("docx", [cell()], removed, sealWithPic, SEED.docx)).toBe("refuted");
+    });
+
+    it("verified: a picture in the checked cell that a docx.mediaDigest check names", async () => {
+      const saved = docx({
+        body: `${table(tc("Ann") + picCell("42"))}${para(run("End"))}`,
+        images,
+      });
+      const checks = [cell(), { check: "docx.mediaDigest", sha256: sha(PNG_A) }];
+      expect(await verdictOf("docx", checks, saved, seal, SEED.docx)).toBe("verified");
+    });
+
+    it("refuted: a footnote reference added inside the checked cell", async () => {
+      const SEP =
+        '<w:footnote w:type="separator" w:id="-1"><w:p><w:r><w:separator/></w:r></w:p></w:footnote>';
+      const noted = `<w:tc><w:p>${run("42")}<w:r><w:footnoteReference w:id="1"/></w:r></w:p></w:tc>`;
+      const notes = {
+        footnotes: `${SEP}<w:footnote w:id="1"><w:p><w:r><w:t>n</w:t></w:r></w:p></w:footnote>`,
+      };
+      const sealN = {
+        [SEED.docx]: docx({ body: `${table(tc("Ann") + tc(""))}${para(run("End"))}`, notes }),
+      };
+      const saved = docx({ body: `${table(tc("Ann") + noted)}${para(run("End"))}`, notes });
+      expect(await verdictOf("docx", [cell()], saved, sealN, SEED.docx)).toBe("refuted");
+    });
+  });
+
+  // Round 1 B3: the seed diff cannot place the checked cell on the seed side (V33).
+  it("uncertain, never verified: a table the instruction creates (the seed has none)", async () => {
+    const seal = { [SEED.docx]: docx({ body: `${para(run("Intro"))}${para(run("End"))}` }) };
+    const r = await judge(spec("docx", [cell()], SEED.docx), STATE.docx, {
+      ...on("docx", DOCX_BYTES),
+      ...seal,
+    });
+    expect(r.verdict).toBe("uncertain");
+    const out = decideVocabulary(DOCX_BYTES, spec("docx", [cell()], SEED.docx), {
+      bytes: seal[SEED.docx] as Uint8Array,
+      inPlace: true,
+    });
+    expect(out.status).toBe("uncertain");
+    expect(JSON.stringify(out.reasons)).toMatch(/sealed seed cannot decide/);
+  });
+
+  // Round 1 B3: each merged-cell flag on its own, with equal cell counts per row (V42, V44).
+  it("uncertain: w:gridSpan with equal cell counts, w:gridBefore, w:gridAfter", async () => {
+    const gs2 = '<w:gridSpan w:val="2"/>';
+    const spanned = docx({
+      body: `<w:tbl><w:tr>${tc("A", gs2)}${tc("B")}</w:tr><w:tr>${tc("C")}${tc("D", gs2)}</w:tr></w:tbl>`,
+    });
+    expect(await verdictOf("docx", [cell({ row: 1, col: 1, text: "A" })], spanned)).toBe(
+      "uncertain",
+    );
+    for (const skip of ["gridBefore", "gridAfter"]) {
+      const trPr = `<w:trPr><w:${skip} w:val="1"/></w:trPr>`;
+      const skipped = docx({
+        body: `<w:tbl><w:tr>${trPr}${tc("A")}${tc("B")}</w:tr><w:tr>${trPr}${tc("C")}${tc("D")}</w:tr></w:tbl>`,
+      });
+      expect(await verdictOf("docx", [cell({ row: 1, col: 1, text: "A" })], skipped), skip).toBe(
+        "uncertain",
+      );
+    }
+    // Control: the same grid with no flag is judged.
+    const plainGrid = docx({
+      body: `<w:tbl><w:tr>${tc("A")}${tc("B")}</w:tr><w:tr>${tc("C")}${tc("D")}</w:tr></w:tbl>`,
+    });
+    expect(await verdictOf("docx", [cell({ row: 1, col: 1, text: "A" })], plainGrid)).toBe(
+      "verified",
+    );
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -301,6 +426,20 @@ describe("xlsx.headerRow: the header row holds exactly the listed columns, in or
   it("uncertain: a header cell the reader does not render", async () => {
     const err = xlsx([[{ kind: "error", text: "#DIV/0!" }, "Score"]]);
     expect(await verdictOf("xlsx", [header(["Name", "Score"])], err)).toBe("uncertain");
+  });
+
+  // Round 1 B3 (V13): a formula after the header columns whose value the gate does not render.
+  it("uncertain: an unrendered formula after the listed columns", async () => {
+    // A cached date with a time of day: the reader marks it unrendered.
+    const timed = xlsx([
+      ["Name", "Score", { kind: "formula", formula: "NOW()", cached: 45000.5, style: "date" }],
+    ]);
+    expect(await verdictOf("xlsx", [header(["Name", "Score"])], timed)).toBe("uncertain");
+    // No cached value at all: the reader refuses the workbook (STATE_CORRUPT).
+    const uncached = xlsx([["Name", "Score", { kind: "formula", formula: "1+1" }]]);
+    expect(await verdictOf("xlsx", [header(["Name", "Score"])], uncached)).toBe("uncertain");
+    const cachedEmpty = xlsx([["Name", "Score", ""]]);
+    expect(await verdictOf("xlsx", [header(["Name", "Score"])], cachedEmpty)).toBe("verified");
   });
 
   it("uncertain STATE_CORRUPT: garbage, empty, a docx, CSV text", async () => {
@@ -374,6 +513,132 @@ describe("docx.highlight: every occurrence of the named text carries a highlight
   it("uncertain STATE_CORRUPT: garbage, empty, an xlsx, a pptx", async () => {
     await expectRefusedInputs("docx", [check()], [XLSX_BYTES, PPTX_BYTES]);
   });
+
+  // Round 1 B2: what a person would see in the saved file.
+  describe("round 1 B2: only a visible highlight counts, on every occurrence", () => {
+    const key = (rPrXml: string) => docx({ body: para(run("key", rPrXml)) });
+    const k = (over: object = {}) => check({ text: "key", ...over });
+    const shd = (val: string | undefined, fill: string) =>
+      `<w:shd${val === undefined ? "" : ` w:val="${val}"`} w:color="auto" w:fill="${fill}"/>`;
+
+    it("refuted with no colour named: white on white, as shading or as a highlight", async () => {
+      expect(await verdictOf("docx", [k()], key(shd("clear", "FFFFFF")))).toBe("refuted");
+      expect(await verdictOf("docx", [k()], key(hl("white")))).toBe("refuted");
+      // Applied in place on a seed: still not a highlight.
+      const seed = docx({ body: para(run("a key b")) });
+      const saved = docx({
+        body: para(`${run("a ")}${run("key", shd("clear", "FFFFFF"))}${run(" b")}`),
+      });
+      expect(await verdictOf("docx", [k()], saved, { [SEED.docx]: seed }, SEED.docx)).toBe(
+        "refuted",
+      );
+      // White named explicitly is the author's call.
+      expect(await verdictOf("docx", [k({ color: "FFFFFF" })], key(hl("white")))).toBe("verified");
+    });
+
+    it("shading counts only as a plain fill (w:val clear)", async () => {
+      expect(await verdictOf("docx", [k()], key(shd("clear", "FFFF00")))).toBe("verified");
+      // nil: no shading at all; solid: the pattern colour hides the fill; pct: a mix; none given.
+      for (const val of ["nil", "solid", "pct50", "horzStripe", undefined]) {
+        const got = await verdictOf("docx", [k()], key(shd(val, "FFFF00")));
+        expect(got, String(val)).not.toBe("verified");
+        expect(
+          await verdictOf("docx", [k({ color: "FFFF00" })], key(shd(val, "FFFF00"))),
+          String(val),
+        ).not.toBe("verified");
+      }
+      // A pattern anywhere in the package: no shading value of any run can be trusted.
+      const mixed = docx({
+        body: `${para(run("key", shd("clear", "FFFF00")))}${para(run("other", shd("pct50", "00FF00")))}`,
+      });
+      expect(await verdictOf("docx", [k()], mixed)).toBe("uncertain");
+      // ... nor the absence of one (pattern shading with an automatic fill is still visible).
+      const patterned = docx({
+        body: `${para(run("key"))}${para(run("other", '<w:shd w:val="solid" w:color="FFFF00" w:fill="auto"/>'))}`,
+      });
+      expect(await verdictOf("docx", [k()], patterned)).toBe("uncertain");
+      // Shading from a character style is judged by the same rule.
+      const styled = docx({
+        body: para(run("key", '<w:rStyle w:val="Mark"/>')),
+        styles: `<w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/></w:style><w:style w:type="character" w:styleId="Mark"><w:name w:val="Mark"/><w:rPr>${shd("nil", "FFFF00")}</w:rPr></w:style>`,
+      });
+      expect(await verdictOf("docx", [k()], styled)).toBe("uncertain");
+      // ... and so is shading in a header or a footer, where occurrences are judged too.
+      for (const [kind, ref, id] of [
+        ["headers", "headerReference", "rIdH1"],
+        ["footers", "footerReference", "rIdF1"],
+      ] as const) {
+        const inPart = docx({
+          body: para(run("key", shd("clear", "FFFF00"))),
+          sectPr: `<w:${ref} w:type="default" r:id="${id}"/>`,
+          [kind]: { [id]: para(run("key", shd("nil", "FFFF00"))) },
+        });
+        expect(await verdictOf("docx", [k()], inPart), kind).toBe("uncertain");
+      }
+    });
+
+    it("refuted: an occurrence in a header, a footer or a table cell that is not highlighted", async () => {
+      const body = para(run("key", hl("yellow")));
+      const inHeader = docx({
+        body,
+        sectPr: '<w:headerReference w:type="default" r:id="rIdH1"/>',
+        headers: { rIdH1: para(run("key")) },
+      });
+      expect(await verdictOf("docx", [k()], inHeader)).toBe("refuted");
+      const inFooter = docx({
+        body,
+        sectPr: '<w:footerReference w:type="default" r:id="rIdF1"/>',
+        footers: { rIdF1: para(run("key")) },
+      });
+      expect(await verdictOf("docx", [k()], inFooter)).toBe("refuted");
+      const inCell = docx({ body: `${body}${tbl([["key"]])}` });
+      expect(await verdictOf("docx", [k()], inCell)).toBe("refuted");
+      // Control: highlighted in the header too.
+      const both = docx({
+        body,
+        sectPr: '<w:headerReference w:type="default" r:id="rIdH1"/>',
+        headers: { rIdH1: para(run("key", hl("yellow"))) },
+      });
+      expect(await verdictOf("docx", [k()], both)).toBe("verified");
+    });
+
+    it("refuted: the first occurrence plain and a later one highlighted, in one paragraph or two", async () => {
+      const later = docx({
+        body: `${para(run("key"))}${para(run("key", hl("yellow")))}`,
+      });
+      expect(await verdictOf("docx", [k()], later)).toBe("refuted");
+      const samePara = docx({
+        body: para(`${run("key", hl("yellow"))}${run(" and ")}${run("key")}`),
+      });
+      expect(await verdictOf("docx", [k()], samePara)).toBe("refuted");
+      const third = docx({
+        body: para(`${run("key", hl("yellow"))}${run(" key ", hl("yellow"))}${run("key")}`),
+      });
+      expect(await verdictOf("docx", [k()], third)).toBe("refuted");
+    });
+
+    it("uncertain: an occurrence in a footnote, endnote or comment (no formatting is read there)", async () => {
+      const SEP =
+        '<w:footnote w:type="separator" w:id="-1"><w:p><w:r><w:separator/></w:r></w:p></w:footnote>';
+      const noted = docx({
+        body: `<w:p>${run("key", hl("yellow"))}<w:r><w:footnoteReference w:id="1"/></w:r></w:p>`,
+        notes: {
+          footnotes: `${SEP}<w:footnote w:id="1"><w:p><w:r><w:t>the key</w:t></w:r></w:p></w:footnote>`,
+        },
+      });
+      expect(await verdictOf("docx", [k()], noted)).toBe("uncertain");
+    });
+
+    // Round 1 B3 (V04, V05).
+    it("uncertain: a shading fill that is not hex; an occurrence of only whitespace", async () => {
+      expect(await verdictOf("docx", [k()], key(shd("clear", "YELLOW")))).toBe("uncertain");
+      expect(await verdictOf("docx", [k({ color: "FFFF00" })], key(shd("clear", "YELLOW")))).toBe(
+        "uncertain",
+      );
+      const spaced = docx({ body: para(`${run("a", hl("yellow"))}${run(" ")}${run("b")}`) });
+      expect(await verdictOf("docx", [check({ text: " " })], spaced)).toBe("uncertain");
+    });
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -421,6 +686,23 @@ describe("docx.mediaDigest: the document holds a picture with the given SHA-256"
       },
     });
     expect(await verdictOf("docx", [check(sha(PNG_A))], two, seal, SEED.docx)).toBe("refuted");
+  });
+
+  // Round 1 note 11 (V40): a picture in a header or a footer counts.
+  it("verified: the picture in a header or a footer", async () => {
+    const part = (kind: "headers" | "footers", ref: string, id: string) =>
+      docx({
+        body: para(run("Intro")),
+        sectPr: `<w:${ref} w:type="default" r:id="${id}"/>`,
+        [kind]: { [id]: `<w:p>${docxPic("rIdImg1")}</w:p>` },
+        partImages: { [id]: { rIdImg1: { target: "image1.png", bytes: PNG_A } } },
+      });
+    expect(
+      await verdictOf("docx", [check(sha(PNG_A))], part("headers", "headerReference", "rIdH1")),
+    ).toBe("verified");
+    expect(
+      await verdictOf("docx", [check(sha(PNG_A))], part("footers", "footerReference", "rIdF1")),
+    ).toBe("verified");
   });
 });
 
@@ -515,6 +797,34 @@ describe("pptx.mediaDigest: a picture or media part with the given SHA-256, opti
       "uncertain",
     );
   });
+
+  // Round 1 B3 (V10): "only" names the one slide of a one-slide deck, nothing else.
+  it('uncertain: slides "only" on a deck of more than one slide', async () => {
+    expect(await verdictOf("pptx", [check(sha(PNG_A), "only")], deck(PNG_A))).toBe("uncertain");
+    const one = pptx([
+      {
+        tree: `${title}${pic([10, 10, 50, 50], "rIdImg1")}`,
+        images: { rIdImg1: { target: "image1.png", bytes: PNG_A } },
+      },
+    ]);
+    expect(await verdictOf("pptx", [check(sha(PNG_A), "only")], one)).toBe("verified");
+  });
+
+  // Round 1 B3 (V37): only media shapes the checked media parts added are left out.
+  it("with a sealed seed: a media shape the seed holds may not be removed", async () => {
+    const VIDEO = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/video";
+    const media = { target: "v.mp4", type: VIDEO, bytes: AUDIO };
+    const movie = `<p:pic><p:nvPicPr><p:cNvPr id="4" name="m"/><p:cNvPicPr/><p:nvPr><a:videoFile r:link="rIdM"/></p:nvPr></p:nvPicPr><p:blipFill/><p:spPr><a:xfrm><a:off x="200" y="200"/><a:ext cx="50" cy="50"/></a:xfrm></p:spPr></p:pic>`;
+    const picture = pic([10, 10, 50, 50], "rIdImg1");
+    const images = { rIdImg1: { target: "image1.png", bytes: PNG_A } };
+    const seal = { [SEED.pptx]: pptx([{ tree: `${title}${movie}`, media }]) };
+    const kept = pptx([{ tree: `${title}${movie}${picture}`, media, images }]);
+    expect(await verdictOf("pptx", [check(sha(PNG_A), 1)], kept, seal, SEED.pptx)).toBe("verified");
+    const removed = pptx([{ tree: `${title}${picture}`, media, images }]);
+    expect(await verdictOf("pptx", [check(sha(PNG_A), 1)], removed, seal, SEED.pptx)).toBe(
+      "refuted",
+    );
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -569,6 +879,18 @@ describe("csv.table: exact header and rows, under the stated delimiter and quoti
     expect(await verdictOf("csv", [table()], enc("Score,Name\n42,Ann\n7,Bo\n"))).toBe("refuted");
     expect(await verdictOf("csv", [table()], enc("Name,Score\nAnn,42\nBo,7\n\n"))).toBe("refuted");
     expect(await verdictOf("csv", [table({ rows: [] })], GOOD)).toBe("refuted");
+  });
+
+  // Round 1 B3 (V14, V19).
+  it("refuted: a wrong header with the right rows, a wrong header with no rows, an extra field", async () => {
+    const { rows: _rows, ...headerOnly } = table();
+    const wrongHeader = enc("Name,Points\nAnn,42\nBo,7\n");
+    expect(await verdictOf("csv", [table()], wrongHeader)).toBe("refuted");
+    expect(await verdictOf("csv", [headerOnly], wrongHeader)).toBe("refuted");
+    expect(await verdictOf("csv", [headerOnly], enc("Name,Score,\nAnn,42,\n"))).toBe("refuted");
+    expect(await verdictOf("csv", [headerOnly], enc("Name\nAnn\n"))).toBe("refuted");
+    expect(await verdictOf("csv", [table()], enc("Name,Score\nAnn,42,\nBo,7\n"))).toBe("refuted");
+    expect(await verdictOf("csv", [table()], enc("Name,Score\nAnn\nBo,7\n"))).toBe("refuted");
   });
 
   it("refuted: the stated delimiter or quoting differs from the file's", async () => {
@@ -641,7 +963,14 @@ describe("text.equals, text.lineContains, text.lineCount", () => {
       { check: "text.lineContains", text: t, ...over },
     ];
     expect(await verdictOf("text", has("al: 4"), BODY)).toBe("verified");
-    expect(await verdictOf("text", has("42\nAll"), BODY)).toBe("refuted");
+    // A needle across a line end can never hold; since round 1 (note 4) the spec is refused.
+    expect(
+      osworldInstructionVocabularyFamily.checkSpec({
+        reader: "text",
+        instructionSha256: SHA0,
+        checks: has("42\nAll"),
+      }),
+    ).toMatch(/text is not valid/);
     expect(await verdictOf("text", has("all done"), BODY)).toBe("refuted");
     expect(await verdictOf("text", has("all done", { caseInsensitive: true }), BODY)).toBe(
       "verified",
@@ -691,6 +1020,14 @@ describe("text-document.ts: the reader and the CSV parser", () => {
     expect(code(enc("a\rb"))).toBe("TEXT_BARE_CR");
     expect(code(new Uint8Array(TEXT_MAX_BYTES + 1))).toBe("TEXT_TOO_LARGE");
     expect(code(enc("a\r\nb\tc"))).toBe("read");
+    // Round 1 note 3: C1 controls (NEL among them) and the Unicode line and paragraph
+    // separators, which some tools take for line ends and `textLines` does not.
+    expect(code(enc("a\u0085b"))).toBe("TEXT_CONTROL_CHARACTER");
+    expect(code(enc("a\u0080b"))).toBe("TEXT_CONTROL_CHARACTER");
+    expect(code(enc("a\u009Fb"))).toBe("TEXT_CONTROL_CHARACTER");
+    expect(code(enc("a\u2028b"))).toBe("TEXT_CONTROL_CHARACTER");
+    expect(code(enc("a\u2029b"))).toBe("TEXT_CONTROL_CHARACTER");
+    expect(code(enc("a\u00A0b \u20AC"))).toBe("read");
     expect(readTextDocument(enc("\uFEFFabc")).text).toBe("abc");
     expect(readTextDocument(enc("\uFEFF\uFEFFabc")).text).toBe("\uFEFFabc");
   });
@@ -770,6 +1107,10 @@ describe("version 4's spec rules: the new kinds validate, and refuse what they m
       ["csv", { check: "csv.table", delimiter: ",", quoting: "none", header: ["A"], rows: [[]] }],
       ["text", { check: "text.equals", text: "x", caseInsensitive: false }],
       ["text", { check: "text.lineCount", lines: 0 }],
+      // Round 1 note 4: a line holds no line end.
+      ["text", { check: "text.lineContains", text: "a\nb" }],
+      ["text", { check: "text.lineContains", text: "a\r\nb" }],
+      ["text", { check: "text.lineContains", text: "a\rb", collapseWhitespace: true }],
     ];
     for (const [reader, c] of bad) expect(ok(base(reader, [c])), JSON.stringify(c)).toBeDefined();
   });
@@ -826,10 +1167,12 @@ describe("R1's specs: version 4 hands every one to version 3 unchanged", () => {
 
   it("every R1 spec is in version 3's vocabulary and decides the same through version 4", () => {
     expect(entries.length).toBe(115);
+    // Round 1 note 9: every state against every seed, so the seed diff and the in-place rules
+    // run on documents that differ, not only on identical bytes.
     const states: Record<string, Uint8Array[]> = {
-      "xlsx-document": [GARBAGE, XLSX_BYTES],
-      docx: [GARBAGE, DOCX_BYTES],
-      pptx: [GARBAGE, PPTX_BYTES],
+      "xlsx-document": [GARBAGE, XLSX_BYTES, xlsxSheet(["Name", "Total"], [["Bo", 7]])],
+      docx: [GARBAGE, DOCX_BYTES, docx({ body: para(run("Times New Roman", font("Arial"))) })],
+      pptx: [GARBAGE, PPTX_BYTES, pptx([{ tree: sp("title", [0, 0, 90, 90], ap([["U", ""]])) }])],
       "libreoffice-profile": [GARBAGE],
       none: [GARBAGE],
     };
@@ -843,14 +1186,17 @@ describe("R1's specs: version 4 hands every one to version 3 unchanged", () => {
     for (const e of entries) {
       const s = e.spec as VocabularySpec;
       expect(usesV3Vocabulary(s), e.id).toBe(true);
-      for (const bytes of states[s.reader] ?? []) {
-        const ref = `r1/${e.stateFile}`;
-        const inputs = s.seed ? { states: new Map([[s.seed, bytes]]) } : undefined;
-        expect(
-          outcome(() => osworldInstructionVocabularyFamily.decide(bytes, s, ref, inputs)),
-          e.id,
-        ).toBe(outcome(() => osworldInstructionFailClosedFamily.decide(bytes, s, ref, inputs)));
-      }
+      const all = states[s.reader] ?? [];
+      for (const bytes of all)
+        for (const seedBytes of s.seed ? all : [undefined]) {
+          const ref = `r1/${e.stateFile}`;
+          const inputs =
+            s.seed && seedBytes ? { states: new Map([[s.seed, seedBytes]]) } : undefined;
+          expect(
+            outcome(() => osworldInstructionVocabularyFamily.decide(bytes, s, ref, inputs)),
+            e.id,
+          ).toBe(outcome(() => osworldInstructionFailClosedFamily.decide(bytes, s, ref, inputs)));
+        }
     }
   });
 });
