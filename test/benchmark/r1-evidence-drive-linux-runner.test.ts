@@ -7,7 +7,7 @@
  * `scripts/r1-runner-bound.mjs`, `scripts/r1-trial-procs.py`, `scripts/r1-stamp-check.ts` and
  * `scripts/r1-evidence-watchdog.sh`. No VM, real Docker, model call or real lock is touched.
  */
-import { type ChildProcess, spawn, spawnSync } from "node:child_process";
+import { spawnSync } from "node:child_process";
 import {
   cpSync,
   existsSync,
@@ -30,6 +30,7 @@ import {
   resultTxtPath,
   runStampSha256,
 } from "../../src/benchmark/upstream/r1-grade.ts";
+import { type ProcessGroupHandle, reapAllGroups, spawnInGroup } from "../helpers/spawn-group.ts";
 
 const ROOT = resolve(import.meta.dirname, "../..");
 const DRIVER = join(ROOT, "scripts/r1-evidence-drive.sh");
@@ -532,7 +533,6 @@ interface FixtureOptions {
 }
 
 const made: Fixture[] = [];
-const spawned: ChildProcess[] = [];
 const scratch: string[] = [];
 
 function scratchDir(prefix: string): string {
@@ -597,11 +597,9 @@ function fixture(opts: FixtureOptions = {}): Fixture {
   writeFileSync(join(stub, "fake_dockerd.py"), FAKE_DOCKERD_PY);
 
   if (opts.startDaemon) {
-    const daemon = spawn("python3", ["-I", join(stub, "fake_dockerd.py"), stub], {
+    spawnInGroup("python3", ["-I", join(stub, "fake_dockerd.py"), stub], {
       stdio: "ignore",
-      detached: true,
     });
-    spawned.push(daemon);
   }
 
   const arm = opts.arm ?? "self-check";
@@ -658,7 +656,7 @@ function alive(pid: number): boolean {
   return r.status === 0 && !r.stdout.includes("Z");
 }
 
-function stopLeftovers(): void {
+async function stopLeftovers(): Promise<void> {
   const kill = (target: number) => {
     try {
       process.kill(target, "SIGKILL");
@@ -666,7 +664,7 @@ function stopLeftovers(): void {
       // Already gone.
     }
   };
-  for (const child of spawned.splice(0)) if (child.pid && child.exitCode === null) kill(-child.pid);
+  await reapAllGroups({ timeoutMs: 10_000 });
   for (const f of made.splice(0)) {
     for (const flag of [
       "ghost-container",
@@ -798,10 +796,6 @@ function releaseWatchdogDf(f: Fixture): void {
   writeFileSync(join(f.stub, "df-release"), "");
 }
 
-function exited(child: ChildProcess): Promise<{ code: number | null; signal: string | null }> {
-  return new Promise((res) => child.on("exit", (code, signal) => res({ code, signal })));
-}
-
 function expectedDockerRunArgv(f: Fixture, arm: string, gate = ""): string[] {
   return [
     "docker",
@@ -913,14 +907,12 @@ async function runWithContainer(
   // catches a `chmod --` (round 1 B1) on Linux.
   if (env.MYCO_R2_CLAUDE_LOGIN_FILE) writeBsdChmodShim(f.bin);
   await waitFor(join(f.stub, "daemon-ready"), 15_000, 15);
-  const child = spawn("bash", [opts.driver ?? DRIVER, ...f.args], {
+  const group = spawnInGroup("bash", [opts.driver ?? DRIVER, ...f.args], {
     env: f.env,
     stdio: "ignore",
-    detached: true,
   });
-  spawned.push(child);
   let done = false;
-  const exit = exited(child).then((e) => {
+  const exit = group.exited.then((e) => {
     done = true;
     return e;
   });
@@ -933,7 +925,7 @@ async function runWithContainer(
 
   opts.beforeAction?.(f);
   if (action === "kill-docker-run") process.kill(drpid, "SIGKILL");
-  else if (action !== null) child.kill(action);
+  else if (action !== null) group.child.kill(action);
 
   let violations = 0;
   let polls = 0;
@@ -996,14 +988,12 @@ async function runWatchdogWithDockerFault(opts: {
     },
   });
   await waitFor(join(f.stub, "daemon-ready"), 15_000, 15);
-  const child = spawn("bash", [WATCHDOG, ...f.args], {
+  const group = spawnInGroup("bash", [WATCHDOG, ...f.args], {
     env: f.env,
     stdio: "ignore",
-    detached: true,
   });
-  spawned.push(child);
   let done = false;
-  const exit = exited(child).then((e) => {
+  const exit = group.exited.then((e) => {
     done = true;
     return e;
   });
@@ -1090,14 +1080,12 @@ async function startWatchdogCap() {
     },
   });
   await waitFor(join(f.stub, "daemon-ready"), 15_000, 15);
-  const child = spawn("bash", [WATCHDOG, ...f.args], {
+  const group = spawnInGroup("bash", [WATCHDOG, ...f.args], {
     env: f.env,
     stdio: "ignore",
-    detached: true,
   });
-  spawned.push(child);
   let done = false;
-  const exit = exited(child).then((e) => {
+  const exit = group.exited.then((e) => {
     done = true;
     return e;
   });
@@ -1225,7 +1213,7 @@ describe("#1193: r1-evidence-drive.sh Linux runner launch and argv", SLOW, () =>
 describe("#1193: lock, container sweep, and watchdog guarantees", SLOW, () => {
   it("refuses a held VM lock (exit 10) without calling docker and leaves the run id free", async () => {
     const f = fixture({ arm: "self-check", hostPlaceholders: true });
-    const holder = spawn(
+    const holder = spawnInGroup(
       "bash",
       [
         "-c",
@@ -1235,18 +1223,16 @@ describe("#1193: lock, container sweep, and watchdog guarantees", SLOW, () => {
       ],
       { env: f.env, stdio: ["ignore", "pipe", "inherit"] },
     );
-    const holderExit = exited(holder);
     await new Promise<void>((res, rej) => {
       let out = "";
-      holder.stdout?.on("data", (d) => {
+      holder.child.stdout?.on("data", (d) => {
         out += String(d);
         if (out.includes("held")) res();
       });
-      holder.on("exit", () => rej(new Error("holder exited before holding the lock")));
+      holder.child.on("exit", () => rej(new Error("holder exited before holding the lock")));
     });
     const r = drive(f);
-    holder.kill("SIGKILL");
-    await holderExit;
+    await holder.reap({ timeoutMs: 5_000 });
     expect(r.status, r.stderr).toBe(10);
     expect(r.stderr).toContain("REFUSED_VM_LOCKED");
     expect(dockerRunCalls(f)).toHaveLength(0);
@@ -1568,14 +1554,12 @@ describe("#1193 B1/N2: bounded docker sweep, hangs, and inspect errors", SLOW, (
       },
     });
     await waitFor(join(f.stub, "daemon-ready"), 15_000, 15);
-    const child = spawn("bash", [underWatchdog ? WATCHDOG : DRIVER, ...f.args], {
+    const group = spawnInGroup("bash", [underWatchdog ? WATCHDOG : DRIVER, ...f.args], {
       env: f.env,
       stdio: "ignore",
-      detached: true,
     });
-    spawned.push(child);
     let done = false;
-    const exit = exited(child).then((e) => {
+    const exit = group.exited.then((e) => {
       done = true;
       return e;
     });
@@ -1598,8 +1582,8 @@ describe("#1193 B1/N2: bounded docker sweep, hangs, and inspect errors", SLOW, (
 
     // Send the signal mid-sweep: to the driver's process group alone, or to the watchdog (which
     // sends SIGTERM to the driver's process group).
-    if (underWatchdog) child.kill(signal);
-    else process.kill(-(child.pid as number), signal);
+    if (underWatchdog) group.child.kill(signal);
+    else await group.signalGroup(signal);
 
     let violations = 0;
     while (!done) {
@@ -2373,14 +2357,11 @@ exec ${real} "$@"
   );
 }
 /** The driver under /bin/bash in its own session, so a signal to its group never reaches vitest. */
-function spawnDriverDetached(f: Fixture, env: Record<string, string>): ChildProcess {
-  const child = spawn("/bin/bash", [DRIVER, ...f.args], {
+function spawnDriverDetached(f: Fixture, env: Record<string, string>): ProcessGroupHandle {
+  return spawnInGroup("/bin/bash", [DRIVER, ...f.args], {
     env: { ...f.env, ...env },
     stdio: "ignore",
-    detached: true,
   });
-  spawned.push(child);
-  return child;
 }
 /**
  * The next trial (another run id) is not refused: create makes its dir, it launches, and finish
@@ -2614,7 +2595,7 @@ describe("R2 G4: the driver's per-trial Claude config dir and read-only results 
       useSystemBash(f);
       writeSignalShim(f, "mv", "SIG_MV_TO", `kill -${sig} 0`);
       writeFileSync(join(f.stub, "rotate-login"), "dummy-refreshed-login");
-      const { code } = await exited(spawnDriverDetached(f, { ...b.env, SIG_MV_TO: b.login }));
+      const { code } = await spawnDriverDetached(f, { ...b.env, SIG_MV_TO: b.login }).exited;
       expect(code).toBe(exit);
       // No `.login.json.XXXXXX` is left: the copy-back ran to its rename, whole.
       expect(readdirSync(join(f.dir, "operator"))).toEqual(["login.json"]);
@@ -2664,9 +2645,10 @@ describe("R2 G4: the driver's per-trial Claude config dir and read-only results 
       const b = r2Box(f);
       useSystemBash(f);
       writeSignalShim(f, "cp", "SIG_CP_TO", `kill -${sig} 0`);
-      const { code } = await exited(
-        spawnDriverDetached(f, { ...b.env, SIG_CP_TO: join(b.root, RUN_ID, R2_LOGIN) }),
-      );
+      const { code } = await spawnDriverDetached(f, {
+        ...b.env,
+        SIG_CP_TO: join(b.root, RUN_ID, R2_LOGIN),
+      }).exited;
       expect(code).toBe(exit);
       // create ran to its end, the driver then acted on the signal and finished the dir.
       expectCreateInterruptFinished(f, b);
@@ -2681,9 +2663,10 @@ describe("R2 G4: the driver's per-trial Claude config dir and read-only results 
     const b = r2Box(f);
     useSystemBash(f);
     writeSignalShim(f, "cp", "SIG_CP_TO", `kill -TERM "$(ps -o pgid= -p $$ | tr -d ' ')"`);
-    const { code } = await exited(
-      spawnDriverDetached(f, { ...b.env, SIG_CP_TO: join(b.root, RUN_ID, R2_LOGIN) }),
-    );
+    const { code } = await spawnDriverDetached(f, {
+      ...b.env,
+      SIG_CP_TO: join(b.root, RUN_ID, R2_LOGIN),
+    }).exited;
     expect(code).toBe(143);
     expectCreateInterruptFinished(f, b);
     expectNextTrialRuns(f, b);
@@ -2702,13 +2685,11 @@ describe("R2 G4: the driver's per-trial Claude config dir and read-only results 
       writeSignalShim(f, "cp", "SIG_CP_TO", "kill -INT 0");
       writeSignalShim(f, "rm", "SIG_RM_TO", `kill -${sig} 0`);
       const trialDir = join(b.root, RUN_ID);
-      const { code } = await exited(
-        spawnDriverDetached(f, {
-          ...b.env,
-          SIG_CP_TO: join(trialDir, R2_LOGIN),
-          SIG_RM_TO: trialDir,
-        }),
-      );
+      const { code } = await spawnDriverDetached(f, {
+        ...b.env,
+        SIG_CP_TO: join(trialDir, R2_LOGIN),
+        SIG_RM_TO: trialDir,
+      }).exited;
       expect(code).toBe(130);
       expectCreateInterruptFinished(f, b);
     },
@@ -3688,13 +3669,11 @@ describe("#1193: named mutants", SLOW, () => {
       env: { STUB_CONTAINER_MODE: "ignore", MYCO_R1_DRIVE_KILL_GRACE_S: "1" },
     });
     await waitFor(join(f.stub, "daemon-ready"), 15_000, 15);
-    const child = spawn("bash", [DRIVER, ...f.args], {
+    const group = spawnInGroup("bash", [DRIVER, ...f.args], {
       env: f.env,
       stdio: "ignore",
-      detached: true,
     });
-    spawned.push(child);
-    const exit = exited(child);
+    const exit = group.exited;
     await waitFor(join(f.stub, "container-started"), 30_000, 25);
     const cpid = Number(
       readFileSync(join(f.stub, `container-${CONTAINER_NAME}.pid`), "utf8").trim(),
@@ -3706,7 +3685,7 @@ describe("#1193: named mutants", SLOW, () => {
     await waitFor(join(f.stub, "inspect-hung"), 15_000, 20);
     const midSweepPids = hungDockerPids(f);
     expect(midSweepPids.length).toBeGreaterThanOrEqual(2);
-    process.kill(-(child.pid as number), "SIGTERM");
+    await group.signalGroup("SIGTERM");
     await exit;
     // Without signal ignoring, the helper died on SIGTERM and orphaned the hung docker client.
     expect(midSweepPids.filter(alive).length).toBeGreaterThan(0);

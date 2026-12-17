@@ -6,7 +6,7 @@
  * driver checks them with the real scripts/r1-stamp-check.ts. The mutation block applies
  * mutants to copies of the driver and of the stamp check and checks that a case here fails.
  */
-import { type ChildProcess, spawn, spawnSync } from "node:child_process";
+import { spawnSync } from "node:child_process";
 import {
   appendFileSync,
   chmodSync,
@@ -28,6 +28,7 @@ import {
   resultTxtPath,
   runStampSha256,
 } from "../../src/benchmark/upstream/r1-grade.ts";
+import { reapAllGroups, spawnInGroup } from "../helpers/spawn-group.ts";
 import { socketTempDir } from "../helpers/tmp.ts";
 
 const ROOT = resolve(import.meta.dirname, "../..");
@@ -425,8 +426,6 @@ const PID_NAMES = [
 
 /** Every fixture made by the running test, so afterEach can stop what a failed case left. */
 const made: Fixture[] = [];
-/** Drivers started with spawn by the running test, each the leader of its own group. */
-const drivers: ChildProcess[] = [];
 /** Temp directories made by the running test (fixtures and mutants), removed after it. */
 const scratch: string[] = [];
 
@@ -504,7 +503,7 @@ function fixture(opts: FixtureOptions = {}): Fixture {
  * of the groups in its trial register (moments after the case, so no id has been reused), and
  * the ghost file a keeper waits on. A green case leaves nothing; this matters when one fails.
  */
-function stopLeftovers(): void {
+async function stopLeftovers(): Promise<void> {
   const kill = (target: number) => {
     try {
       process.kill(target, "SIGKILL");
@@ -512,7 +511,7 @@ function stopLeftovers(): void {
       // Already gone.
     }
   };
-  for (const d of drivers.splice(0)) if (d.pid && d.exitCode === null) kill(-d.pid);
+  await reapAllGroups({ timeoutMs: 10_000 });
   const table = spawnSync("ps", ["-A", "-o", "pid=,pgid="], { encoding: "utf8" }).stdout;
   for (const f of made.splice(0)) {
     rmSync(join(f.stub, "ghost"), { force: true });
@@ -663,10 +662,6 @@ async function waitFor(path: string, ms = 30_000, every = 50): Promise<void> {
   }
 }
 
-function exited(child: ChildProcess): Promise<{ code: number | null; signal: string | null }> {
-  return new Promise((res) => child.on("exit", (code, signal) => res({ code, signal })));
-}
-
 function alive(pid: number): boolean {
   try {
     process.kill(pid, 0);
@@ -723,14 +718,12 @@ async function runWithRunner(
   });
   writeFileSync(join(f.bin, "ps"), SCAN_PS, { mode: 0o755 });
   if (mode === "docker") writeFileSync(join(f.bin, "docker"), DOCKER_HUNG, { mode: 0o755 });
-  const child = spawn("bash", [driver, ...f.args], {
+  const group = spawnInGroup("bash", [driver, ...f.args], {
     env: f.env,
     stdio: "ignore",
-    detached: true,
   });
-  drivers.push(child);
   let done = false;
-  const exit = exited(child).then((e) => {
+  const exit = group.exited.then((e) => {
     done = true;
     return e;
   });
@@ -758,7 +751,7 @@ async function runWithRunner(
   }[mode];
   const pids = ["stub", "inner-bound", "runner", ...names].map((n) => readPid(f, n));
   if (mode !== "orphan") expect(lockFree(f.lock)).toBe(false);
-  if (typeof action === "string") child.kill(action);
+  if (typeof action === "string") group.child.kill(action);
   else if (action !== null) {
     await sleep(action.afterMs);
     if ("group" in action) {
@@ -782,7 +775,7 @@ async function runWithRunner(
           await sleep(5);
         }
       }
-      process.kill(-(child.pid as number), action.group);
+      await group.signalGroup(action.group);
     } else {
       if (action.readOnlyLog)
         chmodSync(join(f.results, "drive-logs", RUN_ID, "progress.log"), 0o444);
@@ -932,16 +925,18 @@ async function boundRelay(signal: NodeJS.Signals, bound?: string) {
   }
   const env = { ...process.env };
   delete env.MYCO_R1_TRIAL_GROUPS;
-  const child = spawn(process.execPath, [path, "60", "1", "python3", "-I", "child.py", dir], {
-    cwd: dir,
-    env,
-    stdio: "ignore",
-    detached: true,
-  });
-  drivers.push(child);
-  const exit = exited(child);
+  const group = spawnInGroup(
+    process.execPath,
+    [path, "60", "1", "python3", "-I", "child.py", dir],
+    {
+      cwd: dir,
+      env,
+      stdio: "ignore",
+    },
+  );
+  const exit = group.exited;
   await waitFor(join(dir, "child.pid"), 30_000, 10);
-  child.kill(signal);
+  group.child.kill(signal);
   const { code } = await exit;
   const pid = Number(readFileSync(join(dir, "child.pid"), "utf8"));
   await sleep(300);
@@ -967,9 +962,8 @@ async function shimRefusal(bound?: string) {
     },
     bound,
   });
-  const child = spawn("bash", [DRIVER, ...f.args], { env: f.env, stdio: "ignore", detached: true });
-  drivers.push(child);
-  const exit = exited(child);
+  const group = spawnInGroup("bash", [DRIVER, ...f.args], { env: f.env, stdio: "ignore" });
+  const exit = group.exited;
   await waitFor(join(f.stub, "at-gate"), 30_000, 5);
   chmodSync(registerOf(f), 0o444);
   writeFileSync(join(f.stub, "go"), "");
@@ -991,11 +985,10 @@ async function shimRefusal(bound?: string) {
 async function retirement(procs?: string) {
   const f = fixture({ env: { STUB_SLEEP: "8" }, procs });
   writeFileSync(join(f.bin, "ps"), SCAN_PS, { mode: 0o755 });
-  const decoy = spawn("sleep", ["300"], { detached: true, stdio: "ignore" });
-  drivers.push(decoy);
-  const child = spawn("bash", [DRIVER, ...f.args], { env: f.env, stdio: "ignore", detached: true });
-  drivers.push(child);
-  const exit = exited(child);
+  const decoy = spawnInGroup("sleep", ["300"], { stdio: "ignore" });
+  await decoy.waitForGroupLeader();
+  const group = spawnInGroup("bash", [DRIVER, ...f.args], { env: f.env, stdio: "ignore" });
+  const exit = group.exited;
   const until = Date.now() + 30_000;
   while (!existsSync(registerOf(f)) || readFileSync(registerOf(f), "utf8").trim() === "") {
     if (Date.now() > until) throw new Error("the outer bound never registered its group");
@@ -1012,7 +1005,7 @@ async function retirement(procs?: string) {
   rmSync(join(f.stub, "hide"));
   const { code } = await exit;
   const decoyAlive = alive(decoy.pid as number);
-  decoy.kill("SIGKILL");
+  await decoy.reap({ timeoutMs: 5_000 });
   return { f, code, decoyAlive };
 }
 
@@ -1342,15 +1335,13 @@ describe("r1-evidence-drive.sh lock and exit paths", SLOW, () => {
   // never the driver's own 129.
   it("signals. under nohup, SIGHUP to the driver's whole group stops the launch, recorded as a launch exit, not 129", async () => {
     const f = fixture({ env: { STUB_SLEEP: "60", MYCO_R1_DRIVE_KILL_GRACE_S: "1" } });
-    const child = spawn("nohup", ["bash", DRIVER, ...f.args], {
+    const group = spawnInGroup("nohup", ["bash", DRIVER, ...f.args], {
       env: f.env,
       stdio: "ignore",
-      detached: true,
     });
-    drivers.push(child);
-    const exit = exited(child);
+    const exit = group.exited;
     await waitFor(join(f.stub, "started"));
-    process.kill(-(child.pid as number), "SIGHUP");
+    await group.signalGroup("SIGHUP");
     const { code } = await exit;
     expect(code).toBe(1);
     expect(record(f)).toBe(recordLine(100, 1, shaOf(), ", kill grace override 1 s"));
@@ -1514,7 +1505,7 @@ describe("r1-evidence-drive.sh lock and exit paths", SLOW, () => {
     "B3. refuses a lock held by a sibling with exit 10, launches nothing and leaves the run id free (%s)",
     async (bash) => {
       const f = fixture();
-      const holder = spawn(
+      const holder = spawnInGroup(
         bash,
         [
           "-c",
@@ -1524,19 +1515,17 @@ describe("r1-evidence-drive.sh lock and exit paths", SLOW, () => {
         ],
         { env: f.env, stdio: ["ignore", "pipe", "inherit"] },
       );
-      const holderExit = exited(holder);
       await new Promise<void>((res, rej) => {
         let out = "";
-        holder.stdout?.on("data", (d) => {
+        holder.child.stdout?.on("data", (d) => {
           out += String(d);
           if (out.includes("held")) res();
         });
-        holder.on("exit", () => rej(new Error("holder exited before holding the lock")));
+        holder.child.on("exit", () => rej(new Error("holder exited before holding the lock")));
       });
       expect(lockFree(f.lock)).toBe(false);
       const r = drive(f, DRIVER, {}, bash);
-      holder.kill("SIGKILL");
-      await holderExit;
+      await holder.reap({ timeoutMs: 5_000 });
       expect(r.status, r.stderr).toBe(10);
       expect(r.stderr).toContain("REFUSED_VM_LOCKED");
       expect(calls(f)).toHaveLength(0);

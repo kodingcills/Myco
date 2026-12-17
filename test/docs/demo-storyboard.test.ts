@@ -12,7 +12,7 @@
  * Linux Calc demo and the init lines run in the newcomer path job (test/init/newcomer-path.test.ts),
  * and the three `myco plan run` lines in test/planner/examples.test.ts.
  */
-import { type ChildProcess, spawn, spawnSync } from "node:child_process";
+import { type ChildProcess, spawnSync } from "node:child_process";
 import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { get } from "node:http";
 import { tmpdir } from "node:os";
@@ -21,6 +21,7 @@ import { afterAll, describe, expect, it } from "vitest";
 import { S0_TASKS } from "../../src/discovery/s0-sequence.js";
 import { SCENARIOS } from "../../src/gate/demo.js";
 import { BAND_H, MOCK_RED, watermarkMask } from "../../src/watch/clip/band.js";
+import { spawnInGroup } from "../helpers/spawn-group.ts";
 import { decodeGif } from "../watch/gif-decode.js";
 
 const ROOT = join(import.meta.dirname, "..", "..");
@@ -84,31 +85,26 @@ function run(line: string, env: Record<string, string>) {
   });
 }
 
-/** A served watch demo: stdout so far, and a stop that kills its whole process group. */
-type Served = { child: ChildProcess; out: () => string; stop: () => void };
+/** A served watch demo: stdout so far, and a stop that signals and reaps its whole process group. */
+type Served = { child: ChildProcess; out: () => string; stop: () => Promise<void> };
 
 function serve(line: string, env: Record<string, string>): Served {
-  const child = spawn("bash", ["-c", line], {
+  const group = spawnInGroup("bash", ["-c", line], {
     cwd: ROOT,
     env: { ...process.env, ...env },
-    detached: true,
     stdio: ["ignore", "pipe", "pipe"],
   });
   let out = "";
-  child.stdout?.setEncoding("utf8").on("data", (c: string) => {
+  group.child.stdout?.setEncoding("utf8").on("data", (c: string) => {
     out += c;
   });
-  child.stderr?.setEncoding("utf8").on("data", (c: string) => {
+  group.child.stderr?.setEncoding("utf8").on("data", (c: string) => {
     out += c;
   });
-  const stop = () => {
-    try {
-      if (child.pid !== undefined) process.kill(-child.pid, "SIGTERM");
-    } catch {
-      // Already gone.
-    }
+  const stop = async () => {
+    await group.reap({ signal: "SIGTERM", escalateAfterMs: 2_000, timeoutMs: 10_000 });
   };
-  return { child, out: () => out, stop };
+  return { child: group.child, out: () => out, stop };
 }
 
 async function waitFor(served: Served, text: string | RegExp, ms = 60_000): Promise<void> {
@@ -535,7 +531,7 @@ describe("demo storyboard commands", () => {
         if (kept !== undefined)
           expect(existsSync(join(kept, "gate-decisions.jsonl")), kept).toBe(true);
       } finally {
-        served.stop();
+        await served.stop();
         rmSync(scratch, { recursive: true, force: true });
       }
     },
