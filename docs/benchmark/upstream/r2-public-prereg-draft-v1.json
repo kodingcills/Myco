@@ -1438,7 +1438,7 @@
       "implementation": {
         "files": {
           "scripts/r2-claude-config.sh": "1a5e682914cc15ea961b4f19ba31ae53a407af5f87ac83721ca35d2abab6b8e1",
-          "scripts/r1-evidence-drive.sh": "2dd9c7f834bb2b2a73776c1afacf288d2ebf707698a5f9deb7945781833063f2",
+          "scripts/r1-evidence-drive.sh": "2dfcb0d9a513f161ec1185afd3d2994e16f77e7969c1081fe953d2b88cc3f203",
           "scripts/r1-runner-docker.sh": "2183806f16497fa2b6e2f2756ba60a3f2948ca64cb88fe48dec6d4e37d49ba1b",
           "src/benchmark/upstream/launch.ts": "9c2147008920dc30e0f494a2ecfcc6ab6d5e2d2166ce5f4eea3082fba7837f2b",
           "scripts/r1-launch.ts": "cdac19bc27ba54e936d64b776e8b8d6f939691109f9a800311cb67364b8e6489"

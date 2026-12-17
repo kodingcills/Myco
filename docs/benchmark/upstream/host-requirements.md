@@ -148,6 +148,20 @@ MYCO_R1_CLAUDE_CONFIG_DIR=<claude config dir> \
   `launch` entrypoint and `scripts/r1-runner-docker.sh … launch` refuse to start without exactly
   one `--runner-image-digest sha256:<64 hex>`, and the launcher refuses a launch in a container
   without one (`RUNNER_IMAGE_DIGEST_REQUIRED`, exit 2).
+- **Which pre-registration the stamp check reads (#1399).** It follows the driver's mode, which
+  the driver passes on the check's argv. Nothing the runner writes chooses it.
+  - R1 mode reads `R1_CURRENT_PREREG` (v7), exactly as before.
+  - R2 mode reads `R2_CURRENT_PREREG` (`src/benchmark/upstream/prereg.ts`). Exit 30 then holds
+    every desktop to R2's `harness.provider.imageDigest`, and exit 33 holds the runner to R2's
+    `harness.runner.runnerImageDigest`.
+  - `R2_CURRENT_PREREG` names the unfrozen R2 draft for now, so every R2 trial is plumbing. The
+    draft pins no runner digest, so every R2 runner trial is refused with
+    `RUNNER_IMAGE_DIGEST_NOT_IN_PREREG` (exit 35). Freezing R2 swaps the constant for the frozen
+    file.
+  - The check's stderr is kept in `drive-logs/<run id>/stamp-check.log`. Its `STAMP_PREREG` line
+    (mode, file, the file's SHA-256, its status and the digests it registers) is copied to
+    `progress.log`, on a refusal too. The check reads the file only once the stamp itself has
+    passed, so a refusal from 20 to 29 logs `STAMP_PREREG none`.
 - **Arms (a) (`no-gate`) and (b) (`gate-before-done`)** are unaffected when
   `MYCO_R1_RUNNER_IMAGE` is unset, and may also run through the Linux runner image when set.
 
