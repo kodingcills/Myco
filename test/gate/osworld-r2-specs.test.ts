@@ -9,6 +9,7 @@
  * have no problem; each mutant at the end has at least one.
  */
 import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { dirname, extname, join, resolve } from "node:path";
 import { describe, expect, it } from "vitest";
@@ -290,6 +291,48 @@ describe("#1411 R2 specs: coverage, binding and the builder", () => {
         expect(live?.decide(bytes, e.spec, `r2/${e.stateFile}`).status, e.id).not.toBe("verified");
       }
     }
+  });
+});
+
+describe("#1411 R2 specs: the author record", () => {
+  const record = JSON.parse(
+    readFileSync(join(ROOT, "src", "gate", "osworld-r2-spec-author.json"), "utf8"),
+  ) as {
+    sessionId: string;
+    neverOpened700Derived: boolean;
+    baseSha: string;
+    commits: string[];
+    filesOpened: string[];
+    tasksJsonSha256: string;
+    tasks: { taskId: string; spec: string; reasonPhrases?: string[]; checks?: unknown[] }[];
+  };
+
+  it("names the session, the base and the independence statement", () => {
+    expect(record.sessionId).toMatch(/^session_[0-9A-Za-z]+$/);
+    expect(record.neverOpened700Derived).toBe(true);
+    expect(record.baseSha).toBe("c23d306f7ec1e556124fca25a94e3e6495333b08");
+    for (const sha of record.commits) expect(sha).toMatch(/^[0-9a-f]{40}$/);
+    expect(record.filesOpened).toContain("src/gate/osworld-r2-spec-inputs.jsonl");
+  });
+
+  it("holds the SHA-256 of the committed tasks JSON", () => {
+    expect(record.tasksJsonSha256).toBe(
+      createHash("sha256").update(readFileSync(R2_TASKS_JSON)).digest("hex"),
+    );
+  });
+
+  it("lists, per task, exactly the instruction phrases each spec rests on", () => {
+    expect(record.tasks).toEqual(
+      R2_ROWS.map((r) =>
+        "checks" in r.body
+          ? {
+              taskId: r.id,
+              spec: `${r.body.checks.length} checks`,
+              checks: r.body.checks.map((c) => ({ check: c.check.check, phrases: c.phrases })),
+            }
+          : { taskId: r.id, spec: `no checks: ${r.body.reason}`, reasonPhrases: r.body.phrases },
+      ),
+    );
   });
 });
 
