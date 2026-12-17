@@ -66,8 +66,10 @@ import { fakeClaude, okReply } from "../baseline/hcu-shell-live/helpers.ts";
 import { STALE_AGENT_MANIFEST, testManifestHash } from "../helpers/agent-manifest.ts";
 import {
   agentProcessAnswer,
+  isAgentProcessRead,
   PINNED_AGENT_PROCESS_QUERY,
   PINNED_AGENT_START,
+  r12GuestAnswer,
 } from "../helpers/c1-agent-start.ts";
 import { tempDir } from "../helpers/tmp.ts";
 import { CALC_UI, fakeCalc } from "./fake-c1-calc.ts";
@@ -289,6 +291,12 @@ interface FakeOptions {
    */
   readonly processReadAfterPing?: "throws" | "garbled";
   /**
+   * #1392 (C1 r12): the guest is shaped like r12's (LibreOffice's stub 3976 and its
+   * `python-core` child 4152, every argument quoted, the child listening) and answers whatever
+   * process read it is sent, by that read's own match.
+   */
+  readonly r12?: boolean;
+  /**
    * #1359 (run c1-live-001-r10): myco-agent's key trace (`key_trace`), its `active_cell` read and
    * its saved screenshot. `hook` (the run's own agent): the trace sees each foreground key as
    * `SendInput` delivers it to the guest's input system: its modifiers down, the key down and
@@ -506,6 +514,9 @@ function fakeGuestHost(vmDir: string, options: FakeOptions = {}) {
         agents += options.startedAgents ?? 1;
         return Buffer.from("");
       }
+      // #1392: r12's guest answers the read it is sent, by that read's own match.
+      if (options.r12 === true && isAgentProcessRead(command))
+        return r12GuestAnswer(command, agents > 0);
       // #1365: the guest's read of its myco-agent processes and port listeners.
       if (command === PINNED_AGENT_PROCESS_QUERY) {
         processReads += 1;
@@ -3046,6 +3057,23 @@ describe("#1365 (c1-live-001-r11): the run's agent starts with no window, and is
         expect(text).not.toContain("secret-path");
     },
   );
+
+  // #1392 (C1 r12): the agent's python-core child quotes every argument (`"-m" "myco_agent"`).
+  it("REPRO (#1392): r12's guest, stub 3976 and its quoted child 4152 listening: the run passes agent-unique and runs, ALL_VERIFIED (main: HARNESS_HALT guest-setup-agent-unique)", async () => {
+    const r = await liveWith({ r12: true });
+    expect(r.trace.refusal).toBeNull();
+    expect(r.code).toBe(PLAN_RUN_EXIT.ALL_VERIFIED);
+    expect(r.trace.agent.guestAgent).toEqual({
+      expected: testManifestHash(join(AGENT_DIR, "myco_agent")),
+      reported: testManifestHash(join(AGENT_DIR, "myco_agent")),
+      match: true,
+    });
+    const c = commands(r);
+    expect(c.filter((cmd) => isAgentProcessRead(cmd))).toEqual([
+      PINNED_AGENT_PROCESS_QUERY,
+      PINNED_AGENT_PROCESS_QUERY,
+    ]);
+  });
 
   it("no agent left running after the start (it died): HARNESS_HALT (guest-setup-agent-unique)", async () => {
     const r = await liveWith({ startedAgents: 0 });
