@@ -164,8 +164,10 @@ const EDIT = [reply.click(), reply.type("4242"), reply.key("ctrl+s"), reply.done
 
 function canned(replies: readonly string[]) {
   let next = 0;
-  const state = { messages: 0, keys: [] as string[] };
-  const request = (async (url: string | URL | Request) => {
+  // `bodies`: every request body the model was sent (#1406: what is agent-facing).
+  const state = { messages: 0, keys: [] as string[], bodies: [] as string[] };
+  const request = (async (url: string | URL | Request, init?: RequestInit) => {
+    state.bodies.push(String(init?.body ?? ""));
     if (String(url).endsWith("/count_tokens")) return Response.json({ input_tokens: 1500 });
     state.messages += 1;
     const text = replies[next] ?? JSON.stringify({ claim: "failure" });
@@ -233,6 +235,13 @@ interface FakeOptions {
    * repo cannot rule out; a plain key (Enter) is unaffected.
    */
   readonly cuaKeys?: "faithful" | "drop-mods";
+  /**
+   * #1406: with `cuaKeys`, the foreground `press_key` is refused with a code off the closed list
+   * and an error text (a Cua build newer than the list). Nothing reaches Calc.
+   */
+  readonly cuaUnlisted?: "refused" | "stalled";
+  /** #1406 (#1408 round 1 B1): Cua refuses every `list_windows`, with a code off the list. */
+  readonly listWindowsRefused?: boolean;
   /**
    * #1350 (run c1-live-001-r8): another top-level window covers Calc and holds the foreground
    * from the start: myco-agent's own `python.exe` console (`console`, as r8's guest read found
@@ -323,6 +332,28 @@ interface FakeOptions {
 
 /** The error text every injected failure carries: it must never reach the trace or a stream. */
 const LEAKY = "failed at C:\\Users\\operator\\secret-path";
+/** #1344 rule 3: UIA control type ids the fake agent's focus reading answers (Edit, DataItem). */
+const FOCUS_EDIT = 50004;
+const FOCUS_CELL = 50029;
+/** #1406: Cua's message on a refused `list_windows` (operator-only, like any Cua note). */
+const LIST_WINDOWS_REFUSAL_TEXT = "list_windows: window enumeration denied by session policy";
+/** #1406: Cua's message on an unlisted refusal (operator-only: the guest log, never the model). */
+const CUA_REFUSAL_TEXT = "press_key: modifier combo rejected by the\tforeground injector";
+
+/**
+ * #1344 (key probe 3, 2026-12-17): the key Cua's `press_key` delivers, by its schema: `key` is ONE
+ * key name and the modifiers come only from `modifiers`. A `key` holding a whole chord
+ * (`ctrl+s`, as main sent it) delivers its last part with no modifier: probe 3's foreground
+ * Ctrl+S typed a plain `s` into the cell. Cua's `return` is Enter. Answered as the chord the fake
+ * Calc reads (`ctrl+s`, `enter`); `dropMods` drops the `modifiers` too (r7's hypothesis 1).
+ */
+function cuaDelivered(args: Record<string, unknown>, dropMods = false): string {
+  const raw = String(args.key);
+  const last = raw.includes("+") ? (raw.split("+").at(-1) ?? raw) : raw;
+  const key = last === "return" ? "enter" : last;
+  const mods = !dropMods && Array.isArray(args.modifiers) ? args.modifiers.map(String) : [];
+  return [...mods, key].join("+");
+}
 
 function fakeGuestHost(vmDir: string, options: FakeOptions = {}) {
   const vssh = join(vmDir, "scripts", "vssh");
@@ -419,6 +450,12 @@ function fakeGuestHost(vmDir: string, options: FakeOptions = {}) {
         result = { protocolVersion: options.failAt === "channel" ? "1999-01-01" : "2025-11-25" };
       else if (msg.params?.name === "get_window_state")
         result = { content: [{ type: "image", mimeType: "image/png", data: "iVBORw0KGgo=" }] };
+      else if (msg.params?.name === "list_windows" && options.listWindowsRefused === true)
+        result = {
+          isError: true,
+          content: [{ type: "text", text: LIST_WINDOWS_REFUSAL_TEXT }],
+          structuredContent: { code: "session_enum_denied" },
+        };
       else if (msg.params?.name === "list_windows") {
         // Cua's window list: Calc's document window, a desktop window, and Calc's format
         // prompt as a second Calc window while it is open.
@@ -455,10 +492,19 @@ function fakeGuestHost(vmDir: string, options: FakeOptions = {}) {
               escalation: { recommended: "foreground" },
             },
           };
+        else if (options.cuaUnlisted !== undefined)
+          // `refused`: Cua states a refusal (routing-refused). `stalled`: an error with no
+          // refusal signifier, read as `delivered-stalled`, so the run goes on to the model.
+          result = {
+            isError: true,
+            structuredContent: {
+              code: "Modifier_Combo_Rejected",
+              ...(options.cuaUnlisted === "refused" ? { effect: "refused" } : {}),
+            },
+            content: [{ type: "text", text: CUA_REFUSAL_TEXT }],
+          };
         else {
-          const key = String(args.key);
-          const parts = key.split("+");
-          const reached = options.cuaKeys === "drop-mods" ? (parts.at(-1) ?? key) : key;
+          const reached = cuaDelivered(args, options.cuaKeys === "drop-mods");
           // #1350: a foreground key goes to the window holding the foreground.
           foregroundKeys.push({ key: reached, to: foreground });
           // #1359: the guest's key trace sees what reached its input system.
@@ -475,7 +521,8 @@ function fakeGuestHost(vmDir: string, options: FakeOptions = {}) {
         const lost =
           (options.typingLost === true && name === "type_text") ||
           (options.keysLost === true && name === "press_key");
-        if (!lost) calc.act(name, args);
+        if (!lost)
+          calc.act(name, name === "press_key" ? { ...args, key: cuaDelivered(args) } : args);
         result = { structuredContent: { effect: "unverifiable" } };
       }
       stdout.write(`${JSON.stringify({ jsonrpc: "2.0", id: msg.id, result })}\n`);
@@ -578,7 +625,14 @@ function fakeGuestHost(vmDir: string, options: FakeOptions = {}) {
       // #1359: `uno_eval active_cell` (the run's own agent only): kind, length and digest.
       if ((params as { call?: unknown }).call === "active_cell") {
         if (options.keyTrace === undefined) throw new Error(`BAD_REQUEST uno call ${LEAKY}`);
-        return { call: "active_cell", kind: "text", length: 4, digest: sha256("4242") };
+        // #1344 rule 3: and a digest of the cell's address (Enter and Tab move it).
+        return {
+          call: "active_cell",
+          kind: "text",
+          length: 4,
+          digest: sha256("4242"),
+          address: sha256(`cell-${calc.cursor}`),
+        };
       }
       // `uno_eval is_modified`, as `windows_backend.py` answers it: the open document's flag.
       if ((params as { call?: unknown }).call === "is_modified") {
@@ -625,13 +679,16 @@ function fakeGuestHost(vmDir: string, options: FakeOptions = {}) {
       log.push(["keyTrace", { ...params }]);
       if (options.keyTrace === undefined) throw new Error(`UNKNOWN_OP key_trace ${LEAKY}`);
       const mods = options.stuckMods ?? [];
+      // #1344 rule 3: the UIA control type of the focused element: the cell editor (Edit,
+      // 50004) while an edit is pending, else the grid's cell (DataItem, 50029).
+      const focus = calc.editing ? FOCUS_EDIT : FOCUS_CELL;
       if (params.phase === "start") {
         tracing = { vk: params.vk ?? 0, events: [] };
-        return { mods_down: mods, caret: false };
+        return { mods_down: mods, caret: false, focus };
       }
       const events = tracing?.events ?? [];
       tracing = null;
-      return { events, overflow: 0, mods_down: mods, caret: false };
+      return { events, overflow: 0, mods_down: mods, caret: false, focus };
     },
     async screenshotTo(path: string) {
       log.push(["screenshotTo", path]);
@@ -2042,10 +2099,13 @@ describe("#1339: a Save chord the policy counts as a Save writes the working cop
       expect(guestCopy(r)).not.toEqual(QTY_PRISTINE);
       expect(guestCopy(r)).toEqual(QTY_DONE);
       expect(r.code).toBe(PLAN_RUN_EXIT.ALL_VERIFIED);
-      // What reached Cua is the Windows Save chord, Ctrl+S.
+      // What reached Cua is the Windows Save chord, Ctrl+S, as Cua's schema takes it (#1344):
+      // `s` with the Ctrl modifier apart, and no point to click first (rule 2).
       expect(
-        r.host.mcpActions.filter((a) => a.name === "press_key").map((a) => a.args.key),
-      ).toEqual(["ctrl+s"]);
+        r.host.mcpActions
+          .filter((a) => a.name === "press_key")
+          .map(({ args: { key, modifiers, x, y } }) => ({ key, modifiers, x, y })),
+      ).toEqual([{ key: "s", modifiers: ["ctrl"], x: undefined, y: undefined }]);
     },
   );
 
@@ -2369,13 +2429,14 @@ describe("#1344 (c1-live-001-r7): a Ctrl+S delivered through the foreground esca
     // first Save that did not take, with its closed code, before the model acts again.
     expect(r.code).toBe(PLAN_RUN_EXIT.HARNESS_HALT);
     // The host side sent the chord whole: the foreground retry carries the same key, with its
-    // modifier, to the same pid and window as the refused background attempt.
+    // modifier (apart, as Cua's schema takes it: #1344), to the same pid and window as the
+    // refused background attempt. Here the fake driver drops the modifiers anyway.
     const keys = r.host.mcpActions.filter((a) => a.name === "press_key");
-    const saveCalls = keys.filter((a) => a.args.key === "ctrl+s");
+    const saveCalls = keys.filter((a) => a.args.key === "s");
     expect(saveCalls.map((a) => a.args.delivery_mode)).toEqual([undefined, "foreground"]);
     const [bg, fg] = saveCalls.map((a) => a.args);
     expect(fg).toEqual({ ...bg, delivery_mode: "foreground" });
-    expect(fg).toMatchObject({ pid: 4242, window_id: 77, key: "ctrl+s" });
+    expect(fg).toMatchObject({ pid: 4242, window_id: 77, key: "s", modifiers: ["ctrl"] });
     expect(r.trace.exit).toEqual({ code: 11, name: "HARNESS_HALT" });
     expect(r.trace.outcome).toBeNull();
     expect(r.trace.refusal).toEqual({
@@ -3154,7 +3215,15 @@ describe("#1359 (c1-live-001-r10): the guest's key trace judges a foreground cho
       cellAfter: { kind: "text", length: 4 },
       cellSame: true,
       screenshot: SHOT,
+      // #1344 rule 3: Calc's flag around the key (the edit still pending: false both times);
+      // the bare `s` neither moved the cell nor took the focus out of the cell editor.
+      modifiedBefore: false,
+      modifiedAfter: false,
+      cellMoved: false,
+      focusBefore: FOCUS_EDIT,
+      focusAfter: FOCUS_EDIT,
       modifier: "dropped",
+      arrival: "hook-saw-key",
       editPending: true,
     });
     // The agent was asked to watch for `S` (0x53), around the one foreground key.
@@ -3179,14 +3248,14 @@ describe("#1359 (c1-live-001-r10): the guest's key trace judges a foreground cho
     });
   });
 
-  it("the key posted rather than injected (the trace sees nothing): `no-key-events`, and #1348's halt still fires on a Save that did not take", async () => {
+  it("the key posted rather than injected (the trace sees nothing): `hook-saw-none`, and #1348's halt still fires on a Save that did not take", async () => {
     const r = await liveShell(workspace(ONE_STEP), R10, {
       cuaKeys: "drop-mods",
       keyTrace: "posted",
     });
     expect(r.code).toBe(PLAN_RUN_EXIT.HARNESS_HALT);
     expect(r.trace.refusal?.code).toBe("guest-save-not-taken");
-    expect(actions(r)[3]?.keyTrace).toMatchObject({ events: [], modifier: "no-key-events" });
+    expect(actions(r)[3]?.keyTrace).toMatchObject({ events: [], modifier: "hook-saw-none" });
   });
 
   it("an agent without the probes: the trace is unreadable, nothing else changes (main's halt on a lost Save)", async () => {
@@ -3204,7 +3273,15 @@ describe("#1359 (c1-live-001-r10): the guest's key trace judges a foreground cho
       cellAfter: null,
       cellSame: null,
       screenshot: null,
+      // #1344 rule 3: the flag is read over UNO, which this agent has; nothing changed, but
+      // the cell and the hook are unread, so the arrival is unreadable.
+      modifiedBefore: false,
+      modifiedAfter: false,
+      cellMoved: null,
+      focusBefore: null,
+      focusAfter: null,
       modifier: "unreadable",
+      arrival: "unreadable",
       editPending: true,
     });
     // The key was still sent, once, in the foreground.
@@ -3259,7 +3336,7 @@ describe("#1359 (c1-live-001-r10): the guest's key trace judges a foreground cho
     });
   };
 
-  it("V1 (#1361 r1): Ctrl+Z posted with Ctrl dropped (`no-key-events`) halts HARNESS_HALT guest-chord-unverified, the key logged first (eebc57c0: STEP_REFUTED)", async () => {
+  it("V1 (#1361 r1): Ctrl+Z posted with Ctrl dropped (`hook-saw-none`) halts HARNESS_HALT guest-chord-unverified, the key logged first (eebc57c0: STEP_REFUTED)", async () => {
     const r = await liveShell(workspace(ONE_STEP), [CLICK, reply.key("ctrl+z"), reply.done], {
       cuaKeys: "drop-mods",
       keyTrace: "posted",
@@ -3267,7 +3344,7 @@ describe("#1359 (c1-live-001-r10): the guest's key trace judges a foreground cho
     unverified(r);
     expect(actions(r)[1]).toMatchObject({
       saveTaken: null,
-      keyTrace: { events: [], modifier: "no-key-events" },
+      keyTrace: { events: [], modifier: "hook-saw-none" },
     });
   });
 
@@ -3280,7 +3357,7 @@ describe("#1359 (c1-live-001-r10): the guest's key trace judges a foreground cho
   });
 
   it.each([
-    ["no-key-events", { keyTrace: "posted" }],
+    ["hook-saw-none", { keyTrace: "posted" }],
     ["unreadable", {}],
   ] as const)(
     "a non-Save chord delivered whole but `%s` halts too: the effect is not verified, so the modifier must be",
@@ -3314,12 +3391,12 @@ describe("#1359 (c1-live-001-r10): the guest's key trace judges a foreground cho
     expect(r.trace.refusal?.code).toBe("guest-save-not-taken");
     expect(actions(r)[3]).toMatchObject({
       saveTaken: false,
-      keyTrace: { modifier: "no-key-events" },
+      keyTrace: { modifier: "hook-saw-none" },
     });
   });
 
   it.each([
-    ["no-key-events", { keyTrace: "posted" }],
+    ["hook-saw-none", { keyTrace: "posted" }],
     ["unreadable", {}],
   ] as const)(
     "an unjudged Save (`saveTaken: null`: no edit pending, flag false) that is `%s` halts guest-chord-unverified",
@@ -3343,7 +3420,7 @@ describe("#1359 (c1-live-001-r10): the guest's key trace judges a foreground cho
   });
 
   it.each([
-    ["no-key-events", { keyTrace: "posted" }],
+    ["hook-saw-none", { keyTrace: "posted" }],
     ["unreadable", {}],
   ] as const)(
     "a Save that took is verified whatever the trace (`%s`): ALL_VERIFIED, no halt",
@@ -3368,7 +3445,7 @@ describe("#1359 (c1-live-001-r10): the guest's key trace judges a foreground cho
   // #1361 round 3 (F1, F2): a capital letter names no modifier, but needs its implied Shift.
   // The trace judges that Shift as it judges a named one: seen missing (`dropped`, round 2's
   // X8) or with another modifier held (`extra`), the key Calc got is not the one the policy
-  // judged, and the run halts. It cannot be unverified, though: `no-key-events` (round 2's X9)
+  // judged, and the run halts. It cannot be unverified, though: `hook-saw-none` (round 2's X9)
   // and `unreadable` go on, since only a key that names a modifier halts guest-chord-unverified.
   it.each([
     ["held", { cuaKeys: "faithful", keyTrace: "hook" }, null],
@@ -3378,7 +3455,7 @@ describe("#1359 (c1-live-001-r10): the guest's key trace judges a foreground cho
       { cuaKeys: "faithful", keyTrace: "hook", stuckMods: ["ctrl"] },
       "guest-chord-modifiers-wrong",
     ],
-    ["no-key-events", { cuaKeys: "faithful", keyTrace: "posted" }, null],
+    ["hook-saw-none", { cuaKeys: "faithful", keyTrace: "posted" }, null],
     ["unreadable", { cuaKeys: "faithful" }, null],
   ] as const)(
     "a capital letter (`A`, implied Shift) in the foreground, `%s`: the row's refusal, or it goes on",
@@ -3465,5 +3542,157 @@ describe("#1359 (c1-live-001-r10): the guest's key trace judges a foreground cho
       expect(text).not.toContain(leak);
     // The one path kept is the shot's, under the shot root.
     expect(text.match(/C:\\\\myco\\\\[a-z-]+/g)).toEqual(["C:\\\\myco\\\\plan-shots"]);
+  });
+});
+
+describe("#1344 key probe 3 and #1406, end to end on the shell path", () => {
+  type Logged = Record<string, unknown> & { cua: Record<string, unknown>[] | null };
+  const guestLog = (r: Run): Logged[] => r.trace.agent.guest[0].actions;
+  const CLICK = reply.click();
+  const TYPE = reply.type("4242");
+  const ENTER = reply.key("enter");
+
+  it("REPRO probe 3: Cua posts the keys (the hook sees none); Enter goes as `return` with its point, Ctrl+S as key `s` with modifiers [ctrl] and no point, and the Save takes: ALL_VERIFIED (main: `ctrl+s` in key, a plain `s` typed)", async () => {
+    const ws = workspace(ONE_STEP, saveBudget(2));
+    const r = await liveShell(ws, [CLICK, TYPE, ENTER, SAVE, reply.done], {
+      cuaKeys: "faithful",
+      keyTrace: "posted",
+    });
+    expect(r.code).toBe(PLAN_RUN_EXIT.ALL_VERIFIED);
+    expect(r.host.calc.record.saves).toEqual(["written"]);
+    expect(guestCopy(r)).toEqual(QTY_DONE);
+    const fg = r.host.mcpActions
+      .filter((a) => a.name === "press_key" && a.args.delivery_mode === "foreground")
+      .map(({ args }) => ({ key: args.key, modifiers: args.modifiers, x: args.x, y: args.y }));
+    expect(fg).toEqual([
+      { key: "return", modifiers: undefined, x: 480, y: 120 },
+      { key: "s", modifiers: ["ctrl"], x: undefined, y: undefined },
+    ]);
+    for (const a of r.host.mcpActions.filter((x) => x.name === "press_key"))
+      expect(String(a.args.key)).not.toContain("+");
+    // The hook saw nothing of either key, and that is not read as "nothing arrived": Enter's
+    // commit set Calc's modified flag (effect-seen); the Save that took is verified on its own.
+    const [, , enter, save] = guestLog(r);
+    // #1408 round 1 B2: Enter's other effects, read end to end through connectC1: it moved the
+    // cell (a new address digest) and the focus left the cell editor for the grid.
+    expect(enter?.keyTrace).toMatchObject({
+      modifier: "none-needed",
+      modifiedBefore: false,
+      modifiedAfter: true,
+      cellMoved: true,
+      focusBefore: FOCUS_EDIT,
+      focusAfter: FOCUS_CELL,
+      arrival: "effect-seen",
+    });
+    // The Save moved neither the cell nor the focus.
+    expect(save?.keyTrace).toMatchObject({
+      modifier: "hook-saw-none",
+      cellMoved: false,
+      focusBefore: FOCUS_CELL,
+      focusAfter: FOCUS_CELL,
+      arrival: "effect-seen",
+    });
+    expect(save).toMatchObject({ saveTaken: true, copy: "changed" });
+  });
+
+  it("a key Cua's press_key cannot name (Backspace) halts guest-key-unmapped and is never sent; nothing lands", async () => {
+    const ws = workspace(ONE_STEP);
+    const r = await liveShell(ws, [CLICK, TYPE, reply.key("backspace"), reply.done], {
+      cuaKeys: "faithful",
+    });
+    expect(r.code).toBe(PLAN_RUN_EXIT.HARNESS_HALT);
+    expect(r.trace.outcome).toBeNull();
+    expect(r.trace.refusal).toEqual({
+      stage: HARNESS_FAULT_STAGE,
+      code: "guest-key-unmapped",
+      stepId: "edit-qty",
+      detail: HARNESS_FAULT_TEXT,
+    });
+    expect(r.host.mcpActions.filter((a) => a.name === "press_key")).toEqual([]);
+    expect(r.model.state.messages).toBe(3);
+    expect(onDisk(ws, QTY_FILE)).toEqual(QTY_PRISTINE);
+  });
+
+  it.each([
+    ["refused", "routing-refused"],
+    ["stalled", "delivered-stalled"],
+  ] as const)(
+    "REPRO #1406 (%s): a Cua error off the closed list keeps its code and capped text in the run trace's guest log, and neither reaches the model, the rest of the trace or stderr (main: `other` only)",
+    async (answer, outcome) => {
+      const ws = workspace(ONE_STEP);
+      const r = await liveShell(ws, [CLICK, TYPE, ENTER, CLICK, reply.done], {
+        cuaKeys: "faithful",
+        cuaUnlisted: answer,
+      });
+      const enter = guestLog(r)[2];
+      if (answer === "refused") {
+        // Cua refused a valid key: a harness halt, as before, now logged first with its answer.
+        expect(r.code).toBe(PLAN_RUN_EXIT.HARNESS_HALT);
+        expect(r.trace.refusal?.code).toBe("guest-routing-refused");
+        expect(enter).toMatchObject({ outcome, copy: "unknown" });
+      } else {
+        // A stall goes on: the model is asked again (and again after the next click), so an
+        // agent-facing leak would show in a later request body.
+        expect(enter).toMatchObject({ outcome });
+        expect(r.model.state.messages).toBe(5);
+      }
+      expect(enter?.cua?.[1]).toMatchObject({
+        isError: true,
+        code: "other",
+        unlistedCode: "modifier_combo_rejected",
+        note: "press_key: modifier combo rejected by the foreground injector",
+      });
+      // The background refusal was a listed code: no copy, and its note is Cua's (none sent).
+      expect(enter?.cua?.[0]).not.toHaveProperty("unlistedCode");
+      // The trace file (the run trace stdout prints too) holds it, only under the guest log.
+      const trace = JSON.parse(r.traceText);
+      expect(trace).toEqual(r.trace);
+      expect(JSON.stringify(trace.agent.guest)).toContain("modifier_combo_rejected");
+      const { agent, ...outside } = trace;
+      const { guest: _guest, ...rest } = agent;
+      expect(r.model.state.bodies.length).toBeGreaterThan(0);
+      for (const leak of ["modifier combo", "Modifier_Combo", "modifier_combo", "injector"]) {
+        for (const body of r.model.state.bodies) expect(body).not.toContain(leak);
+        expect(r.stderr).not.toContain(leak);
+        expect(JSON.stringify(rest)).not.toContain(leak);
+        expect(JSON.stringify(outside)).not.toContain(leak);
+      }
+    },
+  );
+
+  it("REPRO #1406 (#1408 round 1 B1): a list_windows Cua refused keeps its code and note beside the missing list in the guest log, and neither reaches the model, the rest of the trace or stderr (round 1: null, no reason)", async () => {
+    const ws = workspace(ONE_STEP, saveBudget(2));
+    const r = await liveShell(ws, [CLICK, TYPE, ENTER, SAVE, reply.done], {
+      cuaKeys: "faithful",
+      listWindowsRefused: true,
+    });
+    // The Save took on its own evidence: a refused list halts nothing.
+    expect(r.code).toBe(PLAN_RUN_EXIT.ALL_VERIFIED);
+    const refused = {
+      refused: {
+        isError: true,
+        code: "other",
+        effect: null,
+        path: null,
+        eventKind: null,
+        foregroundRestored: null,
+        verified: false,
+        unlistedCode: "session_enum_denied",
+        note: LIST_WINDOWS_REFUSAL_TEXT,
+      },
+    };
+    const log = guestLog(r);
+    expect(log.map((a) => a.windowsBefore)).toEqual([null, null, refused, refused]);
+    expect(log.map((a) => a.windowsAfter)).toEqual([null, null, refused, refused]);
+    const trace = JSON.parse(r.traceText);
+    const { agent, ...outside } = trace;
+    const { guest: _guest, ...rest } = agent;
+    expect(r.model.state.bodies.length).toBeGreaterThan(0);
+    for (const leak of ["session_enum", "enumeration denied"]) {
+      for (const body of r.model.state.bodies) expect(body).not.toContain(leak);
+      expect(r.stderr).not.toContain(leak);
+      expect(JSON.stringify(rest)).not.toContain(leak);
+      expect(JSON.stringify(outside)).not.toContain(leak);
+    }
   });
 });

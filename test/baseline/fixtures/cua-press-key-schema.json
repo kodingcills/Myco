@@ -1,0 +1,30 @@
+{
+  "source": "Cua MCP tools/list, press_key inputSchema, key probe 3 (c1-keyprobe-003, 2026-12-17, #1344 issuecomment-7795631005). Only the fields and texts the probe report quotes; descriptions not quoted there are left out.",
+  "name": "press_key",
+  "inputSchema": {
+    "type": "object",
+    "required": ["key"],
+    "properties": {
+      "key": {
+        "type": "string",
+        "description": "Key name (return, tab, escape, up, down, left, right, space, delete, home, end, pageup, pagedown, f1-f12, letter, digit)"
+      },
+      "modifiers": {
+        "type": "array",
+        "items": { "type": "string", "enum": ["ctrl", "shift", "alt", "win"] }
+      },
+      "pid": { "type": "integer" },
+      "window_id": { "type": "integer" },
+      "delivery_mode": { "type": "string", "enum": ["background", "foreground"] },
+      "x": {
+        "type": "number",
+        "description": "Window-local screenshot-pixel X — pixel-click there to focus, then send the key"
+      },
+      "y": { "type": "number" },
+      "element_token": { "type": "string" },
+      "scope": { "type": "string" },
+      "session": { "type": "string" },
+      "target": { "type": "string" }
+    }
+  }
+}
