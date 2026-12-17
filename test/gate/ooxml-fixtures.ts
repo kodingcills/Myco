@@ -56,6 +56,11 @@ export interface DocxParts {
       Readonly<Record<string, { readonly target: string; readonly bytes: Uint8Array }>>
     >
   >;
+  /**
+   * A header or footer relationship's type by its id, in place of the usual one (#1415 round 2
+   * B3: a part a section's reference names by `r:id` whatever its relationship type).
+   */
+  readonly relTypes?: Readonly<Record<string, string>>;
 }
 
 /** An inline drawing holding one embedded picture blip (`r:embed`) (#1197). */
@@ -101,8 +106,16 @@ export function docx(parts: DocxParts): Uint8Array {
       "word/_rels/document.xml.rels",
       rels([
         ["rIdStyles", `${REL}/styles`, "styles.xml"],
-        ...footers.map(([id]): [string, string, string] => [id, `${REL}/footer`, `${id}.xml`]),
-        ...headers.map(([id]): [string, string, string] => [id, `${REL}/header`, `${id}.xml`]),
+        ...footers.map(([id]): [string, string, string] => [
+          id,
+          parts.relTypes?.[id] ?? `${REL}/footer`,
+          `${id}.xml`,
+        ]),
+        ...headers.map(([id]): [string, string, string] => [
+          id,
+          parts.relTypes?.[id] ?? `${REL}/header`,
+          `${id}.xml`,
+        ]),
         ...images.map(([id, img]): [string, string, string] => [
           id,
           `${REL}/image`,
