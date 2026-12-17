@@ -11,6 +11,10 @@
  * launch, which scripts/r1-evidence-drive.sh passes in runner mode; the launcher writes it to
  * the stamp's `runnerImageDigest` (null without it).
  *
+ * `--r2` (#1308 open item 7): an R2 trial. The launcher runs R2's runner (R1's patched runner
+ * plus the keeper patch, `src/benchmark/upstream/r2-runner.ts`) and stages R2's module list
+ * (`R2_ROUTE_MODULES`: R1's plus the G1/G2 keeper). Without it, R1 exactly as before.
+ *
  * The launcher computes and writes the run stamp, writes the run's route file (bound to the run
  * directory, model and step budget) and passes it as `--myco_model_route`, writes the plumbing
  * plan's files when `--plumbing` is given, stages the modules and starts the patched runner
@@ -45,6 +49,7 @@ import {
   type RunnerInvocation,
 } from "../src/benchmark/upstream/launch.ts";
 import { MYCO_FLEET } from "../src/benchmark/upstream/pins.ts";
+import { R2_KEEPER } from "../src/benchmark/upstream/r2-runner.ts";
 import { isEntryPoint } from "./entry-point.ts";
 
 /** This Myco checkout: the fleet files and the route and hook modules are read from it. */
@@ -65,6 +70,12 @@ export const R1_ROUTE_MODULES: readonly string[] = [
   "src/osworld-route/myco_profile_capture.py",
   "src/osworld-route/myco_run_record.py",
 ];
+
+/**
+ * R2's own list (#1308 open item 7): R1's, plus the G1/G2 keeper R2's runner imports
+ * (`r2-runner.ts` `R2_KEEPER`). Staged only with `--r2`; R1's list above is unchanged.
+ */
+export const R2_ROUTE_MODULES: readonly string[] = [...R1_ROUTE_MODULES, R2_KEEPER.repoPath];
 
 const VALUE_OPTIONS = {
   "--osworld": "osworldDir",
@@ -101,15 +112,21 @@ const USAGE =
   "usage: r1-launch.ts --osworld DIR --results-root DIR --run-prefix P --task ID --arm ARM " +
   `--provider ${MYCO_FLEET.provider} --model M --max-steps N --image NAME@sha256:<64 hex> ` +
   "--claude /ABS/PATH/claude [--turn-timeout S] [--task-timeout S] [--gate-cmd CMD] " +
-  "[--plumbing] [--python PATH] [--runner-image-digest sha256:<64 hex>] [--run-dir-premade]\n";
+  "[--plumbing] [--python PATH] [--runner-image-digest sha256:<64 hex>] [--run-dir-premade] [--r2]\n";
 
 /** The launch the options name, or null on a usage error (unknown, repeated or missing option). */
 export function parseR1LaunchArgs(argv: readonly string[]): R1TrialLaunch | null {
   const v: Partial<Record<Key, string>> = {};
   let plumbing = false;
   let runDirPremade = false;
+  let r2 = false;
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i] as string;
+    if (a === "--r2") {
+      if (r2) return null;
+      r2 = true;
+      continue;
+    }
     if (a === "--plumbing") {
       if (plumbing) return null;
       plumbing = true;
@@ -140,7 +157,7 @@ export function parseR1LaunchArgs(argv: readonly string[]): R1TrialLaunch | null
     maxSteps: Number(v.maxSteps),
     imageRef: v.imageRef as string,
     ...(v.gateCmd !== undefined ? { gateCmd: v.gateCmd } : {}),
-    extraModules: R1_ROUTE_MODULES.map((rel) => join(REPO_ROOT, rel)),
+    extraModules: (r2 ? R2_ROUTE_MODULES : R1_ROUTE_MODULES).map((rel) => join(REPO_ROOT, rel)),
     route: {
       claudeCommand: v.claudeCommand as string,
       ...(v.turnTimeoutS !== undefined ? { turnTimeoutS: Number(v.turnTimeoutS) } : {}),
@@ -150,6 +167,7 @@ export function parseR1LaunchArgs(argv: readonly string[]): R1TrialLaunch | null
     ...(v.python !== undefined ? { python: v.python } : {}),
     ...(v.runnerImageDigest !== undefined ? { runnerImageDigest: v.runnerImageDigest } : {}),
     ...(runDirPremade ? { runDirPremade } : {}),
+    ...(r2 ? { r2 } : {}),
   };
 }
 

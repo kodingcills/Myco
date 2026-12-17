@@ -85,7 +85,7 @@ import {
   planOsworldPlumbing,
   ROUTE_FILE,
 } from "./plumbing.ts";
-import { R1_ARMS, R1_FINAL_BUDGET, R1_MODEL } from "./prereg.ts";
+import { R1_ARMS, R1_FINAL_BUDGET, R1_MODEL, R2_CURRENT_PREREG } from "./prereg.ts";
 import {
   DESKTOP_LEDGER_FILE,
   DONE_HOOK,
@@ -105,6 +105,14 @@ import {
   STAGED_MODULES,
   stampHarness,
 } from "./r1-grade.ts";
+import {
+  parseR2Prereg,
+  R2_KEEPER,
+  R2_PATCHED_AGENT_RUNNER_SHA256,
+  R2_RUNNER_RUN_DIR_ARG,
+  R2_RUNNER_TASK_SHA256_ARG,
+  r2RegisteredTaskFileSha256,
+} from "./r2-runner.ts";
 
 /**
  * #1122: the trial's own bound. The route's task clock (`taskTimeoutS`, ruling (b)) is the
@@ -216,6 +224,17 @@ export interface R1TrialLaunch {
    * directory that exists is refused (`RUN_DIR_EXISTS`).
    */
   readonly runDirPremade?: boolean;
+  /**
+   * R2 (#1308 open item 7, `r2-runner.ts`): the launch runs R2's runner, which calls the G1/G2
+   * keeper. The checkout's runner must be R1's patched runner plus `R2_RUNNER_PATCH`
+   * (`R2_PATCHED_AGENT_RUNNER_SHA256`, else `R2_RUNNER_NOT_PATCHED`); the keeper is accepted as an
+   * extra module only here, at `R2_KEEPER`'s pin, and must be staged (`R2_KEEPER_NOT_STAGED`);
+   * the task must be listed in the R2 pre-registration (`R2_CURRENT_PREREG`, read from
+   * `repoRoot`) with its `taskFileSha256` (`R2_TASK_NOT_REGISTERED`), which the runner gets with
+   * the run directory (`--myco_r2_task_sha256`, `--myco_r2_run_dir`). Absent or false: R1,
+   * unchanged.
+   */
+  readonly r2?: boolean;
 }
 
 /**
@@ -399,6 +418,20 @@ export function launchR1Trial(
   );
   const domain = domainOf(osworldDir, opts.taskId);
   if (domain === null) throw new LaunchError("TASK_NOT_IN_TASK_LIST");
+  // R2 (#1308 item 7): R2's runner only (it calls the keeper), and the task's registered digest,
+  // which the keeper checks before setup.
+  const r2 = opts.r2 === true;
+  let r2TaskSha256: string | null = null;
+  if (r2) {
+    const runner = readOrNull(join(osworldDir, OSWORLD_HARNESS.agentRunner));
+    if (runner === null || sha256Hex(runner) !== R2_PATCHED_AGENT_RUNNER_SHA256)
+      throw new LaunchError("R2_RUNNER_NOT_PATCHED");
+    r2TaskSha256 = r2RegisteredTaskFileSha256(
+      parseR2Prereg(readRepo(R2_CURRENT_PREREG)),
+      opts.taskId,
+    );
+    if (r2TaskSha256 === null) throw new LaunchError("R2_TASK_NOT_REGISTERED");
+  }
 
   // The modules staged into the run's module directory, by file name.
   const staged = new Map<string, Uint8Array>();
@@ -415,7 +448,12 @@ export function launchR1Trial(
     if (bytes === null) throw new LaunchError(`MODULE_MISSING:${name}`);
     // #1103: an extra module is one of the pinned route and capture modules, at its pin, or
     // the one DONE hook, pinned by digest only.
-    const pin = Object.hasOwn(ROUTE_MODULES, name) ? ROUTE_MODULES[name] : undefined;
+    // R2: the keeper too, at its pin, in an R2 launch only.
+    const pin = Object.hasOwn(ROUTE_MODULES, name)
+      ? ROUTE_MODULES[name]
+      : r2 && name === R2_KEEPER.name
+        ? R2_KEEPER
+        : undefined;
     if (pin !== undefined) {
       if (sha256Hex(bytes) !== pin.sha256) throw new LaunchError(`MODULE_NOT_AT_PIN:${name}`);
     } else {
@@ -426,6 +464,7 @@ export function launchR1Trial(
     }
     staged.set(name, bytes);
   }
+  if (r2 && !staged.has(R2_KEEPER.name)) throw new LaunchError("R2_KEEPER_NOT_STAGED");
   // A staged or start-up module the checkout root or the runner's directory also provides.
   const checkout = checkoutImportSurface(osworldDir);
   const runnerDir = OSWORLD_HARNESS.agentRunner.split("/").slice(0, -1).join("/");
@@ -571,6 +610,9 @@ export function launchR1Trial(
     "--myco_model_route",
     join(runDir, ROUTE_FILE),
     ...(opts.gateCmd ? ["--myco_gate_cmd", opts.gateCmd] : []),
+    ...(r2 && r2TaskSha256 !== null
+      ? [R2_RUNNER_RUN_DIR_ARG, runDir, R2_RUNNER_TASK_SHA256_ARG, r2TaskSha256]
+      : []),
   ];
   const exitCode = run({
     command: opts.python ?? "python3",
