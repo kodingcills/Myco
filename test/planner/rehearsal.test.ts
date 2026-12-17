@@ -11,13 +11,15 @@
  *
  * The example plan reads no reference file, so neither run is tied to a first seal (see
  * docs/planner/plan-run.md, "The first seal"): no run passes `--first-run` and the seal store
- * stays empty. Run 1 still leaves the `.myco-plan-sealed` marker, so a later `--first-run` on
- * the used run directory is refused (exit 2) as main refuses it. That refusal is pinned only by
- * its exit code, which is the same before and after #1291.
+ * holds no first seal (only the used-run record, #1292). Run 1 still leaves the `.myco-plan-sealed`
+ * marker, so a later `--first-run` on the used run directory is refused (exit 2), even if the
+ * marker is removed. That refusal is pinned only by its exit code, which is the same before and
+ * after #1291.
  *
  * No model, no network, no VM: `planRunMain` in process, the scripted adapter, the real gate.
  */
-import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { existsSync, readdirSync, readFileSync, realpathSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { describe, expect, it } from "vitest";
 import {
@@ -173,8 +175,13 @@ describe("planner rehearsal (#1301): eggs slips and is refuted, the re-run on th
 
   it("the plan reads no reference file: neither run writes a first seal, and a later --first-run on the used run directory is still refused", async () => {
     const { root } = await rehearse();
-    // Nothing tied either run to a first seal: the store holds none.
-    expect(readdirSync(SEAL_STORE)).toEqual([]);
+    // Nothing tied either run to a first seal: the store holds no first seal, only used records.
+    const firstSeals = () => readdirSync(SEAL_STORE).filter((name) => !name.endsWith(".used.json"));
+    expect(firstSeals()).toEqual([]);
+    const usedKey = createHash("sha256")
+      .update(realpathSync(join(root, RUN_ID)))
+      .digest("hex");
+    expect(readdirSync(SEAL_STORE)).toContain(`${usedKey}.used.json`);
     // Run 1 marked the run directory as used.
     expect(existsSync(join(root, RUN_ID, ".myco-plan-sealed"))).toBe(true);
     // So claiming it is fresh from set-up is refused, and nothing is verified.
@@ -202,7 +209,7 @@ describe("planner rehearsal (#1301): eggs slips and is refuted, the re-run on th
     const t = JSON.parse(readFileSync(trace, "utf8")) as Trace;
     expect(t.exit).toEqual({ code: 2, name: "STEP_UNCERTAIN" });
     expect(t.verified).toEqual([]);
-    expect(readdirSync(SEAL_STORE)).toEqual([]);
+    expect(firstSeals()).toEqual([]);
   });
 
   it("the slipping script is the normal script except that eggs writes a list without eggs", () => {
