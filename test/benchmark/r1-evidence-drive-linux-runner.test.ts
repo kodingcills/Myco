@@ -8,6 +8,7 @@
  * `scripts/r1-evidence-watchdog.sh`. No VM, real Docker, model call or real lock is touched.
  */
 import { type ChildProcess, spawn, spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import {
   cpSync,
   existsSync,
@@ -24,7 +25,11 @@ import {
 import { tmpdir } from "node:os";
 import { delimiter, dirname, join, resolve } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { R1_CURRENT_PREREG, readDriverRefusals } from "../../src/benchmark/upstream/prereg.ts";
+import {
+  R1_CURRENT_PREREG,
+  R2_CURRENT_PREREG,
+  readDriverRefusals,
+} from "../../src/benchmark/upstream/prereg.ts";
 import {
   RUN_STAMP_SCHEMA,
   resultTxtPath,
@@ -107,7 +112,7 @@ const shaOf = (over: Fields = {}) => stampFields(over).sha256 as string;
  * invocation, checks the lock, and writes the fixture stamp into the run dir.
  */
 const STUB_TSX = `#!/bin/bash
-case "$1" in */r1-stamp-check.ts) exec "$REAL_TSX" "$@" ;; esac
+case "$1" in */r1-stamp-check.ts) check=$1; shift; printf '%s\\n' "$@" > "$STUB_DIR/stamp-check-argv"; exec "$REAL_TSX" "$check" "$@" ;; esac
 echo "--- host-call" >> "$STUB_DIR/host-calls"
 printf '%s\\n' "$@" >> "$STUB_DIR/host-calls"
 if python3 -I -c '
@@ -340,6 +345,10 @@ except BlockingIOError:
       if [ -f "$STUB_DIR/stamp.json" ]; then
         cat "$STUB_DIR/stamp.json" > "$run/myco-run-stamp.json"
       fi
+      # #1399: the fleet desktop ledger the run's desktops would leave, when the test gives one.
+      if [ -f "$STUB_DIR/ledger.jsonl" ]; then
+        cat "$STUB_DIR/ledger.jsonl" > "$run/myco-fleet-desktops.jsonl"
+      fi
     fi
 
     mode=\${STUB_CONTAINER_MODE:-fast}
@@ -523,6 +532,14 @@ interface FixtureOptions {
   stampCheck?: string;
   /** v7's runner digest for the stamp check; null: the real committed v7 (its registered digest). */
   registeredRunnerDigest?: string | null;
+  /**
+   * #1399: the R2 pre-registration copy's runner digest (`harness.runner.runnerImageDigest`, the
+   * field v7 pins it under, as a frozen R2 would); default RUNNER_DIGEST. `"draft"`: the
+   * committed R2 draft's bytes unchanged (which pin R2_REGISTERED_RUNNER_DIGEST since ruling
+   * outer-20261217T0545Z-r2-runner-digest). `"absent"`: the committed draft with its
+   * `harness.runner` removed, a pre-registration that pins no runner digest.
+   */
+  r2RegisteredRunnerDigest?: string;
   /** What the stub's `docker image inspect` prints for RepoDigests (default: the requested ref). */
   repoDigests?: string;
   resultsOverride?: string;
@@ -589,6 +606,19 @@ function fixture(opts: FixtureOptions = {}): Fixture {
     prereg.harness.runner.runnerImageDigest = opts.registeredRunnerDigest ?? RUNNER_DIGEST;
     mkdirSync(dirname(join(myco, R1_CURRENT_PREREG)), { recursive: true });
     writeFileSync(join(myco, R1_CURRENT_PREREG), JSON.stringify(prereg));
+    // #1399: R2 mode's stamp check reads R2_CURRENT_PREREG from this checkout too.
+    mkdirSync(dirname(join(myco, R2_CURRENT_PREREG)), { recursive: true });
+    if (opts.r2RegisteredRunnerDigest === "draft")
+      cpSync(join(ROOT, R2_CURRENT_PREREG), join(myco, R2_CURRENT_PREREG));
+    else {
+      const r2 = JSON.parse(readFileSync(join(ROOT, R2_CURRENT_PREREG), "utf8")) as {
+        harness: { runner?: { runnerImageDigest: unknown } };
+      };
+      if (opts.r2RegisteredRunnerDigest === "absent") delete r2.harness.runner;
+      else
+        r2.harness.runner = { runnerImageDigest: opts.r2RegisteredRunnerDigest ?? RUNNER_DIGEST };
+      writeFileSync(join(myco, R2_CURRENT_PREREG), JSON.stringify(r2));
+    }
   }
   if (opts.repoDigests !== undefined) writeFileSync(join(stub, "repo-digests"), opts.repoDigests);
   writeFileSync(join(myco, "scripts/r1-launch.ts"), "// stub: never run\n");
@@ -3745,5 +3775,473 @@ describe("#1193: named mutants", SLOW, () => {
     const pids = hungDockerPids(f);
     expect(pids.length).toBeGreaterThanOrEqual(2);
     expect(pids.filter(alive).length).toBeGreaterThan(0);
+  });
+});
+
+/**
+ * #1399 (G4 attempt 3): the stamp check holds a trial to the pre-registration of the driver's
+ * mode. R2 mode reads R2_CURRENT_PREREG (the unfrozen R2 draft), R1 mode reads R1_CURRENT_PREREG
+ * as before. The fixture checkout's copies: v7 with its runner digest filled
+ * (`registeredRunnerDigest`), and the R2 draft either filled the same way
+ * (`r2RegisteredRunnerDigest`, as a frozen R2 would pin it), its committed bytes (`"draft"`), or
+ * the committed draft with no runner digest field (`"absent"`).
+ */
+const R1_PREREG_BYTES = readFileSync(join(ROOT, R1_CURRENT_PREREG));
+const R2_PREREG_BYTES = readFileSync(join(ROOT, R2_CURRENT_PREREG));
+/**
+ * The runner digest the committed R2 draft registers (ruling outer-20261217T0545Z-r2-runner-digest,
+ * after G4 attempt 3 and #1403): the image ID of `myco-r2-runner:f1b7a51a`, built from main
+ * f1b7a51a with `git archive | docker build` on the R2 host, whose RepoDigests list it for the
+ * `myco-r2-runner` repository (what the driver resolves and the launcher seals).
+ */
+const R2_REGISTERED_RUNNER_DIGEST =
+  "sha256:f9c9468333bf12faff404a3a242e1b7067160962cf55289d67a7985f5c1357b6";
+const fleetDigestOf = (bytes: Buffer) =>
+  (JSON.parse(bytes.toString("utf8")) as { harness: { provider: { imageDigest: string } } }).harness
+    .provider.imageDigest;
+/** R1's registered fleet digest (v7) and R2's (the draft, the #1316 pin). */
+const R1_FLEET_DIGEST = fleetDigestOf(R1_PREREG_BYTES);
+const R2_FLEET_DIGEST = fleetDigestOf(R2_PREREG_BYTES);
+const sha256Hex = (bytes: Buffer) => createHash("sha256").update(bytes).digest("hex");
+const ledgerNaming = (digest: string) =>
+  `${JSON.stringify({ schema: "myco.fleet.desktop/1", imageDigest: digest })}\n`;
+
+interface PreregTrial {
+  mode: "r1" | "r2";
+  /** The one desktop ledger line's imageDigest; omitted: no ledger. */
+  ledgerDigest?: string;
+  registeredRunnerDigest?: string | null;
+  r2RegisteredRunnerDigest?: string;
+  /** MYCO_R1_RUNNER_IMAGE for the driver (default RUNNER_IMAGE). */
+  runnerImage?: string;
+  stampCheck?: string;
+  driver?: string;
+  /** The stub stamp; null: none written (default: a valid stamp for the arm). */
+  stamp?: string | null;
+}
+interface PreregResult {
+  status: number | null;
+  stderr: string;
+  progress: string;
+  record: string | null;
+  /** The stamp check's argv after its own path, as the driver called it. */
+  stampArgv: string[];
+  /** progress.log's STAMP_PREREG line, without its timestamp. */
+  preregLine: string | null;
+  f: Fixture;
+}
+function preregTrial(t: PreregTrial): PreregResult {
+  const opts: FixtureOptions = {
+    stampCheck: t.stampCheck,
+    stamp: t.stamp,
+    r2RegisteredRunnerDigest: t.r2RegisteredRunnerDigest,
+    ...(t.runnerImage === undefined ? {} : { runnerImage: t.runnerImage }),
+    ...(t.registeredRunnerDigest === undefined
+      ? {}
+      : { registeredRunnerDigest: t.registeredRunnerDigest }),
+  };
+  // R1: the Linux runner of R1 mode (runner image and MYCO_R1_CLAUDE_CONFIG_DIR, no R2 vars).
+  const f = t.mode === "r2" ? r2Fixture(opts) : fixture(opts);
+  const env = t.mode === "r2" ? r2Box(f).env : {};
+  if (t.ledgerDigest !== undefined)
+    writeFileSync(join(f.stub, "ledger.jsonl"), ledgerNaming(t.ledgerDigest));
+  const r = drive(f, t.driver ?? DRIVER, env);
+  const logPath = join(f.results, "drive-logs", RUN_ID, "progress.log");
+  const progress = existsSync(logPath) ? readFileSync(logPath, "utf8") : "";
+  const argvPath = join(f.stub, "stamp-check-argv");
+  const stampArgv = existsSync(argvPath)
+    ? readFileSync(argvPath, "utf8").split("\n").slice(0, -1)
+    : [];
+  const preregLine =
+    progress
+      .split("\n")
+      .map((l) => l.replace(/^\S+ /, ""))
+      .find((l) => l.startsWith("STAMP_PREREG")) ?? null;
+  return {
+    status: r.status,
+    stderr: r.stderr,
+    progress,
+    record: record(f),
+    stampArgv,
+    preregLine,
+    f,
+  };
+}
+/** The exact STAMP_PREREG line for the fixture checkout's copy of `file` (status, digests shown). */
+function preregLineFor(f: Fixture, mode: "r1" | "r2", file: string): string {
+  const bytes = readFileSync(join(f.myco, file));
+  const p = JSON.parse(bytes.toString("utf8")) as {
+    status: string;
+    harness: { provider: { imageDigest: string }; runner?: { runnerImageDigest?: string } };
+  };
+  const runner =
+    p.harness.runner && Object.hasOwn(p.harness.runner, "runnerImageDigest")
+      ? p.harness.runner.runnerImageDigest
+      : "absent";
+  return `STAMP_PREREG mode ${mode} file ${file} sha256 ${sha256Hex(bytes)} status ${p.status} fleet ${p.harness.provider.imageDigest} runner ${runner}`;
+}
+const runDirOf = (f: Fixture) => join(f.results, RUN_ID);
+
+// Each predicate is one required behaviour; the mutant block below runs them on mutants.
+/** R2: a ledger naming the R2 draft's imageDigest passes, the stamp check told `r2`. */
+function r2PassesOnR2Digest(over: Partial<PreregTrial> = {}): boolean {
+  const t = preregTrial({ mode: "r2", ledgerDigest: R2_FLEET_DIGEST, ...over });
+  return (
+    t.status === 0 &&
+    (t.record ?? "").includes(`run ${RUN_ID}, task ${TASK}, arm self-check:`) &&
+    t.preregLine === preregLineFor(t.f, "r2", R2_CURRENT_PREREG) &&
+    JSON.stringify(t.stampArgv) ===
+      JSON.stringify([runDirOf(t.f), RUN_ID, TASK, "self-check", RUNNER_DIGEST, "r2"])
+  );
+}
+/** R2: a ledger naming R1's digest is refused 30, with R2's file named in the drive log. */
+function r2RefusesR1Digest(over: Partial<PreregTrial> = {}): boolean {
+  const t = preregTrial({ mode: "r2", ledgerDigest: R1_FLEET_DIGEST, ...over });
+  return (
+    t.status === 30 &&
+    t.stderr.includes("REFUSED: IMAGE_DIGEST_NOT_REGISTERED") &&
+    t.progress.includes("REFUSED IMAGE_DIGEST_NOT_REGISTERED") &&
+    t.record === null &&
+    t.preregLine === preregLineFor(t.f, "r2", R2_CURRENT_PREREG)
+  );
+}
+/**
+ * R1: a ledger naming R1's digest passes; the check is called exactly as before #1399 (five
+ * arguments, no mode) and names R1_CURRENT_PREREG's bytes.
+ */
+function r1PassesOnR1Digest(over: Partial<PreregTrial> = {}): boolean {
+  const t = preregTrial({ mode: "r1", ledgerDigest: R1_FLEET_DIGEST, ...over });
+  return (
+    t.status === 0 &&
+    (t.record ?? "").includes(`run ${RUN_ID}, task ${TASK}, arm self-check:`) &&
+    t.preregLine === preregLineFor(t.f, "r1", R1_CURRENT_PREREG) &&
+    JSON.stringify(t.stampArgv) ===
+      JSON.stringify([runDirOf(t.f), RUN_ID, TASK, "self-check", RUNNER_DIGEST])
+  );
+}
+/** R1: a ledger naming R2's digest is refused 30. */
+function r1RefusesR2Digest(over: Partial<PreregTrial> = {}): boolean {
+  const t = preregTrial({ mode: "r1", ledgerDigest: R2_FLEET_DIGEST, ...over });
+  return (
+    t.status === 30 &&
+    t.stderr.includes("REFUSED: IMAGE_DIGEST_NOT_REGISTERED") &&
+    t.record === null &&
+    t.preregLine === preregLineFor(t.f, "r1", R1_CURRENT_PREREG)
+  );
+}
+/**
+ * R2 code 33 reads R2's runner digest, not R1's: R2 pinning the launched digest passes while v7
+ * pins another, and R2 pinning another is refused 33 while v7 pins the launched one.
+ */
+function r2RunnerHeldToR2(over: Partial<PreregTrial> = {}): boolean {
+  const pass = preregTrial({
+    mode: "r2",
+    ledgerDigest: R2_FLEET_DIGEST,
+    registeredRunnerDigest: OTHER_RUNNER_DIGEST,
+    r2RegisteredRunnerDigest: RUNNER_DIGEST,
+    ...over,
+  });
+  const refused = preregTrial({
+    mode: "r2",
+    ledgerDigest: R2_FLEET_DIGEST,
+    registeredRunnerDigest: RUNNER_DIGEST,
+    r2RegisteredRunnerDigest: OTHER_RUNNER_DIGEST,
+    ...over,
+  });
+  return (
+    pass.status === 0 &&
+    refused.status === 33 &&
+    refused.stderr.includes("REFUSED: RUNNER_IMAGE_DIGEST_NOT_REGISTERED") &&
+    refused.record === null &&
+    refused.preregLine === preregLineFor(refused.f, "r2", R2_CURRENT_PREREG)
+  );
+}
+/**
+ * R2 against a pre-registration that pins no runner digest (the committed draft with its
+ * `harness.runner` removed, as the draft was before ruling 0545Z): refused 35, never passed, with
+ * that file's exact bytes and `runner absent` in the drive log.
+ */
+function r2DraftRunnerFailsClosed(over: Partial<PreregTrial> = {}): boolean {
+  const t = preregTrial({
+    mode: "r2",
+    ledgerDigest: R2_FLEET_DIGEST,
+    r2RegisteredRunnerDigest: "absent",
+    ...over,
+  });
+  const bytes = existsSync(join(t.f.myco, R2_CURRENT_PREREG))
+    ? readFileSync(join(t.f.myco, R2_CURRENT_PREREG))
+    : Buffer.alloc(0);
+  return (
+    t.status === 35 &&
+    t.stderr.includes("REFUSED: RUNNER_IMAGE_DIGEST_NOT_IN_PREREG") &&
+    t.progress.includes("REFUSED RUNNER_IMAGE_DIGEST_NOT_IN_PREREG") &&
+    t.record === null &&
+    t.preregLine ===
+      `STAMP_PREREG mode r2 file ${R2_CURRENT_PREREG} sha256 ${sha256Hex(bytes)} status draft fleet ${R2_FLEET_DIGEST} runner absent` &&
+    readDriverRefusals(t.f.results).byCode.RUNNER_IMAGE_DIGEST_NOT_IN_PREREG === 1
+  );
+}
+/**
+ * R2 against the committed draft's exact bytes: a trial whose runner is the registered image
+ * (MYCO_R1_RUNNER_IMAGE `myco-r2-runner@<registered>`, RepoDigests resolving it, the stamp sealing
+ * it) passes, and the drive log names the committed bytes and the registered digest.
+ */
+function r2CommittedDraftPassesRegisteredRunner(over: Partial<PreregTrial> = {}): boolean {
+  const t = preregTrial({
+    mode: "r2",
+    ledgerDigest: R2_FLEET_DIGEST,
+    r2RegisteredRunnerDigest: "draft",
+    runnerImage: `myco-r2-runner@${R2_REGISTERED_RUNNER_DIGEST}`,
+    stamp: stampJson({ arm: "self-check", runnerImageDigest: R2_REGISTERED_RUNNER_DIGEST }),
+    ...over,
+  });
+  return (
+    t.status === 0 &&
+    (t.record ?? "").includes(`run ${RUN_ID}, task ${TASK}, arm self-check:`) &&
+    t.preregLine ===
+      `STAMP_PREREG mode r2 file ${R2_CURRENT_PREREG} sha256 ${sha256Hex(R2_PREREG_BYTES)} status draft fleet ${R2_FLEET_DIGEST} runner ${R2_REGISTERED_RUNNER_DIGEST}`
+  );
+}
+/** R2 against the committed draft's exact bytes: any other launched runner is refused 33. */
+function r2CommittedDraftRefusesOtherRunner(over: Partial<PreregTrial> = {}): boolean {
+  const t = preregTrial({
+    mode: "r2",
+    ledgerDigest: R2_FLEET_DIGEST,
+    r2RegisteredRunnerDigest: "draft",
+    ...over,
+  });
+  return (
+    t.status === 33 &&
+    t.stderr.includes("REFUSED: RUNNER_IMAGE_DIGEST_NOT_REGISTERED") &&
+    t.record === null &&
+    t.preregLine ===
+      `STAMP_PREREG mode r2 file ${R2_CURRENT_PREREG} sha256 ${sha256Hex(R2_PREREG_BYTES)} status draft fleet ${R2_FLEET_DIGEST} runner ${R2_REGISTERED_RUNNER_DIGEST}`
+  );
+}
+/**
+ * R2 against a pre-registration with no runner digest field, a stamp whose runner digest is not
+ * what the driver launched: the checks that need no registration still refuse 33, before 35.
+ */
+function r2DraftStampMismatchStill33(over: Partial<PreregTrial> = {}): boolean {
+  const t = preregTrial({
+    mode: "r2",
+    ledgerDigest: R2_FLEET_DIGEST,
+    r2RegisteredRunnerDigest: "absent",
+    stamp: stampJson({ arm: "self-check", runnerImageDigest: OTHER_RUNNER_DIGEST }),
+    ...over,
+  });
+  return (
+    t.status === 33 &&
+    t.stderr.includes("REFUSED: RUNNER_IMAGE_DIGEST_NOT_REGISTERED") &&
+    t.record === null
+  );
+}
+
+describe("#1399: the stamp check reads the pre-registration of the driver's mode", SLOW, () => {
+  it("R2: a stub trial whose desktop ledger names the R2 draft's imageDigest passes the stamp check (refused 30 at 6f10c896)", () => {
+    expect(R2_FLEET_DIGEST).not.toBe(R1_FLEET_DIGEST);
+    // The G4 attempt 3 symptom, named: at 6f10c896 this trial exits 30.
+    const t = preregTrial({ mode: "r2", ledgerDigest: R2_FLEET_DIGEST });
+    expect(t.stderr).not.toContain("REFUSED: IMAGE_DIGEST_NOT_REGISTERED");
+    expect(t.status, t.stderr).toBe(0);
+    expect(r2PassesOnR2Digest()).toBe(true);
+  });
+
+  it("R2: a ledger naming R1's digest is refused 30 (IMAGE_DIGEST_NOT_REGISTERED)", () => {
+    expect(r2RefusesR1Digest()).toBe(true);
+  });
+
+  it("R1 unchanged: a ledger naming R1's digest passes, the check called with the same five arguments and reading R1_CURRENT_PREREG", () => {
+    expect(r1PassesOnR1Digest()).toBe(true);
+  });
+
+  it("R1 unchanged: a ledger naming R2's digest is refused 30", () => {
+    expect(r1RefusesR2Digest()).toBe(true);
+  });
+
+  it("R1 byte for byte: against the real committed checkout, the check reads the committed v7's exact bytes", () => {
+    // The real stamp check (symlinked, so its repository root is this repository): R1_CURRENT_PREREG
+    // as committed, whose runner digest is not the fixture's, so the trial is refused 33 after the
+    // check names the file and the SHA-256 of its committed bytes.
+    const t = preregTrial({
+      mode: "r1",
+      ledgerDigest: R1_FLEET_DIGEST,
+      registeredRunnerDigest: null,
+    });
+    const v7 = JSON.parse(R1_PREREG_BYTES.toString("utf8")) as {
+      harness: { runner: { runnerImageDigest: string } };
+    };
+    expect(v7.harness.runner.runnerImageDigest).not.toBe(RUNNER_DIGEST);
+    expect(t.status, t.stderr).toBe(33);
+    expect(t.preregLine).toBe(
+      `STAMP_PREREG mode r1 file docs/benchmark/upstream/r1-public-prereg-v7.json sha256 ${sha256Hex(R1_PREREG_BYTES)} status frozen fleet ${R1_FLEET_DIGEST} runner ${v7.harness.runner.runnerImageDigest}`,
+    );
+  });
+
+  it("R2 runner digest (33): held to the R2 pre-registration's runner digest, never v7's", () => {
+    expect(r2RunnerHeldToR2()).toBe(true);
+  });
+
+  it("R2 runner digest against a pre-registration with no runner digest field: fails closed with RUNNER_IMAGE_DIGEST_NOT_IN_PREREG (35)", () => {
+    expect(r2DraftRunnerFailsClosed()).toBe(true);
+  });
+
+  it("R2 against a pre-registration with no runner digest field: a stamp naming a digest the driver did not launch is still 33, not 35", () => {
+    expect(r2DraftStampMismatchStill33()).toBe(true);
+  });
+
+  it("the committed R2 draft registers exactly the runner image built from main f1b7a51a (ruling outer-20261217T0545Z-r2-runner-digest), and is still an unfrozen draft", () => {
+    const draft = JSON.parse(R2_PREREG_BYTES.toString("utf8")) as {
+      status: string;
+      harness: { runner: Record<string, unknown> };
+    };
+    expect(draft.status).toBe("draft");
+    // Exactly one field: the digest, nothing else rides along.
+    expect(draft.harness.runner).toEqual({ runnerImageDigest: R2_REGISTERED_RUNNER_DIGEST });
+    expect(R2_REGISTERED_RUNNER_DIGEST).toMatch(/^sha256:[0-9a-f]{64}$/);
+  });
+
+  it("R2 against the committed draft: a trial on the registered runner image passes the stamp check (refused 35 at f1b7a51a)", () => {
+    expect(r2CommittedDraftPassesRegisteredRunner()).toBe(true);
+  });
+
+  it("R2 against the committed draft: a trial on any other runner image is refused 33 (RUNNER_IMAGE_DIGEST_NOT_REGISTERED)", () => {
+    expect(r2CommittedDraftRefusesOtherRunner()).toBe(true);
+  });
+
+  it("a stamp refusal before the pre-registration is read (20) logs STAMP_PREREG none", () => {
+    const t = preregTrial({ mode: "r2", ledgerDigest: R2_FLEET_DIGEST, stamp: null });
+    expect(t.status, t.stderr).toBe(20);
+    expect(t.preregLine).toBe("STAMP_PREREG none");
+  });
+
+  it("the stamp check refuses any MODE but r1 or r2 as usage (exit 2)", () => {
+    for (const mode of ["r3", "", "R2", "r2 "]) {
+      const r = spawnSync(
+        REAL_TSX,
+        [STAMP_CHECK, "/nonexistent/run", RUN_ID, TASK, "no-gate", "host", mode],
+        { encoding: "utf8", timeout: 30_000 },
+      );
+      expect(r.status, mode).toBe(2);
+      expect(r.stderr, mode).toContain("Usage: r1-stamp-check.ts");
+      expect(r.stderr, mode).not.toContain("STAMP_PREREG");
+    }
+  });
+});
+
+describe("#1399: named mutants", SLOW, () => {
+  const checkSource = readFileSync(STAMP_CHECK, "utf8");
+  const driverSource = readFileSync(DRIVER, "utf8");
+  function checkMutant(name: string, from: string, to: string): string {
+    expect(checkSource.includes(from), `${name}: mutation target not found`).toBe(true);
+    return checkSource.replace(from, to);
+  }
+  function driverMutant(name: string, from: string, to: string): string {
+    expect(driverSource.includes(from), `${name}: mutation target not found`).toBe(true);
+    const path = join(scratchDir("myco-1399-mutant-"), `${name}.sh`);
+    writeFileSync(path, driverSource.replace(from, to));
+    return path;
+  }
+  const CHOICE = 'const preregPath = mode === "r2" ? R2_CURRENT_PREREG : R1_CURRENT_PREREG;';
+
+  it("mutant: R2 mode reading R1's file fails the R2 pass test", () => {
+    const m = checkMutant("r2-reads-r1", CHOICE, "const preregPath = R1_CURRENT_PREREG;");
+    expect(r2PassesOnR2Digest({ stampCheck: m })).toBe(false);
+  });
+
+  it("mutant: the mode taken from the stamp (a runner digest means R2) fails the R1 pass test", () => {
+    const m = checkMutant(
+      "mode-from-stamp",
+      CHOICE,
+      'const preregPath = (JSON.parse(readFileSync(join(runDir, RUN_STAMP_FILE), "utf8")) as { runnerImageDigest?: unknown }).runnerImageDigest ? R2_CURRENT_PREREG : R1_CURRENT_PREREG;',
+    );
+    expect(r1PassesOnR1Digest({ stampCheck: m })).toBe(false);
+  });
+
+  it("mutant: the mode taken from the ledger the runner writes fails the R2 refusal of R1's digest", () => {
+    const m = checkMutant(
+      "mode-from-ledger",
+      CHOICE,
+      `const preregPath = (() => { try { return readFileSync(join(runDir, DESKTOP_LEDGER_FILE), "utf8").includes(${JSON.stringify(R1_FLEET_DIGEST)}) ? R1_CURRENT_PREREG : R2_CURRENT_PREREG; } catch { return R1_CURRENT_PREREG; } })();`,
+    );
+    expect(r2RefusesR1Digest({ stampCheck: m })).toBe(false);
+  });
+
+  it("mutant: the R1 path changed (every mode reads R2's file) fails the R1 pass test", () => {
+    const m = checkMutant("r1-reads-r2", CHOICE, "const preregPath = R2_CURRENT_PREREG;");
+    expect(r1PassesOnR1Digest({ stampCheck: m })).toBe(false);
+  });
+
+  it("mutant: the R1 call changed (the driver passes r1) fails the R1 argv pin", () => {
+    const m = driverMutant(
+      "r1-call-changed",
+      'if [ -n "$r2" ]; then stamp_args+=(r2); fi',
+      'if [ -n "$r2" ]; then stamp_args+=(r2); else stamp_args+=(r1); fi',
+    );
+    expect(r1PassesOnR1Digest({ driver: m })).toBe(false);
+  });
+
+  it("mutant: the driver not passing r2 in R2 mode fails the R2 pass test", () => {
+    const m = driverMutant("r2-not-passed", 'if [ -n "$r2" ]; then stamp_args+=(r2); fi', ":");
+    expect(r2PassesOnR2Digest({ driver: m })).toBe(false);
+  });
+
+  it("mutant: R2 runner check reading v7's runner digest fails the R2 runner test", () => {
+    const m = checkMutant(
+      "r2-runner-from-v7",
+      "if (runnerImageProblems(stamp, prereg.harness?.runner?.runnerImageDigest, { launched }).length > 0)",
+      'if (runnerImageProblems(stamp, (JSON.parse(readFileSync(join(REPO_ROOT, R1_CURRENT_PREREG), "utf8")) as { harness: { runner: { runnerImageDigest: unknown } } }).harness.runner.runnerImageDigest, { launched }).length > 0)',
+    );
+    expect(r2RunnerHeldToR2({ stampCheck: m })).toBe(false);
+  });
+
+  it("mutant: no runner digest in the R2 pre-registration passing silently fails the fail-closed test", () => {
+    const m = checkMutant(
+      "r2-unpinned-passes",
+      '  refuse("RUNNER_IMAGE_DIGEST_NOT_IN_PREREG");\n',
+      "  process.stdout.write(`${(stamp.turnTimeout as { seconds: number }).seconds}\\texplicit\\t${stamp.sha256}\\n`);\n  process.exit(0);\n",
+    );
+    expect(r2DraftRunnerFailsClosed({ stampCheck: m })).toBe(false);
+  });
+
+  it("mutant: the fail-closed block removed (33 instead of its own code) fails the fail-closed test", () => {
+    const m = checkMutant(
+      "r2-unpinned-33",
+      'if (mode === "r2" && !runnerPinned) {',
+      "if (false) {",
+    );
+    expect(r2DraftRunnerFailsClosed({ stampCheck: m })).toBe(false);
+  });
+
+  it("mutant: the binding checks skipped before 35 fails the still-33 test", () => {
+    const m = checkMutant(
+      "r2-unpinned-no-binding",
+      '  if (runnerImageProblems(stamp, launched, driverDid).length > 0)\n    refuse("RUNNER_IMAGE_DIGEST_NOT_REGISTERED");\n',
+      "",
+    );
+    expect(r2DraftStampMismatchStill33({ stampCheck: m })).toBe(false);
+  });
+
+  it("mutant: the driver's 35 mapping dropped (STAMP_CHECK_FAILED 28) fails the fail-closed test", () => {
+    const m = driverMutant(
+      "no-35-mapping",
+      "  35) refuse RUNNER_IMAGE_DIGEST_NOT_IN_PREREG 35 ;;\n",
+      "",
+    );
+    expect(r2DraftRunnerFailsClosed({ driver: m })).toBe(false);
+  });
+
+  it("mutant: the STAMP_PREREG line not copied to progress.log fails the R2 pass test", () => {
+    const m = driverMutant("no-prereg-note", 'note "${stamp_prereg:-STAMP_PREREG none}"', ":");
+    expect(r2PassesOnR2Digest({ driver: m })).toBe(false);
+  });
+
+  it("mutant: the logged file not the one read fails the R2 refusal test", () => {
+    const m = checkMutant(
+      "logs-r1-file",
+      '  "file",\n  preregPath,\n',
+      '  "file",\n  R1_CURRENT_PREREG,\n',
+    );
+    expect(r2RefusesR1Digest({ stampCheck: m })).toBe(false);
   });
 });

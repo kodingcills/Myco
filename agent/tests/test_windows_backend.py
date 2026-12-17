@@ -415,17 +415,18 @@ class _FakeHook:
         return self.recorder.answer()
 
 
-def _trace_backend(wb, monkeypatch, mods=(), caret=None):
+def _trace_backend(wb, monkeypatch, mods=(), caret=None, focus=None):
     _FakeHook.made = []
     monkeypatch.setattr(wb, "_KeyTraceHook", _FakeHook)
     monkeypatch.setattr(wb, "_mods_down", lambda: list(mods))
     monkeypatch.setattr(wb, "_foreground_caret", lambda: caret)
+    monkeypatch.setattr(wb.WindowsBackend, "_focus", lambda self: focus)
     return wb.WindowsBackend.__new__(wb.WindowsBackend)
 
 
 def test_key_trace_start_and_stop_answer_closed_codes(wb, monkeypatch):
-    backend = _trace_backend(wb, monkeypatch, mods=["alt"], caret=True)
-    assert backend.key_trace_start(0x53) == {"mods_down": ["alt"], "caret": True}
+    backend = _trace_backend(wb, monkeypatch, mods=["alt"], caret=True, focus=50029)
+    assert backend.key_trace_start(0x53) == {"mods_down": ["alt"], "caret": True, "focus": 50029}
     hook = _FakeHook.made[0]
     assert hook.started
     hook.recorder.record(0x53, True, True)
@@ -438,8 +439,39 @@ def test_key_trace_start_and_stop_answer_closed_codes(wb, monkeypatch):
         "overflow": 0,
         "mods_down": ["alt"],
         "caret": True,
+        "focus": 50029,
     }
     assert hook.stopped
+
+
+class _Focused:
+    def __init__(self, control_type):
+        self.CurrentControlType = control_type
+
+
+class _Uia:
+    def __init__(self, element=None, error=None):
+        self._element, self._error = element, error
+
+    def GetFocusedElement(self):
+        if self._error is not None:
+            raise self._error
+        return self._element
+
+
+@pytest.mark.parametrize(
+    "client, expected",
+    [
+        (_Uia(_Focused(50004)), 50004),
+        (_Uia(_Focused(49999)), None),
+        (_Uia(error=OSError("no focus")), None),
+    ],
+)
+def test_focus_reads_the_focused_control_type_and_never_raises(wb, monkeypatch, client, expected):
+    # #1344 rule 3: a reading beside the hook; a failure is no reading, never a failed trace.
+    monkeypatch.setattr(wb.WindowsBackend, "_uia_thread", lambda self: client)
+    backend = wb.WindowsBackend.__new__(wb.WindowsBackend)
+    assert backend._focus() == expected
 
 
 def test_key_trace_a_second_start_ends_the_first(wb, monkeypatch):
@@ -496,6 +528,11 @@ class _Cell:
     def getFormula(self):
         return self._formula
 
+    def getCellAddress(self):
+        from types import SimpleNamespace
+
+        return SimpleNamespace(Sheet=0, Column=4, Row=2)
+
 
 def _fake_uno(monkeypatch, selection):
     from types import ModuleType, SimpleNamespace
@@ -533,9 +570,12 @@ def test_uno_active_cell_is_kind_length_and_digest(wb, monkeypatch, selection, k
     _fake_uno(monkeypatch, selection)
     backend = wb.WindowsBackend.__new__(wb.WindowsBackend)
     answer = backend.uno_eval("active_cell", socket="2002")
+    # #1344: a single cell's address (sheet 0, column 4, row 2: E3) as a digest; none else.
+    address = "0:4:2" if kind not in ("range", "none") else ""
     assert answer == {
         "call": "active_cell",
         "kind": kind,
         "length": length,
         "digest": hashlib.sha256(content.encode()).hexdigest(),
+        "address": hashlib.sha256(address.encode()).hexdigest(),
     }
