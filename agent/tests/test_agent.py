@@ -304,7 +304,7 @@ def test_key_trace_records_a_chord_as_closed_codes(client, backend):
     )
     r = client.request(req("key_trace", phase="start", vk=S))
     assert r["ok"] is True
-    assert r["result"] == {"mods_down": [], "caret": False}
+    assert r["result"] == {"mods_down": [], "caret": False, "focus": None}
     r = client.request(req("key_trace", phase="stop"))
     assert r["ok"] is True
     assert r["result"] == {
@@ -317,7 +317,36 @@ def test_key_trace_records_a_chord_as_closed_codes(client, backend):
         "overflow": 0,
         "mods_down": [],
         "caret": False,
+        "focus": None,
     }
+
+
+DATA_ITEM, EDIT = 50029, 50004
+
+
+def test_key_trace_reports_the_focused_control_type_beside_the_hook(client, backend):
+    # #1344 rule 3 (key probe 3): the hook saw nothing for keys that landed. A cell editor
+    # opening moves the focus, which the trace reports as a closed UIA control type id.
+    backend.set_key_events([], focus=(DATA_ITEM, EDIT))
+    r = client.request(req("key_trace", phase="start", vk=S))
+    assert r["result"]["focus"] == DATA_ITEM
+    r = client.request(req("key_trace", phase="stop"))
+    assert r["result"]["events"] == []
+    assert r["result"]["focus"] == EDIT
+
+
+@pytest.mark.parametrize("raw", [None, True, 49999, 50041, -1, "50004", 50004.0])
+def test_focus_code_answers_only_a_uia_control_type_id(raw):
+    from myco_agent import key_trace
+
+    assert key_trace.focus_code(raw) is None
+
+
+@pytest.mark.parametrize("raw", [50000, 50004, 50029, 50040])
+def test_focus_code_keeps_a_uia_control_type_id(raw):
+    from myco_agent import key_trace
+
+    assert key_trace.focus_code(raw) == raw
 
 
 def test_key_trace_a_dropped_modifier_shows_as_a_bare_key(client, backend):
@@ -379,8 +408,21 @@ def test_uno_eval_active_cell_answers_kind_length_and_digest_only(client, backen
         "kind": "text",
         "length": 4,
         "digest": hashlib.sha256(b"4242").hexdigest(),
+        "address": hashlib.sha256(b"0:0:0").hexdigest(),
     }
     assert "4242" not in json.dumps(r)
+
+
+def test_uno_eval_active_cell_address_is_a_digest_that_moves_with_the_cursor(client, backend):
+    # #1344 rule 3: Enter moves the active cell (key probe 3: E3 -> E4); the host sees the move
+    # by the digest, and the address never leaves the guest.
+    backend.set_cell_values({"active": "x", "active_address": "0:4:2"})
+    e3 = client.request(req("uno_eval", call="active_cell", socket="2002"))["result"]
+    backend.set_cell_values({"active": "x", "active_address": "0:4:3"})
+    e4 = client.request(req("uno_eval", call="active_cell", socket="2002"))["result"]
+    assert e3["address"] != e4["address"]
+    assert e3["digest"] == e4["digest"]
+    assert "0:4:" not in json.dumps([e3, e4])
 
 
 def test_screenshot_saved_on_the_guest_answers_its_path_not_the_png(client, backend):

@@ -30,7 +30,12 @@ import {
 import net from "node:net";
 import { dirname, join } from "node:path";
 import { afterAll, beforeEach, describe, expect, it, vi } from "vitest";
-import type { C1KeyEvent, CuaOutcome, Screenshot } from "../../src/baseline/c1.ts";
+import {
+  type C1KeyEvent,
+  CuaKeyUnmapped,
+  type CuaOutcome,
+  type Screenshot,
+} from "../../src/baseline/c1.ts";
 import type { Action } from "../../src/baseline/index.ts";
 import { MAX_CALL_MICROS } from "../../src/baseline/planner.ts";
 import { readSecretFromFile } from "../../src/baseline/secret-file.ts";
@@ -53,6 +58,7 @@ import {
   c1WatchList,
   chordModifier,
   commitsEdit,
+  keyArrival,
   namesModifier,
   planStepScope,
   typesIntoCell,
@@ -232,6 +238,8 @@ interface Canned {
   readonly factoryKeys: string[];
   messages: number;
   readonly urls: string[];
+  /** Every request body the model was sent: what is agent-facing (#1406). */
+  readonly bodies: string[];
 }
 
 function canned(replies: readonly string[]): Canned {
@@ -244,10 +252,12 @@ function canned(replies: readonly string[]): Canned {
     factoryKeys: [],
     messages: 0,
     urls: [],
+    bodies: [],
   };
-  const request = (async (url: string | URL | Request) => {
+  const request = (async (url: string | URL | Request, init?: RequestInit) => {
     const target = String(url);
     state.urls.push(target);
+    state.bodies.push(typeof init?.body === "string" ? init.body : "");
     if (target.endsWith("/count_tokens")) return Response.json({ input_tokens: 1500 });
     state.messages += 1;
     const text = replies[next] ?? JSON.stringify({ claim: "failure" });
@@ -2157,7 +2167,7 @@ describe("#1350: the foreground record over the channel seam (closed codes, fail
     });
   });
 
-  it("verified, then Cua refuses the foreground attempt: guest-routing-refused, and today the refused key logs no action (round 1 N2)", async () => {
+  it("verified, then Cua refuses the foreground attempt: guest-routing-refused, and the refused key is logged first with its foreground record (round 1 N2, settled by #1406)", async () => {
     const r = await live(
       workspace(),
       canned([...EDIT, ...EDIT]),
@@ -2166,11 +2176,18 @@ describe("#1350: the foreground record over the channel seam (closed codes, fail
     expect(r.code).toBe(PLAN_RUN_EXIT.HARNESS_HALT);
     expect(r.trace.outcome).toBeNull();
     expect(r.trace.refusal?.code).toBe("guest-routing-refused");
-    // Pins today's behaviour (as on main): the two background actions before it are logged,
-    // the refused key is not, so its foreground record is lost. Follow-up N2 may change this.
+    // Was (main): the refused key logged nothing, so its foreground record and Cua's answer
+    // were lost. #1406: it is logged before the halt, read back as nothing (`unknown`).
     const log = firstStep(r.trace);
-    expect(log).toHaveLength(2);
-    expect(log.map((a) => a.foreground)).toEqual([null, null]);
+    expect(log).toHaveLength(3);
+    expect(log.map((a) => a.foreground)).toEqual([null, null, VERIFIED]);
+    expect(log[2]).toMatchObject({
+      outcome: "routing-refused",
+      copy: "unknown",
+      documentModified: null,
+      saveTaken: null,
+      windowsAfter: null,
+    });
   });
 
   it.each([
@@ -3000,7 +3017,9 @@ describe("#1344: the save check and the Cua observations over the channel seam",
     },
   );
 
-  it.each(["backspace", "left", "ctrl+a", "a", "f2"])(
+  // `delete` stands where `backspace` stood: Backspace has no Cua key name, so it is never sent
+  // (#1344: `guest-key-unmapped`, pinned below).
+  it.each(["delete", "left", "ctrl+a", "a", "f2"])(
     "C1: %s after the typing leaves the edit pending: the Save after it is judged, and halts",
     async (key) => {
       const ws = workspace();
@@ -3105,7 +3124,7 @@ describe("#1344: the save check and the Cua observations over the channel seam",
 
   // N2 (W18): only typing starts an edit. With no edit, a Save's bytes may or may not change,
   // so an unedited Save after any other key, taken or not, must stay unjudged.
-  it.each(["left", "f2", "backspace", "home", "ctrl+z", "ctrl+a", "meta+z", "shift+left"])(
+  it.each(["left", "f2", "delete", "home", "ctrl+z", "ctrl+a", "meta+z", "shift+left"])(
     "D1: %j starts no pending edit: the Save after it (no edit typed) is not judged",
     async (key) => {
       const ws = workspace();
@@ -3362,9 +3381,9 @@ describe("#1359: the modifier verdict on a key the guest traced", () => {
     ["ctrl+shift+s missing Shift", "ctrl+shift+s", CTRL_S, [], "dropped"],
     ["the Windows key for Meta", "meta+s", [ev("win", true), ev("key", true)], [], "held"],
     ["Control spelled out", "Control+S", CTRL_SHIFT, [], "held"],
-    ["other keys only (posted, or another key)", "ctrl+s", OTHER, [], "no-key-events"],
-    ["no events at all", "ctrl+s", [], [], "no-key-events"],
-    ["the key's key-up only", "ctrl+s", [ev("ctrl", true), ev("key", false)], [], "no-key-events"],
+    ["other keys only (posted, or another key)", "ctrl+s", OTHER, [], "hook-saw-none"],
+    ["no events at all", "ctrl+s", [], [], "hook-saw-none"],
+    ["the key's key-up only", "ctrl+s", [ev("ctrl", true), ev("key", false)], [], "hook-saw-none"],
     ["no trace", "ctrl+s", null, null, "unreadable"],
     ["a plain key", "enter", [ev("key", true), ev("key", false)], [], "none-needed"],
     ["a plain key with no trace", "enter", null, null, "none-needed"],
@@ -3465,7 +3484,18 @@ describe("#1359: the key trace over the channel seam (closed codes, an observati
     expect(firstStep(r.trace).map((a) => a.keyTrace)).toEqual([
       null,
       null,
-      { ...TRACE, modifier: "held", editPending: true },
+      // #1344 rule 3: a channel record without the new readings logs them null.
+      {
+        ...TRACE,
+        modifiedBefore: null,
+        modifiedAfter: null,
+        cellMoved: null,
+        focusBefore: null,
+        focusAfter: null,
+        modifier: "held",
+        arrival: "hook-saw-key",
+        editPending: true,
+      },
     ]);
   });
 
@@ -3488,7 +3518,7 @@ describe("#1359: the key trace over the channel seam (closed codes, an observati
     });
   });
 
-  it("`extra` halts the same way; `no-key-events` and `unreadable` on a chord halt guest-chord-unverified (#1361 r1 B1)", async () => {
+  it("`extra` halts the same way; `hook-saw-none` and `unreadable` on a chord halt guest-chord-unverified (#1361 r1 B1)", async () => {
     const extra = await live(
       workspace(),
       canned([reply.click(), reply.key("ctrl+z"), reply.done]),
@@ -3505,7 +3535,7 @@ describe("#1359: the key trace over the channel seam (closed codes, an observati
       expect(r.trace.outcome).toBeNull();
       expect(r.trace.refusal?.code).toBe("guest-chord-unverified");
       expect(firstStep(r.trace)[1]).toMatchObject({
-        keyTrace: { modifier: events === null ? "unreadable" : "no-key-events" },
+        keyTrace: { modifier: events === null ? "unreadable" : "hook-saw-none" },
       });
     }
   });
@@ -3529,7 +3559,7 @@ describe("#1359: the key trace over the channel seam (closed codes, an observati
     ["held", TRACE, REFUTED, null],
     ["dropped", DROPPED, HALT, "guest-chord-modifiers-wrong"],
     ["extra", { ...TRACE, modsBefore: ["alt"] }, HALT, "guest-chord-modifiers-wrong"],
-    ["no-key-events", POSTED, HALT, "guest-chord-unverified"],
+    ["hook-saw-none", POSTED, HALT, "guest-chord-unverified"],
     ["unreadable", NO_TRACE, HALT, "guest-chord-unverified"],
   ] as const)(
     "a foreground non-Save chord (Ctrl+Z), `%s`: the exit and refusal in the row",
@@ -3544,7 +3574,7 @@ describe("#1359: the key trace over the channel seam (closed codes, an observati
   it.each([
     ["held", TRACE, REFUTED, null],
     ["dropped", DROPPED, HALT, "guest-chord-modifiers-wrong"],
-    ["no-key-events", POSTED, HALT, "guest-chord-unverified"],
+    ["hook-saw-none", POSTED, HALT, "guest-chord-unverified"],
     ["unreadable", NO_TRACE, HALT, "guest-chord-unverified"],
   ] as const)(
     "a foreground Save with a Calc dialog listed before it that did not take, `%s` (held: logged not taken, the step goes on; the rest halt)",
@@ -3563,7 +3593,7 @@ describe("#1359: the key trace over the channel seam (closed codes, an observati
   it.each([
     ["held", TRACE, "guest-save-not-taken"],
     ["dropped", DROPPED, "guest-chord-modifiers-wrong"],
-    ["no-key-events", POSTED, "guest-save-not-taken"],
+    ["hook-saw-none", POSTED, "guest-save-not-taken"],
     ["unreadable", NO_TRACE, "guest-save-not-taken"],
   ] as const)(
     "a foreground Save with no dialog listed that did not take, `%s`: HARNESS_HALT with the row's code",
@@ -3582,7 +3612,7 @@ describe("#1359: the key trace over the channel seam (closed codes, an observati
   it.each([
     ["held", TRACE],
     ["dropped", DROPPED],
-    ["no-key-events", POSTED],
+    ["hook-saw-none", POSTED],
     ["unreadable", NO_TRACE],
   ] as const)(
     "a foreground Save that took (`%s`) is verified: never a halt, whatever the trace",
@@ -3596,7 +3626,7 @@ describe("#1359: the key trace over the channel seam (closed codes, an observati
   it.each([
     ["held", TRACE, REFUTED, null],
     ["dropped", DROPPED, HALT, "guest-chord-modifiers-wrong"],
-    ["no-key-events", POSTED, HALT, "guest-chord-unverified"],
+    ["hook-saw-none", POSTED, HALT, "guest-chord-unverified"],
     ["unreadable", NO_TRACE, HALT, "guest-chord-unverified"],
   ] as const)(
     "an unjudged foreground Save (no flag reading: `saveTaken: null`), `%s`: the exit and refusal in the row",
@@ -3660,7 +3690,7 @@ describe("#1359: the key trace over the channel seam (closed codes, an observati
     ["held", SHIFTED, "held", null],
     ["dropped", DROPPED, "dropped", "guest-chord-modifiers-wrong"],
     ["extra", { ...SHIFTED, modsBefore: ["ctrl"] }, "extra", "guest-chord-modifiers-wrong"],
-    ["no-key-events", POSTED, "no-key-events", null],
+    ["hook-saw-none", POSTED, "hook-saw-none", null],
     ["unreadable (no events)", NO_TRACE, "unreadable", null],
     ["unreadable (no modifiers before)", { ...SHIFTED, modsBefore: null }, "unreadable", null],
     ["off the closed lists", { ...SHIFTED, modsBefore: ["hyper"] }, null, null],
@@ -3791,11 +3821,245 @@ describe("#1359: the key trace over the channel seam (closed codes, an observati
     expect(r.code).toBe(PLAN_RUN_EXIT.ALL_VERIFIED);
     expect(firstStep(r.trace)[2]?.keyTrace).toEqual({
       ...TRACE,
+      modifiedBefore: null,
+      modifiedAfter: null,
+      cellMoved: null,
+      focusBefore: null,
+      focusAfter: null,
       modifier: "held",
+      arrival: "hook-saw-key",
       editPending: true,
     });
     const text = JSON.stringify(r.trace);
     for (const leak of ["secret", "4242", "char", "vk", "f".repeat(64)])
       expect(text).not.toContain(leak);
+  });
+});
+
+/** A fake guest whose channel answers each action with `extra` (raw), over `fakeGuest`. */
+function answering(
+  extra: (action: Action) => Record<string, unknown>,
+  options: GuestOptions = {},
+): FakeGuest {
+  const base = fakeGuest(options);
+  return {
+    ...base,
+    connect: async (target) => {
+      const conn = await base.connect(target);
+      return {
+        ...conn,
+        channel: {
+          screenshot: () => conn.channel.screenshot(),
+          async execute(action) {
+            return { ...(await conn.channel.execute(action)), ...extra(action) };
+          },
+        },
+      } as C1GuestConnection;
+    },
+  };
+}
+
+describe("#1344: a key Cua's press_key cannot express halts guest-key-unmapped, unsent", () => {
+  // Each one the policy allows (F13 is not: the policy denies it first, AGENT_FAILED).
+  it.each(["backspace", "insert", "shift+backspace", "ctrl+backspace"])(
+    "%s: HARNESS_HALT guest-key-unmapped, the channel never called for it, nothing lands",
+    async (key) => {
+      const ws = workspace();
+      const guest = fakeGuest();
+      const r = await live(ws, canned([reply.click(), reply.key(key), reply.done]), guest);
+      expect(r.code).toBe(PLAN_RUN_EXIT.HARNESS_HALT);
+      expect(r.trace.outcome).toBeNull();
+      expect(r.trace.refusal?.code).toBe("guest-key-unmapped");
+      expect(guest.actions.map((a) => a.action.tool)).toEqual(["click"]);
+      expect(onDisk(ws, QTY_FILE)).toEqual(QTY_PRISTINE);
+    },
+  );
+
+  it("the channel's own refusal (CuaKeyUnmapped from connectC1) is the same code, not guest-execute", async () => {
+    const base = fakeGuest();
+    const guest: FakeGuest = {
+      ...base,
+      connect: async (target) => {
+        const conn = await base.connect(target);
+        return {
+          ...conn,
+          channel: {
+            screenshot: () => conn.channel.screenshot(),
+            async execute(action) {
+              if (action.tool === "press_key") throw new CuaKeyUnmapped();
+              return conn.channel.execute(action);
+            },
+          },
+        } as C1GuestConnection;
+      },
+    };
+    const model = canned([reply.click(), reply.key("enter"), reply.done]);
+    const r = await live(workspace(), model, guest);
+    expect(r.trace.refusal?.code).toBe("guest-key-unmapped");
+  });
+
+  it("the code is in the closed list, and a key Cua can express is not refused", async () => {
+    expect(C1_HARNESS_FAULT_CODES).toContain("guest-key-unmapped");
+    const r = await live(workspace(), canned([...EDIT, ...EDIT]));
+    expect(r.code).toBe(PLAN_RUN_EXIT.ALL_VERIFIED);
+  });
+});
+
+describe("#1406: Cua's unlisted code and message reach the guest log, and only the guest log", () => {
+  const NOTE = "window_not_interactive: OPERATOR-ONLY-NOTE the target is minimised";
+  const UNLISTED = {
+    isError: true,
+    code: "other",
+    effect: null,
+    path: null,
+    eventKind: null,
+    foregroundRestored: null,
+    verified: false,
+    unlistedCode: "window_not_interactive",
+    note: NOTE,
+  };
+  const ROUTED = {
+    isError: true,
+    code: "background_unavailable",
+    effect: "refused",
+    path: null,
+    eventKind: "key_combo",
+    foregroundRestored: null,
+    verified: false,
+  };
+  type Entry = Record<string, unknown>;
+  const firstStep = (trace: { agent: { guest: { actions: Entry[] }[] } }) =>
+    trace.agent.guest[0]?.actions ?? [];
+
+  it("REPRO: the guest log keeps the unlisted code and the message beside `other` (main: the attempt was dropped as off the closed list)", async () => {
+    const model = canned([...EDIT, ...EDIT]);
+    const guest = answering((action) =>
+      action.tool === "press_key" ? { attempts: [ROUTED, UNLISTED] } : { attempts: [UNLISTED] },
+    );
+    const r = await live(workspace(), model, guest);
+    expect(r.code).toBe(PLAN_RUN_EXIT.ALL_VERIFIED);
+    const log = firstStep(r.trace);
+    expect(log[0]?.cua).toEqual([UNLISTED]);
+    expect(log[2]?.cua).toEqual([ROUTED, UNLISTED]);
+    // Agent-facing: the model's requests never carry Cua's message or its code (CLAUDE.md
+    // section 6: replies are codes only); the guest log is the operator's.
+    expect(model.bodies.some((b) => b.length > 0)).toBe(true);
+    for (const body of model.bodies) {
+      expect(body).not.toContain("OPERATOR-ONLY-NOTE");
+      expect(body).not.toContain("window_not_interactive");
+    }
+    // In the run trace it lives under the guest log alone.
+    const { guest: guestLog, ...rest } = r.trace.agent;
+    expect(JSON.stringify(guestLog)).toContain("OPERATOR-ONLY-NOTE");
+    expect(JSON.stringify({ ...r.trace, agent: rest })).not.toContain("OPERATOR-ONLY-NOTE");
+  });
+
+  it.each([
+    ["an unlisted code beside a listed one", { ...ROUTED, unlistedCode: "x" }],
+    ["an unlisted code with characters off [a-z0-9_]", { ...UNLISTED, unlistedCode: "Bad-Code" }],
+    ["an unlisted code over the cap", { ...UNLISTED, unlistedCode: "a".repeat(49) }],
+    ["an empty unlisted code", { ...UNLISTED, unlistedCode: "" }],
+    ["a message with a control character", { ...UNLISTED, note: "a\nb" }],
+    ["a message over the cap", { ...UNLISTED, note: "m".repeat(161) }],
+    ["a message that is not text", { ...UNLISTED, note: 42 }],
+  ])(
+    "a channel record off the closed lists (%s) is logged as no reading (cua null)",
+    async (_l, a) => {
+      const r = await live(
+        workspace(),
+        canned([...EDIT, ...EDIT]),
+        answering(() => ({ attempts: [a] })),
+      );
+      expect(firstStep(r.trace)[0]?.cua).toBeNull();
+    },
+  );
+});
+
+describe("#1344 rule 3: the key's arrival, read beside the blind hook", () => {
+  const BASE = {
+    events: [] as C1KeyEvent[] | null,
+    overflow: 0 as number | null,
+    modsBefore: [],
+    modsAfter: [],
+    caretBefore: false,
+    caretAfter: false,
+    cellBefore: { kind: "text", length: 4 },
+    cellAfter: { kind: "text", length: 4 },
+    cellSame: true,
+    screenshot: null,
+    modifiedBefore: false,
+    modifiedAfter: false,
+    cellMoved: false,
+    focusBefore: 50029,
+    focusAfter: 50029,
+  };
+  const down = { key: "key", down: true, injected: true } as const;
+
+  it.each([
+    ["the hook saw the key", { events: [down] }, "hook-saw-key"],
+    [
+      "probe 3's x: the cell editor opened (focus moved), hook blind",
+      { focusAfter: 50004 },
+      "effect-seen",
+    ],
+    [
+      "probe 3's enter: the flag set and the cursor moved, hook blind",
+      { modifiedAfter: true, cellMoved: true },
+      "effect-seen",
+    ],
+    ["the cell's content changed", { cellSame: false }, "effect-seen"],
+    ["the caret appeared", { caretAfter: true }, "effect-seen"],
+    ["every reading taken, none changed", {}, "no-effect-seen"],
+    ["the hook unread and no change seen", { events: null, overflow: null }, "no-effect-seen"],
+    ["a reading missing, none changed", { focusAfter: null }, "unreadable"],
+    [
+      "an older channel without the readings",
+      { modifiedBefore: undefined, cellMoved: undefined },
+      "unreadable",
+    ],
+    [
+      "a key-up only is not the key seen",
+      { events: [{ ...down, down: false }], cellSame: null },
+      "unreadable",
+    ],
+  ] as const)("%s: %s", (_label, change, expected) => {
+    expect(keyArrival({ ...BASE, ...change } as never)).toBe(expected);
+  });
+
+  it("the arrival is logged with the trace, and never lifts a halt: a Ctrl+Z the hook did not see still halts guest-chord-unverified", async () => {
+    const trace = { ...BASE, modifiedAfter: true };
+    const guest = answering((action) =>
+      action.tool === "press_key"
+        ? { deliveryMode: "foreground", escalated: true, keyTrace: trace }
+        : {},
+    );
+    const model = canned([reply.click(), reply.key("ctrl+z"), reply.done]);
+    const r = await live(workspace(), model, guest);
+    expect(r.trace.refusal?.code).toBe("guest-chord-unverified");
+    expect(r.trace.agent.guest[0].actions[1].keyTrace).toMatchObject({
+      modifier: "hook-saw-none",
+      arrival: "effect-seen",
+      modifiedBefore: false,
+      modifiedAfter: true,
+      cellMoved: false,
+      focusBefore: 50029,
+      focusAfter: 50029,
+    });
+  });
+
+  it.each([
+    ["a focus id off the UIA range", { focusAfter: 12 }],
+    ["a focus that is text", { focusBefore: "Edit" }],
+    ["a flag that is not a boolean", { modifiedAfter: "yes" }],
+    ["a moved reading that is not a boolean", { cellMoved: 1 }],
+  ])("a trace with %s is no reading (keyTrace null)", async (_label, change) => {
+    const guest = answering((action) =>
+      action.tool === "press_key"
+        ? { deliveryMode: "foreground", escalated: true, keyTrace: { ...BASE, ...change } }
+        : {},
+    );
+    const model = canned([reply.click(), reply.key("enter"), reply.done]);
+    const r = await live(workspace(), model, guest);
+    expect(r.trace.agent.guest[0].actions[1].keyTrace).toBeNull();
   });
 });

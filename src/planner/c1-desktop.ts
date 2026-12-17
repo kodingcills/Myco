@@ -111,6 +111,19 @@
  *   `guest-chord-modifiers-wrong`. A key that names a modifier whose trace cannot confirm it,
  *   and that was not a Save that took, halts `guest-chord-unverified` (#1361), unless #1348's
  *   halt already fired.
+ * - **Keys as Cua takes them (#1344, key probe 3, 2026-12-17).** Cua's `press_key` takes one key
+ *   name in `key` and the modifiers apart in `modifiers`; the harness sent `key: "ctrl+s"`, and
+ *   Cua's foreground delivery typed a plain `s` into the cell, so no Save ever saved. The channel
+ *   (`src/baseline/c1.ts`, `cuaPressKeyArgs`) now sends `{ key: "s", modifiers: ["ctrl"] }` on both
+ *   attempts, and a command chord (Ctrl, Alt or Win) without the model's `x`/`y` (Cua clicks
+ *   there first, which put the cell into edit mode). A key Cua cannot express halts
+ *   `guest-key-unmapped`, unsent. The probe also found the key hook blind to keys that landed:
+ *   its empty trace is `hook-saw-none`, never "nothing arrived", and the log adds `arrival`,
+ *   read from Calc's flag, the active cell, the focused element and the caret around the key.
+ * - **Cua's unlisted codes (#1406).** An attempt whose Cua code is off the closed list keeps it
+ *   as `unlistedCode` (`[a-z0-9_]`, capped) beside `code: "other"`, and an error answer keeps
+ *   Cua's message as `note` (printable ASCII, capped): the guest log's one free-text field, for
+ *   the operator only. The desktop's answer to the agent stays the closed outcome alone.
  *
  * Known limits: nothing on the guest reads the control under a point or with focus, so every
  * click is `uncertain` (an `irreversible-action` rule holds it) and every typed text may be a
@@ -131,9 +144,14 @@ import {
   type C1KeyTrace,
   type C1TraceMod,
   type C1WindowSnapshot,
+  CUA_NOTE_MAX,
+  CUA_UNLISTED_CODE_MAX,
   type CuaAttemptClass,
+  CuaKeyUnmapped,
   type CuaOutcome,
+  cuaKey,
   type DeliveryMode,
+  focusCode,
   type Screenshot,
   traceEvents,
 } from "../baseline/c1.ts";
@@ -424,8 +442,10 @@ export interface C1GuestActionRecord {
  *   `drop-mods` shape: Ctrl+S arrives as `s`); `extra`: all of them and another one as well,
  *   including a key that needs none arriving with one held (`s` with a stuck Ctrl, #1361 r1);
  * - `none-needed`: the key needs no modifier and arrived with none held, or was not seen;
- * - `no-key-events`: the trace saw no key-down of the key (a key posted to the window rather
- *   than injected is not seen by the trace, and nor is a key that was never sent);
+ * - `hook-saw-none` (#1344; was `no-key-events`): the trace saw no key-down of the key. This is
+ *   NOT "nothing arrived": key probe 3 (2026-12-17) saw the hook record no event for three keys
+ *   that all visibly landed in Calc. The hook does not see input posted to a window, and may not
+ *   see Cua's. Whether anything arrived is `C1KeyTraceRecord.arrival`;
  * - `unreadable`: no trace (the probe failed, or answered off the closed lists), or no reading
  *   of the modifiers held before the key (#1361 r1: a verdict would be a guess), for a key that
  *   needs a modifier.
@@ -435,12 +455,44 @@ export type C1ChordModifier =
   | "dropped"
   | "extra"
   | "none-needed"
-  | "no-key-events"
+  | "hook-saw-none"
   | "unreadable";
 
-/** The key trace as the guest log keeps it: the channel's trace, the verdict, and the edit. */
+/**
+ * Whether the key is known to have reached Calc (#1344 rule 3), from every reading of the trace,
+ * not the hook alone:
+ * - `hook-saw-key`: the hook saw a key-down of the key's own key;
+ * - `effect-seen`: the hook saw none, but Calc changed around the key: its modified flag, the
+ *   active cell's content or address, the focused element's control type, or the caret. Some key
+ *   arrived (key probe 3's `x` and `enter` would read this);
+ * - `no-effect-seen`: the hook saw none and every reading was taken and none changed. Still NOT
+ *   proof that nothing arrived (a key can have no visible effect), only that nothing was seen;
+ * - `unreadable`: the hook saw none and a reading is missing.
+ * An observation for the guest log only: no halt decides on it, and it never lifts one.
+ */
+export type C1KeyArrival = "hook-saw-key" | "effect-seen" | "no-effect-seen" | "unreadable";
+
+/** The key's arrival as `C1KeyArrival` names it, from a checked trace. */
+export function keyArrival(trace: C1KeyTrace): C1KeyArrival {
+  if (trace.events?.some((e) => e.key === "key" && e.down) === true) return "hook-saw-key";
+  const changed = <T>(a: T | null | undefined, b: T | null | undefined): boolean | null =>
+    a === null || a === undefined || b === null || b === undefined ? null : a !== b;
+  const readings = [
+    changed(trace.modifiedBefore, trace.modifiedAfter),
+    trace.cellSame === null ? null : !trace.cellSame,
+    trace.cellMoved ?? null,
+    changed(trace.focusBefore, trace.focusAfter),
+    changed(trace.caretBefore, trace.caretAfter),
+  ];
+  if (readings.includes(true)) return "effect-seen";
+  return readings.every((r) => r === false) ? "no-effect-seen" : "unreadable";
+}
+
+/** The key trace as the guest log keeps it: the channel's trace, the verdicts, and the edit. */
 export interface C1KeyTraceRecord extends C1KeyTrace {
   readonly modifier: C1ChordModifier;
+  /** Whether the key is known to have reached Calc, from every reading (#1344 rule 3). */
+  readonly arrival: C1KeyArrival;
   /**
    * Whether the host had a typed edit pending in the cell editor at the key (a `type_text` or
    * printable key with no committing key since: the save check's own reading).
@@ -556,11 +608,15 @@ export type C1GuestSetupStage = (typeof C1_GUEST_SETUP_STAGES)[number];
  *    save. The harness delivered a different key from the one the policy judged: never the
  *    agent's. It is checked before `guest-save-not-taken`, which it makes specific.
  *  - `guest-chord-unverified` (#1361 round 1): a foreground chord that names a modifier whose
- *    modifiers the guest's key trace could not confirm (`no-key-events` or `unreadable`, or a
+ *    modifiers the guest's key trace could not confirm (`hook-saw-none` or `unreadable`, or a
  *    trace record off the closed lists), and whose effect was not verified (a Save that took).
  *    The harness cannot say Calc got the key the policy judged: never the agent's. It is checked
  *    after `guest-save-not-taken`, which names an observed fault and so stays the code for a
  *    Save seen not to take with no dialog listed.
+ *  - `guest-key-unmapped` (#1344, key probe 3): a policy-allowed `press_key` whose key Cua's
+ *    `press_key` schema cannot express (`cuaKey` in `src/baseline/c1.ts`: Backspace, Insert,
+ *    F13 and up, punctuation). Never sent, and never sent as written: the harness cannot deliver
+ *    the key the policy judged, so it is never the agent's.
  */
 export const C1_HARNESS_FAULT_CODES = [
   "desktop-setup-task",
@@ -578,6 +634,7 @@ export const C1_HARNESS_FAULT_CODES = [
   "guest-foreground-unverified",
   "guest-chord-modifiers-wrong",
   "guest-chord-unverified",
+  "guest-key-unmapped",
 ] as const;
 export type C1HarnessFaultCode = (typeof C1_HARNESS_FAULT_CODES)[number];
 
@@ -654,7 +711,16 @@ function checkedAttempt(value: unknown): CuaAttemptClass | null {
     !ATTEMPT_EFFECTS.includes(a.effect) ||
     !ATTEMPT_PATHS.includes(a.path) ||
     !ATTEMPT_EVENT_KINDS.includes(a.eventKind) ||
-    (a.foregroundRestored !== null && typeof a.foregroundRestored !== "boolean")
+    (a.foregroundRestored !== null && typeof a.foregroundRestored !== "boolean") ||
+    // #1406: an unlisted code only beside `code: "other"`, in the attempt's closed charset.
+    (a.unlistedCode !== undefined &&
+      (a.code !== "other" ||
+        typeof a.unlistedCode !== "string" ||
+        !new RegExp(`^[a-z0-9_]{1,${CUA_UNLISTED_CODE_MAX}}$`).test(a.unlistedCode))) ||
+    // #1406: Cua's message, printable ASCII and capped (the operator's only free text).
+    (a.note !== undefined &&
+      (typeof a.note !== "string" ||
+        !new RegExp(`^[\\x20-\\x7e]{1,${CUA_NOTE_MAX}}$`).test(a.note)))
   )
     return null;
   return Object.freeze({
@@ -665,6 +731,8 @@ function checkedAttempt(value: unknown): CuaAttemptClass | null {
     eventKind: a.eventKind as CuaAttemptClass["eventKind"],
     foregroundRestored: a.foregroundRestored as boolean | null,
     verified: a.verified,
+    ...(a.unlistedCode === undefined ? {} : { unlistedCode: a.unlistedCode as string }),
+    ...(a.note === undefined ? {} : { note: a.note as string }),
   });
 }
 
@@ -808,7 +876,30 @@ function checkedKeyTrace(value: unknown): C1KeyTrace | null {
     !(t.screenshot === null || isShotPath(t.screenshot))
   )
     return null;
+  // #1344 rule 3: the readings beside the hook. Absent (a channel that predates them) is null; a
+  // value off the closed lists makes the whole record no reading, as for every other field.
+  const optionalBoolean = (v: unknown) => (v === undefined ? null : v);
+  const optionalFocus = (v: unknown) =>
+    v === undefined || v === null ? null : focusCode(v) === null ? undefined : (v as number);
+  const modifiedBefore = optionalBoolean(t.modifiedBefore);
+  const modifiedAfter = optionalBoolean(t.modifiedAfter);
+  const cellMoved = optionalBoolean(t.cellMoved);
+  const focusBefore = optionalFocus(t.focusBefore);
+  const focusAfter = optionalFocus(t.focusAfter);
+  if (
+    !nullableBoolean(modifiedBefore) ||
+    !nullableBoolean(modifiedAfter) ||
+    !nullableBoolean(cellMoved) ||
+    focusBefore === undefined ||
+    focusAfter === undefined
+  )
+    return null;
   return {
+    modifiedBefore,
+    modifiedAfter,
+    cellMoved,
+    focusBefore,
+    focusAfter,
     events: trace.events,
     overflow: trace.overflow,
     modsBefore,
@@ -858,7 +949,7 @@ export function chordModifier(
     if (event.down) held.add(event.key);
     else held.delete(event.key);
   }
-  return needed.size === 0 ? "none-needed" : "no-key-events";
+  return needed.size === 0 ? "none-needed" : "hook-saw-none";
 }
 
 /**
@@ -937,6 +1028,11 @@ function c1Desktop(
         sent?.metaAsCtrl === true
           ? { tool: action.tool, arguments: { ...(action.arguments as object), key: sent.key } }
           : action;
+      // #1344 (key probe 3): the channel sends a key to Cua as `key` + `modifiers`. A key Cua's
+      // schema cannot express is never sent, and never sent as written: the harness cannot
+      // deliver what the policy judged, a harness halt with its own code before Cua is called.
+      if (sent !== undefined && cuaKey(sent.key) === null)
+        throw c1HarnessFault("guest-key-unmapped");
       // A Save chord as the policy counted it, by the key the guest is sent (#1344).
       const isSave = sent !== undefined && chordEffect(sent.key) === "save";
       // Cua's window list around a key (#1344): an observation only, never a fault.
@@ -953,7 +1049,9 @@ function c1Desktop(
       let delivered: Awaited<ReturnType<C1Channel["execute"]>>;
       try {
         delivered = await channel.execute(forwarded);
-      } catch {
+      } catch (error) {
+        // The channel's own refusal of an unmappable key (`CuaKeyUnmapped`): nothing was sent.
+        if (error instanceof CuaKeyUnmapped) throw c1HarnessFault("guest-key-unmapped");
         throw c1HarnessFault("guest-execute");
       }
       const outcome: unknown = delivered?.outcome;
@@ -972,6 +1070,7 @@ function c1Desktop(
           : Object.freeze({
               ...trace,
               modifier: chordModifier(sent.key, trace.events, trace.modsBefore),
+              arrival: keyArrival(trace),
               editPending: pendingEdit,
             });
       let windowsAfter: C1WindowSnapshot | null = null;
@@ -1006,7 +1105,12 @@ function c1Desktop(
       }
       // The delivery layer declined a valid action: a harness cause, as both baseline arms
       // record it (`loopEndCause`, `loop-policy.ts`). Nothing is read back and nothing lands.
-      if (outcome === "routing-refused") throw c1HarnessFault("guest-routing-refused");
+      // Logged first (#1406): Cua's own refusal (an unlisted code and its note) is the one
+      // record the operator has of why it refused.
+      if (outcome === "routing-refused") {
+        note("unknown", null);
+        throw c1HarnessFault("guest-routing-refused");
+      }
       windowsAfter = await windows();
       // The step ends on this outcome before anything lands, so nothing is read back. Kept for
       // a future ending outcome: today only `routing-refused` ends a trial, and it threw above.
@@ -1094,7 +1198,7 @@ function c1Desktop(
       if (saveTaken === false && !(windowsBefore !== null && windowsBefore.otherCalcWindows > 0))
         throw c1HarnessFault("guest-save-not-taken");
       // #1361 round 1 (B1): a foreground chord that names a modifier, whose modifiers the guest's
-      // trace could not confirm (`no-key-events`: a posted key the hook cannot see, r11's
+      // trace could not confirm (`hook-saw-none`: a key the hook did not see, r11's
       // favoured H4 shape; `unreadable`: the probes failed, or the channel's record was off the
       // closed lists), and whose effect was not independently verified (a Save that took). The
       // harness cannot say the key the policy judged is the key Calc got: a delivery fault with
@@ -1106,7 +1210,7 @@ function c1Desktop(
         namesModifier(sent.key) &&
         (chord === null
           ? delivered.deliveryMode === "foreground" && delivered.keyTrace !== undefined
-          : chord.modifier === "no-key-events" || chord.modifier === "unreadable")
+          : chord.modifier === "hook-saw-none" || chord.modifier === "unreadable")
       )
         throw c1HarnessFault("guest-chord-unverified");
       return { outcome: outcome as CuaOutcome, writes };

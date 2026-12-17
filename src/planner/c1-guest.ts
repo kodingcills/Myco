@@ -534,6 +534,14 @@ export function c1ShellGuest(options: C1ShellGuestOptions): {
     // the guest processes and reads the active cell over UNO, and saves a guest screenshot
     // after it (the host's screenshot cannot see the guest display). Observations only.
     let shots = 0;
+    // Calc's modified flag over UNO, as the agent answers it (`{call, value}`; the host shape
+    // `{is_modified}` too): a boolean, or no reading.
+    const isModified = async (): Promise<unknown> => {
+      const raw: unknown = await client.unoEval({ call: "is_modified", socket: C1_UNO_SOCKET });
+      if (raw === null || typeof raw !== "object") return undefined;
+      const answer = raw as { readonly is_modified?: unknown; readonly value?: unknown };
+      return typeof answer.is_modified === "boolean" ? answer.is_modified : answer.value;
+    };
     const keyTrace = {
       start: async (key: string) => {
         const vk = c1KeyVk(key);
@@ -549,6 +557,9 @@ export function c1ShellGuest(options: C1ShellGuestOptions): {
         const saved = answer !== null && typeof answer === "object" ? answer : {};
         return { path: (saved as { path?: unknown }).path === path ? path : null };
       },
+      // #1344 rule 3: Calc's flag before and after the key, beside the hook (which key probe 3
+      // found blind to keys that landed).
+      modified: isModified,
     };
     const c1 = await at("channel", () =>
       connectC1(opened, window, {
@@ -563,12 +574,7 @@ export function c1ShellGuest(options: C1ShellGuestOptions): {
       // socket Calc was launched with. The deployed agent answers `{call, value}`; the host
       // shape names it `is_modified` (as `unoResultModified` reads both). The desktop logs a
       // failure or any non-boolean as null.
-      documentModified: async () => {
-        const raw: unknown = await client.unoEval({ call: "is_modified", socket: C1_UNO_SOCKET });
-        if (raw === null || typeof raw !== "object") return undefined;
-        const answer = raw as { readonly is_modified?: unknown; readonly value?: unknown };
-        return typeof answer.is_modified === "boolean" ? answer.is_modified : answer.value;
-      },
+      documentModified: isModified,
       // The save check's wait between reads (#1344): the shell's own sleep.
       settle: async (ms) => {
         await shell.sleep(ms);

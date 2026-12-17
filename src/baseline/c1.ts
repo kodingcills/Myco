@@ -184,6 +184,53 @@ export interface CuaAttemptClass {
   readonly eventKind: "key_combo" | "other" | null;
   readonly foregroundRestored: boolean | null;
   readonly verified: boolean;
+  /**
+   * #1406: the code Cua actually sent when it is off the closed list (`code: "other"`), kept so
+   * a halted run can name it: lower-cased, every character outside `[a-z0-9_]` written `_`, at
+   * most `CUA_UNLISTED_CODE_MAX` characters. Absent when the code is listed, absent, or empty
+   * after sanitising. Operator-only: it is in the guest log, never in an agent-facing reply.
+   */
+  readonly unlistedCode?: string;
+  /**
+   * #1406: Cua's own message for an error answer (its `content[]` text), for the operator only:
+   * printable ASCII (anything else written as a space, runs of spaces collapsed), at most
+   * `CUA_NOTE_MAX` characters. The one free-text field of an attempt. Absent when Cua sent no
+   * text or the answer is not an error. Never in an agent-facing reply (CLAUDE.md section 6).
+   */
+  readonly note?: string;
+}
+
+/** The longest unlisted Cua code an attempt keeps (#1406). */
+export const CUA_UNLISTED_CODE_MAX = 48;
+/** The longest Cua message an attempt keeps for the operator (#1406). */
+export const CUA_NOTE_MAX = 160;
+
+/** An unlisted code as an attempt keeps it (#1406), or undefined. */
+function unlistedCode(code: unknown): string | undefined {
+  if (typeof code !== "string") return undefined;
+  const clean = code
+    .toLowerCase()
+    .replace(/[^a-z0-9_]/g, "_")
+    .slice(0, CUA_UNLISTED_CODE_MAX);
+  return /[a-z0-9]/.test(clean) ? clean : undefined;
+}
+
+/** Cua's message text for an error answer, as an attempt keeps it (#1406), or undefined. */
+function cuaNote(outer: Record<string, unknown>): string | undefined {
+  if (outer.isError !== true || !Array.isArray(outer.content)) return undefined;
+  const texts: string[] = [];
+  for (const item of outer.content) {
+    const { type, text } = record(item);
+    if (type === "text" && typeof text === "string") texts.push(text);
+  }
+  const clean = texts
+    .join(" | ")
+    .replace(/[^\x20-\x7e]/g, " ")
+    .replace(/ {2,}/g, " ")
+    .trim()
+    .slice(0, CUA_NOTE_MAX)
+    .trim();
+  return clean === "" ? undefined : clean;
 }
 
 const ATTEMPT_CODES = [
@@ -205,9 +252,12 @@ export function cuaAttemptClass(result: unknown): CuaAttemptClass {
   const outer = record(result);
   const inner = record(outer.structuredContent);
   const path = oneOf(ATTEMPT_PATHS, inner.path);
+  const code = oneOf(ATTEMPT_CODES, inner.code);
+  const unlisted = code === "other" ? unlistedCode(inner.code) : undefined;
+  const note = cuaNote(outer);
   return {
     isError: outer.isError === true,
-    code: oneOf(ATTEMPT_CODES, inner.code),
+    code,
     effect: oneOf(ATTEMPT_EFFECTS, inner.effect),
     // `classify` throws on any other path before this is read.
     path: path === "other" ? null : path,
@@ -215,6 +265,143 @@ export function cuaAttemptClass(result: unknown): CuaAttemptClass {
     foregroundRestored:
       typeof inner.foreground_restored === "boolean" ? inner.foreground_restored : null,
     verified: inner.verified === true,
+    ...(unlisted === undefined ? {} : { unlistedCode: unlisted }),
+    ...(note === undefined ? {} : { note }),
+  };
+}
+
+/**
+ * Cua's `press_key` key names (#1344, key probe 3: its `tools/list` schema, 2026-12-17): `key` is
+ * ONE key name ("return, tab, escape, up, down, left, right, space, delete, home, end, pageup,
+ * pagedown, f1-f12, letter, digit") and the modifiers go separately in `modifiers` (`ctrl`,
+ * `shift`, `alt`, `win`). The harness sent `key: "ctrl+s"`, and Cua's foreground delivery typed a
+ * plain `s` into the cell. The schema is pinned in `test/baseline/fixtures/cua-press-key-schema.json`.
+ *
+ * Our chord grammar's named keys (`parseGuestChord`) map to Cua's names; Enter is Cua's
+ * `return`. A key with no Cua name here (Backspace, Insert, F13 and up, punctuation) is not
+ * expressible: it is never sent (`cuaKey` answers null).
+ */
+const CUA_KEY_NAMES: Readonly<Record<string, string>> = {
+  enter: "return",
+  tab: "tab",
+  escape: "escape",
+  up: "up",
+  down: "down",
+  left: "left",
+  right: "right",
+  space: "space",
+  delete: "delete",
+  home: "home",
+  end: "end",
+  pageup: "pageup",
+  pagedown: "pagedown",
+};
+
+/** Cua's `press_key` modifier names, in the order the harness sends them. */
+export const CUA_MODIFIERS = ["ctrl", "shift", "alt", "win"] as const;
+export type CuaModifier = (typeof CUA_MODIFIERS)[number];
+
+/** A key as Cua's `press_key` takes it: one key name, and its modifiers apart. */
+export interface CuaKey {
+  readonly key: string;
+  readonly modifiers: readonly CuaModifier[];
+}
+
+/** Modifier spellings, as the policy's chord parse reads them (`src/policy/chord.ts`). */
+const CUA_MODIFIER_OF: Readonly<Record<string, CuaModifier>> = {
+  ctrl: "ctrl",
+  control: "ctrl",
+  shift: "shift",
+  alt: "alt",
+  option: "alt",
+  meta: "win",
+  cmd: "win",
+  super: "win",
+};
+
+/** Named-key spellings, as the policy's chord parse reads them, by the parse's own name. */
+const KEY_SPELLINGS: Readonly<Record<string, string>> = {
+  enter: "enter",
+  return: "enter",
+  escape: "escape",
+  esc: "escape",
+  tab: "tab",
+  space: "space",
+  delete: "delete",
+  up: "up",
+  down: "down",
+  left: "left",
+  right: "right",
+  home: "home",
+  end: "end",
+  pageup: "pageup",
+  pagedown: "pagedown",
+};
+
+/**
+ * A key chord as Cua's `press_key` takes it (#1344), or null when Cua's schema cannot express it.
+ * The chord is read as the policy reads it (`parseGuestChord`, `src/policy/chord.ts`, which this
+ * module may not import: `test/baseline/import-graph.test.ts`), over the characters `pixelAction`
+ * lets through: `+`-separated, empty parts dropped, the leading parts modifiers (Meta, Cmd and
+ * Super are the Windows key `win`), the last part the key; a capital letter adds Shift. Any key
+ * Cua has no name for, and any spelling the policy would not parse, is null. A test pins the
+ * agreement with `parseGuestChord`.
+ */
+export function cuaKey(spec: string): CuaKey | null {
+  const parts = spec.split("+").filter((p) => p !== "");
+  const last = parts.pop();
+  if (last === undefined) return null;
+  const held = new Set<CuaModifier>();
+  for (const part of parts) {
+    const mod = CUA_MODIFIER_OF[part.toLowerCase()];
+    if (mod === undefined || !Object.hasOwn(CUA_MODIFIER_OF, part.toLowerCase())) return null;
+    held.add(mod);
+  }
+  const lower = last.toLowerCase();
+  let key: string | undefined;
+  if (Object.hasOwn(KEY_SPELLINGS, lower)) key = CUA_KEY_NAMES[KEY_SPELLINGS[lower] as string];
+  else if (/^f[0-9]+$/.test(lower)) {
+    const n = Number(lower.slice(1));
+    key = n >= 1 && n <= 12 ? `f${n}` : undefined;
+  } else if (/^[a-z0-9]$/.test(lower)) {
+    key = lower;
+    if (last !== lower) held.add("shift");
+  }
+  if (key === undefined) return null;
+  return Object.freeze({ key, modifiers: Object.freeze(CUA_MODIFIERS.filter((m) => held.has(m))) });
+}
+
+/**
+ * Rule 2 (#1344): whether a key is sent with the model's `x`/`y`. Cua reads them as "pixel-click
+ * there to focus, then send the key", and in key probe 3 that click put the cell back into edit
+ * mode before every key. A command chord (any Ctrl, Alt or Win modifier: a Save, an undo, a copy)
+ * acts on the window, not a point, and a click first could start a cell edit under it, so it is
+ * sent WITHOUT `x`/`y`. A plain key, or Shift with a key, types or moves where the model aims it,
+ * so it keeps them, as before.
+ */
+export function cuaKeyTakesPoint(key: CuaKey): boolean {
+  return !key.modifiers.some((m) => m === "ctrl" || m === "alt" || m === "win");
+}
+
+/** Thrown before any Cua call for a key Cua's schema cannot express (#1344). */
+export class CuaKeyUnmapped extends Error {
+  constructor() {
+    super("the key has no Cua press_key name");
+  }
+}
+
+/**
+ * The arguments a `press_key` action is sent to Cua with (#1344): `key` and `modifiers` apart,
+ * `x`/`y` only on a key that takes a point (`cuaKeyTakesPoint`), `modifiers` only when there are
+ * any. Throws `CuaKeyUnmapped` for a key Cua cannot express: it is never sent as written.
+ */
+export function cuaPressKeyArgs(args: Record<string, unknown>): Record<string, unknown> {
+  const mapped = typeof args.key === "string" ? cuaKey(args.key) : null;
+  if (mapped === null) throw new CuaKeyUnmapped();
+  return {
+    ...(cuaKeyTakesPoint(mapped) ? { x: args.x, y: args.y } : {}),
+    key: mapped.key,
+    ...(mapped.modifiers.length > 0 ? { modifiers: [...mapped.modifiers] } : {}),
   };
 }
 
@@ -297,10 +484,18 @@ export interface C1KeyTraceProbe {
   start(key: string): Promise<unknown>;
   /** Stops it and answers the events it saw. */
   stop(): Promise<unknown>;
-  /** The active cell over UNO: its content kind, length and digest (never its text). */
+  /**
+   * The active cell over UNO: its content kind, length and digest, and a digest of its address
+   * (#1344; never its text or its address).
+   */
   cell(): Promise<unknown>;
   /** A guest-side screenshot, saved on the guest; answers its guest path. */
   shot(): Promise<unknown>;
+  /**
+   * #1344 rule 3: Calc's modified flag over UNO (`true`/`false`). Optional: a probe without it
+   * leaves the trace's flag readings null.
+   */
+  modified?(): Promise<unknown>;
 }
 
 /** A key event's key, as closed codes: a modifier, the key's own key, or any other key. */
@@ -340,10 +535,35 @@ export interface C1KeyTrace {
   readonly cellSame: boolean | null;
   /** The guest path of the screenshot taken after the key; null when none was saved. */
   readonly screenshot: string | null;
+  /**
+   * #1344 rule 3 (key probe 3: the hook recorded no event for three keys that all landed): what
+   * Calc showed around the key, independent of the hook. Calc's modified flag before the key
+   * and after Cua answered; whether the active cell's address changed (Enter moves it); and the
+   * UI Automation control type of the guest's focused element before and after (`C1_FOCUS_TYPES`;
+   * a cell editor opening moves the focus). Each null when not read. Optional in a channel's
+   * record: absent reads as null.
+   */
+  readonly modifiedBefore?: boolean | null;
+  readonly modifiedAfter?: boolean | null;
+  readonly cellMoved?: boolean | null;
+  readonly focusBefore?: number | null;
+  readonly focusAfter?: number | null;
 }
 
 /** The trace keeps at most this many key events. */
 export const C1_TRACE_MAX_EVENTS = 32;
+
+/** The UI Automation control type ids (`UIA_*ControlTypeId`) a focus reading may name. */
+export const C1_FOCUS_TYPES = { min: 50000, max: 50040 } as const;
+
+/** A focus reading as a closed code: a UIA control type id in range, else null. */
+export function focusCode(value: unknown): number | null {
+  return Number.isSafeInteger(value) &&
+    (value as number) >= C1_FOCUS_TYPES.min &&
+    (value as number) <= C1_FOCUS_TYPES.max
+    ? (value as number)
+    : null;
+}
 const TRACE_KEYS: readonly unknown[] = ["ctrl", "shift", "alt", "win", "key", "other"];
 const TRACE_MODS: readonly unknown[] = ["ctrl", "shift", "alt", "win"];
 const CELL_KINDS: readonly unknown[] = ["empty", "value", "text", "formula", "range", "none"];
@@ -358,15 +578,25 @@ function caret(value: unknown): boolean | null {
   return typeof value === "boolean" ? value : null;
 }
 
-function cellOf(answer: unknown): { snap: C1CellSnapshot; digest: string } | null {
-  const { kind, length, digest } = record(answer);
+const isDigest = (v: unknown): v is string => typeof v === "string" && /^[0-9a-f]{64}$/.test(v);
+
+function cellOf(
+  answer: unknown,
+): { snap: C1CellSnapshot; digest: string; address: string | null } | null {
+  const { kind, length, digest, address } = record(answer);
   if (!CELL_KINDS.includes(kind)) return null;
   if (!Number.isSafeInteger(length) || (length as number) < 0) return null;
-  if (typeof digest !== "string" || !/^[0-9a-f]{64}$/.test(digest)) return null;
+  if (!isDigest(digest)) return null;
   return {
     snap: Object.freeze({ kind: kind as C1CellSnapshot["kind"], length: length as number }),
     digest,
+    // #1344: an agent that predates the address digest answers none: no reading.
+    address: isDigest(address) ? address : null,
   };
+}
+
+function flag(value: unknown): boolean | null {
+  return typeof value === "boolean" ? value : null;
 }
 
 /** The key trace's stop answer as closed codes; null events when it is off-shape. Never throws. */
@@ -561,12 +791,20 @@ export async function connectC1(
       keyTrace?: C1KeyTrace;
     }> {
       const action = pixelAction(input);
+      // #1344 (key probe 3): a key goes to Cua as its schema takes it, `key` and `modifiers`
+      // apart, with `x`/`y` only on a key that takes a point (rule 2). Mapped once, here, so
+      // the background attempt and the foreground escalation send the same arguments. A key
+      // Cua cannot express throws `CuaKeyUnmapped` before any call: never sent as written.
+      const sentArgs =
+        action.tool === "press_key"
+          ? cuaPressKeyArgs(record(action.arguments))
+          : record(action.arguments);
       // One background attempt. `delivery_mode` is added here rather than in
       // `pixelAction` because that validator pins the argument count, and the
       // planner must not be able to pick a mode - the escalation is policy, not
       // a model choice.
       const background = await call(action.tool, {
-        ...record(action.arguments),
+        ...sentArgs,
         pid,
         window_id,
       });
@@ -608,6 +846,12 @@ export async function connectC1(
         }
       };
       const cellBefore = chordProbe && (await attempt(() => chordProbe.cell()));
+      // #1344 rule 3: Calc's flag before the key, read with the cell (an observation only).
+      const readFlag = async () =>
+        chordProbe?.modified === undefined
+          ? null
+          : flag(await attempt(() => (chordProbe.modified as () => Promise<unknown>)()));
+      const modifiedBefore = chordProbe && (await readFlag());
 
       const probe = options.foreground;
       const read = async (raise?: { hwnd: number; pid: number }) => {
@@ -639,7 +883,7 @@ export async function connectC1(
       const key = String(record(action.arguments).key);
       const started = chordProbe && (await attempt(() => chordProbe.start(key)));
       const foreground = await call(action.tool, {
-        ...record(action.arguments),
+        ...sentArgs,
         pid,
         window_id,
         delivery_mode: "foreground",
@@ -653,6 +897,7 @@ export async function connectC1(
       let chord: C1KeyTrace | undefined;
       if (chordProbe !== undefined) {
         const cellAfter = await attempt(() => chordProbe.cell());
+        const modifiedAfter = await readFlag();
         const shot = record(await attempt(() => chordProbe.shot())).path;
         const cellsBefore = cellOf(cellBefore);
         const cellsAfter = cellOf(cellAfter);
@@ -671,6 +916,14 @@ export async function connectC1(
               ? null
               : cellsBefore.digest === cellsAfter.digest,
           screenshot: typeof shot === "string" ? shot : null,
+          modifiedBefore: modifiedBefore ?? null,
+          modifiedAfter,
+          cellMoved:
+            cellsBefore?.address == null || cellsAfter?.address == null
+              ? null
+              : cellsBefore.address !== cellsAfter.address,
+          focusBefore: focusCode(record(started).focus),
+          focusAfter: focusCode(record(stopped).focus),
         });
       }
       const traced = chord === undefined ? {} : { keyTrace: chord };
