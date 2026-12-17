@@ -1,0 +1,1030 @@
+/**
+ * The R2 gate vocabulary (#1411, ruling outer-20261217T1056Z-r2-gate-arm): four check kinds and
+ * two readers that the `osworld-instruction` spec format lacked, so that an instruction-only
+ * author can pin R2's tasks. The family `osworld-instruction` at version 4 is version 3
+ * (`osworld-fail-closed.ts`) plus this vocabulary:
+ *
+ *   docx.tableCell     a docx table's cell (table by number or by a header cell's text, row,
+ *                      column by number or by header text) holds exactly the given text;
+ *   xlsx.headerRow     the first worksheet's header row (row 1, or the named row) holds exactly
+ *                      the listed column names, in order, from column A, and nothing after them;
+ *   docx.highlight     every occurrence of the named text in a docx carries a highlight, of a
+ *                      named colour class or exact value (any highlight when none is named);
+ *   docx.mediaDigest   a docx holds a picture whose bytes hash to the given SHA-256;
+ *   pptx.mediaDigest   a pptx holds a picture or a media part whose bytes hash to the given
+ *                      SHA-256, optionally on the named slides;
+ *   csv.table          (reader `csv`) the CSV, read with the stated delimiter and quoting, has
+ *                      exactly the given header and, when given, exactly the given data rows;
+ *   text.equals, text.lineContains, text.lineCount
+ *                      (reader `text`) exact content, a line containing the text, the number of
+ *                      lines; whitespace and case exact unless the check says otherwise.
+ *
+ * Highlighting on pptx is not offered: the pptx reader (pinned by pre-registration v7) does not
+ * read `a:highlight`, so it cannot tell.
+ *
+ * Why a module of its own: the v2 decision, its readers, the seed diff and the v3 audit are
+ * pinned by SHA-256 in pre-registration v7 and in the R2 draft (`gateEvidence.readerModules`,
+ * `gateDecision.readerModules`), so their bytes cannot change. Version 4 therefore leaves every
+ * one of them byte-identical and decides a spec that uses only version 3's vocabulary BY
+ * version 3 itself (`decide` delegates): no existing spec's outcome can change. A spec that uses
+ * the new vocabulary is decided here by the same rule as version 3: version 2's decision (checks,
+ * the sealed-seed diff, the in-place rules) with the new kinds added to the dispatch, then
+ * version 3's fail-closed audit. The seed diff and the audit see the new kinds' targets left out
+ * on both sides (a checked table cell, a header row, a checked picture), exactly as they leave
+ * out the targets of the older kinds.
+ *
+ * Fail closed. Each new kind answers `unknown` (the task: `uncertain`) when it cannot judge: a
+ * table with merged or nested cells, a cell the reader's model cannot place, an unrendered cell
+ * value, a highlight value it cannot map, a picture whose bytes it cannot hash, a CSV the stated
+ * dialect cannot read. A document the reader refuses (malformed, empty, truncated, of another
+ * type, over the cap, not UTF-8) is `uncertain` STATE_CORRUPT. Reasons name checks by number
+ * only, never a value.
+ *
+ * Independence: gate code only. The checks come from the instruction text, never from OSWorld's
+ * evaluator, its getters, its gold files or its output (test/benchmark/independence.test.ts).
+ */
+import {
+  type DocxDocument,
+  type DocxParagraph,
+  type DocxSection,
+  readDocxDocument,
+  W_NS,
+} from "./docx-document.ts";
+import type { OracleFamily, OracleOutput } from "./families.ts";
+import {
+  childElements,
+  kid,
+  kids,
+  nsAttr,
+  OoxmlError,
+  ooxmlFail,
+  openPackage,
+} from "./ooxml-package.ts";
+import {
+  colorClassFindings,
+  type Finding,
+  osworldInstructionFailClosedFamily,
+  pptxAudit,
+} from "./osworld-fail-closed.ts";
+import {
+  CHECKS,
+  type Check,
+  COLOR_CLASSES,
+  type ColorClass,
+  inColorClass,
+  instructionSpecProblem,
+  READERS,
+  SEED_PREFIX,
+  type SealedSeed,
+  UNCERTAIN_REASONS,
+  type UncertainReason,
+  type InstructionSpec as V3Spec,
+} from "./osworld-instruction.ts";
+import { docxSeedDiff, pptxSeedDiff, type SeedDiff, xlsxSeedDiff } from "./osworld-seed-diff.ts";
+import {
+  type PptxDocument,
+  type PptxShape,
+  type PptxSlide,
+  readPptxDocument,
+} from "./pptx-document.ts";
+import { StateCorruptError } from "./state-corrupt.ts";
+import {
+  CSV_DELIMITERS,
+  CSV_QUOTINGS,
+  type CsvDialect,
+  parseCsv,
+  readTextDocument,
+  type TextDocument,
+  TextError,
+  textLines,
+} from "./text-document.ts";
+import { MARKERS, readXlsxDocument, type XlsxDocument, XlsxError } from "./xlsx-document.ts";
+import { readXlsxStructure, type SheetStructure } from "./xlsx-structure.ts";
+
+export const VOCABULARY_VERSION = "4";
+
+/** Version 4's readers: version 3's, plus `csv` and `text`. */
+export const VOCABULARY_READERS = [...READERS, "csv", "text"] as const;
+export type VocabularyReaderId = (typeof VOCABULARY_READERS)[number];
+
+export interface VocabularySpec {
+  readonly reader: VocabularyReaderId;
+  readonly instructionSha256: string;
+  readonly checks?: readonly Check[];
+  readonly seed?: string;
+  readonly uncertain?: { readonly reason: UncertainReason; readonly detail: string };
+  readonly limits?: readonly string[];
+}
+
+type Outcome = "holds" | "differs" | "unknown";
+
+function all(outcomes: readonly Outcome[]): Outcome {
+  if (outcomes.includes("differs")) return "differs";
+  if (outcomes.includes("unknown")) return "unknown";
+  return "holds";
+}
+
+// ---------------------------------------------------------------------------
+// Parameter validation
+// ---------------------------------------------------------------------------
+
+type Validator = (v: unknown) => boolean;
+const str: Validator = (v) => typeof v === "string" && v.length > 0;
+/** Any string, the empty one included (an empty cell, an empty CSV field). */
+const text: Validator = (v) => typeof v === "string";
+const strs: Validator = (v) => Array.isArray(v) && v.length > 0 && v.every(str);
+const posInt: Validator = (v) => Number.isSafeInteger(v) && (v as number) > 0;
+const isTrue: Validator = (v) => v === true;
+const isObj = (v: unknown): v is Record<string, unknown> =>
+  typeof v === "object" && v !== null && !Array.isArray(v);
+const oneOf =
+  (...values: readonly string[]): Validator =>
+  (v) =>
+    typeof v === "string" && values.includes(v);
+const HEX6 = /^[0-9A-F]{6}$/;
+const HEX_ALTS = /^[0-9A-F]{6}(\|[0-9A-F]{6})*$/;
+const color: Validator = (v) =>
+  typeof v === "string" && (HEX_ALTS.test(v) || (COLOR_CLASSES as readonly string[]).includes(v));
+const SHA256 = /^[0-9a-f]{64}$/;
+const sha256: Validator = (v) => typeof v === "string" && SHA256.test(v);
+/** pptx slide selector, as version 2's: a 1-based number, a list of them, "last", "only", "all". */
+const slideSel: Validator = (v) =>
+  posInt(v) ||
+  v === "last" ||
+  v === "only" ||
+  v === "all" ||
+  (Array.isArray(v) && v.length > 0 && v.every(posInt));
+/** A docx table: its number among the body's top-level tables, or `{ header }`. */
+const tableSel: Validator = (v) =>
+  posInt(v) || (isObj(v) && Object.keys(v).length === 1 && str(v.header));
+const colSel: Validator = (v) => posInt(v) || str(v);
+/** CSV data rows: a list (possibly empty: header only) of non-empty lists of strings. */
+const rows: Validator = (v) =>
+  Array.isArray(v) &&
+  v.every((r) => Array.isArray(r) && r.length > 0 && r.every((x) => typeof x === "string"));
+const fields: Validator = (v) => Array.isArray(v) && v.length > 0 && v.every(text);
+
+// ---------------------------------------------------------------------------
+// Shared helpers
+// ---------------------------------------------------------------------------
+
+/** A persisted colour against a spec colour (an exact upper-case hex, `A|B`, or a class). */
+function colorOutcome(actual: string | undefined, want: string): Outcome {
+  if (actual === undefined || !HEX6.test(actual)) return "unknown";
+  if (HEX_ALTS.test(want)) return want.split("|").includes(actual) ? "holds" : "differs";
+  return inColorClass(actual, want as ColorClass) ? "holds" : "differs";
+}
+
+function colLetters(index: number): string {
+  let n = index + 1;
+  let out = "";
+  while (n > 0) {
+    const r = (n - 1) % 26;
+    out = String.fromCharCode(65 + r) + out;
+    n = Math.floor((n - 1) / 26);
+  }
+  return out;
+}
+
+function parseRef(at: string): { col: number; row: number } | undefined {
+  const m = /^([A-Z]+)([0-9]+)$/.exec(at);
+  if (!m) return undefined;
+  let col = 0;
+  for (const ch of m[1] as string) col = col * 26 + (ch.charCodeAt(0) - 64);
+  return { col: col - 1, row: Number(m[2]) };
+}
+
+/** A workbook cell's value as version 2 reads it ("" empty, undefined unrendered). */
+function cellValue(doc: XlsxDocument, at: string): string | undefined {
+  const t = doc.cells[at];
+  if (t === undefined) return "";
+  if (t.startsWith(MARKERS.formula)) {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(t.slice(MARKERS.formula.length));
+    } catch {
+      return undefined;
+    }
+    const cached = Array.isArray(parsed) ? parsed[3] : undefined;
+    if (typeof cached !== "string" || cached.startsWith("\u0000")) return undefined;
+    return cached;
+  }
+  if (t.startsWith("\u0000")) return undefined;
+  return t;
+}
+
+function selectSlides(doc: PptxDocument, sel: unknown): PptxSlide[] | Outcome {
+  const n = doc.slides.length;
+  if (sel === "all") return n === 0 ? "differs" : [...doc.slides];
+  if (sel === "only") return n === 1 ? [doc.slides[0] as PptxSlide] : "unknown";
+  if (sel === "last") return n === 0 ? "differs" : [doc.slides[n - 1] as PptxSlide];
+  const list = Array.isArray(sel) ? (sel as number[]) : [sel as number];
+  if (list.some((i) => i > n)) return "differs";
+  return list.map((i) => doc.slides[i - 1] as PptxSlide);
+}
+
+/** Slide numbers (0-based) a selector names, against a deck of `n` slides (as the seed diff). */
+function slideIndices(sel: unknown, n: number): number[] {
+  if (sel === undefined || sel === "all") return [...Array(n).keys()];
+  if (sel === "only") return n === 1 ? [0] : [];
+  if (sel === "last") return n === 0 ? [] : [n - 1];
+  const list = Array.isArray(sel) ? (sel as number[]) : typeof sel === "number" ? [sel] : [];
+  return list.filter((i) => Number.isInteger(i) && i >= 1 && i <= n).map((i) => i - 1);
+}
+
+// ---------------------------------------------------------------------------
+// The docx model: the v2 reader's document, plus where its table cells are
+// ---------------------------------------------------------------------------
+
+/**
+ * One table of the body, in the order of `DocxDocument.tables` (a nested table comes before the
+ * table that holds it), with each cell's paragraphs as indices into `DocxDocument.paragraphs`.
+ */
+export interface DocxTableLayout {
+  /** 0: a table in the body; more: a table inside a table cell. */
+  readonly depth: number;
+  /** A cell spans columns or rows (`w:gridSpan` > 1, `w:vMerge`, `w:hMerge`), or a row skips grid columns. */
+  readonly merged: boolean;
+  /** A cell holds a table. */
+  readonly nested: boolean;
+  /** Paragraph indices by row and cell. */
+  readonly cells: readonly (readonly (readonly number[])[])[];
+}
+
+export interface DocxModel {
+  readonly doc: DocxDocument;
+  /** Undefined when the layout walk does not agree with the reader's model (then unknown). */
+  readonly layout: readonly DocxTableLayout[] | undefined;
+}
+
+const DOCX_MAIN_TYPES: ReadonlySet<string> = new Set([
+  "application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml",
+  "application/vnd.openxmlformats-officedocument.wordprocessingml.template.main+xml",
+]);
+
+/**
+ * Walk the body in the docx reader's own order (`readBlocks`: paragraphs, tables row by row
+ * and cell by cell, content controls and custom XML), numbering paragraphs as it pushes them.
+ */
+function scanDocxLayout(bytes: Uint8Array, doc: DocxDocument): DocxTableLayout[] | undefined {
+  const pkg = openPackage(bytes, DOCX_MAIN_TYPES);
+  const body = kid(pkg.xml(pkg.main), "body", W_NS);
+  if (!body) ooxmlFail("DOCX_PART");
+  let para = 0;
+  const tables: DocxTableLayout[] = [];
+  const walk = (container: Parameters<typeof childElements>[0], depth: number): void => {
+    for (const c of childElements(container)) {
+      if (c.ns !== W_NS) continue;
+      if (c.local === "p") para++;
+      else if (c.local === "tbl") {
+        let merged = false;
+        let nested = false;
+        const cells: number[][][] = [];
+        for (const tr of kids(c, "tr", W_NS)) {
+          const trPr = kid(tr, "trPr", W_NS);
+          if (kid(trPr, "gridBefore", W_NS) || kid(trPr, "gridAfter", W_NS)) merged = true;
+          const row: number[][] = [];
+          for (const tc of kids(tr, "tc", W_NS)) {
+            const tcPr = kid(tc, "tcPr", W_NS);
+            const span = kid(tcPr, "gridSpan", W_NS);
+            const spanVal = span ? nsAttr(span, W_NS, "val") : undefined;
+            if (span && spanVal !== "1") merged = true;
+            if (kid(tcPr, "vMerge", W_NS) || kid(tcPr, "hMerge", W_NS)) merged = true;
+            const start = para;
+            const before = tables.length;
+            walk(tc, depth + 1);
+            if (tables.length > before) nested = true;
+            row.push(Array.from({ length: para - start }, (_, k) => start + k));
+          }
+          cells.push(row);
+        }
+        tables.push({ depth, merged, nested, cells });
+      } else if (c.local === "sdt") walk(kid(c, "sdtContent", W_NS) ?? c, depth);
+      else if (c.local === "customXml") walk(c, depth);
+    }
+  };
+  walk(body, 0);
+  // The walk must agree with the reader's model, cell by cell, or nothing is placed.
+  if (para !== doc.paragraphs.length || tables.length !== doc.tables.length) return undefined;
+  for (const [k, t] of tables.entries()) {
+    const model = doc.tables[k]?.rows ?? [];
+    if (model.length !== t.cells.length) return undefined;
+    for (const [r, row] of t.cells.entries()) {
+      if ((model[r]?.length ?? -1) !== row.length) return undefined;
+      for (const [c, idx] of row.entries()) {
+        const joined = idx.map((i) => (doc.paragraphs[i] as DocxParagraph).text).join("\n");
+        if (joined !== model[r]?.[c]) return undefined;
+      }
+    }
+  }
+  return tables;
+}
+
+type CellAt = { readonly table: number; readonly row: number; readonly col: number };
+
+/** Find the cell a `docx.tableCell` check names. */
+function locateCell(model: DocxModel, p: Record<string, unknown>): CellAt | Outcome {
+  const { doc, layout } = model;
+  if (!layout) return "unknown";
+  const top = layout.flatMap((t, k) => (t.depth === 0 ? [k] : []));
+  let k: number;
+  if (typeof p.table === "number") {
+    if (p.table > top.length) return "differs";
+    k = top[p.table - 1] as number;
+  } else {
+    const header = (p.table as { header: string }).header.trim();
+    const hits = top.filter((i) =>
+      (doc.tables[i]?.rows[0] ?? []).some((cell) => cell.trim() === header),
+    );
+    if (hits.length === 0) return "differs";
+    if (hits.length > 1) return "unknown";
+    k = hits[0] as number;
+  }
+  const t = layout[k] as DocxTableLayout;
+  const tableRows = (doc.tables[k] as { rows: readonly (readonly string[])[] }).rows;
+  // Columns are numbered only in a plain grid: no merged cells, no nested table, equal rows.
+  if (t.merged || t.nested) return "unknown";
+  if (tableRows.some((r) => r.length !== (tableRows[0] as readonly string[]).length))
+    return "unknown";
+  const row = p.row as number;
+  if (row > tableRows.length) return "differs";
+  let col: number;
+  if (typeof p.col === "number") col = p.col;
+  else {
+    const name = (p.col as string).trim();
+    const hits = (tableRows[0] ?? []).flatMap((cell, i) => (cell.trim() === name ? [i + 1] : []));
+    if (hits.length === 0) return "differs";
+    if (hits.length > 1) return "unknown";
+    col = hits[0] as number;
+  }
+  if (col > (tableRows[row - 1] as readonly string[]).length) return "differs";
+  return { table: k, row: row - 1, col: col - 1 };
+}
+
+/** Word's highlight palette (`ST_HighlightColor`), as upper-case hex. */
+const HIGHLIGHT_HEX: Readonly<Record<string, string>> = {
+  black: "000000",
+  blue: "0000FF",
+  cyan: "00FFFF",
+  green: "00FF00",
+  magenta: "FF00FF",
+  red: "FF0000",
+  yellow: "FFFF00",
+  white: "FFFFFF",
+  darkBlue: "000080",
+  darkCyan: "008080",
+  darkGreen: "008000",
+  darkMagenta: "800080",
+  darkRed: "800000",
+  darkYellow: "808000",
+  darkGray: "808080",
+  lightGray: "C0C0C0",
+};
+
+/** A run's highlight: `none`, an upper-case hex, or `unknown` (a value the gate cannot map). */
+function highlightOf(value: string | undefined): string {
+  if (value === undefined || value === "none") return "none";
+  if (value.startsWith("shd:")) {
+    const fill = value.slice(4).toUpperCase();
+    return HEX6.test(fill) ? fill : "unknown";
+  }
+  return HIGHLIGHT_HEX[value] ?? "unknown";
+}
+
+function docxPictures(doc: DocxDocument): string[] {
+  const parts = (s: DocxSection) => [...s.headers, ...s.footers].flatMap((f) => f.paragraphs);
+  return [...doc.paragraphs, ...doc.sections.flatMap(parts)].flatMap((p) =>
+    p.imagesAt.map((i) => i.sha256),
+  );
+}
+
+// ---------------------------------------------------------------------------
+// The new check kinds
+// ---------------------------------------------------------------------------
+
+type NewReader = "docx" | "xlsx-document" | "pptx" | "csv" | "text";
+
+interface KindDef {
+  readonly reader: NewReader;
+  readonly params: Readonly<Record<string, Validator>>;
+  readonly run: (model: never, p: Record<string, unknown>) => Outcome;
+}
+
+function kind<M>(def: {
+  reader: NewReader;
+  params: Readonly<Record<string, Validator>>;
+  run: (model: M, p: Record<string, unknown>) => Outcome;
+}): KindDef {
+  return def as KindDef;
+}
+
+function normalizer(p: Record<string, unknown>): (s: string) => string {
+  return (s) => {
+    let t = s;
+    if (p.collapseWhitespace === true) t = t.replace(/\s+/g, " ").trim();
+    if (p.caseInsensitive === true) t = t.toLowerCase();
+    return t;
+  };
+}
+
+export const VOCABULARY_CHECKS: Readonly<Record<string, KindDef>> = {
+  "docx.tableCell": kind<DocxModel>({
+    reader: "docx",
+    params: { table: tableSel, row: posInt, col: colSel, text },
+    run(model, p) {
+      const at = locateCell(model, p);
+      if (typeof at === "string") return at;
+      const cell = model.doc.tables[at.table]?.rows[at.row]?.[at.col];
+      if (cell === undefined) return "unknown";
+      return cell === p.text ? "holds" : "differs";
+    },
+  }),
+  "docx.highlight": kind<DocxModel>({
+    reader: "docx",
+    params: { text: str, "color?": color },
+    run({ doc }, p) {
+      const needle = p.text as string;
+      const out: Outcome[] = [];
+      for (const q of doc.paragraphs) {
+        const cs = q.runs.flatMap((r) => [...r.text].map((ch) => ({ ch, run: r })));
+        const flat = cs.map((c) => c.ch).join("");
+        const width = [...needle].length;
+        for (let at = flat.indexOf(needle); at >= 0; at = flat.indexOf(needle, at + 1)) {
+          // `indexOf` counts UTF-16 units; `cs` holds code points. Map the unit offset.
+          const start = [...flat.slice(0, at)].length;
+          const each: Outcome[] = [];
+          for (let i = start; i < start + width; i++) {
+            const c = cs[i] as (typeof cs)[number];
+            // A space between highlighted words is not judged: only the characters shown.
+            if (/\s/.test(c.ch)) continue;
+            const h = highlightOf(c.run.props.highlight);
+            if (h === "none") each.push("differs");
+            else if (h === "unknown") each.push("unknown");
+            else each.push(p.color === undefined ? "holds" : colorOutcome(h, p.color as string));
+          }
+          out.push(each.length === 0 ? "unknown" : all(each));
+        }
+      }
+      return out.length === 0 ? "differs" : all(out);
+    },
+  }),
+  "docx.mediaDigest": kind<DocxModel>({
+    reader: "docx",
+    params: { sha256 },
+    run({ doc }, p) {
+      const pics = docxPictures(doc);
+      if (pics.includes(p.sha256 as string)) return "holds";
+      // A picture the reader could not hash (linked, or no blip) may be the one named.
+      return pics.includes("") ? "unknown" : "differs";
+    },
+  }),
+  "pptx.mediaDigest": kind<PptxDocument>({
+    reader: "pptx",
+    params: { sha256, "slides?": slideSel },
+    run(doc, p) {
+      const slides = p.slides === undefined ? [...doc.slides] : selectSlides(doc, p.slides);
+      if (typeof slides === "string") return slides;
+      const want = p.sha256 as string;
+      let unhashed = false;
+      for (const s of slides) {
+        if (s.mediaParts.some((m) => m.sha256 === want)) return "holds";
+        for (const sh of s.shapes) {
+          if (sh.kind !== "picture") continue;
+          if (sh.imageSha256 === want) return "holds";
+          if (!sh.imageSha256) unhashed = true;
+        }
+      }
+      return unhashed ? "unknown" : "differs";
+    },
+  }),
+  "xlsx.headerRow": kind<XlsxDocument>({
+    reader: "xlsx-document",
+    params: { columns: strs, "row?": posInt },
+    run(doc, p) {
+      const row = (p.row as number | undefined) ?? 1;
+      const want = p.columns as string[];
+      const out: Outcome[] = want.map((name, i) => {
+        const v = cellValue(doc, `${colLetters(i)}${row}`);
+        return v === undefined ? "unknown" : v === name ? "holds" : "differs";
+      });
+      // Nothing else in the row: a header row of exactly these columns.
+      for (const at of Object.keys(doc.cells)) {
+        const ref = parseRef(at);
+        if (!ref || ref.row !== row || ref.col < want.length) continue;
+        const v = cellValue(doc, at);
+        out.push(v === undefined ? "unknown" : v === "" ? "holds" : "differs");
+      }
+      return all(out);
+    },
+  }),
+  "csv.table": kind<TextDocument>({
+    reader: "csv",
+    params: {
+      delimiter: oneOf(...CSV_DELIMITERS),
+      quoting: oneOf(...CSV_QUOTINGS),
+      header: fields,
+      "rows?": rows,
+    },
+    run(doc, p) {
+      const records = parseCsv(doc.text, p as unknown as CsvDialect);
+      if (records === "malformed") return "unknown";
+      const same = (a: readonly string[], b: readonly string[]) =>
+        a.length === b.length && a.every((x, i) => x === b[i]);
+      if (!same(records[0] ?? [], p.header as string[])) return "differs";
+      if (p.rows === undefined) return "holds";
+      const want = p.rows as string[][];
+      const got = records.slice(1);
+      return got.length === want.length && got.every((r, i) => same(r, want[i] as string[]))
+        ? "holds"
+        : "differs";
+    },
+  }),
+  "text.equals": kind<TextDocument>({
+    reader: "text",
+    params: { text: str, "caseInsensitive?": isTrue, "collapseWhitespace?": isTrue },
+    run(doc, p) {
+      const norm = normalizer(p);
+      return norm(doc.text) === norm(p.text as string) ? "holds" : "differs";
+    },
+  }),
+  "text.lineContains": kind<TextDocument>({
+    reader: "text",
+    params: { text: str, "caseInsensitive?": isTrue, "collapseWhitespace?": isTrue },
+    run(doc, p) {
+      const norm = normalizer(p);
+      const needle = norm(p.text as string);
+      return textLines(doc.text).some((line) => norm(line).includes(needle)) ? "holds" : "differs";
+    },
+  }),
+  "text.lineCount": kind<TextDocument>({
+    reader: "text",
+    params: { lines: posInt },
+    run: (doc, p) => (textLines(doc.text).length === p.lines ? "holds" : "differs"),
+  }),
+};
+
+// ---------------------------------------------------------------------------
+// The spec
+// ---------------------------------------------------------------------------
+
+const SPEC_KEYS = new Set(["reader", "instructionSha256", "checks", "seed", "uncertain", "limits"]);
+const SEED_PATH = /^osworld\/seed\/home\/user\/[^/][^\0]*$/;
+const SEALED: ReadonlySet<string> = new Set(["xlsx-document", "docx", "pptx"]);
+
+/** Does this spec use only version 3's vocabulary? Then version 3 decides it. */
+export function usesV3Vocabulary(spec: unknown): boolean {
+  return instructionSpecProblem(spec) === undefined;
+}
+
+function paramsOf(name: string): { reader: string; params: Readonly<Record<string, Validator>> } {
+  const v3 = (CHECKS as Record<string, { reader: string; params: Record<string, Validator> }>)[
+    name
+  ];
+  if (v3) return v3;
+  return VOCABULARY_CHECKS[name] as KindDef;
+}
+
+function checkProblem(raw: unknown, index: number, reader: string): string | undefined {
+  const where = `spec.checks[${index}]`;
+  if (!isObj(raw)) return `${where} must be an object`;
+  const known =
+    typeof raw.check === "string" &&
+    (Object.hasOwn(CHECKS, raw.check) || Object.hasOwn(VOCABULARY_CHECKS, raw.check));
+  if (!known) return `${where}.check must be a known check kind`;
+  const def = paramsOf(raw.check as string);
+  if (def.reader !== reader) return `${where} is a ${def.reader} check, not ${reader}`;
+  const allowed = new Map(
+    Object.entries(def.params).map(([k, v]) => [
+      k.replace(/\?$/, ""),
+      { v, optional: k.endsWith("?") },
+    ]),
+  );
+  for (const key of Object.keys(raw)) {
+    if (key === "check") continue;
+    const param = allowed.get(key);
+    if (!param) return `${where} has an unknown field ${JSON.stringify(key)}`;
+    if (!param.v(raw[key])) return `${where}.${key} is not valid`;
+  }
+  for (const [key, { optional }] of allowed)
+    if (!optional && !(key in raw)) return `${where}.${key} is required`;
+  return undefined;
+}
+
+/** Version 4's spec rules: version 3's, with the new readers and check kinds. */
+export function vocabularySpecProblem(spec: unknown): string | undefined {
+  if (usesV3Vocabulary(spec)) return undefined;
+  if (!isObj(spec)) return "spec must be an object";
+  for (const key of Object.keys(spec))
+    if (!SPEC_KEYS.has(key)) return `spec has an unknown field ${JSON.stringify(key)}`;
+  const reader = spec.reader as VocabularyReaderId;
+  if (!(VOCABULARY_READERS as readonly unknown[]).includes(reader))
+    return `spec.reader must be one of ${VOCABULARY_READERS.join(", ")}`;
+  if (typeof spec.instructionSha256 !== "string" || !SHA256.test(spec.instructionSha256))
+    return "spec.instructionSha256 must be a lowercase sha256 hex digest";
+  if (spec.limits !== undefined && !(Array.isArray(spec.limits) && spec.limits.every(str)))
+    return "spec.limits must be an array of strings";
+  const hasChecks = spec.checks !== undefined;
+  const hasUncertain = spec.uncertain !== undefined;
+  if (hasChecks === hasUncertain) return "spec must have exactly one of checks and uncertain";
+  if (reader === "none" && !hasUncertain)
+    return 'spec.reader "none" is allowed only with uncertain';
+  if (spec.seed !== undefined) {
+    if (!hasChecks || !SEALED.has(reader))
+      return "spec.seed is allowed only with checks on an xlsx-document, docx or pptx reader";
+    if (
+      typeof spec.seed !== "string" ||
+      !SEED_PATH.test(spec.seed) ||
+      spec.seed.split("/").some((seg) => seg === ".." || seg === ".")
+    )
+      return "spec.seed must be a guest path under osworld/seed/home/user/";
+  }
+  if (hasUncertain) {
+    const u = spec.uncertain;
+    if (!isObj(u) || Object.keys(u).some((k) => k !== "reason" && k !== "detail"))
+      return "spec.uncertain must be { reason, detail }";
+    if (!(UNCERTAIN_REASONS as readonly unknown[]).includes(u.reason))
+      return `spec.uncertain.reason must be one of ${UNCERTAIN_REASONS.join(", ")}`;
+    if (!str(u.detail)) return "spec.uncertain.detail must be a non-empty string";
+    return undefined;
+  }
+  const checks = spec.checks;
+  if (!Array.isArray(checks) || checks.length === 0) return "spec.checks must be a non-empty array";
+  for (const [i, c] of checks.entries()) {
+    const problem = checkProblem(c, i, reader);
+    if (problem) return problem;
+  }
+  return undefined;
+}
+
+/** File names the `csv` and `text` readers read. */
+const TEXT_STATE_NAME: Readonly<Record<"csv" | "text", RegExp>> = {
+  csv: /\.(csv|tsv|txt)$/i,
+  text: /\.(txt|text|md|log|csv|tsv)$/i,
+};
+
+// ---------------------------------------------------------------------------
+// The decision
+// ---------------------------------------------------------------------------
+
+type Model = DocxModel | PptxDocument | XlsxDocument | TextDocument | Uint8Array;
+
+/** Read the persisted state with the spec's reader; a refusal is `uncertain` STATE_CORRUPT. */
+function readModel(bytes: Uint8Array, reader: VocabularyReaderId): Model {
+  try {
+    switch (reader) {
+      case "xlsx-document":
+        return readXlsxDocument(bytes);
+      case "docx": {
+        const doc = readDocxDocument(bytes);
+        return { doc, layout: scanDocxLayout(bytes, doc) };
+      }
+      case "pptx":
+        return readPptxDocument(bytes);
+      case "csv":
+      case "text":
+        return readTextDocument(bytes);
+      case "libreoffice-profile":
+        return bytes;
+      case "none":
+        throw new StateCorruptError("no gate reader reads this output");
+    }
+  } catch (error) {
+    if (error instanceof XlsxError || error instanceof OoxmlError || error instanceof TextError)
+      throw new StateCorruptError(
+        `persisted document is not readable by ${reader} (${error.code})`,
+      );
+    throw error;
+  }
+}
+
+function runChecks(model: Model, reader: VocabularyReaderId, checks: readonly Check[]): Outcome[] {
+  return checks.map((c) => {
+    const p = c as Record<string, unknown>;
+    const added = Object.hasOwn(VOCABULARY_CHECKS, c.check)
+      ? VOCABULARY_CHECKS[c.check]
+      : undefined;
+    if (added) return added.run(model as never, p);
+    const v3 = Object.hasOwn(CHECKS, c.check) ? CHECKS[c.check] : undefined;
+    if (!v3) return "unknown";
+    // Version 3's docx kinds judge the reader's document itself.
+    const native = reader === "docx" ? (model as DocxModel).doc : model;
+    return v3.run(native as never, p) as Outcome;
+  });
+}
+
+// --- The seed diff and the audit, with the new kinds' targets left out on both sides ---------
+
+const of = (checks: readonly Check[], name: string) => checks.filter((c) => c.check === name);
+
+/** The first sheet without the header rows the checks name. */
+function withoutHeaderRows(sheets: SheetStructure[], checks: readonly Check[]): SheetStructure[] {
+  const headerRows = of(checks, "xlsx.headerRow").map((c) => (c.row as number | undefined) ?? 1);
+  if (headerRows.length === 0 || sheets.length === 0) return sheets;
+  const [first, ...rest] = sheets as [SheetStructure, ...SheetStructure[]];
+  if (first.cells === undefined) return sheets;
+  const cells = new Map(
+    [...first.cells].filter(([at]) => !headerRows.includes(parseRef(at)?.row ?? -1)),
+  );
+  return [{ ...first, cells }, ...rest];
+}
+
+/** A docx model without the checked table cells and the checked pictures; undefined: a cell cannot be placed. */
+function docxWithoutTargets(model: DocxModel, checks: readonly Check[]): DocxDocument | undefined {
+  const { doc, layout } = model;
+  const drop = new Set<number>();
+  const blank = new Set<string>();
+  for (const c of of(checks, "docx.tableCell")) {
+    const at = locateCell(model, c as Record<string, unknown>);
+    if (typeof at === "string" || !layout) return undefined;
+    for (const i of layout[at.table]?.cells[at.row]?.[at.col] ?? []) drop.add(i);
+    blank.add(`${at.table}/${at.row}/${at.col}`);
+  }
+  const digests = new Set(of(checks, "docx.mediaDigest").map((c) => c.sha256 as string));
+  const strip = (p: DocxParagraph): DocxParagraph =>
+    digests.size === 0
+      ? p
+      : { ...p, imagesAt: p.imagesAt.filter((img) => !digests.has(img.sha256)) };
+  return {
+    ...doc,
+    paragraphs: doc.paragraphs.flatMap((p, i) => (drop.has(i) ? [] : [strip(p)])),
+    tables: doc.tables.map((t, k) => ({
+      rows: t.rows.map((r, ri) => r.map((cell, ci) => (blank.has(`${k}/${ri}/${ci}`) ? "" : cell))),
+    })),
+    sections: doc.sections.map((s) => ({
+      ...s,
+      headers: s.headers.map((h) => ({ ...h, paragraphs: h.paragraphs.map(strip) })),
+      footers: s.footers.map((f) => ({ ...f, paragraphs: f.paragraphs.map(strip) })),
+    })),
+  };
+}
+
+/**
+ * Both decks without the checked pictures and media: on the slides a `pptx.mediaDigest` check
+ * names (every slide when it names none), pictures with that digest and media parts with it
+ * are left out on both sides, and as many media shapes as media parts with it were added.
+ */
+function pptxWithoutTargets(
+  seed: PptxDocument,
+  saved: PptxDocument,
+  checks: readonly Check[],
+): [PptxDocument, PptxDocument] {
+  const named = new Map<number, Set<string>>();
+  for (const c of of(checks, "pptx.mediaDigest"))
+    for (const i of slideIndices(c.slides, seed.slides.length)) {
+      const set = named.get(i) ?? new Set<string>();
+      set.add(c.sha256 as string);
+      named.set(i, set);
+    }
+  if (named.size === 0) return [seed, saved];
+  const strip = (s: PptxSlide, digests: Set<string>, dropMedia: number): PptxSlide => {
+    let mediaLeft = dropMedia;
+    const shapes: PptxShape[] = [];
+    for (let j = s.shapes.length - 1; j >= 0; j--) {
+      const sh = s.shapes[j] as PptxShape;
+      if (sh.kind === "picture" && sh.imageSha256 !== undefined && digests.has(sh.imageSha256))
+        continue;
+      if (sh.kind === "media" && mediaLeft > 0) {
+        mediaLeft--;
+        continue;
+      }
+      shapes.unshift(sh);
+    }
+    const mediaParts = s.mediaParts.filter((m) => !digests.has(m.sha256));
+    return { ...s, shapes, mediaParts, media: mediaParts.map((m) => m.target) };
+  };
+  const a: PptxSlide[] = [];
+  const b: PptxSlide[] = [...saved.slides];
+  seed.slides.forEach((s, i) => {
+    const digests = named.get(i);
+    const t = saved.slides[i];
+    if (!digests || !t) {
+      a.push(s);
+      return;
+    }
+    const count = (x: PptxSlide) => x.mediaParts.filter((m) => digests.has(m.sha256)).length;
+    const added = Math.max(0, count(t) - count(s));
+    a.push(strip(s, digests, 0));
+    b[i] = strip(t, digests, added);
+  });
+  return [
+    { ...seed, slides: a },
+    { ...saved, slides: b },
+  ];
+}
+
+function sealDiff(
+  bytes: Uint8Array,
+  model: Model,
+  spec: VocabularySpec,
+  seal: Uint8Array,
+): SeedDiff {
+  const checks = spec.checks ?? [];
+  try {
+    switch (spec.reader) {
+      case "xlsx-document":
+        return xlsxSeedDiff(
+          withoutHeaderRows(readXlsxStructure(seal), checks),
+          withoutHeaderRows(readXlsxStructure(bytes), checks),
+          checks,
+        );
+      case "docx": {
+        const sealDoc = readDocxDocument(seal);
+        const a = docxWithoutTargets(
+          { doc: sealDoc, layout: scanDocxLayout(seal, sealDoc) },
+          checks,
+        );
+        const b = docxWithoutTargets(model as DocxModel, checks);
+        if (!a || !b)
+          return { outcome: "unknown", why: "a checked table cell cannot be placed on both sides" };
+        return docxSeedDiff(a, b, checks);
+      }
+      case "pptx": {
+        const [a, b] = pptxWithoutTargets(readPptxDocument(seal), model as PptxDocument, checks);
+        return pptxSeedDiff(a, b, checks);
+      }
+      default:
+        return { outcome: "unknown", why: "this reader has no seed comparison" };
+    }
+  } catch {
+    return {
+      outcome: "unknown",
+      why: "the sealed seed or the saved document is not readable for the comparison",
+    };
+  }
+}
+
+function sameBytes(a: Uint8Array, b: Uint8Array): boolean {
+  return a.length === b.length && a.every((x, i) => x === b[i]);
+}
+
+function numbered(indices: readonly number[]): string {
+  return indices.map((i) => String(i + 1)).join(", ");
+}
+
+/** Version 2's decision rule, over version 4's vocabulary. */
+function decideV2Rule(bytes: Uint8Array, spec: VocabularySpec, seal?: SealedSeed): OracleOutput {
+  if (spec.uncertain)
+    return {
+      status: "uncertain",
+      reasons: [`the instruction spec marks this task uncertain (${spec.uncertain.reason})`],
+    };
+  const checks = spec.checks ?? [];
+  if (checks.length === 0)
+    return { status: "uncertain", reasons: ["the instruction spec has no checks"] };
+  if (spec.seed !== undefined && seal === undefined)
+    return {
+      status: "uncertain",
+      reasons: ["the sealed seed is missing: nothing to compare with"],
+    };
+  if (seal?.inPlace && sameBytes(seal.bytes, bytes))
+    return {
+      status: "refuted",
+      reasons: [
+        "the saved document is byte-identical to its sealed seed: the instruction's change is not in it",
+      ],
+    };
+  const model = readModel(bytes, spec.reader);
+  const outcomes = runChecks(model, spec.reader, checks);
+  const total = outcomes.length;
+  const differs = outcomes.flatMap((o, i) => (o === "differs" ? [i] : []));
+  const unknown = outcomes.flatMap((o, i) => (o === "unknown" ? [i] : []));
+  if (differs.length > 0)
+    return {
+      status: "refuted",
+      reasons: [
+        `check(s) ${numbered(differs)} of ${total} do not hold in the persisted ${spec.reader} state`,
+      ],
+    };
+  const diff = seal ? sealDiff(bytes, model, spec, seal.bytes) : undefined;
+  if (diff?.outcome === "changed")
+    return {
+      status: "refuted",
+      reasons: [
+        `the saved document differs from its sealed seed outside the checked targets: ${diff.why}`,
+      ],
+    };
+  if (unknown.length > 0)
+    return {
+      status: "uncertain",
+      reasons: [
+        `check(s) ${numbered(unknown)} of ${total} cannot be judged from the persisted ${spec.reader} state`,
+      ],
+    };
+  if (diff?.outcome === "unknown")
+    return {
+      status: "uncertain",
+      reasons: [`the comparison with the sealed seed cannot decide: ${diff.why}`],
+    };
+  if (seal?.inPlace) {
+    let seedModel: Model | undefined;
+    try {
+      seedModel = readModel(seal.bytes, spec.reader);
+    } catch {
+      seedModel = undefined;
+    }
+    if (seedModel === undefined)
+      return {
+        status: "uncertain",
+        reasons: [
+          `the ${spec.reader} reader cannot read the sealed seed, so whether the checks also hold on the untouched document is unknown`,
+        ],
+      };
+    if (runChecks(seedModel, spec.reader, checks).every((o) => o === "holds"))
+      return {
+        status: "uncertain",
+        reasons: [
+          `all ${total} check(s) hold on the sealed seed too: they cannot tell the saved document from the untouched one`,
+        ],
+      };
+  }
+  return {
+    status: "verified",
+    reasons: [
+      `all ${total} check(s) hold in the persisted ${spec.reader} state${seal ? "; nothing outside them differs from the sealed seed" : ""}`,
+    ],
+  };
+}
+
+/** Version 3's audit of a `verified` answer, with the new kinds' targets left out. */
+function audit(
+  bytes: Uint8Array,
+  spec: VocabularySpec,
+  seal: SealedSeed | undefined,
+  base: OracleOutput,
+): OracleOutput {
+  if (base.status !== "verified") return base;
+  const checks = spec.checks ?? [];
+  const findings: Finding[] = [...colorClassFindings(checks)];
+  if (spec.reader === "pptx" && seal !== undefined) {
+    const [a, b] = pptxWithoutTargets(
+      readPptxDocument(seal.bytes),
+      readPptxDocument(bytes),
+      checks,
+    );
+    findings.push(...pptxAudit(a, b, checks));
+  }
+  if (findings.length > 0) {
+    const seen = new Set<string>();
+    return {
+      status: "uncertain",
+      reasons: findings
+        .filter((f) => {
+          const k = `${f.rule}\u0000${f.why}`;
+          if (seen.has(k)) return false;
+          seen.add(k);
+          return true;
+        })
+        .map((x) => `unverified (${x.rule}): ${x.why}`),
+    };
+  }
+  return base;
+}
+
+/** Version 4's decision for a spec that uses the new vocabulary. */
+export function decideVocabulary(
+  bytes: Uint8Array,
+  spec: VocabularySpec,
+  seal?: SealedSeed,
+): OracleOutput {
+  return audit(bytes, spec, seal, decideV2Rule(bytes, spec, seal));
+}
+
+/**
+ * The live family: version 3 for every spec in version 3's vocabulary (its spec rules, state-file
+ * rules and decision, untouched), version 4's rules for a spec that uses the new vocabulary.
+ */
+export const osworldInstructionVocabularyFamily: OracleFamily = {
+  ...osworldInstructionFailClosedFamily,
+  version: VOCABULARY_VERSION,
+  checkSpec: vocabularySpecProblem,
+  checkStateFile(stateFile, raw) {
+    const spec = raw as VocabularySpec;
+    if (spec.reader !== "csv" && spec.reader !== "text")
+      return osworldInstructionFailClosedFamily.checkStateFile?.(stateFile, raw);
+    if (spec.checks !== undefined && !TEXT_STATE_NAME[spec.reader].test(stateFile))
+      return `stateFile does not name a file the ${spec.reader} reader reads`;
+    if (!/^osworld\/home\/user\/[^/][^\0]*$/.test(stateFile))
+      return "stateFile must be under osworld/home/user/";
+    if (stateFile.split("/").some((seg) => seg === ".." || seg === "."))
+      return "stateFile must not climb";
+    return undefined;
+  },
+  decide(bytes, raw, ref, inputs) {
+    if (usesV3Vocabulary(raw))
+      return osworldInstructionFailClosedFamily.decide(bytes, raw as V3Spec, ref, inputs);
+    const spec = raw as VocabularySpec;
+    if (spec.seed === undefined) return decideVocabulary(bytes, spec);
+    const sealed = inputs?.states?.get(spec.seed);
+    const stateFile = ref.slice(ref.indexOf("/") + 1);
+    return decideVocabulary(
+      bytes,
+      spec,
+      sealed === undefined
+        ? undefined
+        : {
+            bytes: sealed,
+            inPlace: spec.seed === `${SEED_PREFIX}${stateFile.slice("osworld/".length)}`,
+          },
+    );
+  },
+};

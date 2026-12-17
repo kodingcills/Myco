@@ -867,6 +867,73 @@ content.
 | `PALETTE_UNPINNED` | 1 | "Dark Red 2" is not pinned in this repository. |
 | `NOT_PERSISTED` | 1 | Sharing a document. |
 
+**R2 vocabulary: version 4 (#1411).** R2's instruction-only author (#1411) could not pin R2's
+tasks with the kinds above. Version 4 (`src/gate/osworld-vocabulary.ts`, ruling
+outer-20261217T1056Z-r2-gate-arm) adds four check kinds and two readers. It is the live
+`osworld-instruction` family. A spec that uses only version 3's vocabulary is decided by version
+3 itself, so no existing spec's outcome changes. The modules version 3 runs (the decision, its
+readers, the seed diff, the audit) are pinned by SHA-256 in pre-registration v7 and in the R2
+draft, so version 4 lives in modules of its own and leaves all of them byte-identical.
+
+New readers:
+- `csv` (`text-document.ts`) reads a `.csv`, `.tsv` or `.txt` file.
+- `text` (`text-document.ts`) reads a `.txt`, `.text`, `.md`, `.log`, `.csv` or `.tsv` file.
+
+Both readers keep the text exactly as saved, after dropping one leading UTF-8 byte-order mark.
+They refuse the following as STATE_CORRUPT:
+- a file over 16 MiB;
+- an empty file;
+- bytes that are not UTF-8;
+- a control character other than tab, line feed and carriage return;
+- a carriage return without a line feed after it.
+
+Neither reader takes a `seed`.
+
+New check kinds:
+
+| Kind | Reader | Parameters | Holds when |
+|---|---|---|---|
+| `docx.tableCell` | `docx` | `table` (a number among the body's top-level tables, or `{ "header": text }`: the one table whose first row has a cell with that text), `row` (row 1 is the first row), `col` (a number, or the text of a first-row cell), `text` | The cell's text (its paragraphs joined with `\n`) equals `text` exactly. |
+| `docx.highlight` | `docx` | `text`, optional `color` (an exact hex, `A\|B`, or a colour class) | Every character of every occurrence of `text`, except spaces, carries a highlight (`w:highlight`, or shading `w:shd`, which is how LibreOffice exports highlighting). With `color`, the highlight is that colour. |
+| `docx.mediaDigest` | `docx` | `sha256` | A picture in the body, a header or a footer has bytes with that SHA-256. |
+| `pptx.mediaDigest` | `pptx` | `sha256`, optional `slides` | A picture or a media part on the selected slides (every slide when omitted) has bytes with that SHA-256. |
+| `xlsx.headerRow` | `xlsx-document` | `columns`, optional `row` (default 1) | The first worksheet's row holds exactly `columns`, in order, from column A, and nothing after them. |
+| `csv.table` | `csv` | `delimiter` (`,` `;` tab `\|`), `quoting` (`rfc4180` or `none`), `header`, optional `rows` | Read with that delimiter and quoting, the first record equals `header` exactly. With `rows`, the remaining records equal `rows` exactly, in order. |
+| `text.equals` | `text` | `text`, optional `caseInsensitive`, `collapseWhitespace` | The whole file equals `text`. |
+| `text.lineContains` | `text` | `text`, the same options | Some line contains `text`. |
+| `text.lineCount` | `text` | `lines` | The file has that many lines. A final line end does not start another line. |
+
+Comparison is exact unless a check says otherwise: whitespace, case and line ends all count.
+`caseInsensitive` and `collapseWhitespace` must be `true` when given. `collapseWhitespace` turns
+each run of whitespace into one space and trims both ends.
+
+Fail closed. A check answers unknown (the task: `uncertain`) when it cannot judge:
+- a table with merged cells (`w:gridSpan` above 1, `w:vMerge`, `w:hMerge`, `w:gridBefore`,
+  `w:gridAfter`), a nested table, ragged rows, or an ambiguous header;
+- a cell the layout walk cannot place in the reader's model;
+- a header cell the workbook reader does not render;
+- a highlight value outside Word's palette;
+- a picture the reader cannot hash (linked, or with no embedded bytes);
+- a CSV record the stated dialect cannot read: the file ends inside quotes, a quote sits inside
+  an unquoted field, or text follows a closing quote.
+
+A missing table, row, column or text, or a document with no picture, provably differs.
+
+Highlighting on pptx is not offered: the pinned pptx reader does not read `a:highlight`.
+`xlsx.headerRow` reads the first worksheet only, as every `xlsx-document` check does.
+
+With a `seed`, the seed diff and version 3's audit leave out the new kinds' targets on both
+sides, as they do for the older kinds:
+- `docx.tableCell`: the checked cell (its text and its paragraphs);
+- `xlsx.headerRow`: the checked header row;
+- `docx.mediaDigest`: pictures with the checked digest;
+- `pptx.mediaDigest`: on the slides it names, pictures and media parts with the checked digest,
+  and as many media shapes as media parts with it were added.
+
+Everything else must still match the seed. A checked cell that cannot be placed on both sides
+makes the diff unknown. That includes a table the instruction creates: the diff then answers
+uncertain, never verified.
+
 **Capture.** Each spec's `stateFile` is the guest path of the document, under
 `osworld/home/user/`, or the captured profile. The path comes from the task setup's own
 download and open paths (#1191, below), so Writer and Impress documents are under
