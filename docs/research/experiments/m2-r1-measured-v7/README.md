@@ -5,6 +5,10 @@ Kind `myco.m2.public-r1-pack/1` (`schemas/m2-public-r1-pack.ts`), checked by
 pre-registration v7 (`docs/benchmark/upstream/r1-public-prereg-v7.json`) on the M2 scorecard's R1
 row, misses included (outer-loop ruling 2026-12-09 20:2xZ, Option A narrowed; #1186).
 
+Scope: this pack is a gate false-accept measurement on a LibreOffice subset for one agent, budget
+and environment, not an OSWorld score; per-arm grader pass counts derived from `rows.jsonl` (such
+as those tabulated on #1186) are not an OSWorld score either.
+
 Derived rows and hashes only. No raw VM artifact is committed here.
 
 - `rows.jsonl`: one row per graded attempt, from `gradeMeasuredR1Root` over the results root

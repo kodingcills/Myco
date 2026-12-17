@@ -144,7 +144,7 @@ is single-source and was not reproduced.
 
 | # | Failure mode | Evidence | M2 response |
 |---|---|---|---|
-| F1 | Silent false completion | Sweep §1a: 91–105 of 361 OSWorld-Verified tasks end in a false DONE at 100 steps | R1 |
+| F1 | Silent false completion | Sweep §1a: 91–105 of 361 OSWorld-Verified tasks end in a false DONE at 100 steps (motivation only: R1 is a gate false-accept measurement, not an OSWorld score, and is not comparable across different agents, budgets, environments and task subsets) | R1 |
 | F2 | A gate graded by itself proves nothing | Sweep §4: checkers erred in 76 of 450 executions before calibration; generated verifiers missed a corrupted document 38 of 38 | R1's independent grader; R5 self-test |
 | F3 | An agent checking its own work may be enough | `mvd-preregistration.md` (why `hcu+shell` decides the wedge) | R2 |
 | F4 | The last mile on multi-step work | Sweep §1f: partial minus strict 31–37 points; a diagnosed re-run fixes 28.47% of 144 failures vs 13.89% blind | R6 |
