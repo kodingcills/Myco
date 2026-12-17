@@ -403,8 +403,45 @@ describe("#1344: each Cua attempt's answer as closed codes, and the window list"
     });
   });
 
+  it("REPRO #1406 (round 1 B1): a list_windows Cua refused keeps its code, unlisted code and note beside no list", async () => {
+    const { snapshot } = await windowsOf({
+      isError: true,
+      content: [
+        { type: "text", text: "list_windows: window enumeration denied by session policy" },
+      ],
+      structuredContent: { code: "session_enum_denied" },
+    });
+    expect(snapshot).toEqual({
+      refused: {
+        isError: true,
+        code: "other",
+        effect: null,
+        path: null,
+        eventKind: null,
+        foregroundRestored: null,
+        verified: false,
+        unlistedCode: "session_enum_denied",
+        note: "list_windows: window enumeration denied by session policy",
+      },
+    });
+  });
+
+  it("#1406: a refused list keeps a listed code and Cua's note sanitised and capped, and never the list it carried", async () => {
+    const { snapshot } = await windowsOf({
+      isError: true,
+      content: [{ type: "text", text: `denied\u001b[31m\n${"x".repeat(400)}` }],
+      structuredContent: { code: "background_unavailable", windows: [TARGET] },
+    });
+    expect(snapshot).not.toHaveProperty("targetListed");
+    if (snapshot === null || !("refused" in snapshot)) throw new Error("expected a refusal");
+    const { refused } = snapshot;
+    expect(refused).toMatchObject({ isError: true, code: "background_unavailable" });
+    expect(refused).not.toHaveProperty("unlistedCode");
+    expect(refused.note).toMatch(/^denied \[31m x+$/);
+    expect(refused.note?.length).toBe(CUA_NOTE_MAX);
+  });
+
   it.each([
-    ["an error", { isError: true, structuredContent: { windows: [TARGET] } }],
     ["no list", { structuredContent: {} }],
     ["unparseable text", { content: [{ type: "text", text: "{not json" }] }],
   ])("%s answers null, never a throw", async (_n, response) => {
@@ -671,6 +708,80 @@ describe("#1359: a foreground key is wrapped in the guest's key trace, as closed
       cellAfter: { kind: "text", length: 5 },
       cellSame: false,
     });
+  });
+
+  describe("#1344 rule 3 (round 1 B2): the address and focus readings, end to end through connectC1", () => {
+    const HERE = "c".repeat(64);
+    const THERE = "d".repeat(64);
+    const focusAnswers = (before: unknown, after: unknown) => ({
+      start: { mods_down: [], caret: false, focus: before },
+      stop: { events: EVENTS, overflow: 0, mods_down: [], caret: false, focus: after },
+    });
+
+    it("the same address digest before and after reads cellMoved false; the focus reads start then stop", async () => {
+      const { result } = await run([BACKGROUND_UNAVAILABLE, DELIVERED], {
+        cell: [
+          { ...CELL, address: HERE },
+          { ...CELL, address: HERE },
+        ],
+        ...focusAnswers(50004, 50029),
+      });
+      expect(result.keyTrace).toMatchObject({
+        cellMoved: false,
+        focusBefore: 50004,
+        focusAfter: 50029,
+      });
+      // The address digest itself never leaves connectC1.
+      expect(JSON.stringify(result)).not.toContain(HERE);
+    });
+
+    it("a different address digest after the key reads cellMoved true (Enter moved the cursor)", async () => {
+      const { result } = await run([BACKGROUND_UNAVAILABLE, DELIVERED], {
+        cell: [
+          { ...CELL, address: HERE },
+          { ...CELL, address: THERE },
+        ],
+        ...focusAnswers(50029, 50004),
+      });
+      expect(result.keyTrace).toMatchObject({
+        cellMoved: true,
+        focusBefore: 50029,
+        focusAfter: 50004,
+      });
+      expect(JSON.stringify(result)).not.toContain(THERE);
+    });
+
+    it.each([
+      ["one side with no address", [{ ...CELL, address: HERE }, CELL]],
+      [
+        "an address that is no digest",
+        [
+          { ...CELL, address: "B2" },
+          { ...CELL, address: HERE },
+        ],
+      ],
+    ])("%s reads cellMoved null", async (_n, cell) => {
+      const { result } = await run([BACKGROUND_UNAVAILABLE, DELIVERED], { cell });
+      expect(result.keyTrace?.cellMoved).toBeNull();
+    });
+
+    it.each([
+      [50000, 50000],
+      [50040, 50040],
+      [49999, null],
+      [50041, null],
+      [50004.5, null],
+      ["50004", null],
+    ])(
+      "a focus reading of %j is kept as %j (the UIA control-type range, N3)",
+      async (value, kept) => {
+        const { result } = await run(
+          [BACKGROUND_UNAVAILABLE, DELIVERED],
+          focusAnswers(value, value),
+        );
+        expect(result.keyTrace).toMatchObject({ focusBefore: kept, focusAfter: kept });
+      },
+    );
   });
 
   it("every probe failing still sends the key once, and the trace is all null", async () => {

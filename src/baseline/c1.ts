@@ -420,6 +420,16 @@ export interface C1WindowSnapshot {
   readonly foreground: "target" | "calc" | "other" | "none" | "unknown";
 }
 
+/**
+ * #1406: a `list_windows` answer Cua refused (`isError`), as its attempt class (`cuaAttemptClass`:
+ * the closed `code`, an off-list code as `unlistedCode`, Cua's text as the capped, sanitised
+ * `note`), so a run with no window list can tell "Cua refused it, and why" from "no list". There
+ * is still no window list. Operator-only: it goes to the guest log, never to the model.
+ */
+export interface C1WindowsRefused {
+  readonly refused: CuaAttemptClass;
+}
+
 /** The fields a window entry may mark the foreground window with, if Cua sends one. */
 const FOCUS_FIELDS = ["is_foreground", "foreground", "is_focused", "focused", "is_active"];
 
@@ -748,13 +758,14 @@ export async function connectC1(
       throw new Error("guest screenshot unavailable");
     },
     /**
-     * Cua's window list now, as closed codes (#1344), or null when it cannot be read. Never
-     * throws: it is an observation for the guest log and the save check, not a delivery.
+     * Cua's window list now, as closed codes (#1344), or null when it cannot be read. A list Cua
+     * refused is `{ refused }`, its attempt class (#1406). Never throws: it is an observation for
+     * the guest log and the save check, not a delivery.
      */
-    async windows(): Promise<C1WindowSnapshot | null> {
+    async windows(): Promise<C1WindowSnapshot | C1WindowsRefused | null> {
       try {
         const result = await call("list_windows", {});
-        if (result.isError === true) return null;
+        if (result.isError === true) return Object.freeze({ refused: cuaAttemptClass(result) });
         const entries = windowEntries(result);
         if (entries === undefined) return null;
         const kind = (w: Record<string, unknown>) =>

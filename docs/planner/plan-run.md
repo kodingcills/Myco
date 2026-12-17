@@ -680,7 +680,10 @@ order. The log is `myco.planner.c1-guest-log/1`: the run and step, and per forwa
   the key and right after Cua answered: whether the Calc window the run drives is listed, the
   number of other Calc windows (a dialog) and other windows, the kind listed first, and the kind
   Cua marks as the foreground window (`unknown` when its entries carry no such flag). Null when
-  the list cannot be read, which never halts or fails the run;
+  the list cannot be read, which never halts or fails the run. A list Cua refused (an error
+  answer, #1406) is `{refused}` instead: the refusal as one `cua` attempt class, with its
+  `code`, any `unlistedCode` and its `note`, checked the same way. It is still no list: the save
+  check treats it as null. Like the attempts' fields, it is for the operator only;
 - `saveTaken` (#1344; a Save chord only, else null): whether the Save took. It is judged when
   Calc's flag read `true` just before the Save, or when it read `false` while an edit typed in
   the step (a `type_text` or a printable key) was still pending. So `saveTaken: false` with
@@ -1118,7 +1121,10 @@ myco-agent file reader. Rulings on #1224 (outer loop 2026-12-11 04:20Z and 06:02
   chord the policy ALLOWED with its Meta written as Ctrl (`c1GuestKey`: `cmd+s` goes to Cua as
   `ctrl+s`), and the guest does what the policy counted. Ctrl and Meta together is never
   allowed, so the rewrite cannot turn a refused chord into an allowed one; every other action
-  is sent as it came. The C1 sweep (the API arm) is not policed and is unchanged.
+  is sent as it came. The C1 sweep (the API arm) is not policed and is unchanged: it sends a
+  Meta, Cmd or Super chord as Cua's `modifiers: ["win"]` (#1344), so an API-arm Cmd+S reaches
+  Windows as Win+S, not Calc's Save. A head-to-head that compares the two arms must say so in its
+  like-for-like note.
 - **The policy scope (ruling 2).** `documentDir` is the guest run folder, judged through its
   host side, the run directory `<evidence-root>/<runId>/`, where every captured file lands at
   the same relative path. `originalDocument` is the step's sealed fixture there

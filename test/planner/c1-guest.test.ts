@@ -240,6 +240,8 @@ interface FakeOptions {
    * and an error text (a Cua build newer than the list). Nothing reaches Calc.
    */
   readonly cuaUnlisted?: "refused" | "stalled";
+  /** #1406 (#1408 round 1 B1): Cua refuses every `list_windows`, with a code off the list. */
+  readonly listWindowsRefused?: boolean;
   /**
    * #1350 (run c1-live-001-r8): another top-level window covers Calc and holds the foreground
    * from the start: myco-agent's own `python.exe` console (`console`, as r8's guest read found
@@ -330,6 +332,11 @@ interface FakeOptions {
 
 /** The error text every injected failure carries: it must never reach the trace or a stream. */
 const LEAKY = "failed at C:\\Users\\operator\\secret-path";
+/** #1344 rule 3: UIA control type ids the fake agent's focus reading answers (Edit, DataItem). */
+const FOCUS_EDIT = 50004;
+const FOCUS_CELL = 50029;
+/** #1406: Cua's message on a refused `list_windows` (operator-only, like any Cua note). */
+const LIST_WINDOWS_REFUSAL_TEXT = "list_windows: window enumeration denied by session policy";
 /** #1406: Cua's message on an unlisted refusal (operator-only: the guest log, never the model). */
 const CUA_REFUSAL_TEXT = "press_key: modifier combo rejected by the\tforeground injector";
 
@@ -443,6 +450,12 @@ function fakeGuestHost(vmDir: string, options: FakeOptions = {}) {
         result = { protocolVersion: options.failAt === "channel" ? "1999-01-01" : "2025-11-25" };
       else if (msg.params?.name === "get_window_state")
         result = { content: [{ type: "image", mimeType: "image/png", data: "iVBORw0KGgo=" }] };
+      else if (msg.params?.name === "list_windows" && options.listWindowsRefused === true)
+        result = {
+          isError: true,
+          content: [{ type: "text", text: LIST_WINDOWS_REFUSAL_TEXT }],
+          structuredContent: { code: "session_enum_denied" },
+        };
       else if (msg.params?.name === "list_windows") {
         // Cua's window list: Calc's document window, a desktop window, and Calc's format
         // prompt as a second Calc window while it is open.
@@ -612,7 +625,14 @@ function fakeGuestHost(vmDir: string, options: FakeOptions = {}) {
       // #1359: `uno_eval active_cell` (the run's own agent only): kind, length and digest.
       if ((params as { call?: unknown }).call === "active_cell") {
         if (options.keyTrace === undefined) throw new Error(`BAD_REQUEST uno call ${LEAKY}`);
-        return { call: "active_cell", kind: "text", length: 4, digest: sha256("4242") };
+        // #1344 rule 3: and a digest of the cell's address (Enter and Tab move it).
+        return {
+          call: "active_cell",
+          kind: "text",
+          length: 4,
+          digest: sha256("4242"),
+          address: sha256(`cell-${calc.cursor}`),
+        };
       }
       // `uno_eval is_modified`, as `windows_backend.py` answers it: the open document's flag.
       if ((params as { call?: unknown }).call === "is_modified") {
@@ -659,13 +679,16 @@ function fakeGuestHost(vmDir: string, options: FakeOptions = {}) {
       log.push(["keyTrace", { ...params }]);
       if (options.keyTrace === undefined) throw new Error(`UNKNOWN_OP key_trace ${LEAKY}`);
       const mods = options.stuckMods ?? [];
+      // #1344 rule 3: the UIA control type of the focused element: the cell editor (Edit,
+      // 50004) while an edit is pending, else the grid's cell (DataItem, 50029).
+      const focus = calc.editing ? FOCUS_EDIT : FOCUS_CELL;
       if (params.phase === "start") {
         tracing = { vk: params.vk ?? 0, events: [] };
-        return { mods_down: mods, caret: false };
+        return { mods_down: mods, caret: false, focus };
       }
       const events = tracing?.events ?? [];
       tracing = null;
-      return { events, overflow: 0, mods_down: mods, caret: false };
+      return { events, overflow: 0, mods_down: mods, caret: false, focus };
     },
     async screenshotTo(path: string) {
       log.push(["screenshotTo", path]);
@@ -3193,12 +3216,12 @@ describe("#1359 (c1-live-001-r10): the guest's key trace judges a foreground cho
       cellSame: true,
       screenshot: SHOT,
       // #1344 rule 3: Calc's flag around the key (the edit still pending: false both times);
-      // this fake agent answers no address or focus.
+      // the bare `s` neither moved the cell nor took the focus out of the cell editor.
       modifiedBefore: false,
       modifiedAfter: false,
-      cellMoved: null,
-      focusBefore: null,
-      focusAfter: null,
+      cellMoved: false,
+      focusBefore: FOCUS_EDIT,
+      focusAfter: FOCUS_EDIT,
       modifier: "dropped",
       arrival: "hook-saw-key",
       editPending: true,
@@ -3550,13 +3573,25 @@ describe("#1344 key probe 3 and #1406, end to end on the shell path", () => {
     // The hook saw nothing of either key, and that is not read as "nothing arrived": Enter's
     // commit set Calc's modified flag (effect-seen); the Save that took is verified on its own.
     const [, , enter, save] = guestLog(r);
+    // #1408 round 1 B2: Enter's other effects, read end to end through connectC1: it moved the
+    // cell (a new address digest) and the focus left the cell editor for the grid.
     expect(enter?.keyTrace).toMatchObject({
       modifier: "none-needed",
       modifiedBefore: false,
       modifiedAfter: true,
+      cellMoved: true,
+      focusBefore: FOCUS_EDIT,
+      focusAfter: FOCUS_CELL,
       arrival: "effect-seen",
     });
-    expect(save?.keyTrace).toMatchObject({ modifier: "hook-saw-none", arrival: "effect-seen" });
+    // The Save moved neither the cell nor the focus.
+    expect(save?.keyTrace).toMatchObject({
+      modifier: "hook-saw-none",
+      cellMoved: false,
+      focusBefore: FOCUS_CELL,
+      focusAfter: FOCUS_CELL,
+      arrival: "effect-seen",
+    });
     expect(save).toMatchObject({ saveTaken: true, copy: "changed" });
   });
 
@@ -3624,4 +3659,40 @@ describe("#1344 key probe 3 and #1406, end to end on the shell path", () => {
       }
     },
   );
+
+  it("REPRO #1406 (#1408 round 1 B1): a list_windows Cua refused keeps its code and note beside the missing list in the guest log, and neither reaches the model, the rest of the trace or stderr (round 1: null, no reason)", async () => {
+    const ws = workspace(ONE_STEP, saveBudget(2));
+    const r = await liveShell(ws, [CLICK, TYPE, ENTER, SAVE, reply.done], {
+      cuaKeys: "faithful",
+      listWindowsRefused: true,
+    });
+    // The Save took on its own evidence: a refused list halts nothing.
+    expect(r.code).toBe(PLAN_RUN_EXIT.ALL_VERIFIED);
+    const refused = {
+      refused: {
+        isError: true,
+        code: "other",
+        effect: null,
+        path: null,
+        eventKind: null,
+        foregroundRestored: null,
+        verified: false,
+        unlistedCode: "session_enum_denied",
+        note: LIST_WINDOWS_REFUSAL_TEXT,
+      },
+    };
+    const log = guestLog(r);
+    expect(log.map((a) => a.windowsBefore)).toEqual([null, null, refused, refused]);
+    expect(log.map((a) => a.windowsAfter)).toEqual([null, null, refused, refused]);
+    const trace = JSON.parse(r.traceText);
+    const { agent, ...outside } = trace;
+    const { guest: _guest, ...rest } = agent;
+    expect(r.model.state.bodies.length).toBeGreaterThan(0);
+    for (const leak of ["session_enum", "enumeration denied"]) {
+      for (const body of r.model.state.bodies) expect(body).not.toContain(leak);
+      expect(r.stderr).not.toContain(leak);
+      expect(JSON.stringify(rest)).not.toContain(leak);
+      expect(JSON.stringify(outside)).not.toContain(leak);
+    }
+  });
 });

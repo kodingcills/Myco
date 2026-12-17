@@ -32,6 +32,7 @@ import { dirname, join } from "node:path";
 import { afterAll, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   type C1KeyEvent,
+  CUA_NOTE_MAX,
   CuaKeyUnmapped,
   type CuaOutcome,
   type Screenshot,
@@ -2542,6 +2543,70 @@ describe("#1344: the save check and the Cua observations over the channel seam",
     expect(firstStep(r.trace).map((a) => a.windowsAfter)).toEqual([null, null, null]);
   });
 
+  // #1408 round 1 (B1, #1406): a list_windows Cua refused keeps its code, unlisted code and note
+  // in the guest log, re-checked like an attempt; it is still no list.
+  const REFUSED = {
+    ...ATTEMPT,
+    isError: true,
+    code: "other",
+    effect: null,
+    path: null,
+    foregroundRestored: null,
+    unlistedCode: "session_enum_denied",
+    note: "list_windows: window enumeration denied by session policy",
+  };
+
+  it("REPRO #1406 (round 1 B1): a refused window list is logged with its code and note, around a key only", async () => {
+    const ws = workspace();
+    const r = await live(
+      ws,
+      canned([...EDIT, ...EDIT]),
+      observed([ATTEMPT], () => ({ refused: REFUSED })),
+    );
+    expect(r.code).toBe(PLAN_RUN_EXIT.ALL_VERIFIED);
+    const log = firstStep(r.trace);
+    expect(log.map((a) => a.windowsBefore)).toEqual([null, null, { refused: REFUSED }]);
+    expect(log.map((a) => a.windowsAfter)).toEqual([null, null, { refused: REFUSED }]);
+  });
+
+  it.each([
+    ["an off-list code", { refused: { ...REFUSED, code: TITLE } }],
+    [
+      "an unlisted code beside a listed code",
+      { refused: { ...REFUSED, code: "background_unavailable" } },
+    ],
+    ["an unlisted code off its charset", { refused: { ...REFUSED, unlistedCode: TITLE } }],
+    ["a note off its charset", { refused: { ...REFUSED, note: `${TITLE}\n` } }],
+    ["a note over the cap", { refused: { ...REFUSED, note: "x".repeat(CUA_NOTE_MAX + 1) } }],
+    ["a refusal that is no error", { refused: { ...REFUSED, isError: false } }],
+    ["a refusal with an extra key", { refused: REFUSED, title: TITLE }],
+    ["a refusal that is no record", { refused: TITLE }],
+  ])("%s: the refused window list is logged null", async (_n, windows) => {
+    const ws = workspace();
+    const r = await live(
+      ws,
+      canned([...EDIT, ...EDIT]),
+      observed([ATTEMPT], () => windows),
+    );
+    expect(r.code).toBe(PLAN_RUN_EXIT.ALL_VERIFIED);
+    const log = firstStep(r.trace);
+    expect(log.map((a) => a.windowsBefore)).toEqual([null, null, null]);
+    expect(log.map((a) => a.windowsAfter)).toEqual([null, null, null]);
+    expect(JSON.stringify(r.trace)).not.toContain("secret");
+  });
+
+  it("the refused list's extra keys are dropped by the rebuild", async () => {
+    const ws = workspace();
+    const r = await live(
+      ws,
+      canned([...EDIT, ...EDIT]),
+      observed([ATTEMPT], () => ({ refused: { ...REFUSED, title: TITLE, hwnd: 197248 } })),
+    );
+    const log = firstStep(r.trace);
+    expect(log.at(2)?.windowsBefore).toEqual({ refused: REFUSED });
+    expect(JSON.stringify(r.trace)).not.toContain("secret");
+  });
+
   // -------------------------------------------------------------------------
   // #1345 round 1 (B1-B4, and the non-blocking survivors): each Save path the check must judge.
   // -------------------------------------------------------------------------
@@ -2743,6 +2808,29 @@ describe("#1344: the save check and the Cua observations over the channel seam",
     const r = await live(ws, canned(ONE_SAVE("ctrl+s")), guest);
     expect(r.code).toBe(PLAN_RUN_EXIT.STEP_REFUTED);
     expect(firstStep(r.trace).at(2)?.saveTaken).toBe(false);
+  });
+
+  it("#1406: a window list Cua refused before an untaken Save is no list: the run halts, with the refusal logged", async () => {
+    const ws = workspace();
+    const refused = {
+      isError: true,
+      code: "other",
+      effect: null,
+      path: null,
+      eventKind: null,
+      foregroundRestored: null,
+      verified: false,
+      unlistedCode: "session_enum_denied",
+      note: "list_windows: window enumeration denied by session policy",
+    };
+    const { guest } = calcGuest({ writes: () => false, windows: () => ({ refused }) });
+    const r = await live(ws, canned(ONE_SAVE("ctrl+s")), guest);
+    halted(r);
+    expect(firstStep(r.trace).at(2)).toMatchObject({
+      saveTaken: false,
+      windowsBefore: { refused },
+      windowsAfter: { refused },
+    });
   });
 
   it("M09: a Save that writes the copy but leaves the flag set is taken", async () => {

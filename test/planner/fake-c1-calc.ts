@@ -135,6 +135,8 @@ export function fakeCalc(host: FakeCalcHost) {
   let prompt = false;
   let menu = false;
   let modified = false;
+  /** The active cell: Enter and Tab move it (#1344 rule 3). */
+  let cursor = 0;
   const record: FakeCalcRecord = { saves: [], answers: [], windowsKey: [] };
 
   const write = () => {
@@ -187,11 +189,20 @@ export function fakeCalc(host: FakeCalcHost) {
     get modified() {
       return modified;
     },
+    /** #1344 rule 3: whether the cell editor holds an uncommitted edit (it has the focus). */
+    get editing() {
+      return pending;
+    },
+    /** #1344 rule 3: the active cell, as the number of times Enter or Tab moved it. */
+    get cursor() {
+      return cursor;
+    },
     /** soffice started with `argv`: its document is the last argument. */
     launch(argv: readonly string[]): void {
       open = argv[argv.length - 1];
       typed = false;
       pending = false;
+      cursor = 0;
       modified = false;
       prompt = false;
       menu = false;
@@ -232,8 +243,11 @@ export function fakeCalc(host: FakeCalcHost) {
       if (click(CALC_UI.fileMenu)) menu = true;
       else if (click(CALC_UI.toolbarSave) || chord) save();
       else if (name === "type_text") pending = true;
-      else if (key === "enter" || key === "tab") commit();
-      else if (key === "escape") pending = false;
+      else if (key === "enter" || key === "tab") {
+        commit();
+        // #1344 rule 3: Enter and Tab move the cell cursor, edit or not.
+        cursor += 1;
+      } else if (key === "escape") pending = false;
     },
   };
 }

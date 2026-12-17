@@ -144,6 +144,7 @@ import {
   type C1KeyTrace,
   type C1TraceMod,
   type C1WindowSnapshot,
+  type C1WindowsRefused,
   CUA_NOTE_MAX,
   CUA_UNLISTED_CODE_MAX,
   type CuaAttemptClass,
@@ -294,7 +295,10 @@ export interface C1Channel {
      */
     readonly keyTrace?: unknown;
   }>;
-  /** Cua's window list as closed codes (`C1WindowSnapshot`), or null; for the guest log only. */
+  /**
+   * Cua's window list as closed codes (`C1WindowSnapshot`), a list Cua refused as `{ refused }`
+   * (`C1WindowsRefused`, #1406), or null; for the guest log only. Raw: the desktop checks it.
+   */
   windows?(): Promise<unknown>;
 }
 
@@ -407,10 +411,13 @@ export interface C1GuestActionRecord {
    * foreground escalation if there was one. Null when the channel gave none it could check.
    */
   readonly cua: readonly CuaAttemptClass[] | null;
-  /** `press_key` only: Cua's window list just before the key was sent, as closed codes. */
-  readonly windowsBefore: C1WindowSnapshot | null;
+  /**
+   * `press_key` only: Cua's window list just before the key was sent, as closed codes. A list
+   * Cua refused is `{ refused }`, the refusal's attempt class (#1406), for the operator only.
+   */
+  readonly windowsBefore: C1WindowsRecord;
   /** `press_key` only: the same, right after Cua answered (before any save-check wait). */
-  readonly windowsAfter: C1WindowSnapshot | null;
+  readonly windowsAfter: C1WindowsRecord;
   /**
    * A Save chord only (#1344): whether it took. Judged when Calc's flag read true before it
    * (taken: the copy changed or the flag cleared within the settle reads), or read false with
@@ -772,6 +779,29 @@ function checkedWindows(value: unknown): C1WindowSnapshot | null {
   });
 }
 
+/**
+ * A window reading as the guest log keeps it: the list as closed codes, a list Cua refused as its
+ * attempt class (#1406: `checkedAttempt`, and an error answer only), or null when not read.
+ */
+export type C1WindowsRecord = C1WindowSnapshot | C1WindowsRefused | null;
+
+/** Whether a window reading is a list (not a refusal, not null). */
+function listed(value: C1WindowsRecord): value is C1WindowSnapshot {
+  return value !== null && !("refused" in value);
+}
+
+/** A channel-supplied window reading, rebuilt from the closed lists, or null. */
+function checkedWindowsRecord(value: unknown): C1WindowsRecord {
+  if (value !== null && typeof value === "object" && "refused" in value) {
+    const keys = Object.keys(value);
+    if (keys.length !== 1) return null;
+    const refused = checkedAttempt((value as { refused: unknown }).refused);
+    if (refused === null || !refused.isError) return null;
+    return Object.freeze({ refused });
+  }
+  return checkedWindows(value);
+}
+
 const FOREGROUND_KINDS: readonly unknown[] = ["target", "calc", "other", "none"];
 const FOREGROUND_CLASSES: readonly unknown[] = [
   "calc-frame",
@@ -1036,10 +1066,10 @@ function c1Desktop(
       // A Save chord as the policy counted it, by the key the guest is sent (#1344).
       const isSave = sent !== undefined && chordEffect(sent.key) === "save";
       // Cua's window list around a key (#1344): an observation only, never a fault.
-      const windows = async (): Promise<C1WindowSnapshot | null> => {
+      const windows = async (): Promise<C1WindowsRecord> => {
         if (!isKey || channel.windows === undefined) return null;
         try {
-          return checkedWindows(await channel.windows());
+          return checkedWindowsRecord(await channel.windows());
         } catch {
           return null;
         }
@@ -1073,7 +1103,7 @@ function c1Desktop(
               arrival: keyArrival(trace),
               editPending: pendingEdit,
             });
-      let windowsAfter: C1WindowSnapshot | null = null;
+      let windowsAfter: C1WindowsRecord = null;
       const note = (
         copy: C1GuestActionRecord["copy"],
         documentModified: boolean | null,
@@ -1195,7 +1225,8 @@ function c1Desktop(
       // have taken the key: a delivery fault, never the agent's (CLAUDE.md section 6). Nothing of
       // the action lands. With a dialog up (the agent's or Calc's), the Save is logged not taken
       // and the step goes on; with no window list, it is not known to be up, and the run halts.
-      if (saveTaken === false && !(windowsBefore !== null && windowsBefore.otherCalcWindows > 0))
+      // A list Cua refused (#1406) is no list either.
+      if (saveTaken === false && !(listed(windowsBefore) && windowsBefore.otherCalcWindows > 0))
         throw c1HarnessFault("guest-save-not-taken");
       // #1361 round 1 (B1): a foreground chord that names a modifier, whose modifiers the guest's
       // trace could not confirm (`hook-saw-none`: a key the hook did not see, r11's
