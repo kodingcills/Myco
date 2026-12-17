@@ -124,6 +124,27 @@ run_mutant M19-r2-patch-on-r1-checkout "$D" \
 run_mutant M20-driver-no-r2 "$DRV" 'launch_args+=(--run-dir-premade --r2)' \
   'launch_args+=(--run-dir-premade)' "$TD" "normal end: a fresh dir"
 
+# Round 2 (the round-1 verifier's survivors): the image's R2 import check without the keeper
+# (V27); the grader not recursing into nested kept records (V12), allowing a `..` step (V4),
+# following a symbolic link (V8); the registered digest read from a task listed twice (V14) or
+# not checked as 64 hex (V15).
+R2R=src/benchmark/upstream/r2-runner.ts
+run_mutant M21-image-r2-import-check-without-keeper "$D" 'hf_asset_pin, myco_r2_scored"' \
+  'hf_asset_pin"' "$T" "the Dockerfile's R2 import check"
+run_mutant M22-grader-no-nested-kept-files "$G" \
+  '    for (const x of Object.values(v)) if (isRecord(x) || Array.isArray(x)) keptFiles(x, out);' \
+  '' "$T" "grader: re-hashes a kept file nested"
+run_mutant M23-grader-allows-dotdot "$G" \
+  'parts.every((p) => p !== "" && p !== "." && p !== "..")' \
+  'parts.every((p) => p !== "" && p !== ".")' "$T" "grader: refuses a kept file named outside"
+run_mutant M24-grader-follows-symlink "$G" 'ok = lstatSync(p).isFile() && sha256Hex' \
+  'ok = sha256Hex' "$T" "grader: refuses a kept file that is a symbolic link"
+run_mutant M25-task-listed-twice-accepted "$R2R" 'if (hits.length !== 1) return null;' \
+  'if (hits.length < 1) return null;' "$T" "listed exactly once"
+run_mutant M26-digest-not-checked-as-hex "$R2R" \
+  'return typeof digest === "string" && SHA256.test(digest) ? digest : null;' \
+  'return typeof digest === "string" ? digest : null;' "$T" "listed exactly once"
+
 after=$(git diff -- src scripts test | sha256sum)
 if [ "$before" != "$after" ]; then
   echo "FILES LEFT MODIFIED"

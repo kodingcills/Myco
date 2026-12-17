@@ -12,8 +12,13 @@
  *   (r2_runner_keeper_check.py): a task file not at the registered digest is refused before the
  *   HF pin and any setup; a pinned one is armed before the episode, and the manifest is written
  *   after `evaluate`.
- * - R2's grader read (`r2-scored-grade.ts`) refuses a missing, malformed or mismatched manifest.
- * - The runner image's entry point picks R2's checkout only with `--r2`; the Dockerfile builds it.
+ * - R2's grader read (`r2-scored-grade.ts`) refuses a missing, malformed or mismatched manifest,
+ *   re-hashes kept files nested anywhere in a getter's value, and refuses a kept file named
+ *   outside `osworld-scored/` or that is a symbolic link. The registered task digest is read only
+ *   from a task listed exactly once, with a 64-hex digest.
+ * - The runner image's entry point picks R2's checkout only with `--r2`; the Dockerfile builds it,
+ *   and its R2 import check, run against a fake R2 checkout (r2_dockerfile_import_check.py), loads
+ *   the keeper from the path the launcher stages it from.
  */
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -25,7 +30,9 @@ import {
   mkdtempSync,
   readdirSync,
   readFileSync,
+  realpathSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -514,6 +521,102 @@ describe("R2 keeper wiring: R2's grader reads osworld-scored/manifest.json, fail
     rmSync(join(dir, RUN_STAMP_FILE));
     expect(gradeR2ScoredRun(dir, prereg)).toEqual({ gradable: false, codes: [C.stampInvalid] });
   });
+
+  /** The kept run with getter 0's kept value replaced by `kept`; the grader's codes. */
+  function keptValueCodes(d: string, registered: string, original: Buffer, kept: unknown) {
+    writeFileSync(manifestPath(d), original);
+    editManifest(d, (m) => {
+      ((m.getters as Record<string, unknown>[])[0] as Record<string, unknown>).kept = kept;
+    });
+    return codes(d, registered);
+  }
+
+  it("grader: re-hashes a kept file nested in a getter's value (a record in a record, in an array, in a record's array)", () => {
+    const { dir, registered } = keptCopy();
+    const original = readFileSync(manifestPath(dir));
+    const scored = join(dir, "osworld-scored");
+    const rel = "getters/deck/result-0.pptx";
+    mkdirSync(join(scored, "getters", "deck"), { recursive: true });
+    writeFileSync(join(scored, rel), "slide bytes");
+    // As the slide getters keep it: {pptx: {file, sha256}}, the file record one level down.
+    const nested = { pptx: { file: rel, sha256: sha("slide bytes") } };
+    const shapes = [nested, [nested], { decks: [nested] }];
+    for (const kept of shapes) expect(keptValueCodes(dir, registered, original, kept)).toEqual([]);
+    writeFileSync(join(scored, rel), "another deck");
+    for (const kept of shapes)
+      expect(keptValueCodes(dir, registered, original, kept), JSON.stringify(kept)).toEqual([
+        C.fileDigestMismatch,
+      ]);
+  });
+
+  it("grader: refuses a kept file named outside osworld-scored (a .. step, absolute, the manifest) even at its true digest", () => {
+    const { dir, registered } = keptCopy();
+    const original = readFileSync(manifestPath(dir));
+    // A file outside osworld-scored whose recorded digest is right: only the path refuses it.
+    writeFileSync(join(dir, "outside.txt"), "outside");
+    const outside = sha("outside");
+    for (const file of ["../outside.txt", "getters/../../outside.txt", join(dir, "outside.txt")])
+      expect(keptValueCodes(dir, registered, original, { file, sha256: outside }), file).toEqual([
+        C.fileDigestMismatch,
+      ]);
+    const manifestSha = sha(readFileSync(manifestPath(dir)));
+    expect(
+      keptValueCodes(dir, registered, original, { file: "manifest.json", sha256: manifestSha }),
+    ).toEqual([C.fileDigestMismatch]);
+    // The same bytes inside osworld-scored are accepted.
+    writeFileSync(join(dir, "osworld-scored", "getters", "inside.txt"), "outside");
+    expect(
+      keptValueCodes(dir, registered, original, { file: "getters/inside.txt", sha256: outside }),
+    ).toEqual([]);
+  });
+
+  it("grader: refuses a kept file that is a symbolic link, even to a file with the recorded bytes", () => {
+    const { dir, registered } = keptCopy();
+    const original = readFileSync(manifestPath(dir));
+    const getters = join(dir, "osworld-scored", "getters");
+    writeFileSync(join(getters, "real.txt"), "kept bytes");
+    symlinkSync("real.txt", join(getters, "link.txt"));
+    const digest = sha("kept bytes");
+    expect(
+      keptValueCodes(dir, registered, original, { file: "getters/real.txt", sha256: digest }),
+    ).toEqual([]);
+    expect(
+      keptValueCodes(dir, registered, original, { file: "getters/link.txt", sha256: digest }),
+    ).toEqual([C.fileDigestMismatch]);
+  });
+
+  it("grader: the registered task digest is read only from a task listed exactly once, with a 64-hex digest", () => {
+    const d = "a".repeat(64);
+    const one = { taskId: "task-a", taskFileSha256: d };
+    const reg = (tasks: unknown[]) =>
+      r2RegisteredTaskFileSha256({ taskSelection: { tasks } }, "task-a");
+    expect(reg([one, { taskId: "task-b", taskFileSha256: "b".repeat(64) }])).toBe(d);
+    // Listed twice, at the same digest or another: not registered.
+    expect(reg([one, one])).toBeNull();
+    expect(reg([one, { taskId: "task-a", taskFileSha256: "b".repeat(64) }])).toBeNull();
+    // A digest that is not 64 lowercase hex characters: not registered.
+    for (const bad of [
+      "A".repeat(64),
+      "a".repeat(63),
+      "a".repeat(65),
+      `${"a".repeat(63)}g`,
+      ` ${"a".repeat(64)}`,
+      "",
+      7,
+      null,
+    ])
+      expect(reg([{ taskId: "task-a", taskFileSha256: bad }]), String(bad)).toBeNull();
+    // And the run-level read refuses either as an unregistered task.
+    const { dir } = keptCopy();
+    const unsigned = { schema: "fake", runId: "r2-p-task-a", taskId: "task-a" };
+    const stampSha = runStampSha256(unsigned as never);
+    writeFileSync(join(dir, RUN_STAMP_FILE), JSON.stringify({ ...unsigned, sha256: stampSha }));
+    for (const tasks of [[one, one], [{ taskId: "task-a", taskFileSha256: "abc" }]])
+      expect(gradeR2ScoredRun(dir, { taskSelection: { tasks } })).toEqual({
+        gradable: false,
+        codes: [C.taskNotRegistered],
+      });
+  });
 });
 
 describe("R2 keeper wiring: the runner image", () => {
@@ -567,5 +670,64 @@ describe("R2 keeper wiring: the runner image", () => {
     );
     expect(dockerfile).toContain(`chown -R runner:runner /opt/osworld ${R2_OSWORLD_IN_IMAGE}`);
     expect(existsSync(join(ROOT, R2_CURRENT_PREREG))).toBe(true);
+  });
+
+  it("the Dockerfile's R2 import check, run against a fake R2 checkout, loads the keeper from the path the launcher stages it from", () => {
+    const dockerfile = readFileSync(join(ROOT, "src/benchmark/upstream/runner/Dockerfile"), "utf8");
+    const line = dockerfile.match(
+      /^RUN cd \/opt\/osworld-r2 && PYTHONPATH=(\S+) \\\n\s*\/opt\/r1-venv\/bin\/python -c "([^"]*)"/m,
+    );
+    expect(line, "the Dockerfile's R2 import check").not.toBeNull();
+    const [, pythonPath, code] = line as RegExpMatchArray;
+    // A fake R2 checkout: just enough desktop_env and lib_run_single for the check's imports.
+    const osw = realpathSync(tmp("r2-image-"));
+    const stub = (rel: string, text = "") => {
+      mkdirSync(dirname(join(osw, rel)), { recursive: true });
+      writeFileSync(join(osw, rel), text);
+    };
+    for (const rel of [
+      "desktop_env/__init__.py",
+      "desktop_env/desktop_env.py",
+      "desktop_env/providers/__init__.py",
+      "lib_run_single.py",
+    ])
+      stub(rel);
+    stub(
+      "desktop_env/providers/base.py",
+      "class Provider:\n    pass\n\n\nclass VMManager:\n    pass\n",
+    );
+    // The image's paths, mapped: /opt/myco is this checkout, /opt/osworld-r2 the fake one.
+    const paths = (pythonPath as string)
+      .split(":")
+      .map((p) =>
+        p === R2_OSWORLD_IN_IMAGE
+          ? osw
+          : p.replace(/^\/opt\/myco(?=\/|$)/, ROOT.replace(/\/$/, "")),
+      );
+    expect(paths.filter((p) => p.startsWith("/opt/"))).toEqual([]);
+    const r = spawnSync(
+      "python3",
+      ["-B", join(ROOT, "test/benchmark/r2_dockerfile_import_check.py"), code as string],
+      {
+        cwd: osw,
+        encoding: "utf8",
+        timeout: 60_000,
+        env: { PATH: process.env.PATH ?? "/usr/bin:/bin", PYTHONPATH: paths.join(":") },
+      },
+    );
+    expect(r.status, r.stderr).toBe(0);
+    const loaded = JSON.parse(r.stdout.trim().split("\n").at(-1) as string) as Record<
+      string,
+      string | null
+    >;
+    // The keeper, from src/benchmark/upstream (where R2_ROUTE_MODULES stages it from).
+    expect(loaded[basename(R2_KEEPER.name, ".py")]).toBe(join(ROOT, R2_KEEPER.repoPath));
+    expect(loaded.hf_asset_pin).toBe(join(ROOT, "src/benchmark/upstream/hf_asset_pin.py"));
+    expect(loaded.myco_fleet_provider).toBe(
+      join(ROOT, "src/benchmark/upstream/fleet/myco_fleet_provider.py"),
+    );
+    // DesktopEnv and the task loop from the R2 checkout (the working directory).
+    expect(loaded["desktop_env.desktop_env"]).toBe(join(osw, "desktop_env", "desktop_env.py"));
+    expect(loaded.lib_run_single).toBe(join(osw, "lib_run_single.py"));
   });
 });
