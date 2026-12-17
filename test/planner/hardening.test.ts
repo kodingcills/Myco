@@ -1,11 +1,12 @@
 /**
- * Track V planner hardening (#1266, #1279, #1264 notes 1 and 2). Every case drives the real
+ * Track V planner hardening (#1266, #1279, #1293, #1264 notes 1 and 2). Every case drives the real
  * command (`planRunMain`, `planRunProcess`) or the real planner gate over a temp evidence root,
  * and asserts behaviour: exit codes, what was written, and whether the worker acted. No model
  * call, no key, no VM and no network: the live seams are fakes that count their calls.
  *
- * - #1279: an input file that cannot be read is a usage error (exit 3, no trace, nothing run)
- *   on every agent path, never an unhandled rejection (exit 9).
+ * - #1279 / #1293: an input file that cannot be read (missing, directory, dangling symlink, path
+ *   through a regular file, or no read permission / EACCES) is a usage error (exit 3 with usage
+ *   text, no trace, nothing run) on every agent path, never an unhandled rejection (exit 9).
  * - #1266 N1: a run whose seal is refused stops before the worker acts, so it cannot leave a
  *   forged seed for a later `--first-run`, and it tells the operator to start afresh.
  * - #1266 N2: a first seal is asked for only by `--first-run`; a `firstRun` field in the plan,
@@ -13,10 +14,40 @@
  * - #1264 notes 1 and 2: the gate-read rule refuses a result that does not show the seed read,
  *   and the fresh read after the gate catches a seed changed once the gate has decided.
  */
-import { mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { chmodSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+const eacces = vi.hoisted(() => ({
+  /**
+   * Exact paths whose `readFileSync` throws EACCES (#1293). Empty outside the EACCES matrix
+   * cases so every other test (including the real `chmod 000` case) hits the real filesystem.
+   */
+  paths: new Set<string>(),
+}));
+
+vi.mock("node:fs", async (importOriginal) => {
+  const real = await importOriginal<typeof import("node:fs")>();
+  const patchedReadFileSync = ((path: unknown, ...rest: unknown[]) => {
+    const key = String(path);
+    if (eacces.paths.has(key))
+      throw Object.assign(new Error(`EACCES: permission denied, open '${key}'`), {
+        errno: -13,
+        code: "EACCES",
+        syscall: "open",
+        path: key,
+      });
+    return (real.readFileSync as (...a: unknown[]) => unknown)(path, ...rest);
+  }) as typeof real.readFileSync;
+  return {
+    ...real,
+    readFileSync: patchedReadFileSync,
+    default: { ...real, readFileSync: patchedReadFileSync },
+  };
+});
+
 import {
   buildRegistry,
   createGate,
@@ -25,10 +56,12 @@ import {
 } from "../../src/gate/gate.ts";
 import {
   PLAN_RUN_EXIT,
+  PLAN_RUN_USAGE,
   type PlanRunHooks,
   type PlanRunLive,
   planRunMain,
   planRunProcess,
+  type SubscriptionSeam,
 } from "../../src/planner/cli.ts";
 import { parsePlan, planTaskEntries } from "../../src/planner/plan.ts";
 import { planGate } from "../../src/planner/run.ts";
@@ -38,6 +71,10 @@ import {
   SEALED_MARKER,
   sealReferences,
 } from "../../src/planner/seal.ts";
+import {
+  MODEL_ROUTE_FLAG_VALUE,
+  SUBSCRIPTION_MODEL,
+} from "../../src/planner/subscription-agent.ts";
 import { ap, pptx, rPr, type SlideParts, solid, sp } from "../gate/ooxml-fixtures.ts";
 import {
   DONE,
@@ -53,11 +90,13 @@ import {
   seedEvidence,
 } from "./office-plan.ts";
 
+const REPO = join(import.meta.dirname, "..", "..");
 const KIND = "computer-use";
 const MODEL = "claude-sonnet-5-5";
 const GOAL = "title the deck";
 
 const dirs: string[] = [];
+const lockedFiles: string[] = [];
 let savedStore: string | undefined;
 let store = "";
 
@@ -68,10 +107,24 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  eacces.paths.clear();
+  for (const path of lockedFiles.splice(0)) {
+    try {
+      chmodSync(path, 0o644);
+    } catch {
+      // Best-effort restore before the temp directory is removed.
+    }
+  }
   if (savedStore === undefined) delete process.env[SEAL_STORE_ENV];
   else process.env[SEAL_STORE_ENV] = savedStore;
   for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
 });
+
+function lockNoRead(path: string): string {
+  chmodSync(path, 0o000);
+  lockedFiles.push(path);
+  return path;
+}
 
 function tempDir(prefix: string): string {
   const dir = mkdtempSync(join(tmpdir(), prefix));
@@ -190,15 +243,29 @@ function workspace(plan: unknown = PLAN): Workspace {
   };
 }
 
-/** What the live seams were asked for: the model client (the key) and the guest. */
+/** What the live seams were asked for: the model client (the key), the guest, or subscription. */
 interface LiveCalls {
   client: number;
   guest: number;
   desktop: number;
+  subscription: number;
 }
 
-type AgentPath = "scripted" | "replay" | "live-desktop" | "live-guest";
-const AGENT_PATHS: readonly AgentPath[] = ["scripted", "replay", "live-desktop", "live-guest"];
+type AgentPath =
+  | "scripted"
+  | "replay"
+  | "live-desktop"
+  | "live-guest"
+  | "live-subscription-desktop"
+  | "live-subscription-guest";
+const AGENT_PATHS: readonly AgentPath[] = [
+  "scripted",
+  "replay",
+  "live-desktop",
+  "live-guest",
+  "live-subscription-desktop",
+  "live-subscription-guest",
+];
 
 /** The `--agent` flags for `path`, and the `PlanRunLive` seam it needs (fakes that count). */
 function agentFor(
@@ -211,6 +278,52 @@ function agentFor(
     return {
       argv: ["--agent", "real", "--agent-kind", KIND, "--model", MODEL, "--replay", ws.replayFile],
     };
+  const desktop = () => {
+    calls.desktop += 1;
+    throw new Error("no desktop in this test");
+  };
+  const guest = () => {
+    calls.guest += 1;
+    throw new Error("no guest in this test");
+  };
+  if (path === "live-subscription-desktop" || path === "live-subscription-guest") {
+    const subscription: SubscriptionSeam = {
+      spawn: () => {
+        calls.subscription += 1;
+        throw new Error("no claude spawn in this test");
+      },
+      command: "claude",
+      envNames: ["PATH", "HOME"],
+      childEnv: { PATH: "/usr/bin", HOME: ws.work },
+      workdir: {
+        make: () => {
+          calls.subscription += 1;
+          throw new Error("no workdir in this test");
+        },
+        remove: () => {
+          calls.subscription += 1;
+        },
+      },
+    };
+    const argv = [
+      "--agent",
+      "real",
+      "--agent-kind",
+      KIND,
+      "--model",
+      SUBSCRIPTION_MODEL,
+      "--live",
+      "--model-route",
+      MODEL_ROUTE_FLAG_VALUE,
+      "--policy-config",
+      ws.policyFile,
+    ];
+    if (path === "live-subscription-desktop") return { argv, live: { desktop, subscription } };
+    return {
+      argv: [...argv, "--guest-vm", ws.vmDir],
+      live: { guest, subscription },
+    };
+  }
   const argv = [
     "--agent",
     "real",
@@ -231,26 +344,10 @@ function agentFor(
     calls.client += 1;
     return {} as ReturnType<NonNullable<PlanRunLive["client"]>>;
   };
-  if (path === "live-desktop")
-    return {
-      argv,
-      live: {
-        client,
-        desktop: () => {
-          calls.desktop += 1;
-          throw new Error("no desktop in this test");
-        },
-      },
-    };
+  if (path === "live-desktop") return { argv, live: { client, desktop } };
   return {
     argv: [...argv, "--guest-vm", ws.vmDir],
-    live: {
-      client,
-      guest: () => {
-        calls.guest += 1;
-        throw new Error("no guest in this test");
-      },
-    },
+    live: { client, guest },
   };
 }
 
@@ -258,6 +355,8 @@ interface RunOptions {
   readonly path?: AgentPath;
   /** The scripted agent's script, when not the workspace's own. */
   readonly agentFile?: string;
+  /** The replayed agent's trace, when not the workspace's own. */
+  readonly replayFile?: string;
   readonly source?: readonly string[];
   readonly approval?: readonly string[];
   readonly firstRun?: boolean;
@@ -267,9 +366,13 @@ interface RunOptions {
 let traces = 0;
 
 async function planRun(ws: Workspace, options: RunOptions = {}) {
-  const calls: LiveCalls = { client: 0, guest: 0, desktop: 0 };
+  const calls: LiveCalls = { client: 0, guest: 0, desktop: 0, subscription: 0 };
   const agent = agentFor(
-    options.agentFile === undefined ? ws : { ...ws, agentFile: options.agentFile },
+    {
+      ...ws,
+      ...(options.agentFile === undefined ? {} : { agentFile: options.agentFile }),
+      ...(options.replayFile === undefined ? {} : { replayFile: options.replayFile }),
+    },
     options.path ?? "scripted",
     calls,
   );
@@ -322,11 +425,15 @@ const exists = (path: string) => {
 };
 
 // ---------------------------------------------------------------------------
-// #1279: an input file that cannot be read is a usage error, on every agent path
+// #1279 / #1293: an input file that cannot be read is a usage error, on every agent path
 // ---------------------------------------------------------------------------
 
-/** Ways a named input file cannot be read. Each holds as root too (no permission bits). */
-const UNREADABLE: readonly [string, (ws: Workspace) => string][] = [
+/**
+ * Ways a named input file cannot be read. Each holds on root runners too: the first four fail
+ * regardless of permission bits, and the fifth injects EACCES at `readFileSync` on the real valid
+ * input file (#1293). The real `chmod 000` test below exercises kernel permission enforcement too.
+ */
+const UNREADABLE: readonly [string, (ws: Workspace, validFile: string) => string][] = [
   ["a missing file", (ws) => join(ws.work, "no-such-file.json")],
   ["a directory", (ws) => ws.work],
   [
@@ -338,95 +445,388 @@ const UNREADABLE: readonly [string, (ws: Workspace) => string][] = [
     },
   ],
   ["a path through a regular file", (ws) => join(ws.planFile, "inner.json")],
+  [
+    "a file without read permission (EACCES)",
+    (_ws, validFile) => {
+      eacces.paths.add(validFile);
+      return validFile;
+    },
+  ],
 ];
 
-/** Each input file the command reads, and the argv that names `file` for it. */
-const INPUTS: readonly [string, (ws: Workspace, file: string) => RunOptions, RegExp][] = [
-  ["--plan", (_ws, file) => ({ source: ["--plan", file] }), /the plan file could not be read/],
+/** Each input file the command reads, its valid file in `ws`, and the argv that names `file`. */
+const INPUTS: readonly [
+  string,
+  (ws: Workspace) => string,
+  (ws: Workspace, file: string) => RunOptions,
+  RegExp,
+][] = [
+  [
+    "--plan",
+    (ws) => ws.planFile,
+    (_ws, file) => ({ source: ["--plan", file] }),
+    /the plan file could not be read/,
+  ],
   [
     "--approvals",
+    (ws) => ws.approvalsFile,
     (_ws, file) => ({ approval: ["--approvals", file] }),
     /the approvals file could not be read/,
   ],
   [
     "--recorded",
+    (ws) => ws.recordedFile,
     (_ws, file) => ({ source: ["--recorded", file, "--goal", GOAL] }),
     /the recording file could not be read/,
   ],
 ];
 
-describe("#1279: an unreadable input file exits 3 (usage), never 9, on every agent path", () => {
+/** Assert that an unreadable-file invocation exited 3 with usage text and touched nothing. */
+function expectUnreadableUsage(
+  ws: Workspace,
+  r: Awaited<ReturnType<typeof planRun>>,
+  file: string,
+  message: RegExp,
+  label?: string,
+) {
+  expect(r.code, label).toBe(PLAN_RUN_EXIT.USAGE);
+  expect(r.err, label).toMatch(message);
+  expect(r.err, label).toContain(PLAN_RUN_USAGE);
+  expect(r.err, label).not.toContain(file);
+  expect(r.out, label).toBe("");
+  expect(exists(r.traceFile), label).toBe(false);
+  expect(r.seen, label).toEqual({ agent: [], gate: [], registered: 0 });
+  expect(r.calls, label).toEqual({ client: 0, guest: 0, desktop: 0, subscription: 0 });
+  expect(onDisk(ws, FILE), label).toEqual(SEED);
+  expect(onDisk(ws, SEED_FILE), label).toEqual(SEED);
+  expect(exists(join(ws.evidenceRoot, RUN_ID, SEALED_MARKER)), label).toBe(false);
+  expect(sealsInStore(), label).toEqual([]);
+}
+
+/** Run `planRunProcess` on `path` with `--plan <planFile>` and assert exit 3 with usage text. */
+async function expectProcessPlanUsage(ws: Workspace, path: AgentPath, planFile: string) {
+  const calls: LiveCalls = { client: 0, guest: 0, desktop: 0, subscription: 0 };
+  const agent = agentFor(ws, path, calls);
+  traces += 1;
+  const traceFile = join(ws.out, `proc-trace-${traces}.json`);
+  let stdout = "";
+  let stderr = "";
+  const proc = {
+    exitCode: undefined as number | string | undefined,
+    stdout: {
+      write: (t: string) => {
+        stdout += t;
+        return true;
+      },
+    } as unknown as NodeJS.WritableStream,
+    stderr: {
+      write: (t: string) => {
+        stderr += t;
+        return true;
+      },
+    } as unknown as NodeJS.WritableStream,
+  };
+  await planRunProcess(
+    [
+      "run",
+      "--plan",
+      planFile,
+      "--evidence-root",
+      ws.evidenceRoot,
+      "--run",
+      RUN_ID,
+      ...agent.argv,
+      "--approve-all",
+      "--trace",
+      traceFile,
+      "--first-run",
+    ],
+    proc,
+    agent.live,
+  );
+  expect(proc.exitCode, path).toBe(PLAN_RUN_EXIT.USAGE);
+  expect(stderr, path).toMatch(/the plan file could not be read/);
+  expect(stderr, path).toContain(PLAN_RUN_USAGE);
+  expect(stderr, path).not.toContain(planFile);
+  expect(stdout, path).toBe("");
+  expect(exists(traceFile), path).toBe(false);
+  expect(calls, path).toEqual({ client: 0, guest: 0, desktop: 0, subscription: 0 });
+}
+
+describe("#1279 / #1293: an unreadable input file exits 3 (usage), never 9, on every agent path", () => {
   for (const path of AGENT_PATHS)
-    for (const [flag, options, message] of INPUTS)
+    for (const [flag, validOf, options, message] of INPUTS)
       for (const [how, make] of UNREADABLE)
-        it(`${path}: ${flag} names ${how}: exit 3, no trace, nothing read past it, nothing run`, async () => {
+        it(`${path}: ${flag} names ${how}: exit 3, usage text, no trace, nothing run`, async () => {
           const ws = workspace();
-          const file = make(ws);
+          const file = make(ws, validOf(ws));
           const r = await planRun(ws, { path, ...options(ws, file) });
-          expect(r.code).toBe(PLAN_RUN_EXIT.USAGE);
-          expect(r.err).toMatch(message);
-          expect(r.err).not.toContain(file);
-          expect(r.out).toBe("");
-          expect(exists(r.traceFile)).toBe(false);
-          expect(r.seen).toEqual({ agent: [], gate: [], registered: 0 });
-          expect(r.calls).toEqual({ client: 0, guest: 0, desktop: 0 });
-          expect(onDisk(ws, FILE)).toEqual(SEED);
-          expect(onDisk(ws, SEED_FILE)).toEqual(SEED);
-          expect(exists(join(ws.evidenceRoot, RUN_ID, SEALED_MARKER))).toBe(false);
-          expect(sealsInStore()).toEqual([]);
+          expectUnreadableUsage(ws, r, file, message);
         });
 
-  it("the process entry: a missing --plan sets exit code 3, not 9, on every agent path", async () => {
+  it("agent script and replay trace: EACCES exits 3 with usage text, no trace, nothing run", async () => {
+    const wsScript = workspace();
+    eacces.paths.add(wsScript.agentFile);
+    const rScript = await planRun(wsScript, { path: "scripted" });
+    expectUnreadableUsage(
+      wsScript,
+      rScript,
+      wsScript.agentFile,
+      /the agent script could not be read/,
+      "agent script",
+    );
+
+    const wsReplay = workspace();
+    eacces.paths.add(wsReplay.replayFile);
+    const rReplay = await planRun(wsReplay, { path: "replay" });
+    expectUnreadableUsage(
+      wsReplay,
+      rReplay,
+      wsReplay.replayFile,
+      /the agent trace could not be read/,
+      "replay trace",
+    );
+  });
+
+  it("the process entry: a missing or EACCES --plan sets exit code 3 with usage text, not 9, on every agent path", async () => {
     for (const path of AGENT_PATHS) {
-      const ws = workspace();
-      const calls: LiveCalls = { client: 0, guest: 0, desktop: 0 };
-      const agent = agentFor(ws, path, calls);
-      let stderr = "";
-      const proc = {
-        exitCode: undefined as number | string | undefined,
-        stdout: { write: () => true } as unknown as NodeJS.WritableStream,
-        stderr: {
-          write: (t: string) => {
-            stderr += t;
-            return true;
-          },
-        } as unknown as NodeJS.WritableStream,
-      };
-      await planRunProcess(
-        [
-          "run",
-          "--plan",
-          join(ws.work, "no-such-plan.json"),
-          "--evidence-root",
-          ws.evidenceRoot,
-          "--run",
-          RUN_ID,
-          ...agent.argv,
-          "--approve-all",
-          "--trace",
-          join(ws.out, "trace.json"),
-          "--first-run",
-        ],
-        proc,
-        agent.live,
-      );
-      expect(proc.exitCode, path).toBe(PLAN_RUN_EXIT.USAGE);
-      expect(stderr, path).toMatch(/the plan file could not be read/);
-      expect(exists(join(ws.out, "trace.json"))).toBe(false);
-      expect(calls).toEqual({ client: 0, guest: 0, desktop: 0 });
+      const wsMissing = workspace();
+      await expectProcessPlanUsage(wsMissing, path, join(wsMissing.work, "no-such-plan.json"));
+
+      const wsEacces = workspace();
+      eacces.paths.add(wsEacces.planFile);
+      await expectProcessPlanUsage(wsEacces, path, wsEacces.planFile);
+      eacces.paths.clear();
     }
   });
 
-  it("control: the same invocations with readable files get past the arguments", async () => {
-    for (const [flag, options] of INPUTS) {
+  it("#1293: real chmod 000 on disk exits 3 with usage text on every agent path (drops caps if root)", async () => {
+    const probeWs = workspace();
+    lockNoRead(probeWs.planFile);
+    expect(eacces.paths.size).toBe(0);
+    let osEnforcesInProcess = false;
+    try {
+      readFileSync(probeWs.planFile, "utf8");
+    } catch (error) {
+      osEnforcesInProcess = (error as NodeJS.ErrnoException)?.code === "EACCES";
+    }
+
+    if (osEnforcesInProcess) {
+      // Non-root (or root without CAP_DAC_OVERRIDE): kernel enforces mode 000 in-process.
+      for (const path of AGENT_PATHS) {
+        const ws = workspace();
+        lockNoRead(ws.planFile);
+        const r = await planRun(ws, { path });
+        expectUnreadableUsage(ws, r, ws.planFile, /the plan file could not be read/, path);
+        await expectProcessPlanUsage(ws, path, ws.planFile);
+      }
+      for (const [flag, validOf, options, message] of INPUTS) {
+        const ws = workspace();
+        const file = lockNoRead(validOf(ws));
+        const r = await planRun(ws, options(ws, file));
+        expectUnreadableUsage(ws, r, file, message, `chmod 000 ${flag}`);
+      }
+      const wsScript = workspace();
+      lockNoRead(wsScript.agentFile);
+      expectUnreadableUsage(
+        wsScript,
+        await planRun(wsScript, { path: "scripted" }),
+        wsScript.agentFile,
+        /the agent script could not be read/,
+        "chmod 000 agent script",
+      );
+      const wsReplay = workspace();
+      lockNoRead(wsReplay.replayFile);
+      expectUnreadableUsage(
+        wsReplay,
+        await planRun(wsReplay, { path: "replay" }),
+        wsReplay.replayFile,
+        /the agent trace could not be read/,
+        "chmod 000 replay trace",
+      );
+      return;
+    }
+
+    // Root with CAP_DAC_OVERRIDE (e.g. Linux root container): drop the file-override capabilities
+    // and drive the real CLI entry so mode 000 is enforced by the kernel.
+    const drop = ["setpriv", "--bounding-set", "-dac_override,-dac_read_search", "--"] as const;
+    const control = spawnSync(drop[0], [...drop.slice(1), "cat", probeWs.planFile], {
+      encoding: "utf8",
+    });
+    expect(control.status, "control read under dropped caps must fail").not.toBe(0);
+    expect(control.stderr).toMatch(/permission denied/i);
+
+    const tsx = join(REPO, "node_modules", ".bin", "tsx");
+    const entry = join(REPO, "scripts", "myco-plan.ts");
+    const childTmp = tempDir("t-");
+    const cleanEnv = {
+      PATH: process.env.PATH ?? "/usr/bin:/bin",
+      HOME: probeWs.work,
+      TMPDIR: childTmp,
+      [SEAL_STORE_ENV]: store,
+    };
+    const runShell = (argv: readonly string[]) =>
+      spawnSync(drop[0], [...drop.slice(1), tsx, entry, ...argv], {
+        cwd: REPO,
+        encoding: "utf8",
+        timeout: 30_000,
+        env: cleanEnv,
+      });
+
+    const baseArgs = (
+      ws: Workspace,
+      source: readonly string[],
+      agentArgv: readonly string[],
+      approval: readonly string[] = ["--approve-all"],
+    ) => [
+      "run",
+      ...source,
+      "--evidence-root",
+      ws.evidenceRoot,
+      "--run",
+      RUN_ID,
+      ...agentArgv,
+      ...approval,
+      "--trace",
+      join(ws.out, "t.json"),
+    ];
+    const shellPaths: readonly [string, (ws: Workspace) => string[]][] = [
+      ["scripted", (ws) => ["--agent", `scripted:${ws.agentFile}`]],
+      [
+        "replay",
+        (ws) => [
+          "--agent",
+          "real",
+          "--agent-kind",
+          KIND,
+          "--model",
+          MODEL,
+          "--replay",
+          ws.replayFile,
+        ],
+      ],
+      [
+        "live (API)",
+        (ws) => [
+          "--agent",
+          "real",
+          "--agent-kind",
+          KIND,
+          "--model",
+          MODEL,
+          "--live",
+          "--secrets-file",
+          ws.secretsFile,
+          "--spend-cap-usd",
+          "1",
+          "--policy-config",
+          ws.policyFile,
+          "--guest-vm",
+          ws.vmDir,
+        ],
+      ],
+      [
+        "live (subscription)",
+        (ws) => [
+          "--agent",
+          "real",
+          "--agent-kind",
+          KIND,
+          "--model",
+          SUBSCRIPTION_MODEL,
+          "--live",
+          "--model-route",
+          MODEL_ROUTE_FLAG_VALUE,
+          "--policy-config",
+          ws.policyFile,
+          "--guest-vm",
+          ws.vmDir,
+        ],
+      ],
+    ];
+    const shellCases: readonly [
+      string,
+      (ws: Workspace) => { argv: string[]; file: string },
+      RegExp,
+    ][] = [
+      ...shellPaths.map(
+        ([name, agentArgv]): [
+          string,
+          (ws: Workspace) => { argv: string[]; file: string },
+          RegExp,
+        ] => [
+          `${name} --plan`,
+          (ws) => ({
+            file: lockNoRead(ws.planFile),
+            argv: baseArgs(ws, ["--plan", ws.planFile], agentArgv(ws)),
+          }),
+          /the plan file could not be read/,
+        ],
+      ),
+      [
+        "scripted --approvals",
+        (ws) => ({
+          file: lockNoRead(ws.approvalsFile),
+          argv: baseArgs(
+            ws,
+            ["--plan", ws.planFile],
+            ["--agent", `scripted:${ws.agentFile}`],
+            ["--approvals", ws.approvalsFile],
+          ),
+        }),
+        /the approvals file could not be read/,
+      ],
+      [
+        "scripted --recorded",
+        (ws) => ({
+          file: lockNoRead(ws.recordedFile),
+          argv: baseArgs(
+            ws,
+            ["--recorded", ws.recordedFile, "--goal", GOAL],
+            ["--agent", `scripted:${ws.agentFile}`],
+          ),
+        }),
+        /the recording file could not be read/,
+      ],
+      [
+        "scripted agent script",
+        (ws) => ({
+          file: lockNoRead(ws.agentFile),
+          argv: baseArgs(ws, ["--plan", ws.planFile], ["--agent", `scripted:${ws.agentFile}`]),
+        }),
+        /the agent script could not be read/,
+      ],
+      [
+        "replay agent trace",
+        (ws) => ({
+          file: lockNoRead(ws.replayFile),
+          argv: baseArgs(
+            ws,
+            ["--plan", ws.planFile],
+            ["--agent", "real", "--agent-kind", KIND, "--model", MODEL, "--replay", ws.replayFile],
+          ),
+        }),
+        /the agent trace could not be read/,
+      ],
+    ];
+
+    for (const [label, build, message] of shellCases) {
       const ws = workspace();
-      const file =
-        flag === "--plan"
-          ? ws.planFile
-          : flag === "--approvals"
-            ? ws.approvalsFile
-            : ws.recordedFile;
-      const r = await planRun(ws, options(ws, file));
+      const { argv, file } = build(ws);
+      const r = runShell(argv);
+      expect(r.status, `${label}: ${r.stderr}`).toBe(PLAN_RUN_EXIT.USAGE);
+      expect(r.stderr, label).toMatch(message);
+      expect(r.stderr, label).toContain(PLAN_RUN_USAGE);
+      expect(r.stderr, label).not.toContain(file);
+      expect(r.stdout, label).toBe("");
+      expect(exists(join(ws.out, "t.json")), label).toBe(false);
+    }
+  }, 60_000);
+
+  it("control: the same invocations with readable files get past the arguments", async () => {
+    for (const [flag, validOf, options] of INPUTS) {
+      const ws = workspace();
+      const r = await planRun(ws, options(ws, validOf(ws)));
       expect(r.code, flag).toBe(PLAN_RUN_EXIT.ALL_VERIFIED);
     }
   });
