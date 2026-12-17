@@ -1,0 +1,142 @@
+{
+  "issue": 1411,
+  "role": "second independent R2 gate-spec author (instruction-only)",
+  "sessionId": "session_019w1BcJC8wQpqJjZ6HWZy5p",
+  "neverOpened700Derived": true,
+  "statement": "This author never opened #700-derived material, another author's specs, any GitHub issue, PR or comment, OSWorld's repository or task files, or any file outside the brief's allowed list. The only task data used is src/gate/osworld-r2-spec-inputs.jsonl.",
+  "branch": "r2-specs-authoring-v2",
+  "baseSha": "d83cc5af9b2bd76a3b72bf85767dfba949c11bb6",
+  "specsHeadSha": "PENDING",
+  "commits": [],
+  "headNote": "the commit that adds this record's SHAs is the branch head; its SHA is given in the #1411 post",
+  "tasksJson": "src/gate/osworld-r2-tasks.json",
+  "tasksJsonSha256": "6427d1073e6dbd077cf1c2aeb3e904178417f21d033af537cabaedeb657e3030",
+  "filesOpened": [
+    "CLAUDE.md",
+    "AGENTS.md",
+    "package.json",
+    "src/gate/osworld-r2-spec-inputs.jsonl",
+    "src/gate/osworld-instruction.ts",
+    "src/gate/osworld-vocabulary.ts",
+    "src/gate/families.ts (lines 1-140)",
+    "src/gate/text-document.ts",
+    "src/gate/tasks.ts",
+    "src/gate/gate.ts (lines 54-62, 129-178, by search)",
+    "src/gate/pptx-document.ts (lines 40-125, 328-390)",
+    "src/gate/osworld-seed-diff.ts (lines 420-567)",
+    "scripts/build-osworld-instruction-specs.ts",
+    "test/gate/ooxml-fixtures.ts",
+    "test/gate/osworld-instruction.test.ts (lines 1-60)",
+    "test/gate/cli-robustness.test.ts (lines 170-190)",
+    "test/gate/helpers.ts (export list only, by search)",
+    "src/gate/docx-document.ts (export list and search hits only)",
+    "src/gate/api.ts, calc-document.ts, corrections.ts, cross-app.ts, cross-app-demo.ts (search hits for highlight/digest/csv only)",
+    "scripts/build-osworld-r2-specs.ts (written by this author)",
+    "test/gate/osworld-r2-specs.test.ts (written by this author)",
+    "src/gate/osworld-r2-tasks.json (written by the builder)"
+  ],
+  "notOpenedButWanted": [
+    "docs/gate-hook.md does not exist on this tree; no other gate doc was opened"
+  ],
+  "assumptions": [
+    "A spec has checks when the instruction states at least one attribute a reader supports; content the gate cannot know (values from files it does not hold) is named in the spec's limits. A spec is uncertain when no stated attribute is checkable.",
+    "INPUT_IDENTITY is used where the answer's content comes from a named input file the gate does not hold; SEED_RELATIVE where it comes from the opened document itself but the output is another format the seed diff cannot compare.",
+    "A bare output file name with no folder (result.txt) is taken to be beside the opened document (the Desktop); a file saved elsewhere is missing, which the gate answers uncertain, never refuted.",
+    "The five snake_case field names of d9b7c649 are taken as the header row in the order named.",
+    "Specs on a new file carry no seed; only an edit in place of the setup's opened document carries one (778efd0a)."
+  ],
+  "mutants": [
+    "M1 a task dropped",
+    "M2 a task listed twice",
+    "M3 a spec bound to another instruction digest",
+    "M4 a header compared case-insensitively (Year -> year)",
+    "M5 a stated header column left open (Success Rate dropped)",
+    "M6 a highlight colour the instruction does not name",
+    "M7 the highlighted word's case changed (iliad)",
+    "M8 the edit in place loses its sealed seed",
+    "M9 the media extension changed (.mp3)",
+    "M10 the line count loosened (2)",
+    "M11 the font size changed (12 pt)",
+    "M12 the state file moved to another folder",
+    "M13 an image output given another uncertain reason",
+    "M14 a header's case changed (CC -> cc)",
+    "M15 the seed points at another task's document"
+  ],
+  "tasks": [
+    { "taskId": "00fa164e-2612-4439-992e-157d019a8436", "uncertain": "INPUT_IDENTITY" },
+    { "taskId": "02ce9a50-7af2-47ed-8596-af0c230501f8", "uncertain": "NO_READER_FOR_OUTPUT" },
+    { "taskId": "09a37c51-e625-49f4-a514-20a773797a8a", "uncertain": "NO_READER_FOR_OUTPUT" },
+    { "taskId": "185f29bd-5da0-40a6-b69c-ba7f4e0324ef", "uncertain": "NO_READER_FOR_OUTPUT" },
+    { "taskId": "1f18aa87-af6f-41ef-9853-cdb8f32ebdea", "uncertain": "INPUT_IDENTITY" },
+    { "taskId": "20236825-b5df-46e7-89bf-62e1d640a897", "uncertain": "INPUT_IDENTITY" },
+    { "taskId": "227d2f97-562b-4ccb-ae47-a5ec9e142fbb", "uncertain": "INPUT_IDENTITY" },
+    { "taskId": "2b9493d7-49b8-493a-a71b-56cd1f4d6908", "uncertain": "NOT_PERSISTED" },
+    { "taskId": "3680a5ee-6870-426a-a997-eba929a0d25c", "uncertain": "INPUT_IDENTITY" },
+    { "taskId": "3a93cae4-ad3e-403e-8c12-65303b271818", "uncertain": "TARGET_UNDETERMINED" },
+    { "taskId": "415ef462-bed3-493a-ac36-ca8c6d23bf1b", "uncertain": "INPUT_IDENTITY" },
+    { "taskId": "47f7c0ce-a5fb-4100-a5e6-65cd0e7429e5", "uncertain": "INPUT_IDENTITY" },
+    { "taskId": "4c26e3f3-3a14-4d86-b44a-d3cedebbb487", "uncertain": "NO_READER_FOR_OUTPUT" },
+    { "taskId": "51f5801c-18b3-4f25-b0c3-02f85507a078", "uncertain": "SEED_RELATIVE" },
+    {
+      "taskId": "5bc63fb9-276a-4439-a7c1-9dc76401737f",
+      "checks": [{ "check": "docx.highlight", "covers": "Highlight the all the \"Iliad\" word" }]
+    },
+    { "taskId": "5df7b33a-9f77-4101-823e-02f863e1c1ae", "uncertain": "NO_READER_FOR_OUTPUT" },
+    { "taskId": "6d72aad6-187a-4392-a4c4-ed87269c51cf", "uncertain": "NO_READER_FOR_OUTPUT" },
+    {
+      "taskId": "778efd0a-153f-4842-9214-f05fc176b877",
+      "checks": [
+        {
+          "check": "pptx.media",
+          "covers": "extract the audio to planet.wav and use it as background music for this slideshow"
+        }
+      ]
+    },
+    {
+      "taskId": "7e287123-70ca-47b9-8521-47db09b69b14",
+      "checks": [
+        {
+          "check": "xlsx.headerRow",
+          "covers": "Organize the results in a table with headers \"Year\", \"#Applied\", \"#Supported\", and \"Success Rate\""
+        }
+      ]
+    },
+    {
+      "taskId": "7f35355e-02a6-45b5-b140-f0be698bcf85",
+      "checks": [
+        { "check": "text.lineCount", "covers": "Save only the numeric result in \"result.txt\"" }
+      ]
+    },
+    { "taskId": "81c425f5-78f3-4771-afd6-3d2973825947", "uncertain": "SEED_RELATIVE" },
+    { "taskId": "869de13e-bef9-4b91-ba51-f6708c40b096", "uncertain": "NO_READER_FOR_OUTPUT" },
+    { "taskId": "881deb30-9549-4583-a841-8270c65f2a17", "uncertain": "INPUT_IDENTITY" },
+    { "taskId": "8df7e444-8e06-4f93-8a1a-c5c974269d82", "uncertain": "TARGET_UNDETERMINED" },
+    { "taskId": "8e116af7-7db7-4e35-a68b-b0939c066c78", "uncertain": "INPUT_IDENTITY" },
+    {
+      "taskId": "98e8e339-5f91-4ed2-b2b2-12647cb134f4",
+      "checks": [
+        {
+          "check": "docx.runs",
+          "covers": "Ensure to set the overall font size of the document to 10"
+        }
+      ]
+    },
+    { "taskId": "b5062e3e-641c-4e3a-907b-ac864d2e7652", "uncertain": "INPUT_IDENTITY" },
+    { "taskId": "bb83cab4-e5c7-42c7-a67b-e46068032b86", "uncertain": "SEED_RELATIVE" },
+    { "taskId": "bc2b57f3-686d-4ec9-87ce-edf850b7e442", "uncertain": "TARGET_UNDETERMINED" },
+    { "taskId": "c867c42d-a52d-4a24-8ae3-f75d256b5618", "uncertain": "INPUT_IDENTITY" },
+    {
+      "taskId": "d9b7c649-c975-4f53-88f5-940b29c47247",
+      "checks": [
+        {
+          "check": "xlsx.headerRow",
+          "covers": "storing the sender_name, sender_address, subject, CC, and number_of_attachments"
+        }
+      ]
+    },
+    { "taskId": "eb303e01-261e-4972-8c07-c9b4e7a4922a", "uncertain": "INPUT_IDENTITY" },
+    { "taskId": "ee9a3c83-f437-4879-8918-be5efbb9fac7", "uncertain": "SEED_RELATIVE" },
+    { "taskId": "f5c13cdd-205c-4719-a562-348ae5cd1d91", "uncertain": "NOT_PERSISTED" },
+    { "taskId": "f7dfbef3-7697-431c-883a-db8583a4e4f9", "uncertain": "NO_READER_FOR_OUTPUT" }
+  ]
+}
