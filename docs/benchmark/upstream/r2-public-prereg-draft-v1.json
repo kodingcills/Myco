@@ -1323,6 +1323,9 @@
   },
   "harness": {
     "unchangedFromV7": "OSWorld at the pin (desktop_env, its controller and DesktopEnv.evaluate), the myco-fleet provider, the patched runner and the headless Claude Code route as registered in v7 harness and agentRunner, except where fidelityGapControls says otherwise. Every other digest that v7 pins (runner image, route modules, DONE hook, reader modules) is re-pinned at freeze from the commit that freezes R2; the fleet image is pinned now, in provider (#1316). A run on any other bytes is ungradable.",
+    "runner": {
+      "runnerImageDigest": "sha256:f9c9468333bf12faff404a3a242e1b7067160962cf55289d67a7985f5c1357b6"
+    },
     "provider": {
       "name": "myco-fleet",
       "adapter": "src/benchmark/upstream/fleet/myco_fleet_provider.py",
