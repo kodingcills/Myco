@@ -3,6 +3,7 @@ import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
+import { spawnInGroup } from "../helpers/spawn-group.ts";
 
 /**
  * Pins the watcher's spend total by RUNNING THE SCRIPT.
@@ -68,36 +69,30 @@ async function runWatcher(
   // detached so the whole group can be signalled: the script's own `sleep 300`
   // keeps the stdout pipe open, so killing only bash leaves the test waiting for
   // a close that never arrives.
-  const child = spawn("bash", [SCRIPT, dir, limit, "20", prior], {
+  const group = spawnInGroup("bash", [SCRIPT, dir, limit, "20", prior], {
     env: { ...process.env, PATH: process.env.PATH },
     stdio: ["ignore", "pipe", "pipe"],
-    detached: true,
   });
   let out = "";
-  const done = new Promise<number>((resolve) => {
-    // The script either exits on its own (trigger paths: 9 or 10) or loops
-    // forever (no trigger), so a timeout is the "kept running" outcome. Killing
-    // on the first report line would destroy the exit status the trigger tests
-    // assert on - which is exactly what happened on the first attempt here.
-    const killGroup = () => {
-      try {
-        if (child.pid) process.kill(-child.pid, "SIGKILL");
-      } catch {
-        /* already gone */
-      }
-    };
-    const killTimer = setTimeout(killGroup, 4000);
-    child.stdout.on("data", (d) => {
-      out += String(d);
-    });
-    child.on("close", (code) => {
-      clearTimeout(killTimer);
-      killGroup();
-      resolve(code ?? 0);
-    });
+  group.child.stdout?.on("data", (d) => {
+    out += String(d);
   });
-  const code = await done;
-  stub.kill("SIGKILL");
+  // The script either exits on its own (trigger paths: 9 or 10) or loops
+  // forever (no trigger), so a timeout is the "kept running" outcome. Killing
+  // on the first report line would destroy the exit status the trigger tests
+  // assert on - which is exactly what happened on the first attempt here.
+  const killTimer = setTimeout(() => {
+    void group.signalGroup("SIGKILL");
+  }, 4000);
+  let code = 0;
+  try {
+    const status = await group.closed;
+    code = status.code ?? 0;
+  } finally {
+    clearTimeout(killTimer);
+    await group.reap({ timeoutMs: 5_000 });
+    stub.kill("SIGKILL");
+  }
   return { out, code };
 }
 

@@ -6,7 +6,7 @@
  * exits. No VM, Docker, model call, VM lock or real driver is touched. The mutation block applies
  * mutants to copies of the watchdog and checks that a case here fails.
  */
-import { type ChildProcess, spawn, spawnSync } from "node:child_process";
+import { type ChildProcess, spawnSync } from "node:child_process";
 import {
   chmodSync,
   existsSync,
@@ -21,6 +21,7 @@ import {
 import { tmpdir } from "node:os";
 import { delimiter, join, resolve } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
+import { reapAllGroups, spawnInGroup } from "../helpers/spawn-group.ts";
 
 const ROOT = resolve(import.meta.dirname, "../..");
 const WATCHDOG = join(ROOT, "scripts/r1-evidence-watchdog.sh");
@@ -120,7 +121,6 @@ interface Fixture {
 }
 
 const made: Fixture[] = [];
-const running: ChildProcess[] = [];
 const mutantDirs: string[] = [];
 
 function fixture(opts: { env?: Record<string, string>; driver?: boolean } = {}): Fixture {
@@ -220,30 +220,29 @@ function run(
   script = WATCHDOG,
   during?: (child: ChildProcess) => Promise<void> | void,
 ): Promise<Run> {
-  const child = spawn("bash", [script, ...f.args], {
+  const group = spawnInGroup("bash", [script, ...f.args], {
     env: f.env,
     stdio: ["ignore", "ignore", "pipe"],
   });
-  running.push(child);
   let stderr = "";
-  child.stderr?.on("data", (d) => {
+  group.child.stderr?.on("data", (d) => {
     stderr += d;
   });
-  const done = new Promise<number | null>((r) => child.on("close", (code) => r(code)));
+  const done = group.closed.then((s) => s.code);
   return (async () => {
     if (during) {
       await Promise.race([waitFor(join(f.stub, "started")), done]);
-      await during(child);
+      await during(group.child);
     }
     const code = await done;
-    return { code, stderr, log: readLog(f), watchdogPid: child.pid as number };
+    return { code, stderr, log: readLog(f), watchdogPid: group.pid as number };
   })();
 }
 
 const endLine = (log: string) => log.split("\n").filter((l) => l.includes(" WATCHDOG END "));
 
-afterEach(() => {
-  for (const c of running.splice(0)) if (c.exitCode === null) c.kill("SIGKILL");
+afterEach(async () => {
+  await reapAllGroups({ timeoutMs: 10_000 });
   for (const f of made.splice(0)) {
     for (const pid of stubPids(f)) {
       try {
@@ -533,13 +532,13 @@ async function signalInSignalNoteIgnored(script = WATCHDOG): Promise<boolean> {
  */
 async function groupSigintActedOn(bash: string): Promise<boolean> {
   const f = fixture({ env: { STUB_SLEEP: "300", MYCO_R1_WATCHDOG_KILL_GRACE_S: "5" } });
-  const child = spawn(bash, [WATCHDOG, ...f.args], { env: f.env, stdio: "ignore", detached: true });
-  running.push(child);
-  const done = new Promise<number | null>((r) => child.on("close", (code) => r(code)));
+  const group = spawnInGroup(bash, [WATCHDOG, ...f.args], { env: f.env, stdio: "ignore" });
+  const done = group.closed.then((s) => s.code);
   await waitFor(join(f.stub, "started"));
   const [pid] = ids(f);
-  process.kill(-(child.pid as number), "SIGINT");
-  const code = await endsWithin(done, 30_000, f, [child.pid as number, pid as number]);
+  await group.signalGroup("SIGINT");
+  const code = await endsWithin(done, 30_000, f, [group.pid as number, pid as number]);
+  await group.reap({ timeoutMs: 5_000 });
   const log = readLog(f);
   return (
     code === 130 &&
@@ -679,17 +678,16 @@ describe("r1-evidence-watchdog.sh signalled", SLOW, () => {
     // A 5 s kill grace: a driver that outlived the watchdog's SIGTERM fails the driver_exit=143
     // check below within seconds, instead of hiding behind the default 120 s grace (#1166).
     const f = fixture({ env: { STUB_SLEEP: "300", MYCO_R1_WATCHDOG_KILL_GRACE_S: "5" } });
-    const child = spawn("bash", [WATCHDOG, ...f.args], {
+    const group = spawnInGroup("bash", [WATCHDOG, ...f.args], {
       env: f.env,
       stdio: "ignore",
-      detached: true,
     });
-    running.push(child);
-    const done = new Promise<number | null>((r) => child.on("close", (code) => r(code)));
+    const done = group.closed.then((s) => s.code);
     await waitFor(join(f.stub, "started"));
     const [pid] = ids(f);
-    process.kill(-(child.pid as number), "SIGINT");
-    expect(await endsWithin(done, 30_000, f, [child.pid as number, pid as number])).toBe(130);
+    await group.signalGroup("SIGINT");
+    expect(await endsWithin(done, 30_000, f, [group.pid as number, pid as number])).toBe(130);
+    await group.reap({ timeoutMs: 5_000 });
     const log = readLog(f);
     expect(log).toContain("WATCHDOG SIGNAL INT");
     // The driver was stopped by the watchdog's SIGTERM, not by the group SIGINT.

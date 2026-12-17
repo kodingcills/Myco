@@ -5,7 +5,6 @@
  * driver do), a four-task fake pre-registration, and df, colima and uptime shadowed on PATH. No
  * VM, Docker, model call, VM lock or real driver is touched.
  */
-import { type ChildProcess, spawn } from "node:child_process";
 import {
   chmodSync,
   existsSync,
@@ -20,6 +19,7 @@ import { tmpdir } from "node:os";
 import { delimiter, join, resolve } from "node:path";
 import { afterAll, afterEach, describe, expect, it, onTestFinished } from "vitest";
 import { classifyTraj, classifyTrial } from "../../scripts/r1-supervise-classify.ts";
+import { reapAllGroups, spawnInGroup } from "../helpers/spawn-group.ts";
 
 const ROOT = resolve(import.meta.dirname, "../..");
 const SUPERVISE = join(ROOT, "scripts/r1-supervise.sh");
@@ -122,57 +122,6 @@ echo "10:00  up 1 day, 2 users, load averages: $load 1.00 1.00"
 let dir = "";
 /** Every temp dir this file made (a test may call setup() more than once). */
 const dirs: string[] = [];
-/**
- * Every supervisor the tests start runs as the leader of its own process group (`detached`).
- * The stub watchdog it starts with nohup, and that stub's `sleep`, stay in that group even when
- * a test SIGKILLs the supervisor or the stub on purpose, so killing the group reaps them all.
- * Without it a stub left sleeping after a test wakes later and recreates its results directory
- * under a sandbox the leak guard has already removed (#1234).
- */
-const groups = new Set<number>();
-const children: ChildProcess[] = [];
-
-function groupAlive(pgid: number): boolean {
-  try {
-    process.kill(-pgid, 0);
-    return true;
-  } catch (err) {
-    return (err as NodeJS.ErrnoException).code === "EPERM";
-  }
-}
-
-/** SIGKILL every process group the tests started, then wait (bounded) until each is gone. */
-async function reapGroups(timeoutMs = 10_000): Promise<void> {
-  for (const pgid of groups) {
-    try {
-      process.kill(-pgid, "SIGKILL");
-    } catch {
-      // already gone
-    }
-  }
-  const t0 = Date.now();
-  while ([...groups].some(groupAlive)) {
-    if (Date.now() - t0 > timeoutMs) {
-      throw new Error(
-        `process groups still alive after ${timeoutMs} ms: ${[...groups].filter(groupAlive).join(", ")}`,
-      );
-    }
-    await new Promise((r) => setTimeout(r, 50));
-  }
-  groups.clear();
-  children.length = 0;
-}
-
-/** Synchronous last resort if the worker exits before the hooks run. */
-process.on("exit", () => {
-  for (const pgid of groups) {
-    try {
-      process.kill(-pgid, "SIGKILL");
-    } catch {
-      // already gone
-    }
-  }
-});
 
 function setup() {
   dir = mkdtempSync(join(tmpdir(), "myco-supervise-test-"));
@@ -228,18 +177,16 @@ function start(e: Env, extra: Record<string, string | undefined> = {}, tasks = e
     ...extra,
   };
   for (const [k, v] of Object.entries(all)) if (v !== undefined) env[k] = v;
-  const child = spawn(
+  const group = spawnInGroup(
     "bash",
     [SUPERVISE, e.myco, e.prereg, tasks, "img@sha256:abc", e.results, "mr1t", "/opt/gate {taskId}"],
-    { env, stdio: ["ignore", "ignore", "pipe"], detached: true },
+    { env, stdio: ["ignore", "ignore", "pipe"] },
   );
-  children.push(child);
-  if (child.pid !== undefined) groups.add(child.pid);
   // Reap this spawn's group when its test ends, pass, fail or timeout (afterEach and afterAll
   // reap every group again).
-  onTestFinished(() => reapGroups());
-  const exited = new Promise<number | null>((res) => child.on("exit", (code) => res(code)));
-  return { child, exited };
+  onTestFinished(() => reapAllGroups());
+  const exited = group.exited.then((status) => status.code);
+  return { child: group.child, exited };
 }
 
 const read = (p: string) => (existsSync(p) ? readFileSync(p, "utf8") : "");
@@ -299,7 +246,7 @@ const ALL_PAIRS = TASKS.flatMap((t) => ARMS.map((a) => `${t} ${a}`)).sort();
 
 async function cleanUp(): Promise<void> {
   try {
-    await reapGroups();
+    await reapAllGroups();
   } finally {
     for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true });
     dir = "";
