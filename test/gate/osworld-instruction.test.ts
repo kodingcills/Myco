@@ -26,6 +26,10 @@ import {
   osworldInstructionFamily,
   UNCERTAIN_REASONS,
 } from "../../src/gate/osworld-instruction.ts";
+import {
+  osworldInstructionVocabularyFamily,
+  usesV3Vocabulary,
+} from "../../src/gate/osworld-vocabulary.ts";
 import { loadTasksFile } from "../../src/gate/tasks.ts";
 import { tempRoot, V2_FAMILIES, writeState } from "./helpers.ts";
 import {
@@ -126,9 +130,14 @@ describe("coverage (#1184): one spec per HF-dependent task, bound to its instruc
   });
 
   it("every spec validates, names its reader, and is either checks or uncertain-with-reason", () => {
-    // The live gate runs version 3 (post-R1, #1186), built on version 2's spec rules.
-    expect(FAMILIES.get("osworld-instruction")).toBe(osworldInstructionFailClosedFamily);
+    // The live gate runs version 4 (#1411): version 3 (post-R1, #1186, built on version 2's spec
+    // rules) plus the R2 vocabulary, handing every version 3 spec to version 3 itself.
+    expect(FAMILIES.get("osworld-instruction")).toBe(osworldInstructionVocabularyFamily);
     expect(osworldInstructionFailClosedFamily.checkSpec).toBe(osworldInstructionFamily.checkSpec);
+    for (const e of instructionEntries) {
+      expect(usesV3Vocabulary(e.spec), e.id).toBe(true);
+      expect(osworldInstructionVocabularyFamily.checkSpec(e.spec), e.id).toBeUndefined();
+    }
     for (const e of instructionEntries) {
       expect(registry.get(e.id)?.family, e.id).toBe(osworldInstructionFamily);
       const spec = e.spec as InstructionSpec;
