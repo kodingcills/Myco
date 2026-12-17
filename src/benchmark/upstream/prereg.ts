@@ -196,6 +196,23 @@ export const R1_BUDGET_CAP = { maxSteps: 50, taskWallClockS: 1800 } as const;
 export const R1_CURRENT_PREREG = "docs/benchmark/upstream/r1-public-prereg-v7.json";
 
 /**
+ * #1399: the R2 pre-registration R2 trials run under, as `R1_CURRENT_PREREG` is R1's. R2 mode of
+ * the evidence driver (`scripts/r1-evidence-drive.sh`) tells its stamp check
+ * (`scripts/r1-stamp-check.ts`) to read this file instead of R1's, so a desktop is held to its
+ * `harness.provider.imageDigest` (exit 30) and the runner image to its
+ * `harness.runner.runnerImageDigest` (exit 33). The choice is the driver's mode, passed on argv,
+ * never anything the runner can write (the run dir, the stamp or the ledger).
+ *
+ * It names the unfrozen draft (status `draft`): R2 is not frozen yet, and until it is every R2
+ * trial is plumbing, never evidence (CLAUDE.md section 6), whatever its stamp check says. The
+ * draft pins the fleet image (#1316) but no runner image digest yet (its `unchangedFromV7`: that
+ * digest is re-pinned at freeze), so R2 mode's runner check fails closed
+ * (`RUNNER_IMAGE_DIGEST_NOT_IN_PREREG`, exit 35) while this names the draft. Freezing R2 swaps this
+ * constant for the frozen file's path; no pre-registration file is edited for it.
+ */
+export const R2_CURRENT_PREREG = "docs/benchmark/upstream/r2-public-prereg-draft-v1.json";
+
+/**
  * #1186 round 3 (N9): the current pre-registration's `harness.runner.runnerImageDigest`, read
  * from this checkout (`repoRoot`, default the repository this module sits in), as the grader's
  * runner check takes it. Whatever is there is returned unvalidated (`runnerImageProblems` refuses
