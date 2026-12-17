@@ -232,9 +232,10 @@ Runs a plan through operator approval, then the real gate. Approval is never imp
 --parallel: max independent ready steps to run concurrently in each round (1..${MAX_PARALLEL},
         default 1). With 1, behaviour and trace are unchanged (one step per round). With n > 1
         (scripted agent only; refused with --live, --agent real --replay, or --events), each
-        round runs up to n ready steps with disjoint gate-read files (case-folded) at once,
-        deferring any overlapping step to a later round, and waits for every step in the round to
-        finish and (unless its agent threw) be decided before starting the next round.
+        round runs up to n ready steps at once. A step whose files (gate reads and script
+        writes, case-folded) overlap an earlier unverified step in plan order waits for it, so
+        each gate read sees the same writes as at --parallel 1. Each round waits for every step
+        in it to finish and (unless its agent threw) be decided before the next round starts.
 --max-rounds: max rounds (waves) the run may take (default: number of steps). Under --parallel 1
         each round is one step; under --parallel n > 1 a round is one concurrent wave of up to n
         ready steps.
@@ -1035,6 +1036,21 @@ async function loadPlan(source: Source): Promise<ProposePlanResult> {
   return { ok: true, plan: parsed.plan };
 }
 
+/**
+ * Every path a parsed agent script writes for a step (`RunDeps.writeTargets`). A step the text
+ * guard refuses lands nothing in any order (`landWrites` checks every write before it makes
+ * one), so it declares none and costs no parallelism.
+ */
+function scriptWriteTargets(
+  script: AgentScript,
+  guard: (stepId: string, to: string) => string | undefined,
+): (stepId: string) => readonly string[] {
+  return (stepId) => {
+    const targets = (script.get(stepId)?.writes ?? []).map((write) => write.to);
+    return targets.some((to) => guard(stepId, to) !== undefined) ? [] : targets;
+  };
+}
+
 function observedAgent(agent: StepAgent, hooks: PlanRunHooks): StepAgent {
   return {
     performStep(step) {
@@ -1412,6 +1428,12 @@ async function runInvocation(
     gate: observedGate(gate, hooks),
     maxRounds: inv.maxRounds ?? approval.plan.steps.length,
     parallel: inv.parallel,
+    // The scripted agent's writes are known before the run: hand them to the scheduler, so a
+    // write outside the step's registered files (one nested under another step's file, say) is
+    // ordered like a gate read under --parallel n > 1. Unused at --parallel 1.
+    ...(inv.agent.kind === "scripted"
+      ? { writeTargets: scriptWriteTargets(inv.agent.script, guard) }
+      : {}),
     runId: inv.runId,
     ...(events === undefined ? {} : { observer: eventsObserver(events) }),
   });

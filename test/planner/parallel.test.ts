@@ -2480,7 +2480,8 @@ describe("deferral rules (round 2): non-seal stateFiles, nesting, undeterminable
 
   it("R2-2 undeterminable: an invalid spec on a family that reads extra files is deferred, never joined to a wave", async () => {
     // Invalid calc-record-edit spec that still names a fixture: if the scheduler trusted it,
-    // its paths would be {b.csv, f.csv}, disjoint from a.json and c.json.
+    // its paths would be {b.csv, f.csv}, disjoint from a.json and c.json. Undeterminable, it
+    // overlaps every step (#1402): it waits for a, and c (later in plan order) waits for it.
     const plan: Plan = {
       schema: PLAN_SCHEMA,
       steps: [
@@ -2496,8 +2497,8 @@ describe("deferral rules (round 2): non-seal stateFiles, nesting, undeterminable
     expect(outcome).toEqual({ kind: "ALL_VERIFIED" });
     expect(rounds).toEqual([
       [1, "a"],
-      [1, "c"],
       [2, "b"],
+      [3, "c"],
     ]);
   });
 
@@ -2526,8 +2527,9 @@ describe("deferral rules (round 2): non-seal stateFiles, nesting, undeterminable
   });
 
   // R2-3: deferral takes a later disjoint step ahead of the deferred one, so which step stops a
-  // run can differ from parallel 1. What holds: no step is verified by another step's write,
-  // and overlapping steps never share a wave.
+  // run can differ from parallel 1. What holds (#1402): each step's gate read sees the same
+  // writes from other steps as at parallel 1, so a step decided in both runs (here a) gets the
+  // same result.
   it("R2-3 documented reordering: a and b on list.json, c on c.json: parallel 1 stops on b (STEP_REFUTED), parallel 2 and 3 stop on c (STEP_UNCERTAIN)", async () => {
     const plan = parsedPlan([
       todoStep("a", "list.json"),

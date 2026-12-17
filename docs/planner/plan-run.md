@@ -20,12 +20,14 @@ myco plan run (--plan <file> | --recorded <file> --goal <text>)
               [--parallel <n>] [--first-run] [--events <file>]
 ```
 
-`--parallel <n>` runs up to `n` independent ready steps whose gate-read files do not overlap
-concurrently per round (an integer from 1 to 64; default 1). With 1 (or omitted), behaviour,
-output, trace and exit codes are byte-for-byte unchanged. With `n > 1` (scripted agent only;
-refused with `--live`, `--agent real --replay` or `--events`), each round runs a concurrent
-wave of up to `n` ready steps with pairwise disjoint case-folded gate-read files, deferring any
-overlapping step to a later round. See [Parallel execution](#parallel-execution).
+`--parallel <n>` runs up to `n` ready steps concurrently per round (an integer from 1 to 64;
+default 1). With 1 (or omitted), behaviour, output, trace and exit codes are byte-for-byte
+the same as without the flag; the only text that changed is the usage text a `USAGE` refusal
+prints, which now describes `--parallel` and rounds. With `n > 1` (scripted agent only; refused
+with `--live`, `--agent real --replay` or `--events`), two steps whose run-directory files
+overlap (case-folded) never run at the same time, and the later one in plan order never starts
+before the earlier one is verified. So each step's gate read sees the same writes from other
+steps as at `--parallel 1`. See [Parallel execution](#parallel-execution).
 
 `--events` writes the run's events to a new file while the run happens, so it can be
 followed live. See [The events file](#the-events-file).
@@ -1512,21 +1514,31 @@ without approval.
 1) to run independent ready steps concurrently in each round.
 
 - **`--parallel 1` (or omitted).** Behaviour, stdout, stderr, exit codes and trace bytes are
-  byte-for-byte identical to sequential execution.
-- **What a round means, overlapping files, and what `--max-rounds` counts.** Each round is one
-  scheduling wave. At the start of a round, the runner computes the ready set (`nextRunnable`:
-  steps not yet verified whose dependencies are all gate-verified) in the plan's topological
-  order, and selects up to `n` of them whose case-folded gate-read paths (`stateFile`, every
-  path in `stateFiles` including sealed seeds and multi-file snapshots, and any
-  `sealedFixture`) are pairwise disjoint (neither equal nor one nested under another). If a
-  ready step's gate-read paths overlap an earlier step already chosen for the wave, it is
-  deferred to a later wave while non-overlapping ready steps can still join the current wave.
-  A step whose gate-read paths cannot be determined (possible only on a hand-built plan: an
-  unknown family, or an invalid spec on a family that reads extra files) never shares a wave:
-  it is deferred while the wave has another step, and runs alone when it is first in the
-  ready set, so a wave is never empty. The runner executes the wave concurrently (each
-  step with its own agent invocation and its own gate decision) and waits for every step in the
-  wave to settle before deciding whether to start the next round. `--max-rounds` counts rounds
+  byte-for-byte identical to a run without the flag, and to a run before `--parallel` existed,
+  except for the usage text printed on a `USAGE` refusal (it now has the `--parallel` and
+  rounds lines).
+- **A step's paths, and when two steps overlap.** A step's paths are every run-directory file
+  its gate reads (`stateFile`, every path in `stateFiles` including sealed seeds and
+  multi-file snapshots, and any `sealedFixture`) and, for the scripted agent, every `to` path
+  its script writes for that step. A step whose script has a write the write guard
+  (`agentWriteProblem`) refuses lands nothing in any order, so its writes add no paths. Two
+  steps overlap when a path of one, case-folded, equals a path of the other or one is nested
+  under the other. A step whose gate-read paths cannot be determined (possible only on a
+  hand-built `runPlan` plan: an unknown family, or an invalid spec on a family that reads
+  extra files) overlaps every step.
+- **What a round means, the ordering rule, and what `--max-rounds` counts.** Each round is one
+  scheduling wave. At the start of a round, the runner walks every unverified step in the
+  plan's topological order (`validatePlan(plan).order`, the order `--parallel 1` runs them in)
+  and takes up to `n` ready steps (`nextRunnable`: not yet verified, every dependency
+  gate-verified). A ready step is taken only if it overlaps **no earlier unverified step**,
+  whether that earlier step is already in this wave, was passed over in this wave, or is not
+  ready yet. So two overlapping steps never share a wave, and the later one in plan order never
+  starts until the earlier one is verified. A ready step passed over waits for a later wave
+  while non-overlapping ready steps still join this one. The first unverified step in plan
+  order is always ready and overlaps nothing earlier, so a wave is never empty. The runner
+  executes the wave concurrently (each step with its own agent invocation and its own gate
+  decision) and waits for every step in the wave to settle before deciding whether to start
+  the next round. `--max-rounds` counts rounds
   (waves), not individual step invocations: on `examples/planner/plan.json` (`milk` -> `bread`,
   `eggs`, each on its own state file) with `--parallel 2`, round 1 runs `milk` and round 2 runs
   `bread` and `eggs` together, so `--max-rounds 2` ends `ALL_VERIFIED` while `--max-rounds 1`
@@ -1550,23 +1562,43 @@ without approval.
   was refuted or failed: harness faults are never agent outcomes (CLAUDE.md section 6).
   Otherwise, the first non-unlocked step in wave order sets the outcome (`AGENT_FAILED`,
   `STEP_REFUTED`, or `STEP_UNCERTAIN`).
-- **Trust boundaries and shared-state isolation.** `sealReferences`, `--first-run`,
-  `planGate`'s reference digests, `landWrites`'s write guard (`agentWriteProblem`) and disk
-  checks, and dependency gating (`verifiedSteps`) apply to every step in a wave. Because
-  siblings in a wave share the run directory `<evidence-root>/<runId>` and `agentWriteProblem`
-  allows a step to write files registered as its own output, the scheduler's wave-disjointness
-  rule guarantees that two steps with overlapping case-folded gate-read paths (`stateFile`,
-  `stateFiles`, or `sealedFixture`) never run in the same wave; the later step in topological
-  order is deferred to a later wave. A sibling's write therefore cannot satisfy or overwrite
-  another sibling's gate-read file while both are in flight: no step is ever verified by
-  another step's write. Deferral does not preserve `--parallel 1` order. A later disjoint step
-  can run ahead of a deferred one, so the order in which steps run, and so which step stops a
-  run, can differ from `--parallel 1`, as it already can for plain parallelism. For example,
-  with `a` and `b` on `list.json` and `c` on `c.json`, where only `a` writes: `--parallel 1`
-  runs `a` then `b` and stops `STEP_REFUTED` on `b`; `--parallel 2` runs `a` and `c` together
-  and stops `STEP_UNCERTAIN` on `c`, and `b` never runs. Unregistered scratch paths under the
-  run directory are not isolated between siblings in a wave, though the gate only reads
-  registered paths.
+- **Trust boundaries.** `sealReferences`, `--first-run`, `planGate`'s reference digests,
+  `landWrites`'s write guard (`agentWriteProblem`) and disk checks, and dependency gating
+  (`verifiedSteps`) apply to every step in a wave.
+- **What `--parallel n` guarantees (#1402).** Steps share the run directory
+  `<evidence-root>/<runId>`, and `agentWriteProblem` lets two steps that register the same
+  file both write it, so the order of overlapping steps decides what each one's gate reads.
+  The ordering rule keeps that order as at `--parallel 1`: when a step's agent acts and when
+  its gate reads, every earlier overlapping step has landed its writes and no later
+  overlapping step has started. Steps that do not overlap it touch none of its paths. So, for
+  the same plan, agent script and starting run directory, **a step's gate read sees the same
+  writes from other steps at `--parallel n` as at `--parallel 1`**, and:
+  - every step decided at both `--parallel 1` and `--parallel n` gets the same result there: the
+    same verdict (verified, refuted or uncertain) and reason codes, or the same agent failure;
+  - a run ends `ALL_VERIFIED` at `--parallel n` exactly when it does at `--parallel 1`, with
+    the same verified steps, unless `--max-rounds` stops one of them first (each wave runs at
+    least one step, so the default never does).
+
+  This does not mean that no step is ever verified by another step's write. At `--parallel 1`
+  too, an earlier step's write to a shared file can meet a later step's done-check, and the
+  same happens at `--parallel n`. The guarantee holds because the gate (`planGate` over the
+  approved registry) reads only the step's gate-read paths listed above, and the scripted
+  agent writes only the paths its script names. A harness fault (`HARNESS_HALT`) comes from
+  the host, not from the plan or script, and is outside it. A `runPlan` caller with its own
+  agent passes `writeTargets` for any path the agent may write outside the step's registered
+  files; without it the scheduler orders gate-read paths only.
+- **What may still differ: which step stops the run.** A run that does not end
+  `ALL_VERIFIED` stops after the first round with a step that is not verified. At
+  `--parallel n` that round can hold different steps than at `--parallel 1`, so which step
+  stops the run, the outcome and exit code, and which steps were decided at all can differ.
+  Plain parallelism does this with no shared file: with `m`, `x` (depends on `m`) and `y`, each
+  on its own file, where `m` writes its file and `x` and `y` write nothing, `--parallel 1`
+  runs `m` then `x` and stops `STEP_UNCERTAIN` on `x`; `--parallel 2` runs `m` and `y`
+  together and stops `STEP_UNCERTAIN` on `y`. A step
+  passed over does it too: with `a` and `b` on `list.json` and `c` on `c.json`, where only
+  `a` writes, `--parallel 1` runs `a` then `b` and stops `STEP_REFUTED` on `b`; `--parallel 2`
+  runs `a` and `c` together and stops `STEP_UNCERTAIN` on `c`, and `b` never runs. In both
+  examples every step decided in both runs has the same result.
 - **Refusals (exit 3 `USAGE`, nothing run, nothing written):**
   - `--parallel` with a bad value (`0`, negative, non-integer, leading zero, whitespace,
     non-numeric, above 64, missing value, or given twice);
