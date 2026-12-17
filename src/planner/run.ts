@@ -46,7 +46,7 @@
  * model-proposed plan reach the gate's registry only through `approvePlan`, after an injected
  * operator approver has accepted every one of them.
  */
-import type { GateResult, GateVerdict, ReasonCode } from "../gate/api.ts";
+import { type GateResult, type GateVerdict, isSafeId, type ReasonCode } from "../gate/api.ts";
 import { FAMILIES } from "../gate/families.ts";
 import {
   buildRegistry,
@@ -121,8 +121,10 @@ export interface RunDeps {
    * performing `stepId`, beyond the step's registered done-check files. With `parallel > 1` the
    * scheduler orders steps whose paths overlap, these included, as `parallel 1` would. Omitted:
    * the agent is taken to write only its step's registered files. `myco plan run` passes the
-   * scripted agent's `writes[].to`. A throw or anything but a list of strings makes the step
-   * overlap every other step (fail closed). Unused with `parallel === 1`.
+   * scripted agent's `writes[].to`. A throw, anything but a list of strings, or a string that is
+   * not a safe relative path (an empty, `.`-led or `..` segment, a leading or trailing `/`, or a
+   * character outside `[A-Za-z0-9._-]`) makes the step overlap every other step (fail closed).
+   * Unused with `parallel === 1`.
    */
   readonly writeTargets?: (stepId: string) => readonly string[];
   /**
@@ -304,6 +306,11 @@ function stepGatePaths(step: Step): ReadonlySet<string> | null {
   return paths;
 }
 
+/** A `writeTargets` entry the scheduler can compare: a string of safe `/`-separated segments. */
+function isSafeTarget(target: unknown): target is string {
+  return typeof target === "string" && target.split("/").every((segment) => isSafeId(segment));
+}
+
 /**
  * Every run-directory path `step` touches, case-folded: its gate-read paths (`stepGatePaths`)
  * and every path `writeTargets` says its agent may write. `null` when the gate-read paths cannot
@@ -318,9 +325,11 @@ function stepPaths(step: Step, writeTargets: RunDeps["writeTargets"]): ReadonlyS
   } catch {
     return null;
   }
-  // A declaration that is not a list of strings fails closed, as an undeterminable step.
-  if (!Array.isArray(targets) || !targets.every((target) => typeof target === "string"))
-    return null;
+  // A declaration that is not a list of safe relative paths fails closed, as an undeterminable
+  // step. Safe is `isSafeRelative` in `agents.ts` (which imports this module, so it is restated
+  // here): every `/` segment passes `isSafeId`, so no `./`, `..`, empty segment or trailing `/`.
+  // Such a string could name a registered file without matching it as written (N1, #1405).
+  if (!Array.isArray(targets) || !targets.every(isSafeTarget)) return null;
   const paths = new Set(read);
   for (const target of targets as string[]) paths.add(foldPath(target));
   return paths;

@@ -24,6 +24,7 @@ import {
   planGate,
   type RoundTrace,
   type RunOutcome,
+  runApprovedPlan,
   runPlan,
 } from "../../src/planner/run.ts";
 import { agentWriteProblem } from "../../src/planner/seal.ts";
@@ -464,6 +465,90 @@ describe("writeTargets fails closed", () => {
         [2, "b"],
         [3, "c"],
       ]);
+  });
+
+  // Round-1 note N1 (#1405): a string that is not a safe relative path could name a's file
+  // without matching it as written, so it fails closed like a throw. Each spelling below names
+  // a.json (or the run directory); without the check it ordered nothing: [1,a] [1,b] [1,c].
+  it("a declared target that is not a safe relative path makes that step overlap every step", async () => {
+    for (const target of ["./a.json", "sub/../a.json", "a.json/", "/a.json", "", ".", "a.json//"])
+      expect(
+        await roundsWith((id) => (id === "b" ? [target] : [])),
+        JSON.stringify(target),
+      ).toEqual([
+        [1, "a"],
+        [2, "b"],
+        [3, "c"],
+      ]);
+    // Control: a safe target that names a.json in another case still orders b after a only.
+    expect(await roundsWith((id) => (id === "b" ? ["A.JSON"] : []))).toEqual([
+      [1, "a"],
+      [1, "c"],
+      [2, "b"],
+    ]);
+  });
+
+  // Round-1 R1-1 (#1405): with writeTargets given, an undeterminable step still overlaps every
+  // step. Every R2-2 undeterminable test in parallel.test.ts runs without writeTargets, so the
+  // `read === null ||` half of stepPaths was unpinned (kills O16 and O16b).
+  it("R1-1: the R2-2 invalid-spec step stays undeterminable when writeTargets is given", async () => {
+    const handStep = (id: string, family: string, stateFile: string, spec: unknown) =>
+      ({
+        id,
+        instruction: `do ${id}`,
+        dependsOn: [] as string[],
+        doneCheck: { family, stateFile, spec },
+      }) as unknown as Plan["steps"][number];
+    // Invalid calc-record-edit spec that still names a fixture: trusted, its paths would be
+    // {b.csv, f.csv} (plus nothing declared), disjoint from a.json and c.json.
+    const invalidSpecPlan: Plan = {
+      schema: PLAN_SCHEMA,
+      steps: [
+        handStep("a", "todo-items", "a.json", { items: ["a"] }),
+        handStep("b", "calc-record-edit", "b.csv", {
+          fixtureFile: "f.csv",
+          fixtureSha256: "0".repeat(64),
+        }),
+        handStep("c", "todo-items", "c.json", { items: ["c"] }),
+      ],
+    };
+    const res = await runPlan(invalidSpecPlan, {
+      agent: { performStep: () => ({ claim: "done" }) },
+      gate: passGate,
+      maxRounds: 3,
+      parallel: 3,
+      runId: RUN_ID,
+      writeTargets: () => [],
+    });
+    expect(res.outcome).toEqual({ kind: "ALL_VERIFIED" });
+    expect(res.trace.map((r) => [r.round, r.stepId])).toEqual([
+      [1, "a"],
+      [2, "b"],
+      [3, "c"],
+    ]);
+  });
+
+  // Round-1 R1-2 (#1405): runApprovedPlan forwards writeTargets to runPlan (kills O13). b
+  // declares a write nested under a's file, so b must wait for a; dropped, both share round 1.
+  it("R1-2: runApprovedPlan passes writeTargets through, so a declared nested write orders b after a", async () => {
+    const result = await runApprovedPlan(
+      parsedPlan([todoStep("a", "a.json", ["a"], []), todoStep("b", "b.json", ["b"], [])]),
+      {
+        approver: approveAll,
+        agent: { performStep: () => ({ claim: "done" }) },
+        makeGate: () => passGate,
+        maxRounds: 3,
+        parallel: 2,
+        runId: RUN_ID,
+        writeTargets: (id) => (id === "b" ? ["a.json/n.json"] : []),
+      },
+    );
+    if (!result.approved) throw new Error("approval failed");
+    expect(result.outcome).toEqual({ kind: "ALL_VERIFIED" });
+    expect(result.trace.map((r) => [r.round, r.stepId])).toEqual([
+      [1, "a"],
+      [2, "b"],
+    ]);
   });
 });
 

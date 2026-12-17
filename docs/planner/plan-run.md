@@ -1586,7 +1586,11 @@ without approval.
   agent writes only the paths its script names. A harness fault (`HARNESS_HALT`) comes from
   the host, not from the plan or script, and is outside it. A `runPlan` caller with its own
   agent passes `writeTargets` for any path the agent may write outside the step's registered
-  files; without it the scheduler orders gate-read paths only.
+  files; without it the scheduler orders gate-read paths only. A declaration that throws, is
+  not a list of strings, or holds a string that is not a safe relative path (the same rule as
+  a script's `writes[].to`: no empty, `.`-led or `..` segment, so no `./a.json`,
+  `sub/../a.json`, `a.json/` or `""`) makes that step overlap every step, as a step whose
+  gate-read paths cannot be determined does.
 - **What may still differ: which step stops the run.** A run that does not end
   `ALL_VERIFIED` stops after the first round with a step that is not verified. At
   `--parallel n` that round can hold different steps than at `--parallel 1`, so which step
