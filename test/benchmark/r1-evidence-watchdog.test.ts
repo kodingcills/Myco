@@ -301,12 +301,17 @@ async function signalStopsAndEnds(
   );
 }
 
-async function wallCapKills(script = WATCHDOG, ignoreTerm = false): Promise<boolean> {
+async function wallCapKills(
+  script = WATCHDOG,
+  ignoreTerm = false,
+  stubSleep?: string,
+): Promise<boolean> {
   const f = fixture({
     env: {
       MYCO_R1_WATCHDOG_WALL_CAP_S: "2",
       MYCO_R1_WATCHDOG_KILL_GRACE_S: "1",
       ...(ignoreTerm ? { STUB_IGNORE_TERM: "1" } : {}),
+      ...(stubSleep !== undefined ? { STUB_SLEEP: stubSleep } : {}),
     },
   });
   let pids: number[] = [];
@@ -316,15 +321,42 @@ async function wallCapKills(script = WATCHDOG, ignoreTerm = false): Promise<bool
   await new Promise((res) => setTimeout(res, 300));
   const ends = endLine(r.log);
   const exit = ignoreTerm ? 137 : 143;
+  const breach = /WATCHDOG BREACH WALL_CAP elapsed (\d+)s cap 2s/.exec(r.log);
   return (
     pids.length === 2 &&
     r.code === 70 &&
     r.log.includes("WATCHDOG WALL_CAP_OVERRIDE 2s") &&
-    r.log.includes("WATCHDOG BREACH WALL_CAP") &&
+    breach !== null &&
+    Number(breach[1]) >= 2 &&
     (!ignoreTerm || r.log.includes("WATCHDOG STOP SIGKILL to group")) &&
     ends.length === 1 &&
     (ends[0] ?? "").includes(`driver_exit=${exit} reason=WALL_CAP`) &&
     pids.every((p) => !isAlive(p)) &&
+    calls(f).length === 1
+  );
+}
+
+/**
+ * #1299: a test wall-cap override set well above the run's length must not trigger a premature
+ * WALL_CAP breach; the driver runs through at least one monitor tick and exits normally.
+ */
+async function wallCapOverrideAllowsNormalExit(script = WATCHDOG): Promise<boolean> {
+  const f = fixture({
+    env: {
+      MYCO_R1_WATCHDOG_WALL_CAP_S: "300",
+      STUB_SLEEP: "2",
+    },
+  });
+  const r = await run(f, script);
+  const ends = endLine(r.log);
+  return (
+    r.code === 0 &&
+    r.log.includes("WATCHDOG WALL_CAP_OVERRIDE 300s") &&
+    r.log.includes("WATCHDOG LIVE ") &&
+    !r.log.includes("WATCHDOG BREACH WALL_CAP") &&
+    !r.log.includes("WATCHDOG STOP") &&
+    ends.length === 1 &&
+    (ends[0] ?? "").includes("driver_exit=0 reason=DRIVER_EXIT") &&
     calls(f).length === 1
   );
 }
@@ -596,6 +628,10 @@ describe("r1-evidence-watchdog.sh outer bounds", SLOW, () => {
 
   it("sends SIGKILL to a group that ignores SIGTERM after the grace", async () => {
     expect(await wallCapKills(WATCHDOG, true)).toBe(true);
+  });
+
+  it("does not breach the wall cap early when MYCO_R1_WATCHDOG_WALL_CAP_S exceeds the run's length", async () => {
+    expect(await wallCapOverrideAllowsNormalExit()).toBe(true);
   });
 
   it("never SIGKILLs the group after the driver exited 125: its lock keeper outlives the watchdog", async () => {
@@ -888,5 +924,42 @@ describe("r1-evidence-watchdog.sh mutants", SLOW, () => {
       '"$WALL_CAP_EXIT") driver_pid= reason=WALL_CAP',
     );
     expect(await wallCapKills(m)).toBe(false);
+  });
+
+  it("breaching the wall cap at once whenever MYCO_R1_WATCHDOG_WALL_CAP_S is set fails the override normal-exit case (#1299)", async () => {
+    const m = mutant(
+      "premature-wall-cap-override",
+      '    if [ "$elapsed" -ge "$wall_cap" ]; then',
+      '    if [ "$elapsed" -ge "$wall_cap" ] || [ "$wall_cap" != "$WALL_CAP_DEFAULT_S" ]; then',
+    );
+    expect(await wallCapOverrideAllowsNormalExit(m)).toBe(false);
+  });
+
+  it("comparing elapsed with -lt instead of -ge on the wall cap fails the override normal-exit case (#1299)", async () => {
+    const m = mutant(
+      "wall-cap-lt",
+      '    if [ "$elapsed" -ge "$wall_cap" ]; then',
+      '    if [ "$elapsed" -lt "$wall_cap" ]; then',
+    );
+    expect(await wallCapOverrideAllowsNormalExit(m)).toBe(false);
+  });
+
+  it("ignoring MYCO_R1_WATCHDOG_WALL_CAP_S at assignment fails the override normal-exit and wall-cap cases (#1299)", async () => {
+    const m = mutant(
+      "ignore-wall-cap-override-assign",
+      `wall_cap=\${MYCO_R1_WATCHDOG_WALL_CAP_S:-$WALL_CAP_DEFAULT_S}`,
+      "wall_cap=$WALL_CAP_DEFAULT_S",
+    );
+    expect(await wallCapOverrideAllowsNormalExit(m)).toBe(false);
+    expect(await wallCapKills(m, false, "4")).toBe(false);
+  });
+
+  it("comparing elapsed against WALL_CAP_DEFAULT_S instead of wall_cap fails the wall-cap case (#1299)", async () => {
+    const m = mutant(
+      "ignore-wall-cap-override-check",
+      '    if [ "$elapsed" -ge "$wall_cap" ]; then',
+      '    if [ "$elapsed" -ge "$WALL_CAP_DEFAULT_S" ]; then',
+    );
+    expect(await wallCapKills(m, false, "4")).toBe(false);
   });
 });
