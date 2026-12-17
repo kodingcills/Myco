@@ -33,8 +33,10 @@ import {
 import { STALE_AGENT_MANIFEST, testManifestHash } from "../helpers/agent-manifest.ts";
 import {
   agentProcessAnswer,
+  isAgentProcessRead,
   PINNED_AGENT_PROCESS_QUERY,
   PINNED_AGENT_START,
+  r12GuestAnswer,
 } from "../helpers/c1-agent-start.ts";
 import { tempDir } from "../helpers/tmp.ts";
 
@@ -117,6 +119,8 @@ function fakeGuest(
   guestAgent: GuestAgent = "deployed",
   survivors = 1,
   processRead?: { at: "agent-stopped" | "agent-unique"; as: "throws" | "garbled" },
+  /** #1392: a guest shaped like r12's, answering whatever process read it is sent. */
+  r12 = false,
 ) {
   const vssh = join(vmDir, "scripts", "vssh");
   const log: unknown[][] = [];
@@ -146,6 +150,7 @@ function fakeGuest(
         agents += failAt === "agent-unique" ? 2 : 1;
         return Buffer.from("");
       }
+      if (r12 && isAgentProcessRead(command)) return r12GuestAnswer(command, agents > 0);
       if (command === PINNED_AGENT_PROCESS_QUERY) {
         // The set-up reads twice: after the deploy's stop, then after the ping.
         processReads += 1;
@@ -414,6 +419,27 @@ describe("#1365 (c1-live-001-r11): the preflight starts the agent with no window
     expect(r.err).toBe("myco plan preflight: GUEST_NOT_READY at agent-unique (exit 11)\n");
     // The tunnel it opened is closed.
     expect(host.log.at(-1)).toEqual(["tunnel.stop"]);
+  });
+
+  // #1392 (C1 r12): the agent's python-core child quotes every argument (`"-m" "myco_agent"`).
+  it("REPRO (#1392): r12's guest, stub 3976 and its quoted child 4152 listening: READY, past agent-unique (main: GUEST_NOT_READY at agent-unique)", async () => {
+    const ws = workspace();
+    const host = fakeGuest(ws.vmDir, undefined, "deployed", 1, undefined, true);
+    const r = await preflight(ws, okArgs(ws), { preflight: host.guest.preflight });
+    expect(r.err).toBe("myco plan preflight: READY (exit 0)\n");
+    expect(r.code).toBe(PLAN_PREFLIGHT_EXIT.READY);
+    expect(r.doc).toEqual({
+      schema: PREFLIGHT_RESULT_SCHEMA,
+      exit: { code: 0, name: "READY" },
+      passed: [...C1_PREFLIGHT_STAGES],
+      failed: null,
+      agent: { expected: AT_COMMIT, reported: AT_COMMIT, match: true },
+    });
+    // The same set-up, call for call, as any ready guest: two process reads, the pinned one.
+    expect(host.log).toEqual(readySequence(host.vssh, join(ws.vmDir, "ssh_config")));
+    expect(
+      host.log.filter((c) => isAgentProcessRead(String((c[2] as string[] | undefined)?.[0]))),
+    ).toHaveLength(2);
   });
 
   // #1367 round 1, B1 (mutant M22): a process read that fails, at either stage, fails it closed.
