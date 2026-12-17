@@ -166,14 +166,17 @@ decidable is answered only by the gate's own `buildRegistry`. A spec it refuses 
 The planner adds two fail-closed rules (`src/planner/seal.ts`, outer-loop ruling 2026-12-10).
 They only ever withhold `verified`, never grant it:
 
-- **A done-check that could name a seed must name one.** If the gate would accept the same
-  spec with a `seed` and would then read it, a spec without one is refused (`seed` must be an
-  own enumerable property of `spec`, so an inherited `seed` on a hand-built plan never passes).
-  `parsePlan` refuses it (`DONE_CHECK_UNDECIDABLE`, exit 7), so `--plan`, `--recorded` and
-  `--approvals` all stop before anything is registered. `approvePlan` refuses a hand-built plan
-  that skipped parsing (`PLAN_INVALID`). `runPlan` and `planGate` answer such a step `uncertain`
-  whatever the gate says. Without a seed the gate skips its seed comparison and the deck audit's
-  seed rules.
+- **A done-check that could name a seed must name one.** `spec` must be a plain object whose
+  prototype is `Object.prototype` or `null` and that has no inherited enumerable properties;
+  any other object `spec` is refused. Among those plain objects, if the gate would accept the
+  same own enumerable properties with a `seed` and would then read it, a spec without an own
+  enumerable `seed` whose value is not `undefined` is refused (so an inherited `seed`, an
+  all-inherited spec, a non-enumerable `seed`, or an own `seed: undefined` on a hand-built
+  plan is refused). `parsePlan` refuses it (`DONE_CHECK_UNDECIDABLE`, exit 7), so `--plan`,
+  `--recorded` and `--approvals` all stop before anything is registered. `approvePlan` refuses
+  a hand-built plan that skipped parsing (`PLAN_INVALID`). `runPlan` and `planGate` answer
+  such a step `uncertain` whatever the gate says. Without a seed the gate skips its seed
+  comparison and the deck audit's seed rules.
 - **Reference evidence belongs to the set-up, not the worker.** A reference file is one a
   task registers under `osworld/seed/`. `myco plan run` builds the scripted agent with a write
   guard from the approved registry. The agent may not write anything under `osworld/seed/`,
@@ -228,7 +231,8 @@ Pinned in `test/planner/hardening.test.ts` (#1264):
   (`gateReadProblem`, `referenceProblem`) and first-seal refusal (`sealRefusal`) live in
   `planGate`. In this repository, `myco plan run` (`src/planner/cli.ts`) is the only caller of
   `runPlan` (apart from `runApprovedPlan`'s library helper in `src/planner/run.ts`), and
-  `planGate` is the only gate `cli.ts` passes to `runPlan`. A library caller passing another
+  `cli.ts` always backs `runPlan`'s gate with `planGate` (wrapped in the pass-through
+  `observedGate` hook wrapper). A library caller passing another
   `StepGate` to `runPlan` gets the seed-must-be-named rule, not the reference-file or
   first-seal checks.
 - **A forged seed that makes the gate answer `refuted` ends `STEP_REFUTED`, not

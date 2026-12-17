@@ -13,8 +13,9 @@
  * - #1264 notes 1 and 2: the gate-read rule refuses a result that does not show the seed read
  *   (including wrong kind, wrong run id, and wrong path case), and the fresh read after the
  *   gate catches a seed changed or removed once the gate has decided (including through runPlan).
- * - #1264 note 5a: an inherited `seed` on a hand-built plan never passes `missingSeedProblem`
- *   or `runPlan`.
+ * - #1264 note 5a: a hand-built plan whose spec has a custom prototype, an inherited enumerable
+ *   property, a non-enumerable own `seed`, or an own `seed: undefined` is refused by
+ *   `missingSeedProblem`, `approvePlan`, and `runPlan`.
  * - #1264 notes 3, 4, 5b, 6 and 7: pins for the documented edge behaviours and limits in
  *   `docs/planner/plan-run.md`.
  */
@@ -758,6 +759,27 @@ describe("#1264 note 1: a gate result that does not show the seed read is uncert
     }));
     expect(gateReadProblem(task, references, wrongCase, RUN_ID)?.code).toBe("FIXTURE_UNREADABLE");
   });
+
+  it("two persisted-state entries for the seed where one mismatches still fails closed: FIXTURE_MISMATCH", async () => {
+    const { tasks, reader, references } = await sealedOffice();
+    const task = tasks.get("title-note");
+    if (task === undefined) throw new Error("no title-note task");
+    const gate = createGate({ tasks, reader, assignment: { taskId: "title-note", runId: RUN_ID } });
+    const result = await gate.check({ taskId: "title-note", runId: RUN_ID, claim: "done" });
+    expect(result.verdict).toBe("verified");
+    const seedRef = result.evidenceRefs.find(
+      (ref) => ref.kind === "persisted-state" && ref.path === SEED_FILE,
+    );
+    if (seedRef === undefined) throw new Error("expected seed evidenceRef");
+
+    const withMismatchedDuplicate: GateResult = {
+      ...result,
+      evidenceRefs: [...result.evidenceRefs, { ...seedRef, sha256: "0".repeat(64) }],
+    };
+    expect(gateReadProblem(task, references, withMismatchedDuplicate, RUN_ID)?.code).toBe(
+      "FIXTURE_MISMATCH",
+    );
+  });
 });
 
 describe("#1264 note 2: planGate's fresh read after the gate catches a seed changed once the gate decided", () => {
@@ -857,8 +879,9 @@ describe("#1264 note 2: planGate's fresh read after the gate catches a seed chan
 });
 
 // ---------------------------------------------------------------------------
-// #1264 note 5a: an inherited `seed` on a hand-built plan never passes
-// `missingSeedProblem` or `runPlan`
+// #1264 note 5a: custom-prototype, inherited-property, non-enumerable seed,
+// and own `seed: undefined` specs are refused by `missingSeedProblem` and
+// `runPlan`
 // ---------------------------------------------------------------------------
 
 /** A StepGate that answers `verified` for any step, used to test `runPlan`'s own rules. */
@@ -877,7 +900,7 @@ const alwaysVerifiedGate: StepGate = {
   },
 };
 
-describe("#1264 note 5a: an inherited seed on a hand-built plan is refused by missingSeedProblem and runPlan", () => {
+describe("#1264 note 5a: custom-prototype, inherited-property, non-enumerable, and undefined seed specs are refused", () => {
   const firstSpec = PLAN.steps[0]?.doneCheck.spec;
   if (firstSpec === undefined) throw new Error("PLAN.steps[0] missing");
   const { seed: _omitted, ...seedlessSpec } = firstSpec as {
@@ -887,8 +910,7 @@ describe("#1264 note 5a: an inherited seed on a hand-built plan is refused by mi
     checks: unknown[];
   };
 
-  function handBuiltWithInheritedSeed(inherited: unknown): Plan {
-    const spec = Object.assign(Object.create({ seed: inherited }), seedlessSpec);
+  function handBuiltWithSpec(spec: unknown): Plan {
     return {
       schema: PLAN_SCHEMA,
       steps: [
@@ -901,6 +923,10 @@ describe("#1264 note 5a: an inherited seed on a hand-built plan is refused by mi
         PLAN.steps[1] as Plan["steps"][number],
       ],
     };
+  }
+
+  function handBuiltWithInheritedSeed(inherited: unknown): Plan {
+    return handBuiltWithSpec(Object.assign(Object.create({ seed: inherited }), seedlessSpec));
   }
 
   it("runPlan with a yes-gate refuses a hand-built plan whose seed is inherited from its prototype: STEP_UNCERTAIN, dependent never runs", async () => {
@@ -922,17 +948,135 @@ describe("#1264 note 5a: an inherited seed on a hand-built plan is refused by mi
     expect(asked).toEqual(["title-note"]);
   });
 
-  it("missingSeedProblem refuses valid inherited, invalid inherited, and non-enumerable own seed; control with an own enumerable seed passes", () => {
+  it("runPlan with a yes-gate refuses an all-inherited spec with an inherited seed: STEP_UNCERTAIN, dependent never runs", async () => {
+    const spec = Object.create({ ...firstSpec });
+    expect(missingSeedProblem("osworld-instruction", spec)).toBeDefined();
+
+    const plan = handBuiltWithSpec(spec);
+    const approval = await approvePlan(plan, { review: () => ({ approved: true }) });
+    expect(approval.ok).toBe(false);
+    if (!approval.ok) expect(approval.code).toBe("PLAN_INVALID");
+
+    const asked: string[] = [];
+    const result = await runPlan(plan, {
+      agent: {
+        performStep: (step) => {
+          asked.push(step.id);
+          return { claim: "done" };
+        },
+      },
+      gate: alwaysVerifiedGate,
+      maxRounds: 2,
+      runId: RUN_ID,
+    });
+    expect(result.outcome).toEqual({ kind: "STEP_UNCERTAIN", stepId: "title-note" });
+    expect(result.verified).toEqual([]);
+    expect(result.trace[0]?.reasonCodes).toEqual([DONE_CHECK_UNSEALED]);
+    expect(asked).toEqual(["title-note"]);
+  });
+
+  it("runPlan with a yes-gate refuses a seedless all-inherited spec: STEP_UNCERTAIN, dependent never runs", async () => {
+    const spec = Object.create({ ...seedlessSpec });
+    expect(missingSeedProblem("osworld-instruction", spec)).toBeDefined();
+
+    const plan = handBuiltWithSpec(spec);
+    const approval = await approvePlan(plan, { review: () => ({ approved: true }) });
+    expect(approval.ok).toBe(false);
+    if (!approval.ok) expect(approval.code).toBe("PLAN_INVALID");
+
+    const asked: string[] = [];
+    const result = await runPlan(plan, {
+      agent: {
+        performStep: (step) => {
+          asked.push(step.id);
+          return { claim: "done" };
+        },
+      },
+      gate: alwaysVerifiedGate,
+      maxRounds: 2,
+      runId: RUN_ID,
+    });
+    expect(result.outcome).toEqual({ kind: "STEP_UNCERTAIN", stepId: "title-note" });
+    expect(result.verified).toEqual([]);
+    expect(result.trace[0]?.reasonCodes).toEqual([DONE_CHECK_UNSEALED]);
+    expect(asked).toEqual(["title-note"]);
+  });
+
+  it("an own seed: undefined is refused by approvePlan (PLAN_INVALID) and runPlan with a yes-gate (STEP_UNCERTAIN)", async () => {
+    const spec = { ...seedlessSpec, seed: undefined };
+    expect(missingSeedProblem("osworld-instruction", spec)).toBeDefined();
+
+    const plan = handBuiltWithSpec(spec);
+    const approval = await approvePlan(plan, { review: () => ({ approved: true }) });
+    expect(approval.ok).toBe(false);
+    if (!approval.ok) expect(approval.code).toBe("PLAN_INVALID");
+
+    const asked: string[] = [];
+    const result = await runPlan(plan, {
+      agent: {
+        performStep: (step) => {
+          asked.push(step.id);
+          return { claim: "done" };
+        },
+      },
+      gate: alwaysVerifiedGate,
+      maxRounds: 2,
+      runId: RUN_ID,
+    });
+    expect(result.outcome).toEqual({ kind: "STEP_UNCERTAIN", stepId: "title-note" });
+    expect(result.verified).toEqual([]);
+    expect(result.trace[0]?.reasonCodes).toEqual([DONE_CHECK_UNSEALED]);
+    expect(asked).toEqual(["title-note"]);
+  });
+
+  it("missingSeedProblem refuses custom prototypes, inherited enumerable props, non-enumerable own seeds, and own seed: undefined; plain/null-proto own enumerable seeds pass", () => {
     const validInherited = Object.assign(Object.create({ seed: SEED_FILE }), seedlessSpec);
     const invalidInherited = Object.assign(Object.create({ seed: "not-a-seed" }), seedlessSpec);
+    const allInheritedWithSeed = Object.create({ ...firstSpec });
+    const allInheritedSeedless = Object.create({ ...seedlessSpec });
     const nonEnumOwn = { ...seedlessSpec };
     Object.defineProperty(nonEnumOwn, "seed", { value: SEED_FILE, enumerable: false });
+    const invalidNonEnumOwn = { ...seedlessSpec };
+    Object.defineProperty(invalidNonEnumOwn, "seed", { value: "not-a-seed", enumerable: false });
+    const ownUndefinedSeed = { ...seedlessSpec, seed: undefined };
     const ownSeed = { ...seedlessSpec, seed: SEED_FILE };
+    const customEmptyProto = Object.assign(Object.create({}), ownSeed);
+    const nullProtoOwnSeed = Object.assign(Object.create(null), ownSeed);
+    const nullProtoSeedless = Object.assign(Object.create(null), seedlessSpec);
+    const ownEnumGetter = { ...seedlessSpec };
+    Object.defineProperty(ownEnumGetter, "seed", {
+      enumerable: true,
+      configurable: true,
+      get: () => SEED_FILE,
+    });
 
     expect(missingSeedProblem("osworld-instruction", validInherited)).toBeDefined();
     expect(missingSeedProblem("osworld-instruction", invalidInherited)).toBeDefined();
+    expect(missingSeedProblem("osworld-instruction", allInheritedWithSeed)).toBeDefined();
+    expect(missingSeedProblem("osworld-instruction", allInheritedSeedless)).toBeDefined();
     expect(missingSeedProblem("osworld-instruction", nonEnumOwn)).toBeDefined();
+    expect(missingSeedProblem("osworld-instruction", invalidNonEnumOwn)).toBeDefined();
+    expect(missingSeedProblem("osworld-instruction", ownUndefinedSeed)).toBeDefined();
+    expect(missingSeedProblem("osworld-instruction", customEmptyProto)).toBeDefined();
+    expect(missingSeedProblem("osworld-instruction", nullProtoSeedless)).toBeDefined();
     expect(missingSeedProblem("osworld-instruction", ownSeed)).toBeUndefined();
+    expect(missingSeedProblem("osworld-instruction", nullProtoOwnSeed)).toBeUndefined();
+    expect(missingSeedProblem("osworld-instruction", ownEnumGetter)).toBeUndefined();
+
+    // Inherited enumerable property on Object.prototype itself is also refused even though
+    // Object.getPrototypeOf(ownSeed) === Object.prototype.
+    let protoPolluted: string | undefined;
+    Object.defineProperty(Object.prototype, "__mycoPlannerTestInheritedProp", {
+      value: "inherited",
+      enumerable: true,
+      configurable: true,
+    });
+    try {
+      protoPolluted = missingSeedProblem("osworld-instruction", ownSeed);
+    } finally {
+      delete (Object.prototype as Record<string, unknown>).__mycoPlannerTestInheritedProp;
+    }
+    expect(protoPolluted).toBeDefined();
   });
 
   it("control: the same hand-built plan with an own enumerable seed passes runPlan with the yes-gate", async () => {
@@ -1156,6 +1300,65 @@ describe("#1264 notes 3-7: documented limits and edge behaviours", () => {
     });
     expect(shared.outcome).toEqual({ kind: "ALL_VERIFIED" });
     expect(shared.verified).toEqual(["copy-a", "copy-b"]);
+
+    // Control: a second in-place step whose checks cover the cumulative diff from the original
+    // seed also verifies.
+    const cumulativeInstruction =
+      'On slide 2 of Desktop/plan.pptx, title "Note" right-aligned and body "Hello".';
+    const cumulativePlan = {
+      schema: PLAN_SCHEMA,
+      steps: [
+        PLAN.steps[0],
+        {
+          id: "title-and-body",
+          instruction: cumulativeInstruction,
+          dependsOn: ["title-note"],
+          doneCheck: {
+            family: "osworld-instruction",
+            stateFile: FILE,
+            spec: {
+              reader: "pptx",
+              instructionSha256: sha256(cumulativeInstruction),
+              checks: [
+                { check: "pptx.text", slides: 2, shape: "title", equals: "Note" },
+                { check: "pptx.align", slides: 2, shape: "title", align: "r" },
+                { check: "pptx.text", slides: 2, shape: "body", equals: "Hello" },
+              ],
+              seed: SEED_FILE,
+            },
+          },
+        },
+      ],
+    };
+    const parsedCumulative = parsePlan(JSON.stringify(cumulativePlan));
+    if (!parsedCumulative.ok) throw new Error(`expected ok, got ${parsedCumulative.code}`);
+    const rootCum = tempDir("myco-plan-hard-cumulative-");
+    put(rootCum, join(RUN_ID, FILE), SEED);
+    put(rootCum, join(RUN_ID, SEED_FILE), SEED);
+    const tasksCum = buildRegistry(planTaskEntries(parsedCumulative.plan));
+    const readerCum = fileEvidenceReader(rootCum);
+    const refsCum = await sealReferences(tasksCum, readerCum, RUN_ID, {
+      evidenceRoot: rootCum,
+      firstRun: true,
+    });
+    const cumulative = await runPlan(parsedCumulative.plan, {
+      agent: {
+        performStep: (step) => {
+          put(rootCum, join(RUN_ID, FILE), step.id === "title-note" ? DONE : bothDone);
+          return { claim: "done" };
+        },
+      },
+      gate: planGate({
+        tasks: tasksCum,
+        reader: readerCum,
+        runId: RUN_ID,
+        references: refsCum,
+      }),
+      maxRounds: 2,
+      runId: RUN_ID,
+    });
+    expect(cumulative.outcome).toEqual({ kind: "ALL_VERIFIED" });
+    expect(cumulative.verified).toEqual(["title-note", "title-and-body"]);
   });
 
   it("note 7: an osworld-instruction libreoffice-profile reader spec has no seed in the gate, so rule B1 does not apply to it", async () => {

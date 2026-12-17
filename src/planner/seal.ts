@@ -58,15 +58,36 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
 }
 
 /**
- * Why a done-check must not be trusted for lack of a sealed seed, or undefined. A spec that
- * omits `seed` while the gate would accept the same spec with one is refused. A spec the gate
- * refuses outright is left to `buildRegistry` (it is undecidable either way).
+ * Whether an object `spec` carries a custom prototype (neither `Object.prototype` nor `null`)
+ * or any inherited enumerable property. `approvePlan`'s `structuredClone` drops those anyway,
+ * and accepting them in `missingSeedProblem` would let an all-inherited hand-built spec slip
+ * past `checkSpec(own)` (#1264 note 5a).
+ */
+function hasNonPlainPrototypeOrInherited(spec: Record<string, unknown>): boolean {
+  const proto = Object.getPrototypeOf(spec);
+  if (proto !== Object.prototype && proto !== null) return true;
+  for (const prop in spec) {
+    if (!Object.hasOwn(spec, prop)) return true;
+  }
+  return false;
+}
+
+/**
+ * Why a done-check must not be trusted for lack of a sealed seed, or undefined. An object spec
+ * whose prototype is neither `Object.prototype` nor `null`, or that has any inherited enumerable
+ * property, is refused. Otherwise, a spec whose own enumerable properties omit `seed` (or set it
+ * to `undefined`) while the gate would accept the same properties with a seed and read it is
+ * refused. A plain spec the gate refuses outright is left to `buildRegistry` (it is undecidable
+ * either way).
  */
 export function missingSeedProblem(familyId: string, spec: unknown): string | undefined {
   const family = FAMILIES.get(familyId);
   if (family === undefined || !isPlainObject(spec)) return undefined;
-  // Copy own enumerable properties so a prototype-inherited (or non-enumerable) `seed` on a
-  // hand-built plan cannot satisfy `spec.seed` or fool `checkSpec` (#1264 note 5).
+  if (hasNonPlainPrototypeOrInherited(spec)) {
+    return "spec must be a plain object with no custom prototype or inherited enumerable properties";
+  }
+  // Copy own enumerable properties so a non-enumerable own `seed` on a hand-built plan cannot
+  // satisfy `spec.seed` or fool `checkSpec` (#1264 note 5a).
   const own = { ...spec };
   if (Object.hasOwn(own, "seed") && own.seed !== undefined) return undefined;
   if (family.checkSpec(own) !== undefined) return undefined;
