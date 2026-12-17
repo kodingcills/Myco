@@ -62,6 +62,7 @@ import {
   OoxmlError,
   ooxmlFail,
   openPackage,
+  REL_NS,
 } from "./ooxml-package.ts";
 import {
   colorClassFindings,
@@ -257,17 +258,25 @@ export interface DocxTableLayout {
 }
 
 /**
- * What the run-level shading (`w:rPr/w:shd`) in the package's body, styles, headers and footers
- * lets the gate read. The pinned reader keeps only a shading's fill, not its pattern (`w:val`),
- * so the pattern is read here, package-wide:
- *   `clear`    every run shading is a plain fill (`w:val="clear"`): its fill is the colour shown;
- *   `nil`      some run shading is `nil` (none shown), the rest plain: a fill the reader reports
- *              may belong to a `nil` one, so no shading counts as a highlight;
- *   `pattern`  some run shading is a pattern (`solid`, `pctNN`, stripes) or names none: the
- *              colour shown is not the fill, and may be there with no fill at all, so neither a
- *              shading nor its absence can be read.
+ * What the run-level shading (`w:rPr/w:shd`) in the parts the reader reads (`shadingParts`:
+ * the body, the styles, and the headers and footers the sections reference) lets the gate read.
+ * The pinned reader keeps only a shading's `w:fill`, not its pattern (`w:val`) nor its theme
+ * fill, and merges a run's layers so that a shading and a highlight share one value. So these
+ * are read here, package-wide:
+ *   `clear`    every run shading is a plain fill (`w:val="clear"`) with a colour, and none sits
+ *              where a highlight could cover it: a fill is the colour shown;
+ *   `nil`      some run shading is `nil`, or plain with no fill or an `auto` fill (none shown,
+ *              while the reader may report a fill from a layer below), or some layer shows a
+ *              highlight while another reports a shading the highlight may cover: no shading
+ *              counts as a highlight;
+ *   `pattern`  some run shading is a pattern (`solid`, `pctNN`, stripes), names none, or carries
+ *              a theme fill (`w:themeFill`, `w:themeFillTint`, `w:themeFillShade`), or one run's
+ *              properties hold two shadings: the colour shown is not the one read, and may be
+ *              there with no fill at all, so neither a shading nor its absence can be read;
+ *   `unreadable` one run's properties hold two highlights: the reader keeps the first, a viewer
+ *              may show the other, so no value of any run can be read.
  */
-export type DocxShading = "clear" | "nil" | "pattern";
+export type DocxShading = "clear" | "nil" | "pattern" | "unreadable";
 
 export interface DocxModel {
   readonly doc: DocxDocument;
@@ -288,28 +297,70 @@ export function readDocxModel(bytes: Uint8Array): DocxModel {
   return { doc, layout: scanDocxLayout(pkg, doc), shading: scanShading(pkg) };
 }
 
+/** Shading attributes that make the colour shown a theme's, not `w:fill` (ECMA-376 `CT_Shd`). */
+const THEME_FILL = ["themeFill", "themeFillTint", "themeFillShade"] as const;
+
+/**
+ * The parts the pinned reader reads run properties from (`readDocxDocument`): the main part,
+ * the styles part (by the reader's own relationship type), and every part a header or footer
+ * reference names by `r:id`, whatever that relationship's type (#1415 round 2 B3). References
+ * are taken from anywhere in the main part, so this is the reader's set or more, never less.
+ */
+function shadingParts(pkg: ReturnType<typeof openPackage>): Set<string> {
+  const rels = pkg.rels(pkg.main);
+  const names = new Set<string>([pkg.main]);
+  for (const r of rels.values())
+    if (!r.external && r.type === `${REL_NS}/styles`) names.add(r.target);
+  const main = pkg.xml(pkg.main);
+  for (const d of main ? descendants(main) : []) {
+    if (d.ns !== W_NS || (d.local !== "headerReference" && d.local !== "footerReference")) continue;
+    const id = nsAttr(d, REL_NS, "id");
+    const rel = id === undefined ? undefined : rels.get(id);
+    if (rel && !rel.external) names.add(rel.target);
+  }
+  return names;
+}
+
 function scanShading(pkg: ReturnType<typeof openPackage>): DocxShading {
-  const parts = [
-    pkg.main,
-    ...[...pkg.rels(pkg.main).values()]
-      .filter((r) => !r.external && /\/(styles|header|footer)$/.test(r.type))
-      .map((r) => r.target),
-  ];
-  let out: DocxShading = "clear";
-  for (const name of parts) {
+  let unreadable = false;
+  let pattern = false;
+  let nil = false;
+  // The reader merges a run's layers (defaults, styles, its own) key by key, and a highlight
+  // and a shading share one key. Some layer showing a highlight while another layer supplies
+  // the shading the reader reports: the highlight is drawn over that shading, unseen (round 3).
+  let highlighted = false;
+  let shadingReported = false;
+  for (const name of shadingParts(pkg)) {
     const root = pkg.xml(name);
     if (!root) continue;
     for (const d of descendants(root)) {
       if (d.local !== "rPr" || d.ns !== W_NS) continue;
-      for (const s of kids(d, "shd", W_NS)) {
+      const shds = kids(d, "shd", W_NS);
+      const hls = kids(d, "highlight", W_NS);
+      // Two in one run's properties: the reader takes the first; a viewer may show the other.
+      if (hls.length > 1) unreadable = true;
+      if (shds.length > 1) pattern = true;
+      const hl = hls[0] === undefined ? undefined : nsAttr(hls[0], W_NS, "val");
+      if (hl !== undefined && hl !== "none") highlighted = true;
+      for (const s of shds) {
         const val = nsAttr(s, W_NS, "val");
-        if (val === "clear") continue;
-        if (val === "nil") out = "nil";
-        else return "pattern";
+        // A theme fill supersedes `w:fill`, which is all the reader keeps (round 2 B1).
+        if (THEME_FILL.some((a) => nsAttr(s, W_NS, a) !== undefined)) pattern = true;
+        else if (val === "nil") nil = true;
+        else if (val !== "clear") pattern = true;
+        else {
+          const fill = nsAttr(s, W_NS, "fill");
+          // No fill, or `auto`: no shading shown, and the reader reports none for this layer,
+          // so a fill from a layer below shows in the reader's value only (round 3).
+          if (fill === undefined || fill.toLowerCase() === "auto") nil = true;
+          else if (hl === undefined) shadingReported = true;
+        }
       }
     }
   }
-  return out;
+  if (unreadable) return "unreadable";
+  if (pattern) return "pattern";
+  return nil || (highlighted && shadingReported) ? "nil" : "clear";
 }
 
 /**
@@ -438,6 +489,7 @@ const HIGHLIGHT_HEX: Readonly<Record<string, string>> = {
  * map, or shading whose pattern makes the reader's value unreliable: `DocxShading`).
  */
 function highlightOf(value: string | undefined, shading: DocxShading): string {
+  if (shading === "unreadable") return "unknown";
   if (value === undefined || value === "none") return shading === "pattern" ? "unknown" : "none";
   if (value.startsWith("shd:")) {
     if (shading !== "clear") return "unknown";
@@ -450,11 +502,29 @@ function highlightOf(value: string | undefined, shading: DocxShading): string {
 /** White on the page's white: not a highlight anyone sees, unless the check names white. */
 const WHITE = "FFFFFF";
 
-/** A note paragraph's text (elements as line breaks), to find the named text there. */
+/**
+ * A note's element tokens as the body reader reads the same elements in a run (`readRun` in
+ * `docx-document.ts`), so a note occurrence is found exactly where a body one would be (#1415
+ * round 2 B2). A soft hyphen is not shown, so it reads as nothing.
+ */
+const NOTE_TOKEN_TEXT: Readonly<Record<string, string>> = {
+  tab: "\t",
+  ptab: "\t",
+  br: "\n",
+  cr: "\n",
+  pageBreak: "\f",
+  noBreakHyphen: "-",
+  softHyphen: "",
+};
+
+/** A note paragraph's text, to find the named text there. */
 function noteTexts(doc: DocxDocument): string[] {
   const { footnotes, endnotes, comments } = doc.notes;
   return [...footnotes, ...endnotes, ...comments].flatMap((n) =>
-    n.paragraphs.map((p) => p.map((tok) => (typeof tok === "string" ? tok : "\n")).join("")),
+    n.paragraphs.map((p) =>
+      // The pinned reader emits no other token; were one added, it reads as a line break.
+      p.map((tok) => (typeof tok === "string" ? tok : (NOTE_TOKEN_TEXT[tok.el] ?? "\n"))).join(""),
+    ),
   );
 }
 

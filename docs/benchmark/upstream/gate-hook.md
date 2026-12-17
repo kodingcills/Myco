@@ -901,7 +901,7 @@ New check kinds:
 | Kind | Reader | Parameters | Holds when |
 |---|---|---|---|
 | `docx.tableCell` | `docx` | `table` (a number among the body's top-level tables, or `{ "header": text }`: the one table whose first row has a cell with that text), `row` (row 1 is the first row), `col` (a number, or the text of a first-row cell), `text` | The cell's text (its paragraphs joined with `\n`) equals `text` exactly. |
-| `docx.highlight` | `docx` | `text`, optional `color` (an exact hex, `A\|B`, or a colour class) | Every character of every occurrence of `text`, except spaces, carries a highlight (`w:highlight`, or a plain-fill shading `w:shd w:val="clear"`, which is how LibreOffice exports highlighting). Occurrences are searched in the body, its tables, and every header and footer. With `color`, the highlight is that colour. Without `color`, white (`w:highlight w:val="white"` or a white fill) is not a highlight. |
+| `docx.highlight` | `docx` | `text`, optional `color` (an exact hex, `A\|B`, or a colour class) | Every character of every occurrence of `text`, except spaces, carries a highlight (`w:highlight`, or a plain-fill shading `w:shd w:val="clear"`, which is how LibreOffice exports highlighting). Occurrences are searched in the body, its tables, and every header and footer the sections reference. With `color`, the highlight is that colour. Without `color`, exactly white (`w:highlight w:val="white"` or a fill of `FFFFFF`) is not a highlight; a near-white fill such as `FEFEFE` is. |
 | `docx.mediaDigest` | `docx` | `sha256` | A picture in the body, a header or a footer has bytes with that SHA-256. |
 | `pptx.mediaDigest` | `pptx` | `sha256`, optional `slides` | A picture or a media part on the selected slides (every slide when omitted) has bytes with that SHA-256. |
 | `xlsx.headerRow` | `xlsx-document` | `columns`, optional `row` (default 1) | The first worksheet's row holds exactly `columns`, in order, from column A, and nothing after them. |
@@ -922,13 +922,26 @@ Fail closed. A check answers unknown (the task: `uncertain`) when it cannot judg
   (a formula with no cached value, an error);
 - a highlight value outside Word's palette, a shading fill that is not hex, or an occurrence of
   `text` that is only whitespace;
-- shading the gate cannot read: the pinned reader keeps a run shading's fill but not its
-  pattern, so version 4 reads every run shading's `w:val` in the body, styles, headers and
-  footers itself. If any is `nil`, no shading counts as a highlight (unknown). If any is a
-  pattern (`solid`, `pctNN`, stripes) or names none, the colour shown is not the fill, so
-  neither a shading nor its absence counts (unknown);
+- shading the gate cannot read. The pinned reader keeps a run shading's `w:fill` only, not its
+  pattern (`w:val`) or theme fill, and merges a run's layers (document defaults, styles, the
+  run's own properties) so that a highlight and a shading share one value. So version 4 reads
+  every run shading itself, in exactly the parts the reader reads run properties from: the main
+  part, the styles part, and every part a `w:headerReference` or `w:footerReference` names by
+  `r:id`, whatever that relationship's type (#1415 round 2, B3). Then:
+  - if any run shading is `nil`, or plain with no fill or an `auto` fill (none shown, while the
+    reader may report a fill from a layer below), no shading counts as a highlight (unknown);
+  - likewise if some run's properties show a highlight (any `w:highlight` but `none`) while
+    another's report a shading: the highlight is drawn over that shading;
+  - if any run shading is a pattern (`solid`, `pctNN`, stripes), names none, or carries a theme
+    fill (`w:themeFill`, `w:themeFillTint` or `w:themeFillShade`, which supersede `w:fill`; round
+    2, B1), or one run's properties hold two shadings, the colour shown is not the one read, so
+    neither a shading nor its absence counts (unknown);
+  - if one run's properties hold two highlights, no highlight value counts (unknown);
 - an occurrence of the highlight's `text` in a footnote, endnote or comment, where the reader
-  keeps no formatting;
+  keeps no formatting. A note's tabs, breaks and hyphens read as the body reader reads them (tab
+  and `ptab` a tab, `br` and `cr` a line feed, a page break a form feed, a no-break hyphen `-`,
+  a soft hyphen nothing), so an occurrence is found there exactly where it would be found in the
+  body (round 2, B2);
 - `slides: "only"` on a deck of more than one slide;
 - a picture the reader cannot hash (linked, or with no embedded bytes);
 - a CSV record the stated dialect cannot read: the file ends inside quotes, a quote sits inside
@@ -963,6 +976,11 @@ uncertain, never verified.
 A picture whose digest a `docx.mediaDigest` or `pptx.mediaDigest` check names is left out
 everywhere the check reaches. So the seed diff does not see a duplicate or a moved copy of that
 picture.
+
+What the pinned docx seed diff never compares, for any kind, version 3's included: run
+formatting (a bold or red `42` in the checked cell matches a plain one), and a chart or other
+drawing that holds no picture (the reader counts a `w:drawing` only when it holds a blip).
+Both are candidates for the next reader pre-registration.
 
 **Capture.** Each spec's `stateFile` is the guest path of the document, under
 `osworld/home/user/`, or the captured profile. The path comes from the task setup's own

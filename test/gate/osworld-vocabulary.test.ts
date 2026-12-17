@@ -346,6 +346,42 @@ describe("docx.tableCell: a table cell holds exactly the given text", () => {
       const saved = docx({ body: `${table(tc("Ann") + noted)}${para(run("End"))}`, notes });
       expect(await verdictOf("docx", [cell()], saved, sealN, SEED.docx)).toBe("refuted");
     });
+
+    // Round 2 note 7 (O5): every paragraph of the checked cell is left out, not the first only.
+    it("verified: a checked cell of two paragraphs changes both; refuted when the check's text differs", async () => {
+      const two = (a: string, b: string) => `<w:tc>${para(run(a))}${para(run(b))}</w:tc>`;
+      const sealTwo = {
+        [SEED.docx]: docx({ body: `${table(tc("Ann") + two("4", "x"))}${para(run("End"))}` }),
+      };
+      const saved = docx({ body: `${table(tc("Ann") + two("4", "2"))}${para(run("End"))}` });
+      expect(await verdictOf("docx", [cell({ text: "4\n2" })], saved, sealTwo, SEED.docx)).toBe(
+        "verified",
+      );
+      const savedFirst = docx({ body: `${table(tc("Ann") + two("5", "2"))}${para(run("End"))}` });
+      expect(
+        await verdictOf("docx", [cell({ text: "5\n2" })], savedFirst, sealTwo, SEED.docx),
+      ).toBe("verified");
+      expect(
+        await verdictOf("docx", [cell({ text: "4\n2" })], savedFirst, sealTwo, SEED.docx),
+      ).toBe("refuted");
+    });
+
+    // Round 2 B4 (O3): the cell's text is "42" either way; the field must still differ.
+    it("refuted: a field added inside the checked cell, simple or complex", async () => {
+      const simple = `<w:tc><w:p><w:fldSimple w:instr="=6*7">${run("42")}</w:fldSimple></w:p></w:tc>`;
+      const complex = `<w:tc><w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText xml:space="preserve"> =6*7 </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r>${run("42")}<w:r><w:fldChar w:fldCharType="end"/></w:r></w:p></w:tc>`;
+      for (const fieldCell of [simple, complex]) {
+        const saved = `${table(tc("Ann") + fieldCell)}${para(run("End"))}`;
+        expect(await judgeSaved(saved, false), fieldCell).toBe("refuted");
+      }
+      // Control: the same field already in the seed's cell (an empty result) may stay.
+      const emptyField = `<w:tc><w:p><w:fldSimple w:instr="=6*7">${run("")}</w:fldSimple></w:p></w:tc>`;
+      const sealF = {
+        [SEED.docx]: docx({ body: `${table(tc("Ann") + emptyField)}${para(run("End"))}` }),
+      };
+      const saved = docx({ body: `${table(tc("Ann") + simple)}${para(run("End"))}` });
+      expect(await verdictOf("docx", [cell()], saved, sealF, SEED.docx)).toBe("verified");
+    });
   });
 
   // Round 1 B3: the seed diff cannot place the checked cell on the seed side (V33).
@@ -617,16 +653,29 @@ describe("docx.highlight: every occurrence of the named text carries a highlight
       expect(await verdictOf("docx", [k()], third)).toBe("refuted");
     });
 
-    it("uncertain: an occurrence in a footnote, endnote or comment (no formatting is read there)", async () => {
-      const SEP =
-        '<w:footnote w:type="separator" w:id="-1"><w:p><w:r><w:separator/></w:r></w:p></w:footnote>';
-      const noted = docx({
-        body: `<w:p>${run("key", hl("yellow"))}<w:r><w:footnoteReference w:id="1"/></w:r></w:p>`,
-        notes: {
-          footnotes: `${SEP}<w:footnote w:id="1"><w:p><w:r><w:t>the key</w:t></w:r></w:p></w:footnote>`,
-        },
-      });
-      expect(await verdictOf("docx", [k()], noted)).toBe("uncertain");
+    // Round 2 B4 (O13): each of the three note parts on its own, not only footnotes.
+    it("uncertain: an occurrence in a footnote, an endnote or a comment (no formatting is read there)", async () => {
+      for (const [part, item, ref] of [
+        ["footnotes", "footnote", "footnoteReference"],
+        ["endnotes", "endnote", "endnoteReference"],
+        ["comments", "comment", "commentReference"],
+      ] as const) {
+        const noted = docx({
+          body: `<w:p>${run("key", hl("yellow"))}<w:r><w:${ref} w:id="1"/></w:r></w:p>`,
+          notes: {
+            [part]: `<w:${item} w:id="1"><w:p><w:r><w:t>the key</w:t></w:r></w:p></w:${item}>`,
+          },
+        });
+        expect(await verdictOf("docx", [k()], noted), part).toBe("uncertain");
+        // Control: the same note without the text; the body's highlighted occurrence verifies.
+        const other = docx({
+          body: `<w:p>${run("key", hl("yellow"))}<w:r><w:${ref} w:id="1"/></w:r></w:p>`,
+          notes: {
+            [part]: `<w:${item} w:id="1"><w:p><w:r><w:t>a note</w:t></w:r></w:p></w:${item}>`,
+          },
+        });
+        expect(await verdictOf("docx", [k()], other), `${part} control`).toBe("verified");
+      }
     });
 
     // Round 1 B3 (V04, V05).
@@ -637,6 +686,220 @@ describe("docx.highlight: every occurrence of the named text carries a highlight
       );
       const spaced = docx({ body: para(`${run("a", hl("yellow"))}${run(" ")}${run("b")}`) });
       expect(await verdictOf("docx", [check({ text: " " })], spaced)).toBe("uncertain");
+    });
+  });
+
+  // Round 2: where the shading and occurrence scans and the pinned reader disagree.
+  describe("round 2: the scans read exactly what the reader reads", () => {
+    const key = (rPrXml: string) => docx({ body: para(run("key", rPrXml)) });
+    const k = (over: object = {}) => check({ text: "key", ...over });
+    const STYLES_HEAD =
+      '<w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/></w:style>';
+    const charStyle = (rPrXml: string) =>
+      `${STYLES_HEAD}<w:style w:type="character" w:styleId="Mark"><w:name w:val="Mark"/><w:rPr>${rPrXml}</w:rPr></w:style>`;
+    const marked = (direct: string, style: string) =>
+      docx({
+        body: para(run("key", `<w:rStyle w:val="Mark"/>${direct}`)),
+        styles: charStyle(style),
+      });
+
+    // B1: in Word a theme fill supersedes `w:fill`; the reader keeps only `w:fill`.
+    it("B1 uncertain: a run shading with a theme fill, tint or shade is not read as its w:fill", async () => {
+      const rows: [string, string | undefined][] = [
+        [
+          '<w:shd w:val="clear" w:color="auto" w:fill="FFFF00" w:themeFill="background1"/>',
+          undefined,
+        ],
+        [
+          '<w:shd w:val="clear" w:color="auto" w:fill="FFFF00" w:themeFill="background1"/>',
+          "FFFF00",
+        ],
+        ['<w:shd w:val="clear" w:fill="FFFF00" w:themeFill="accent1"/>', "FFFF00"],
+        [
+          '<w:shd w:val="clear" w:fill="FFFF00" w:themeFill="accent4" w:themeFillTint="00"/>',
+          undefined,
+        ],
+        // Each theme attribute on its own.
+        ['<w:shd w:val="clear" w:fill="FFFF00" w:themeFillTint="33"/>', "FFFF00"],
+        ['<w:shd w:val="clear" w:fill="FFFF00" w:themeFillShade="BF"/>', undefined],
+        // Control: a pattern.
+        ['<w:shd w:val="pct50" w:color="000000" w:fill="FFFF00"/>', undefined],
+      ];
+      for (const [rPrXml, color] of rows) {
+        const got = await verdictOf("docx", [k(color ? { color } : {})], key(rPrXml));
+        expect(got, `${rPrXml} ${color}`).toBe("uncertain");
+      }
+      // A theme fill on another run: no shading, and no absence of one, can be read.
+      const elsewhere = docx({
+        body: `${para(run("key"))}${para(run("other", '<w:shd w:val="clear" w:themeFill="accent4"/>'))}`,
+      });
+      expect(await verdictOf("docx", [k()], elsewhere)).toBe("uncertain");
+      // ... also from a character style.
+      expect(
+        await verdictOf(
+          "docx",
+          [k()],
+          marked("", '<w:shd w:val="clear" w:fill="FFFF00" w:themeFill="accent1"/>'),
+        ),
+      ).toBe("uncertain");
+      // Control: the plain fill alone still verifies.
+      expect(
+        await verdictOf(
+          "docx",
+          [k({ color: "FFFF00" })],
+          key('<w:shd w:val="clear" w:fill="FFFF00"/>'),
+        ),
+      ).toBe("verified");
+    });
+
+    // B2: a note's tokens read as the body reader reads them (docx-document.ts `readRun`).
+    it("B2 uncertain: a note occurrence holding a tab, a break, a no-break or soft hyphen", async () => {
+      const notesOf = (part: "footnotes" | "endnotes" | "comments", inner: string) => {
+        const item = part.slice(0, -1);
+        return { [part]: `<w:${item} w:id="1"><w:p><w:r>${inner}</w:r></w:p></w:${item}>` };
+      };
+      const ref = {
+        footnotes: "footnoteReference",
+        endnotes: "endnoteReference",
+        comments: "commentReference",
+      };
+      const rows: ["footnotes" | "endnotes" | "comments", string, string][] = [
+        ["footnotes", "e-mail", "<w:t>e</w:t><w:noBreakHyphen/><w:t>mail</w:t>"],
+        ["footnotes", "email", "<w:t>e</w:t><w:softHyphen/><w:t>mail</w:t>"],
+        ["footnotes", "a\tb", "<w:t>a</w:t><w:tab/><w:t>b</w:t>"],
+        ["endnotes", "a\tb", "<w:t>a</w:t><w:ptab/><w:t>b</w:t>"],
+        ["endnotes", "e-mail", "<w:t>e</w:t><w:noBreakHyphen/><w:t>mail</w:t>"],
+        ["endnotes", "a\nb", "<w:t>a</w:t><w:br/><w:t>b</w:t>"],
+        ["comments", "email", "<w:t>e</w:t><w:softHyphen/><w:t>mail</w:t>"],
+        ["comments", "a\nb", "<w:t>a</w:t><w:cr/><w:t>b</w:t>"],
+        ["comments", "a\fb", '<w:t>a</w:t><w:br w:type="page"/><w:t>b</w:t>'],
+        // Control: the plain text.
+        ["footnotes", "e-mail", "<w:t>e-mail</w:t>"],
+      ];
+      for (const [part, needle, inner] of rows) {
+        // The body holds the same tokens, highlighted: the body reader finds the needle there.
+        const body = `<w:p><w:r><w:rPr>${hl("yellow")}</w:rPr>${inner}</w:r><w:r><w:${ref[part]} w:id="1"/></w:r></w:p>`;
+        const label = `${part} ${JSON.stringify(needle)}`;
+        // Control: without the note, the body's occurrence is found and verifies.
+        const bodyOnly = docx({ body });
+        expect(await verdictOf("docx", [k({ text: needle })], bodyOnly), label).toBe("verified");
+        const saved = docx({ body, notes: notesOf(part, inner) });
+        expect(await verdictOf("docx", [k({ text: needle })], saved), label).toBe("uncertain");
+      }
+    });
+
+    // B3: the reader follows the sections' references by r:id, whatever the relationship type.
+    it("B3 uncertain: shading in a header or footer whose relationship type is not header or footer", async () => {
+      const R = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+      const body = para(run("key", '<w:shd w:val="clear" w:fill="FFFF00"/>'));
+      const nilKey = para(run("key", '<w:shd w:val="nil" w:fill="FFFF00"/>'));
+      for (const type of [`${R}/header`, `${R}/headerX`, `${R}/image`]) {
+        const saved = docx({
+          body,
+          sectPr: '<w:headerReference w:type="default" r:id="rIdH1"/>',
+          headers: { rIdH1: nilKey },
+          relTypes: { rIdH1: type },
+        });
+        expect(await verdictOf("docx", [k()], saved), type).toBe("uncertain");
+      }
+      for (const type of [`${R}/footer`, `${R}/image`]) {
+        const saved = docx({
+          body,
+          sectPr: '<w:footerReference w:type="default" r:id="rIdF1"/>',
+          footers: { rIdF1: nilKey },
+          relTypes: { rIdF1: type },
+        });
+        expect(await verdictOf("docx", [k()], saved), type).toBe("uncertain");
+      }
+      // A section ended by a paragraph's own w:sectPr: its header is read, so it is scanned.
+      const twoSections = docx({
+        body: `<w:p><w:pPr><w:sectPr><w:headerReference w:type="default" r:id="rIdH1"/></w:sectPr></w:pPr>${run("x")}</w:p>${body}`,
+        headers: { rIdH1: nilKey },
+        relTypes: { rIdH1: `${R}/image` },
+      });
+      expect(await verdictOf("docx", [k()], twoSections)).toBe("uncertain");
+      // Control: a header part no section references is not read, so not scanned.
+      const unreferenced = docx({ body, headers: { rIdH1: nilKey } });
+      expect(await verdictOf("docx", [k()], unreferenced)).toBe("verified");
+    });
+
+    // Round 3 re-attack: the reader merges a run's layers key by key, so a layer above may
+    // carry a shading the reader cannot see (no fill, or `auto`), and a highlight below shows
+    // over a shading the reader reports from above.
+    it("uncertain: a shading with no fill or an automatic fill over a styled fill", async () => {
+      const style = '<w:shd w:val="clear" w:fill="FFFF00"/>';
+      for (const direct of [
+        '<w:shd w:val="clear" w:color="auto" w:fill="auto"/>',
+        // The reader folds case: `AUTO` is automatic too.
+        '<w:shd w:val="clear" w:fill="AUTO"/>',
+        '<w:shd w:val="clear"/>',
+      ]) {
+        expect(await verdictOf("docx", [k()], marked(direct, style)), direct).toBe("uncertain");
+        expect(
+          await verdictOf("docx", [k({ color: "FFFF00" })], marked(direct, style)),
+          direct,
+        ).toBe("uncertain");
+      }
+      // Control: the styled fill alone verifies.
+      expect(await verdictOf("docx", [k({ color: "FFFF00" })], marked("", style))).toBe("verified");
+    });
+
+    it("uncertain: a shading the reader reports over a highlight from another layer", async () => {
+      // The character style highlights green; the run's own shading is yellow. Word shows green.
+      const saved = marked(
+        '<w:shd w:val="clear" w:fill="FFFF00"/>',
+        '<w:highlight w:val="green"/>',
+      );
+      expect(await verdictOf("docx", [k({ color: "FFFF00" })], saved)).toBe("uncertain");
+      expect(await verdictOf("docx", [k()], saved)).toBe("uncertain");
+      // Control: a highlight and a shading in one run's own properties: the reader keeps the
+      // highlight, which is what is shown.
+      const both = key('<w:highlight w:val="yellow"/><w:shd w:val="clear" w:fill="FF0000"/>');
+      expect(await verdictOf("docx", [k({ color: "FFFF00" })], both)).toBe("verified");
+      // Control: a highlight of none does not hide a shading.
+      const none = marked('<w:shd w:val="clear" w:fill="FFFF00"/>', '<w:highlight w:val="none"/>');
+      expect(await verdictOf("docx", [k({ color: "FFFF00" })], none)).toBe("verified");
+    });
+
+    // Round 2 notes 7 (O10, O12): fail-closed paths pinned.
+    it("a lower-case fill is read as its colour; nil beside a pattern is still a pattern", async () => {
+      expect(
+        await verdictOf(
+          "docx",
+          [k({ color: "FFFF00" })],
+          key('<w:shd w:val="clear" w:fill="ffff00"/>'),
+        ),
+      ).toBe("verified");
+      // `key` has no highlight: with a nil alone it is refuted; a pattern anywhere makes the
+      // absence unreadable, whichever comes first.
+      const nilThenPattern = docx({
+        body: `${para(run("key"))}${para(run("a", '<w:shd w:val="nil"/>'))}${para(run("b", '<w:shd w:val="pct50" w:fill="00FF00"/>'))}`,
+      });
+      expect(await verdictOf("docx", [k()], nilThenPattern)).toBe("uncertain");
+      const nilOnly = docx({
+        body: `${para(run("key"))}${para(run("a", '<w:shd w:val="nil"/>'))}`,
+      });
+      expect(await verdictOf("docx", [k()], nilOnly)).toBe("refuted");
+    });
+
+    it("uncertain: a run's properties carrying two shadings or two highlights", async () => {
+      // The reader takes the first; which one a viewer shows is not known.
+      const twoShd = key(
+        '<w:shd w:val="clear" w:fill="FFFF00"/><w:shd w:val="clear" w:fill="FFFFFF"/>',
+      );
+      expect(await verdictOf("docx", [k({ color: "FFFF00" })], twoShd)).toBe("uncertain");
+      const twoHl = key('<w:highlight w:val="yellow"/><w:highlight w:val="white"/>');
+      expect(await verdictOf("docx", [k({ color: "FFFF00" })], twoHl)).toBe("uncertain");
+      // ... also with a pattern shading elsewhere (a pattern alone trusts a highlight).
+      const withPattern = docx({
+        body: `${para(run("key", '<w:highlight w:val="yellow"/><w:highlight w:val="white"/>'))}${para(run("other", '<w:shd w:val="pct50" w:fill="00FF00"/>'))}`,
+      });
+      expect(await verdictOf("docx", [k({ color: "FFFF00" })], withPattern)).toBe("uncertain");
+      // Control: one highlight with that pattern elsewhere is judged.
+      const onePattern = docx({
+        body: `${para(run("key", '<w:highlight w:val="yellow"/>'))}${para(run("other", '<w:shd w:val="pct50" w:fill="00FF00"/>'))}`,
+      });
+      expect(await verdictOf("docx", [k({ color: "FFFF00" })], onePattern)).toBe("verified");
     });
   });
 });
@@ -994,6 +1257,8 @@ describe("text.equals, text.lineContains, text.lineCount", () => {
       DOCX_BYTES,
       new Uint8Array([0xff, 0xfe, 0x41, 0x00]),
       enc("Total\u0007\n"),
+      // Round 2 B4 (O19): DEL, through the gate.
+      enc("a\u007Fb\nc\n"),
       enc("Total: 42\rAll done\r"),
       euro.slice(0, euro.length - 2),
     ]);
@@ -1028,6 +1293,10 @@ describe("text-document.ts: the reader and the CSV parser", () => {
     expect(code(enc("a\u2028b"))).toBe("TEXT_CONTROL_CHARACTER");
     expect(code(enc("a\u2029b"))).toBe("TEXT_CONTROL_CHARACTER");
     expect(code(enc("a\u00A0b \u20AC"))).toBe("read");
+    // Round 2 B4 (O19): DEL, the one control between the C0 and C1 ranges.
+    expect(code(enc("a\u007Fb"))).toBe("TEXT_CONTROL_CHARACTER");
+    expect(code(enc("a\u001Fb"))).toBe("TEXT_CONTROL_CHARACTER");
+    expect(code(enc("a~b"))).toBe("read");
     expect(readTextDocument(enc("\uFEFFabc")).text).toBe("abc");
     expect(readTextDocument(enc("\uFEFF\uFEFFabc")).text).toBe("\uFEFFabc");
   });
@@ -1155,6 +1424,23 @@ describe("version 4's spec rules: the new kinds validate, and refuse what they m
       spec: base("csv", [{ check: "csv.table", delimiter: ",", quoting: "rfc4180" }]),
     };
     expect(() => buildRegistry([entry], FAMILIES)).toThrow(/header is required/);
+  });
+
+  // Round 2 B4 (O21): an empty needle would match every line.
+  it("buildRegistry refuses an empty text.lineContains needle", () => {
+    const entry: TaskEntry = {
+      id: "t1",
+      family: "osworld-instruction",
+      stateFile: STATE.text,
+      spec: base("text", [{ check: "text.lineContains", text: "" }]),
+    };
+    expect(() => buildRegistry([entry], FAMILIES)).toThrow(/spec\.checks\[0\]\.text is not valid/);
+    expect(ok(base("text", [{ check: "text.lineContains", text: "" }]))).toBeDefined();
+    expect(
+      ok(base("text", [{ check: "text.lineContains", text: "", collapseWhitespace: true }])),
+    ).toBeDefined();
+    // Control: a one-character needle is valid.
+    expect(ok(base("text", [{ check: "text.lineContains", text: "x" }]))).toBeUndefined();
   });
 });
 
