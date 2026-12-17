@@ -11,7 +11,7 @@
  *                    --secrets-file <path> --spend-cap-usd <n> --policy-config <file>
  *                    --guest-vm <dir>)
  *                 (--approve-all | --approvals <file>) --trace <file> [--max-rounds <n>]
- *                 [--first-run]
+ *                 [--parallel <n>] [--first-run] [--events <file>]
  *
  * `--agent real` (#1224, Track V) drives the real-agent adapter (`real-agent.ts`) from a
  * recorded agent trace. It is never a default: without it the scripted agent runs exactly as
@@ -132,6 +132,7 @@ import {
   type ApprovalDecision,
   approvePlan,
   type DoneCheckApprover,
+  MAX_PARALLEL,
   planGate,
   type RoundTrace,
   type RunObserver,
@@ -225,9 +226,19 @@ export const PLAN_RUN_USAGE = `usage:
                  | --agent real --agent-kind <kind> --model ${SUBSCRIPTION_MODEL} --live
                    --model-route ${MODEL_ROUTE_FLAG_VALUE} --policy-config <file> --guest-vm <dir>)
                 (--approve-all | --approvals <file>) --trace <file> [--max-rounds <n>]
-                [--first-run] [--events <file>]
+                [--parallel <n>] [--first-run] [--events <file>]
 
 Runs a plan through operator approval, then the real gate. Approval is never implicit.
+--parallel: max independent ready steps to run concurrently in each round (1..${MAX_PARALLEL},
+        default 1). With 1, behaviour and trace are unchanged (one step per round). With n > 1
+        (scripted agent only; refused with --live, --agent real --replay, or --events), each
+        round runs up to n ready steps at once. A step whose files (gate reads and script
+        writes, case-folded) overlap an earlier unverified step in plan order waits for it, so
+        each gate read sees the same writes as at --parallel 1. Each round waits for every step
+        in it to finish and (unless its agent threw) be decided before the next round starts.
+--max-rounds: max rounds (waves) the run may take (default: number of steps). Under --parallel 1
+        each round is one step; under --parallel n > 1 a round is one concurrent wave of up to n
+        ready steps.
 --first-run: the run directory is fresh from set-up; seal its reference files now.
 --events: a new file, outside the evidence root, that gets one line per event as the run
         happens (myco.planner.run-events/1), so the run can be followed live.
@@ -329,6 +340,7 @@ const VALUE_FLAGS = [
   "--approvals",
   "--trace",
   "--max-rounds",
+  "--parallel",
   "--agent-kind",
   "--model",
   "--replay",
@@ -396,6 +408,8 @@ interface Invocation {
   /** `--events`, when given: the live events file (`events.ts`), created at its first event. */
   readonly eventsFile: string | undefined;
   readonly maxRounds: number | undefined;
+  /** `--parallel`: max ready steps run concurrently per round (1..MAX_PARALLEL, default 1). */
+  readonly parallel: number;
   /** `--first-run`: the operator asks for the run directory's first seal. */
   readonly firstRun: boolean;
 }
@@ -574,6 +588,7 @@ function readText(file: string, what: string): string {
 function parseAgentChoice(
   values: ReadonlyMap<string, string>,
   flags: ReadonlySet<string>,
+  parallel: number,
 ): AgentChoice {
   const agentSpec = values.get("--agent");
   if (agentSpec === undefined) throw new Usage("--agent is required");
@@ -613,6 +628,7 @@ function parseAgentChoice(
       );
     if (policyConfig === undefined)
       throw new Usage("--live needs --policy-config <file>; every live action is policed");
+    if (parallel > 1) throw new Usage("--parallel above 1 is not supported with --live yet");
     return {
       kind: "live",
       agentKind: kind as RealAgentKind,
@@ -652,6 +668,7 @@ function parseAgentChoice(
       );
     if (policyConfig === undefined)
       throw new Usage("--live needs --policy-config <file>; every live action is policed");
+    if (parallel > 1) throw new Usage("--parallel above 1 is not supported with --live yet");
     return {
       kind: "live",
       agentKind: kind as RealAgentKind,
@@ -668,6 +685,8 @@ function parseAgentChoice(
       throw new Usage("--agent real needs --agent-kind, --model and --replay (or --live)");
     if (!REAL_AGENT_KINDS.includes(kind as RealAgentKind))
       throw new Usage(`--agent-kind must be one of: ${REAL_AGENT_KINDS.join(", ")}`);
+    if (parallel > 1)
+      throw new Usage("--parallel above 1 is not supported with --agent real --replay yet");
     let trace: AgentTrace;
     try {
       trace = loadAgentTrace(replay);
@@ -783,7 +802,20 @@ function parseArgs(
   if (traceFile === undefined) throw new Usage("--trace is required");
   if (existsSync(traceFile)) throw new Usage("--trace already exists; it is never overwritten");
 
+  const parallelText = values.get("--parallel");
+  let parallel = 1;
+  if (parallelText !== undefined) {
+    if (!/^[1-9][0-9]*$/.test(parallelText))
+      throw new Usage(`--parallel must be an integer between 1 and ${MAX_PARALLEL}`);
+    const parsed = Number(parallelText);
+    if (!Number.isSafeInteger(parsed) || parsed > MAX_PARALLEL)
+      throw new Usage(`--parallel must be an integer between 1 and ${MAX_PARALLEL}`);
+    parallel = parsed;
+  }
+
   const eventsArg = values.get("--events");
+  if (parallel > 1 && eventsArg !== undefined)
+    throw new Usage("--parallel above 1 cannot be used with --events yet");
   let eventsFile: string | undefined;
   if (eventsArg !== undefined) {
     const checked = eventsFileProblem(eventsArg, traceFile, evidenceRoot);
@@ -799,7 +831,9 @@ function parseArgs(
     maxRounds = Number(maxText);
   }
 
-  let agent = parseAgentChoice(values, flags);
+  let agent = parseAgentChoice(values, flags, parallel);
+  if (parallel > 1 && agent.kind !== "scripted")
+    throw new Usage("--parallel above 1 is supported only with --agent scripted:<file>");
   // `--live` with nothing to act on: refused before any input file is read.
   if (agent.kind === "live" && seam === "none") throw new Usage(LIVE_DESKTOP_UNAVAILABLE);
   // The subscription route with no headless Claude Code to spawn: refused just as early.
@@ -856,6 +890,7 @@ function parseArgs(
     traceFile,
     eventsFile,
     maxRounds,
+    parallel,
     firstRun: flags.has("--first-run"),
   };
 }
@@ -999,6 +1034,21 @@ async function loadPlan(source: Source): Promise<ProposePlanResult> {
   if (!valid.ok)
     return { ok: false, stage: "validate", code: valid.code, at: valid.at, detail: valid.detail };
   return { ok: true, plan: parsed.plan };
+}
+
+/**
+ * Every path a parsed agent script writes for a step (`RunDeps.writeTargets`). A step the text
+ * guard refuses lands nothing in any order (`landWrites` checks every write before it makes
+ * one), so it declares none and costs no parallelism.
+ */
+function scriptWriteTargets(
+  script: AgentScript,
+  guard: (stepId: string, to: string) => string | undefined,
+): (stepId: string) => readonly string[] {
+  return (stepId) => {
+    const targets = (script.get(stepId)?.writes ?? []).map((write) => write.to);
+    return targets.some((to) => guard(stepId, to) !== undefined) ? [] : targets;
+  };
 }
 
 function observedAgent(agent: StepAgent, hooks: PlanRunHooks): StepAgent {
@@ -1377,6 +1427,13 @@ async function runInvocation(
     agent: observedAgent(agent, hooks),
     gate: observedGate(gate, hooks),
     maxRounds: inv.maxRounds ?? approval.plan.steps.length,
+    parallel: inv.parallel,
+    // The scripted agent's writes are known before the run: hand them to the scheduler, so a
+    // write outside the step's registered files (one nested under another step's file, say) is
+    // ordered like a gate read under --parallel n > 1. Unused at --parallel 1.
+    ...(inv.agent.kind === "scripted"
+      ? { writeTargets: scriptWriteTargets(inv.agent.script, guard) }
+      : {}),
     runId: inv.runId,
     ...(events === undefined ? {} : { observer: eventsObserver(events) }),
   });

@@ -17,8 +17,17 @@ myco plan run (--plan <file> | --recorded <file> --goal <text>)
                  --secrets-file <path> --spend-cap-usd <n> --policy-config <file>
                  --guest-vm <dir>)
               (--approve-all | --approvals <file>) --trace <file> [--max-rounds <n>]
-              [--first-run] [--events <file>]
+              [--parallel <n>] [--first-run] [--events <file>]
 ```
+
+`--parallel <n>` runs up to `n` ready steps concurrently per round (an integer from 1 to 64;
+default 1). With 1 (or omitted), behaviour, output, trace and exit codes are byte-for-byte
+the same as without the flag; the only text that changed is the usage text a `USAGE` refusal
+prints, which now describes `--parallel` and rounds. With `n > 1` (scripted agent only; refused
+with `--live`, `--agent real --replay` or `--events`), two steps whose run-directory files
+overlap (case-folded) never run at the same time, and the later one in plan order never starts
+before the earlier one is verified. So each step's gate read sees the same writes from other
+steps as at `--parallel 1`. See [Parallel execution](#parallel-execution).
 
 `--events` writes the run's events to a new file while the run happens, so it can be
 followed live. See [The events file](#the-events-file).
@@ -323,14 +332,14 @@ Each outcome has its own code.
 | Exit | Name | Meaning |
 |---|---|---|
 | 0 | `ALL_VERIFIED` | Every step has a verified, accepted gate result. |
-| 1 | `STEP_REFUTED` | The gate refuted a step: its saved state does not meet the done-check. Nothing after it ran. |
+| 1 | `STEP_REFUTED` | The gate refuted a step: its saved state does not meet the done-check. No later round starts (with `--parallel` above 1, siblings already in flight in the same round finish and are decided; see [Parallel execution](#parallel-execution)). |
 | 2 | `STEP_UNCERTAIN` | The gate could not decide a step (missing, unreadable or corrupt state, or an inconsistent result), or the run's seal was refused, in which case no step ran ([The first seal](#the-first-seal)). Never treated as verified. |
-| 3 | `USAGE` | A bad invocation, including no approval given and an input file (`--plan`, `--approvals`, `--recorded`, the agent script or trace) that cannot be read. Nothing is read past the arguments, nothing runs, and no trace is written. Some refusals come later and keep the same promise (nothing registered, sealed or run, no trace): a replay trace that names a step the plan does not have, a live C1 plan with a step that is not a Calc done-check, a live C1 plan with a name the Windows guest would not keep as written or a step whose state file is another step's sealed fixture (see "The C1 desktop"), and a `--live` secrets file that cannot be read or holds no key. A missing, malformed or array-wrapped `--policy-config` exits 3 at the arguments. With `--live` from the shell, a missing, malformed or array-wrapped `--guest-vm` also exits 3 at the arguments, before the policy config is read. `--help` also exits 3, because 0 means verified and nothing else. |
+| 3 | `USAGE` | A bad invocation, including no approval given, a bad `--parallel` value or `--parallel` above 1 with `--live`, `--agent real --replay` or `--events`, and an input file (`--plan`, `--approvals`, `--recorded`, the agent script or trace) that cannot be read. Nothing is read past the arguments, nothing runs, and no trace is written. Some refusals come later and keep the same promise (nothing registered, sealed or run, no trace): a replay trace that names a step the plan does not have, a live C1 plan with a step that is not a Calc done-check, a live C1 plan with a name the Windows guest would not keep as written or a step whose state file is another step's sealed fixture (see "The C1 desktop"), and a `--live` secrets file that cannot be read or holds no key. A missing, malformed or array-wrapped `--policy-config` exits 3 at the arguments. With `--live` from the shell, a missing, malformed or array-wrapped `--guest-vm` also exits 3 at the arguments, before the policy config is read. `--help` also exits 3, because 0 means verified and nothing else. |
 | 4 | `NO_PROGRESS` | Steps remain, but none can run. A fail-closed guard: it cannot happen for a validated plan. |
-| 5 | `ROUND_LIMIT` | `--max-rounds` rounds ran (one step each) and steps remain. The default is the number of steps. |
+| 5 | `ROUND_LIMIT` | `--max-rounds` rounds ran and steps remain. Under `--parallel 1` each round is one step; under `--parallel <n>` (`n > 1`) each round is one concurrent wave of up to `n` ready steps. The default is the number of steps. |
 | 6 | `APPROVAL_REJECTED` | The operator rejected a done-check, or the approvals file is for another plan. Nothing registered, nothing ran. |
 | 7 | `PLAN_INVALID` | `parsePlan` or `validatePlan` refused the plan (for example `DEPENDENCY_CYCLE` or `DONE_CHECK_UNKNOWN_KIND`). No gate call, no agent call. |
-| 8 | `AGENT_FAILED` | The agent failed on a step. That step never went to the gate, and the earlier rounds stay in the trace. |
+| 8 | `AGENT_FAILED` | The agent failed on a step. That step never went to the gate, and the earlier rounds (plus any sibling decided in the same parallel round) stay in the trace. |
 | 9 | `FAILED` | An unexpected failure. Fixed text, no stack trace, nothing claimed. |
 | 10 | `PROPOSAL_REFUSED` | The proposer refused, for example a recording made for another goal (`RECORDING_GOAL_MISMATCH`). Nothing ran. `myco plan propose` adds two codes: `PROPOSAL_MODEL_FAILED` (the live call failed or gave no usable reply) and `PROPOSAL_SPEND_CAP` (the call could cross the cap, so it was not made). |
 | 11 | `HARNESS_HALT` | A harness fault halted the run, never an agent outcome: the trace has no outcome, the fault as its refusal, and the rounds before it. Two sources. (1) Subscription route ([The subscription route](#the-subscription-route)): the headless Claude Code transport halted the run (auth, billing, usage quota, an API-key or unknown auth source, a model mismatch, a timeout, a spawn or transport failure, an error result, transient limits that outlasted the retries, a model refusal, a reply with no decision that may be cut off at the output ceiling, or a model input that could not be built); the refusal's `stage` is `"model-route"`. (2) Either `--live` route on the C1 guest ([Harness faults on the C1 guest](#harness-faults-on-the-c1-guest)): the step's desktop or guest connection could not be set up, or a screenshot, a delivery or a read-back failed; the refusal is `{"stage": "harness", "code": <closed code>, "stepId", "detail": <fixed text>}`. |
@@ -1498,6 +1507,110 @@ that. `RecordedProposer` replays a strict `myco.planner.recording/1` file,
 `myco plan run` never calls a live proposer. The reply is untrusted. It always goes through
 `parsePlan`, `validatePlan` and operator approval, so a proposed plan never registers or runs
 without approval.
+
+## Parallel execution
+
+#1370. Pass `--parallel <n>` (an integer from 1 to 64, `MAX_PARALLEL = MAX_PLAN_STEPS`; default
+1) to run independent ready steps concurrently in each round.
+
+- **`--parallel 1` (or omitted).** Behaviour, stdout, stderr, exit codes and trace bytes are
+  byte-for-byte identical to a run without the flag, and to a run before `--parallel` existed,
+  except for the usage text printed on a `USAGE` refusal (it now has the `--parallel` and
+  rounds lines).
+- **A step's paths, and when two steps overlap.** A step's paths are every run-directory file
+  its gate reads (`stateFile`, every path in `stateFiles` including sealed seeds and
+  multi-file snapshots, and any `sealedFixture`) and, for the scripted agent, every `to` path
+  its script writes for that step. A step whose script has a write the write guard
+  (`agentWriteProblem`) refuses lands nothing in any order, so its writes add no paths. Two
+  steps overlap when a path of one, case-folded, equals a path of the other or one is nested
+  under the other. A step whose gate-read paths cannot be determined (possible only on a
+  hand-built `runPlan` plan: an unknown family, or an invalid spec on a family that reads
+  extra files) overlaps every step.
+- **What a round means, the ordering rule, and what `--max-rounds` counts.** Each round is one
+  scheduling wave. At the start of a round, the runner walks every unverified step in the
+  plan's topological order (`validatePlan(plan).order`, the order `--parallel 1` runs them in)
+  and takes up to `n` ready steps (`nextRunnable`: not yet verified, every dependency
+  gate-verified). A ready step is taken only if it overlaps **no earlier unverified step**,
+  whether that earlier step is already in this wave, was passed over in this wave, or is not
+  ready yet. So two overlapping steps never share a wave, and the later one in plan order never
+  starts until the earlier one is verified. A ready step passed over waits for a later wave
+  while non-overlapping ready steps still join this one. The first unverified step in plan
+  order is always ready and overlaps nothing earlier, so a wave is never empty. The runner
+  executes the wave concurrently (each step with its own agent invocation and its own gate
+  decision) and waits for every step in the wave to settle before deciding whether to start
+  the next round. `--max-rounds` counts rounds
+  (waves), not individual step invocations: on `examples/planner/plan.json` (`milk` -> `bread`,
+  `eggs`, each on its own state file) with `--parallel 2`, round 1 runs `milk` and round 2 runs
+  `bread` and `eggs` together, so `--max-rounds 2` ends `ALL_VERIFIED` while `--max-rounds 1`
+  ends `ROUND_LIMIT` with `bread` and `eggs` remaining.
+- **Trace determinism.** Every step that reached the gate in a wave is recorded in `rounds`
+  with that wave's `round` number, ordered in the wave's topological order (and `verified` in
+  the same order), regardless of which sibling finished first. Same plan, script and starting
+  state give a byte-identical trace.
+- **In-flight siblings when a step is refuted, uncertain, fails or halts.** Every sibling
+  already launched in the current wave **finishes and (unless its own agent threw) is decided
+  by the real gate**, and then no further round starts (no dependent of any step and no
+  unstarted sibling runs). Why finish-and-decide rather than stopping mid-wave: `StepAgent` has
+  no cancellation channel, so returning early would leave an orphaned worker writing to
+  `<evidence-root>/<runId>` after `runPlan` returned and the trace was written. Waiting for the
+  wave to settle and gating every sibling that returned a report guarantees no writes outlive
+  the run, produces a complete audited trace, and never records a step in `verified` without
+  its own `verified` + `accepted` gate decision (a step whose agent threw never goes to the
+  gate, has no entry in `rounds`, and is never in `verified`).
+- **Outcome precedence within a wave.** If any step in the wave threw `PlanHarnessFault`, the
+  run ends `HARNESS_HALT` (picking the first such step in wave order), even if another sibling
+  was refuted or failed: harness faults are never agent outcomes (CLAUDE.md section 6).
+  Otherwise, the first non-unlocked step in wave order sets the outcome (`AGENT_FAILED`,
+  `STEP_REFUTED`, or `STEP_UNCERTAIN`).
+- **Trust boundaries.** `sealReferences`, `--first-run`, `planGate`'s reference digests,
+  `landWrites`'s write guard (`agentWriteProblem`) and disk checks, and dependency gating
+  (`verifiedSteps`) apply to every step in a wave.
+- **What `--parallel n` guarantees (#1402).** Steps share the run directory
+  `<evidence-root>/<runId>`, and `agentWriteProblem` lets two steps that register the same
+  file both write it, so the order of overlapping steps decides what each one's gate reads.
+  The ordering rule keeps that order as at `--parallel 1`: when a step's agent acts and when
+  its gate reads, every earlier overlapping step has landed its writes and no later
+  overlapping step has started. Steps that do not overlap it touch none of its paths. So, for
+  the same plan, agent script and starting run directory, **a step's gate read sees the same
+  writes from other steps at `--parallel n` as at `--parallel 1`**, and:
+  - every step decided at both `--parallel 1` and `--parallel n` gets the same result there: the
+    same verdict (verified, refuted or uncertain) and reason codes, or the same agent failure;
+  - a run ends `ALL_VERIFIED` at `--parallel n` exactly when it does at `--parallel 1`, with
+    the same verified steps, unless `--max-rounds` stops one of them first (each wave runs at
+    least one step, so the default never does).
+
+  This does not mean that no step is ever verified by another step's write. At `--parallel 1`
+  too, an earlier step's write to a shared file can meet a later step's done-check, and the
+  same happens at `--parallel n`. The guarantee holds because the gate (`planGate` over the
+  approved registry) reads only the step's gate-read paths listed above, and the scripted
+  agent writes only the paths its script names. A harness fault (`HARNESS_HALT`) comes from
+  the host, not from the plan or script, and is outside it. A `runPlan` caller with its own
+  agent passes `writeTargets` for any path the agent may write outside the step's registered
+  files; without it the scheduler orders gate-read paths only. A declaration that throws, is
+  not a list of strings, or holds a string that is not a safe relative path (the same rule as
+  a script's `writes[].to`: every `/` segment is 1 to 128 characters from `[A-Za-z0-9._-]`,
+  starts with a letter or digit and holds no `..`, so no `./a.json`, `sub/../a.json`,
+  `a.json/`, `-a.json`, `a..b.json` or `""`) makes that step overlap every step, as a step whose
+  gate-read paths cannot be determined does.
+- **What may still differ: which step stops the run.** A run that does not end
+  `ALL_VERIFIED` stops after the first round with a step that is not verified. At
+  `--parallel n` that round can hold different steps than at `--parallel 1`, so which step
+  stops the run, the outcome and exit code, and which steps were decided at all can differ.
+  Plain parallelism does this with no shared file: with `m`, `x` (depends on `m`) and `y`, each
+  on its own file, where `m` writes its file and `x` and `y` write nothing, `--parallel 1`
+  runs `m` then `x` and stops `STEP_UNCERTAIN` on `x`; `--parallel 2` runs `m` and `y`
+  together and stops `STEP_UNCERTAIN` on `y`. A step
+  passed over does it too: with `a` and `b` on `list.json` and `c` on `c.json`, where only
+  `a` writes, `--parallel 1` runs `a` then `b` and stops `STEP_REFUTED` on `b`; `--parallel 2`
+  runs `a` and `c` together and stops `STEP_UNCERTAIN` on `c`, and `b` never runs. In both
+  examples every step decided in both runs has the same result.
+- **Refusals (exit 3 `USAGE`, nothing run, nothing written):**
+  - `--parallel` with a bad value (`0`, negative, non-integer, leading zero, whitespace,
+    non-numeric, above 64, missing value, or given twice);
+  - `--parallel` above 1 with `--live` (both API and subscription routes),
+    `--agent real --replay`, or `--events` (the live view reads one step in flight at a time;
+    concurrent events and live parallel runs are follow-ups);
+  - `--parallel` passed to `myco plan propose` or `myco plan preflight`.
 
 ## The trace
 
