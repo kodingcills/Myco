@@ -223,9 +223,24 @@ export function startMycoAgent(shell: C1GuestShell, vm: C1GuestVm): void {
 }
 
 /**
+ * #1392 (C1 r12): how a myco-agent is recognised by its command line, as .NET regex text for
+ * PowerShell's `-match`: `-m myco_agent`, each of the two arguments bare or wrapped in double
+ * quotes, then whitespace or the end. LibreOffice's `python.exe` stub carries them bare
+ * (`… python.exe" -m myco_agent --host …`); the `python-core` interpreter it starts gets every
+ * argument quoted (`… python-core-3.13.18" "-m" "myco_agent" "--host" …`). r12 matched only
+ * the bare form, so the child, the port's only listener, was not counted as the agent.
+ * A double quote is written `\x22`: the guest read may hold none. The one definition: the
+ * deploy's stop (`guest-deploy.ps1 -Stage prepare-agent`) holds the same text, which
+ * `test/baseline/c1-agent-match.test.ts` pins.
+ */
+export const C1_AGENT_COMMAND_LINE_MATCH =
+  "\\s(\\x22-m\\x22|-m)\\s+(\\x22myco_agent\\x22|myco_agent)(\\s|$)";
+
+/**
  * #1365: the guest read of every running myco-agent and of what listens on its port. An agent
- * is a `python.exe` or `pythonw.exe` process started with `-m myco_agent` (the same match the
- * deploy's stop uses, `guest-deploy.ps1 -Stage prepare-agent`). One agent is one process tree:
+ * is a `python.exe` or `pythonw.exe` process whose command line matches
+ * `C1_AGENT_COMMAND_LINE_MATCH` (#1392; the same match the deploy's stop uses,
+ * `guest-deploy.ps1 -Stage prepare-agent`). One agent is one process tree:
  * LibreOffice's stub and the `python-core` child it starts. So `roots` are the agent processes
  * whose parent is not an agent process. `listeners` are the processes listening on port 8765.
  * No double quote anywhere: the guest's sshd hands the command to PowerShell as one argument.
@@ -234,7 +249,7 @@ export function startMycoAgent(shell: C1GuestShell, vm: C1GuestVm): void {
  * Windows PowerShell 5.1 can wrap as `{value, Count}`.
  */
 export const C1_AGENT_PROCESS_QUERY = [
-  "$a = @(Get-CimInstance Win32_Process | Where-Object { ($_.Name -eq 'python.exe' -or $_.Name -eq 'pythonw.exe') -and $_.CommandLine -match '-m\\s+myco_agent(\\s|$)' })",
+  `$a = @(Get-CimInstance Win32_Process | Where-Object { ($_.Name -eq 'python.exe' -or $_.Name -eq 'pythonw.exe') -and $_.CommandLine -match '${C1_AGENT_COMMAND_LINE_MATCH}' })`,
   "$p = @($a | ForEach-Object { [int]$_.ProcessId })",
   "$r = @($a | Where-Object { $p -notcontains [int]$_.ParentProcessId } | ForEach-Object { [int]$_.ProcessId })",
   `$l = @(Get-NetTCPConnection -LocalPort ${C1_AGENT_PORT} -State Listen -ErrorAction SilentlyContinue | ForEach-Object { [int]$_.OwningProcess } | Sort-Object -Unique)`,
