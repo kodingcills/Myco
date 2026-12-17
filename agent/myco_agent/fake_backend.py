@@ -193,7 +193,8 @@ class FakeBackend(OpsBackend):
         if call == "active_cell":
             text = self._cell_values.get("active")
             kind = "empty" if text is None else "text"
-            return key_trace.cell_answer(kind, text or "", text or "")
+            address = self._cell_values.get("active_address", "0:0:0")
+            return key_trace.cell_answer(kind, text or "", text or "", address)
         return {"call": call, "sheet": sheet, "cell": cell,
                 "value": self._cell_values.get(cell)}
 
@@ -220,16 +221,23 @@ class FakeBackend(OpsBackend):
 
     # --- key trace (#1359): scripted raw events, classified as the Windows hook classifies them
 
-    def set_key_events(self, events, mods_before=(), mods_after=(), caret=None):
-        """`events`: raw `(vk, down, injected)` the fake guest processes during a trace."""
+    def set_key_events(self, events, mods_before=(), mods_after=(), caret=None, focus=(None, None)):
+        """`events`: raw `(vk, down, injected)` the fake guest processes during a trace;
+        `focus`: the focused element's raw UIA control type before and after (#1344)."""
         self._key_events = list(events)
         self._mods = (list(mods_before), list(mods_after))
         self._caret = caret
+        self._focus = tuple(focus)
 
     def key_trace_start(self, vk):
         self._tracing = key_trace.KeyTraceRecorder(vk)
         mods = getattr(self, "_mods", ([], []))
-        return {"mods_down": mods[0], "caret": getattr(self, "_caret", None)}
+        focus = getattr(self, "_focus", (None, None))
+        return {
+            "mods_down": mods[0],
+            "caret": getattr(self, "_caret", None),
+            "focus": key_trace.focus_code(focus[0]),
+        }
 
     def key_trace_stop(self):
         recorder = getattr(self, "_tracing", None)
@@ -239,7 +247,13 @@ class FakeBackend(OpsBackend):
         for vk, down, injected in getattr(self, "_key_events", []):
             recorder.record(vk, down, injected)
         mods = getattr(self, "_mods", ([], []))
-        return {**recorder.answer(), "mods_down": mods[1], "caret": getattr(self, "_caret", None)}
+        focus = getattr(self, "_focus", (None, None))
+        return {
+            **recorder.answer(),
+            "mods_down": mods[1],
+            "caret": getattr(self, "_caret", None),
+            "focus": key_trace.focus_code(focus[1]),
+        }
 
     # --- helpers ---
 

@@ -96,9 +96,12 @@ def hook_step(recorder, code, message, read_event, call_next):
 CELL_KINDS = ("empty", "value", "text", "formula", "range", "none")
 
 
-def cell_answer(kind, shown, content):
+def cell_answer(kind, shown, content, address=""):
     """The `active_cell` answer: the content kind, the shown text's length, and a SHA-256 of the
-    content (formula or text), so a change can be seen without the text leaving the guest."""
+    content (formula or text), so a change can be seen without the text leaving the guest.
+
+    #1344: and a SHA-256 of the cell's address (`sheet:column:row`), so the host can see the
+    cursor move (Enter, an arrow) without the address leaving the guest either."""
     if kind not in CELL_KINDS:
         kind = "none"
     return {
@@ -106,4 +109,19 @@ def cell_answer(kind, shown, content):
         "kind": kind,
         "length": len(shown or ""),
         "digest": hashlib.sha256((content or "").encode("utf-8")).hexdigest(),
+        "address": hashlib.sha256((address or "").encode("utf-8")).hexdigest(),
     }
+
+
+#: #1344: the UI Automation control type ids (`UIA_*ControlTypeId`) a focus reading may name.
+FOCUS_TYPE_MIN = 50000
+FOCUS_TYPE_MAX = 50040
+
+
+def focus_code(control_type):
+    """#1344 rule 3: the focused element's UI Automation control type as a closed code (an id in
+    the UIA range), or None for anything else. Key probe 3 found the key hook blind to keys that
+    landed; a cell editor opening moves the focus, which this reading can show."""
+    if isinstance(control_type, bool) or not isinstance(control_type, int):
+        return None
+    return control_type if FOCUS_TYPE_MIN <= control_type <= FOCUS_TYPE_MAX else None
