@@ -175,17 +175,28 @@ decidable is answered only by the gate's own `buildRegistry`. A spec it refuses 
 The planner adds two fail-closed rules (`src/planner/seal.ts`, outer-loop ruling 2026-12-10).
 They only ever withhold `verified`, never grant it:
 
-- **A done-check that could name a seed must name one.** `spec` must be a plain object whose
-  prototype is `Object.prototype` or `null` and that has no inherited enumerable properties;
-  any other object `spec` is refused. Among those plain objects, if the gate would accept the
-  same own enumerable properties with a `seed` and would then read it, a spec without an own
-  enumerable `seed` whose value is not `undefined` is refused (so an inherited `seed`, an
-  all-inherited spec, a non-enumerable `seed`, or an own `seed: undefined` on a hand-built
-  plan is refused). `parsePlan` refuses it (`DONE_CHECK_UNDECIDABLE`, exit 7), so `--plan`,
-  `--recorded` and `--approvals` all stop before anything is registered. `approvePlan` refuses
-  a hand-built plan that skipped parsing (`PLAN_INVALID`). `runPlan` and `planGate` answer
-  such a step `uncertain` whatever the gate says. Without a seed the gate skips its seed
-  comparison and the deck audit's seed rules.
+- **A done-check that could name a seed must name one.** The rule applies where the gate would
+  accept the spec with a `seed` and would then read it, judged on the spec's own enumerable
+  properties or on its `for…in` view (own and inherited enumerable properties). There:
+  - a spec with any inherited enumerable property is refused, even with an own `seed`, so a
+    `seed` or other fields on a hand-built spec's prototype (including an all-inherited spec)
+    cannot pass;
+  - a spec without an own enumerable `seed` whose value is not `undefined` is refused (so a
+    non-enumerable `seed` or an own `seed: undefined` cannot pass).
+
+  The prototype itself is not judged: a class instance with own data fields, or a plain object
+  from another realm, is treated as its own enumerable properties. A family that never reads a
+  seed (`todo-items`, for one) is never refused by this rule. A Proxy that lies about its keys
+  or prototype is outside it; `approvePlan` throws on one (`structuredClone` cannot copy it).
+  JSON specs hold only own data, so for them only the second point arises: `parsePlan` refuses
+  a step without its seed (`DONE_CHECK_UNDECIDABLE`, exit 7), and `--plan`, `--recorded` and
+  `--approvals` all stop before anything is registered. `approvePlan` judges its own
+  `structuredClone` of a hand-built plan, which keeps only own enumerable data. So it never
+  sees an inherited property or a custom prototype, and does not refuse those shapes as such:
+  it refuses (`PLAN_INVALID`) a copy that lacks the seed the gate would read or is otherwise
+  invalid, and it approves an otherwise valid own-data class instance or another realm's object.
+  `runPlan` and `planGate` judge the step as given and answer it `uncertain` whatever the gate
+  says. Without a seed the gate skips its seed comparison and the deck audit's seed rules.
 - **Reference evidence belongs to the set-up, not the worker.** A reference file is one a
   task registers under `osworld/seed/`. `myco plan run` builds the scripted agent with a write
   guard from the approved registry. The agent may not write anything under `osworld/seed/`,

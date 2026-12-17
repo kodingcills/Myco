@@ -13,9 +13,13 @@
  * - #1264 notes 1 and 2: the gate-read rule refuses a result that does not show the seed read
  *   (including wrong kind, wrong run id, and wrong path case), and the fresh read after the
  *   gate catches a seed changed or removed once the gate has decided (including through runPlan).
- * - #1264 note 5a: a hand-built plan whose spec has a custom prototype, an inherited enumerable
- *   property, a non-enumerable own `seed`, or an own `seed: undefined` is refused by
- *   `missingSeedProblem`, `approvePlan`, and `runPlan`.
+ * - #1264 note 5a: where the seed rule applies (an office spec the gate would accept with a seed
+ *   and then read it), a hand-built spec with an inherited enumerable property, a non-enumerable
+ *   own `seed`, or an own `seed: undefined` is refused by `missingSeedProblem` and `runPlan`
+ *   (`approvePlan` judges its `structuredClone`, which keeps only own enumerable data, so it
+ *   never sees an inherited property or a non-enumerable seed). Own-data class
+ *   instances, plain objects from another realm, and a `todo-items` spec (which never reads a
+ *   seed) pass as on main, through `runPlan` with the real `planGate` too.
  * - #1264 notes 3, 4, 5b, 6 and 7: pins for the documented edge behaviours and limits in
  *   `docs/planner/plan-run.md`.
  */
@@ -23,6 +27,7 @@ import { createHash } from "node:crypto";
 import { mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { runInNewContext } from "node:vm";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { GATE_API_VERSION, type GateResult } from "../../src/gate/api.ts";
 import {
@@ -779,6 +784,12 @@ describe("#1264 note 1: a gate result that does not show the seed read is uncert
     expect(gateReadProblem(task, references, withMismatchedDuplicate, RUN_ID)?.code).toBe(
       "FIXTURE_MISMATCH",
     );
+    // The mirror order: the mismatched entry first, the gate's own entry after it.
+    const mismatchFirst: GateResult = {
+      ...result,
+      evidenceRefs: [{ ...seedRef, sha256: "0".repeat(64) }, ...result.evidenceRefs],
+    };
+    expect(gateReadProblem(task, references, mismatchFirst, RUN_ID)?.code).toBe("FIXTURE_MISMATCH");
   });
 });
 
@@ -879,9 +890,9 @@ describe("#1264 note 2: planGate's fresh read after the gate catches a seed chan
 });
 
 // ---------------------------------------------------------------------------
-// #1264 note 5a: custom-prototype, inherited-property, non-enumerable seed,
-// and own `seed: undefined` specs are refused by `missingSeedProblem` and
-// `runPlan`
+// #1264 note 5a: where the seed rule applies, inherited-property,
+// non-enumerable seed and own `seed: undefined` specs are refused by
+// `missingSeedProblem` and `runPlan`; the prototype itself is not judged
 // ---------------------------------------------------------------------------
 
 /** A StepGate that answers `verified` for any step, used to test `runPlan`'s own rules. */
@@ -900,7 +911,7 @@ const alwaysVerifiedGate: StepGate = {
   },
 };
 
-describe("#1264 note 5a: custom-prototype, inherited-property, non-enumerable, and undefined seed specs are refused", () => {
+describe("#1264 note 5a: where the seed rule applies, inherited-property, non-enumerable, and undefined seed specs are refused", () => {
   const firstSpec = PLAN.steps[0]?.doneCheck.spec;
   if (firstSpec === undefined) throw new Error("PLAN.steps[0] missing");
   const { seed: _omitted, ...seedlessSpec } = firstSpec as {
@@ -924,6 +935,17 @@ describe("#1264 note 5a: custom-prototype, inherited-property, non-enumerable, a
       ],
     };
   }
+
+  /** A class whose instances hold the spec's fields as own data properties. */
+  class SpecClass {
+    constructor(fields: object | undefined) {
+      Object.assign(this, fields);
+    }
+  }
+  /** A plain copy made in another realm: its prototype is that realm's `Object.prototype`. */
+  const otherRealm = runInNewContext("(fields) => Object.assign({}, fields)") as (
+    fields: object | undefined,
+  ) => Record<string, unknown>;
 
   function handBuiltWithInheritedSeed(inherited: unknown): Plan {
     return handBuiltWithSpec(Object.assign(Object.create({ seed: inherited }), seedlessSpec));
@@ -1029,7 +1051,7 @@ describe("#1264 note 5a: custom-prototype, inherited-property, non-enumerable, a
     expect(asked).toEqual(["title-note"]);
   });
 
-  it("missingSeedProblem refuses custom prototypes, inherited enumerable props, non-enumerable own seeds, and own seed: undefined; plain/null-proto own enumerable seeds pass", () => {
+  it("missingSeedProblem refuses inherited enumerable props where the seed rule applies, non-enumerable own seeds, and own seed: undefined; own enumerable seeds pass whatever the prototype", () => {
     const validInherited = Object.assign(Object.create({ seed: SEED_FILE }), seedlessSpec);
     const invalidInherited = Object.assign(Object.create({ seed: "not-a-seed" }), seedlessSpec);
     const allInheritedWithSeed = Object.create({ ...firstSpec });
@@ -1057,15 +1079,33 @@ describe("#1264 note 5a: custom-prototype, inherited-property, non-enumerable, a
     expect(missingSeedProblem("osworld-instruction", nonEnumOwn)).toBeDefined();
     expect(missingSeedProblem("osworld-instruction", invalidNonEnumOwn)).toBeDefined();
     expect(missingSeedProblem("osworld-instruction", ownUndefinedSeed)).toBeDefined();
-    expect(missingSeedProblem("osworld-instruction", customEmptyProto)).toBeDefined();
     expect(missingSeedProblem("osworld-instruction", nullProtoSeedless)).toBeDefined();
     expect(missingSeedProblem("osworld-instruction", ownSeed)).toBeUndefined();
     expect(missingSeedProblem("osworld-instruction", nullProtoOwnSeed)).toBeUndefined();
     expect(missingSeedProblem("osworld-instruction", ownEnumGetter)).toBeUndefined();
+    // The prototype itself is not judged: an own seed on an empty custom prototype, an own-data
+    // class instance, and a plain object from another realm all pass, as on main.
+    expect(missingSeedProblem("osworld-instruction", customEmptyProto)).toBeUndefined();
+    expect(missingSeedProblem("osworld-instruction", new SpecClass(ownSeed))).toBeUndefined();
+    expect(missingSeedProblem("osworld-instruction", otherRealm(ownSeed))).toBeUndefined();
+    // ...while a class instance or another realm's object with no own seed is still refused.
+    expect(missingSeedProblem("osworld-instruction", new SpecClass(seedlessSpec))).toBeDefined();
+    expect(missingSeedProblem("osworld-instruction", otherRealm(seedlessSpec))).toBeDefined();
+    // An own seed with the other fields inherited is refused too (the partial-inherited shape).
+    const { checks, ...ownSeedNoChecks } = ownSeed;
+    const partialInherited = Object.assign(Object.create({ checks }), ownSeedNoChecks);
+    expect(missingSeedProblem("osworld-instruction", partialInherited)).toBeDefined();
 
-    // Inherited enumerable property on Object.prototype itself is also refused even though
-    // Object.getPrototypeOf(ownSeed) === Object.prototype.
+    // A family that never reads a seed is never refused here, inherited fields or not.
+    const todoSpec = PLAN.steps[1]?.doneCheck.spec;
+    expect(missingSeedProblem("todo-items", Object.create({ ...todoSpec }))).toBeUndefined();
+    expect(missingSeedProblem("todo-items", new SpecClass(todoSpec))).toBeUndefined();
+    expect(missingSeedProblem("todo-items", otherRealm(todoSpec))).toBeUndefined();
+
+    // An inherited enumerable property on Object.prototype itself is refused for a spec that
+    // reads a seed, even one with an own seed, and ignored for a todo-items spec.
     let protoPolluted: string | undefined;
+    let todoPolluted: string | undefined;
     Object.defineProperty(Object.prototype, "__mycoPlannerTestInheritedProp", {
       value: "inherited",
       enumerable: true,
@@ -1073,10 +1113,111 @@ describe("#1264 note 5a: custom-prototype, inherited-property, non-enumerable, a
     });
     try {
       protoPolluted = missingSeedProblem("osworld-instruction", ownSeed);
+      todoPolluted = missingSeedProblem("todo-items", { ...todoSpec });
     } finally {
       delete (Object.prototype as Record<string, unknown>).__mycoPlannerTestInheritedProp;
     }
     expect(protoPolluted).toBeDefined();
+    expect(todoPolluted).toBeUndefined();
+  });
+
+  it("planGate withholds the gate's verified for a registered spec the seed rule refuses: FIXTURE_UNREADABLE", async () => {
+    const root = tempDir("myco-plan-hard-unsealed-");
+    seedEvidence(root);
+    put(root, join(RUN_ID, FILE), DONE);
+    const tasks = buildRegistry(planTaskEntries(handBuiltWithSpec(seedlessSpec)));
+    const reader = fileEvidenceReader(root);
+    const references = await sealReferences(tasks, reader, RUN_ID, {
+      evidenceRoot: root,
+      firstRun: true,
+    });
+    // Control: the gate itself, with no seed to compare, verifies the step.
+    const direct = createGate({
+      tasks,
+      reader,
+      assignment: { taskId: "title-note", runId: RUN_ID },
+    });
+    expect(
+      (await direct.check({ taskId: "title-note", runId: RUN_ID, claim: "done" })).verdict,
+    ).toBe("verified");
+    const result = await planGate({ tasks, reader, runId: RUN_ID, references }).check(
+      "title-note",
+      "done",
+    );
+    expect(result.verdict).toBe("uncertain");
+    expect(result.accepted).toBe(false);
+    expect(result.reasonCodes).toEqual(["FIXTURE_UNREADABLE"]);
+  });
+
+  it("control: own-data class instances pass runPlan with a yes-gate, in todo-items and in the office step, as on main", async () => {
+    const todoSpec = PLAN.steps[1]?.doneCheck.spec;
+    const withSpecs = (office: unknown, todo: unknown): Plan => {
+      const plan = handBuiltWithSpec(office);
+      const log = plan.steps[1] as Plan["steps"][number];
+      return {
+        ...plan,
+        steps: [
+          plan.steps[0] as Plan["steps"][number],
+          { ...log, doneCheck: { ...log.doneCheck, spec: todo } },
+        ],
+      };
+    };
+    for (const plan of [
+      withSpecs(firstSpec, new SpecClass(todoSpec)),
+      withSpecs(new SpecClass(firstSpec), todoSpec),
+      withSpecs(otherRealm(firstSpec), otherRealm(todoSpec)),
+    ]) {
+      const result = await runPlan(plan, {
+        agent: { performStep: () => ({ claim: "done" }) },
+        gate: alwaysVerifiedGate,
+        maxRounds: 2,
+        runId: RUN_ID,
+      });
+      expect(result.outcome).toEqual({ kind: "ALL_VERIFIED" });
+      expect(result.verified).toEqual(["title-note", "log-done"]);
+    }
+  });
+
+  it("control: with the real planGate, a todo-items class-instance step and an office class-instance step (own sealed seed) each verify, as on main", async () => {
+    const todoSpec = PLAN.steps[1]?.doneCheck.spec;
+    const asClass = (index: 0 | 1): Plan => {
+      const plan = structuredClone(PLAN) as unknown as Plan;
+      const step = plan.steps[index] as Plan["steps"][number];
+      const spec = new SpecClass(index === 0 ? firstSpec : todoSpec);
+      const steps = [...plan.steps];
+      steps[index] = { ...step, doneCheck: { ...step.doneCheck, spec } };
+      return { ...plan, steps };
+    };
+    for (const index of [0, 1] as const) {
+      const plan = asClass(index);
+      const root = tempDir("myco-plan-hard-class-");
+      seedEvidence(root);
+      const approval = await approvePlan(plan, { review: () => ({ approved: true }) });
+      if (!approval.ok) throw new Error(`expected approval, got ${approval.code}`);
+      const reader = fileEvidenceReader(root);
+      const references = await sealReferences(approval.tasks, reader, RUN_ID, {
+        evidenceRoot: root,
+        firstRun: true,
+      });
+      const asked: string[] = [];
+      const result = await runPlan(plan, {
+        agent: {
+          performStep: (step) => {
+            asked.push(step.id);
+            if (step.id === "title-note") put(root, join(RUN_ID, FILE), DONE);
+            if (step.id === "log-done")
+              put(root, join(RUN_ID, "store.json"), JSON.stringify({ items: ["deck updated"] }));
+            return { claim: "done" };
+          },
+        },
+        gate: planGate({ tasks: approval.tasks, reader, runId: RUN_ID, references }),
+        maxRounds: 2,
+        runId: RUN_ID,
+      });
+      expect(result.outcome).toEqual({ kind: "ALL_VERIFIED" });
+      expect(result.verified).toEqual(["title-note", "log-done"]);
+      expect(asked).toEqual(["title-note", "log-done"]);
+    }
   });
 
   it("control: the same hand-built plan with an own enumerable seed passes runPlan with the yes-gate", async () => {

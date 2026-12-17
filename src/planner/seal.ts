@@ -57,44 +57,53 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+type Family = NonNullable<ReturnType<typeof FAMILIES.get>>;
+
 /**
- * Whether an object `spec` carries a custom prototype (neither `Object.prototype` nor `null`)
- * or any inherited enumerable property. `approvePlan`'s `structuredClone` drops those anyway,
- * and accepting them in `missingSeedProblem` would let an all-inherited hand-built spec slip
- * past `checkSpec(own)` (#1264 note 5a).
+ * Whether the family would accept `fields` with a seed in place of whatever `seed` it holds,
+ * and then read that seed as evidence: the case the seed rule exists for.
  */
-function hasNonPlainPrototypeOrInherited(spec: Record<string, unknown>): boolean {
-  const proto = Object.getPrototypeOf(spec);
-  if (proto !== Object.prototype && proto !== null) return true;
-  for (const prop in spec) {
-    if (!Object.hasOwn(spec, prop)) return true;
-  }
-  return false;
+function wouldReadSeed(family: Family, fields: Record<string, unknown>): boolean {
+  const withSeed = { ...fields, seed: PROBE_SEED };
+  if (family.checkSpec(withSeed) !== undefined) return false;
+  return (family.stateFiles?.(withSeed, PROBE_SEED) ?? []).includes(PROBE_SEED);
 }
 
 /**
- * Why a done-check must not be trusted for lack of a sealed seed, or undefined. An object spec
- * whose prototype is neither `Object.prototype` nor `null`, or that has any inherited enumerable
- * property, is refused. Otherwise, a spec whose own enumerable properties omit `seed` (or set it
- * to `undefined`) while the gate would accept the same properties with a seed and read it is
- * refused. A plain spec the gate refuses outright is left to `buildRegistry` (it is undecidable
- * either way).
+ * Why a done-check must not be trusted for lack of a sealed seed, or undefined.
+ *
+ * - A spec with an inherited enumerable property is refused where the seed rule applies: where
+ *   the family would accept, with a seed, either its own enumerable properties or its `for…in`
+ *   view (own and inherited enumerable), and then read that seed. Such a spec could carry its
+ *   seed, or the fields that make it need one, on its prototype (#1264 note 5a).
+ * - Otherwise a spec whose own enumerable properties omit `seed` (or set it to `undefined`)
+ *   while the gate would accept the same properties with a seed and read it is refused.
+ *
+ * The prototype itself is not judged: a class instance with own data fields, or a plain object
+ * from another realm, is treated as its own enumerable properties, and a family that never
+ * reads a seed is never refused here. A spec the gate refuses outright is left to
+ * `buildRegistry` (it is undecidable either way).
  */
 export function missingSeedProblem(familyId: string, spec: unknown): string | undefined {
   const family = FAMILIES.get(familyId);
   if (family === undefined || !isPlainObject(spec)) return undefined;
-  if (hasNonPlainPrototypeOrInherited(spec)) {
-    return "spec must be a plain object with no custom prototype or inherited enumerable properties";
-  }
   // Copy own enumerable properties so a non-enumerable own `seed` on a hand-built plan cannot
   // satisfy `spec.seed` or fool `checkSpec` (#1264 note 5a).
   const own = { ...spec };
+  // A null-prototype copy, so no key (`__proto__`, or one inherited read-only) can act on it.
+  const view: Record<string, unknown> = Object.create(null);
+  let inherited = false;
+  for (const prop in spec) {
+    view[prop] = spec[prop];
+    if (!Object.hasOwn(spec, prop)) inherited = true;
+  }
+  if (inherited && (wouldReadSeed(family, own) || wouldReadSeed(family, view))) {
+    return "spec must not inherit enumerable properties: a done-check that reads a sealed seed must hold its seed and fields as own properties";
+  }
   if (Object.hasOwn(own, "seed") && own.seed !== undefined) return undefined;
   if (family.checkSpec(own) !== undefined) return undefined;
-  const withSeed = { ...own, seed: PROBE_SEED };
-  if (family.checkSpec(withSeed) !== undefined) return undefined;
   // Only a family that would then read the seed as evidence needs one.
-  if (!(family.stateFiles?.(withSeed, PROBE_SEED) ?? []).includes(PROBE_SEED)) return undefined;
+  if (!wouldReadSeed(family, own)) return undefined;
   return "spec.seed is required: a done-check with checks on a document must name its sealed seed, or the gate cannot compare the saved document with the untouched one";
 }
 
