@@ -15,7 +15,7 @@ import { join } from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
 import { documentCsv } from "../../src/gate/calc-document.ts";
 import { fileEvidenceReader } from "../../src/gate/gate.ts";
-import { loadAgentScript, scriptedAgent } from "../../src/planner/agents.ts";
+import { isSafeRelative, loadAgentScript, scriptedAgent } from "../../src/planner/agents.ts";
 import { PLAN_RUN_EXIT, planRunMain } from "../../src/planner/cli.ts";
 import { PLAN_SCHEMA, type Plan, parsePlan } from "../../src/planner/plan.ts";
 import {
@@ -549,6 +549,164 @@ describe("writeTargets fails closed", () => {
       [1, "a"],
       [2, "b"],
     ]);
+  });
+
+  // Round-2 note N-b (#1405): `isSafeTarget` in run.ts restates `isSafeRelative` in agents.ts
+  // (an import would be a cycle). Tie the two together: over the same strings, a target is taken
+  // as a plain path exactly when `isSafeRelative` accepts it, and fails closed otherwise. None of
+  // the safe ones overlaps a.json or c.json, so taken as given they keep all three in round 1.
+  it("a declared target fails closed exactly when isSafeRelative refuses it", async () => {
+    const targets = [
+      "x.json",
+      "d/x.json",
+      "X-1_y.z",
+      "x".repeat(128),
+      "x".repeat(129),
+      "-x.json",
+      "_x.json",
+      ".x",
+      "x..y.json",
+      "..",
+      "d//x.json",
+      "x/",
+      "/x",
+      "",
+      "x y",
+      "x\\y",
+      "é.json",
+    ];
+    const parallelRounds = [
+      [1, "a"],
+      [1, "b"],
+      [1, "c"],
+    ];
+    const failClosedRounds = [
+      [1, "a"],
+      [2, "b"],
+      [3, "c"],
+    ];
+    const seen = new Set<boolean>();
+    for (const target of targets) {
+      const safe = isSafeRelative(target);
+      seen.add(safe);
+      expect(
+        await roundsWith((id) => (id === "b" ? [target] : [])),
+        JSON.stringify(target),
+      ).toEqual(safe ? parallelRounds : failClosedRounds);
+    }
+    expect([...seen].sort()).toEqual([false, true]);
+  });
+
+  // Round-2 note N-a (#1405): `writeTargets` is unused with `parallel === 1`. A declaration that
+  // would throw is never called, and the run is the same as with no declaration at all.
+  it("parallel 1 never calls writeTargets", async () => {
+    const calls: string[] = [];
+    const run = (writeTargets?: (stepId: string) => readonly string[]) =>
+      runPlan(plan(), {
+        agent: { performStep: () => ({ claim: "done" }) },
+        gate: passGate,
+        maxRounds: 3,
+        parallel: 1,
+        runId: RUN_ID,
+        ...(writeTargets === undefined ? {} : { writeTargets }),
+      });
+    const declared = await run((id) => {
+      calls.push(id);
+      throw new Error("writeTargets called at parallel 1");
+    });
+    expect(calls).toEqual([]);
+    const plain = await run();
+    expect(declared.outcome).toEqual({ kind: "ALL_VERIFIED" });
+    expect(declared.trace).toEqual(plain.trace);
+    expect(declared.trace.map((r) => [r.round, r.stepId])).toEqual([
+      [1, "a"],
+      [2, "b"],
+      [3, "c"],
+    ]);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// R2-1 (#1405): a deferred step's declared write targets hold later steps
+// ---------------------------------------------------------------------------
+
+describe("R2-1: a ready step passed over for an earlier overlapping step still holds its declared write targets", () => {
+  // a and b share s.json, so b is deferred behind a. b also writes c.json/n.json, nested under
+  // c's file. c is later in plan order and overlaps only b's declared target. At parallel 1, a
+  // and b are verified and c's write to c.json then fails (c.json is a directory): AGENT_FAILED
+  // on c. If the deferred b held only its registered s.json (P36) or only its first path (P29),
+  // c would join round 1, be verified, and b's nested write would fail instead.
+  const plan = () =>
+    parsedPlan([
+      todoStep("a", "s.json", ["a"], []),
+      todoStep("b", "s.json", ["a"], []),
+      todoStep("c", "c.json", ["a"], []),
+    ]);
+  const script = {
+    a: { claim: "done", writes: [{ to: "s.json", from: "state/s.json" }] },
+    b: {
+      claim: "done",
+      writes: [
+        { to: "s.json", from: "state/s.json" },
+        { to: "c.json/n.json", from: "state/s.json" },
+      ],
+    },
+    c: { claim: "done", writes: [{ to: "c.json", from: "state/s.json" }] },
+  };
+  const fixtures = { "state/s.json": JSON.stringify({ items: ["a"] }) };
+  const pairs = (trace: readonly RoundTrace[]) => trace.map((r) => [r.round, r.stepId]);
+
+  it("CLI: --parallel 2 and 3 end AGENT_FAILED on c with [a, b] verified, as --parallel 1 does", async () => {
+    const files = writeCase(plan(), script, fixtures);
+    const one = await runCliCase(files, 1);
+    expect(one.code, one.err).toBe(PLAN_RUN_EXIT.AGENT_FAILED);
+    expect(one.trace.outcome).toEqual({ kind: "AGENT_FAILED", stepId: "c" });
+    expect(one.trace.verified).toEqual(["a", "b"]);
+    expect(pairs(one.trace.rounds)).toEqual([
+      [1, "a"],
+      [2, "b"],
+    ]);
+    for (const parallel of [2, 3]) {
+      const many = await runCliCase(files, parallel);
+      const at = `--parallel ${parallel}`;
+      expect(many.code, `${at}: ${many.err}`).toBe(PLAN_RUN_EXIT.AGENT_FAILED);
+      expect(many.trace, at).toEqual(one.trace);
+      expect(many.calls, at).toEqual(["a", "b", "c"]);
+    }
+  });
+
+  it("runPlan with writeTargets: parallel 2 and 3 match parallel 1 (c waits for the deferred b)", async () => {
+    const files = writeCase(plan(), script, fixtures);
+    const approval = await approvePlan(plan(), approveAll);
+    if (!approval.ok) throw new Error("approval failed");
+    const loaded = loadAgentScript(files.scriptFile);
+    const guard = (stepId: string, to: string) => agentWriteProblem(approval.tasks, stepId, to);
+    const run = async (parallel: number) => {
+      const root = tempDir(`myco-plan-order-deferred-api-${parallel}-`);
+      mkdirSync(join(root, RUN_ID), { recursive: true });
+      return runPlan(approval.plan, {
+        agent: scriptedAgent(loaded, root, RUN_ID, { guard }),
+        gate: planGate({ tasks: approval.tasks, reader: fileEvidenceReader(root), runId: RUN_ID }),
+        maxRounds: 3,
+        parallel,
+        runId: RUN_ID,
+        writeTargets: (stepId: string) => (loaded.get(stepId)?.writes ?? []).map((w) => w.to),
+      });
+    };
+    const one = await run(1);
+    expect(one.outcome).toEqual({ kind: "AGENT_FAILED", stepId: "c" });
+    expect(one.verified).toEqual(["a", "b"]);
+    expect(pairs(one.trace)).toEqual([
+      [1, "a"],
+      [2, "b"],
+    ]);
+    for (const parallel of [2, 3]) {
+      const many = await run(parallel);
+      const at = `parallel=${parallel}`;
+      expect(many.outcome, at).toEqual(one.outcome);
+      expect(many.verified, at).toEqual(one.verified);
+      expect(many.trace, at).toEqual(one.trace);
+    }
   });
 });
 

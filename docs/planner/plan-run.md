@@ -1588,8 +1588,9 @@ without approval.
   agent passes `writeTargets` for any path the agent may write outside the step's registered
   files; without it the scheduler orders gate-read paths only. A declaration that throws, is
   not a list of strings, or holds a string that is not a safe relative path (the same rule as
-  a script's `writes[].to`: no empty, `.`-led or `..` segment, so no `./a.json`,
-  `sub/../a.json`, `a.json/` or `""`) makes that step overlap every step, as a step whose
+  a script's `writes[].to`: every `/` segment is 1 to 128 characters from `[A-Za-z0-9._-]`,
+  starts with a letter or digit and holds no `..`, so no `./a.json`, `sub/../a.json`,
+  `a.json/`, `-a.json`, `a..b.json` or `""`) makes that step overlap every step, as a step whose
   gate-read paths cannot be determined does.
 - **What may still differ: which step stops the run.** A run that does not end
   `ALL_VERIFIED` stops after the first round with a step that is not verified. At

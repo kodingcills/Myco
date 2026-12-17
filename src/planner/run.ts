@@ -122,8 +122,9 @@ export interface RunDeps {
    * scheduler orders steps whose paths overlap, these included, as `parallel 1` would. Omitted:
    * the agent is taken to write only its step's registered files. `myco plan run` passes the
    * scripted agent's `writes[].to`. A throw, anything but a list of strings, or a string that is
-   * not a safe relative path (an empty, `.`-led or `..` segment, a leading or trailing `/`, or a
-   * character outside `[A-Za-z0-9._-]`) makes the step overlap every other step (fail closed).
+   * not a safe relative path (every `/` segment must pass `isSafeId`: 1 to 128 characters from
+   * `[A-Za-z0-9._-]`, led by a letter or digit, with no `..` anywhere; so no empty segment and no
+   * leading or trailing `/`) makes the step overlap every other step (fail closed).
    * Unused with `parallel === 1`.
    */
   readonly writeTargets?: (stepId: string) => readonly string[];
