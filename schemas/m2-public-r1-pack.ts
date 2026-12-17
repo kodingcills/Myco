@@ -22,8 +22,16 @@ import type { JsonSchema } from "./validate.ts";
  */
 
 const SHA256 = { type: "string", pattern: "^[0-9a-f]{64}$" } as const;
+const GIT_SHA = { type: "string", pattern: "^[0-9a-f]{40}$" } as const;
 const IMAGE_DIGEST = { type: "string", pattern: "^sha256:[0-9a-f]{64}$" } as const;
 const ID = { type: "string", pattern: "^[A-Za-z0-9][A-Za-z0-9._-]*$" } as const;
+const PACK_NAME = { type: "string", pattern: "^m2-[a-z0-9][a-z0-9-]{0,62}$" } as const;
+const RULING = { type: "string", pattern: "^[A-Za-z0-9][A-Za-z0-9._:-]*$" } as const;
+const VERIFIER_COMMENT = {
+  type: "string",
+  pattern:
+    "^https://github\\.com/[A-Za-z0-9._-]+/[A-Za-z0-9._-]+/pull/[1-9][0-9]*#issuecomment-[1-9][0-9]*$",
+} as const;
 const CODE = { type: "string", pattern: "^[A-Z][A-Z0-9_:.-]*$" } as const;
 
 export const m2PublicR1PackManifestSchema: JsonSchema = {
@@ -229,5 +237,43 @@ export const m2PublicR1UngradedSchema: JsonSchema = {
       enum: ["ALL_ATTEMPTS_LIMIT_HIT", "NO_RECORD_LINE", "LAST_ATTEMPT_NOT_GRADABLE"],
     },
     runIds: { type: "array", items: ID },
+  },
+};
+
+/**
+ * Committed offline-rebuild anchor for a public-R1 pack (lead ruling outer-20261216T2257Z-anchor,
+ * #1398, Option A). Lives outside the pack directory at `<pack parent>/pack-anchors/<pack>.anchor.json`
+ * and pins the exact SHA-256 of every pack file the evidence check reads (`pack.json`, `rows.jsonl`,
+ * `ungraded.jsonl`), along with the offline rebuild's commit and verifier comment reference.
+ * Closed at every level (`additionalProperties: false`); CI fails closed on any mismatch or bad shape.
+ */
+export const m2PublicR1AnchorSchema: JsonSchema = {
+  type: "object",
+  additionalProperties: false,
+  required: ["schema", "pack", "ruling", "rebuild", "files"],
+  properties: {
+    schema: { const: "myco.m2.public-r1-anchor/1" },
+    pack: PACK_NAME,
+    ruling: RULING,
+    rebuild: {
+      type: "object",
+      additionalProperties: false,
+      required: ["commit", "mergeCommit", "verifierComment"],
+      properties: {
+        commit: GIT_SHA,
+        mergeCommit: GIT_SHA,
+        verifierComment: VERIFIER_COMMENT,
+      },
+    },
+    files: {
+      type: "object",
+      additionalProperties: false,
+      required: ["pack.json", "rows.jsonl", "ungraded.jsonl"],
+      properties: {
+        "pack.json": SHA256,
+        "rows.jsonl": SHA256,
+        "ungraded.jsonl": SHA256,
+      },
+    },
   },
 };

@@ -47,8 +47,9 @@
  */
 import { createHash } from "node:crypto";
 import { existsSync, lstatSync, readdirSync, readFileSync } from "node:fs";
-import { join } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import {
+  m2PublicR1AnchorSchema,
   m2PublicR1PackManifestSchema,
   m2PublicR1RowSchema,
   m2PublicR1UngradedSchema,
@@ -58,6 +59,25 @@ import { wilson } from "../foundry/stats.ts";
 import { anchorPathFor } from "./attempt-ledger.ts";
 
 export const PUBLIC_R1_PACK_SCHEMA = "myco.m2.public-r1-pack/1";
+export const PUBLIC_R1_ANCHOR_SCHEMA = "myco.m2.public-r1-anchor/1";
+/** Sibling directory under the experiments root holding committed public-R1 pack anchors (#1398). */
+export const PUBLIC_R1_ANCHOR_DIR = "pack-anchors";
+/** Named fail-closed reason codes emitted by public-R1 pack anchoring (#1398). */
+export const PUBLIC_R1_ANCHOR_CODES = Object.freeze({
+  MISSING: "PUBLIC_R1_ANCHOR_MISSING",
+  NOT_REGULAR_FILE: "PUBLIC_R1_ANCHOR_NOT_REGULAR_FILE",
+  EMPTY: "PUBLIC_R1_ANCHOR_EMPTY",
+  MALFORMED_JSON: "PUBLIC_R1_ANCHOR_MALFORMED_JSON",
+  ARRAY_WRAPPED: "PUBLIC_R1_ANCHOR_ARRAY_WRAPPED",
+  NOT_OBJECT: "PUBLIC_R1_ANCHOR_NOT_OBJECT",
+  MISSING_KEY: "PUBLIC_R1_ANCHOR_MISSING_KEY",
+  EXTRA_KEY: "PUBLIC_R1_ANCHOR_EXTRA_KEY",
+  BAD_HASH: "PUBLIC_R1_ANCHOR_BAD_HASH",
+  INVALID_SHAPE: "PUBLIC_R1_ANCHOR_INVALID_SHAPE",
+  PACK_MISMATCH: "PUBLIC_R1_ANCHOR_PACK_MISMATCH",
+  PACK_FILE_MISSING: "PUBLIC_R1_ANCHOR_PACK_FILE_MISSING",
+  HASH_MISMATCH: "PUBLIC_R1_ANCHOR_HASH_MISMATCH",
+} as const);
 /** The frozen pre-registration this kind records: v7, by its committed path. */
 export const PUBLIC_R1_PREREG_FILE = "docs/benchmark/upstream/r1-public-prereg-v7.json";
 export const PUBLIC_R1_PREREG_VERSION = 7;
@@ -273,12 +293,38 @@ export interface PublicR1PackManifest {
   readonly notRecordedByThisRun: typeof PUBLIC_R1_NOT_RECORDED;
 }
 
+export interface PublicR1PackAnchor {
+  readonly schema: typeof PUBLIC_R1_ANCHOR_SCHEMA;
+  readonly pack: string;
+  readonly ruling: string;
+  readonly rebuild: {
+    readonly commit: string;
+    readonly mergeCommit: string;
+    readonly verifierComment: string;
+  };
+  readonly files: Readonly<Record<PublicR1PackFile, string>>;
+}
+
+export type PublicR1AnchorRead =
+  | { readonly status: "present"; readonly path: string; readonly raw: string }
+  | { readonly status: "missing"; readonly path: string }
+  | { readonly status: "not-regular-file"; readonly path: string };
+
 export interface PublicR1PackInput {
   readonly manifest: unknown;
   readonly rows: readonly unknown[];
   readonly ungraded: readonly unknown[];
   /** The exact text of each pack file read (absent when the file is missing). */
   readonly texts: Readonly<Partial<Record<(typeof PACK_FILES)[number], string>>>;
+  /** The pack directory's basename, bound against the pack anchor's `pack` field. */
+  readonly packName?: string;
+  /** SHA-256 of each pack file's raw bytes (absent when the file is missing or not regular). */
+  readonly fileSha256s?: Readonly<Partial<Record<PublicR1PackFile, string>>>;
+  /**
+   * The committed offline-rebuild pack anchor read in CI mode (when no `--r1-root` was given).
+   * Absent when `rebuilt` is present; missing or malformed fails closed in CI mode (#1398).
+   */
+  readonly packAnchor?: PublicR1AnchorRead;
   /** The pre-registration the manifest names, parsed, and the SHA-256 of its bytes (null: unread). */
   readonly prereg: unknown;
   readonly preregFileSha256: string | null;
@@ -563,6 +609,110 @@ function readJsonl(text: string, name: string, errors: string[]): unknown[] {
 }
 
 /**
+ * Where a public-R1 pack's committed offline-rebuild anchor lives (#1398):
+ * `<pack parent>/pack-anchors/<pack name>.anchor.json`, outside the pack directory (keeping its
+ * strict layout untouched and separate from `attempt-anchors/`).
+ */
+export function publicR1AnchorPathFor(packDir: string): string {
+  const abs = resolve(packDir);
+  return join(dirname(abs), PUBLIC_R1_ANCHOR_DIR, `${basename(abs)}.anchor.json`);
+}
+
+/** True when any filesystem entry (regular file, symlink, dir) exists at the pack's anchor path. */
+export function publicR1AnchorExists(packDir: string): boolean {
+  try {
+    lstatSync(publicR1AnchorPathFor(packDir));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function readPackAnchor(path: string): PublicR1AnchorRead {
+  let stat: ReturnType<typeof lstatSync>;
+  try {
+    stat = lstatSync(path);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code === "ENOENT" || code === "ENOTDIR") return { status: "missing", path };
+    return { status: "not-regular-file", path };
+  }
+  if (!stat.isFile()) return { status: "not-regular-file", path };
+  return { status: "present", path, raw: readFileSync(path, "utf8") };
+}
+
+/**
+ * Verify a public-R1 pack's committed offline-rebuild anchor (Option A, #1398). Fails closed with
+ * a named `PUBLIC_R1_ANCHOR_*` reason code on any missing/bad anchor, missing pack file, or exact
+ * SHA-256 mismatch.
+ */
+export function verifyPublicR1Anchor(
+  anchorRead: PublicR1AnchorRead | undefined,
+  packName: string | undefined,
+  fileSha256s: Readonly<Partial<Record<PublicR1PackFile, string>>>,
+): string[] {
+  const C = PUBLIC_R1_ANCHOR_CODES;
+  if (anchorRead === undefined || anchorRead.status === "missing") {
+    return [
+      `${C.MISSING}: pack anchor file is missing${anchorRead ? ` (${anchorRead.path})` : ""}`,
+    ];
+  }
+  if (anchorRead.status === "not-regular-file") {
+    return [`${C.NOT_REGULAR_FILE}: pack anchor path is not a regular file (${anchorRead.path})`];
+  }
+  if (anchorRead.raw.trim() === "") {
+    return [`${C.EMPTY}: pack anchor file is empty (${anchorRead.path})`];
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(anchorRead.raw);
+  } catch {
+    return [`${C.MALFORMED_JSON}: pack anchor file is not valid JSON (${anchorRead.path})`];
+  }
+  if (Array.isArray(parsed)) {
+    return [
+      `${C.ARRAY_WRAPPED}: pack anchor must be a JSON object, not an array (${anchorRead.path})`,
+    ];
+  }
+  if (parsed === null || typeof parsed !== "object") {
+    return [
+      `${C.NOT_OBJECT}: pack anchor must be a JSON object, got ${parsed === null ? "null" : typeof parsed} (${anchorRead.path})`,
+    ];
+  }
+  const issues = validateSchema(parsed, m2PublicR1AnchorSchema);
+  if (issues.length > 0) {
+    return issues.map((issue) => {
+      if (issue.keyword === "required")
+        return `${C.MISSING_KEY}: pack anchor ${issue.path} ${issue.message}`;
+      if (issue.keyword === "additionalProperties")
+        return `${C.EXTRA_KEY}: pack anchor ${issue.path} ${issue.message}`;
+      if (issue.path.startsWith("$.files."))
+        return `${C.BAD_HASH}: pack anchor ${issue.path} ${issue.message}`;
+      return `${C.INVALID_SHAPE}: pack anchor ${issue.path} ${issue.message}`;
+    });
+  }
+  const anchor = parsed as PublicR1PackAnchor;
+  const errors: string[] = [];
+  if (packName !== undefined && anchor.pack !== packName) {
+    errors.push(
+      `${C.PACK_MISMATCH}: pack anchor names ${JSON.stringify(anchor.pack)}, not pack directory ${JSON.stringify(packName)}`,
+    );
+  }
+  for (const f of PACK_FILES) {
+    const expected = anchor.files[f];
+    const actual = fileSha256s[f];
+    if (actual === undefined) {
+      errors.push(
+        `${C.PACK_FILE_MISSING}: ${f} is listed in the pack anchor but missing from the pack`,
+      );
+    } else if (actual !== expected) {
+      errors.push(`${C.HASH_MISMATCH}: ${f} SHA-256 ${actual} does not match anchored ${expected}`);
+    }
+  }
+  return errors;
+}
+
+/**
  * Read one public-R1 pack directory and the pre-registration it names (from `repoRoot`, only when
  * it names exactly `PUBLIC_R1_PREREG_FILE`). `rebuilt` is what the builder
  * (`scripts/m2-public-r1-upstream.ts`) derived from the measured root, when one was given;
@@ -576,10 +726,14 @@ export function readPublicR1Pack(
 ): PublicR1PackInput {
   const readErrors: string[] = [];
   const texts: Partial<Record<(typeof PACK_FILES)[number], string>> = {};
+  const fileSha256s: Partial<Record<PublicR1PackFile, string>> = {};
   for (const f of PACK_FILES) {
     const b = readRegularBytes(join(dir, f));
     if (b === null) readErrors.push(`${f}: missing`);
-    else texts[f] = b.toString("utf8");
+    else {
+      fileSha256s[f] = sha256(b);
+      texts[f] = b.toString("utf8");
+    }
   }
   for (const entry of readdirSync(dir))
     if (!(PACK_FILES as readonly string[]).includes(entry) && entry !== "README.md")
@@ -606,11 +760,15 @@ export function readPublicR1Pack(
       prereg = JSON.parse(b.toString("utf8"));
     }
   }
+  const packName = basename(resolve(dir));
   return {
     manifest,
     rows,
     ungraded,
     texts,
+    packName,
+    fileSha256s,
+    ...(rebuilt === undefined ? { packAnchor: readPackAnchor(publicR1AnchorPathFor(dir)) } : {}),
     prereg,
     preregFileSha256,
     committedPreregHashes: committedPreregHashes(repoRoot, v7.preregSha256),
@@ -776,7 +934,9 @@ export function checkPublicR1Pack(input: PublicR1PackInput, v7: PublicR1V7): Pub
       if (got !== want) errors.push(`${what}: ${got}, pack.json expects ${want}`);
   }
 
-  // With the measured root: the builder's pack must equal the committed one, file by file.
+  // With the measured root (`--r1-root`): the builder's pack must equal the committed one, file
+  // by file (unchanged). Without it (CI mode): the committed offline-rebuild anchor must exist,
+  // be strictly schema-valid, and match every pack file's SHA-256 (#1398, Option A).
   if (input.rebuilt !== undefined) {
     if (!input.rebuilt.ok)
       errors.push(
@@ -791,6 +951,13 @@ export function checkPublicR1Pack(input: PublicR1PackInput, v7: PublicR1V7): Pub
             `${f}: does not match what the measured root gives (first differing line ${firstDifferingLine(got, want)}); the root's hashes and rows are the evidence`,
           );
       }
+  } else {
+    const effectiveSha256s: Partial<Record<PublicR1PackFile, string>> = {};
+    for (const f of PACK_FILES) {
+      if (input.fileSha256s?.[f] !== undefined) effectiveSha256s[f] = input.fileSha256s[f];
+      else if (input.texts[f] !== undefined) effectiveSha256s[f] = sha256(input.texts[f]);
+    }
+    errors.push(...verifyPublicR1Anchor(input.packAnchor, input.packName, effectiveSha256s));
   }
 
   let r1: PublicR1Result | null = null;

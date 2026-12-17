@@ -1,0 +1,15 @@
+{
+  "schema": "myco.m2.public-r1-anchor/1",
+  "pack": "m2-r1-measured-v7",
+  "ruling": "outer-20261216T2257Z-anchor",
+  "rebuild": {
+    "commit": "4be91a304990aa89921691ef4496778fa3917d83",
+    "mergeCommit": "b2f917e41185a72b2dafe74a11f0882908bd4724",
+    "verifierComment": "https://github.com/kodingcills/Myco/pull/1252#issuecomment-7565911935"
+  },
+  "files": {
+    "pack.json": "65d3f325a1bfe40fa85f9907908e4d3f663dbc8f3814088a694606311acc6615",
+    "rows.jsonl": "01ce949aeda8cfe65c3a2a08df1657769a7925745571555fad4066b1628d8fdb",
+    "ungraded.jsonl": "3f673934db651062deea4a445e0b125884b2ef8f5cac2199a9c49c0fbbc0f81c"
+  }
+}
