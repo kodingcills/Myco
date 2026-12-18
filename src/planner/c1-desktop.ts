@@ -1504,17 +1504,14 @@ export function c1DesktopFactory(options: C1DesktopOptions): {
       connection.catch(() => {});
       // `policedPlanDesktop` throws only for a working copy that is not an absolute, resolved
       // path; this one is joined under the run directory's real path, so it cannot.
-      return policedPlanDesktop(
-        c1Desktop(connection, watched, log, { stepId: step.id, shots }),
-        guard,
-        {
-          trigger: NO_APPROVALS,
-          workingCopy,
-          // Nothing on the guest reads what has focus, so a credential field cannot be ruled out:
-          // a config that declares `no-credential-input` holds every typed text (fail closed).
-          focusIsCredential: () => true,
-        },
-      );
+      const afterSave = { stepId: step.id, shots };
+      return policedPlanDesktop(c1Desktop(connection, watched, log, afterSave), guard, {
+        trigger: NO_APPROVALS,
+        workingCopy,
+        // Nothing on the guest reads what has focus, so a credential field cannot be ruled out:
+        // a config that declares `no-credential-input` holds every typed text (fail closed).
+        focusIsCredential: () => true,
+      });
     },
   };
 }
