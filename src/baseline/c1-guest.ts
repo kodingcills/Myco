@@ -364,12 +364,28 @@ export async function pingAgent(
 }
 
 /**
- * The CSV import filter a `.csv` document is opened with: comma-separated, `"` quoted, UTF-8
- * (76), from row 1. The R1 capture path's filter (`calcOpenArgv`, `src/pilot/vm-capture.ts`).
- * Without it Calc stops at its "Text Import" dialog, so UNO never answers (#1224, run
- * c1-live-001-r2).
+ * The CSV filter a `.csv` document is opened with. Without one Calc stops at its "Text
+ * Import" dialog, so UNO never answers (#1224, run c1-live-001-r2). A Save ("Keep Current
+ * Format") reuses these options for the export, so they decide the saved text too (#1425).
+ * The tokens, in LibreOffice's CSV filter order:
+ *
+ *  1-4. `44,34,76,1`: comma-separated, `"` quoted, UTF-8, from row 1 (the R1 capture path's
+ *       four tokens, `calcOpenArgv`, `src/pilot/vm-capture.ts`).
+ *  5.   `1/2/2/2/3/2/4/2/5/2`: columns 1 to 5 (every fixture column) imported as Text, so each
+ *       cell keeps the seed's text and a value typed into it stays the text typed. Without it
+ *       Calc read the salary column as currency numbers and saved `$47632.76` as
+ *       `"$47,632.76"` (#1425, run r15).
+ *  6.   `1033`: English (USA), so nothing depends on the guest's locale.
+ *  7.   `false`: export does not quote every text cell. Unset, Calc quoted them all (r15).
+ *  8.   `false`: no special-number detection (Text columns detect nothing anyway).
+ *  9.   `true`: export cell content as shown (Text cells: the text as stored).
+ *
+ * With it, a local headless LibreOffice 24.2 round trip (this argv's filter, edits typed
+ * through `.uno:EnterString`, then `store()`) saves the seed with only the edited cells
+ * changed, byte for byte apart from the platform's line ends (test/gate/c1-calc-resave.test.ts).
  */
-export const C1_CSV_INFILTER = "--infilter=CSV:44,34,76,1";
+export const C1_CSV_INFILTER =
+  "--infilter=CSV:44,34,76,1,1/2/2/2/3/2/4/2/5/2,1033,false,false,true";
 
 /** Where Calc keeps its user profile for one launch. Only the plan run names one. */
 export interface CalcLaunchOptions {

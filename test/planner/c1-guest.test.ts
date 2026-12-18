@@ -957,7 +957,7 @@ describe("--live from the shell runs on the real guest connection (fake transpor
         "--norestore",
         "--nologo",
         `-env:UserInstallation=file:///C:/myco/plan-profiles/${RUN_ID}`,
-        "--infilter=CSV:44,34,76,1",
+        "--infilter=CSV:44,34,76,1,1/2/2/2/3/2/4/2/5/2,1033,false,false,true",
         doc,
       ],
     ];
@@ -1385,9 +1385,11 @@ describe("a .csv working copy opens without the Text Import dialog; set-up fault
     const launches = r.host.log.filter((e) => e[0] === "launch").map((e) => e[1] as string[]);
     expect(launches).toHaveLength(2);
     for (const argv of launches) {
-      expect(argv).toContain("--infilter=CSV:44,34,76,1");
+      expect(argv).toContain("--infilter=CSV:44,34,76,1,1/2/2/2/3/2/4/2/5/2,1033,false,false,true");
       expect(argv).toContain("--accept=socket,host=127.0.0.1,port=2002;urp;");
-      expect(argv.indexOf("--infilter=CSV:44,34,76,1")).toBe(argv.length - 2);
+      expect(
+        argv.indexOf("--infilter=CSV:44,34,76,1,1/2/2/2/3/2/4/2/5/2,1033,false,false,true"),
+      ).toBe(argv.length - 2);
       expect(argv[argv.length - 1]).toMatch(/\.csv$/);
     }
   });
@@ -1789,7 +1791,7 @@ describe("#1224 c1-live-001-r5: a Save on the .csv working copy writes it (no un
         "--norestore",
         "--nologo",
         PROFILE_ARG,
-        "--infilter=CSV:44,34,76,1",
+        "--infilter=CSV:44,34,76,1,1/2/2/2/3/2/4/2/5/2,1033,false,false,true",
         guestPath(QTY_FILE),
       ],
     ]);
@@ -1842,7 +1844,7 @@ describe("#1224 c1-live-001-r5: a Save on the .csv working copy writes it (no un
       "--norestore",
       "--nologo",
       PROFILE_ARG,
-      "--infilter=CSV:44,34,76,1",
+      "--infilter=CSV:44,34,76,1,1/2/2/2/3/2/4/2/5/2,1033,false,false,true",
       guestPath(rel),
     ];
     const staged = r.host.log.filter(
