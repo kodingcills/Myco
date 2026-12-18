@@ -583,7 +583,8 @@ describe("public-R1 pack: rows must match the root", () => {
       // Without an anchor, `--r1-root` still passes unchanged, while CI mode fails closed.
       const unanchoredOffline = checkPublicR1Pack(readPublicR1Pack(dir, REPO));
       expect(unanchoredOffline.ok).toBe(false);
-      expect(unanchoredOffline.errors.join("\n")).toContain(PUBLIC_R1_ANCHOR_CODES.MISSING);
+      // With its delimiter: MISSING is a prefix of MISSING_KEY (#1401 r1 B1).
+      expect(unanchoredOffline.errors.join("\n")).toContain(`${PUBLIC_R1_ANCHOR_CODES.MISSING}:`);
 
       // Anchor the untampered build: CI mode now passes on the clean pack.
       writeAnchorFile(dir, `${JSON.stringify(makeAnchor(dir, built.files), null, 2)}\n`);
@@ -963,7 +964,7 @@ describe("public-R1 pack anchoring (#1398, Option A): fail closed in CI mode", (
       unlinkSync(noAnc.anchorPath);
       const allMissing = runEvidenceCli("--all", "--root", noAnc.root);
       expect(allMissing.status).toBe(1);
-      expect(allMissing.stderr).toContain(PUBLIC_R1_ANCHOR_CODES.MISSING);
+      expect(allMissing.stderr).toContain(`${PUBLIC_R1_ANCHOR_CODES.MISSING}:`);
     },
     T,
   );
@@ -974,7 +975,8 @@ describe("public-R1 pack anchoring (#1398, Option A): fail closed in CI mode", (
       // 1. Missing anchor file
       const missing = checked({ rows: allRows(), anchor: false }, "anc-missing");
       expect(missing.ok).toBe(false);
-      expect(missing.errors.join("\n")).toContain(PUBLIC_R1_ANCHOR_CODES.MISSING);
+      expect(missing.errors.join("\n")).toContain(`${PUBLIC_R1_ANCHOR_CODES.MISSING}:`);
+      expect(missing.errors.join("\n")).not.toContain(PUBLIC_R1_ANCHOR_CODES.MISSING_KEY);
 
       // 2. Anchor path is not a regular file (directory and symlink)
       const dirCase = fresh("anc-dir");
