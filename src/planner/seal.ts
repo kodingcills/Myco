@@ -107,8 +107,8 @@ function gateView(spec: object): object {
  *   without one, on fields the two views above never saw (#1420: an all-inherited spec with an
  *   extra inherited key, inherited or own non-enumerable fields, prototype getters).
  *
- * The prototype itself is not judged: a class instance with own data fields, or a plain object
- * from another realm, is treated as its own enumerable properties, and a family that never
+ * A prototype is not refused as such: a class instance with own data fields, or a plain object
+ * from another realm, is judged on its own enumerable properties, and a family that never
  * reads a seed is never refused here. A spec the gate would refuse in all three views, even
  * with a seed, is left to `buildRegistry` (it is undecidable either way).
  */
