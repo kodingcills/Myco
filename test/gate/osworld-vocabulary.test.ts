@@ -1431,7 +1431,11 @@ describe("docx.highlight: every occurrence of the named text carries a highlight
       expect(await verdictOf("docx", [k()], named(n5))).toBe("uncertain");
       // N7: a style with no w:name takes its id as its name.
       const n7 = `${NORMAL}<w:style w:type="paragraph" w:styleId="HiP">${yellow}</w:style>${style("paragraph", "Plain", "<w:rPr/>", "HiP")}`;
-      expect(await verdictOf("docx", [k()], named(n7))).toBe("uncertain");
+      // The gate's own answer (ORACLE_UNCERTAIN), not a reader error (round 2: an unnamed
+      // style once threw, which also reads as uncertain).
+      const r7 = await judge(spec("docx", [k()]), STATE.docx, on("docx", named(n7)));
+      expect(r7.verdict).toBe("uncertain");
+      expect(r7.reasonCodes).toEqual(["ORACLE_UNCERTAIN"]);
       // A typeless style is a paragraph style; two w:name in one style.
       const typeless = `${NORMAL}<w:style w:styleId="HiP"><w:name w:val="Same"/>${yellow}</w:style>${style("paragraph", "Plain", "<w:rPr/>", "Same")}`;
       expect(await verdictOf("docx", [k()], named(typeless))).toBe("uncertain");
@@ -1451,6 +1455,9 @@ describe("docx.highlight: every occurrence of the named text carries a highlight
       // N8: one name in two types (paragraph and character) is two styles.
       const n8 = `${NORMAL}${style("paragraph", "HiP", yellow, "Same")}${style("character", "C", "<w:rPr/>", "Same")}`;
       expect(await verdictOf("docx", [k()], named(n8))).toBe("verified");
+      // A style with no w:name and no other style of its id as a name is read.
+      const unnamed = `${NORMAL}<w:style w:type="paragraph" w:styleId="HiP">${yellow}</w:style>`;
+      expect(await verdictOf("docx", [k()], named(unnamed))).toBe("verified");
     });
 
     // The name rule on its own: the highlighting style comes last, so no later style may stand
