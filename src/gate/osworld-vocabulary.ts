@@ -249,7 +249,11 @@ function slideIndices(sel: unknown, n: number): number[] {
 export interface DocxTableLayout {
   /** 0: a table in the body; more: a table inside a table cell. */
   readonly depth: number;
-  /** A cell spans columns or rows (`w:gridSpan` > 1, `w:vMerge`, `w:hMerge`), or a row skips grid columns. */
+  /**
+   * A cell spans columns or rows (`w:gridSpan` > 1, `w:vMerge`, `w:hMerge`), a row skips grid
+   * columns, or a table or row holds a child the reader does not take rows or cells from
+   * (`w:sdt`, `w:customXml`, another namespace: #1419 B1). Either way it is not a plain grid.
+   */
   readonly merged: boolean;
   /** A cell holds a table. */
   readonly nested: boolean;
@@ -273,8 +277,12 @@ export interface DocxTableLayout {
  *              a theme fill (`w:themeFill`, `w:themeFillTint`, `w:themeFillShade`), or one run's
  *              properties hold two shadings: the colour shown is not the one read, and may be
  *              there with no fill at all, so neither a shading nor its absence can be read;
- *   `unreadable` one run's properties hold two highlights: the reader keeps the first, a viewer
- *              may show the other, so no value of any run can be read.
+ *   `unreadable` the reader and a viewer may take different properties, so no value of any run
+ *              can be read: one run's properties hold two highlights; an element holds two of a
+ *              container the reader takes the first of (`SINGLE_CONTAINERS`), or two styles
+ *              share an id (#1419 B2); a style that is not a paragraph style shows a highlight,
+ *              or a run's style chain reaches one that does (#1419 B3); a run's properties hold
+ *              an element of another namespace, such as `mc:AlternateContent` (#1419 note 2).
  */
 export type DocxShading = "clear" | "nil" | "pattern" | "unreadable";
 
@@ -321,6 +329,27 @@ function shadingParts(pkg: ReturnType<typeof openPackage>): Set<string> {
   return names;
 }
 
+/**
+ * Containers the pinned reader reads only the first of (`kid`): a run's or a style's `w:rPr`,
+ * a paragraph's or a style's `w:pPr`, an `rPr`'s `w:rStyle`, a `pPr`'s `w:pStyle`, a style's
+ * `w:basedOn`, and the document defaults. A viewer may apply the last (#1419 B2).
+ */
+const SINGLE_CONTAINERS: ReadonlySet<string> = new Set([
+  "rPr",
+  "pPr",
+  "rStyle",
+  "pStyle",
+  "basedOn",
+  "docDefaults",
+  "rPrDefault",
+  "pPrDefault",
+]);
+
+/** A highlight that shows something: any `w:highlight` but `none` (a missing value included). */
+function showsHighlight(rPr: Parameters<typeof kids>[0]): boolean {
+  return kids(rPr, "highlight", W_NS).some((h) => nsAttr(h, W_NS, "val") !== "none");
+}
+
 function scanShading(pkg: ReturnType<typeof openPackage>): DocxShading {
   let unreadable = false;
   let pattern = false;
@@ -330,11 +359,45 @@ function scanShading(pkg: ReturnType<typeof openPackage>): DocxShading {
   // the shading the reader reports: the highlight is drawn over that shading, unseen (round 3).
   let highlighted = false;
   let shadingReported = false;
+  // #1419 B3: the reader applies whatever style a run's `w:rStyle` names, with its highlight.
+  // LibreOffice drops a character style's highlight, and applies no other style type there.
+  const styleHighlights = new Map<string, boolean>();
+  const styleBase = new Map<string, string>();
+  const runStyles: string[] = [];
   for (const name of shadingParts(pkg)) {
     const root = pkg.xml(name);
     if (!root) continue;
     for (const d of descendants(root)) {
-      if (d.local !== "rPr" || d.ns !== W_NS) continue;
+      if (d.ns !== W_NS) continue;
+      // #1419 B2: two of a container the reader takes the first of.
+      const seen = new Set<string>();
+      for (const c of childElements(d)) {
+        if (c.ns !== W_NS || !SINGLE_CONTAINERS.has(c.local)) continue;
+        if (seen.has(c.local)) unreadable = true;
+        seen.add(c.local);
+      }
+      if (d.local === "style") {
+        const id = nsAttr(d, W_NS, "styleId");
+        const shows = kids(d, "rPr", W_NS).some(showsHighlight);
+        // The reader's own default: a style with no type is a paragraph style.
+        if (shows && (nsAttr(d, W_NS, "type") ?? "paragraph") !== "paragraph") unreadable = true;
+        if (id !== undefined) {
+          // Two styles of one id: the reader keeps the last; a viewer may keep the first.
+          if (styleHighlights.has(id)) unreadable = true;
+          styleHighlights.set(id, shows);
+          const base = kid(d, "basedOn", W_NS);
+          const baseId = base ? nsAttr(base, W_NS, "val") : undefined;
+          if (baseId !== undefined) styleBase.set(id, baseId);
+        }
+      }
+      if (d.local === "rStyle") {
+        const id = nsAttr(d, W_NS, "val");
+        if (id !== undefined) runStyles.push(id);
+      }
+      if (d.local !== "rPr") continue;
+      // #1419 note 2: markup compatibility (`mc:AlternateContent`) and other namespaces are
+      // read by no one here, while a viewer may apply a highlight or shading inside them.
+      if (childElements(d).some((c) => c.ns !== W_NS)) unreadable = true;
       const shds = kids(d, "shd", W_NS);
       const hls = kids(d, "highlight", W_NS);
       // Two in one run's properties: the reader takes the first; a viewer may show the other.
@@ -358,9 +421,54 @@ function scanShading(pkg: ReturnType<typeof openPackage>): DocxShading {
       }
     }
   }
+  // A run's style chain (`basedOn`) reaching a highlight: the reader shows it; a viewer shows
+  // none from a character style (above) and applies no paragraph or table style to a run.
+  for (const start of runStyles) {
+    const chainSeen = new Set<string>();
+    for (let at: string | undefined = start; at !== undefined && !chainSeen.has(at); ) {
+      chainSeen.add(at);
+      if (styleHighlights.get(at)) unreadable = true;
+      at = styleBase.get(at);
+    }
+  }
   if (unreadable) return "unreadable";
   if (pattern) return "pattern";
   return nil || (highlighted && shadingReported) ? "nil" : "clear";
+}
+
+/** Range markup a table or row may hold between its rows or cells; it draws nothing. */
+const RANGE_MARKUP = [
+  "bookmarkStart",
+  "bookmarkEnd",
+  "commentRangeStart",
+  "commentRangeEnd",
+  "permStart",
+  "permEnd",
+  "proofErr",
+] as const;
+const TABLE_CHILDREN: ReadonlySet<string> = new Set(["tblPr", "tblGrid", "tr", ...RANGE_MARKUP]);
+const ROW_CHILDREN: ReadonlySet<string> = new Set(["tblPrEx", "trPr", "tc", ...RANGE_MARKUP]);
+
+/** Row properties that move a row's cells off the grid, or the row off the page. */
+const ROW_UNPLACED: ReadonlySet<string> = new Set([
+  "gridBefore",
+  "gridAfter",
+  "hidden",
+  "ins",
+  "del",
+]);
+/** Cell properties that merge a cell, or insert, delete or merge it as a tracked change. */
+const CELL_UNPLACED: ReadonlySet<string> = new Set([
+  "vMerge",
+  "hMerge",
+  "cellIns",
+  "cellDel",
+  "cellMerge",
+]);
+
+/** Every child is in the main namespace and one the reader reads or that draws nothing. */
+function plainChildren(el: Parameters<typeof childElements>[0], allowed: ReadonlySet<string>) {
+  return childElements(el).every((c) => c.ns === W_NS && allowed.has(c.local));
 }
 
 /**
@@ -383,16 +491,31 @@ function scanDocxLayout(
         let merged = false;
         let nested = false;
         const cells: number[][][] = [];
+        // #1419 B1: the reader takes rows from `w:tbl/w:tr` and cells from `w:tr/w:tc` only, so
+        // an empty row or cell in a `w:sdt`, a `w:customXml` or any other wrapper is left out of
+        // its model while a viewer draws it: the table cannot be placed.
+        if (!plainChildren(c, TABLE_CHILDREN)) merged = true;
+        // Every property container counts, not the first only: a viewer may apply a second one.
+        if (kids(c, "tblPr", W_NS).length > 1) merged = true;
         for (const tr of kids(c, "tr", W_NS)) {
-          const trPr = kid(tr, "trPr", W_NS);
-          if (kid(trPr, "gridBefore", W_NS) || kid(trPr, "gridAfter", W_NS)) merged = true;
+          if (!plainChildren(tr, ROW_CHILDREN)) merged = true;
+          const trPrs = kids(tr, "trPr", W_NS);
+          if (trPrs.length > 1) merged = true;
+          // A skipped grid column; a hidden row; a row inserted or deleted as a tracked change,
+          // which a viewer may draw or not (#1419 re-attack).
+          for (const trPr of trPrs)
+            if (childElements(trPr).some((p) => p.ns === W_NS && ROW_UNPLACED.has(p.local)))
+              merged = true;
           const row: number[][] = [];
           for (const tc of kids(tr, "tc", W_NS)) {
-            const tcPr = kid(tc, "tcPr", W_NS);
-            const span = kid(tcPr, "gridSpan", W_NS);
-            const spanVal = span ? nsAttr(span, W_NS, "val") : undefined;
-            if (span && spanVal !== "1") merged = true;
-            if (kid(tcPr, "vMerge", W_NS) || kid(tcPr, "hMerge", W_NS)) merged = true;
+            const tcPrs = kids(tc, "tcPr", W_NS);
+            if (tcPrs.length > 1) merged = true;
+            for (const tcPr of tcPrs) {
+              for (const span of kids(tcPr, "gridSpan", W_NS))
+                if (nsAttr(span, W_NS, "val") !== "1") merged = true;
+              if (childElements(tcPr).some((p) => p.ns === W_NS && CELL_UNPLACED.has(p.local)))
+                merged = true;
+            }
             const start = para;
             const before = tables.length;
             walk(tc, depth + 1);

@@ -426,6 +426,112 @@ describe("docx.tableCell: a table cell holds exactly the given text", () => {
       "verified",
     );
   });
+
+  // #1419 B1 (#1415 round 3): the pinned reader builds rows from `w:tr/w:tc` and tables from
+  // `w:tbl/w:tr` only, so an empty cell or row inside `w:sdt` or `w:customXml` is left out of
+  // its model, while Word and LibreOffice draw it. Such a table cannot be placed.
+  describe("#1419 B1: a cell or row the reader skips (inside w:sdt or w:customXml)", () => {
+    // The verdict's fixtures: a cell of one paragraph, empty when no text is given.
+    const cellOf = (t: string) => `<w:tc><w:p>${t ? run(t) : ""}</w:p></w:tc>`;
+    const sdtCell = `<w:sdt><w:sdtContent>${cellOf("")}</w:sdtContent></w:sdt>`;
+    const tr = (cells: string) => `<w:tr>${cells}</w:tr>`;
+    const grid3 = "<w:tblGrid><w:gridCol/><w:gridCol/><w:gridCol/></w:tblGrid>";
+    const head = tr(cellOf("Name") + cellOf("Score"));
+    const table = (rows: string, grid = "") => docx({ body: `<w:tbl>${grid}${rows}</w:tbl>` });
+
+    it("uncertain: an empty sdt cell between Ann and 42 (tblGrid of 3), with and without a seed", async () => {
+      const saved = table(head + tr(cellOf("Ann") + sdtCell + cellOf("42")), grid3);
+      const byName = cell({ col: "Score" });
+      expect(await verdictOf("docx", [byName], saved)).toBe("uncertain");
+      const seed = table(head + tr(cellOf("Ann") + cellOf("")), grid3);
+      expect(await verdictOf("docx", [byName], saved, { [SEED.docx]: seed }, SEED.docx)).toBe(
+        "uncertain",
+      );
+    });
+
+    it("uncertain: an empty customXml cell, a first sdt cell, an sdt row, a customXml row", async () => {
+      const customXmlCell = `<w:customXml w:element="x">${cellOf("")}</w:customXml>`;
+      const rows: [string, object][] = [
+        [head + tr(cellOf("Ann") + customXmlCell + cellOf("42")), cell()],
+        [head + tr(sdtCell + cellOf("Ann") + cellOf("42")), cell({ col: 1, text: "Ann" })],
+        [
+          `${head}<w:sdt><w:sdtContent>${tr(cellOf("") + cellOf(""))}</w:sdtContent></w:sdt>${tr(cellOf("Ann") + cellOf("42"))}`,
+          cell(),
+        ],
+        [
+          `${head}<w:customXml w:element="row">${tr(cellOf("") + cellOf(""))}</w:customXml>${tr(cellOf("Ann") + cellOf("42"))}`,
+          cell(),
+        ],
+      ];
+      for (const [rowsXml, check] of rows)
+        expect(await verdictOf("docx", [check], table(rowsXml)), rowsXml).toBe("uncertain");
+    });
+
+    it("uncertain: a cell or row inside markup the reader does not walk (mc:AlternateContent)", async () => {
+      const MC = "http://schemas.openxmlformats.org/markup-compatibility/2006";
+      const alt = (inner: string) =>
+        `<mc:AlternateContent xmlns:mc="${MC}"><mc:Choice Requires="w14">${inner}</mc:Choice></mc:AlternateContent>`;
+      const inRow = table(head + tr(cellOf("Ann") + alt(cellOf("")) + cellOf("42")));
+      expect(await verdictOf("docx", [cell()], inRow)).toBe("uncertain");
+      const inTable = table(
+        head + alt(tr(cellOf("") + cellOf(""))) + tr(cellOf("Ann") + cellOf("42")),
+      );
+      expect(await verdictOf("docx", [cell()], inTable)).toBe("uncertain");
+    });
+
+    // Re-attack: properties the reader's walk read only the first of, or not at all.
+    it("uncertain: a second tcPr or gridSpan that spans, a second trPr, a hidden or tracked row or cell", async () => {
+      const span2 = '<w:gridSpan w:val="2"/>';
+      const span1 = '<w:gridSpan w:val="1"/>';
+      const cellPr = (...prs: string[]) =>
+        `<w:tc>${prs.map((p) => `<w:tcPr>${p}</w:tcPr>`).join("")}<w:p>${run("42")}</w:p></w:tc>`;
+      const rowPr = (...prs: string[]) =>
+        `<w:tr>${prs.map((p) => `<w:trPr>${p}</w:trPr>`).join("")}${cellOf("Ann")}${cellOf("42")}</w:tr>`;
+      const rows = [
+        head + tr(cellOf("Ann") + cellPr(span1, span2)),
+        head + tr(cellOf("Ann") + cellPr(span1 + span2)),
+        head + rowPr("", '<w:gridBefore w:val="1"/>'),
+        `${head}<w:tr><w:trPr><w:hidden/></w:trPr>${cellOf("")}${cellOf("")}</w:tr>${tr(cellOf("Ann") + cellOf("42"))}`,
+        `${head}<w:tr><w:trPr><w:del w:id="1" w:author="a"/></w:trPr>${cellOf("")}${cellOf("")}</w:tr>${tr(cellOf("Ann") + cellOf("42"))}`,
+        head + rowPr('<w:ins w:id="1" w:author="a"/>'),
+        head + tr(cellOf("Ann") + cellPr('<w:cellDel w:id="1" w:author="a"/>')),
+        head + tr(cellOf("Ann") + cellPr('<w:cellIns w:id="1" w:author="a"/>')),
+        head + tr(cellOf("Ann") + cellPr('<w:cellMerge w:id="1" w:author="a" w:vMerge="cont"/>')),
+      ];
+      // The row the hidden or deleted row pushes down is row 3 in the reader's model.
+      for (const [i, rowsXml] of rows.entries()) {
+        const check = i === 3 || i === 4 ? cell({ row: 3 }) : cell();
+        expect(await verdictOf("docx", [check], table(rowsXml)), rowsXml).toBe("uncertain");
+      }
+      // Two tblPr.
+      const twoTblPr = docx({
+        body: `<w:tbl><w:tblPr/><w:tblPr/>${head}${tr(cellOf("Ann") + cellOf("42"))}</w:tbl>`,
+      });
+      expect(await verdictOf("docx", [cell()], twoTblPr)).toBe("uncertain");
+      // Control: one tcPr with a span of 1 and one empty trPr are judged.
+      const plain = table(head + `<w:tr><w:trPr/>${cellOf("Ann")}${cellPr(span1)}</w:tr>`);
+      expect(await verdictOf("docx", [cell()], plain)).toBe("verified");
+    });
+
+    it("controls: a wrapped cell holding text is STATE_CORRUPT; bookmarks in a row are placed", async () => {
+      const filled = `<w:sdt><w:sdtContent>${cellOf("x")}</w:sdtContent></w:sdt>`;
+      const r = await judge(
+        spec("docx", [cell()]),
+        STATE.docx,
+        on("docx", table(head + tr(cellOf("Ann") + filled + cellOf("42")))),
+      );
+      expect(r.verdict).toBe("uncertain");
+      expect(r.reasonCodes).toEqual(["STATE_CORRUPT"]);
+      // The same table with no wrapper is judged.
+      const plain = table(head + tr(cellOf("Ann") + cellOf("42")), grid3);
+      expect(await verdictOf("docx", [cell({ col: "Score" })], plain)).toBe("verified");
+      // Range markup between cells and rows draws nothing: still a plain grid.
+      const marked = table(
+        `${head}<w:bookmarkStart w:id="0" w:name="b"/>${tr(`${cellOf("Ann")}<w:bookmarkEnd w:id="0"/>${cellOf("42")}`)}`,
+      );
+      expect(await verdictOf("docx", [cell()], marked)).toBe("verified");
+    });
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -660,10 +766,15 @@ describe("docx.highlight: every occurrence of the named text carries a highlight
         ["endnotes", "endnote", "endnoteReference"],
         ["comments", "comment", "commentReference"],
       ] as const) {
+        // #1419 note 6: footnotes and endnotes keep their separator beside the real note.
+        const sep =
+          part === "comments"
+            ? ""
+            : `<w:${item} w:type="separator" w:id="-1"><w:p><w:r><w:separator/></w:r></w:p></w:${item}>`;
         const noted = docx({
           body: `<w:p>${run("key", hl("yellow"))}<w:r><w:${ref} w:id="1"/></w:r></w:p>`,
           notes: {
-            [part]: `<w:${item} w:id="1"><w:p><w:r><w:t>the key</w:t></w:r></w:p></w:${item}>`,
+            [part]: `${sep}<w:${item} w:id="1"><w:p><w:r><w:t>the key</w:t></w:r></w:p></w:${item}>`,
           },
         });
         expect(await verdictOf("docx", [k()], noted), part).toBe("uncertain");
@@ -900,6 +1011,171 @@ describe("docx.highlight: every occurrence of the named text carries a highlight
         body: `${para(run("key", '<w:highlight w:val="yellow"/>'))}${para(run("other", '<w:shd w:val="pct50" w:fill="00FF00"/>'))}`,
       });
       expect(await verdictOf("docx", [k({ color: "FFFF00" })], onePattern)).toBe("verified");
+    });
+  });
+
+  // #1419 (#1415 round 3 B2, B3, notes 1 and 2): where the pinned reader and a viewer read a
+  // run's properties differently, no highlight value can be read.
+  describe("#1419: duplicate containers, character-style highlights, foreign rPr children", () => {
+    const k = (over: object = {}) => check({ text: "key", ...over });
+    const NORMAL =
+      '<w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/></w:style>';
+    const style = (type: string, id: string, inner: string) =>
+      `<w:style w:type="${type}" w:styleId="${id}"><w:name w:val="${id}"/>${inner}</w:style>`;
+    const yellowShd = '<w:shd w:val="clear" w:color="auto" w:fill="FFFF00"/>';
+
+    // B2: the reader takes the first container (`kid`); LibreOffice applies the last.
+    it("B2 uncertain: two rPr in a run (D1, D2), two rStyle (D3), two pPr (D5), two pStyle, two rPr in a style (D4)", async () => {
+      const twoRPr = (second: string) =>
+        docx({
+          body: `<w:p><w:r><w:rPr>${hl("yellow")}</w:rPr><w:rPr>${second}</w:rPr><w:t>key</w:t></w:r></w:p>`,
+        });
+      // D1: the second rPr clears the highlight.
+      expect(await verdictOf("docx", [k()], twoRPr(hl("none")))).toBe("uncertain");
+      // D2: the second rPr highlights green.
+      expect(await verdictOf("docx", [k({ color: "FFFF00" })], twoRPr(hl("green")))).toBe(
+        "uncertain",
+      );
+      // D3: two rStyle; `Hi` shades yellow (a character-style shading the scan trusts).
+      const styles3 = `${NORMAL}${style("character", "Hi", `<w:rPr>${yellowShd}</w:rPr>`)}${style("character", "Plain", "<w:rPr/>")}`;
+      const d3 = docx({
+        body: para(run("key", '<w:rStyle w:val="Hi"/><w:rStyle w:val="Plain"/>')),
+        styles: styles3,
+      });
+      expect(await verdictOf("docx", [k()], d3)).toBe("uncertain");
+      // D3 as the verdict wrote it: `Hi` highlights yellow.
+      const styles3h = `${NORMAL}${style("character", "Hi", `<w:rPr>${hl("yellow")}</w:rPr>`)}${style("character", "Plain", "<w:rPr/>")}`;
+      const d3h = docx({
+        body: para(run("key", '<w:rStyle w:val="Hi"/><w:rStyle w:val="Plain"/>')),
+        styles: styles3h,
+      });
+      expect(await verdictOf("docx", [k()], d3h)).toBe("uncertain");
+      // D5: two pPr; paragraph style `HiP` highlights yellow.
+      const stylesP = `${NORMAL}${style("paragraph", "HiP", `<w:rPr>${hl("yellow")}</w:rPr>`)}`;
+      const d5 = docx({
+        body: `<w:p><w:pPr><w:pStyle w:val="HiP"/></w:pPr><w:pPr><w:pStyle w:val="Normal"/></w:pPr>${run("key")}</w:p>`,
+        styles: stylesP,
+      });
+      expect(await verdictOf("docx", [k()], d5)).toBe("uncertain");
+      // Two pStyle in one pPr.
+      const twoPStyle = docx({
+        body: `<w:p><w:pPr><w:pStyle w:val="HiP"/><w:pStyle w:val="Normal"/></w:pPr>${run("key")}</w:p>`,
+        styles: stylesP,
+      });
+      expect(await verdictOf("docx", [k()], twoPStyle)).toBe("uncertain");
+      // D4, isolated from B3: a paragraph style with two rPr (yellow, then none).
+      const d4 = docx({
+        body: para(run("key"), '<w:pStyle w:val="HiP2"/>'),
+        styles: `${NORMAL}${style("paragraph", "HiP2", `<w:rPr>${hl("yellow")}</w:rPr><w:rPr>${hl("none")}</w:rPr>`)}`,
+      });
+      expect(await verdictOf("docx", [k()], d4)).toBe("uncertain");
+      // Two rPr in the document defaults' rPrDefault.
+      const twoDefaults = docx({
+        body: para(run("key")),
+        styles: `<w:docDefaults><w:rPrDefault><w:rPr>${hl("yellow")}</w:rPr><w:rPr>${hl("none")}</w:rPr></w:rPrDefault></w:docDefaults>${NORMAL}`,
+      });
+      expect(await verdictOf("docx", [k()], twoDefaults)).toBe("uncertain");
+      // Re-attack: two basedOn in a style; two styles of one id (the reader keeps the last).
+      const twoBased = docx({
+        body: para(run("key"), '<w:pStyle w:val="Child"/>'),
+        styles: `${NORMAL}${style("paragraph", "HiP", `<w:rPr>${hl("yellow")}</w:rPr>`)}${style("paragraph", "Child", '<w:basedOn w:val="HiP"/><w:basedOn w:val="Normal"/>')}`,
+      });
+      expect(await verdictOf("docx", [k()], twoBased)).toBe("uncertain");
+      const twoIds = docx({
+        body: para(run("key"), '<w:pStyle w:val="HiP"/>'),
+        styles: `${NORMAL}${style("paragraph", "HiP", "<w:rPr/>")}${style("paragraph", "HiP", `<w:rPr>${hl("yellow")}</w:rPr>`)}`,
+      });
+      expect(await verdictOf("docx", [k()], twoIds)).toBe("uncertain");
+    });
+
+    it("B2 controls: one rPr with yellow (D6), one pPr with a highlighting paragraph style", async () => {
+      expect(await verdictOf("docx", [k()], docx({ body: para(run("key", hl("yellow"))) }))).toBe(
+        "verified",
+      );
+      const one = docx({
+        body: para(run("key"), '<w:pStyle w:val="HiP"/>'),
+        styles: `${NORMAL}${style("paragraph", "HiP", `<w:rPr>${hl("yellow")}</w:rPr>`)}`,
+      });
+      expect(await verdictOf("docx", [k({ color: "FFFF00" })], one)).toBe("verified");
+    });
+
+    // B3: LibreOffice drops a character style's highlight on import; Word draws it.
+    it("B3 uncertain: a highlight in a character style (S1, S4), also through basedOn", async () => {
+      const styles = `${NORMAL}${style("character", "Hi", `<w:rPr>${hl("yellow")}</w:rPr>`)}`;
+      const s1 = docx({ body: para(run("key", '<w:rStyle w:val="Hi"/>')), styles });
+      expect(await verdictOf("docx", [k()], s1)).toBe("uncertain");
+      expect(await verdictOf("docx", [k({ color: "FFFF00" })], s1)).toBe("uncertain");
+      // A character style based on the highlighting one.
+      const based = docx({
+        body: para(run("key", '<w:rStyle w:val="Hi2"/>')),
+        styles: `${styles}${style("character", "Hi2", '<w:basedOn w:val="Hi"/>')}`,
+      });
+      expect(await verdictOf("docx", [k()], based)).toBe("uncertain");
+      // A highlighting character style anywhere in the package: highlight values are unknown.
+      const unused = docx({ body: para(run("key", hl("yellow"))), styles });
+      expect(await verdictOf("docx", [k()], unused)).toBe("uncertain");
+    });
+
+    it("B3 uncertain: a run's rStyle naming a paragraph or table style that highlights", async () => {
+      // The reader applies any style a run names; a viewer applies only a character style.
+      for (const type of ["paragraph", "table"]) {
+        const named = docx({
+          body: para(run("key", '<w:rStyle w:val="HiP"/>')),
+          styles: `${NORMAL}${style(type, "HiP", `<w:rPr>${hl("yellow")}</w:rPr>`)}`,
+        });
+        expect(await verdictOf("docx", [k()], named), type).toBe("uncertain");
+      }
+    });
+
+    it("B3 controls: character-style shading (S3), paragraph-style highlight (S2), character-style none", async () => {
+      const s3 = docx({
+        body: para(run("key", '<w:rStyle w:val="Sh"/>')),
+        styles: `${NORMAL}${style("character", "Sh", `<w:rPr>${yellowShd}</w:rPr>`)}`,
+      });
+      expect(await verdictOf("docx", [k()], s3)).toBe("verified");
+      expect(await verdictOf("docx", [k({ color: "FFFF00" })], s3)).toBe("verified");
+      const s2 = docx({
+        body: para(run("key"), '<w:pStyle w:val="HiP"/>'),
+        styles: `${NORMAL}${style("paragraph", "HiP", `<w:rPr>${hl("yellow")}</w:rPr>`)}`,
+      });
+      expect(await verdictOf("docx", [k()], s2)).toBe("verified");
+      const noneStyle = docx({
+        body: para(run("key", `<w:rStyle w:val="No"/>${hl("yellow")}`)),
+        styles: `${NORMAL}${style("character", "No", `<w:rPr>${hl("none")}</w:rPr>`)}`,
+      });
+      expect(await verdictOf("docx", [k()], noneStyle)).toBe("verified");
+    });
+
+    // Note 1 (W26): a white highlight in another layer still covers the shading reported.
+    it("note 1 uncertain: a white highlight from a paragraph style or the defaults over a run's yellow shading", async () => {
+      for (const styles of [
+        `${NORMAL}${style("paragraph", "W", `<w:rPr>${hl("white")}</w:rPr>`)}`,
+        `<w:docDefaults><w:rPrDefault><w:rPr>${hl("white")}</w:rPr></w:rPrDefault></w:docDefaults>${NORMAL}`,
+      ]) {
+        const saved = docx({
+          body: para(run("key", yellowShd), '<w:pStyle w:val="W"/>'),
+          styles,
+        });
+        expect(await verdictOf("docx", [k()], saved), styles).toBe("uncertain");
+        expect(await verdictOf("docx", [k({ color: "FFFF00" })], saved), styles).toBe("uncertain");
+      }
+    });
+
+    // Note 2: markup compatibility is not processed, so what sits inside it is read by no one.
+    it("note 2 uncertain: an rPr child outside the main namespace (mc:AlternateContent, w14)", async () => {
+      const MC = "http://schemas.openxmlformats.org/markup-compatibility/2006";
+      const W14 = "http://schemas.microsoft.com/office/word/2010/wordml";
+      const stylesP = `${NORMAL}${style("paragraph", "HiP", `<w:rPr>${hl("yellow")}</w:rPr>`)}`;
+      const hidden = `<mc:AlternateContent xmlns:mc="${MC}"><mc:Choice Requires="w14">${hl("none")}</mc:Choice><mc:Fallback/></mc:AlternateContent>`;
+      const m1 = docx({
+        body: para(run("key", hidden), '<w:pStyle w:val="HiP"/>'),
+        styles: stylesP,
+      });
+      expect(await verdictOf("docx", [k()], m1)).toBe("uncertain");
+      const w14 = docx({
+        body: para(run("key", `${hl("yellow")}<w14:ligatures xmlns:w14="${W14}" w14:val="none"/>`)),
+      });
+      expect(await verdictOf("docx", [k()], w14)).toBe("uncertain");
     });
   });
 });
