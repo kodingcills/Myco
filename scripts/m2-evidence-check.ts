@@ -41,7 +41,7 @@ import {
   SIGN_TEST_UNDERPOWERED,
 } from "../src/m2/evidence.ts";
 import { packProvenanceErrors } from "../src/m2/provenance.ts";
-import { PUBLIC_R1_PACK_SCHEMA } from "../src/m2/public-r1-pack.ts";
+import { PUBLIC_R1_PACK_SCHEMA, publicR1AnchorExists } from "../src/m2/public-r1-pack.ts";
 import { checkPublicR1PackV7, readPublicR1PackV7 } from "./m2-public-r1-upstream.ts";
 
 const ROOT = resolve(import.meta.dirname, "..");
@@ -124,7 +124,7 @@ function packSchema(dir: string): unknown {
 }
 
 const packs = dirs.map((dir) => {
-  if (packSchema(dir) === PUBLIC_R1_PACK_SCHEMA) {
+  if (packSchema(dir) === PUBLIC_R1_PACK_SCHEMA || publicR1AnchorExists(dir)) {
     // Its own reader and check (src/m2/public-r1-pack.ts, with v7's own code bound by
     // scripts/m2-public-r1-upstream.ts, #682): derived rows and hashes, v7's own analysis, and
     // the not-recorded process fields failing closed. Not an R pack: checkPack's manifest schema
