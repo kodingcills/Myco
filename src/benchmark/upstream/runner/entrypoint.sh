@@ -11,6 +11,8 @@
 #                        (--results-root, --run-prefix, --task, --arm, --provider myco-fleet,
 #                        --model, --max-steps, --image, --task-timeout, --turn-timeout,
 #                        --runner-image-digest sha256:<64 hex> (required), [--gate-cmd]).
+#                        With --r2 (an R2 trial, #1308 item 7) the checkout is /opt/osworld-r2,
+#                        R2's runner (R1's plus the keeper patch); without it /opt/osworld, R1's.
 #
 # Nothing here reads a secret. `claude` finds its login in CLAUDE_CONFIG_DIR, a directory the
 # operator mounts; the route passes that variable's name through, never a value from here.
@@ -18,10 +20,11 @@ set -euo pipefail
 
 readonly MYCO=/opt/myco
 readonly OSWORLD=/opt/osworld
+readonly OSWORLD_R2=/opt/osworld-r2
 readonly PYTHON=/opt/r1-venv/bin/python
 readonly CLAUDE=/usr/local/bin/claude
 
-usage() { sed -n '2,18p' "$0" | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'; }
 
 cmd=${1:-help}
 [ "$#" -gt 0 ] && shift
@@ -42,12 +45,16 @@ case "$cmd" in
   launch)
     digest_flags=0
     prev=
+    osworld=$OSWORLD
     for a in "$@"; do
       case "$a" in
         --osworld | --python | --claude)
           echo "REFUSED: $a is fixed by the runner image" >&2
           exit 2
           ;;
+        # R2 (#1308 item 7): R2's checkout, whose runner calls the G1/G2 keeper. The launcher
+        # refuses an R2 launch on any other runner, and r1-launch.ts a repeated --r2.
+        --r2) osworld=$OSWORLD_R2 ;;
       esac
       if [ "$prev" = --runner-image-digest ]; then
         [[ $a =~ ^sha256:[0-9a-f]{64}$ ]] || {
@@ -70,7 +77,7 @@ case "$cmd" in
     unset DOCKER_CONTEXT
     cd "$MYCO"
     exec "$MYCO/node_modules/.bin/tsx" "$MYCO/scripts/r1-launch.ts" \
-      --osworld "$OSWORLD" --python "$PYTHON" --claude "$CLAUDE" "$@"
+      --osworld "$osworld" --python "$PYTHON" --claude "$CLAUDE" "$@"
     ;;
   *)
     usage >&2

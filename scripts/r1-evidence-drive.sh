@@ -143,7 +143,10 @@
 #   driver holds the dir, then acted on, so any dir create made is finished (create runs as a
 #   plain command, never in a command substitution). It also makes the run directory itself,
 #   empty, so the runner gets the results root read-only and only the run directory writable
-#   (MYCO_R2_RUN_DIR to scripts/r1-runner-docker.sh, --run-dir-premade to the launcher). Once
+#   (MYCO_R2_RUN_DIR to scripts/r1-runner-docker.sh, --run-dir-premade to the launcher). The
+#   launch also gets --r2 (#1308 item 7): the runner image's R2 checkout, whose runner checks the
+#   task file against the R2 pre-registration before setup and keeps what OSWorld scored
+#   (src/benchmark/upstream/myco_r2_scored.py, <run>/osworld-scored/manifest.json). Once
 #   no process of the trial is left, on every exit path that reaches the sweep (normal end, a
 #   failed or refused launch, a signal, a stamp refusal), it runs
 #   scripts/r2-claude-config.sh finish: a changed login is copied back atomically over the
@@ -714,7 +717,8 @@ launch_args=(
 if [ -n "$runner_image" ]; then
   runner_container="myco-r1-runner-$run_id"
   launch_args+=(--runner-image-digest "$runner_digest")
-  if [ -n "$r2" ]; then launch_args+=(--run-dir-premade); fi
+  # R2 mode also runs R2's runner, which calls the G1/G2 keeper (--r2, #1308 item 7).
+  if [ -n "$r2" ]; then launch_args+=(--run-dir-premade --r2); fi
   export MYCO_R1_RUNNER_CONTAINER_NAME=$runner_container
   launch=(
     bash "$myco/scripts/r1-runner-docker.sh"

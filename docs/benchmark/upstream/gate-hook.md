@@ -615,6 +615,24 @@ calls the paid API, so it never runs (ruling (a)). The route is the only model r
   DONE hook (`myco_done_gate.py`) and the route (`myco_claude_code_agent.py`,
   `myco_osworld_shim.py`, `myco_run_record.py`), plus `myco_impress_setup.py` and
   `myco_profile_capture.py` in every arm.
+- **R2's runner (#1308 open item 7).** `--r2` (passed by R2 mode of
+  `scripts/r1-evidence-drive.sh`) launches R2's runner instead; without it every R1 surface
+  above is unchanged. R2 stages its own list (`R2_ROUTE_MODULES`: R1's plus the G1/G2 keeper
+  `src/benchmark/upstream/myco_r2_scored.py`, at its pin). R2's runner is R1's patched runner
+  plus one R2-only patch (`src/benchmark/upstream/runner/run_multienv_claude.r2-keeper.patch`),
+  applied only to the runner image's R2 checkout (`/opt/osworld-r2`). Per task it builds a
+  `ScoredKeeper`, calls `load_example` where the runner pins the HF assets (a task file off its
+  registered `taskFileSha256` is refused, `TASK_FILE_NOT_PINNED`, before any setup) and
+  `arm(env)` right before the episode, so `<run>/osworld-scored/manifest.json` is written after
+  `DesktopEnv.evaluate`. The launcher refuses an R2 launch on any other runner
+  (`R2_RUNNER_NOT_PATCHED`), without the keeper (`R2_KEEPER_NOT_STAGED`) or for a task the R2
+  pre-registration does not list (`R2_TASK_NOT_REGISTERED`), and passes the runner the
+  registered digest it reads from that file. R2's grader read
+  (`src/benchmark/upstream/r2-scored-grade.ts`, `gradeR2Scored` and `gradeR2ScoredRun`) makes a
+  trial ungradable (codes only, a harness fault) when the manifest is missing, malformed, names
+  another run stamp, task or task digest, shows `evaluate` did not return, carries a not-kept
+  code, or a file it names no longer has its recorded digest. Tests:
+  `test/benchmark/r2-keeper-wiring.test.ts`; mutants: `scripts/r2-keeper-wiring-mutation-proof.sh`.
 - It plans exactly one pinned Impress task that downloads no asset (`ef9d12bd…` by default,
   or `2cd43775…`, the two tasks ruling (c) names), in the gated arm, on the $0 route.
 - The step budget and the task clock are at most the ruled cap (50 steps, 1800 s), and
