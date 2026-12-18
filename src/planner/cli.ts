@@ -92,6 +92,7 @@ import type { PolicyEffectRecord } from "../policy/guard.ts";
 import { type AgentScript, AgentScriptRefused, loadAgentScript, scriptedAgent } from "./agents.ts";
 import {
   C1_DONE_CHECK_KINDS,
+  type C1AfterSaveShotRecord,
   type C1GuestConnector,
   type C1GuestLog,
   c1DesktopFactory,
@@ -120,7 +121,10 @@ import {
   RecordedProposer,
 } from "./propose.ts";
 import {
+  type AgentDecisionLog,
+  type AgentDecisionRecorder,
   type AgentTrace,
+  agentDecisionRecorder,
   loadAgentTrace,
   REAL_AGENT_KINDS,
   type RealAgentKind,
@@ -983,6 +987,19 @@ interface TraceDocument {
          * reached the guest's set-up.
          */
         readonly guestAgent?: C1AgentIdentity | null;
+        /**
+         * On the C1 desktop only (#1430): each step's decision log, in the same order
+         * (`AgentDecisionLog`): per turn the decision's closed kind, a `type_text`'s length, the
+         * `actionSeq` it became (the policy and guest logs' key) and the screenshot it was shown
+         * as sha256 and size. Never the reply, the typed text or the image.
+         */
+        readonly decisions?: readonly AgentDecisionLog[];
+        /**
+         * On the C1 desktop only (#1430): each screenshot the agent was shown after a Save, kept
+         * next to the trace (`C1AfterSaveShotRecord`), with its file relative to the trace's
+         * directory.
+         */
+        readonly afterSaveShots?: readonly C1AfterSaveShotRecord[];
       }
     | {
         /**
@@ -1000,6 +1017,8 @@ interface TraceDocument {
         readonly policy?: readonly PolicyEffectRecord[];
         readonly guest?: readonly C1GuestLog[];
         readonly guestAgent?: C1AgentIdentity | null;
+        readonly decisions?: readonly AgentDecisionLog[];
+        readonly afterSaveShots?: readonly C1AfterSaveShotRecord[];
       };
   readonly exit: { readonly code: number; readonly name: PlanRunExitName };
   readonly outcome: RunOutcome | null;
@@ -1162,6 +1181,16 @@ async function runInvocation(
     guestRecords === undefined || live?.agentIdentity === undefined
       ? {}
       : { guestAgent: live.agentIdentity() };
+  /** #1430: on the C1 desktop, each step's decision log and the screenshots kept after a Save. */
+  let decisions: AgentDecisionRecorder | undefined;
+  let afterSaveShots: (() => readonly C1AfterSaveShotRecord[]) | undefined;
+  const decisionTrace = (): {
+    decisions?: readonly AgentDecisionLog[];
+    afterSaveShots?: readonly C1AfterSaveShotRecord[];
+  } =>
+    decisions === undefined || afterSaveShots === undefined
+      ? {}
+      : { decisions: decisions.logs(), afterSaveShots: afterSaveShots() };
 
   const finish = (
     name: PlanRunExitName,
@@ -1196,6 +1225,7 @@ async function runInvocation(
               ...(policyRecords === undefined ? {} : { policy: policyRecords() }),
               ...(guestRecords === undefined ? {} : { guest: guestRecords() }),
               ...guestAgent(),
+              ...decisionTrace(),
             },
           }
         : {}),
@@ -1212,6 +1242,7 @@ async function runInvocation(
               ...(policyRecords === undefined ? {} : { policy: policyRecords() }),
               ...(guestRecords === undefined ? {} : { guest: guestRecords() }),
               ...guestAgent(),
+              ...decisionTrace(),
             },
           }
         : {}),
@@ -1366,10 +1397,14 @@ async function runInvocation(
         policySha256: inv.agent.policySha256,
         guestVm: inv.agent.guestVm,
         connect: live.guest,
+        // #1430: next to the trace, so the operator finds what the agent saw after each Save.
+        afterSaveShotDir: `${resolve(inv.traceFile)}.after-save`,
       });
       desktop = c1.desktop;
       policyRecords = c1.records;
       guestRecords = c1.guestRecords;
+      afterSaveShots = c1.afterSaveShots;
+      decisions = agentDecisionRecorder();
     } else if (live.desktop !== undefined) desktop = live.desktop;
     else throw new Error("PlanRunLive takes exactly one of desktop and guest");
     if (route.kind === "api-messages" && client !== undefined)
@@ -1417,7 +1452,10 @@ async function runInvocation(
   if (inv.agent.kind === "live") {
     const opened = inv.agent.route.kind === "subscription" ? subBackend : backend;
     if (opened === undefined) throw new Error("the live backend did not open");
-    agent = realAgent(opened, inv.evidenceRoot, inv.runId, { guard });
+    agent = realAgent(opened, inv.evidenceRoot, inv.runId, {
+      guard,
+      ...(decisions === undefined ? {} : { decisions }),
+    });
   } else if (inv.agent.kind === "real")
     agent = realAgent(replayBackend(inv.agent.trace), inv.evidenceRoot, inv.runId, { guard });
   else agent = scriptedAgent(inv.agent.script, inv.evidenceRoot, inv.runId, { guard });

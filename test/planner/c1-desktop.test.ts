@@ -28,7 +28,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import net from "node:net";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { afterAll, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   type C1KeyEvent,
@@ -44,6 +44,8 @@ import { documentCsv } from "../../src/gate/calc-document.ts";
 import { buildRegistry } from "../../src/gate/gate.ts";
 import { MS_SPEC } from "../../src/gate/multistep-demo.ts";
 import {
+  C1_AFTER_SAVE_SHOT_MAX_BYTES,
+  C1_AFTER_SAVE_SHOTS_MAX,
   C1_HARNESS_FAULT_CODES,
   C1_NO_ORIGINAL,
   C1_READ_MAX_BYTES,
@@ -4149,5 +4151,296 @@ describe("#1344 rule 3: the key's arrival, read beside the blind hook", () => {
     const model = canned([reply.click(), reply.key("enter"), reply.done]);
     const r = await live(workspace(), model, guest);
     expect(r.trace.agent.guest[0].actions[1].keyTrace).toBeNull();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// #1430: the agent's decisions per turn, and the screenshot it was shown after a Save
+// ---------------------------------------------------------------------------
+
+describe("the trace records the agent's decisions per turn and keeps the screenshot after a Save (#1430)", () => {
+  /** Typed text no trace field may hold. */
+  const TYPED = "Typed-Sentinel-Qx7";
+  /** Model prose (an undecodable reply) no trace field may hold. */
+  const PROSE = "Looks saved to me, but let me check the cell once more before I finish.";
+
+  /** The fake guest, but each screenshot is distinct (`shot-<n>`), so the trace can tell them apart. */
+  function shotsGuest(): FakeGuest & { readonly shots: Screenshot[] } {
+    const inner = fakeGuest();
+    const shots: Screenshot[] = [];
+    return {
+      ...inner,
+      shots,
+      connect: async (target) => {
+        const conn = await inner.connect(target);
+        return {
+          ...conn,
+          channel: {
+            ...conn.channel,
+            async screenshot() {
+              const shot: Screenshot = {
+                mimeType: "image/png",
+                data: Buffer.from(`shot-${shots.length + 1}`).toString("base64"),
+              };
+              shots.push(shot);
+              return shot;
+            },
+          },
+        };
+      },
+    };
+  }
+
+  const ONE_STEP = { schema: PLAN_SCHEMA, steps: [QTY_STEP] };
+  const SAVE_BUDGET_2 = {
+    schema: "myco.policy-config/1",
+    policies: [
+      { id: "keep-original", kind: "no-overwrite-original", effect: "deny" },
+      { id: "run-dir-only", kind: "write-scope", effect: "deny" },
+      { id: "two-saves", kind: "destructive-limit", effect: "deny", max: 2 },
+    ],
+  };
+
+  type Turn = {
+    turn: number;
+    kind: string;
+    textLength: number | null;
+    actionSeq: number | null;
+    shot: { sha256: string; bytes: number; mimeType: string };
+  };
+
+  it("a correct edit: the decisions in order, joined to the policy and guest logs by actionSeq", async () => {
+    const guest = shotsGuest();
+    const r = await live(workspace(), canned([...EDIT, ...EDIT]), guest);
+    expect(r.code).toBe(PLAN_RUN_EXIT.ALL_VERIFIED);
+    const decisions = r.trace.agent.decisions as {
+      schema: string;
+      stepId: string;
+      turns: Turn[];
+    }[];
+    expect(decisions.map((d) => [d.schema, d.stepId])).toEqual([
+      ["myco.planner.agent-decisions/1", "edit-qty"],
+      ["myco.planner.agent-decisions/1", "edit-steps"],
+    ]);
+    for (const [i, d] of decisions.entries()) {
+      expect(d.turns.map((t) => [t.turn, t.kind, t.textLength, t.actionSeq])).toEqual([
+        [1, "click", null, 1],
+        [2, "type_text", 4, 2],
+        [3, "press_key", null, 3],
+        [4, "done", null, null],
+      ]);
+      // The join: each action's actionSeq names the policy log entry and the guest log record
+      // for that same action, and the policy log names its class.
+      const policy = r.trace.agent.policy[i].entries as { actionSeq: number; effect: string }[];
+      const guestLog = r.trace.agent.guest[i].actions as { actionSeq: number }[];
+      const acted = d.turns.filter((t) => t.actionSeq !== null);
+      expect(acted.map((t) => policy.find((e) => e.actionSeq === t.actionSeq)?.effect)).toEqual([
+        "click",
+        "type",
+        "save",
+      ]);
+      expect(
+        acted.map((t) => guestLog.find((g) => g.actionSeq === t.actionSeq)?.actionSeq),
+      ).toEqual([1, 2, 3]);
+      expect(policy).toHaveLength(acted.length);
+      expect(guestLog).toHaveLength(acted.length);
+    }
+    // Each turn's shot is the screenshot that turn's model was shown, in order.
+    const turns = decisions.flatMap((d) => d.turns);
+    expect(turns.map((t) => t.shot.sha256)).toEqual(
+      guest.shots.map((s) => sha256(Buffer.from(s.data, "base64"))),
+    );
+    expect(turns.map((t) => t.shot.bytes)).toEqual(
+      guest.shots.map((s) => Buffer.from(s.data, "base64").byteLength),
+    );
+  });
+
+  it("the screenshot shown after each Save is kept next to the trace, and the trace points to it", async () => {
+    const guest = shotsGuest();
+    const r = await live(workspace(), canned([...EDIT, ...EDIT]), guest);
+    expect(r.code).toBe(PLAN_RUN_EXIT.ALL_VERIFIED);
+    const dirName = `${basename(r.traceFile)}.after-save`;
+    // Turn 4 of each step (the `done` turn) was shown the screenshot after the Save (turn 3).
+    const afterSave = [guest.shots[3] as Screenshot, guest.shots[7] as Screenshot];
+    expect(r.trace.agent.afterSaveShots).toEqual(
+      [
+        ["edit-qty", afterSave[0]],
+        ["edit-steps", afterSave[1]],
+      ].map(([stepId, shot]) => {
+        const bytes = Buffer.from((shot as Screenshot).data, "base64");
+        return {
+          stepId,
+          afterActionSeq: 3,
+          sha256: sha256(bytes),
+          bytes: bytes.byteLength,
+          mimeType: "image/png",
+          result: "kept",
+          file: `${dirName}/${stepId}-after-3.png`,
+        };
+      }),
+    );
+    for (const record of r.trace.agent.afterSaveShots as { file: string; sha256: string }[]) {
+      const kept = readFileSync(join(dirname(r.traceFile), ...record.file.split("/")));
+      expect(sha256(kept)).toBe(record.sha256);
+    }
+    // The same image is the decision log's shot for the turn after the Save.
+    expect(r.trace.agent.decisions[0].turns[3].shot.sha256).toBe(
+      r.trace.agent.afterSaveShots[0].sha256,
+    );
+  });
+
+  it("r16's shape: save taken, saved again, kept acting, budget refused; the trace shows no done claim", async () => {
+    const guest = shotsGuest();
+    const model = canned([
+      reply.click(),
+      reply.type(TYPED),
+      reply.key("enter"),
+      reply.key("ctrl+s"),
+      reply.key("ctrl+s"),
+      reply.click(),
+      reply.type(TYPED),
+      reply.key("ctrl+s"),
+    ]);
+    const r = await live(workspace(ONE_STEP, SAVE_BUDGET_2), model, guest);
+    expect(r.code).toBe(PLAN_RUN_EXIT.AGENT_FAILED);
+    const turns = r.trace.agent.decisions[0].turns as Turn[];
+    expect(turns.map((t) => [t.kind, t.actionSeq])).toEqual([
+      ["click", 1],
+      ["type_text", 2],
+      ["press_key", 3],
+      ["press_key", 4],
+      ["press_key", 5],
+      ["click", 6],
+      ["type_text", 7],
+      ["press_key", 8],
+    ]);
+    expect(turns.some((t) => t.kind === "done")).toBe(false);
+    const policy = r.trace.agent.policy[0].entries as {
+      actionSeq: number;
+      effect: string;
+      decision: string;
+      code: string;
+    }[];
+    const at = (seq: number | null) => policy.find((e) => e.actionSeq === seq);
+    expect(turns.map((t) => at(t.actionSeq)?.effect)).toEqual([
+      "click",
+      "type",
+      "key",
+      "save",
+      "save",
+      "click",
+      "type",
+      "save",
+    ]);
+    expect(at(8)).toMatchObject({ decision: "deny", code: "POLICY_DESTRUCTIVE_LIMIT" });
+    // The two Saves that went through each left their next screenshot on the host.
+    expect(
+      r.trace.agent.afterSaveShots.map((s: { afterActionSeq: number; result: string }) => [
+        s.afterActionSeq,
+        s.result,
+      ]),
+    ).toEqual([
+      [4, "kept"],
+      [5, "kept"],
+    ]);
+  });
+
+  it("no prose and no typed text anywhere in the trace; an undecodable reply is recorded as undecodable", async () => {
+    const guest = shotsGuest();
+    const model = canned([reply.click(), reply.type(TYPED), reply.key("ctrl+s"), PROSE]);
+    const r = await live(workspace(ONE_STEP), model, guest);
+    expect(r.code).toBe(PLAN_RUN_EXIT.AGENT_FAILED);
+    expect(
+      (r.trace.agent.decisions[0].turns as Turn[]).map((t) => [t.kind, t.textLength, t.actionSeq]),
+    ).toEqual([
+      ["click", null, 1],
+      ["type_text", TYPED.length, 2],
+      ["press_key", null, 3],
+      ["undecodable", null, null],
+    ]);
+    const text = readFileSync(r.traceFile, "utf8");
+    for (const banned of [TYPED, "Typed-Sentinel", PROSE, "Looks saved", "ctrl+s", '"x"', '"text"'])
+      expect(text).not.toContain(banned);
+    // No image is in the trace either: only the shots' digests.
+    for (const shot of guest.shots) expect(text).not.toContain(shot.data);
+    // Each decision record has exactly the closed fields.
+    for (const t of r.trace.agent.decisions[0].turns as Turn[]) {
+      expect(Object.keys(t).sort()).toEqual(["actionSeq", "kind", "shot", "textLength", "turn"]);
+      expect(Object.keys(t.shot).sort()).toEqual(["bytes", "mimeType", "sha256"]);
+    }
+  });
+
+  it("an image over the size cap is recorded, not kept", async () => {
+    const big = Buffer.alloc(C1_AFTER_SAVE_SHOT_MAX_BYTES + 1, 7).toString("base64");
+    const inner = fakeGuest();
+    let n = 0;
+    const guest: FakeGuest = {
+      ...inner,
+      connect: async (target) => {
+        const conn = await inner.connect(target);
+        return {
+          ...conn,
+          channel: {
+            ...conn.channel,
+            async screenshot() {
+              n += 1;
+              return n === 4 ? { mimeType: "image/png", data: big } : SHOT;
+            },
+          },
+        };
+      },
+    };
+    const r = await live(workspace(ONE_STEP), canned(EDIT), guest);
+    expect(r.code).toBe(PLAN_RUN_EXIT.ALL_VERIFIED);
+    expect(r.trace.agent.afterSaveShots).toMatchObject([
+      { stepId: "edit-qty", afterActionSeq: 3, result: "over-size-cap", file: null },
+    ]);
+    expect(existsSync(`${r.traceFile}.after-save`)).toBe(false);
+  });
+});
+
+describe("c1DesktopFactory keeps at most C1_AFTER_SAVE_SHOTS_MAX screenshots after a Save (#1430)", () => {
+  it("past the count cap each is recorded over-count-cap; without a directory, no-dir", async () => {
+    // No destructive limit, so every Save is forwarded.
+    const ws = workspace(PLAN, {
+      schema: "myco.policy-config/1",
+      policies: [
+        { id: "keep-original", kind: "no-overwrite-original", effect: "deny" },
+        { id: "run-dir-only", kind: "write-scope", effect: "deny" },
+      ],
+    });
+    const tasks = buildRegistry(
+      [{ id: STEPS_STEP.id, family: "calc-multi-step", stateFile: STEPS_FILE, spec: MS_SPEC }],
+      plannerFamilies(),
+    );
+    const shotDir = join(ws.out, "t.json.after-save");
+    for (const [dir, expected] of [
+      [shotDir, ["kept", "over-count-cap"]],
+      [undefined, ["no-dir", "no-dir"]],
+    ] as const) {
+      const factory = c1DesktopFactory({
+        tasks,
+        evidenceRoot: ws.evidenceRoot,
+        runId: RUN_ID,
+        policyConfig: ws.policyFile,
+        policySha256: sha256(readFileSync(ws.policyFile)),
+        guestVm: ws.vmDir,
+        connect: fakeGuest().connect,
+        ...(dir === undefined ? {} : { afterSaveShotDir: dir }),
+      });
+      const desktop = factory.desktop({ id: STEPS_STEP.id, instruction: STEPS_STEP.instruction });
+      const save: Action = { tool: "press_key", arguments: { x: 1, y: 1, key: "ctrl+s" } };
+      for (let i = 0; i < C1_AFTER_SAVE_SHOTS_MAX + 1; i++) {
+        await desktop.screenshot();
+        await desktop.execute(save);
+      }
+      await desktop.screenshot();
+      const results = factory.afterSaveShots().map((s) => s.result);
+      expect(results).toHaveLength(C1_AFTER_SAVE_SHOTS_MAX + 1);
+      expect([results[0], results.at(-1)]).toEqual(expected);
+      expect(results.filter((x) => x === "kept")).toHaveLength(
+        dir === undefined ? 0 : C1_AFTER_SAVE_SHOTS_MAX,
+      );
+    }
   });
 });

@@ -124,6 +124,10 @@
  *   as `unlistedCode` (`[a-z0-9_]`, capped) beside `code: "other"`, and an error answer keeps
  *   Cua's message as `note` (printable ASCII, capped): the guest log's one free-text field, for
  *   the operator only. The desktop's answer to the agent stays the closed outcome alone.
+ * - **The screenshot after a Save (#1430; #1224 runs r15, r16).** The agent saved the right edit
+ *   and never claimed done. The screenshot the agent is shown at the turn after each Save chord
+ *   is kept on the host next to the trace, capped (`keepAfterSaveShot`), and `afterSaveShots()`
+ *   points to it. What the agent is shown is unchanged; keeping it never faults.
  *
  * Known limits: nothing on the guest reads the control under a point or with focus, so every
  * click is `uncertain` (an `irreversible-action` rule holds it) and every typed text may be a
@@ -134,8 +138,9 @@
  * agent protocol has no ranged read, so the cap is checked on the bytes the reader returns,
  * after the transfer.
  */
+import { createHash } from "node:crypto";
 import { lstatSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import {
   type C1CellSnapshot,
   type C1ForegroundRecord,
@@ -991,6 +996,94 @@ export function namesModifier(key: string): boolean {
   return parseGuestChord(key) !== null && key.split("+").filter((p) => p.trim() !== "").length > 1;
 }
 
+/**
+ * The screenshot after a Save (#1430). The screenshot the agent is shown at the turn after a Save
+ * chord it sent (`chordEffect` `save`, as the policy counts it) is kept on the host, next to the
+ * run's trace, so the next live run shows what the agent saw after saving. Each kept image is at
+ * most `C1_AFTER_SAVE_SHOT_MAX_BYTES`, and a run keeps at most `C1_AFTER_SAVE_SHOTS_MAX`. Keeping
+ * one is an observation for the operator: it never faults, and the agent's view is unchanged.
+ */
+export const C1_AFTER_SAVE_SHOT_MAX_BYTES = 4 * 1024 * 1024;
+export const C1_AFTER_SAVE_SHOTS_MAX = 16;
+
+/** What became of one screenshot after a Save. */
+export const C1_AFTER_SAVE_SHOT_RESULTS = [
+  "kept",
+  "over-size-cap",
+  "over-count-cap",
+  "not-written",
+  "no-dir",
+] as const;
+export type C1AfterSaveShotResult = (typeof C1_AFTER_SAVE_SHOT_RESULTS)[number];
+
+/** One screenshot after a Save, as the trace points to it. Closed values and a built name only. */
+export interface C1AfterSaveShotRecord {
+  readonly stepId: string;
+  /** The Save's `actionSeq` (policy, guest and decision logs). */
+  readonly afterActionSeq: number;
+  /** The image's identity: the decision log's `shot` for the turn that was shown it. */
+  readonly sha256: string;
+  readonly bytes: number;
+  readonly mimeType: Screenshot["mimeType"];
+  readonly result: C1AfterSaveShotResult;
+  /**
+   * `kept` only: the file, relative to the trace's directory
+   * (`<trace name>.after-save/<stepId>-after-<actionSeq>.png`); else null.
+   */
+  readonly file: string | null;
+}
+
+/** Where a run keeps its screenshots after a Save, and how many it has kept so far. */
+interface AfterSaveShots {
+  /** The host directory, absolute; undefined when the run keeps none (`no-dir`). */
+  readonly dir: string | undefined;
+  readonly records: C1AfterSaveShotRecord[];
+  kept: number;
+}
+
+function keepAfterSaveShot(
+  shots: AfterSaveShots,
+  stepId: string,
+  afterActionSeq: number,
+  screenshot: Screenshot,
+): void {
+  let bytes: Buffer;
+  try {
+    bytes = Buffer.from(String(screenshot.data), "base64");
+  } catch {
+    return;
+  }
+  const mimeType = screenshot.mimeType === "image/jpeg" ? "image/jpeg" : "image/png";
+  const name = `${stepId}-after-${afterActionSeq}.${mimeType === "image/jpeg" ? "jpg" : "png"}`;
+  let result: C1AfterSaveShotResult;
+  let file: string | null = null;
+  if (shots.dir === undefined) result = "no-dir";
+  else if (bytes.byteLength > C1_AFTER_SAVE_SHOT_MAX_BYTES) result = "over-size-cap";
+  else if (shots.kept >= C1_AFTER_SAVE_SHOTS_MAX) result = "over-count-cap";
+  else {
+    try {
+      mkdirSync(shots.dir, { recursive: true });
+      writeFileSync(join(shots.dir, name), bytes, { flag: "wx" });
+      shots.kept += 1;
+      result = "kept";
+      file = `${basename(shots.dir)}/${name}`;
+    } catch {
+      result = "not-written";
+    }
+  }
+  shots.records.push(
+    Object.freeze({
+      stepId,
+      afterActionSeq,
+      sha256: createHash("sha256").update(bytes).digest("hex"),
+      bytes: bytes.byteLength,
+      mimeType,
+      result,
+      file,
+    }),
+  );
+}
+
 /** A watched file: its path relative to the run, and the same file on the guest. */
 interface WatchedFile {
   readonly to: string;
@@ -1011,8 +1104,11 @@ function c1Desktop(
     /** The working copy as last read back (the seed before the first action). */
     last: Uint8Array | undefined;
   },
+  afterSave: { readonly stepId: string; readonly shots: AfterSaveShots },
 ): PlanDesktop {
   let screenshots = 0;
+  /** The `actionSeq` of a Save chord whose next screenshot has not been taken yet (#1430). */
+  let savedAt: number | undefined;
   /**
    * A delivered `type_text` or printable key in this step with no committing key since (the
    * save check).
@@ -1040,11 +1136,20 @@ function c1Desktop(
       const { channel } = await opened();
       const first = screenshots === 0;
       screenshots += 1;
+      let shot: Screenshot;
       try {
-        return await channel.screenshot();
+        shot = await channel.screenshot();
       } catch {
         throw c1HarnessFault(first ? "guest-setup-screenshot" : "guest-screenshot");
       }
+      // #1430: the screenshot the agent is shown after a Save is kept on the host. Returned as
+      // it came: what the agent sees is unchanged.
+      if (savedAt !== undefined) {
+        const seq = savedAt;
+        savedAt = undefined;
+        keepAfterSaveShot(afterSave.shots, afterSave.stepId, seq, shot);
+      }
+      return shot;
     },
     async execute(action: Action): Promise<DesktopEffect> {
       const conn = await opened();
@@ -1244,6 +1349,8 @@ function c1Desktop(
           : chord.modifier === "hook-saw-none" || chord.modifier === "unreadable")
       )
         throw c1HarnessFault("guest-chord-unverified");
+      // #1430: a Save chord went through; the next screenshot is the one the agent sees after it.
+      if (isSave) savedAt = log.actions.length;
       return { outcome: outcome as CuaOutcome, writes };
     },
   };
@@ -1292,6 +1399,12 @@ export interface C1DesktopOptions {
   /** `--guest-vm`, absolute and checked; handed to the connector in each step's target. */
   readonly guestVm: string;
   readonly connect: C1GuestConnector;
+  /**
+   * #1430: the host directory the screenshots after a Save are kept in, absolute (`myco plan run`
+   * passes `<trace>.after-save`, next to the trace). Without it none is kept, and each is
+   * recorded `no-dir`.
+   */
+  readonly afterSaveShotDir?: string;
 }
 
 /**
@@ -1315,17 +1428,21 @@ function seedBytes(path: string): Uint8Array | undefined {
  * guest connection, and the policed desktop over them. `records()` is each started guard's
  * decision log, in step order, for the run trace: `myco.policy.log/2`, each entry with its
  * action's class and the destructive operations it spent (#1334). `guestRecords()` is each
- * step's guest log (#1339), in the same order.
+ * step's guest log (#1339), in the same order. `afterSaveShots()` points to each screenshot the
+ * agent was shown after a Save (#1430), in the order they were taken.
  */
 export function c1DesktopFactory(options: C1DesktopOptions): {
   desktop(step: AgentStep): PlanDesktop;
   records(): readonly PolicyEffectRecord[];
   guestRecords(): readonly C1GuestLog[];
+  afterSaveShots(): readonly C1AfterSaveShotRecord[];
 } {
   const { tasks, evidenceRoot, runId, policyConfig, policySha256, guestVm, connect } = options;
   const guards: PolicyGuard[] = [];
   const logs: { readonly stepId: string; readonly actions: C1GuestActionRecord[] }[] = [];
+  const shots: AfterSaveShots = { dir: options.afterSaveShotDir, records: [], kept: 0 };
   return {
+    afterSaveShots: () => Object.freeze([...shots.records]),
     records: () => guards.map((guard) => guard.effectRecord()),
     guestRecords: () =>
       logs.map((l) =>
@@ -1387,13 +1504,17 @@ export function c1DesktopFactory(options: C1DesktopOptions): {
       connection.catch(() => {});
       // `policedPlanDesktop` throws only for a working copy that is not an absolute, resolved
       // path; this one is joined under the run directory's real path, so it cannot.
-      return policedPlanDesktop(c1Desktop(connection, watched, log), guard, {
-        trigger: NO_APPROVALS,
-        workingCopy,
-        // Nothing on the guest reads what has focus, so a credential field cannot be ruled out:
-        // a config that declares `no-credential-input` holds every typed text (fail closed).
-        focusIsCredential: () => true,
-      });
+      return policedPlanDesktop(
+        c1Desktop(connection, watched, log, { stepId: step.id, shots }),
+        guard,
+        {
+          trigger: NO_APPROVALS,
+          workingCopy,
+          // Nothing on the guest reads what has focus, so a credential field cannot be ruled out:
+          // a config that declares `no-credential-input` holds every typed text (fail closed).
+          focusIsCredential: () => true,
+        },
+      );
     },
   };
 }
