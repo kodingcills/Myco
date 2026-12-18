@@ -987,7 +987,9 @@ describe("public-R1 pack anchoring (#1398, Option A): fail closed in CI mode", (
     ];
     expect(Object.keys(PUBLIC_R1_ANCHOR_CODES).sort()).toEqual([...names].sort());
     for (const name of names) {
-      expect(PUBLIC_R1_ANCHOR_CODES[name as keyof typeof PUBLIC_R1_ANCHOR_CODES]).toBe(`PUBLIC_R1_ANCHOR_${name}`);
+      expect(PUBLIC_R1_ANCHOR_CODES[name as keyof typeof PUBLIC_R1_ANCHOR_CODES]).toBe(
+        `PUBLIC_R1_ANCHOR_${name}`,
+      );
     }
     expect(new Set(Object.values(PUBLIC_R1_ANCHOR_CODES)).size).toBe(names.length);
     expect(PUBLIC_R1_ANCHOR_CODES.MISSING).toBe("PUBLIC_R1_ANCHOR_MISSING");
