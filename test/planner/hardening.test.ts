@@ -13,18 +13,25 @@
  * - #1264 notes 1 and 2: the gate-read rule refuses a result that does not show the seed read
  *   (including wrong kind, wrong run id, and wrong path case), and the fresh read after the
  *   gate catches a seed changed or removed once the gate has decided (including through runPlan).
- * - #1264 note 5a and #1420: where the seed rule applies (an office spec the gate would accept
- *   with a seed and then read it, judged on its own enumerable properties, its `for…in` view, or
- *   the gate's own view through non-enumerable properties, getters and the prototype), a
- *   hand-built spec with an inherited enumerable property, a non-enumerable own `seed`, an own
- *   `seed: undefined`, or fields the gate reads from non-enumerable properties, prototype
- *   getters or the prototype (shapes A, A2, B, C, D and E) is refused by `missingSeedProblem`
- *   and `runPlan` with a yes-gate. (`approvePlan` judges its `structuredClone`, which keeps
- *   only own enumerable data, and refuses those copies as invalid or unsealed.) Plain, JSON,
- *   null-prototype, frozen, cloned, own-data class, other-realm and own-enumerable-getter specs,
- *   and `todo-items` specs (which never read a seed) in every shape, pass as on main through
+ * - #1264 note 5a, #1420 and #1423: where the seed rule applies (an office spec the gate would
+ *   accept with a seed and then read it, judged on its own enumerable properties, its `for…in`
+ *   view, or the gate's own view, read on the spec with the spec as receiver, so through
+ *   non-enumerable properties, getters, the prototype and Proxy traps), a hand-built spec with
+ *   an inherited enumerable property, a non-enumerable own `seed`, an own `seed: undefined`, or
+ *   fields the gate reads from non-enumerable properties, prototype getters, the prototype or
+ *   Proxy traps (shapes A, A2, B, B2, C, C2, D, D2 and E; getters and traps keyed on `this` or
+ *   the receiver, G1, G2, G4, G5, S1, P1 and P2; and a `seed` on `Object.prototype`, O1) is
+ *   refused by `missingSeedProblem` and `runPlan` with a yes-gate. (`approvePlan` judges its
+ *   `structuredClone`, which keeps only own enumerable data, and refuses those copies as invalid
+ *   or unsealed; it throws on P2, a Proxy it cannot copy.) The rule never throws: an office
+ *   spec it cannot read is refused, and a `todo-items` spec is never read. Plain, JSON,
+ *   null-prototype, frozen, cloned, own-data class, other-realm, own-enumerable-getter and
+ *   custom-empty-prototype office specs, and `todo-items` specs (which never read a seed) in
+ *   every shape tested here, a class over `#private` state among them, pass as on main through
  *   `runPlan` with a yes-gate; the office ones also through `approvePlan` and `runPlan` with the
- *   real `planGate`.
+ *   real `planGate`. Outside the rule (documented, not closed): a getter that answers
+ *   differently on a later read, handed to `runPlan` with a caller-built gate. On the approved
+ *   path, `approvePlan` judges and registers one clone, which a test pins.
  * - #1264 notes 3, 4, 5b, 6 and 7: pins for the documented edge behaviours and limits in
  *   `docs/planner/plan-run.md`.
  */
@@ -35,6 +42,7 @@ import { join } from "node:path";
 import { runInNewContext } from "node:vm";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { GATE_API_VERSION, type GateResult } from "../../src/gate/api.ts";
+import { FAMILIES } from "../../src/gate/families.ts";
 import {
   buildRegistry,
   createGate,
@@ -1111,8 +1119,18 @@ describe("#1264 note 5a: where the seed rule applies, inherited-property, non-en
 
     // An inherited enumerable property on Object.prototype itself is refused for a spec that
     // reads a seed, even one with an own seed, and ignored for a todo-items spec.
+    // An office spec that never reads a seed (marked uncertain, reader "none") is not refused
+    // either, though the polluting property is read-only (#1423: the rule's `for…in` copy has a
+    // null prototype, so copying that key cannot throw and be refused as unreadable; kills V13).
+    const uncertainSpec = {
+      reader: "none",
+      instructionSha256: (firstSpec as { instructionSha256: string }).instructionSha256,
+      uncertain: { reason: "NO_READER_FOR_OUTPUT", detail: "no reader for this output" },
+    };
+    expect(instructionSpecProblem(uncertainSpec)).toBeUndefined();
     let protoPolluted: string | undefined;
     let todoPolluted: string | undefined;
+    let uncertainPolluted: string | undefined = "not run";
     Object.defineProperty(Object.prototype, "__mycoPlannerTestInheritedProp", {
       value: "inherited",
       enumerable: true,
@@ -1121,11 +1139,13 @@ describe("#1264 note 5a: where the seed rule applies, inherited-property, non-en
     try {
       protoPolluted = missingSeedProblem("osworld-instruction", ownSeed);
       todoPolluted = missingSeedProblem("todo-items", { ...todoSpec });
+      uncertainPolluted = missingSeedProblem("osworld-instruction", { ...uncertainSpec });
     } finally {
       delete (Object.prototype as Record<string, unknown>).__mycoPlannerTestInheritedProp;
     }
     expect(protoPolluted).toBeDefined();
     expect(todoPolluted).toBeUndefined();
+    expect(uncertainPolluted).toBeUndefined();
   });
 
   it("planGate withholds the gate's verified for a registered spec the seed rule refuses: FIXTURE_UNREADABLE", async () => {
@@ -1337,6 +1357,318 @@ describe("#1264 note 5a: where the seed rule applies, inherited-property, non-en
     ).toBeUndefined();
   });
 
+  // #1423 round 1 (B1, P1, P2): getters and Proxy traps that look at `this` or the receiver.
+  // Each answers the same on every read of the spec, so the gate reads exactly what the rule
+  // must judge; only a view that reads with the spec itself as receiver sees it.
+  const officeChecks = (firstSpec as { checks: unknown[] }).checks;
+  /** Prototype getters for `fields`, with `checks` answered by `checksFor(this)`. */
+  const thisKeyedGetters = (
+    fields: Record<string, unknown>,
+    checksFor: (self: Record<string, unknown>) => unknown,
+  ): object => {
+    class ThisKeyed {}
+    for (const name of Object.keys(fields))
+      Object.defineProperty(ThisKeyed.prototype, name, {
+        get(this: Record<string, unknown>) {
+          return name === "checks" ? checksFor(this) : fields[name];
+        },
+        configurable: true,
+      });
+    return new ThisKeyed();
+  };
+  /** A class whose fields are prototype getters over `#private` state, so `this` must be it. */
+  const privateSpec = (fields: Record<string, unknown>): object => {
+    class PrivateSpec {
+      readonly #fields: Record<string, unknown>;
+      constructor(given: Record<string, unknown>) {
+        this.#fields = { ...given };
+      }
+      field(name: string): unknown {
+        return this.#fields[name];
+      }
+    }
+    for (const name of Object.keys(fields))
+      Object.defineProperty(PrivateSpec.prototype, name, {
+        get(this: PrivateSpec) {
+          return this.field(name);
+        },
+        configurable: true,
+      });
+    return new PrivateSpec(fields);
+  };
+  type ReceiverShape = {
+    readonly name: string;
+    readonly spec: object;
+    /** Whether the gate, reading the spec as given, reads a seed (else it decides without one). */
+    readonly readsSeed: boolean;
+    /** False for a Proxy, which `structuredClone` (so `approvePlan`) cannot copy. */
+    readonly cloneable: boolean;
+  };
+  const receiverShapes = (): readonly ReceiverShape[] => {
+    const g4Proto = Object.defineProperty({}, "checks", {
+      get(this: Record<string, unknown>) {
+        return this.seed === SEED_FILE ? officeChecks : undefined;
+      },
+      configurable: true,
+    });
+    const { checks: _checks, ...ownSeedNoChecks } = firstSpec as Record<string, unknown>;
+    const p1Inner = new Proxy(
+      { ...seedlessSpec },
+      {
+        get: (target, prop, receiver) =>
+          prop === "checks" && Object.hasOwn(receiver, "seed")
+            ? undefined
+            : Reflect.get(target, prop, receiver),
+        ownKeys: () => [],
+      },
+    );
+    const p2: object = new Proxy(
+      { ...firstSpec },
+      {
+        get: (target, prop, receiver) =>
+          prop === "checks" && receiver !== p2 ? undefined : Reflect.get(target, prop, receiver),
+        ownKeys: () => [],
+      },
+    );
+    return [
+      {
+        name: "G1: prototype getters, checks only when this.seed is the spec's seed",
+        spec: thisKeyedGetters({ ...firstSpec }, (self) =>
+          self.seed === SEED_FILE ? officeChecks : undefined,
+        ),
+        readsSeed: true,
+        cloneable: true,
+      },
+      {
+        name: "G2: prototype getters, checks only when this has no own seed",
+        spec: thisKeyedGetters({ ...firstSpec }, (self) =>
+          Object.hasOwn(self, "seed") ? undefined : officeChecks,
+        ),
+        readsSeed: true,
+        cloneable: true,
+      },
+      {
+        name: "G4: own enumerable seed, reader and digest; checks a prototype getter keyed on this.seed",
+        spec: Object.assign(Object.create(g4Proto), ownSeedNoChecks),
+        readsSeed: true,
+        cloneable: true,
+      },
+      {
+        name: "G5: an office class over #private state with accessors",
+        spec: privateSpec({ ...firstSpec }),
+        readsSeed: true,
+        cloneable: true,
+      },
+      {
+        name: "S1: prototype getters, no seed, checks only when this.seed is undefined",
+        spec: thisKeyedGetters({ ...seedlessSpec }, (self) =>
+          self.seed === undefined ? officeChecks : undefined,
+        ),
+        readsSeed: false,
+        cloneable: true,
+      },
+      {
+        name: "P1: Object.create of a Proxy with no keys and a get trap keyed on the receiver's own seed",
+        spec: Object.create(p1Inner),
+        readsSeed: false,
+        cloneable: true,
+      },
+      {
+        name: "P2: a Proxy with no keys and a get trap keyed on receiver !== the proxy",
+        spec: p2,
+        readsSeed: true,
+        cloneable: false,
+      },
+    ];
+  };
+  const instructionFamily = FAMILIES.get("osworld-instruction");
+
+  it("#1423: the gate accepts every receiver-keyed shape as given, and reads its seed or decides without one", () => {
+    for (const { name, spec, readsSeed } of receiverShapes()) {
+      expect(instructionSpecProblem(spec), name).toBeUndefined();
+      expect(instructionFamily?.checkSpec(spec), name).toBeUndefined();
+      expect(instructionFamily?.stateFiles?.(spec, FILE), name).toEqual(
+        readsSeed ? [FILE, SEED_FILE] : [FILE],
+      );
+    }
+  });
+
+  for (const { name, spec, cloneable } of receiverShapes()) {
+    it(`#1423 ${name}: refused by missingSeedProblem${cloneable ? ", approvePlan (PLAN_INVALID)" : ""} and runPlan with a yes-gate (STEP_UNCERTAIN, DONE_CHECK_UNSEALED)`, async () => {
+      expect(missingSeedProblem("osworld-instruction", spec)).toBeDefined();
+      const plan = handBuiltWithSpec(spec);
+      if (cloneable) {
+        const approval = await approvePlan(plan, { review: () => ({ approved: true }) });
+        expect(approval.ok).toBe(false);
+        if (!approval.ok) expect(approval.code).toBe("PLAN_INVALID");
+      }
+      const asked: string[] = [];
+      const result = await runPlan(plan, {
+        agent: {
+          performStep: (step) => {
+            asked.push(step.id);
+            return { claim: "done" };
+          },
+        },
+        gate: alwaysVerifiedGate,
+        maxRounds: 2,
+        runId: RUN_ID,
+      });
+      expect(result.outcome).toEqual({ kind: "STEP_UNCERTAIN", stepId: "title-note" });
+      expect(result.verified).toEqual([]);
+      expect(result.trace[0]?.reasonCodes).toEqual([DONE_CHECK_UNSEALED]);
+      expect(asked).toEqual(["title-note"]);
+    });
+  }
+
+  it("#1423 B2: a todo-items class over #private state with accessors passes the rule and runPlan with a yes-gate (ALL_VERIFIED), never a throw", async () => {
+    const todoSpec = PLAN.steps[1]?.doneCheck.spec as Record<string, unknown>;
+    const spec = privateSpec(todoSpec);
+    expect(FAMILIES.get("todo-items")?.checkSpec(spec)).toBeUndefined();
+    expect(missingSeedProblem("todo-items", spec)).toBeUndefined();
+    const plan = structuredClone(PLAN) as unknown as Plan;
+    const log = plan.steps[1] as Plan["steps"][number];
+    const steps = [
+      plan.steps[0] as Plan["steps"][number],
+      { ...log, doneCheck: { ...log.doneCheck, spec } },
+    ];
+    const result = await runPlan(
+      { ...plan, steps },
+      {
+        agent: { performStep: () => ({ claim: "done" }) },
+        gate: alwaysVerifiedGate,
+        maxRounds: 2,
+        runId: RUN_ID,
+      },
+    );
+    expect(result.outcome).toEqual({ kind: "ALL_VERIFIED" });
+    expect(result.verified).toEqual(["title-note", "log-done"]);
+  });
+
+  it("#1423 B2: the rule never throws; a spec it cannot read is refused where a seed may be read, and not read at all for a family that never reads one", async () => {
+    const throwing = (fields: object): object => {
+      const spec = { ...fields };
+      Object.defineProperty(spec, "reader", {
+        enumerable: true,
+        get: () => {
+          throw new Error("unreadable field");
+        },
+      });
+      return spec;
+    };
+    const revoked = Proxy.revocable({ ...firstSpec }, {});
+    revoked.revoke();
+    const office = [throwing(firstSpec), revoked.proxy];
+    for (const spec of office) {
+      expect(() => missingSeedProblem("osworld-instruction", spec)).not.toThrow();
+      expect(missingSeedProblem("osworld-instruction", spec)).toBeDefined();
+    }
+    const result = await runPlan(handBuiltWithSpec(throwing(firstSpec)), {
+      agent: { performStep: () => ({ claim: "done" }) },
+      gate: alwaysVerifiedGate,
+      maxRounds: 2,
+      runId: RUN_ID,
+    });
+    expect(result.outcome).toEqual({ kind: "STEP_UNCERTAIN", stepId: "title-note" });
+    expect(result.trace[0]?.reasonCodes).toEqual([DONE_CHECK_UNSEALED]);
+    // todo-items lists no extra state files, so the rule never reads its spec.
+    const todoSpec = PLAN.steps[1]?.doneCheck.spec as Record<string, unknown>;
+    expect(missingSeedProblem("todo-items", throwing(todoSpec))).toBeUndefined();
+    expect(missingSeedProblem("todo-items", revoked.proxy)).toBeUndefined();
+  });
+
+  it("#1423 O1: a non-enumerable Object.prototype.seed is not the spec's own seed: a seedless spec is refused (kills V04)", async () => {
+    const spec = { ...seedlessSpec };
+    let gateProblem: string | undefined = "not run";
+    let gateReads: readonly string[] | undefined;
+    let problem: string | undefined;
+    let outcome: unknown;
+    let codes: readonly string[] | undefined;
+    Object.defineProperty(Object.prototype, "seed", {
+      value: SEED_FILE,
+      enumerable: false,
+      writable: true,
+      configurable: true,
+    });
+    try {
+      gateProblem = instructionSpecProblem(spec);
+      gateReads = instructionFamily?.stateFiles?.(spec, FILE);
+      problem = missingSeedProblem("osworld-instruction", spec);
+      const result = await runPlan(handBuiltWithSpec(spec), {
+        agent: { performStep: () => ({ claim: "done" }) },
+        gate: alwaysVerifiedGate,
+        maxRounds: 2,
+        runId: RUN_ID,
+      });
+      outcome = result.outcome;
+      codes = result.trace[0]?.reasonCodes;
+    } finally {
+      delete (Object.prototype as Record<string, unknown>).seed;
+    }
+    expect(Object.hasOwn(Object.prototype, "seed")).toBe(false);
+    // The gate accepts the spec and reads the polluted seed from Object.prototype.
+    expect(gateProblem).toBeUndefined();
+    expect(gateReads).toEqual([FILE, SEED_FILE]);
+    expect(problem).toBeDefined();
+    expect(outcome).toEqual({ kind: "STEP_UNCERTAIN", stepId: "title-note" });
+    expect(codes).toEqual([DONE_CHECK_UNSEALED]);
+  });
+
+  it("#1423 T1 (approved path): approvePlan judges one structuredClone and registers that same copy, so a seed getter that changes after its first read cannot split the rule from planGate", async () => {
+    /** An own enumerable seed getter that answers `first` on its first read and `later` after. */
+    const changingSeed = (first: unknown, later: unknown) => {
+      let reads = 0;
+      const spec: Record<string, unknown> = { ...seedlessSpec };
+      Object.defineProperty(spec, "seed", {
+        enumerable: true,
+        configurable: true,
+        get: () => (reads++ === 0 ? first : later),
+      });
+      return { spec, reads: () => reads };
+    };
+
+    // Valid on the first read only: the clone holds the valid seed, and the gate reads it.
+    const validFirst = changingSeed(SEED_FILE, undefined);
+    const root = tempDir("myco-plan-hard-t1-");
+    seedEvidence(root);
+    const approval = await approvePlan(handBuiltWithSpec(validFirst.spec), {
+      review: () => ({ approved: true }),
+    });
+    if (!approval.ok) throw new Error(`expected approval, got ${approval.code}`);
+    expect(validFirst.reads()).toBe(1);
+    const registered = approval.tasks.get("title-note")?.spec as Record<string, unknown>;
+    expect(Object.getOwnPropertyDescriptor(registered, "seed")?.value).toBe(SEED_FILE);
+    const reader = fileEvidenceReader(root);
+    const references = await sealReferences(approval.tasks, reader, RUN_ID, {
+      evidenceRoot: root,
+      firstRun: true,
+    });
+    const result = await runPlan(approval.plan, {
+      agent: {
+        performStep: (step) => {
+          if (step.id === "title-note") put(root, join(RUN_ID, FILE), DONE);
+          if (step.id === "log-done")
+            put(root, join(RUN_ID, "store.json"), JSON.stringify({ items: ["deck updated"] }));
+          return { claim: "done" };
+        },
+      },
+      gate: planGate({ tasks: approval.tasks, reader, runId: RUN_ID, references }),
+      maxRounds: 2,
+      runId: RUN_ID,
+    });
+    expect(result.outcome).toEqual({ kind: "ALL_VERIFIED" });
+    // The caller's getter was read once, by the clone; nothing read it again.
+    expect(validFirst.reads()).toBe(1);
+
+    // No seed on the first read: the clone has none, and approvePlan refuses it.
+    const seedLater = changingSeed(undefined, SEED_FILE);
+    const refused = await approvePlan(handBuiltWithSpec(seedLater.spec), {
+      review: () => ({ approved: true }),
+    });
+    expect(refused.ok).toBe(false);
+    if (!refused.ok) expect(refused.code).toBe("PLAN_INVALID");
+  });
+
   /** Office specs that must keep passing: plain, JSON, null-prototype, frozen, clones and more. */
   const passingOfficeShapes = (): ReadonlyArray<readonly [string, object]> => {
     const ownEnumGetter = { ...seedlessSpec };
@@ -1369,6 +1701,7 @@ describe("#1264 note 5a: where the seed rule applies, inherited-property, non-en
       ["inherited non-enumerable", Object.create(nonEnumerable({}, todo))],
       ["own non-enumerable", nonEnumerable({}, todo)],
       ["prototype getters", getterSpec({ ...todo })],
+      ["class over #private state with accessors", privateSpec(todo)],
     ];
   };
 

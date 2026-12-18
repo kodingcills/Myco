@@ -79,15 +79,29 @@ function readsProbeSeed(family: Family, withSeed: object): boolean {
 }
 
 /**
- * The spec as the gate reads it, with `PROBE_SEED` in place of whatever `seed` it holds: the
- * gate lists unknown fields with `Object.keys` (here only `seed`) and reads every other field by
- * property access, so through the spec's own properties of any kind and its prototype chain.
+ * The spec as the gate reads it, with `PROBE_SEED` in place of whatever `seed` it holds. The
+ * gate lists unknown fields with `Object.keys` (here only `seed`) and reads every other field
+ * with `spec[field]` or `field in spec`, so through the spec's own properties of any kind, its
+ * getters, its prototype chain and any Proxy traps. Every such read here is made on the spec
+ * itself, with the spec as the receiver (`this`): a getter or a `get` trap sees exactly what
+ * the gate's own read of the spec gives it, not a wrapper with a seed of its own (#1423 round 1,
+ * B1, P1 and P2).
  */
 function gateView(spec: object): object {
-  return Object.create(spec, {
-    seed: { value: PROBE_SEED, enumerable: true, writable: false, configurable: false },
+  return new Proxy(Object.create(null) as object, {
+    get: (_target, prop) => (prop === "seed" ? PROBE_SEED : Reflect.get(spec, prop, spec)),
+    has: (_target, prop) => prop === "seed" || Reflect.has(spec, prop),
+    ownKeys: () => ["seed"],
+    getOwnPropertyDescriptor: (_target, prop) =>
+      prop === "seed"
+        ? { value: PROBE_SEED, enumerable: true, writable: false, configurable: true }
+        : undefined,
   });
 }
+
+/** What the seed rule answers when reading the spec to judge it threw. */
+const UNREADABLE_SPEC =
+  "spec could not be read to judge its seed: a done-check that reads a sealed seed must hold its seed and fields as plain own enumerable data";
 
 /**
  * Why a done-check must not be trusted for lack of a sealed seed, or undefined.
@@ -101,20 +115,47 @@ function gateView(spec: object): object {
  * - Otherwise a spec whose own enumerable properties omit `seed` (or set it to `undefined`)
  *   while the gate would accept the same properties with a seed and read it is refused.
  * - Otherwise the spec is judged as the gate reads it (`gateView`: unknown fields by
- *   `Object.keys`, every field by property access, so through non-enumerable own properties,
- *   getters and the prototype chain), with a probe seed in place of its `seed`. If the gate
+ *   `Object.keys`, every other field read on the spec itself with the spec as receiver, so
+ *   through non-enumerable own properties, getters, the prototype chain and Proxy traps, each
+ *   answering as it answers the gate), with a probe seed in place of its `seed`. If the gate
  *   would accept that and read the seed, it is refused: the gate would read a seed, or decide
  *   without one, on fields the two views above never saw (#1420: an all-inherited spec with an
- *   extra inherited key, inherited or own non-enumerable fields, prototype getters).
+ *   extra inherited key, inherited or own non-enumerable fields, prototype getters, including
+ *   getters and traps that look at `this` or the receiver).
+ * - A spec the rule cannot read (a getter, a Proxy trap or the gate's `checkSpec` throws while
+ *   it judges) is refused. The rule never throws.
  *
  * A prototype is not refused as such: a class instance with own data fields, or a plain object
- * from another realm, is judged on its own enumerable properties, and a family that never
- * reads a seed is never refused here. A spec the gate would refuse in all three views, even
- * with a seed, is left to `buildRegistry` (it is undecidable either way).
+ * from another realm, is judged on its own enumerable properties. A family that lists no extra
+ * state files (`stateFiles`), so never reads a seed, is never refused here, and its spec is not
+ * read. A spec the gate would refuse in all three views, even with a seed, is left to
+ * `buildRegistry` (it is undecidable either way).
+ *
+ * Outside the rule: the rule judges the spec as it reads at the moment of the call. A getter or
+ * Proxy trap that answers differently on a later read can hand a later reader (a gate adapter
+ * that reads the caller's own spec object) a spec the rule never saw. `approvePlan` closes this
+ * on the approved path: it judges one `structuredClone` and builds the registry from that plain
+ * copy, so `planGate` decides on exactly what was judged. `runPlan` cannot close it for a caller-built
+ * `StepGate`, which is handed no spec (`check(stepId, claim)`) and reads whatever it was built
+ * from, whenever it likes.
  */
 export function missingSeedProblem(familyId: string, spec: unknown): string | undefined {
   const family = FAMILIES.get(familyId);
-  if (family === undefined || !isPlainObject(spec)) return undefined;
+  // A family that lists no extra state files never reads a seed: the rule does not apply, and
+  // the spec is not read at all (#1423 round 1, B2).
+  if (family?.stateFiles === undefined) return undefined;
+  try {
+    return seedProblem(family, spec);
+  } catch {
+    // A getter, a Proxy trap or the gate's own `checkSpec` threw while the rule read the spec.
+    // The rule never throws: a spec it cannot read is refused (#1423 round 1, B2).
+    return UNREADABLE_SPEC;
+  }
+}
+
+/** `missingSeedProblem` for a family that may read a seed; it may throw. */
+function seedProblem(family: Family, spec: unknown): string | undefined {
+  if (!isPlainObject(spec)) return undefined;
   // Copy own enumerable properties so a non-enumerable own `seed` on a hand-built plan cannot
   // satisfy `spec.seed` or fool `checkSpec` (#1264 note 5a).
   const own = { ...spec };
