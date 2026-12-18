@@ -374,13 +374,29 @@ describe("docx.tableCell: a table cell holds exactly the given text", () => {
         const saved = `${table(tc("Ann") + fieldCell)}${para(run("End"))}`;
         expect(await judgeSaved(saved, false), fieldCell).toBe("refuted");
       }
-      // Control: the same field already in the seed's cell (an empty result) may stay.
+      // The same field already in the seed's cell (an empty result): the seed diff lets it
+      // stay, but since #1421 round 2 G3 a checked cell that holds a field is never judged
+      // (LibreOffice recomputes a field on load), so this is uncertain, not verified.
       const emptyField = `<w:tc><w:p><w:fldSimple w:instr="=6*7">${run("")}</w:fldSimple></w:p></w:tc>`;
       const sealF = {
         [SEED.docx]: docx({ body: `${table(tc("Ann") + emptyField)}${para(run("End"))}` }),
       };
       const saved = docx({ body: `${table(tc("Ann") + simple)}${para(run("End"))}` });
-      expect(await verdictOf("docx", [cell()], saved, sealF, SEED.docx)).toBe("verified");
+      expect(await verdictOf("docx", [cell()], saved, sealF, SEED.docx)).toBe("uncertain");
+      // Control: the same field in the unchecked neighbour cell, on both sides, may stay.
+      const fieldNeighbour = (score: string) =>
+        docx({
+          body: `${table(`<w:tc><w:p><w:fldSimple w:instr="=6*7">${run("Ann")}</w:fldSimple></w:p></w:tc>${tc(score)}`)}${para(run("End"))}`,
+        });
+      expect(
+        await verdictOf(
+          "docx",
+          [cell()],
+          fieldNeighbour("42"),
+          { [SEED.docx]: fieldNeighbour("") },
+          SEED.docx,
+        ),
+      ).toBe("verified");
     });
   });
 
@@ -515,7 +531,7 @@ describe("docx.tableCell: a table cell holds exactly the given text", () => {
       });
       expect(await verdictOf("docx", [cell()], twoTblPr)).toBe("uncertain");
       // Control: one tcPr with a span of 1 and one empty trPr are judged.
-      const plain = table(head + `<w:tr><w:trPr/>${cellOf("Ann")}${cellPr(span1)}</w:tr>`);
+      const plain = table(`${head}<w:tr><w:trPr/>${cellOf("Ann")}${cellPr(span1)}</w:tr>`);
       expect(await verdictOf("docx", [cell()], plain)).toBe("verified");
     });
 
@@ -1593,6 +1609,536 @@ describe("docx.highlight: every occurrence of the named text carries a highlight
         styles: `${NORMAL}${style("character", "Wh", `<w:rPr>${hl("white")}</w:rPr>`)}`,
       });
       expect(await verdictOf("docx", [k({ color: "FFFFFF" })], x4)).toBe("uncertain");
+    });
+  });
+
+  // #1421 round 2 (G1 to G4, O1). Each row is the verdict's, or the round-3 re-attack's, with
+  // what LibreOffice 24.2 showed for it (UNO `CharHighlight`/`CharBackColor`, cell text, or the
+  // PDF's text for headers).
+  describe("#1421 round 2: styles of the other type, Strict, fields, undrawn headers, the order rule", () => {
+    const k = (over: object = {}) => check({ text: "key", ...over });
+    const both = async (saved: Uint8Array) => [
+      await verdictOf("docx", [k()], saved),
+      await verdictOf("docx", [k({ color: "FFFF00" })], saved),
+    ];
+    const yshd = '<w:shd w:val="clear" w:color="auto" w:fill="FFFF00"/>';
+    const NORMAL =
+      '<w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/></w:style>';
+    const style = (type: string, id: string, inner: string, name = id) =>
+      `<w:style w:type="${type}" w:styleId="${id}"><w:name w:val="${name}"/>${inner}</w:style>`;
+    const typeless = (id: string, inner: string) =>
+      `<w:style w:styleId="${id}"><w:name w:val="${id}"/>${inner}</w:style>`;
+    const HIP = style("paragraph", "HiP", `<w:rPr>${hl("yellow")}</w:rPr>`);
+    const SHP = style("paragraph", "ShP", `<w:rPr>${yshd}</w:rPr>`);
+    const SHC = style("character", "ShC", `<w:rPr>${yshd}</w:rPr>`);
+    const rS = (id: string) => `<w:rStyle w:val="${id}"/>`;
+    const pS = (id: string) => `<w:pStyle w:val="${id}"/>`;
+    const S = 'xmlns:s="http://purl.oclc.org/ooxml/wordprocessingml/main"';
+    const tcCheck = { check: "docx.tableCell", table: 1, row: 2, col: "Score", text: "42" };
+    /** The Score cell of a Name/Score table holds `cell` (inner XML of `w:tc`). */
+    const scores = (cell: string) =>
+      docx({
+        body: `${para(run("Intro"))}<w:tbl><w:tr>${tc("Name")}${tc("Score")}</w:tr><w:tr>${tc("Ann")}<w:tc>${cell}</w:tc></w:tr></w:tbl>${para(run("End"))}`,
+      });
+
+    // G1: LibreOffice applies only a character style through w:rStyle, only a paragraph style
+    // through w:pStyle, and drops a parent of another type; it drew no background for C1 to C4.
+    it("G1 uncertain: a style of the other type through w:rStyle, w:pStyle or w:basedOn (C1 to C4)", async () => {
+      const rows: [string, Uint8Array][] = [
+        ["C1", docx({ body: para(run("key", rS("ShP"))), styles: `${NORMAL}${SHP}` })],
+        ["C2", docx({ body: para(run("key"), pS("ShC")), styles: `${NORMAL}${SHC}` })],
+        [
+          "C3",
+          docx({
+            body: para(run("key", rS("Kc"))),
+            styles: `${NORMAL}${SHP}${style("character", "Kc", '<w:basedOn w:val="ShP"/>')}`,
+          }),
+        ],
+        [
+          "C4",
+          docx({
+            body: para(run("key"), pS("Kp")),
+            styles: `${NORMAL}${SHC}${style("paragraph", "Kp", '<w:basedOn w:val="ShC"/>')}`,
+          }),
+        ],
+        // A typeless style is a paragraph style, so not one w:rStyle applies.
+        [
+          "C1t",
+          docx({
+            body: para(run("key", rS("T"))),
+            styles: `${NORMAL}${typeless("T", `<w:rPr>${yshd}</w:rPr>`)}`,
+          }),
+        ],
+        // The highlight twin of C4, through a table style.
+        [
+          "C4h",
+          docx({
+            body: para(run("key"), pS("Kp")),
+            styles: `${NORMAL}${HIP}${style("paragraph", "Kp", '<w:basedOn w:val="Tb"/>')}${style("table", "Tb", '<w:basedOn w:val="HiP"/>')}`,
+          }),
+        ],
+        // A table style through w:pStyle, under a direct highlight LibreOffice draws: fail-closed.
+        [
+          "C2tbl",
+          docx({
+            body: para(run("key", hl("yellow")), pS("Tb")),
+            styles: `${NORMAL}${style("table", "Tb", "")}`,
+          }),
+        ],
+      ];
+      for (const [name, saved] of rows)
+        expect(await both(saved), name).toEqual(["uncertain", "uncertain"]);
+    });
+
+    it("G1 controls: each type through its own reference verifies (C0a, C0b, typeless, same-type basedOn)", async () => {
+      const rows: [string, Uint8Array][] = [
+        ["C0a", docx({ body: para(run("key", rS("ShC"))), styles: `${NORMAL}${SHC}` })],
+        ["C0b", docx({ body: para(run("key"), pS("ShP")), styles: `${NORMAL}${SHP}` })],
+        [
+          "C0c",
+          docx({
+            body: para(run("key"), pS("ShT")),
+            styles: `${NORMAL}${typeless("ShT", `<w:rPr>${yshd}</w:rPr>`)}`,
+          }),
+        ],
+        [
+          "C0d",
+          docx({
+            body: para(run("key", rS("Kc"))),
+            styles: `${NORMAL}${SHC}${style("character", "Kc", '<w:basedOn w:val="ShC"/>')}`,
+          }),
+        ],
+        [
+          "C4t",
+          docx({
+            body: para(run("key"), pS("Kp")),
+            styles: `${NORMAL}${typeless("ShT", `<w:rPr>${yshd}</w:rPr>`)}${style("paragraph", "Kp", '<w:basedOn w:val="ShT"/>')}`,
+          }),
+        ],
+        // A reference to a style that does not exist is no style of another type.
+        [
+          "missing",
+          docx({
+            body: para(run("key", `${rS("Nope")}${hl("yellow")}`), pS("Gone")),
+            styles: `${NORMAL}${style("character", "Kc", '<w:basedOn w:val="Absent"/>')}`,
+          }),
+        ],
+      ];
+      for (const [name, saved] of rows)
+        expect(await both(saved), name).toEqual(["verified", "verified"]);
+    });
+
+    // G2: LibreOffice reads Strict WordprocessingML as the main namespace; the reader skips it.
+    it("G2 uncertain: a Strict element in the body, the styles, a header and a footer (S1 to S8)", async () => {
+      const rows: [string, Uint8Array][] = [
+        [
+          "S1",
+          docx({
+            body: `<w:p><w:r><w:rPr>${hl("yellow")}<s:highlight ${S} s:val="none"/></w:rPr><w:t>key</w:t></w:r></w:p>`,
+          }),
+        ],
+        [
+          "S2",
+          docx({
+            body: `<w:p><w:r><w:rPr>${hl("yellow")}</w:rPr><s:rPr ${S}><s:highlight s:val="none"/></s:rPr><w:t>key</w:t></w:r></w:p>`,
+          }),
+        ],
+        [
+          "S3",
+          docx({
+            body: `<w:p><w:pPr>${pS("HiP")}<s:pStyle ${S} s:val="Normal"/></w:pPr>${run("key")}</w:p>`,
+            styles: `${NORMAL}${HIP}`,
+          }),
+        ],
+        [
+          "S4",
+          docx({
+            body: para(run("key"), pS("HiP")),
+            styles: `${NORMAL}${HIP}<s:style ${S} s:type="paragraph" s:styleId="HiP2"><s:name s:val="HiP"/><s:rPr/></s:style>`,
+          }),
+        ],
+        [
+          "S8",
+          docx({
+            body: para(run("key")),
+            styles: `<w:docDefaults><w:rPrDefault><w:rPr>${hl("yellow")}</w:rPr></w:rPrDefault></w:docDefaults><s:docDefaults ${S}><s:rPrDefault><s:rPr><s:highlight s:val="none"/></s:rPr></s:rPrDefault></s:docDefaults>${NORMAL}`,
+          }),
+        ],
+        [
+          "S5",
+          docx({ body: `<w:p>${run("key", hl("yellow"))}<s:r ${S}><s:t> key</s:t></s:r></w:p>` }),
+        ],
+        [
+          "S6",
+          docx({
+            body: `${para(run("key", hl("yellow")))}<s:p ${S}><s:r><s:t>key</s:t></s:r></s:p>`,
+          }),
+        ],
+        [
+          "header",
+          docx({
+            body: para(run("key", hl("yellow"))),
+            sectPr: '<w:headerReference w:type="default" r:id="rIdH1"/>',
+            headers: {
+              rIdH1: `${para(run("key", hl("yellow")))}<s:p ${S}><s:r><s:t>key</s:t></s:r></s:p>`,
+            },
+          }),
+        ],
+        [
+          "footer",
+          docx({
+            body: para(run("key", hl("yellow"))),
+            sectPr: '<w:footerReference w:type="default" r:id="rIdF1"/>',
+            footers: {
+              rIdF1: `<w:p><w:r><w:rPr>${hl("yellow")}<s:highlight ${S} s:val="none"/></w:rPr><w:t>key</w:t></w:r></w:p>`,
+            },
+          }),
+        ],
+      ];
+      for (const [name, saved] of rows)
+        expect(await both(saved), name).toEqual(["uncertain", "uncertain"]);
+    });
+
+    // LibreOffice took the first of two attributes it reads as one (S7: `w:val`; S7r: `s:val`),
+    // and read a Strict attribute with no transitional twin (S7a yellow, S7s a white style).
+    it("G2: a Strict attribute is unknown unless its transitional twin comes first (S7 verifies)", async () => {
+      const at = (attrs: string) =>
+        docx({
+          body: `<w:p><w:r><w:rPr><w:highlight ${attrs}/></w:rPr><w:t>key</w:t></w:r></w:p>`,
+        });
+      expect(await both(at(`w:val="yellow" ${S} s:val="none"`)), "S7").toEqual([
+        "verified",
+        "verified",
+      ]);
+      expect(await both(at(`${S} s:val="none" w:val="yellow"`)), "S7r").toEqual([
+        "uncertain",
+        "uncertain",
+      ]);
+      expect(await both(at(`${S} s:val="yellow"`)), "S7a").toEqual(["uncertain", "uncertain"]);
+      const s7s = docx({
+        body: para(run("key", `<w:rStyle ${S} s:val="Wh"/>`), pS("HiP")),
+        styles: `${NORMAL}${HIP}${style("character", "Wh", '<w:rPr><w:shd w:val="clear" w:color="auto" w:fill="FFFFFF"/></w:rPr>')}`,
+      });
+      expect(await both(s7s), "S7s").toEqual(["uncertain", "uncertain"]);
+    });
+
+    it("G2 docx.tableCell: a Strict paragraph or attribute in the main part is unplaceable (T2)", async () => {
+      const t2 = scores(`${para(run("42"))}<s:p ${S}><s:r><s:t>junk</s:t></s:r></s:p>`);
+      expect(await verdictOf("docx", [tcCheck], t2), "T2").toBe("uncertain");
+      const attr = scores(
+        `<w:tcPr><w:gridSpan ${S} s:val="2" w:val="1"/></w:tcPr>${para(run("42"))}`,
+      );
+      expect(await verdictOf("docx", [tcCheck], attr), "gridSpan").toBe("uncertain");
+      // Controls: the twin after its transitional attribute, and a plain table.
+      const twin = scores(
+        `<w:tcPr><w:gridSpan w:val="1" ${S} s:val="2"/></w:tcPr>${para(run("42"))}`,
+      );
+      expect(await verdictOf("docx", [tcCheck], twin), "twin").toBe("verified");
+      expect(await verdictOf("docx", [tcCheck], scores(para(run("42")))), "plain").toBe("verified");
+    });
+
+    // G3: LibreOffice recomputes many fields on load: PAGE showed `1`, DOCPROPERTY nothing, REF
+    // the bookmark's text, MERGEFIELD its name, where the reader read `key`.
+    const cfield = (instr: string, result: string) =>
+      `<w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText xml:space="preserve"> ${instr} </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r>${result}<w:r><w:fldChar w:fldCharType="end"/></w:r>`;
+    const simple = (instr: string, result: string) =>
+      `<w:fldSimple w:instr=" ${instr} ">${result}</w:fldSimple>`;
+    const ykey = run("key", hl("yellow"));
+
+    it("G3 uncertain: an occurrence that overlaps a field's stored result (F1, F3 to F6, F9, F10)", async () => {
+      const rows: [string, string][] = [
+        ["F3", `<w:p>${cfield("PAGE", ykey)}</w:p>`],
+        ["F5", `<w:p>${simple("PAGE", ykey)}</w:p>`],
+        ["F1", `<w:p>${simple("DOCPROPERTY Title", ykey)}</w:p>`],
+        [
+          "F4",
+          `<w:p><w:bookmarkStart w:id="0" w:name="bm"/>${run("zz")}<w:bookmarkEnd w:id="0"/></w:p><w:p>${simple("REF bm", ykey)}</w:p>`,
+        ],
+        ["F6", `<w:p>${simple("MERGEFIELD key", ykey)}</w:p>`],
+        // Part of the occurrence in a result; the text repeats, so which `key` is the result's
+        // cannot be told (LibreOffice drew `key1`).
+        ["F9", `<w:p>${run("ke", hl("yellow"))}${cfield("PAGE", run("y", hl("yellow")))}</w:p>`],
+        ["F10", `<w:p>${ykey}${simple("PAGE", ykey)}</w:p>`],
+        // The leftmost match would keep the first `key`, which is a field's result.
+        [
+          "F14",
+          `<w:p>${simple("PAGE", ykey)}${run("k")}${simple("PAGE", run("Q"))}${run("ey")}</w:p>`,
+        ],
+        // The verdict's controls F2 and F7 (an unknown field, QUOTE): LibreOffice kept the
+        // stored text, but a result is never judged (fail-closed).
+        ["F2", `<w:p>${simple("FOOBAR", ykey)}</w:p>`],
+        ["F7", `<w:p>${cfield('QUOTE "key"', ykey)}</w:p>`],
+        // A complex field open across paragraphs: the second paragraph is all result.
+        [
+          "across",
+          `<w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText> PAGE </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r></w:p><w:p>${ykey}<w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>`,
+        ],
+        // A `separate` or an `end` with no field open: which text is a result is not defined.
+        ["SEP", `<w:p><w:r><w:fldChar w:fldCharType="separate"/></w:r>${ykey}</w:p>`],
+        ["END", `<w:p>${ykey}<w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>`],
+      ];
+      for (const [name, body] of rows)
+        expect(await both(docx({ body })), name).toEqual(["uncertain", "uncertain"]);
+    });
+
+    it("G3 controls: text outside a field, in the same paragraph, verifies (F8, F11, F12, F13)", async () => {
+      const rows: [string, string][] = [
+        ["F8", `<w:p>${ykey}${run(" page ")}${simple("PAGE", run("1"))}</w:p>`],
+        ["F11", `<w:p>${cfield("PAGE", "")}${ykey}</w:p>`],
+        // A field with no instruction: its text is ordinary text to the reader and LibreOffice.
+        [
+          "F12",
+          `<w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r>${ykey}<w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>`,
+        ],
+        ["F13", `<w:p>${cfield("PAGE", run("1"))}${ykey}</w:p>`],
+      ];
+      for (const [name, body] of rows)
+        expect(await both(docx({ body })), name).toEqual(["verified", "verified"]);
+    });
+
+    it("G3 docx.tableCell uncertain: a checked cell that holds a field (T1, T5, T6, T4)", async () => {
+      const rows: [string, string][] = [
+        ["T1", `<w:p>${simple("PAGE", run("42"))}</w:p>`],
+        ["T5", `<w:p>${cfield("PAGE", run("42"))}</w:p>`],
+        // No stored result: LibreOffice still shows one (`421`).
+        ["T6", `<w:p>${run("42")}${simple("PAGE", "")}</w:p>`],
+        // The verdict's control T4 (an unknown field): fail-closed.
+        ["T4", `<w:p>${simple("FOOBAR", run("42"))}</w:p>`],
+      ];
+      for (const [name, cell] of rows)
+        expect(await verdictOf("docx", [tcCheck], scores(cell)), name).toBe("uncertain");
+      // A complex field opened before the table and closed in the cell: the cell's text is
+      // the field's result, which the reader does not mark there.
+      const open = docx({
+        body: `${para(run("Intro"))}<w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText> PAGE </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r></w:p><w:tbl><w:tr>${tc("Name")}${tc("Score")}</w:tr><w:tr>${tc("Ann")}<w:tc><w:p>${run("42")}<w:r><w:fldChar w:fldCharType="end"/></w:r></w:p></w:tc></w:tr></w:tbl>${para(run("End"))}`,
+      });
+      expect(await verdictOf("docx", [tcCheck], open), "T8").toBe("uncertain");
+    });
+
+    // G4: LibreOffice (and Word) draw a `first` header only with w:titlePg, an `even` one only
+    // with w:evenAndOddHeaders, and the gate cannot count pages.
+    const withHeader = (
+      type: string,
+      header: string,
+      sect = "",
+      extra: { settings?: string; body?: string } = {},
+    ) =>
+      docx({
+        body: extra.body ?? para(run("other")),
+        sectPr: `<w:headerReference w:type="${type}" r:id="rIdH1"/>${sect}`,
+        headers: { rIdH1: header },
+        ...(extra.settings === undefined ? {} : { settings: extra.settings }),
+      });
+    const yHeader = para(run("key", hl("yellow")));
+    const plainHeader = para(run("key"));
+
+    it("G4: a header the document never draws is not counted (HD1, HD2: no occurrence, refuted)", async () => {
+      const rows: [string, Uint8Array][] = [
+        ["HD1", withHeader("first", yHeader)],
+        ["HD1 titlePg off", withHeader("first", yHeader, '<w:titlePg w:val="0"/>')],
+        ["HD2", withHeader("even", yHeader)],
+        ["HD2 settings", withHeader("even", yHeader, "", { settings: "" })],
+        // Section 1's first header, under no titlePg; section 2 has a first header of its own.
+        [
+          "HD6",
+          docx({
+            body: `<w:p><w:pPr><w:sectPr><w:headerReference w:type="first" r:id="rIdH1"/></w:sectPr></w:pPr>${run("one")}</w:p>${para(run("two"))}`,
+            sectPr: '<w:titlePg/><w:headerReference w:type="first" r:id="rIdH2"/>',
+            headers: { rIdH1: yHeader, rIdH2: para(run("x")) },
+          }),
+        ],
+      ];
+      for (const [name, saved] of rows)
+        expect(await both(saved), name).toEqual(["refuted", "refuted"]);
+      // An undrawn plain occurrence does not refute a drawn yellow one.
+      const body = para(run("key", hl("yellow")));
+      expect(await both(withHeader("first", plainHeader, "", { body })), "HD1p").toEqual([
+        "verified",
+        "verified",
+      ]);
+      expect(
+        await both(withHeader("even", plainHeader, "", { body, settings: "" })),
+        "HD2p",
+      ).toEqual(["verified", "verified"]);
+    });
+
+    it("G4: a header drawn only on a page that may not exist is not enough to verify", async () => {
+      const rows: [string, Uint8Array][] = [
+        // LibreOffice drew neither on a one-page document.
+        [
+          "even, evenAndOdd",
+          withHeader("even", yHeader, "", { settings: "<w:evenAndOddHeaders/>" }),
+        ],
+        ["default, titlePg", withHeader("default", yHeader, "<w:titlePg/>")],
+        // Drawn on page 1 here, but the gate cannot tell an odd page from an even one.
+        [
+          "default, evenAndOdd",
+          withHeader("default", yHeader, "", { settings: "<w:evenAndOddHeaders/>" }),
+        ],
+        // Two titlePg (LibreOffice took the last), two evenAndOddHeaders, either order; a
+        // Strict attribute ahead of its twin in the settings.
+        ["two titlePg", withHeader("first", yHeader, '<w:titlePg/><w:titlePg w:val="0"/>')],
+        [
+          "two titlePg, off first",
+          withHeader("first", yHeader, '<w:titlePg w:val="0"/><w:titlePg/>'),
+        ],
+        [
+          "two evenAndOdd",
+          withHeader("even", yHeader, "", {
+            settings: '<w:evenAndOddHeaders/><w:evenAndOddHeaders w:val="0"/>',
+          }),
+        ],
+        [
+          "two evenAndOdd, off first",
+          withHeader("even", yHeader, "", {
+            settings: '<w:evenAndOddHeaders w:val="0"/><w:evenAndOddHeaders/>',
+          }),
+        ],
+        [
+          "Strict settings attribute",
+          withHeader("even", yHeader, "", {
+            settings: `<w:evenAndOddHeaders ${S} s:val="1" w:val="0"/>`,
+          }),
+        ],
+        [
+          "first, inherited by section 2",
+          docx({
+            body: `<w:p><w:pPr><w:sectPr><w:headerReference w:type="first" r:id="rIdH1"/></w:sectPr></w:pPr>${run("one")}</w:p>${para(run("two"))}`,
+            sectPr: "<w:titlePg/>",
+            headers: { rIdH1: yHeader },
+          }),
+        ],
+        // A reference where the reader does not read it.
+        [
+          "wrapped reference",
+          docx({
+            body: para(run("other")),
+            sectPr: `<w:headerReference w:type="default" r:id="rIdH1"/><mc:AlternateContent xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"><mc:Choice Requires="w"><w:headerReference w:type="first" r:id="rIdH1"/></mc:Choice></mc:AlternateContent>`,
+            headers: { rIdH1: yHeader },
+          }),
+        ],
+      ];
+      for (const [name, saved] of rows)
+        expect(await both(saved), name).toEqual(["uncertain", "uncertain"]);
+      // Two default references: the plain one may be the one drawn.
+      const twoRefs = docx({
+        body: para(run("key", hl("yellow"))),
+        sectPr:
+          '<w:headerReference w:type="default" r:id="rIdH1"/><w:headerReference w:type="default" r:id="rIdH2"/>',
+        headers: { rIdH1: yHeader, rIdH2: plainHeader },
+      });
+      expect(await both(twoRefs), "two default refs").toEqual(["uncertain", "uncertain"]);
+    });
+
+    it("G4 controls: a default header, and a first header with titlePg, verify", async () => {
+      expect(await both(withHeader("default", yHeader)), "default").toEqual([
+        "verified",
+        "verified",
+      ]);
+      expect(await both(withHeader("first", yHeader, "<w:titlePg/>")), "first").toEqual([
+        "verified",
+        "verified",
+      ]);
+      // A plain occurrence in a drawn header still refutes.
+      const body = para(run("key", hl("yellow")));
+      expect(await both(withHeader("default", plainHeader, "", { body })), "plain").toEqual([
+        "refuted",
+        "refuted",
+      ]);
+      // A w:sectPr inside a table cell is not a section (LibreOffice yellow; CELLSECT).
+      const cellSect = docx({
+        body: `${para(run("key", hl("yellow")))}<w:tbl><w:tblGrid><w:gridCol/></w:tblGrid><w:tr><w:tc><w:p><w:pPr><w:sectPr/></w:pPr>${run("x")}</w:p></w:tc></w:tr></w:tbl>`,
+      });
+      expect(await both(cellSect), "CELLSECT").toEqual(["verified", "verified"]);
+    });
+
+    // O1: Word 365 writes `Hyperlink` and `Unresolved Mention` (shaded E1DFDD) in any
+    // document with a hyperlink. Built to Word 365's usual output (no Word here).
+    const W14 = "http://schemas.microsoft.com/office/word/2010/wordml";
+    const word365 = (keyRun: string, unresolved = true) => {
+      const styles = `<w:docDefaults><w:rPrDefault><w:rPr><w:rFonts w:asciiTheme="minorHAnsi" w:hAnsiTheme="minorHAnsi"/><w:kern w:val="2"/><w:sz w:val="24"/><w:lang w:val="en-US"/><w14:ligatures xmlns:w14="${W14}" w14:val="standardContextual"/></w:rPr></w:rPrDefault><w:pPrDefault><w:pPr><w:spacing w:after="160" w:line="278" w:lineRule="auto"/></w:pPr></w:pPrDefault></w:docDefaults><w:latentStyles w:defLockedState="0" w:count="376"><w:lsdException w:name="Normal" w:uiPriority="0" w:qFormat="1"/><w:lsdException w:name="Unresolved Mention" w:semiHidden="1" w:unhideWhenUsed="1"/></w:latentStyles>${NORMAL}<w:style w:type="paragraph" w:styleId="Heading1"><w:name w:val="heading 1"/><w:basedOn w:val="Normal"/><w:link w:val="Heading1Char"/><w:pPr><w:keepNext/><w:outlineLvl w:val="0"/></w:pPr><w:rPr><w:color w:val="0F4761" w:themeColor="accent1"/><w:sz w:val="40"/></w:rPr></w:style><w:style w:type="character" w:default="1" w:styleId="DefaultParagraphFont"><w:name w:val="Default Paragraph Font"/><w:uiPriority w:val="1"/><w:semiHidden/></w:style><w:style w:type="table" w:default="1" w:styleId="TableNormal"><w:name w:val="Normal Table"/><w:tblPr><w:tblInd w:w="0" w:type="dxa"/></w:tblPr></w:style><w:style w:type="numbering" w:default="1" w:styleId="NoList"><w:name w:val="No List"/></w:style><w:style w:type="character" w:customStyle="1" w:styleId="Heading1Char"><w:name w:val="Heading 1 Char"/><w:basedOn w:val="DefaultParagraphFont"/><w:link w:val="Heading1"/><w:rPr><w:sz w:val="40"/></w:rPr></w:style><w:style w:type="paragraph" w:styleId="ListParagraph"><w:name w:val="List Paragraph"/><w:basedOn w:val="Normal"/><w:pPr><w:ind w:left="720"/></w:pPr></w:style><w:style w:type="table" w:styleId="TableGrid"><w:name w:val="Table Grid"/><w:basedOn w:val="TableNormal"/><w:tblPr><w:tblBorders><w:top w:val="single" w:sz="4" w:space="0" w:color="auto"/></w:tblBorders></w:tblPr></w:style><w:style w:type="character" w:styleId="Hyperlink"><w:name w:val="Hyperlink"/><w:basedOn w:val="DefaultParagraphFont"/><w:rPr><w:color w:val="467886" w:themeColor="hyperlink"/><w:u w:val="single"/></w:rPr></w:style>${unresolved ? `<w:style w:type="character" w:styleId="UnresolvedMention"><w:name w:val="Unresolved Mention"/><w:basedOn w:val="DefaultParagraphFont"/><w:semiHidden/><w:rPr><w:color w:val="605E5C"/><w:shd w:val="clear" w:color="auto" w:fill="E1DFDD"/></w:rPr></w:style>` : ""}`;
+      const p = (inner: string, pPr = "") =>
+        `<w:p xmlns:w14="${W14}" w14:paraId="0A1B2C3D" w14:textId="77777777" w:rsidR="00A1B2C3">${pPr ? `<w:pPr>${pPr}</w:pPr>` : ""}${inner}</w:p>`;
+      const cell = (t: string) =>
+        `<w:tc><w:tcPr><w:tcW w:w="4675" w:type="dxa"/></w:tcPr>${p(`<w:r><w:t>${t}</w:t></w:r>`)}</w:tc>`;
+      return docx({
+        body: `${p("<w:r><w:t>Report</w:t></w:r>", '<w:pStyle w:val="Heading1"/>')}${p(`<w:r><w:t xml:space="preserve">The </w:t></w:r>${keyRun}<w:proofErr w:type="spellStart"/><w:r><w:t xml:space="preserve"> word, see </w:t></w:r><w:proofErr w:type="spellEnd"/><w:hyperlink r:id="rIdLink" w:history="1"><w:r><w:rPr><w:rStyle w:val="Hyperlink"/></w:rPr><w:t>the site</w:t></w:r></w:hyperlink>`)}${p("<w:r><w:t>First item</w:t></w:r>", '<w:pStyle w:val="ListParagraph"/><w:numPr><w:ilvl w:val="0"/><w:numId w:val="1"/></w:numPr>')}<w:tbl><w:tblPr><w:tblStyle w:val="TableGrid"/><w:tblW w:w="0" w:type="auto"/></w:tblPr><w:tblGrid><w:gridCol w:w="4675"/><w:gridCol w:w="4675"/></w:tblGrid><w:tr><w:tblPrEx><w:tblCellMar><w:left w:w="108" w:type="dxa"/></w:tblCellMar></w:tblPrEx>${cell("Name")}${cell("Score")}</w:tr><w:tr>${cell("Ann")}${cell("42")}</w:tr></w:tbl>${p('<w:bookmarkStart w:id="0" w:name="_GoBack"/><w:bookmarkEnd w:id="0"/>')}`,
+        styles,
+        numbering:
+          '<w:abstractNum w:abstractNumId="0"><w:lvl w:ilvl="0"><w:start w:val="1"/><w:numFmt w:val="bullet"/><w:lvlText w:val="-"/><w:pPr><w:ind w:left="720" w:hanging="360"/></w:pPr><w:rPr><w:rFonts w:ascii="Symbol" w:hAnsi="Symbol"/></w:rPr></w:lvl></w:abstractNum><w:num w:numId="1"><w:abstractNumId w:val="0"/></w:num>',
+        settings:
+          '<w:zoom w:percent="100"/><w:defaultTabStop w:val="720"/><w:compat><w:compatSetting w:name="compatibilityMode" w:uri="http://schemas.microsoft.com/office/word" w:val="15"/></w:compat>',
+        hyperlinks: { rIdLink: "https://example.com/" },
+      });
+    };
+
+    it("O1 controls: a Word-365 file with a hyperlink decides a direct highlight or shading (LibreOffice yellow)", async () => {
+      const direct = `<w:r><w:rPr>${hl("yellow")}</w:rPr><w:t>key</w:t></w:r>`;
+      expect(await both(word365(direct)), "O1").toEqual(["verified", "verified"]);
+      expect(await verdictOf("docx", [tcCheck], word365(direct)), "O1 cell").toBe("verified");
+      expect(await both(word365(direct, false)), "O2").toEqual(["verified", "verified"]);
+      const shaded = `<w:r><w:rPr>${yshd}</w:rPr><w:t>key</w:t></w:r>`;
+      expect(await both(word365(shaded)), "O1 shading").toEqual(["verified", "verified"]);
+      // O4: a direct yellow `key`; a `Code` paragraph style shaded F2F2F2, then `heading 2`.
+      const grey = '<w:shd w:val="clear" w:color="auto" w:fill="F2F2F2"/>';
+      const o4 = docx({
+        body: `${para(run("key", hl("yellow")))}${para(run("code"), pS("Code"))}`,
+        styles: `${NORMAL}${style("paragraph", "Code", `<w:pPr>${grey}</w:pPr><w:rPr>${grey}</w:rPr>`)}${style("paragraph", "Heading2", '<w:basedOn w:val="Normal"/>', "heading 2")}`,
+      });
+      expect(await both(o4), "O4").toEqual(["verified", "verified"]);
+      // O5: `Default Paragraph Font`, then a `Verbatim Char` shaded EEEEEE.
+      const o5 = docx({
+        body: para(run("key", hl("yellow"))),
+        styles: `${NORMAL}${style("character", "DefaultParagraphFont", "", "Default Paragraph Font")}${style("character", "VerbatimChar", '<w:rPr><w:shd w:val="clear" w:color="auto" w:fill="EEEEEE"/></w:rPr>', "Verbatim Char")}`,
+      });
+      expect(await both(o5), "O5").toEqual(["verified", "verified"]);
+      // A direct highlight in a paragraph whose style a later one may stand in for.
+      const o6 = docx({
+        body: para(run("key", hl("yellow")), pS("HiP")),
+        styles: `${NORMAL}${HIP}${style("paragraph", "Plain", "<w:rPr/>", "Other")}`,
+      });
+      expect(await both(o6), "O6").toEqual(["verified", "verified"]);
+      // O6s: the same with a direct yellow shading (LibreOffice: background FFFF00).
+      const o6s = docx({
+        body: para(run("key", yshd), pS("ShP")),
+        styles: `${NORMAL}${SHP}${style("paragraph", "Plain", "<w:rPr/>", "Other")}`,
+      });
+      expect(await both(o6s), "O6s").toEqual(["verified", "verified"]);
+      // Two default paragraph styles: the reader and LibreOffice take the last one (yellow,
+      // nothing later), so the first one's later rival does not matter (DD1).
+      const dd = docx({
+        body: para(run("key")),
+        styles: `<w:style w:type="paragraph" w:default="1" w:styleId="D1"><w:name w:val="D1"/><w:rPr>${hl("yellow")}</w:rPr></w:style>${style("paragraph", "Mid", `<w:rPr>${hl("none")}</w:rPr>`)}<w:style w:type="paragraph" w:default="1" w:styleId="D2"><w:name w:val="D2"/><w:rPr>${hl("yellow")}</w:rPr></w:style>`,
+      });
+      expect(await both(dd), "DD1").toEqual(["verified", "verified"]);
+    });
+
+    it("O1: a style reached through w:basedOn is checked too (LibreOffice yellow, from HiP)", async () => {
+      const chain = docx({
+        body: para(run("key"), pS("Kid")),
+        styles: `${NORMAL}${HIP}${style("paragraph", "Plain", "<w:rPr/>", "Other")}${style("paragraph", "Kid", '<w:basedOn w:val="HiP"/>')}`,
+      });
+      expect(await both(chain), "CHAIN").toEqual(["uncertain", "uncertain"]);
+    });
+
+    it("O1: a run whose value comes from a style a later one may stand in for stays uncertain", async () => {
+      // Through the Hyperlink character style (LibreOffice: no background).
+      const viaStyle = `<w:r><w:rPr><w:rStyle w:val="Hyperlink"/></w:rPr><w:t>key</w:t></w:r>`;
+      expect(await verdictOf("docx", [k()], word365(viaStyle)), "O1n").toBe("uncertain");
+      // A paragraph style's highlight under a direct `auto` shading, which sets no value.
+      const autoShd = docx({
+        body: para(run("key", '<w:shd w:val="clear" w:color="auto" w:fill="auto"/>'), pS("HiP")),
+        styles: `${NORMAL}${HIP}${style("paragraph", "Plain", "<w:rPr/>", "Other")}`,
+      });
+      expect(await both(autoShd), "auto shading").toEqual(["uncertain", "uncertain"]);
+      // The defaults' yellow through the default paragraph style, then a later style that sets
+      // none: a paragraph with no w:pStyle, and one that names a style that does not exist
+      // (the reader applies none; a viewer may apply its default).
+      const defaults = `<w:docDefaults><w:rPrDefault><w:rPr>${hl("yellow")}</w:rPr></w:rPrDefault></w:docDefaults>${NORMAL}${style("paragraph", "Plain", `<w:rPr>${hl("none")}</w:rPr>`, "Other")}`;
+      for (const pPr of ["", pS("Nope")]) {
+        const saved = docx({ body: para(run("key"), pPr), styles: defaults });
+        expect(await verdictOf("docx", [k()], saved), pPr || "no pStyle").toBe("uncertain");
+      }
     });
   });
 });

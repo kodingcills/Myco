@@ -14,9 +14,12 @@ const P = "http://schemas.openxmlformats.org/presentationml/2006/main";
 const A = "http://schemas.openxmlformats.org/drawingml/2006/main";
 const enc = (s: string) => new TextEncoder().encode(s);
 
-function rels(list: readonly [string, string, string][]): string {
+function rels(list: readonly [string, string, string, boolean?][]): string {
   return `${HEAD}<Relationships xmlns="${PKG_REL}">${list
-    .map(([id, type, target]) => `<Relationship Id="${id}" Type="${type}" Target="${target}"/>`)
+    .map(
+      ([id, type, target, external]) =>
+        `<Relationship Id="${id}" Type="${type}" Target="${target}"${external ? ' TargetMode="External"' : ""}/>`,
+    )
     .join("")}</Relationships>`;
 }
 
@@ -61,6 +64,12 @@ export interface DocxParts {
    * B3: a part a section's reference names by `r:id` whatever its relationship type).
    */
   readonly relTypes?: Readonly<Record<string, string>>;
+  /** Inner XML of a `w:settings` part (`word/settings.xml`), when given (#1421 G4). */
+  readonly settings?: string;
+  /** Inner XML of a `w:numbering` part (`word/numbering.xml`), when given (#1421 O1). */
+  readonly numbering?: string;
+  /** External hyperlink targets by relationship id (#1421 O1). */
+  readonly hyperlinks?: Readonly<Record<string, string>>;
 }
 
 /** An inline drawing holding one embedded picture blip (`r:embed`) (#1197). */
@@ -78,6 +87,10 @@ export function docx(parts: DocxParts): Uint8Array {
   const headers = Object.entries(parts.headers ?? {});
   const images = Object.entries(parts.images ?? {});
   const notes = NOTE_PARTS.filter(([kind]) => parts.notes?.[kind] !== undefined);
+  const extra = (["settings", "numbering"] as const).flatMap((kind) => {
+    const xml = parts[kind];
+    return xml === undefined ? [] : [[kind, xml] as const];
+  });
   const styles =
     parts.styles ??
     `<w:docDefaults><w:rPrDefault><w:rPr>${font("Liberation Serif")}<w:sz w:val="24"/></w:rPr></w:rPrDefault></w:docDefaults><w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/></w:style>`;
@@ -95,6 +108,11 @@ export function docx(parts: DocxParts): Uint8Array {
             `<Override PartName="/word/${id}.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.header+xml"/>`,
         )
         .join("")}${notes
+        .map(
+          ([kind]) =>
+            `<Override PartName="/word/${kind}.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.${kind}+xml"/>`,
+        )
+        .join("")}${extra
         .map(
           ([kind]) =>
             `<Override PartName="/word/${kind}.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.${kind}+xml"/>`,
@@ -126,6 +144,14 @@ export function docx(parts: DocxParts): Uint8Array {
           `${REL}/${kind}`,
           `${kind}.xml`,
         ]),
+        ...extra.map(([kind]): [string, string, string] => [
+          `rId${kind}`,
+          `${REL}/${kind}`,
+          `${kind}.xml`,
+        ]),
+        ...Object.entries(parts.hyperlinks ?? {}).map(
+          ([id, url]): [string, string, string, boolean] => [id, `${REL}/hyperlink`, url, true],
+        ),
       ]),
     ],
     ["word/styles.xml", `${HEAD}<w:styles xmlns:w="${W}">${styles}</w:styles>`],
@@ -146,6 +172,10 @@ export function docx(parts: DocxParts): Uint8Array {
       `${HEAD}<w:${root} xmlns:w="${W}">${parts.notes?.[kind] ?? ""}</w:${root}>`,
     ]),
     ...images.map(([, img]): [string, Uint8Array] => [`word/media/${img.target}`, img.bytes]),
+    ...extra.map(([kind, xml]): [string, string] => [
+      `word/${kind}.xml`,
+      `${HEAD}<w:${kind} xmlns:w="${W}">${xml}</w:${kind}>`,
+    ]),
   ];
   for (const [partId, imgMap] of Object.entries(parts.partImages ?? {})) {
     const entries = Object.entries(imgMap);

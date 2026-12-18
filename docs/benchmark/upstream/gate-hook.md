@@ -919,7 +919,7 @@ New check kinds:
 | Kind | Reader | Parameters | Holds when |
 |---|---|---|---|
 | `docx.tableCell` | `docx` | `table` (a number among the body's top-level tables, or `{ "header": text }`: the one table whose first row has a cell with that text), `row` (row 1 is the first row), `col` (a number, or the text of a first-row cell), `text` | The cell's text (its paragraphs joined with `\n`) equals `text` exactly. |
-| `docx.highlight` | `docx` | `text`, optional `color` (an exact hex, `A\|B`, or a colour class) | Every character of every occurrence of `text`, except spaces, carries a highlight (`w:highlight`, or a plain-fill shading `w:shd w:val="clear"`, which is how LibreOffice exports highlighting). Occurrences are searched in the body, its tables, and every header and footer the sections reference. With `color`, the highlight is that colour. Without `color`, exactly white (`w:highlight w:val="white"` or a fill of `FFFFFF`) is not a highlight; a near-white fill such as `FEFEFE` is. |
+| `docx.highlight` | `docx` | `text`, optional `color` (an exact hex, `A\|B`, or a colour class) | Every character of every occurrence of `text`, except spaces, carries a highlight (`w:highlight`, or a plain-fill shading `w:shd w:val="clear"`, which is how LibreOffice exports highlighting). Occurrences are searched in the body, its tables, and every header and footer the sections reference that a page draws (below). With `color`, the highlight is that colour. Without `color`, exactly white (`w:highlight w:val="white"` or a fill of `FFFFFF`) is not a highlight; a near-white fill such as `FEFEFE` is. |
 | `docx.mediaDigest` | `docx` | `sha256` | A picture in the body, a header or a footer has bytes with that SHA-256. |
 | `pptx.mediaDigest` | `pptx` | `sha256`, optional `slides` | A picture or a media part on the selected slides (every slide when omitted) has bytes with that SHA-256. |
 | `xlsx.headerRow` | `xlsx-document` | `columns`, optional `row` (default 1) | The first worksheet's row holds exactly `columns`, in order, from column A, and nothing after them. |
@@ -946,6 +946,16 @@ Fail closed. A check answers unknown (the task: `uncertain`) when it cannot judg
   change (`w:cellIns`, `w:cellDel`, `w:cellMerge`). The reader's properties are read from every
   `w:trPr` and `w:tcPr`, and every `w:gridSpan` in them, not the first only;
 - a cell the layout walk cannot place in the reader's model;
+- a main part that holds anything in an ISO Strict namespace (`http://purl.oclc.org/ooxml/…`)
+  that LibreOffice may read and the reader does not (#1421 round 2, G2; the rule is under the
+  highlight shading below): no table is placed;
+- a checked cell that holds a field: a paragraph of the cell with a field instruction
+  (`w:fldSimple`, `w:instrText`; every paragraph whose text the reader marks as a field's
+  result has one), or one that starts inside a complex field begun in an earlier paragraph
+  (#1421 round 2, G3). LibreOffice 24.2 recomputes
+  many fields on load: a cell whose `PAGE` field stored `42` showed `1`, and one with an empty
+  `PAGE` field after `42` showed `421`. A field it keeps (an unknown field name) is unknown all
+  the same (fail-closed);
 - a header-row cell the workbook reader does not render, in the listed columns or after them
   (a formula with no cached value, an error);
 - a highlight value outside Word's palette, a shading fill that is not hex, or an occurrence of
@@ -991,12 +1001,25 @@ Fail closed. A check answers unknown (the task: `uncertain`) when it cannot judg
       ancestor outside the main WordprocessingML namespace: `mc:AlternateContent` (which
       LibreOffice resolves and the reader skips: F1), a math run (`m:r`), a drawing, or any
       other. A foreign element that holds no WordprocessingML property, such as Word 365's
-      `w14:ligatures` in the document defaults, sets nothing either reads, and is left alone.
+      `w14:ligatures` in the document defaults, is left alone by this rule; the reader reads
+      nothing from it, and LibreOffice drew the run's highlight the reader reads with
+      `w14:ligatures` in the defaults (#1421 round 2, O1) and `w14:shadow` on the run (#1421's
+      re-attack).
+      ISO Strict elements are the exception, and have a rule of their own (below).
       An ordinary save keeps to the list: a LibreOffice 24.2 save (docx to docx, and through
       odt) of a highlighted run, a plain table and a header verifies `docx.highlight` and
       `docx.tableCell`, and so does a Word-365-like file (`w14:ligatures` in the defaults,
       paragraph marks, `w:tblPrEx`, `w:proofErr`, a bookmark, latent styles and a table
       style with no run shading) before and after a LibreOffice save;
+    - **ISO Strict (#1421 round 2, G2).** LibreOffice 24.2 reads an element of the Strict
+      WordprocessingML namespace (`http://purl.oclc.org/ooxml/wordprocessingml/main`) as the
+      main namespace's, even inside a transitional file, and the reader skips it. So any
+      element in a Strict namespace (any namespace under `http://purl.oclc.org/ooxml/`)
+      makes highlight values unknown. Of two attributes LibreOffice reads as one (`w:val` and
+      a Strict `s:val` on one element) it took the first written, and it read a Strict
+      attribute with no transitional twin. So a Strict attribute is unknown too, unless the
+      same element carries its transitional twin (WordprocessingML, or relationships for a
+      Strict `r:id`) before it;
     - a WordprocessingML element (a part's root included) holds two of a container the pinned
       reader takes only the first of (`w:rPr`, `w:pPr`, `w:rStyle`, `w:pStyle`, `w:basedOn`,
       `w:docDefaults`, `w:rPrDefault`, `w:pPrDefault`), or two `w:name`, which the gate reads
@@ -1008,21 +1031,77 @@ Fail closed. A check answers unknown (the task: `uncertain`) when it cannot judg
       LibreOffice builds styles by name and maps Word's built-in names case-insensitively
       (`heading 1` and `Heading 1` are one style there). It kept `Same` and `same` apart,
       which this refuses all the same (fail-closed);
-    - some style could give a run a highlight value the reader verifies while a later style of
-      the same type gives another (#1421 re-attack). LibreOffice also folds some of its own
-      names into its styles (`Default Paragraph Style` into the style Word calls `Normal`),
-      and renames others (`Standard`, `Footnote`); where it took two styles as one, it kept the
-      last in every probe. So whatever the names, the reader's style is the one shown unless a
-      later one is folded into it. A paragraph style can give a verified value when its
-      `w:basedOn` chain (or, with none in the chain, the document defaults) shows a highlight;
-      a character style always can, since the paragraph's highlight shows through it;
     - a style that is not a paragraph style (`w:type` other than `paragraph`; a style with no
       type is a paragraph style, as the reader takes it) shows a highlight (any `w:highlight`
       in its `w:rPr` but `none`, a missing value included): Word draws a character style's
       highlight, LibreOffice drops it on import (B3);
-    - any `w:rStyle` in those parts names a style whose `w:basedOn` chain reaches a style that
-      shows a highlight: the reader applies whatever style a run names, a viewer only a
-      character style (B3);
+    - a `w:rStyle` names a style whose type is not `character`, a `w:pStyle` one whose type is
+      not `paragraph`, or a `w:basedOn` one of another type than its own style (#1421 round 2,
+      G1). The reader applies whatever style these name, with its highlight and its shading;
+      LibreOffice 24.2 applied neither a paragraph style's shading through `w:rStyle` nor a
+      character style's through `w:pStyle`, and dropped a parent of another type (C1 to C4).
+      A reference to a style that does not exist is not refused: the reader applies no style
+      there. With this rule a run's `w:rStyle` chain holds character styles only, so B3's
+      earlier walk of that chain is no longer needed;
+  - **the order rule (#1421 re-attack, narrowed in round 2, O1).** A style is *at risk* when it
+    could give a run a highlight value the reader verifies while a later style of the same type
+    gives another. LibreOffice also folds some of its own names into its styles (`Default
+    Paragraph Style` into the style Word calls `Normal`), and renames others (`Standard`,
+    `Footnote`); where it took two styles as one, it kept the last in every probe. So whatever
+    the names, the reader's style is the one shown unless a later one is folded into it. A
+    paragraph style can give a verified value when its `w:basedOn` chain (or, with none in the
+    chain, the document defaults) gives a value other than `none` (a highlight, or a shading
+    fill other than `auto`); a character style always can, since the paragraph's highlight
+    shows through it. It is at risk when a later style of its type gives another value, or
+    none.
+    A character of an occurrence is unknown when its run's value comes from a style layer (the
+    run's own `w:rPr` has no `w:highlight` and no `w:shd` with a fill other than `auto`) and its
+    run goes through a style at risk: its `w:rStyle` chain, and its paragraph's `w:pStyle`
+    chain, or the default paragraph style's when the paragraph names none or names a style that
+    does not exist. A run's own highlight or filled shading sets its value whatever its styles
+    are. A Word-365-shaped file with a hyperlink holds `Hyperlink` and then `Unresolved
+    Mention` (shaded `E1DFDD`), as round 2's verdict describes Word 365's output (no Word was
+    at hand to save one), which makes `Hyperlink` at risk: a directly highlighted run in such
+    a file still verifies (LibreOffice drew it yellow), a run whose only value is the
+    `Hyperlink` style's is unknown;
+- a character of an occurrence that may be a field's stored result (#1421 round 2, G3). The
+  reader reads a field's stored result as text (a `w:fldSimple`'s content, a complex field's
+  runs after `separate`), and LibreOffice 24.2 recomputes many fields on load: `PAGE` showed
+  `1`, `DOCPROPERTY Title` nothing and `REF` the bookmark's text where the reader read a
+  highlighted `key`, and for `MERGEFIELD key` LibreOffice's own search found no `key` text.
+  The reader marks a result by leaving it out of `textOutsideFields`. Where the paragraph's
+  text repeats, more than one set of characters may have been left out, so a character counts
+  as outside every result only when every way of finding `textOutsideFields` in the text keeps
+  it. The reader reads each paragraph's fields on their own, so every character of a paragraph
+  that starts inside a complex field begun in an earlier paragraph, or where a field ends or
+  separates with none open, counts as a result too. A
+  field LibreOffice keeps (an unknown field name, `QUOTE`) is unknown all the same
+  (fail-closed). Text beside a field, in the same paragraph, is judged as usual;
+- headers and footers a page may not draw (#1421 round 2, G4). A section draws its `first`
+  part only on its first page and only with `w:titlePg`, its `even` part only on even pages and
+  only with `w:evenAndOddHeaders` in the settings, and its `default` part on the other pages;
+  by the format, a section with no part of a type takes the previous section's (LibreOffice
+  24.2 drew no inherited `first` header in one probe; the gate counts such a part as one a
+  page may not draw, either way). LibreOffice 24.2 drew no
+  `first` header without `w:titlePg`, no `even` header without `w:evenAndOddHeaders`, and, on
+  a one-page document, neither an `even` header with it nor a `default` header with
+  `w:titlePg`. The gate cannot count pages, so only the first section's first page is known
+  to exist:
+  - a part no page draws is not searched: an occurrence there is neither counted nor allowed
+    to refute (with no other occurrence, the text is missing);
+  - a part the first section draws on its first page (its `default` part with neither
+    `w:titlePg` nor `w:evenAndOddHeaders`, its `first` part with `w:titlePg`) is searched like
+    the body;
+  - a part drawn only on another page (a second or an even page, a later section), or one of
+    two references of one type in a section, may not be on any page: a highlighted occurrence
+    there does not verify on its own, and an unhighlighted one is unknown, not a refutation;
+  - with two `w:titlePg` in a section (LibreOffice took the last; the reader takes the first),
+    or two `w:evenAndOddHeaders`, a value that is not `ST_OnOff`, a Strict element or a Strict
+    attribute ahead of its twin in the settings, or two settings parts, the parts that depend
+    on them may not be drawn;
+  - a `w:headerReference`, `w:footerReference` or `w:titlePg` anywhere but directly in a
+    section the reader reads (in another namespace, inside `mc:AlternateContent`, in a table
+    cell's paragraph) makes the check unknown: a viewer may draw a part the reader never reads;
 - an occurrence of the highlight's `text` in a footnote, endnote or comment, where the reader
   keeps no formatting. A note's tabs, breaks and hyphens read as the body reader reads them (tab
   and `ptab` a tab, `br` and `cr` a line feed, a page break a form feed, a no-break hyphen `-`,
