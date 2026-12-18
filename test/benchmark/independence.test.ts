@@ -855,6 +855,9 @@ describe("#1184: the instruction specs and their builder never read the evaluato
       "xlsx-structure.ts",
       // Post-R1 (#1186): the fail-closed decision (version 3).
       "osworld-fail-closed.ts",
+      // #1411: the R2 vocabulary (version 4) and its plain-text and CSV reader.
+      "osworld-vocabulary.ts",
+      "text-document.ts",
     ].map((f) => join(ROOT, "src", "gate", f)),
   ];
   const GATE_DIR = join(ROOT, "src", "gate");

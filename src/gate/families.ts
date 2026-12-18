@@ -34,7 +34,10 @@
  *                          `pptx`) or the profile (`osworld-instruction.ts`). Registered at
  *                          version 3 (post-R1, #1186, `osworld-fail-closed.ts`): version 2's
  *                          decision, then a `verified` answer that cannot be confirmed exactly
- *                          outside the checks becomes `uncertain`.
+ *                          outside the checks becomes `uncertain`. Registered at version 4
+ *                          (#1411, `osworld-vocabulary.ts`): version 3 plus the R2 check kinds
+ *                          and the `csv` and `text` readers; a spec in version 3's vocabulary
+ *                          is decided by version 3 itself.
  * M2-08 (Writer) adds a family here.
  */
 
@@ -63,7 +66,7 @@ import {
 } from "./calc-document.ts";
 import { crossAppFamily } from "./cross-app.ts";
 import { loProfileFamily } from "./lo-profile.ts";
-import { osworldInstructionFailClosedFamily } from "./osworld-fail-closed.ts";
+import { osworldInstructionVocabularyFamily } from "./osworld-vocabulary.ts";
 import { errorCode } from "./reasons.ts";
 import { StateCorruptError } from "./state-corrupt.ts";
 
@@ -468,6 +471,8 @@ export const FAMILIES: ReadonlyMap<string, OracleFamily> = new Map(
     loProfileFamily,
     // Post-R1 (#1186): version 3, version 2's decision with the fail-closed audit. Version 2
     // (`osworldInstructionFamily`) stays as pre-registration v7 pinned it, for R1 replays.
-    osworldInstructionFailClosedFamily,
+    // R2 vocabulary (#1411): version 4 is version 3 plus new check kinds and readers; it hands
+    // every spec in version 3's vocabulary to version 3 unchanged (`osworld-vocabulary.ts`).
+    osworldInstructionVocabularyFamily,
   ].map((family) => [family.id, family]),
 );
