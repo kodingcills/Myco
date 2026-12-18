@@ -969,6 +969,31 @@ describe("public-R1 pack anchoring (#1398, Option A): fail closed in CI mode", (
     T,
   );
 
+  it("pins every anchor reason code by value: 13 names, each `PUBLIC_R1_ANCHOR_<name>`, all distinct (#1401 round 2 B2)", () => {
+    const names = [
+      "MISSING",
+      "NOT_REGULAR_FILE",
+      "EMPTY",
+      "MALFORMED_JSON",
+      "ARRAY_WRAPPED",
+      "NOT_OBJECT",
+      "MISSING_KEY",
+      "EXTRA_KEY",
+      "BAD_HASH",
+      "INVALID_SHAPE",
+      "PACK_MISMATCH",
+      "PACK_FILE_MISSING",
+      "HASH_MISMATCH",
+    ];
+    expect(Object.keys(PUBLIC_R1_ANCHOR_CODES).sort()).toEqual([...names].sort());
+    for (const name of names) {
+      expect(PUBLIC_R1_ANCHOR_CODES[name as keyof typeof PUBLIC_R1_ANCHOR_CODES]).toBe(`PUBLIC_R1_ANCHOR_${name}`);
+    }
+    expect(new Set(Object.values(PUBLIC_R1_ANCHOR_CODES)).size).toBe(names.length);
+    expect(PUBLIC_R1_ANCHOR_CODES.MISSING).toBe("PUBLIC_R1_ANCHOR_MISSING");
+    expect(PUBLIC_R1_ANCHOR_CODES.HASH_MISMATCH).toBe("PUBLIC_R1_ANCHOR_HASH_MISMATCH");
+  });
+
   it(
     "refuses every anchor-file failure shape with its named reason code",
     () => {
