@@ -1,0 +1,35 @@
+--- a/scripts/python/run_multienv_claude.py
++++ b/scripts/python/run_multienv_claude.py
+@@ -23,6 +23,7 @@
+ from myco_document_capture import GuestDocument as MycoGuestDocument  # Myco arm (b) document capture and seed seal (#1191)
+ from myco_impress_setup import SLIDE_PANE_TASK, prepare_slide_pane  # Shared R1 setup (#1145)
+ from hf_asset_pin import install_fetch_guard as myco_hf_fetch_guard, pin_example as myco_pin_hf_assets  # Myco HF asset pin (#1021)
++from myco_r2_scored import ScoredKeeper as MycoScoredKeeper  # Myco R2 G1/G2 keeper (#1308 item 7): the R2 runner only
+ myco_hf_fetch_guard()
+ import shlex
+
+@@ -109,6 +110,8 @@
+     parser.add_argument("--myco_gate_cmd", type=str, default=None)
+     parser.add_argument("--myco_run_prefix", type=str, required=True)
+     parser.add_argument("--myco_model_route", type=str, required=True)
++    parser.add_argument("--myco_r2_run_dir", type=str, required=True)
++    parser.add_argument("--myco_r2_task_sha256", type=str, required=True)
+
+     # example config
+     parser.add_argument("--domain", type=str, default="all")
+@@ -290,12 +293,14 @@
+                 )
+                 os.makedirs(example_result_dir, exist_ok=True)
+                 try:
+-                    example = myco_pin_hf_assets(example)
++                    myco_keeper = MycoScoredKeeper(args.myco_r2_run_dir, example_id, args.myco_r2_task_sha256)  # Myco R2 G2: the task file checked before setup
++                    example = myco_keeper.load_example(config_file, example, myco_pin_hf_assets)
+                     task_prepared = example_id == SLIDE_PANE_TASK
+                     if task_prepared:
+                         prepare_slide_pane(env, example)
+                     if agent is None:
+                         agent = MycoClaudeCodeAgent.from_route_file(args.myco_model_route)
++                    myco_keeper.arm(env)  # Myco R2 G1: keep what DesktopEnv.evaluate scores, before the episode
+                     lib_run_single.run_single_example(
+                         myco_wrap_agent(
+                             agent, args.myco_arm,

@@ -2459,6 +2459,8 @@ describe("R2 G4: the driver's per-trial Claude config dir and read-only results 
       `${trialDir}:/home/runner/.claude-config`,
     ]);
     expect(argv.filter((a) => a === "--run-dir-premade")).toHaveLength(1);
+    // #1308 item 7: R2 mode runs R2's runner, which calls the G1/G2 keeper (--r2, once).
+    expect(argv.filter((a) => a === "--r2")).toHaveLength(1);
     // (a) what the container found in its config dir at launch: the login file only.
     expect(readFileSync(join(f.stub, "config-entries"), "utf8")).toBe(`${R2_LOGIN}\n`);
     // (b) the dir is gone and the root is empty; the G4 stamp says so.
@@ -2752,6 +2754,8 @@ describe("R2 G4: the driver's per-trial Claude config dir and read-only results 
     expect(argv).toEqual(expectedDockerRunArgv(f, "self-check"));
     expect(argv).not.toContain(`${f.results}:${f.results}:ro`);
     expect(argv).not.toContain("--run-dir-premade");
+    // #1308 item 7: R1 mode runs R1's runner (no --r2).
+    expect(argv).not.toContain("--r2");
   });
 });
 
