@@ -1283,9 +1283,13 @@ read. Then:
    from the host run directory (a regular file, at most 8 MiB) and written to
    `C:\myco\plan-runs\<runId>\<stateFile>`, then read back, and the run halts `HARNESS_HALT`
    unless it landed byte for byte; Calc launched on it with the UNO socket (the sweep's argv,
-   plus `--infilter=CSV:44,34,76,1` before the document when the working copy is a `.csv`,
-   any case: the R1 capture path's filter, so Calc opens it straight away instead of stopping
-   at its Text Import dialog; the port stays 2002); its window found through Cua (thirty
+   plus `--infilter=CSV:44,34,76,1,1/2/2/2/3/2/4/2/5/2,1033,false,false,true` before the
+   document when the working copy is a `.csv`, any case: the R1 capture path's four tokens,
+   so Calc opens it straight away instead of stopping at its Text Import dialog, then every
+   fixture column as Text, a fixed language, no quoting of every text cell and content as
+   shown, so a Save keeps the seed's text format (#1425: under the bare R1 filter, run r15's
+   Save quoted every text cell and wrote `$47632.76` as `"$47,632.76"`, and the gate refuted
+   a correct edit); the port stays 2002); its window found through Cua (thirty
    tries); UNO readiness (cell `A1`, up to 60 seconds); and the Cua MCP channel over `ssh` (the
    sweep's argv), wrapped by `connectC1` and policed by the C1 desktop above.
 3. When the command ends: the last Cua channel and the tunnel are closed.
