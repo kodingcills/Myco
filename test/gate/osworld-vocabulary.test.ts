@@ -536,6 +536,11 @@ describe("docx.tableCell: a table cell holds exactly the given text", () => {
         `${head}<w:bookmarkStart w:id="0" w:name="b"/>${tr(`${cellOf("Ann")}<w:bookmarkEnd w:id="0"/>${cellOf("42")}`)}`,
       );
       expect(await verdictOf("docx", [cell()], marked)).toBe("verified");
+      // #1421 note 3 (V02): Word writes `w:tblPrEx` in rows; it is a row's own child.
+      const exception = table(
+        `${head}${tr(`<w:tblPrEx><w:tblCellMar><w:left w:w="0" w:type="dxa"/></w:tblCellMar></w:tblPrEx>${cellOf("Ann")}${cellOf("42")}`)}`,
+      );
+      expect(await verdictOf("docx", [cell()], exception)).toBe("verified");
     });
   });
 });
@@ -1193,9 +1198,10 @@ describe("docx.highlight: every occurrence of the named text carries a highlight
     });
 
     // Note 2: markup compatibility is not processed, so what sits inside it is read by no one.
-    it("note 2 uncertain: an rPr child outside the main namespace (mc:AlternateContent, w14)", async () => {
+    // #1421 narrowed the rule to a foreign element that holds a WordprocessingML property: a
+    // foreign leaf such as `w14:ligatures` no longer makes highlight values unknown (below).
+    it("note 2 uncertain: a highlight inside an rPr's mc:AlternateContent (M1)", async () => {
       const MC = "http://schemas.openxmlformats.org/markup-compatibility/2006";
-      const W14 = "http://schemas.microsoft.com/office/word/2010/wordml";
       const stylesP = `${NORMAL}${style("paragraph", "HiP", `<w:rPr>${hl("yellow")}</w:rPr>`)}`;
       const hidden = `<mc:AlternateContent xmlns:mc="${MC}"><mc:Choice Requires="w14">${hl("none")}</mc:Choice><mc:Fallback/></mc:AlternateContent>`;
       const m1 = docx({
@@ -1203,10 +1209,383 @@ describe("docx.highlight: every occurrence of the named text carries a highlight
         styles: stylesP,
       });
       expect(await verdictOf("docx", [k()], m1)).toBe("uncertain");
-      const w14 = docx({
+    });
+  });
+
+  // #1421 (round 1 verdict F1 to F3, notes 1 and 3): the allow-list. Every element that carries
+  // or selects run properties must sit where the pinned reader reads it, or where LibreOffice
+  // 24.2 applies it to no run's text either; anything else makes highlight values unknown.
+  describe("#1421: property elements only where the reader reads them", () => {
+    const k = (over: object = {}) => check({ text: "key", ...over });
+    const MC = "http://schemas.openxmlformats.org/markup-compatibility/2006";
+    const W14 = "http://schemas.microsoft.com/office/word/2010/wordml";
+    const NORMAL =
+      '<w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/></w:style>';
+    const style = (type: string, id: string, inner: string, name = id) =>
+      `<w:style w:type="${type}" w:styleId="${id}"><w:name w:val="${name}"/>${inner}</w:style>`;
+    const HIP = style("paragraph", "HiP", `<w:rPr>${hl("yellow")}</w:rPr>`);
+    const alt = (x: string) =>
+      `<mc:AlternateContent xmlns:mc="${MC}" xmlns:w14="${W14}"><mc:Choice Requires="w14">${x}</mc:Choice><mc:Fallback/></mc:AlternateContent>`;
+    const runWith = (inner: string) => `<w:p><w:r>${inner}<w:t>key</w:t></w:r></w:p>`;
+    const hiP = '<w:pStyle w:val="HiP"/>';
+
+    // F1: LibreOffice resolves `mc:AlternateContent` and applies the container inside it; the
+    // reader skips it. Each row draws no yellow in LibreOffice 24.2 (A1b draws green).
+    it("F1 uncertain: a property container wrapped in mc:AlternateContent (A1, A1b, A1c, A2, A3, A4, A5, A7)", async () => {
+      const yellowThen = (x: string) => runWith(`<w:rPr>${hl("yellow")}</w:rPr>${x}`);
+      const a1 = docx({ body: yellowThen(alt(`<w:rPr>${hl("none")}</w:rPr>`)) });
+      expect(await verdictOf("docx", [k()], a1)).toBe("uncertain");
+      const a1b = docx({ body: yellowThen(alt(`<w:rPr>${hl("green")}</w:rPr>`)) });
+      expect(await verdictOf("docx", [k({ color: "FFFF00" })], a1b)).toBe("uncertain");
+      // A1c: an unknown `Requires` prefix, the container in `mc:Fallback`.
+      const fallback = `<mc:AlternateContent xmlns:mc="${MC}" xmlns:zz="urn:zz"><mc:Choice Requires="zz"/><mc:Fallback><w:rPr>${hl("none")}</w:rPr></mc:Fallback></mc:AlternateContent>`;
+      expect(await verdictOf("docx", [k()], docx({ body: yellowThen(fallback) }))).toBe(
+        "uncertain",
+      );
+      const a7 = docx({
+        body: yellowThen(alt(`<w:rPr><w:rStyle w:val="Plain"/>${hl("none")}</w:rPr>`)),
+        styles: `${NORMAL}${style("character", "Plain", "<w:rPr/>")}`,
+      });
+      expect(await verdictOf("docx", [k()], a7)).toBe("uncertain");
+      const stylesHiP = `${NORMAL}${HIP}`;
+      const a2 = docx({
+        body: `<w:p><w:pPr>${hiP}</w:pPr>${alt('<w:pPr><w:pStyle w:val="Normal"/></w:pPr>')}${run("key")}</w:p>`,
+        styles: stylesHiP,
+      });
+      expect(await verdictOf("docx", [k()], a2)).toBe("uncertain");
+      const a3 = docx({
+        body: `<w:p><w:pPr>${hiP}${alt('<w:pStyle w:val="Normal"/>')}</w:pPr>${run("key")}</w:p>`,
+        styles: stylesHiP,
+      });
+      expect(await verdictOf("docx", [k()], a3)).toBe("uncertain");
+      const a4 = docx({
+        body: para(run("key"), hiP),
+        styles: `${NORMAL}${style("paragraph", "HiP", `<w:rPr>${hl("yellow")}</w:rPr>${alt(`<w:rPr>${hl("none")}</w:rPr>`)}`)}`,
+      });
+      expect(await verdictOf("docx", [k()], a4)).toBe("uncertain");
+      const a5 = docx({
+        body: para(run("key")),
+        styles: `<w:docDefaults><w:rPrDefault><w:rPr>${hl("yellow")}</w:rPr>${alt(`<w:rPr>${hl("none")}</w:rPr>`)}</w:rPrDefault></w:docDefaults>${NORMAL}`,
+      });
+      expect(await verdictOf("docx", [k()], a5)).toBe("uncertain");
+    });
+
+    it("F1 uncertain: a wrapped whole style (A6), a math run's rPr, a highlight under w:ins, a style's paragraph-mark rPr", async () => {
+      const a6 = docx({
+        body: para(run("key"), hiP),
+        styles: `${NORMAL}${HIP}${alt(style("paragraph", "HiP", "<w:rPr/>"))}`,
+      });
+      expect(await verdictOf("docx", [k()], a6)).toBe("uncertain");
+      // Any foreign ancestor, not only markup compatibility: a math run's properties.
+      const M = "http://schemas.openxmlformats.org/officeDocument/2006/math";
+      const math = docx({
+        body: `<w:p>${run("key", hl("yellow"))}<m:oMath xmlns:m="${M}"><m:r><w:rPr>${hl("green")}</w:rPr><m:t>x</m:t></m:r></m:oMath></w:p>`,
+      });
+      expect(await verdictOf("docx", [k()], math)).toBe("uncertain");
+      // A WordprocessingML parent the allow-list does not name: `w:del` in a run's rPr holding
+      // a highlight, a pStyle under `w:ins` in a pPr.
+      const inDel = docx({
+        body: runWith(
+          `<w:rPr>${hl("yellow")}<w:del w:id="1" w:author="a">${hl("none")}</w:del></w:rPr>`,
+        ),
+      });
+      expect(await verdictOf("docx", [k()], inDel)).toBe("uncertain");
+      const inIns = docx({
+        body: `<w:p><w:pPr>${hiP}<w:ins w:id="1" w:author="a"><w:pStyle w:val="Normal"/></w:ins></w:pPr>${run("key")}</w:p>`,
+        styles: `${NORMAL}${HIP}`,
+      });
+      expect(await verdictOf("docx", [k()], inIns)).toBe("uncertain");
+      // `w:pPr/w:rPr` is a paragraph mark only in a paragraph, not in a style's pPr.
+      const styleMark = docx({
+        body: para(run("key"), hiP),
+        styles: `${NORMAL}${style("paragraph", "HiP", `<w:pPr><w:rPr>${hl("none")}</w:rPr></w:pPr><w:rPr>${hl("yellow")}</w:rPr>`)}`,
+      });
+      expect(await verdictOf("docx", [k()], styleMark)).toBe("uncertain");
+    });
+
+    it("allow-list uncertain: a foreign ancestor above a run, the defaults' paragraph-mark rPr, tblStylePr in a paragraph style, a style below latentStyles", async () => {
+      // A foreign element above a WordprocessingML run, not directly above its rPr: the
+      // reader skips the run; the rule looks at every ancestor (an empty run, so no text is
+      // left unread). Markup compatibility, and another namespace.
+      for (const wrap of [
+        (x: string) => alt(x),
+        (x: string) => `<zz:wrap xmlns:zz="urn:zz">${x}</zz:wrap>`,
+      ]) {
+        const saved = docx({
+          body: `<w:p>${run("key", hl("yellow"))}${wrap(`<w:r><w:rPr>${hl("none")}</w:rPr></w:r>`)}</w:p>`,
+        });
+        expect(await verdictOf("docx", [k()], saved)).toBe("uncertain");
+      }
+      // `w:pPr/w:rPr` under the defaults' pPrDefault is no paragraph mark.
+      const defaultsMark = docx({
+        body: para(run("key")),
+        styles: `<w:docDefaults><w:rPrDefault><w:rPr>${hl("yellow")}</w:rPr></w:rPrDefault><w:pPrDefault><w:pPr><w:rPr>${hl("none")}</w:rPr></w:pPr></w:pPrDefault></w:docDefaults>${NORMAL}`,
+      });
+      expect(await verdictOf("docx", [k()], defaultsMark)).toBe("uncertain");
+      // Conditional formatting in a paragraph style: a run highlight not in the style's own rPr.
+      const paraCond = docx({
+        body: para(run("key"), hiP),
+        styles: `${NORMAL}${style("paragraph", "HiP", `<w:tblStylePr w:type="firstRow"><w:rPr>${hl("none")}</w:rPr></w:tblStylePr><w:rPr>${hl("yellow")}</w:rPr>`)}`,
+      });
+      expect(await verdictOf("docx", [k()], paraCond)).toBe("uncertain");
+      // A w:style that is not a child of w:styles (before `HiP`, so no later style differs).
+      const nested = docx({
+        body: para(run("key"), hiP),
+        styles: `${NORMAL}<w:latentStyles>${style("paragraph", "X", "<w:rPr/>")}</w:latentStyles>${HIP}`,
+      });
+      expect(await verdictOf("docx", [k()], nested)).toBe("uncertain");
+    });
+
+    // LibreOffice applies a table style's run properties to the table's paragraphs, over their
+    // paragraph style (probe P9b: white over `HiP`'s yellow); the reader applies none.
+    it("uncertain: run highlight or shading in a table style, or its conditional formatting", async () => {
+      const table = (pPr: string) =>
+        `<w:tbl><w:tblPr><w:tblStyle w:val="TS"/></w:tblPr><w:tblGrid><w:gridCol/></w:tblGrid><w:tr><w:tc>${para(run("key"), pPr)}</w:tc></w:tr></w:tbl>`;
+      const white = '<w:shd w:val="clear" w:color="auto" w:fill="FFFFFF"/>';
+      for (const ts of [
+        style("table", "TS", `<w:rPr>${white}</w:rPr>`),
+        style("table", "TS", `<w:rPr>${hl("none")}</w:rPr>`),
+        style(
+          "table",
+          "TS",
+          `<w:tblStylePr w:type="wholeTable"><w:rPr>${white}</w:rPr></w:tblStylePr>`,
+        ),
+        style(
+          "table",
+          "TS",
+          `<w:tblStylePr w:type="firstRow"><w:rPr>${hl("yellow")}</w:rPr></w:tblStylePr>`,
+        ),
+        style("numbering", "TS", `<w:rPr>${white}</w:rPr>`),
+      ]) {
+        const saved = docx({ body: table(hiP), styles: `${NORMAL}${HIP}${ts}` });
+        expect(await verdictOf("docx", [k()], saved), ts).toBe("uncertain");
+      }
+    });
+
+    // Paths LibreOffice 24.2 draws on no run's text, as the reader does not (probes P1 to P4,
+    // P6): a paragraph mark, a tracked change's old properties, a content control's.
+    it("controls: a paragraph mark's, a tracked change's and a content control's properties are left alone", async () => {
+      const mark = docx({
+        body: `<w:p><w:pPr><w:rPr>${hl("none")}</w:rPr></w:pPr>${run("key", hl("yellow"))}</w:p>`,
+      });
+      expect(await verdictOf("docx", [k({ color: "FFFF00" })], mark)).toBe("verified");
+      const markOnly = docx({
+        body: `<w:p><w:pPr><w:rPr>${hl("yellow")}</w:rPr></w:pPr>${run("key")}</w:p>`,
+      });
+      expect(await verdictOf("docx", [k()], markOnly)).toBe("refuted");
+      const change = docx({
+        body: para(
+          run(
+            "key",
+            `${hl("yellow")}<w:rPrChange w:id="1" w:author="a"><w:rPr>${hl("none")}</w:rPr></w:rPrChange>`,
+          ),
+        ),
+      });
+      expect(await verdictOf("docx", [k()], change)).toBe("verified");
+      const pChange = docx({
+        body: `<w:p><w:pPr>${hiP}<w:pPrChange w:id="1" w:author="a"><w:pPr><w:pStyle w:val="Normal"/></w:pPr></w:pPrChange></w:pPr>${run("key")}</w:p>`,
+        styles: `${NORMAL}${HIP}`,
+      });
+      expect(await verdictOf("docx", [k()], pChange)).toBe("verified");
+      const control = docx({
+        body: `<w:p><w:sdt><w:sdtPr><w:rPr>${hl("none")}</w:rPr></w:sdtPr><w:sdtEndPr><w:rPr>${hl("none")}</w:rPr></w:sdtEndPr><w:sdtContent>${run("key", hl("yellow"))}</w:sdtContent></w:sdt></w:p>`,
+      });
+      expect(await verdictOf("docx", [k()], control)).toBe("verified");
+      // A table style with no run highlight or shading, and cell shading, are left alone.
+      const plainTs = docx({
+        body: `<w:tbl><w:tblPr><w:tblStyle w:val="TS"/></w:tblPr><w:tblGrid><w:gridCol/></w:tblGrid><w:tr><w:tc>${para(run("key", hl("yellow")))}</w:tc></w:tr></w:tbl>`,
+        styles: `${NORMAL}${style("table", "TS", '<w:tblStylePr w:type="firstRow"><w:rPr><w:b/></w:rPr><w:tcPr><w:shd w:val="clear" w:color="auto" w:fill="DDDDDD"/></w:tcPr></w:tblStylePr>')}`,
+      });
+      expect(await verdictOf("docx", [k()], plainTs)).toBe("verified");
+    });
+
+    // Note 1: Word 365 writes `w14:ligatures` in the defaults; LibreOffice keeps it on a
+    // docx-to-docx save. A foreign leaf that holds no WordprocessingML property sets nothing.
+    it("control: Word-365-like defaults (w14:ligatures) with a yellow run verify; also a w14 leaf in a run", async () => {
+      const w365 = docx({
+        body: para(run("key", hl("yellow"))),
+        styles: `<w:docDefaults><w:rPrDefault><w:rPr><w:rFonts w:ascii="Aptos" w:hAnsi="Aptos"/><w:kern w:val="2"/><w:sz w:val="24"/><w:lang w:val="en-US"/><w14:ligatures xmlns:w14="${W14}" w14:val="standardContextual"/></w:rPr></w:rPrDefault><w:pPrDefault><w:pPr><w:spacing w:after="160" w:line="278" w:lineRule="auto"/></w:pPr></w:pPrDefault></w:docDefaults>${NORMAL}`,
+      });
+      expect(await verdictOf("docx", [k()], w365)).toBe("verified");
+      expect(await verdictOf("docx", [k({ color: "FFFF00" })], w365)).toBe("verified");
+      const leaf = docx({
         body: para(run("key", `${hl("yellow")}<w14:ligatures xmlns:w14="${W14}" w14:val="none"/>`)),
       });
-      expect(await verdictOf("docx", [k()], w14)).toBe("uncertain");
+      expect(await verdictOf("docx", [k()], leaf)).toBe("verified");
+      // A0: one rPr, yellow.
+      expect(await verdictOf("docx", [k()], docx({ body: para(run("key", hl("yellow"))) }))).toBe(
+        "verified",
+      );
+    });
+
+    // F2: LibreOffice builds styles by name; the reader keys them by id. Each uncertain row
+    // draws no yellow in LibreOffice 24.2.
+    it("F2 uncertain: two styles of one type and one name, compared without case (N2, N4, N5, N7)", async () => {
+      const yellow = `<w:rPr>${hl("yellow")}</w:rPr>`;
+      const named = (styles: string) => docx({ body: para(run("key"), hiP), styles });
+      const n2 = `${NORMAL}${style("paragraph", "HiP", yellow, "Same")}${style("paragraph", "Plain", "<w:rPr/>", "Same")}`;
+      expect(await verdictOf("docx", [k()], named(n2))).toBe("uncertain");
+      const n4 = `${style("paragraph", "HiP", yellow, "Normal")}${NORMAL}`;
+      expect(await verdictOf("docx", [k()], named(n4))).toBe("uncertain");
+      const n5 = `${NORMAL}${style("paragraph", "HiP", yellow, "heading 1")}${style("paragraph", "Plain", "<w:rPr/>", "Heading 1")}`;
+      expect(await verdictOf("docx", [k()], named(n5))).toBe("uncertain");
+      // N7: a style with no w:name takes its id as its name.
+      const n7 = `${NORMAL}<w:style w:type="paragraph" w:styleId="HiP">${yellow}</w:style>${style("paragraph", "Plain", "<w:rPr/>", "HiP")}`;
+      expect(await verdictOf("docx", [k()], named(n7))).toBe("uncertain");
+      // A typeless style is a paragraph style; two w:name in one style.
+      const typeless = `${NORMAL}<w:style w:styleId="HiP"><w:name w:val="Same"/>${yellow}</w:style>${style("paragraph", "Plain", "<w:rPr/>", "Same")}`;
+      expect(await verdictOf("docx", [k()], named(typeless))).toBe("uncertain");
+      const twoNames = `${NORMAL}<w:style w:type="paragraph" w:styleId="HiP"><w:name w:val="Other"/><w:name w:val="Same"/>${yellow}</w:style>${style("paragraph", "Plain", "<w:rPr/>", "Same")}`;
+      expect(await verdictOf("docx", [k()], named(twoNames))).toBe("uncertain");
+    });
+
+    it("F2 controls: N3 and N6 are fail-closed (LibreOffice draws yellow), N8 verifies", async () => {
+      const yellow = `<w:rPr>${hl("yellow")}</w:rPr>`;
+      const named = (styles: string) => docx({ body: para(run("key"), hiP), styles });
+      // N3: N2 swapped; the last of one name is the reader's style, but the rule does not look.
+      const n3 = `${NORMAL}${style("paragraph", "Plain", "<w:rPr/>", "Same")}${style("paragraph", "HiP", yellow, "Same")}`;
+      expect(await verdictOf("docx", [k()], named(n3))).toBe("uncertain");
+      // N6: `Same` and `same`, not a built-in name: LibreOffice keeps them apart.
+      const n6 = `${NORMAL}${style("paragraph", "HiP", yellow, "Same")}${style("paragraph", "Plain", "<w:rPr/>", "same")}`;
+      expect(await verdictOf("docx", [k()], named(n6))).toBe("uncertain");
+      // N8: one name in two types (paragraph and character) is two styles.
+      const n8 = `${NORMAL}${style("paragraph", "HiP", yellow, "Same")}${style("character", "C", "<w:rPr/>", "Same")}`;
+      expect(await verdictOf("docx", [k()], named(n8))).toBe("verified");
+    });
+
+    // The name rule on its own: the highlighting style comes last, so no later style may stand
+    // in for it (the rule below). LibreOffice 24.2 drew yellow for the first row: fail-closed.
+    it("F2 uncertain, the name rule alone: case, a missing name, two names, a typeless style", async () => {
+      const yellow = `<w:rPr>${hl("yellow")}</w:rPr>`;
+      const named = (styles: string) => docx({ body: para(run("key"), hiP), styles });
+      const cased = `${NORMAL}${style("paragraph", "Plain", "<w:rPr/>", "Heading 1")}${style("paragraph", "HiP", yellow, "heading 1")}`;
+      expect(await verdictOf("docx", [k()], named(cased))).toBe("uncertain");
+      const nameless = `${NORMAL}${style("paragraph", "Plain", "<w:rPr/>", "HiP")}<w:style w:type="paragraph" w:styleId="HiP">${yellow}</w:style>`;
+      expect(await verdictOf("docx", [k()], named(nameless))).toBe("uncertain");
+      const twoNames = `${NORMAL}${style("paragraph", "Plain", "<w:rPr/>", "Same")}<w:style w:type="paragraph" w:styleId="HiP"><w:name w:val="Other"/><w:name w:val="Same"/>${yellow}</w:style>`;
+      expect(await verdictOf("docx", [k()], named(twoNames))).toBe("uncertain");
+      const typeless = `${NORMAL}${style("paragraph", "Plain", "<w:rPr/>", "Same")}<w:style w:styleId="HiP"><w:name w:val="Same"/>${yellow}</w:style>`;
+      expect(await verdictOf("docx", [k()], named(typeless))).toBe("uncertain");
+    });
+
+    // Round 2 re-attack: LibreOffice folds `Default Paragraph Style` (its own name for its
+    // default paragraph style) into the style Word calls `Normal`, and keeps the later one. No
+    // list of names covers this, so a later style of the same type that could show another
+    // value makes highlight values unknown, whatever the names (`laterStyleMayDiffer`).
+    it("uncertain: a later style of the same type that may stand in for the reader's (any name)", async () => {
+      const yellow = `<w:rPr>${hl("yellow")}</w:rPr>`;
+      const yellowNormal = `<w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/>${yellow}</w:style>`;
+      // LibreOffice 24.2 draws no yellow: `Plain` replaced its default paragraph style.
+      const dps = docx({
+        body: para(run("key")),
+        styles: `${yellowNormal}${style("paragraph", "Plain", "<w:rPr/>", "Default Paragraph Style")}`,
+      });
+      expect(await verdictOf("docx", [k()], dps)).toBe("uncertain");
+      // The highlight through basedOn; a later style with no id (the reader skips it).
+      const chain = docx({
+        body: para(run("key"), '<w:pStyle w:val="Kid"/>'),
+        styles: `${NORMAL}${HIP}${style("paragraph", "Kid", '<w:basedOn w:val="HiP"/>')}${style("paragraph", "Plain", "<w:rPr/>", "Other")}`,
+      });
+      expect(await verdictOf("docx", [k()], chain)).toBe("uncertain");
+      const noId = docx({
+        body: para(run("key"), hiP),
+        styles: `${NORMAL}${HIP}<w:style w:type="paragraph"><w:name w:val="Other"/><w:rPr/></w:style>`,
+      });
+      expect(await verdictOf("docx", [k()], noId)).toBe("uncertain");
+      // The defaults' highlight through a paragraph style that sets none, then a later style
+      // that sets none.
+      const viaDefaults = docx({
+        body: para(run("key")),
+        styles: `<w:docDefaults><w:rPrDefault>${yellow}</w:rPrDefault></w:docDefaults>${NORMAL}${style("paragraph", "Plain", `<w:rPr>${hl("none")}</w:rPr>`, "Other")}`,
+      });
+      expect(await verdictOf("docx", [k()], viaDefaults)).toBe("uncertain");
+      // A character style's shading, then a later character style with none.
+      const shd = '<w:shd w:val="clear" w:color="auto" w:fill="FFFF00"/>';
+      const chars = docx({
+        body: para(run("key", '<w:rStyle w:val="Sh"/>')),
+        styles: `${NORMAL}${style("character", "Sh", `<w:rPr>${shd}</w:rPr>`)}${style("character", "Other", "<w:rPr/>")}`,
+      });
+      expect(await verdictOf("docx", [k()], chars)).toBe("uncertain");
+      // A character style that sets nothing, then one that shades white: the paragraph's yellow
+      // shows through the first; were they one style, the white would cover it.
+      const through = docx({
+        body: para(run("key", '<w:rStyle w:val="C"/>'), hiP),
+        styles: `${NORMAL}${HIP}${style("character", "C", "<w:rPr/>")}${style("character", "W", '<w:rPr><w:shd w:val="clear" w:color="auto" w:fill="FFFFFF"/></w:rPr>')}`,
+      });
+      expect(await verdictOf("docx", [k()], through)).toBe("uncertain");
+    });
+
+    it("controls: earlier styles do not stand in for a later one (LibreOffice keeps the last)", async () => {
+      const yellow = `<w:rPr>${hl("yellow")}</w:rPr>`;
+      // A plain style before the highlighting one: LibreOffice 24.2 draws yellow (it renamed
+      // the second `Footnote (WW)`).
+      for (const [plain, hiName] of [
+        ["footnote text", "Footnote"],
+        ["Plain", "HiP"],
+      ]) {
+        const saved = docx({
+          body: para(run("key"), hiP),
+          styles: `${NORMAL}${style("paragraph", "Plain", "<w:rPr/>", plain)}${style("paragraph", "HiP", yellow, hiName)}`,
+        });
+        expect(await verdictOf("docx", [k({ color: "FFFF00" })], saved), plain).toBe("verified");
+      }
+      // Later styles that give the same value: still read.
+      const same = docx({
+        body: para(run("key"), hiP),
+        styles: `${NORMAL}${HIP}${style("paragraph", "Kid", '<w:basedOn w:val="HiP"/>')}`,
+      });
+      expect(await verdictOf("docx", [k()], same)).toBe("verified");
+    });
+
+    // F3: the duplicate check runs on each part's root too.
+    it("F3 uncertain: two w:docDefaults (X1), two w:rPrDefault (X2, V10)", async () => {
+      const x1 = docx({
+        body: para(run("key")),
+        styles: `<w:docDefaults><w:rPrDefault><w:rPr>${hl("yellow")}</w:rPr></w:rPrDefault></w:docDefaults><w:docDefaults><w:rPrDefault><w:rPr>${hl("none")}</w:rPr></w:rPrDefault></w:docDefaults>${NORMAL}`,
+      });
+      expect(await verdictOf("docx", [k()], x1)).toBe("uncertain");
+      const x2 = docx({
+        body: para(run("key")),
+        styles: `<w:docDefaults><w:rPrDefault><w:rPr>${hl("yellow")}</w:rPr></w:rPrDefault><w:rPrDefault><w:rPr>${hl("none")}</w:rPr></w:rPrDefault></w:docDefaults>${NORMAL}`,
+      });
+      expect(await verdictOf("docx", [k()], x2)).toBe("uncertain");
+      // Control: one docDefaults with a yellow default verifies (LibreOffice draws it).
+      const one = docx({
+        body: para(run("key")),
+        styles: `<w:docDefaults><w:rPrDefault><w:rPr>${hl("yellow")}</w:rPr></w:rPrDefault></w:docDefaults>${NORMAL}`,
+      });
+      expect(await verdictOf("docx", [k()], one)).toBe("verified");
+    });
+
+    // Note 3: rules that were right at round 1 but that no test pinned.
+    it("note 3 uncertain: duplicates in a header and a footer (V19), a header rStyle (V23), a white character style (V22)", async () => {
+      const head = (xml: string, styles?: string) =>
+        docx({
+          body: para(run("body")),
+          sectPr: '<w:headerReference w:type="default" r:id="rIdH1"/>',
+          headers: { rIdH1: xml },
+          ...(styles ? { styles } : {}),
+        });
+      const s4 = head(
+        `<w:p><w:r><w:rPr>${hl("yellow")}</w:rPr><w:rPr>${hl("none")}</w:rPr><w:t>key</w:t></w:r></w:p>`,
+      );
+      expect(await verdictOf("docx", [k()], s4)).toBe("uncertain");
+      const s5 = docx({
+        body: para(run("body")),
+        sectPr: '<w:footerReference w:type="default" r:id="rIdF1"/>',
+        footers: {
+          rIdF1: `<w:p><w:pPr>${hiP}</w:pPr><w:pPr><w:pStyle w:val="Normal"/></w:pPr>${run("key")}</w:p>`,
+        },
+        styles: `${NORMAL}${HIP}`,
+      });
+      expect(await verdictOf("docx", [k()], s5)).toBe("uncertain");
+      const x3 = head(para(run("key", '<w:rStyle w:val="HiP"/>')), `${NORMAL}${HIP}`);
+      expect(await verdictOf("docx", [k()], x3)).toBe("uncertain");
+      const x4 = docx({
+        body: para(run("key", '<w:rStyle w:val="Wh"/>')),
+        styles: `${NORMAL}${style("character", "Wh", `<w:rPr>${hl("white")}</w:rPr>`)}`,
+      });
+      expect(await verdictOf("docx", [k({ color: "FFFFFF" })], x4)).toBe("uncertain");
     });
   });
 });

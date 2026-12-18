@@ -278,11 +278,17 @@ export interface DocxTableLayout {
  *              properties hold two shadings: the colour shown is not the one read, and may be
  *              there with no fill at all, so neither a shading nor its absence can be read;
  *   `unreadable` the reader and a viewer may take different properties, so no value of any run
- *              can be read: one run's properties hold two highlights; an element holds two of a
- *              container the reader takes the first of (`SINGLE_CONTAINERS`), or two styles
- *              share an id (#1419 B2); a style that is not a paragraph style shows a highlight,
- *              or a run's style chain reaches one that does (#1419 B3); a run's properties hold
- *              an element of another namespace, such as `mc:AlternateContent` (#1419 note 2).
+ *              can be read: one run's properties hold two highlights; an element (a part's
+ *              root included) holds two of a container the reader takes the first of
+ *              (`SINGLE_CONTAINERS`), or two styles share an id (#1419 B2, #1421 F3); two
+ *              styles of one type share a name, compared without case (#1421 F2), or a later
+ *              style of a type may stand in for one the reader verifies through
+ *              (`laterStyleMayDiffer`, #1421 re-attack); a style that
+ *              is not a paragraph style shows a highlight, or a run's style chain reaches one
+ *              that does (#1419 B3); a property element sits outside the allow-list
+ *              (`PROPERTY_PARENTS`), inside an element of another namespace such as
+ *              `mc:AlternateContent`, or is a run highlight or shading in a style where the
+ *              reader does not read it (#1421 F1, narrowing #1419 note 2).
  */
 export type DocxShading = "clear" | "nil" | "pattern" | "unreadable";
 
@@ -332,7 +338,9 @@ function shadingParts(pkg: ReturnType<typeof openPackage>): Set<string> {
 /**
  * Containers the pinned reader reads only the first of (`kid`): a run's or a style's `w:rPr`,
  * a paragraph's or a style's `w:pPr`, an `rPr`'s `w:rStyle`, a `pPr`'s `w:pStyle`, a style's
- * `w:basedOn`, and the document defaults. A viewer may apply the last (#1419 B2).
+ * `w:basedOn`, and the document defaults (`w:docDefaults`, a child of the styles part's root,
+ * and its `w:rPrDefault` and `w:pPrDefault`). A viewer may apply the last (#1419 B2). Also a
+ * style's `w:name`, which this scan reads the first of to compare names (#1421 F2).
  */
 const SINGLE_CONTAINERS: ReadonlySet<string> = new Set([
   "rPr",
@@ -343,7 +351,160 @@ const SINGLE_CONTAINERS: ReadonlySet<string> = new Set([
   "docDefaults",
   "rPrDefault",
   "pPrDefault",
+  "name",
 ]);
+
+/**
+ * #1421: the allow-list. Each WordprocessingML element that carries or selects run properties,
+ * and the parents it may sit in. The reader reads `w:r/w:rPr`, `w:style/w:rPr`,
+ * `w:rPrDefault/w:rPr`, `w:p/w:pPr`, `w:style/w:pPr`, `w:pPrDefault/w:pPr`, an `rPr`'s
+ * `w:rStyle`, `w:highlight` and `w:shd`, a `pPr`'s `w:pStyle`, a style's `w:basedOn`, and the
+ * styles part's `w:style` and `w:docDefaults`. The other parents listed hold run properties that
+ * LibreOffice 24.2 drew on no run's text in #1421's probes, as the reader does not: a paragraph
+ * mark's `w:rPr` (only under `w:p/w:pPr`; P1), a tracked change's old properties
+ * (`w:rPrChange`, P2; `w:pPrChange`, P6), a content control's (`w:sdtPr`, P3; `w:sdtEndPr`, P4).
+ * A `w:shd` may also shade a paragraph, a cell, a table or a table exception: a background the
+ * reader does not read as any run's highlight. A table style's conditional formatting
+ * (`w:tblStylePr`) may hold an `rPr` or a `pPr`, but no run highlight or shading (see
+ * `styleRunShadingAllowed`). Any other place, and any such element with an ancestor outside the
+ * main namespace (`mc:AlternateContent`, `m:r`, a drawing), makes highlight values unknown.
+ */
+const PROPERTY_PARENTS: ReadonlyMap<string, ReadonlySet<string>> = new Map([
+  ["docDefaults", new Set(["styles"])],
+  ["rPrDefault", new Set(["docDefaults"])],
+  ["pPrDefault", new Set(["docDefaults"])],
+  ["style", new Set(["styles"])],
+  ["basedOn", new Set(["style"])],
+  [
+    "rPr",
+    new Set(["r", "style", "rPrDefault", "pPr", "rPrChange", "sdtPr", "sdtEndPr", "tblStylePr"]),
+  ],
+  ["pPr", new Set(["p", "style", "pPrDefault", "pPrChange", "tblStylePr"])],
+  ["rStyle", new Set(["rPr"])],
+  ["pStyle", new Set(["pPr"])],
+  ["highlight", new Set(["rPr"])],
+  ["shd", new Set(["rPr", "pPr", "tcPr", "tblPr", "tblPrEx"])],
+]);
+
+type XmlEl = Parameters<typeof childElements>[0];
+
+/**
+ * In a style, run highlight and run shading are read only from a paragraph or character style's
+ * own `w:rPr` (a style with no type is a paragraph style, as the reader takes it). LibreOffice
+ * applies a table style's run properties, and its conditional formatting's, to the paragraphs
+ * of the table, over their paragraph style; the reader applies neither to the table's
+ * paragraphs (#1421 probe P9b).
+ */
+function styleRunShadingAllowed(style: XmlEl, rPrParent: XmlEl | undefined): boolean {
+  const type = nsAttr(style, W_NS, "type") ?? "paragraph";
+  return (type === "paragraph" || type === "character") && rPrParent === style;
+}
+
+/**
+ * True when every property element in a part sits where the allow-list (`PROPERTY_PARENTS`)
+ * puts it, with no ancestor outside the main namespace, and a style's run highlight and shading
+ * only where `styleRunShadingAllowed` reads them. The part's root is checked like any element.
+ */
+function propertyPathsAllowed(root: XmlEl): boolean {
+  let ok = true;
+  // The element's ancestors, the root first.
+  const path: XmlEl[] = [];
+  let style: XmlEl | undefined;
+  // `foreign`: some ancestor (or the element itself) is outside W_NS.
+  const visit = (el: XmlEl, foreign: boolean): void => {
+    if (!ok) return;
+    const parent = path[path.length - 1];
+    const grand = path[path.length - 2];
+    if (el.ns !== W_NS) foreign = true;
+    else {
+      const parents = PROPERTY_PARENTS.get(el.local);
+      if (parents) {
+        if (foreign || parent?.ns !== W_NS || !parents.has(parent.local)) ok = false;
+        // A paragraph mark's run properties: `w:pPr/w:rPr` only in a paragraph.
+        else if (el.local === "rPr" && parent.local === "pPr" && grand?.local !== "p") ok = false;
+        // Run highlight and shading inside a style: only where the reader reads them.
+        const runLevel =
+          (el.local === "highlight" || el.local === "shd") && parent?.local === "rPr";
+        if (runLevel && style && !styleRunShadingAllowed(style, grand)) ok = false;
+      }
+    }
+    const outer = style;
+    if (el.ns === W_NS && el.local === "style") style = el;
+    path.push(el);
+    for (const c of childElements(el)) visit(c, foreign);
+    path.pop();
+    style = outer;
+  };
+  visit(root, false);
+  return ok;
+}
+
+/**
+ * The run highlight value one layer's `w:rPr` supplies, as the reader reads it
+ * (`readRunProps`): the first highlight's value, else the first shading's fill as `shd:FILL`
+ * unless it is `auto`, else nothing.
+ */
+function layerHighlight(rPr: XmlEl | undefined): string | undefined {
+  if (!rPr) return undefined;
+  const h = kid(rPr, "highlight", W_NS);
+  const value = h ? nsAttr(h, W_NS, "val") : undefined;
+  if (value !== undefined) return value;
+  const s = kid(rPr, "shd", W_NS);
+  const fill = s ? nsAttr(s, W_NS, "fill") : undefined;
+  return fill !== undefined && fill.toLowerCase() !== "auto" ? `shd:${fill}` : undefined;
+}
+
+interface StyleEntry {
+  readonly type: string;
+  /** The highlight value its own `w:rPr` supplies (`layerHighlight`). */
+  readonly own: string | undefined;
+  readonly basedOn: string | undefined;
+}
+
+/**
+ * #1421: LibreOffice takes a style by its name, the reader by its id, and the two may pair a
+ * paragraph with different styles in ways no list of names covers: LibreOffice maps Word's
+ * built-in names case-insensitively (`heading 1`) and some of its own names onto its own
+ * styles (`Default Paragraph Style` onto its default paragraph style), and renames others
+ * (`Standard`, `Footnote` become `… (WW)`). Where it took two styles as one, it kept the last
+ * one defined in every probe (N2, N4, N5, N7, RA_name_DPS_after, and the round-1 verdict's
+ * N1). So whatever the names, a style the reader takes is the one LibreOffice shows unless a
+ * later style of its type is folded into it. This answers true when some style could give a
+ * run a highlight value the reader verifies while a later style of the same type gives
+ * another: then which one a viewer shows cannot be read. A paragraph style can when its chain
+ * (or, with none in the chain, the document defaults) shows a highlight; a character style
+ * always can, since the paragraph's highlight shows through it when it sets no highlight or
+ * shading of its own.
+ */
+function laterStyleMayDiffer(
+  ordered: readonly StyleEntry[],
+  byId: ReadonlyMap<string, StyleEntry>,
+  defaults: string | undefined,
+): boolean {
+  const chainValue = (s: StyleEntry): string | undefined => {
+    const seen = new Set<StyleEntry>();
+    for (let at: StyleEntry | undefined = s; at && !seen.has(at); ) {
+      seen.add(at);
+      if (at.own !== undefined) return at.own;
+      at = at.basedOn === undefined ? undefined : byId.get(at.basedOn);
+    }
+    return undefined;
+  };
+  for (const type of ["paragraph", "character"]) {
+    const later = new Set<string>();
+    const all = ordered.filter((s) => s.type === type);
+    for (let i = all.length - 1; i >= 0; i--) {
+      const s = all[i] as StyleEntry;
+      const chain = chainValue(s);
+      const shown = type === "paragraph" ? (chain ?? defaults) : chain;
+      const key = shown ?? "";
+      const capable = type === "character" || (shown !== undefined && shown !== "none");
+      if (capable && [...later].some((v) => v !== key)) return true;
+      later.add(key);
+    }
+  }
+  return false;
+}
 
 /** A highlight that shows something: any `w:highlight` but `none` (a missing value included). */
 function showsHighlight(rPr: Parameters<typeof kids>[0]): boolean {
@@ -364,12 +525,23 @@ function scanShading(pkg: ReturnType<typeof openPackage>): DocxShading {
   const styleHighlights = new Map<string, boolean>();
   const styleBase = new Map<string, string>();
   const runStyles: string[] = [];
+  // #1421 F2: LibreOffice builds styles by name, so two styles of one type and one name are one
+  // style there, while the reader keys them by id.
+  const styleNames = new Set<string>();
+  // #1421: every style in order, by id as the reader keeps them, and the defaults' value.
+  const ordered: StyleEntry[] = [];
+  const entryById = new Map<string, StyleEntry>();
+  let defaultsValue: string | undefined;
+  let defaultsSeen = false;
   for (const name of shadingParts(pkg)) {
     const root = pkg.xml(name);
     if (!root) continue;
-    for (const d of descendants(root)) {
+    // #1421 F1 and the allow-list: a property element where the reader does not read it.
+    if (!propertyPathsAllowed(root)) unreadable = true;
+    // The part's root too (#1421 F3: two `w:docDefaults` are children of `w:styles`).
+    for (const d of [root, ...descendants(root)]) {
       if (d.ns !== W_NS) continue;
-      // #1419 B2: two of a container the reader takes the first of.
+      // #1419 B2: two of a container the reader (or, for `w:name`, this scan) takes the first of.
       const seen = new Set<string>();
       for (const c of childElements(d)) {
         if (c.ns !== W_NS || !SINGLE_CONTAINERS.has(c.local)) continue;
@@ -378,10 +550,29 @@ function scanShading(pkg: ReturnType<typeof openPackage>): DocxShading {
       }
       if (d.local === "style") {
         const id = nsAttr(d, W_NS, "styleId");
+        const type = nsAttr(d, W_NS, "type") ?? "paragraph";
         const shows = kids(d, "rPr", W_NS).some(showsHighlight);
         // The reader's own default: a style with no type is a paragraph style.
-        if (shows && (nsAttr(d, W_NS, "type") ?? "paragraph") !== "paragraph") unreadable = true;
+        if (shows && type !== "paragraph") unreadable = true;
+        // A style with no `w:name` takes its id as its name. Compared without case: LibreOffice
+        // maps Word's built-in names (`heading 1`) to its own (`Heading 1`: N5). It kept `Same`
+        // and `same` apart (N6), which this refuses all the same (fail-closed).
+        const nameEl = kid(d, "name", W_NS);
+        const shown = (nameEl ? nsAttr(nameEl, W_NS, "val") : undefined) ?? id;
+        if (shown !== undefined) {
+          const key = `${type}\u0000${shown.toLowerCase()}`;
+          if (styleNames.has(key)) unreadable = true;
+          styleNames.add(key);
+        }
+        const baseEl = kid(d, "basedOn", W_NS);
+        const entry: StyleEntry = {
+          type,
+          own: layerHighlight(kid(d, "rPr", W_NS)),
+          basedOn: baseEl ? nsAttr(baseEl, W_NS, "val") : undefined,
+        };
+        ordered.push(entry);
         if (id !== undefined) {
+          entryById.set(id, entry);
           // Two styles of one id: the reader keeps the last; a viewer may keep the first.
           if (styleHighlights.has(id)) unreadable = true;
           styleHighlights.set(id, shows);
@@ -390,14 +581,19 @@ function scanShading(pkg: ReturnType<typeof openPackage>): DocxShading {
           if (baseId !== undefined) styleBase.set(id, baseId);
         }
       }
+      // The reader's defaults: the first `w:docDefaults` (a second is refused above).
+      if (d.local === "docDefaults" && !defaultsSeen) {
+        defaultsSeen = true;
+        defaultsValue = layerHighlight(kid(kid(d, "rPrDefault", W_NS), "rPr", W_NS));
+      }
       if (d.local === "rStyle") {
         const id = nsAttr(d, W_NS, "val");
         if (id !== undefined) runStyles.push(id);
       }
       if (d.local !== "rPr") continue;
-      // #1419 note 2: markup compatibility (`mc:AlternateContent`) and other namespaces are
-      // read by no one here, while a viewer may apply a highlight or shading inside them.
-      if (childElements(d).some((c) => c.ns !== W_NS)) unreadable = true;
+      // A child outside W_NS that holds no WordprocessingML property (Word 365's
+      // `w14:ligatures` in the defaults) sets nothing the reader reads; one that holds a
+      // property is refused by the allow-list above (#1421, narrowing #1419 note 2).
       const shds = kids(d, "shd", W_NS);
       const hls = kids(d, "highlight", W_NS);
       // Two in one run's properties: the reader takes the first; a viewer may show the other.
@@ -431,6 +627,7 @@ function scanShading(pkg: ReturnType<typeof openPackage>): DocxShading {
       at = styleBase.get(at);
     }
   }
+  if (laterStyleMayDiffer(ordered, entryById, defaultsValue)) unreadable = true;
   if (unreadable) return "unreadable";
   if (pattern) return "pattern";
   return nil || (highlighted && shadingReported) ? "nil" : "clear";

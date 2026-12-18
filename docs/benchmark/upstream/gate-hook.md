@@ -966,12 +966,56 @@ Fail closed. A check answers unknown (the task: `uncertain`) when it cannot judg
     neither a shading nor its absence counts (unknown);
   - if one run's properties hold two highlights, no highlight value counts (unknown);
   - likewise where the reader and a viewer may take different properties, anywhere in those
-    parts (#1419):
-    - a WordprocessingML element holds two of a container the pinned reader takes only the
-      first of (`w:rPr`, `w:pPr`, `w:rStyle`, `w:pStyle`, `w:basedOn`, `w:docDefaults`,
-      `w:rPrDefault`, `w:pPrDefault`), while a viewer may apply another (LibreOffice 24.2
-      applies the last `w:rPr`, `w:pPr`, `w:rStyle` and `w:pStyle`: #1415 round 3); or two
-      styles share a `w:styleId`, where the reader keeps the last (B2);
+    parts (#1419, #1421):
+    - **the allow-list (#1421).** Each element that carries or selects run properties may sit
+      only where the reader reads it, or where LibreOffice 24.2 drew it on no run's text in
+      #1421's probes, as the reader does not:
+      - `w:docDefaults` and `w:style` as children of `w:styles`; `w:rPrDefault` and
+        `w:pPrDefault` in `w:docDefaults`; `w:basedOn` in a `w:style`;
+      - `w:rPr` in a `w:r`, a `w:style`, a `w:rPrDefault`, a paragraph's `w:pPr` (the
+        paragraph mark), a `w:rPrChange` (a tracked change's old properties), a `w:sdtPr` or
+        `w:sdtEndPr` (a content control's), or a `w:tblStylePr` (a table style's conditional
+        formatting);
+      - `w:pPr` in a `w:p`, a `w:style`, a `w:pPrDefault`, a `w:pPrChange` or a
+        `w:tblStylePr`;
+      - `w:rStyle`, `w:highlight` in a `w:rPr`; `w:pStyle` in a `w:pPr`; `w:shd` in a
+        `w:rPr`, or shading a paragraph, a cell, a table or a table exception (`w:pPr`,
+        `w:tcPr`, `w:tblPr`, `w:tblPrEx`), a background the reader reads as no run's
+        highlight;
+      - and in a style, a run highlight or shading only in a paragraph or character style's
+        own `w:rPr` (LibreOffice applies a table style's run shading, and its conditional
+        formatting's, over a table paragraph's style; the reader applies neither to the
+        table's paragraphs).
+
+      Any other place makes highlight values unknown, as does any such element with an
+      ancestor outside the main WordprocessingML namespace: `mc:AlternateContent` (which
+      LibreOffice resolves and the reader skips: F1), a math run (`m:r`), a drawing, or any
+      other. A foreign element that holds no WordprocessingML property, such as Word 365's
+      `w14:ligatures` in the document defaults, sets nothing either reads, and is left alone.
+      An ordinary save keeps to the list: a LibreOffice 24.2 save (docx to docx, and through
+      odt) of a highlighted run, a plain table and a header verifies `docx.highlight` and
+      `docx.tableCell`, and so does a Word-365-like file (`w14:ligatures` in the defaults,
+      paragraph marks, `w:tblPrEx`, `w:proofErr`, a bookmark, latent styles and a table
+      style with no run shading) before and after a LibreOffice save;
+    - a WordprocessingML element (a part's root included) holds two of a container the pinned
+      reader takes only the first of (`w:rPr`, `w:pPr`, `w:rStyle`, `w:pStyle`, `w:basedOn`,
+      `w:docDefaults`, `w:rPrDefault`, `w:pPrDefault`), or two `w:name`, which the gate reads
+      the first of, while a viewer may apply another (LibreOffice 24.2 applies the last `w:rPr`,
+      `w:pPr`, `w:rStyle` and `w:pStyle`: #1415 round 3; and the last `w:docDefaults`: #1421
+      F3); or two styles share a `w:styleId`, where the reader keeps the last (B2);
+    - two styles of one type (no type is a paragraph style) share a name compared without
+      case, where a style with no `w:name` counts its `w:styleId` as its name (#1421 F2).
+      LibreOffice builds styles by name and maps Word's built-in names case-insensitively
+      (`heading 1` and `Heading 1` are one style there). It kept `Same` and `same` apart,
+      which this refuses all the same (fail-closed);
+    - some style could give a run a highlight value the reader verifies while a later style of
+      the same type gives another (#1421 re-attack). LibreOffice also folds some of its own
+      names into its styles (`Default Paragraph Style` into the style Word calls `Normal`),
+      and renames others (`Standard`, `Footnote`); where it took two styles as one, it kept the
+      last in every probe. So whatever the names, the reader's style is the one shown unless a
+      later one is folded into it. A paragraph style can give a verified value when its
+      `w:basedOn` chain (or, with none in the chain, the document defaults) shows a highlight;
+      a character style always can, since the paragraph's highlight shows through it;
     - a style that is not a paragraph style (`w:type` other than `paragraph`; a style with no
       type is a paragraph style, as the reader takes it) shows a highlight (any `w:highlight`
       in its `w:rPr` but `none`, a missing value included): Word draws a character style's
@@ -979,11 +1023,6 @@ Fail closed. A check answers unknown (the task: `uncertain`) when it cannot judg
     - any `w:rStyle` in those parts names a style whose `w:basedOn` chain reaches a style that
       shows a highlight: the reader applies whatever style a run names, a viewer only a
       character style (B3);
-    - a `w:rPr` holds an element outside the main WordprocessingML namespace, such as
-      `mc:AlternateContent` or a `w14:` element. The pinned reader does no markup-compatibility
-      processing, so a highlight or shading inside one is read by no one (#1415 round 3, note 2).
-      Word writes `w14:` run properties (for example `w14:ligatures` in the document defaults),
-      so `docx.highlight` on such a file answers unknown;
 - an occurrence of the highlight's `text` in a footnote, endnote or comment, where the reader
   keeps no formatting. A note's tabs, breaks and hyphens read as the body reader reads them (tab
   and `ptab` a tab, `br` and `cr` a line feed, a page break a form feed, a no-break hyphen `-`,
