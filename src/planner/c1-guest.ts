@@ -114,9 +114,16 @@ export function c1PlanProfileXcu(runId: string): string {
  * byte-identical to the seed after three Save chords. So each step's Calc starts on this
  * profile, which turns that warning off (`WarnAlienFormat`), and every way the model can save
  * writes the document in its own format. The profile is new, so the first-start wizard and the
- * tip-of-the-day dialog are turned off too, or they would stand in front of the document. The
- * same three settings as the fleet desktop's profile (`src/benchmark/upstream/fleet/
+ * tip-of-the-day dialog are turned off too, or they would stand in front of the document. These
+ * are the same three settings as the fleet desktop's profile (`src/benchmark/upstream/fleet/
  * registrymodifications.xcu`). The harness still never saves: the model's Save does.
+ *
+ * #1428: Calc's AutoInput is off (`Calc/Input/AutoInput`). C1's CSV filter reads every
+ * column as Text (`C1_CSV_INFILTER`, #1426), and with AutoInput on, Calc completes typed text
+ * that is a strict prefix of another entry in its column: a local headless LibreOffice 24.2
+ * with this profile, typing through VCL then Ctrl+S, saved `60` in qty as `606`, `2020` in
+ * joined as `2020-0` and `Ada` in name as `Ada ` (`scripts/c1-autoinput-repro.ts`). A correct
+ * edit was then refuted. With AutoInput off each typed value saves as typed.
  */
 export const C1_PLAN_CALC_PROFILE_XCU = [
   '<?xml version="1.0" encoding="UTF-8"?>',
@@ -124,6 +131,7 @@ export const C1_PLAN_CALC_PROFILE_XCU = [
   '<item oor:path="/org.openoffice.Setup/Office"><prop oor:name="FirstStartWizardCompleted" oor:op="fuse"><value>true</value></prop></item>',
   '<item oor:path="/org.openoffice.Office.Common/Misc"><prop oor:name="ShowTipOfTheDay" oor:op="fuse"><value>false</value></prop></item>',
   '<item oor:path="/org.openoffice.Office.Common/Save/Document"><prop oor:name="WarnAlienFormat" oor:op="fuse"><value>false</value></prop></item>',
+  '<item oor:path="/org.openoffice.Office.Calc/Input"><prop oor:name="AutoInput" oor:op="fuse"><value>false</value></prop></item>',
   "</oor:items>",
   "",
 ].join("\n");
