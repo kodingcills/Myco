@@ -105,6 +105,18 @@
 #   harness.runner.runnerImageDigest (33, RUNNER_IMAGE_DIGEST_NOT_REGISTERED; while v7 holds
 #   the placeholder every runner trial is refused), is refused with that exit code and no
 #   RECORD.md line; 28 when the check itself could not run.
+# - Which pre-registration the stamp check reads (#1399) is this driver's mode, passed on its
+#   argv, never anything the runner writes: R1 mode passes nothing more and the check reads
+#   R1_CURRENT_PREREG (src/benchmark/upstream/prereg.ts), as before; R2 mode passes `r2` and the
+#   check reads R2_CURRENT_PREREG, so codes 30 and 33 hold the trial to R2's
+#   harness.provider.imageDigest and harness.runner.runnerImageDigest. While R2_CURRENT_PREREG
+#   names the unfrozen draft, which pins no runner digest, every R2 runner trial is refused with
+#   35 (RUNNER_IMAGE_DIGEST_NOT_IN_PREREG); R2 trials are plumbing until R2 is frozen, and
+#   freezing swaps that constant. The check's stderr is kept in drive-logs/<run id>/
+#   stamp-check.log, and its `STAMP_PREREG mode ... file ... sha256 ...` line (the file, its
+#   SHA-256, its status and the digests it registers) is copied to progress.log before the
+#   result, on a refusal too (`STAMP_PREREG none` if the check read none: it reads the file
+#   only once the stamp itself has passed, so refusals 20 to 29 read none).
 # - Runner mode (#1186 round 2): after taking the lock and before the launch, the driver reads
 #   the runner image's RepoDigests with `docker image inspect` and passes the digest docker
 #   resolved for the requested repository to the launcher as --runner-image-digest, which seals
@@ -131,7 +143,10 @@
 #   driver holds the dir, then acted on, so any dir create made is finished (create runs as a
 #   plain command, never in a command substitution). It also makes the run directory itself,
 #   empty, so the runner gets the results root read-only and only the run directory writable
-#   (MYCO_R2_RUN_DIR to scripts/r1-runner-docker.sh, --run-dir-premade to the launcher). Once
+#   (MYCO_R2_RUN_DIR to scripts/r1-runner-docker.sh, --run-dir-premade to the launcher). The
+#   launch also gets --r2 (#1308 item 7): the runner image's R2 checkout, whose runner checks the
+#   task file against the R2 pre-registration before setup and keeps what OSWorld scored
+#   (src/benchmark/upstream/myco_r2_scored.py, <run>/osworld-scored/manifest.json). Once
 #   no process of the trial is left, on every exit path that reaches the sweep (normal end, a
 #   failed or refused launch, a signal, a stamp refusal), it runs
 #   scripts/r2-claude-config.sh finish: a changed login is copied back atomically over the
@@ -169,7 +184,8 @@
 #
 # Exit: the launch's exit code (0 ran, 1 runner failed, 2 launcher refusal, 124 stopped at the
 # wall cap) when the stamp is accepted; 2 usage; 3 run directory, output or disk refusal; 10
-# lock held; 20 to 33 stamp refusals; 34 R2 config dir finish failed; 125 a trial process or
+# lock held; 20 to 33 stamp refusals; 34 R2 config dir finish failed; 35 R2 stamp refusal, no
+# runner digest in the R2 pre-registration; 125 a trial process or
 # container survived SIGKILL (the lock is kept until it exits); 129, 130, 131, 143 on SIGHUP,
 # SIGINT, SIGQUIT, SIGTERM.
 #
@@ -701,7 +717,8 @@ launch_args=(
 if [ -n "$runner_image" ]; then
   runner_container="myco-r1-runner-$run_id"
   launch_args+=(--runner-image-digest "$runner_digest")
-  if [ -n "$r2" ]; then launch_args+=(--run-dir-premade); fi
+  # R2 mode also runs R2's runner, which calls the G1/G2 keeper (--r2, #1308 item 7).
+  if [ -n "$r2" ]; then launch_args+=(--run-dir-premade --r2); fi
   export MYCO_R1_RUNNER_CONTAINER_NAME=$runner_container
   launch=(
     bash "$myco/scripts/r1-runner-docker.sh"
@@ -754,9 +771,19 @@ fi
 # and passed in runner mode or `host` for a host launch, and refuses a stamp that differs (33).
 launched_as=host
 if [ -n "$runner_image" ]; then launched_as=$runner_digest; fi
+# #1399: the pre-registration the check holds the trial to is this driver's mode: R2 mode names
+# R2's (R2_CURRENT_PREREG) with a trailing `r2`; R1 mode passes nothing more, so it reads
+# R1_CURRENT_PREREG as before. The check's stderr is kept in the run's drive log
+# (stamp-check.log), and its STAMP_PREREG line (which file, its SHA-256, the digests it
+# registers) is copied to progress.log, on a refusal too; `STAMP_PREREG none` when the check
+# refused before reading one (20 to 29).
+stamp_args=("$run_dir" "$run_id" "$task" "$arm" "$launched_as")
+if [ -n "$r2" ]; then stamp_args+=(r2); fi
 stamp_status=0
-stamp=$("$tsx" "$myco/scripts/r1-stamp-check.ts" "$run_dir" "$run_id" "$task" "$arm" "$launched_as" 2>/dev/null) ||
+stamp=$("$tsx" "$myco/scripts/r1-stamp-check.ts" "${stamp_args[@]}" 2>"$logs_dir/stamp-check.log") ||
   stamp_status=$?
+stamp_prereg=$(grep -m 1 '^STAMP_PREREG ' "$logs_dir/stamp-check.log" 2>/dev/null) || stamp_prereg=
+note "${stamp_prereg:-STAMP_PREREG none}"
 case "$stamp_status" in
   0) ;;
   20) refuse STAMP_MISSING 20 ;;
@@ -772,6 +799,7 @@ case "$stamp_status" in
   31) refuse RUNNER_HOST_NOT_LINUX 31 ;;
   32) refuse RUNNER_USERNS_BLOCKED 32 ;;
   33) refuse RUNNER_IMAGE_DIGEST_NOT_REGISTERED 33 ;;
+  35) refuse RUNNER_IMAGE_DIGEST_NOT_IN_PREREG 35 ;;
   *) refuse STAMP_CHECK_FAILED 28 ;;
 esac
 IFS=$'\t' read -r seconds source sha <<< "$stamp"

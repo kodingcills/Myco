@@ -17,8 +17,18 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
-import { connectC1, type Mcp } from "../../src/baseline/c1.ts";
+import {
+  CUA_MODIFIERS,
+  CUA_NOTE_MAX,
+  CUA_UNLISTED_CODE_MAX,
+  CuaKeyUnmapped,
+  connectC1,
+  cuaKey,
+  cuaKeyTakesPoint,
+  type Mcp,
+} from "../../src/baseline/c1.ts";
 import { isBaselineRow } from "../../src/baseline/index.ts";
+import { parseGuestChord } from "../../src/policy/chord.ts";
 
 const WINDOW = { pid: 3152, window_id: 328170 };
 
@@ -168,13 +178,19 @@ describe("Cua action outcomes", () => {
 
   it("the C1 API arm sends a Meta chord to Cua as written (#1339: only the policed plan-run desktop maps Meta to Ctrl)", async () => {
     // Arm parity: the sweep's channel is not policed, so nothing counted a Save and there is no
-    // count to match. A model's Cmd+S reaches Cua's `press_key` unchanged.
-    for (const key of ["cmd+s", "meta+s", "super+s", "Cmd+S"]) {
+    // count to match. A model's Cmd+S reaches Cua's `press_key` as the Windows-key chord it
+    // names: Meta is Cua's `win` (#1344: in Cua's own schema, key and modifiers apart).
+    for (const [key, modifiers] of [
+      ["cmd+s", ["win"]],
+      ["meta+s", ["win"]],
+      ["super+s", ["win"]],
+      ["Cmd+S", ["shift", "win"]],
+    ] as const) {
       const { mcp, calls } = stubCua([DELIVERED]);
       const c1 = await connectC1(mcp, WINDOW);
       await c1.execute({ tool: "press_key", arguments: { x: 0, y: 0, key } });
       expect(calls, key).toEqual([
-        { name: "press_key", arguments: { x: 0, y: 0, key, ...WINDOW } },
+        { name: "press_key", arguments: { key: "s", modifiers, ...WINDOW } },
       ]);
     }
   });
@@ -270,13 +286,14 @@ describe("delivery records in recorded rows", () => {
 
 describe("#1344: each Cua attempt's answer as closed codes, and the window list", () => {
   it("the escalation sends the background attempt's arguments plus the mode, nothing else", async () => {
+    // #1344: the chord as Cua's schema takes it, without x/y (rule 2), on both attempts.
     const action = { tool: "press_key", arguments: { x: 5, y: 6, key: "ctrl+s" } } as const;
     const { mcp, calls } = stubCua([BACKGROUND_UNAVAILABLE, DELIVERED]);
     const c1 = await connectC1(mcp, WINDOW);
     await c1.execute(action);
     expect(calls.map((c) => c.arguments)).toEqual([
-      { x: 5, y: 6, key: "ctrl+s", ...WINDOW },
-      { x: 5, y: 6, key: "ctrl+s", ...WINDOW, delivery_mode: "foreground" },
+      { key: "s", modifiers: ["ctrl"], ...WINDOW },
+      { key: "s", modifiers: ["ctrl"], ...WINDOW, delivery_mode: "foreground" },
     ]);
   });
 
@@ -304,7 +321,7 @@ describe("#1344: each Cua attempt's answer as closed codes, and the window list"
     ]);
   });
 
-  it("one attempt when no escalation was needed; off-list values become `other`, never their text", async () => {
+  it("one attempt when no escalation was needed; off-list values become `other`, an unlisted code kept sanitised beside it (#1406), never the effect's or kind's text", async () => {
     const odd = {
       isError: false,
       structuredContent: {
@@ -325,9 +342,13 @@ describe("#1344: each Cua attempt's answer as closed codes, and the window list"
         eventKind: "other",
         foregroundRestored: null,
         verified: true,
+        // #1406: the code Cua sent, in `[a-z0-9_]`; the effect and kind stay `other` only.
+        unlistedCode: "code_not_on_the_list",
       },
     ]);
     expect(JSON.stringify(result)).not.toContain("not-on-the-list");
+    expect(JSON.stringify(result)).not.toContain("effect_not_on_the_list");
+    expect(JSON.stringify(result)).not.toContain("kind_not_on_the_list");
   });
 
   const listed = (windows: unknown[]) => ({ structuredContent: { windows } });
@@ -382,8 +403,45 @@ describe("#1344: each Cua attempt's answer as closed codes, and the window list"
     });
   });
 
+  it("REPRO #1406 (round 1 B1): a list_windows Cua refused keeps its code, unlisted code and note beside no list", async () => {
+    const { snapshot } = await windowsOf({
+      isError: true,
+      content: [
+        { type: "text", text: "list_windows: window enumeration denied by session policy" },
+      ],
+      structuredContent: { code: "session_enum_denied" },
+    });
+    expect(snapshot).toEqual({
+      refused: {
+        isError: true,
+        code: "other",
+        effect: null,
+        path: null,
+        eventKind: null,
+        foregroundRestored: null,
+        verified: false,
+        unlistedCode: "session_enum_denied",
+        note: "list_windows: window enumeration denied by session policy",
+      },
+    });
+  });
+
+  it("#1406: a refused list keeps a listed code and Cua's note sanitised and capped, and never the list it carried", async () => {
+    const { snapshot } = await windowsOf({
+      isError: true,
+      content: [{ type: "text", text: `denied\u001b[31m\n${"x".repeat(400)}` }],
+      structuredContent: { code: "background_unavailable", windows: [TARGET] },
+    });
+    expect(snapshot).not.toHaveProperty("targetListed");
+    if (snapshot === null || !("refused" in snapshot)) throw new Error("expected a refusal");
+    const { refused } = snapshot;
+    expect(refused).toMatchObject({ isError: true, code: "background_unavailable" });
+    expect(refused).not.toHaveProperty("unlistedCode");
+    expect(refused.note).toMatch(/^denied \[31m x+$/);
+    expect(refused.note?.length).toBe(CUA_NOTE_MAX);
+  });
+
   it.each([
-    ["an error", { isError: true, structuredContent: { windows: [TARGET] } }],
     ["no list", { structuredContent: {} }],
     ["unparseable text", { content: [{ type: "text", text: "{not json" }] }],
   ])("%s answers null, never a throw", async (_n, response) => {
@@ -625,6 +683,12 @@ describe("#1359: a foreground key is wrapped in the guest's key trace, as closed
       cellAfter: { kind: "text", length: 4 },
       cellSame: true,
       screenshot: "C:\\myco\\plan-shots\\r\\s-k1.png",
+      // #1344 rule 3: no `modified` probe, no address or focus answered: no readings.
+      modifiedBefore: null,
+      modifiedAfter: null,
+      cellMoved: null,
+      focusBefore: null,
+      focusAfter: null,
     });
     expect(JSON.stringify(result)).not.toContain(DIGEST);
   });
@@ -644,6 +708,80 @@ describe("#1359: a foreground key is wrapped in the guest's key trace, as closed
       cellAfter: { kind: "text", length: 5 },
       cellSame: false,
     });
+  });
+
+  describe("#1344 rule 3 (round 1 B2): the address and focus readings, end to end through connectC1", () => {
+    const HERE = "c".repeat(64);
+    const THERE = "d".repeat(64);
+    const focusAnswers = (before: unknown, after: unknown) => ({
+      start: { mods_down: [], caret: false, focus: before },
+      stop: { events: EVENTS, overflow: 0, mods_down: [], caret: false, focus: after },
+    });
+
+    it("the same address digest before and after reads cellMoved false; the focus reads start then stop", async () => {
+      const { result } = await run([BACKGROUND_UNAVAILABLE, DELIVERED], {
+        cell: [
+          { ...CELL, address: HERE },
+          { ...CELL, address: HERE },
+        ],
+        ...focusAnswers(50004, 50029),
+      });
+      expect(result.keyTrace).toMatchObject({
+        cellMoved: false,
+        focusBefore: 50004,
+        focusAfter: 50029,
+      });
+      // The address digest itself never leaves connectC1.
+      expect(JSON.stringify(result)).not.toContain(HERE);
+    });
+
+    it("a different address digest after the key reads cellMoved true (Enter moved the cursor)", async () => {
+      const { result } = await run([BACKGROUND_UNAVAILABLE, DELIVERED], {
+        cell: [
+          { ...CELL, address: HERE },
+          { ...CELL, address: THERE },
+        ],
+        ...focusAnswers(50029, 50004),
+      });
+      expect(result.keyTrace).toMatchObject({
+        cellMoved: true,
+        focusBefore: 50029,
+        focusAfter: 50004,
+      });
+      expect(JSON.stringify(result)).not.toContain(THERE);
+    });
+
+    it.each([
+      ["one side with no address", [{ ...CELL, address: HERE }, CELL]],
+      [
+        "an address that is no digest",
+        [
+          { ...CELL, address: "B2" },
+          { ...CELL, address: HERE },
+        ],
+      ],
+    ])("%s reads cellMoved null", async (_n, cell) => {
+      const { result } = await run([BACKGROUND_UNAVAILABLE, DELIVERED], { cell });
+      expect(result.keyTrace?.cellMoved).toBeNull();
+    });
+
+    it.each([
+      [50000, 50000],
+      [50040, 50040],
+      [49999, null],
+      [50041, null],
+      [50004.5, null],
+      ["50004", null],
+    ])(
+      "a focus reading of %j is kept as %j (the UIA control-type range, N3)",
+      async (value, kept) => {
+        const { result } = await run(
+          [BACKGROUND_UNAVAILABLE, DELIVERED],
+          focusAnswers(value, value),
+        );
+        expect(result.keyTrace).toMatchObject({ focusBefore: kept, focusAfter: kept });
+      },
+    );
   });
 
   it("every probe failing still sends the key once, and the trace is all null", async () => {
@@ -667,6 +805,11 @@ describe("#1359: a foreground key is wrapped in the guest's key trace, as closed
       cellAfter: null,
       cellSame: null,
       screenshot: null,
+      modifiedBefore: null,
+      modifiedAfter: null,
+      cellMoved: null,
+      focusBefore: null,
+      focusAfter: null,
     });
     expect(JSON.stringify(result)).not.toContain("secret");
   });
@@ -728,5 +871,287 @@ describe("#1359: a foreground key is wrapped in the guest's key trace, as closed
       expect(order).toEqual([]);
       expect(result).not.toHaveProperty("keyTrace");
     }
+  });
+});
+
+/**
+ * #1344 (key probe 3, 2026-12-17, issuecomment-7795631005): Cua's `press_key` takes ONE key name
+ * in `key` and the modifiers apart in `modifiers`. The harness sent `key: "ctrl+s"`; Cua's
+ * foreground delivery typed a plain `s` into the cell, so no Save ever saved. These pin the
+ * arguments Cua is sent, against a fake MCP that records every `tools/call`.
+ */
+describe("#1344: keys reach Cua as its press_key schema takes them (key + modifiers)", () => {
+  const SCHEMA = JSON.parse(
+    readFileSync(join(import.meta.dirname, "fixtures", "cua-press-key-schema.json"), "utf8"),
+  ) as {
+    inputSchema: {
+      required: string[];
+      properties: Record<string, { description?: string; items?: { enum?: string[] } }>;
+    };
+  };
+  /** The key names the schema lists, with `letter`, `digit` and `f1-f12` spelled out. */
+  const SCHEMA_KEYS = new Set(
+    /\(([^)]*)\)/
+      .exec(SCHEMA.inputSchema.properties.key?.description ?? "")?.[1]
+      ?.split(",")
+      .map((n) => n.trim())
+      .flatMap((n) =>
+        n === "letter"
+          ? [..."abcdefghijklmnopqrstuvwxyz"]
+          : n === "digit"
+            ? [..."0123456789"]
+            : n === "f1-f12"
+              ? Array.from({ length: 12 }, (_, i) => `f${i + 1}`)
+              : [n],
+      ),
+  );
+
+  async function sent(key: string, responses: unknown[] = [BACKGROUND_UNAVAILABLE, DELIVERED]) {
+    const { mcp, calls } = stubCua(responses);
+    const c1 = await connectC1(mcp, WINDOW);
+    await c1.execute({ tool: "press_key", arguments: { x: 7, y: 9, key } });
+    return calls.map((c) => c.arguments);
+  }
+
+  it("the pinned schema: `key` required, `modifiers` ctrl/shift/alt/win, x/y click first", () => {
+    expect(SCHEMA.inputSchema.required).toEqual(["key"]);
+    expect(SCHEMA.inputSchema.properties.modifiers?.items?.enum).toEqual([...CUA_MODIFIERS]);
+    expect(SCHEMA.inputSchema.properties.x?.description).toContain("pixel-click there to focus");
+    expect(SCHEMA_KEYS.has("return")).toBe(true);
+    expect(SCHEMA_KEYS.has("enter")).toBe(false);
+  });
+
+  it("REPRO: a policy-allowed ctrl+s reaches Cua as key s + modifiers [ctrl], with no x/y, on the background attempt AND the foreground escalation (main: key ctrl+s with x/y)", async () => {
+    expect(await sent("ctrl+s")).toEqual([
+      { key: "s", modifiers: ["ctrl"], ...WINDOW },
+      { key: "s", modifiers: ["ctrl"], ...WINDOW, delivery_mode: "foreground" },
+    ]);
+  });
+
+  it("every spelling of a Ctrl/Meta chord is split the same way (Meta is Cua's win)", async () => {
+    for (const [key, modifiers, name] of [
+      ["Ctrl+s", ["ctrl"], "s"],
+      ["control+S", ["ctrl", "shift"], "s"],
+      ["ctrl+shift+z", ["ctrl", "shift"], "z"],
+      ["cmd+s", ["win"], "s"],
+      ["alt+f", ["alt"], "f"],
+      ["ctrl+enter", ["ctrl"], "return"],
+      ["ctrl+f2", ["ctrl"], "f2"],
+      ["ctrl++s", ["ctrl"], "s"],
+    ] as const) {
+      const calls = await sent(key);
+      expect(calls, key).toHaveLength(2);
+      for (const args of calls) {
+        expect(args, key).toMatchObject({ key: name, modifiers });
+        // Rule 2: a command chord carries no point, so Cua clicks nothing first.
+        expect(args, key).not.toHaveProperty("x");
+        expect(args, key).not.toHaveProperty("y");
+        expect(String(args.key), key).not.toContain("+");
+      }
+    }
+  });
+
+  it("plain and named keys reach Cua by Cua's own names, with the model's x/y (unchanged but for the naming)", async () => {
+    for (const [key, name, modifiers] of [
+      ["enter", "return", undefined],
+      ["Return", "return", undefined],
+      ["tab", "tab", undefined],
+      ["esc", "escape", undefined],
+      ["escape", "escape", undefined],
+      ["space", "space", undefined],
+      ["delete", "delete", undefined],
+      ["up", "up", undefined],
+      ["pagedown", "pagedown", undefined],
+      ["f2", "f2", undefined],
+      ["F12", "f12", undefined],
+      ["x", "x", undefined],
+      ["4", "4", undefined],
+      ["A", "a", ["shift"]],
+      ["shift+tab", "tab", ["shift"]],
+    ] as const) {
+      const calls = await sent(key);
+      for (const args of calls)
+        expect(args, key).toEqual({
+          x: 7,
+          y: 9,
+          key: name,
+          ...(modifiers === undefined ? {} : { modifiers }),
+          ...WINDOW,
+          ...(args.delivery_mode === undefined ? {} : { delivery_mode: "foreground" }),
+        });
+      expect(SCHEMA_KEYS.has(name), name).toBe(true);
+    }
+  });
+
+  it("every key name the mapping can emit is one the pinned schema lists", () => {
+    const corpus = [
+      ..."abcdefghijklmnopqrstuvwxyz0123456789",
+      ...Array.from({ length: 12 }, (_, i) => `f${i + 1}`),
+      ...["enter", "return", "tab", "escape", "esc", "space", "delete", "up", "down", "left"],
+      ...["right", "home", "end", "pageup", "pagedown"],
+    ];
+    for (const key of corpus) expect(SCHEMA_KEYS.has(cuaKey(key)?.key ?? "?"), key).toBe(true);
+  });
+
+  it.each([
+    "backspace",
+    "insert",
+    "f13",
+    "f0",
+    "ctrl+-",
+    "_",
+    "ctrl",
+    "+",
+    "hyper+s",
+    "ctrl+backspace",
+    "ab",
+  ])(
+    "a key Cua cannot express (%j) fails closed with its own error: nothing is sent",
+    async (key) => {
+      const { mcp, calls } = stubCua([DELIVERED]);
+      const c1 = await connectC1(mcp, WINDOW);
+      await expect(
+        c1.execute({ tool: "press_key", arguments: { x: 7, y: 9, key } }),
+      ).rejects.toBeInstanceOf(CuaKeyUnmapped);
+      expect(calls).toEqual([]);
+    },
+  );
+
+  it("the mapping reads a chord as the policy does (parseGuestChord): same modifiers, same key", () => {
+    const corpus = [
+      "ctrl+s",
+      "Ctrl+S",
+      "control+s",
+      "CTRL+s",
+      "meta+s",
+      "cmd+s",
+      "super+s",
+      "Super+S",
+      "option+a",
+      "alt+f",
+      "shift+tab",
+      "ctrl+shift+z",
+      "ctrl+ctrl+s",
+      "+ctrl+s",
+      "ctrl+s+",
+      "enter",
+      "esc",
+      "A",
+      "f02",
+      "z",
+      "9",
+    ];
+    for (const spec of corpus) {
+      const policy = parseGuestChord(spec);
+      const cua = cuaKey(spec);
+      expect(policy, spec).not.toBeNull();
+      expect(cua, spec).not.toBeNull();
+      const mods = [...(policy?.mods ?? [])].map((m) => (m === "meta" ? "win" : m)).sort();
+      expect([...(cua?.modifiers ?? [])].sort(), spec).toEqual(mods);
+      const key = policy?.key.startsWith("char:") ? policy.key.slice(5) : policy?.key;
+      expect(cua?.key, spec).toBe(key === "enter" ? "return" : key);
+    }
+    // A spelling the policy would refuse is never mapped either.
+    for (const spec of ["", "ctrl+", "notakey+s", "ctrl+hyper"])
+      expect([parseGuestChord(spec), cuaKey(spec)], spec).toEqual([null, null]);
+  });
+
+  it("rule 2: Ctrl, Alt and Win chords take no point; plain keys and Shift chords do", () => {
+    const point = (spec: string) => cuaKeyTakesPoint(cuaKey(spec) ?? { key: "", modifiers: [] });
+    for (const spec of ["ctrl+s", "alt+f", "cmd+z", "ctrl+shift+z"])
+      expect(point(spec), spec).toBe(false);
+    for (const spec of ["s", "enter", "A", "shift+tab", "f2"]) expect(point(spec), spec).toBe(true);
+  });
+});
+
+/**
+ * #1406: a Cua answer whose code is off the closed list was recorded only as `other`, its text
+ * dropped (key probe 1: three keys answered `isError`, code `other`, and the record could not
+ * say why). Now the code is kept sanitised beside `other`, and Cua's message for the operator.
+ */
+describe("#1406: an unlisted Cua code and its message are kept for the operator", () => {
+  const UNLISTED = {
+    isError: true,
+    structuredContent: { code: "window_not_interactive" },
+    content: [{ type: "text", text: "window_not_interactive: the target is minimised" }],
+  };
+
+  it("REPRO: the background attempt keeps the code and the capped message (main: code other, nothing else)", async () => {
+    const { result, calls } = await executeOnce([UNLISTED]);
+    expect(result.outcome).toBe("delivered-stalled");
+    expect(result.escalated).toBe(false);
+    expect(calls).toHaveLength(1);
+    expect(result.attempts).toEqual([
+      {
+        isError: true,
+        code: "other",
+        effect: null,
+        path: null,
+        eventKind: null,
+        foregroundRestored: null,
+        verified: false,
+        unlistedCode: "window_not_interactive",
+        note: "window_not_interactive: the target is minimised",
+      },
+    ]);
+  });
+
+  it("the foreground escalation's attempt keeps them too", async () => {
+    const { result } = await executeOnce([BACKGROUND_UNAVAILABLE, UNLISTED]);
+    expect(result.attempts?.[0]).not.toHaveProperty("unlistedCode");
+    expect(result.attempts?.[0]).not.toHaveProperty("note");
+    expect(result.attempts?.[1]).toMatchObject({
+      code: "other",
+      unlistedCode: "window_not_interactive",
+      note: "window_not_interactive: the target is minimised",
+    });
+  });
+
+  it("the code is bounded to [a-z0-9_] and the message to printable ASCII, both capped", async () => {
+    const { result } = await executeOnce([
+      {
+        isError: true,
+        structuredContent: { code: `Weird-Code ${"Z".repeat(200)}` },
+        content: [
+          { type: "text", text: `line1\nline2\t\u0000é ${"m".repeat(400)}` },
+          { type: "image", data: "AAAA" },
+        ],
+      },
+    ]);
+    const attempt = result.attempts?.[0];
+    expect(attempt?.unlistedCode).toMatch(new RegExp(`^[a-z0-9_]{1,${CUA_UNLISTED_CODE_MAX}}$`));
+    expect(attempt?.unlistedCode?.startsWith("weird_code_zzz")).toBe(true);
+    expect(attempt?.note).toMatch(new RegExp(`^[\\x20-\\x7e]{1,${CUA_NOTE_MAX}}$`));
+    expect(attempt?.note?.startsWith("line1 line2 ")).toBe(true);
+    expect(JSON.stringify(result)).not.toContain("AAAA");
+  });
+
+  it("a listed code keeps no copy, a non-error answer keeps no message, a code of no letters keeps none", async () => {
+    for (const shape of [
+      { ...BACKGROUND_UNAVAILABLE, content: [{ type: "text", text: "refused" }] },
+      {
+        isError: false,
+        structuredContent: { effect: "applied" },
+        content: [{ type: "text", text: "ok" }],
+      },
+      { isError: true, structuredContent: { code: "--" } },
+      { isError: true, structuredContent: { code: 42 } },
+    ]) {
+      const { result } = await executeOnce([shape, DELIVERED]);
+      expect(result.attempts?.[0], JSON.stringify(shape)).not.toHaveProperty("unlistedCode");
+    }
+    const listed = await executeOnce([
+      { ...BACKGROUND_UNAVAILABLE, content: [{ type: "text", text: "refused" }] },
+      DELIVERED,
+    ]);
+    expect(listed.result.attempts?.[0]).toMatchObject({ note: "refused" });
+    const ok = await executeOnce([
+      {
+        isError: false,
+        structuredContent: { effect: "applied" },
+        content: [{ type: "text", text: "ok" }],
+      },
+    ]);
+    expect(ok.result.attempts?.[0]).not.toHaveProperty("note");
   });
 });

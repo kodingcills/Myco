@@ -1,5 +1,5 @@
 /**
- * Track V planner hardening (#1266, #1279, #1264 notes 1 and 2). Every case drives the real
+ * Track V planner hardening (#1266, #1279, #1264). Every case drives the real
  * command (`planRunMain`, `planRunProcess`) or the real planner gate over a temp evidence root,
  * and asserts behaviour: exit codes, what was written, and whether the worker acted. No model
  * call, no key, no VM and no network: the live seams are fakes that count their calls.
@@ -10,13 +10,26 @@
  *   forged seed for a later `--first-run`, and it tells the operator to start afresh.
  * - #1266 N2: a first seal is asked for only by `--first-run`; a `firstRun` field in the plan,
  *   the approvals file, the recording or the agent script, or the environment, never seals.
- * - #1264 notes 1 and 2: the gate-read rule refuses a result that does not show the seed read,
- *   and the fresh read after the gate catches a seed changed once the gate has decided.
+ * - #1264 notes 1 and 2: the gate-read rule refuses a result that does not show the seed read
+ *   (including wrong kind, wrong run id, and wrong path case), and the fresh read after the
+ *   gate catches a seed changed or removed once the gate has decided (including through runPlan).
+ * - #1264 note 5a: where the seed rule applies (an office spec the gate would accept with a seed
+ *   and then read it), a hand-built spec with an inherited enumerable property, a non-enumerable
+ *   own `seed`, or an own `seed: undefined` is refused by `missingSeedProblem` and `runPlan`
+ *   (`approvePlan` judges its `structuredClone`, which keeps only own enumerable data, so it
+ *   never sees an inherited property or a non-enumerable seed). Own-data class
+ *   instances, plain objects from another realm, and a `todo-items` spec (which never reads a
+ *   seed) pass as on main, through `runPlan` with the real `planGate` too.
+ * - #1264 notes 3, 4, 5b, 6 and 7: pins for the documented edge behaviours and limits in
+ *   `docs/planner/plan-run.md`.
  */
+import { createHash } from "node:crypto";
 import { mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { runInNewContext } from "node:vm";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { GATE_API_VERSION, type GateResult } from "../../src/gate/api.ts";
 import {
   buildRegistry,
   createGate,
@@ -30,10 +43,17 @@ import {
   planRunMain,
   planRunProcess,
 } from "../../src/planner/cli.ts";
-import { parsePlan, planTaskEntries } from "../../src/planner/plan.ts";
-import { planGate } from "../../src/planner/run.ts";
+import { PLAN_SCHEMA, type Plan, parsePlan, planTaskEntries } from "../../src/planner/plan.ts";
+import {
+  approvePlan,
+  DONE_CHECK_UNSEALED,
+  planGate,
+  runPlan,
+  type StepGate,
+} from "../../src/planner/run.ts";
 import {
   gateReadProblem,
+  missingSeedProblem,
   SEAL_STORE_ENV,
   SEALED_MARKER,
   sealReferences,
@@ -713,16 +733,76 @@ describe("#1264 note 1: a gate result that does not show the seed read is uncert
       detail: `the gate's result does not show it read ${SEED_FILE}`,
     });
   });
+
+  it("an entry with the wrong kind, wrong run id, or another path letter case does not count as the seed read: FIXTURE_UNREADABLE", async () => {
+    const { tasks, reader, references } = await sealedOffice();
+    const task = tasks.get("title-note");
+    if (task === undefined) throw new Error("no title-note task");
+    const gate = createGate({ tasks, reader, assignment: { taskId: "title-note", runId: RUN_ID } });
+    const result = await gate.check({ taskId: "title-note", runId: RUN_ID, claim: "done" });
+    expect(result.verdict).toBe("verified");
+    expect(gateReadProblem(task, references, result, RUN_ID)).toBeUndefined();
+
+    const mutateSeedRef = (
+      change: (ref: GateResult["evidenceRefs"][number]) => GateResult["evidenceRefs"][number],
+    ): GateResult => ({
+      ...result,
+      evidenceRefs: result.evidenceRefs.map((ref) =>
+        ref.kind === "persisted-state" && ref.path === SEED_FILE ? change(ref) : ref,
+      ),
+    });
+
+    const wrongKind = mutateSeedRef((ref) => ({ ...ref, kind: "sealed-fixture" }));
+    expect(gateReadProblem(task, references, wrongKind, RUN_ID)?.code).toBe("FIXTURE_UNREADABLE");
+
+    const wrongRun = mutateSeedRef((ref) => ({ ...ref, runId: "other-run" }));
+    expect(gateReadProblem(task, references, wrongRun, RUN_ID)?.code).toBe("FIXTURE_UNREADABLE");
+
+    const wrongCase = mutateSeedRef((ref) => ({
+      ...ref,
+      path: ref.path.replace("osworld/seed/", "osworld/SEED/"),
+    }));
+    expect(gateReadProblem(task, references, wrongCase, RUN_ID)?.code).toBe("FIXTURE_UNREADABLE");
+  });
+
+  it("two persisted-state entries for the seed where one mismatches still fails closed: FIXTURE_MISMATCH", async () => {
+    const { tasks, reader, references } = await sealedOffice();
+    const task = tasks.get("title-note");
+    if (task === undefined) throw new Error("no title-note task");
+    const gate = createGate({ tasks, reader, assignment: { taskId: "title-note", runId: RUN_ID } });
+    const result = await gate.check({ taskId: "title-note", runId: RUN_ID, claim: "done" });
+    expect(result.verdict).toBe("verified");
+    const seedRef = result.evidenceRefs.find(
+      (ref) => ref.kind === "persisted-state" && ref.path === SEED_FILE,
+    );
+    if (seedRef === undefined) throw new Error("expected seed evidenceRef");
+
+    const withMismatchedDuplicate: GateResult = {
+      ...result,
+      evidenceRefs: [...result.evidenceRefs, { ...seedRef, sha256: "0".repeat(64) }],
+    };
+    expect(gateReadProblem(task, references, withMismatchedDuplicate, RUN_ID)?.code).toBe(
+      "FIXTURE_MISMATCH",
+    );
+    // The mirror order: the mismatched entry first, the gate's own entry after it.
+    const mismatchFirst: GateResult = {
+      ...result,
+      evidenceRefs: [{ ...seedRef, sha256: "0".repeat(64) }, ...result.evidenceRefs],
+    };
+    expect(gateReadProblem(task, references, mismatchFirst, RUN_ID)?.code).toBe("FIXTURE_MISMATCH");
+  });
 });
 
 describe("#1264 note 2: planGate's fresh read after the gate catches a seed changed once the gate decided", () => {
-  /** A reader that serves the forged seed once `swapped` is set, and the disk before that. */
+  /** A reader that serves altered bytes or missing once `mode` changes, and the disk before that. */
   function swappingReader(inner: EvidenceReader) {
-    const state = { swapped: false };
+    const state: { mode: "disk" | "swapped" | "missing" } = { mode: "disk" };
     const reader: EvidenceReader = {
       describe: inner.describe,
       async read(runId, file) {
-        if (state.swapped && file === SEED_FILE) return { ok: true, bytes: DONE };
+        if (file === SEED_FILE && state.mode === "swapped") return { ok: true, bytes: DONE };
+        if (file === SEED_FILE && state.mode === "missing")
+          return { ok: false, cause: "missing", detail: `${file} removed` };
         return inner.read(runId, file);
       },
     };
@@ -738,14 +818,65 @@ describe("#1264 note 2: planGate's fresh read after the gate catches a seed chan
       runId: RUN_ID,
       references,
       onDecision: () => {
-        state.swapped = true;
+        state.mode = "swapped";
       },
     });
     const result = await gate.check("title-note", "done");
-    expect(state.swapped).toBe(true);
+    expect(state.mode).toBe("swapped");
     expect(result.verdict).toBe("uncertain");
     expect(result.accepted).toBe(false);
     expect(result.reasonCodes).toEqual(["FIXTURE_MISMATCH"]);
+  });
+
+  it("the seed disappears right after the gate's decision: the step is uncertain (FIXTURE_UNREADABLE)", async () => {
+    const { tasks, reader: disk, references } = await sealedOffice();
+    const { reader, state } = swappingReader(disk);
+    const gate = planGate({
+      tasks,
+      reader,
+      runId: RUN_ID,
+      references,
+      onDecision: () => {
+        state.mode = "missing";
+      },
+    });
+    const result = await gate.check("title-note", "done");
+    expect(state.mode).toBe("missing");
+    expect(result.verdict).toBe("uncertain");
+    expect(result.accepted).toBe(false);
+    expect(result.reasonCodes).toEqual(["FIXTURE_UNREADABLE"]);
+  });
+
+  it("through runPlan, a seed changed right after the gate's decision ends STEP_UNCERTAIN and never runs the dependent", async () => {
+    const { root, tasks, reader: disk, references } = await sealedOffice();
+    const parsed = parsePlan(JSON.stringify(PLAN));
+    if (!parsed.ok) throw new Error(`expected ok, got ${parsed.code}`);
+    const { reader, state } = swappingReader(disk);
+    const asked: string[] = [];
+    const result = await runPlan(parsed.plan, {
+      agent: {
+        performStep: (step) => {
+          asked.push(step.id);
+          if (step.id === "log-done")
+            put(root, join(RUN_ID, "store.json"), JSON.stringify({ items: ["deck updated"] }));
+          return { claim: "done" };
+        },
+      },
+      gate: planGate({
+        tasks,
+        reader,
+        runId: RUN_ID,
+        references,
+        onDecision: () => {
+          state.mode = "swapped";
+        },
+      }),
+      maxRounds: 2,
+      runId: RUN_ID,
+    });
+    expect(result.outcome).toEqual({ kind: "STEP_UNCERTAIN", stepId: "title-note" });
+    expect(result.verified).toEqual([]);
+    expect(asked).toEqual(["title-note"]);
   });
 
   it("control: the same gate with no change after the decision verifies the step", async () => {
@@ -755,5 +886,703 @@ describe("#1264 note 2: planGate's fresh read after the gate catches a seed chan
     const result = await gate.check("title-note", "done");
     expect(result.verdict).toBe("verified");
     expect(result.accepted).toBe(true);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// #1264 note 5a: where the seed rule applies, inherited-property,
+// non-enumerable seed and own `seed: undefined` specs are refused by
+// `missingSeedProblem` and `runPlan`; the prototype itself is not judged
+// ---------------------------------------------------------------------------
+
+/** A StepGate that answers `verified` for any step, used to test `runPlan`'s own rules. */
+const alwaysVerifiedGate: StepGate = {
+  async check(stepId, claim) {
+    return {
+      apiVersion: GATE_API_VERSION,
+      verdict: "verified",
+      accepted: true,
+      reasonCodes: ["ORACLE_PASS"],
+      reasons: [],
+      evidenceRefs: [],
+      request: { taskId: stepId, runId: RUN_ID, claim },
+      checkedAt: "2026-12-16T00:00:00.000Z",
+    };
+  },
+};
+
+describe("#1264 note 5a: where the seed rule applies, inherited-property, non-enumerable, and undefined seed specs are refused", () => {
+  const firstSpec = PLAN.steps[0]?.doneCheck.spec;
+  if (firstSpec === undefined) throw new Error("PLAN.steps[0] missing");
+  const { seed: _omitted, ...seedlessSpec } = firstSpec as {
+    seed: string;
+    reader: string;
+    instructionSha256: string;
+    checks: unknown[];
+  };
+
+  function handBuiltWithSpec(spec: unknown): Plan {
+    return {
+      schema: PLAN_SCHEMA,
+      steps: [
+        {
+          id: "title-note",
+          instruction: INSTRUCTION,
+          dependsOn: [],
+          doneCheck: { family: "osworld-instruction", stateFile: FILE, spec },
+        },
+        PLAN.steps[1] as Plan["steps"][number],
+      ],
+    };
+  }
+
+  /** A class whose instances hold the spec's fields as own data properties. */
+  class SpecClass {
+    constructor(fields: object | undefined) {
+      Object.assign(this, fields);
+    }
+  }
+  /** A plain copy made in another realm: its prototype is that realm's `Object.prototype`. */
+  const otherRealm = runInNewContext("(fields) => Object.assign({}, fields)") as (
+    fields: object | undefined,
+  ) => Record<string, unknown>;
+
+  function handBuiltWithInheritedSeed(inherited: unknown): Plan {
+    return handBuiltWithSpec(Object.assign(Object.create({ seed: inherited }), seedlessSpec));
+  }
+
+  it("runPlan with a yes-gate refuses a hand-built plan whose seed is inherited from its prototype: STEP_UNCERTAIN, dependent never runs", async () => {
+    const asked: string[] = [];
+    const result = await runPlan(handBuiltWithInheritedSeed(SEED_FILE), {
+      agent: {
+        performStep: (step) => {
+          asked.push(step.id);
+          return { claim: "done" };
+        },
+      },
+      gate: alwaysVerifiedGate,
+      maxRounds: 2,
+      runId: RUN_ID,
+    });
+    expect(result.outcome).toEqual({ kind: "STEP_UNCERTAIN", stepId: "title-note" });
+    expect(result.verified).toEqual([]);
+    expect(result.trace[0]?.reasonCodes).toEqual([DONE_CHECK_UNSEALED]);
+    expect(asked).toEqual(["title-note"]);
+  });
+
+  it("runPlan with a yes-gate refuses an all-inherited spec with an inherited seed: STEP_UNCERTAIN, dependent never runs", async () => {
+    const spec = Object.create({ ...firstSpec });
+    expect(missingSeedProblem("osworld-instruction", spec)).toBeDefined();
+
+    const plan = handBuiltWithSpec(spec);
+    const approval = await approvePlan(plan, { review: () => ({ approved: true }) });
+    expect(approval.ok).toBe(false);
+    if (!approval.ok) expect(approval.code).toBe("PLAN_INVALID");
+
+    const asked: string[] = [];
+    const result = await runPlan(plan, {
+      agent: {
+        performStep: (step) => {
+          asked.push(step.id);
+          return { claim: "done" };
+        },
+      },
+      gate: alwaysVerifiedGate,
+      maxRounds: 2,
+      runId: RUN_ID,
+    });
+    expect(result.outcome).toEqual({ kind: "STEP_UNCERTAIN", stepId: "title-note" });
+    expect(result.verified).toEqual([]);
+    expect(result.trace[0]?.reasonCodes).toEqual([DONE_CHECK_UNSEALED]);
+    expect(asked).toEqual(["title-note"]);
+  });
+
+  it("runPlan with a yes-gate refuses a seedless all-inherited spec: STEP_UNCERTAIN, dependent never runs", async () => {
+    const spec = Object.create({ ...seedlessSpec });
+    expect(missingSeedProblem("osworld-instruction", spec)).toBeDefined();
+
+    const plan = handBuiltWithSpec(spec);
+    const approval = await approvePlan(plan, { review: () => ({ approved: true }) });
+    expect(approval.ok).toBe(false);
+    if (!approval.ok) expect(approval.code).toBe("PLAN_INVALID");
+
+    const asked: string[] = [];
+    const result = await runPlan(plan, {
+      agent: {
+        performStep: (step) => {
+          asked.push(step.id);
+          return { claim: "done" };
+        },
+      },
+      gate: alwaysVerifiedGate,
+      maxRounds: 2,
+      runId: RUN_ID,
+    });
+    expect(result.outcome).toEqual({ kind: "STEP_UNCERTAIN", stepId: "title-note" });
+    expect(result.verified).toEqual([]);
+    expect(result.trace[0]?.reasonCodes).toEqual([DONE_CHECK_UNSEALED]);
+    expect(asked).toEqual(["title-note"]);
+  });
+
+  it("an own seed: undefined is refused by approvePlan (PLAN_INVALID) and runPlan with a yes-gate (STEP_UNCERTAIN)", async () => {
+    const spec = { ...seedlessSpec, seed: undefined };
+    expect(missingSeedProblem("osworld-instruction", spec)).toBeDefined();
+
+    const plan = handBuiltWithSpec(spec);
+    const approval = await approvePlan(plan, { review: () => ({ approved: true }) });
+    expect(approval.ok).toBe(false);
+    if (!approval.ok) expect(approval.code).toBe("PLAN_INVALID");
+
+    const asked: string[] = [];
+    const result = await runPlan(plan, {
+      agent: {
+        performStep: (step) => {
+          asked.push(step.id);
+          return { claim: "done" };
+        },
+      },
+      gate: alwaysVerifiedGate,
+      maxRounds: 2,
+      runId: RUN_ID,
+    });
+    expect(result.outcome).toEqual({ kind: "STEP_UNCERTAIN", stepId: "title-note" });
+    expect(result.verified).toEqual([]);
+    expect(result.trace[0]?.reasonCodes).toEqual([DONE_CHECK_UNSEALED]);
+    expect(asked).toEqual(["title-note"]);
+  });
+
+  it("missingSeedProblem refuses inherited enumerable props where the seed rule applies, non-enumerable own seeds, and own seed: undefined; own enumerable seeds pass whatever the prototype", () => {
+    const validInherited = Object.assign(Object.create({ seed: SEED_FILE }), seedlessSpec);
+    const invalidInherited = Object.assign(Object.create({ seed: "not-a-seed" }), seedlessSpec);
+    const allInheritedWithSeed = Object.create({ ...firstSpec });
+    const allInheritedSeedless = Object.create({ ...seedlessSpec });
+    const nonEnumOwn = { ...seedlessSpec };
+    Object.defineProperty(nonEnumOwn, "seed", { value: SEED_FILE, enumerable: false });
+    const invalidNonEnumOwn = { ...seedlessSpec };
+    Object.defineProperty(invalidNonEnumOwn, "seed", { value: "not-a-seed", enumerable: false });
+    const ownUndefinedSeed = { ...seedlessSpec, seed: undefined };
+    const ownSeed = { ...seedlessSpec, seed: SEED_FILE };
+    const customEmptyProto = Object.assign(Object.create({}), ownSeed);
+    const nullProtoOwnSeed = Object.assign(Object.create(null), ownSeed);
+    const nullProtoSeedless = Object.assign(Object.create(null), seedlessSpec);
+    const ownEnumGetter = { ...seedlessSpec };
+    Object.defineProperty(ownEnumGetter, "seed", {
+      enumerable: true,
+      configurable: true,
+      get: () => SEED_FILE,
+    });
+
+    expect(missingSeedProblem("osworld-instruction", validInherited)).toBeDefined();
+    expect(missingSeedProblem("osworld-instruction", invalidInherited)).toBeDefined();
+    expect(missingSeedProblem("osworld-instruction", allInheritedWithSeed)).toBeDefined();
+    expect(missingSeedProblem("osworld-instruction", allInheritedSeedless)).toBeDefined();
+    expect(missingSeedProblem("osworld-instruction", nonEnumOwn)).toBeDefined();
+    expect(missingSeedProblem("osworld-instruction", invalidNonEnumOwn)).toBeDefined();
+    expect(missingSeedProblem("osworld-instruction", ownUndefinedSeed)).toBeDefined();
+    expect(missingSeedProblem("osworld-instruction", nullProtoSeedless)).toBeDefined();
+    expect(missingSeedProblem("osworld-instruction", ownSeed)).toBeUndefined();
+    expect(missingSeedProblem("osworld-instruction", nullProtoOwnSeed)).toBeUndefined();
+    expect(missingSeedProblem("osworld-instruction", ownEnumGetter)).toBeUndefined();
+    // The prototype itself is not judged: an own seed on an empty custom prototype, an own-data
+    // class instance, and a plain object from another realm all pass, as on main.
+    expect(missingSeedProblem("osworld-instruction", customEmptyProto)).toBeUndefined();
+    expect(missingSeedProblem("osworld-instruction", new SpecClass(ownSeed))).toBeUndefined();
+    expect(missingSeedProblem("osworld-instruction", otherRealm(ownSeed))).toBeUndefined();
+    // ...while a class instance or another realm's object with no own seed is still refused.
+    expect(missingSeedProblem("osworld-instruction", new SpecClass(seedlessSpec))).toBeDefined();
+    expect(missingSeedProblem("osworld-instruction", otherRealm(seedlessSpec))).toBeDefined();
+    // An own seed with the other fields inherited is refused too (the partial-inherited shape).
+    const { checks, ...ownSeedNoChecks } = ownSeed;
+    const partialInherited = Object.assign(Object.create({ checks }), ownSeedNoChecks);
+    expect(missingSeedProblem("osworld-instruction", partialInherited)).toBeDefined();
+
+    // A family that never reads a seed is never refused here, inherited fields or not.
+    const todoSpec = PLAN.steps[1]?.doneCheck.spec;
+    expect(missingSeedProblem("todo-items", Object.create({ ...todoSpec }))).toBeUndefined();
+    expect(missingSeedProblem("todo-items", new SpecClass(todoSpec))).toBeUndefined();
+    expect(missingSeedProblem("todo-items", otherRealm(todoSpec))).toBeUndefined();
+
+    // An inherited enumerable property on Object.prototype itself is refused for a spec that
+    // reads a seed, even one with an own seed, and ignored for a todo-items spec.
+    let protoPolluted: string | undefined;
+    let todoPolluted: string | undefined;
+    Object.defineProperty(Object.prototype, "__mycoPlannerTestInheritedProp", {
+      value: "inherited",
+      enumerable: true,
+      configurable: true,
+    });
+    try {
+      protoPolluted = missingSeedProblem("osworld-instruction", ownSeed);
+      todoPolluted = missingSeedProblem("todo-items", { ...todoSpec });
+    } finally {
+      delete (Object.prototype as Record<string, unknown>).__mycoPlannerTestInheritedProp;
+    }
+    expect(protoPolluted).toBeDefined();
+    expect(todoPolluted).toBeUndefined();
+  });
+
+  it("planGate withholds the gate's verified for a registered spec the seed rule refuses: FIXTURE_UNREADABLE", async () => {
+    const root = tempDir("myco-plan-hard-unsealed-");
+    seedEvidence(root);
+    put(root, join(RUN_ID, FILE), DONE);
+    const tasks = buildRegistry(planTaskEntries(handBuiltWithSpec(seedlessSpec)));
+    const reader = fileEvidenceReader(root);
+    const references = await sealReferences(tasks, reader, RUN_ID, {
+      evidenceRoot: root,
+      firstRun: true,
+    });
+    // Control: the gate itself, with no seed to compare, verifies the step.
+    const direct = createGate({
+      tasks,
+      reader,
+      assignment: { taskId: "title-note", runId: RUN_ID },
+    });
+    expect(
+      (await direct.check({ taskId: "title-note", runId: RUN_ID, claim: "done" })).verdict,
+    ).toBe("verified");
+    const result = await planGate({ tasks, reader, runId: RUN_ID, references }).check(
+      "title-note",
+      "done",
+    );
+    expect(result.verdict).toBe("uncertain");
+    expect(result.accepted).toBe(false);
+    expect(result.reasonCodes).toEqual(["FIXTURE_UNREADABLE"]);
+  });
+
+  it("control: own-data class instances pass runPlan with a yes-gate, in todo-items and in the office step, as on main", async () => {
+    const todoSpec = PLAN.steps[1]?.doneCheck.spec;
+    const withSpecs = (office: unknown, todo: unknown): Plan => {
+      const plan = handBuiltWithSpec(office);
+      const log = plan.steps[1] as Plan["steps"][number];
+      return {
+        ...plan,
+        steps: [
+          plan.steps[0] as Plan["steps"][number],
+          { ...log, doneCheck: { ...log.doneCheck, spec: todo } },
+        ],
+      };
+    };
+    for (const plan of [
+      withSpecs(firstSpec, new SpecClass(todoSpec)),
+      withSpecs(new SpecClass(firstSpec), todoSpec),
+      withSpecs(otherRealm(firstSpec), otherRealm(todoSpec)),
+    ]) {
+      const result = await runPlan(plan, {
+        agent: { performStep: () => ({ claim: "done" }) },
+        gate: alwaysVerifiedGate,
+        maxRounds: 2,
+        runId: RUN_ID,
+      });
+      expect(result.outcome).toEqual({ kind: "ALL_VERIFIED" });
+      expect(result.verified).toEqual(["title-note", "log-done"]);
+    }
+  });
+
+  it("control: with the real planGate, a todo-items class-instance step and an office class-instance step (own sealed seed) each verify, as on main", async () => {
+    const todoSpec = PLAN.steps[1]?.doneCheck.spec;
+    const asClass = (index: 0 | 1): Plan => {
+      const plan = structuredClone(PLAN) as unknown as Plan;
+      const step = plan.steps[index] as Plan["steps"][number];
+      const spec = new SpecClass(index === 0 ? firstSpec : todoSpec);
+      const steps = [...plan.steps];
+      steps[index] = { ...step, doneCheck: { ...step.doneCheck, spec } };
+      return { ...plan, steps };
+    };
+    for (const index of [0, 1] as const) {
+      const plan = asClass(index);
+      const root = tempDir("myco-plan-hard-class-");
+      seedEvidence(root);
+      const approval = await approvePlan(plan, { review: () => ({ approved: true }) });
+      if (!approval.ok) throw new Error(`expected approval, got ${approval.code}`);
+      const reader = fileEvidenceReader(root);
+      const references = await sealReferences(approval.tasks, reader, RUN_ID, {
+        evidenceRoot: root,
+        firstRun: true,
+      });
+      const asked: string[] = [];
+      const result = await runPlan(plan, {
+        agent: {
+          performStep: (step) => {
+            asked.push(step.id);
+            if (step.id === "title-note") put(root, join(RUN_ID, FILE), DONE);
+            if (step.id === "log-done")
+              put(root, join(RUN_ID, "store.json"), JSON.stringify({ items: ["deck updated"] }));
+            return { claim: "done" };
+          },
+        },
+        gate: planGate({ tasks: approval.tasks, reader, runId: RUN_ID, references }),
+        maxRounds: 2,
+        runId: RUN_ID,
+      });
+      expect(result.outcome).toEqual({ kind: "ALL_VERIFIED" });
+      expect(result.verified).toEqual(["title-note", "log-done"]);
+      expect(asked).toEqual(["title-note", "log-done"]);
+    }
+  });
+
+  it("control: the same hand-built plan with an own enumerable seed passes runPlan with the yes-gate", async () => {
+    const asked: string[] = [];
+    const result = await runPlan(PLAN as unknown as Plan, {
+      agent: {
+        performStep: (step) => {
+          asked.push(step.id);
+          return { claim: "done" };
+        },
+      },
+      gate: alwaysVerifiedGate,
+      maxRounds: 2,
+      runId: RUN_ID,
+    });
+    expect(result.outcome).toEqual({ kind: "ALL_VERIFIED" });
+    expect(result.verified).toEqual(["title-note", "log-done"]);
+    expect(asked).toEqual(["title-note", "log-done"]);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// #1264 notes 3, 4, 5b, 6 and 7: pins for the known limits documented in
+// docs/planner/plan-run.md
+// ---------------------------------------------------------------------------
+
+describe("#1264 notes 3-7: documented limits and edge behaviours", () => {
+  const sha256 = (text: string) => createHash("sha256").update(text).digest("hex");
+
+  it("note 3: runPlan with another StepGate enforces rule B1 (seed required) but runs no reference-file check (rule B2 lives in planGate)", async () => {
+    const { root } = await sealedOffice();
+    const parsed = parsePlan(JSON.stringify(PLAN));
+    if (!parsed.ok) throw new Error(`expected ok, got ${parsed.code}`);
+    // Forge the seed on disk: a non-planGate StepGate that says verified is not blocked by B2,
+    // while planGate (tested in office.test.ts) withholds it.
+    put(root, join(RUN_ID, SEED_FILE), RED_SEED);
+    const withCustomGate = await runPlan(parsed.plan, {
+      agent: { performStep: () => ({ claim: "done" }) },
+      gate: alwaysVerifiedGate,
+      maxRounds: 2,
+      runId: RUN_ID,
+    });
+    expect(withCustomGate.outcome).toEqual({ kind: "ALL_VERIFIED" });
+
+    // Rule B1 still holds in runPlan even with alwaysVerifiedGate.
+    const firstSpec = PLAN.steps[0]?.doneCheck.spec;
+    if (firstSpec === undefined) throw new Error("PLAN.steps[0] missing");
+    const { seed: _s, ...seedlessSpec } = firstSpec as Record<string, unknown>;
+    const seedlessPlan = {
+      schema: PLAN_SCHEMA,
+      steps: [
+        {
+          id: "title-note",
+          instruction: INSTRUCTION,
+          dependsOn: [],
+          doneCheck: { family: "osworld-instruction", stateFile: FILE, spec: seedlessSpec },
+        },
+        PLAN.steps[1],
+      ],
+    } as unknown as Plan;
+    const seedless = await runPlan(seedlessPlan, {
+      agent: { performStep: () => ({ claim: "done" }) },
+      gate: alwaysVerifiedGate,
+      maxRounds: 2,
+      runId: RUN_ID,
+    });
+    expect(seedless.outcome).toEqual({ kind: "STEP_UNCERTAIN", stepId: "title-note" });
+  });
+
+  it("note 4: a forged seed that makes the gate answer refuted ends STEP_REFUTED (not uncertain), and the dependent never runs", async () => {
+    const { root, tasks, reader, references } = await sealedOffice();
+    const parsed = parsePlan(JSON.stringify(PLAN));
+    if (!parsed.ok) throw new Error(`expected ok, got ${parsed.code}`);
+    const asked: string[] = [];
+    // Forging the seed to match the saved deck byte-for-byte makes the gate's in-place check
+    // answer `refuted`. `planGate` only withholds `verified`, so `refuted` passes through and
+    // the dependent still never runs.
+    const result = await runPlan(parsed.plan, {
+      agent: {
+        performStep: (step) => {
+          asked.push(step.id);
+          if (step.id === "title-note") {
+            put(root, join(RUN_ID, FILE), DONE);
+            put(root, join(RUN_ID, SEED_FILE), DONE);
+          } else {
+            put(root, join(RUN_ID, "store.json"), JSON.stringify({ items: ["deck updated"] }));
+          }
+          return { claim: "done" };
+        },
+      },
+      gate: planGate({ tasks, reader, runId: RUN_ID, references }),
+      maxRounds: 2,
+      runId: RUN_ID,
+    });
+    expect(result.outcome).toEqual({ kind: "STEP_REFUTED", stepId: "title-note" });
+    expect(result.verified).toEqual([]);
+    expect(asked).toEqual(["title-note"]);
+  });
+
+  it("note 5b: planGate forwards onDecision to createGate, so onDecision sees verified before planGate withholds it", async () => {
+    const { root, tasks, reader, references } = await sealedOffice();
+    // Save the red deck and forge the seed so the bare gate answers `verified`, then planGate
+    // withholds it to `uncertain` (`FIXTURE_MISMATCH`).
+    put(root, join(RUN_ID, FILE), RED_DONE);
+    put(root, join(RUN_ID, SEED_FILE), RED_SEED);
+    const observed: string[] = [];
+    const gate = planGate({
+      tasks,
+      reader,
+      runId: RUN_ID,
+      references,
+      onDecision: (res) => {
+        observed.push(res.verdict);
+      },
+    });
+    const result = await gate.check("title-note", "done");
+    expect(observed).toEqual(["verified"]);
+    expect(result.verdict).toBe("uncertain");
+    expect(result.accepted).toBe(false);
+  });
+
+  it("note 6: two in-place office steps editing the same file against one seed cannot both verify; two steps sharing a seed with different state files do", async () => {
+    const black = rPr('sz="4400"', solid("000000"));
+    const cover: SlideParts = { tree: sp("title", [...TITLE_BOX], ap([["Cover", black]])) };
+    const noteTitle = sp("title", [...TITLE_BOX], ap([["Note", ""]], '<a:pPr algn="r"/>'));
+    const bodyHello = sp("obj", [...BODY_BOX], ap([["Hello", ""]]));
+    const bothDone = pptx([cover, { tree: noteTitle + bodyHello }]);
+    const bodyInstruction = 'On slide 2 of Desktop/plan.pptx, set the body to "Hello".';
+
+    const inPlacePlan = {
+      schema: PLAN_SCHEMA,
+      steps: [
+        PLAN.steps[0],
+        {
+          id: "body-hello",
+          instruction: bodyInstruction,
+          dependsOn: ["title-note"],
+          doneCheck: {
+            family: "osworld-instruction",
+            stateFile: FILE,
+            spec: {
+              reader: "pptx",
+              instructionSha256: sha256(bodyInstruction),
+              checks: [{ check: "pptx.text", slides: 2, shape: "body", equals: "Hello" }],
+              seed: SEED_FILE,
+            },
+          },
+        },
+      ],
+    };
+    const parsed = parsePlan(JSON.stringify(inPlacePlan));
+    if (!parsed.ok) throw new Error(`expected ok, got ${parsed.code}`);
+    const root = tempDir("myco-plan-hard-inplace-");
+    put(root, join(RUN_ID, FILE), SEED);
+    put(root, join(RUN_ID, SEED_FILE), SEED);
+    const tasks = buildRegistry(planTaskEntries(parsed.plan));
+    const reader = fileEvidenceReader(root);
+    const references = await sealReferences(tasks, reader, RUN_ID, {
+      evidenceRoot: root,
+      firstRun: true,
+    });
+    const inPlace = await runPlan(parsed.plan, {
+      agent: {
+        performStep: (step) => {
+          put(root, join(RUN_ID, FILE), step.id === "title-note" ? DONE : bothDone);
+          return { claim: "done" };
+        },
+      },
+      gate: planGate({ tasks, reader, runId: RUN_ID, references }),
+      maxRounds: 2,
+      runId: RUN_ID,
+    });
+    expect(inPlace.verified).toEqual(["title-note"]);
+    expect(inPlace.outcome.kind).not.toBe("ALL_VERIFIED");
+
+    // Control: two steps sharing the same seed while saving different state files both verify.
+    const fileA = "osworld/home/user/Desktop/plan-a.pptx";
+    const fileB = "osworld/home/user/Desktop/plan-b.pptx";
+    const sharedSeedPlan = {
+      schema: PLAN_SCHEMA,
+      steps: [
+        {
+          id: "copy-a",
+          instruction: INSTRUCTION,
+          dependsOn: [],
+          doneCheck: { ...PLAN.steps[0]?.doneCheck, stateFile: fileA },
+        },
+        {
+          id: "copy-b",
+          instruction: INSTRUCTION,
+          dependsOn: ["copy-a"],
+          doneCheck: { ...PLAN.steps[0]?.doneCheck, stateFile: fileB },
+        },
+      ],
+    };
+    const parsedShared = parsePlan(JSON.stringify(sharedSeedPlan));
+    if (!parsedShared.ok) throw new Error(`expected ok, got ${parsedShared.code}`);
+    const rootShared = tempDir("myco-plan-hard-shared-");
+    put(rootShared, join(RUN_ID, SEED_FILE), SEED);
+    const tasksShared = buildRegistry(planTaskEntries(parsedShared.plan));
+    const readerShared = fileEvidenceReader(rootShared);
+    const refsShared = await sealReferences(tasksShared, readerShared, RUN_ID, {
+      evidenceRoot: rootShared,
+      firstRun: true,
+    });
+    const shared = await runPlan(parsedShared.plan, {
+      agent: {
+        performStep: (step) => {
+          put(rootShared, join(RUN_ID, step.id === "copy-a" ? fileA : fileB), DONE);
+          return { claim: "done" };
+        },
+      },
+      gate: planGate({
+        tasks: tasksShared,
+        reader: readerShared,
+        runId: RUN_ID,
+        references: refsShared,
+      }),
+      maxRounds: 2,
+      runId: RUN_ID,
+    });
+    expect(shared.outcome).toEqual({ kind: "ALL_VERIFIED" });
+    expect(shared.verified).toEqual(["copy-a", "copy-b"]);
+
+    // Control: a second in-place step whose checks cover the cumulative diff from the original
+    // seed also verifies.
+    const cumulativeInstruction =
+      'On slide 2 of Desktop/plan.pptx, title "Note" right-aligned and body "Hello".';
+    const cumulativePlan = {
+      schema: PLAN_SCHEMA,
+      steps: [
+        PLAN.steps[0],
+        {
+          id: "title-and-body",
+          instruction: cumulativeInstruction,
+          dependsOn: ["title-note"],
+          doneCheck: {
+            family: "osworld-instruction",
+            stateFile: FILE,
+            spec: {
+              reader: "pptx",
+              instructionSha256: sha256(cumulativeInstruction),
+              checks: [
+                { check: "pptx.text", slides: 2, shape: "title", equals: "Note" },
+                { check: "pptx.align", slides: 2, shape: "title", align: "r" },
+                { check: "pptx.text", slides: 2, shape: "body", equals: "Hello" },
+              ],
+              seed: SEED_FILE,
+            },
+          },
+        },
+      ],
+    };
+    const parsedCumulative = parsePlan(JSON.stringify(cumulativePlan));
+    if (!parsedCumulative.ok) throw new Error(`expected ok, got ${parsedCumulative.code}`);
+    const rootCum = tempDir("myco-plan-hard-cumulative-");
+    put(rootCum, join(RUN_ID, FILE), SEED);
+    put(rootCum, join(RUN_ID, SEED_FILE), SEED);
+    const tasksCum = buildRegistry(planTaskEntries(parsedCumulative.plan));
+    const readerCum = fileEvidenceReader(rootCum);
+    const refsCum = await sealReferences(tasksCum, readerCum, RUN_ID, {
+      evidenceRoot: rootCum,
+      firstRun: true,
+    });
+    const cumulative = await runPlan(parsedCumulative.plan, {
+      agent: {
+        performStep: (step) => {
+          put(rootCum, join(RUN_ID, FILE), step.id === "title-note" ? DONE : bothDone);
+          return { claim: "done" };
+        },
+      },
+      gate: planGate({
+        tasks: tasksCum,
+        reader: readerCum,
+        runId: RUN_ID,
+        references: refsCum,
+      }),
+      maxRounds: 2,
+      runId: RUN_ID,
+    });
+    expect(cumulative.outcome).toEqual({ kind: "ALL_VERIFIED" });
+    expect(cumulative.verified).toEqual(["title-note", "title-and-body"]);
+  });
+
+  it("note 7: an osworld-instruction libreoffice-profile reader spec has no seed in the gate, so rule B1 does not apply to it", async () => {
+    const profileInstruction = "Enable LibreOffice auto-save every 3 minutes.";
+    const profileFile = "osworld/libreoffice/registrymodifications.xcu";
+    const profileSpec = {
+      reader: "libreoffice-profile",
+      instructionSha256: sha256(profileInstruction),
+      checks: [
+        {
+          check: "profile.settings",
+          settings: [
+            {
+              path: "/org.openoffice.Office.Recovery/AutoSave",
+              prop: "TimeIntervall",
+              type: "int",
+              value: 3,
+            },
+          ],
+        },
+      ],
+    };
+    expect(missingSeedProblem("osworld-instruction", profileSpec)).toBeUndefined();
+
+    const profilePlan = {
+      schema: PLAN_SCHEMA,
+      steps: [
+        {
+          id: "autosave",
+          instruction: profileInstruction,
+          dependsOn: [],
+          doneCheck: {
+            family: "osworld-instruction",
+            stateFile: profileFile,
+            spec: profileSpec,
+          },
+        },
+      ],
+    };
+    const parsed = parsePlan(JSON.stringify(profilePlan));
+    if (!parsed.ok) throw new Error(`expected ok, got ${parsed.code}: ${parsed.detail}`);
+    const approved = await approvePlan(parsed.plan, { review: () => ({ approved: true }) });
+    if (!approved.ok)
+      throw new Error(`expected approved, got ${approved.code}: ${approved.detail}`);
+
+    const xcu = [
+      '<?xml version="1.0" encoding="UTF-8"?>',
+      '<oor:items xmlns:oor="http://openoffice.org/2001/registry" xmlns:xs="http://www.w3.org/2001/XMLSchema">',
+      '  <item oor:path="/org.openoffice.Office.Recovery/AutoSave">',
+      '    <prop oor:name="TimeIntervall" oor:op="fuse"><value>3</value></prop>',
+      "  </item>",
+      "</oor:items>",
+    ].join("\n");
+    const root = tempDir("myco-plan-hard-profile-");
+    put(root, join(RUN_ID, profileFile), xcu);
+    const reader = fileEvidenceReader(root);
+    // No reference files -> runs without --first-run and verifies with no seed.
+    const references = await sealReferences(approved.tasks, reader, RUN_ID, {
+      evidenceRoot: root,
+    });
+    const run = await runPlan(approved.plan, {
+      agent: { performStep: () => ({ claim: "done" }) },
+      gate: planGate({ tasks: approved.tasks, reader, runId: RUN_ID, references }),
+      maxRounds: 1,
+      runId: RUN_ID,
+    });
+    expect(run.outcome).toEqual({ kind: "ALL_VERIFIED" });
+
+    // Adding a seed to a libreoffice-profile spec is refused by the gate itself.
+    const withSeed = parsePlan(
+      JSON.stringify({
+        ...profilePlan,
+        steps: [
+          {
+            ...profilePlan.steps[0],
+            doneCheck: {
+              ...profilePlan.steps[0]?.doneCheck,
+              spec: { ...profileSpec, seed: SEED_FILE },
+            },
+          },
+        ],
+      }),
+    );
+    expect(withSeed.ok).toBe(false);
   });
 });

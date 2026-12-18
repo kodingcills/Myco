@@ -499,17 +499,32 @@ class WindowsBackend:
         hook = _KeyTraceHook(vk)
         hook.start()
         self._key_trace = hook
-        return {"mods_down": _mods_down(), "caret": _foreground_caret()}
+        return {"mods_down": _mods_down(), "caret": _foreground_caret(), "focus": self._focus()}
 
     def key_trace_stop(self):
         """#1359: end the trace; answers its events as closed codes, with the modifiers held
-        and the caret just after."""
+        and the caret just after. #1344: and the focused element's control type."""
         hook = getattr(self, "_key_trace", None)
         self._key_trace = None
         if hook is None:
             raise OpError("OP_FAILED", "no key trace is running")
         answer = hook.stop()
-        return {**answer, "mods_down": _mods_down(), "caret": _foreground_caret()}
+        return {
+            **answer,
+            "mods_down": _mods_down(),
+            "caret": _foreground_caret(),
+            "focus": self._focus(),
+        }
+
+    def _focus(self):
+        """#1344 rule 3: the UI Automation control type of the guest's focused element, as a
+        closed code (`key_trace.focus_code`); None when it cannot be read. A reading only: it
+        never fails the trace."""
+        try:
+            element = self._uia_thread().GetFocusedElement()
+            return key_trace.focus_code(int(element.CurrentControlType))
+        except Exception:
+            return None
 
     def ping(self):
         return {"backend": "windows", "agent_version": AGENT_VERSION}
@@ -865,7 +880,11 @@ class WindowsBackend:
             if not selection.supportsService("com.sun.star.sheet.SheetCell"):
                 return key_trace.cell_answer("range", "", "")
             kind = str(selection.getType().value).lower()
-            return key_trace.cell_answer(kind, selection.getString(), selection.getFormula())
+            at = selection.getCellAddress()
+            address = "%s:%s:%s" % (at.Sheet, at.Column, at.Row)
+            return key_trace.cell_answer(
+                kind, selection.getString(), selection.getFormula(), address
+            )
         sheet_obj = (
             model.Sheets.getByName(sheet)
             if sheet

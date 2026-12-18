@@ -33,7 +33,9 @@ import {
   CHECKS,
   decideInstruction,
   type InstructionSpec,
+  osworldInstructionFamily,
 } from "../../src/gate/osworld-instruction.ts";
+import { osworldInstructionVocabularyFamily } from "../../src/gate/osworld-vocabulary.ts";
 import { readPptxDocument } from "../../src/gate/pptx-document.ts";
 import { loadTasksFile } from "../../src/gate/tasks.ts";
 import { tempRoot, writeState } from "./helpers.ts";
@@ -130,10 +132,17 @@ const noteTitle = sp("title", [...TITLE_BOX], ap([["Note", ""]], '<a:pPr algn="r
 
 // ---------------------------------------------------------------------------
 
-describe("version 3 is the live family; version 2 stays as v7 pinned it", () => {
-  it("FAMILIES runs version 3, built on version 2's spec and state-file rules", () => {
-    expect(FAMILIES.get("osworld-instruction")).toBe(osworldInstructionFailClosedFamily);
+describe("version 4 (version 3 plus the R2 vocabulary) is the live family; version 2 stays as v7 pinned it", () => {
+  it("FAMILIES runs version 4; version 3 is built on version 2's spec and state-file rules", () => {
+    // #1411: the live family is version 4, version 3 plus the R2 vocabulary; it hands every
+    // spec in version 3's vocabulary to version 3 itself (test/gate/osworld-vocabulary.test.ts).
+    expect(FAMILIES.get("osworld-instruction")).toBe(osworldInstructionVocabularyFamily);
+    expect(osworldInstructionVocabularyFamily.version).toBe("4");
     expect(osworldInstructionFailClosedFamily.version).toBe("3");
+    expect(osworldInstructionFailClosedFamily.checkSpec).toBe(osworldInstructionFamily.checkSpec);
+    expect(osworldInstructionFailClosedFamily.checkStateFile).toBe(
+      osworldInstructionFamily.checkStateFile,
+    );
   });
 
   it("there are exactly the three rules the 22:4xZ ruling allows", () => {

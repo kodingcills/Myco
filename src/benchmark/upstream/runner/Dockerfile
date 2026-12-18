@@ -77,6 +77,14 @@ RUN git init -q /opt/osworld \
   && git -C /opt/osworld apply /tmp/run_multienv_claude.gate.patch /tmp/desktop_env_providers.patch \
   && rm /tmp/*.patch
 
+# R2's checkout (#1308 item 7): a copy of R1's patched checkout with the R2-only keeper patch on
+# top (the runner calls src/benchmark/upstream/myco_r2_scored.py). Only `launch --r2` uses it;
+# /opt/osworld, R1's, is unchanged.
+COPY src/benchmark/upstream/runner/run_multienv_claude.r2-keeper.patch /tmp/r2/
+RUN cp -a /opt/osworld /opt/osworld-r2 \
+  && git -C /opt/osworld-r2 apply /tmp/r2/run_multienv_claude.r2-keeper.patch \
+  && rm -r /tmp/r2
+
 # This Myco commit and its locked dependencies.
 COPY . /opt/myco
 RUN cd /opt/myco && pnpm install --frozen-lockfile --ignore-scripts && pnpm store prune \
@@ -89,11 +97,14 @@ RUN cd /opt/myco && pnpm install --frozen-lockfile --ignore-scripts && pnpm stor
 RUN cd /opt/osworld && PYTHONPATH=/opt/myco/src/benchmark/upstream/fleet:/opt/myco/src/benchmark/upstream:/opt/myco/src/gate-hooks/osworld:/opt/myco/src/osworld-route:/opt/osworld \
     /opt/r1-venv/bin/python -c "import desktop_env.desktop_env, lib_run_single, myco_fleet_provider, hf_asset_pin, myco_done_gate, myco_claude_code_agent, myco_profile_capture, myco_impress_setup" \
   && find /opt/osworld -name __pycache__ -prune -exec rm -rf {} +
+RUN cd /opt/osworld-r2 && PYTHONPATH=/opt/myco/src/benchmark/upstream/fleet:/opt/myco/src/benchmark/upstream:/opt/myco/src/gate-hooks/osworld:/opt/myco/src/osworld-route:/opt/osworld-r2 \
+    /opt/r1-venv/bin/python -c "import desktop_env.desktop_env, lib_run_single, myco_fleet_provider, hf_asset_pin, myco_r2_scored" \
+  && find /opt/osworld-r2 -name __pycache__ -prune -exec rm -rf {} +
 
 # The runner user (not root: Claude Code refuses some modes as root). The operator adds the
 # docker socket's group at run time (--group-add). OSWorld writes cache/ and logs/ under its
 # checkout, so the runner owns it.
-RUN useradd -m -u 1001 -s /bin/bash runner && chown -R runner:runner /opt/osworld
+RUN useradd -m -u 1001 -s /bin/bash runner && chown -R runner:runner /opt/osworld /opt/osworld-r2
 USER runner
 WORKDIR /opt/osworld
 ENTRYPOINT ["/usr/local/bin/myco-r1-runner"]

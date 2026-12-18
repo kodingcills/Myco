@@ -1323,6 +1323,9 @@
   },
   "harness": {
     "unchangedFromV7": "OSWorld at the pin (desktop_env, its controller and DesktopEnv.evaluate), the myco-fleet provider, the patched runner and the headless Claude Code route as registered in v7 harness and agentRunner, except where fidelityGapControls says otherwise. Every other digest that v7 pins (runner image, route modules, DONE hook, reader modules) is re-pinned at freeze from the commit that freezes R2; the fleet image is pinned now, in provider (#1316). A run on any other bytes is ungradable.",
+    "runner": {
+      "runnerImageDigest": "sha256:f9c9468333bf12faff404a3a242e1b7067160962cf55289d67a7985f5c1357b6"
+    },
     "provider": {
       "name": "myco-fleet",
       "adapter": "src/benchmark/upstream/fleet/myco_fleet_provider.py",
@@ -1438,10 +1441,10 @@
       "implementation": {
         "files": {
           "scripts/r2-claude-config.sh": "1a5e682914cc15ea961b4f19ba31ae53a407af5f87ac83721ca35d2abab6b8e1",
-          "scripts/r1-evidence-drive.sh": "2dd9c7f834bb2b2a73776c1afacf288d2ebf707698a5f9deb7945781833063f2",
+          "scripts/r1-evidence-drive.sh": "8101e62c7d02f02b75f91475d0a72e6ac2178c6efb05a524864dbbeb0e93f6a5",
           "scripts/r1-runner-docker.sh": "2183806f16497fa2b6e2f2756ba60a3f2948ca64cb88fe48dec6d4e37d49ba1b",
-          "src/benchmark/upstream/launch.ts": "9c2147008920dc30e0f494a2ecfcc6ab6d5e2d2166ce5f4eea3082fba7837f2b",
-          "scripts/r1-launch.ts": "cdac19bc27ba54e936d64b776e8b8d6f939691109f9a800311cb67364b8e6489"
+          "src/benchmark/upstream/launch.ts": "d31735c5bf5b4d7901aab5cab8a8b958403b6a7d5c7eefda129aa527d3ee46df",
+          "scripts/r1-launch.ts": "503f6b4fa769bd816240c11043284c7a6fee394ee3b55ad7148dc0dcae1d2ec3"
         },
         "how": "R2 mode of scripts/r1-evidence-drive.sh (MYCO_R2_CLAUDE_LOGIN_FILE and MYCO_R2_CLAUDE_CONFIG_ROOT, with the runner image and MYCO_R2_DOCKER_CONTEXT, the docker context every docker call of the trial uses, #1368): after taking the VM lock, scripts/r2-claude-config.sh create makes <config root>/<run id> (refused while any earlier trial's dir is left, so trials run one at a time and no dir is reused), copies the login in as .credentials.json (cp, mode 600) and checks its entry names are exactly that file; the driver makes the run directory empty and launches with MYCO_R2_RUN_DIR (scripts/r1-runner-docker.sh mounts the results root :ro and only the run directory writable) and --run-dir-premade (the launcher writes into that directory). Once no process of the trial is left, on every exit path that reaches the sweep (normal end, a trial error, a refused or failed launch, a signal, a stamp refusal), scripts/r2-claude-config.sh finish compares the trial's login with the master (cmp), copies a changed one back atomically (cp to a temp file beside the master, mode 600, then mv), leaves an unchanged one alone, removes the dir and completes the stamp. A copy-back that fails keeps the dir (it holds the only current login), records removedAtEnd false and exits 34 with no RECORD.md line; the next trial is refused until the operator recovers it. A trial process that survives SIGKILL (exit 125) leaves the dir for the same reason. Without the R2 variables the driver, wrapper and launcher behave as before.",
         "stamp": "drive-logs/<run id>/claude-config.json: schema myco.r2-claude-config/1, runId, entriesAtLaunch ([\".credentials.json\"]) and removedAtEnd. Nothing in it is derived from the login file's contents; whether the login changed is not recorded.",
