@@ -503,6 +503,12 @@ describe("docx.tableCell: a table cell holds exactly the given text", () => {
         const check = i === 3 || i === 4 ? cell({ row: 3 }) : cell();
         expect(await verdictOf("docx", [check], table(rowsXml)), rowsXml).toBe("uncertain");
       }
+      // A second trPr or tcPr is doubt whatever it holds: a viewer may apply it.
+      for (const rowsXml of [
+        head + rowPr("", "<w:cantSplit/>"),
+        head + tr(cellOf("Ann") + cellPr("", '<w:tcW w:w="0" w:type="auto"/>')),
+      ])
+        expect(await verdictOf("docx", [cell()], table(rowsXml)), rowsXml).toBe("uncertain");
       // Two tblPr.
       const twoTblPr = docx({
         body: `<w:tbl><w:tblPr/><w:tblPr/>${head}${tr(cellOf("Ann") + cellOf("42"))}</w:tbl>`,
@@ -1125,6 +1131,25 @@ describe("docx.highlight: every occurrence of the named text carries a highlight
         });
         expect(await verdictOf("docx", [k()], named), type).toBe("uncertain");
       }
+      // A character style with no highlight, based on a paragraph style that has one.
+      const viaBase = docx({
+        body: para(run("key", '<w:rStyle w:val="C"/>')),
+        styles: `${NORMAL}${style("paragraph", "HiP", `<w:rPr>${hl("yellow")}</w:rPr>`)}${style("character", "C", '<w:basedOn w:val="HiP"/>')}`,
+      });
+      expect(await verdictOf("docx", [k()], viaBase)).toBe("uncertain");
+      // A paragraph's pStyle naming a table style that highlights (no rStyle anywhere).
+      const tableStyle = docx({
+        body: para(run("key"), '<w:pStyle w:val="TS"/>'),
+        styles: `${NORMAL}${style("table", "TS", `<w:rPr>${hl("yellow")}</w:rPr>`)}`,
+      });
+      expect(await verdictOf("docx", [k()], tableStyle)).toBe("uncertain");
+      // A character style's highlight with no value over a paragraph style's yellow: the reader
+      // reads no highlight there; what a viewer makes of it is not known.
+      const valueless = docx({
+        body: para(run("key", '<w:rStyle w:val="Hv"/>'), '<w:pStyle w:val="HiP"/>'),
+        styles: `${NORMAL}${style("paragraph", "HiP", `<w:rPr>${hl("yellow")}</w:rPr>`)}${style("character", "Hv", "<w:rPr><w:highlight/></w:rPr>")}`,
+      });
+      expect(await verdictOf("docx", [k()], valueless)).toBe("uncertain");
     });
 
     it("B3 controls: character-style shading (S3), paragraph-style highlight (S2), character-style none", async () => {
@@ -1139,6 +1164,12 @@ describe("docx.highlight: every occurrence of the named text carries a highlight
         styles: `${NORMAL}${style("paragraph", "HiP", `<w:rPr>${hl("yellow")}</w:rPr>`)}`,
       });
       expect(await verdictOf("docx", [k()], s2)).toBe("verified");
+      // A style with no w:type is a paragraph style, as the reader takes it.
+      const typeless = docx({
+        body: para(run("key"), '<w:pStyle w:val="T"/>'),
+        styles: `${NORMAL}<w:style w:styleId="T"><w:name w:val="T"/><w:rPr>${hl("yellow")}</w:rPr></w:style>`,
+      });
+      expect(await verdictOf("docx", [k()], typeless)).toBe("verified");
       const noneStyle = docx({
         body: para(run("key", `<w:rStyle w:val="No"/>${hl("yellow")}`)),
         styles: `${NORMAL}${style("character", "No", `<w:rPr>${hl("none")}</w:rPr>`)}`,

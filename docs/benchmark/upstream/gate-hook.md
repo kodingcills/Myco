@@ -915,8 +915,18 @@ Comparison is exact unless a check says otherwise: whitespace, case and line end
 each run of whitespace into one space and trims both ends.
 
 Fail closed. A check answers unknown (the task: `uncertain`) when it cannot judge:
-- a table with merged cells (`w:gridSpan` above 1, `w:vMerge`, `w:hMerge`, `w:gridBefore`,
+- a table with merged cells (a `w:gridSpan` other than 1, `w:vMerge`, `w:hMerge`, `w:gridBefore`,
   `w:gridAfter`), a nested table, ragged rows, or an ambiguous header;
+- a table the gate cannot place (#1419, B1). The pinned reader takes rows from `w:tbl/w:tr` and
+  cells from `w:tr/w:tc` only, so an empty row or cell inside a `w:sdt`, a `w:customXml` or
+  `mc:AlternateContent` is left out of its model while Word and LibreOffice draw it. So the table
+  is not placed when a `w:tbl` holds any child but `w:tblPr`, `w:tblGrid`, `w:tr` and range
+  markup (bookmarks, comment ranges, permissions, `w:proofErr`), or a `w:tr` any child but
+  `w:tblPrEx`, `w:trPr`, `w:tc` and range markup. Nor when the reader may read other properties
+  than a viewer applies: a second `w:tblPr`, `w:trPr` or `w:tcPr`; a hidden row (`w:hidden`); a
+  row inserted or deleted as a tracked change (`w:trPr/w:ins`, `w:trPr/w:del`); a tracked cell
+  change (`w:cellIns`, `w:cellDel`, `w:cellMerge`). The reader's properties are read from every
+  `w:trPr` and `w:tcPr`, and every `w:gridSpan` in them, not the first only;
 - a cell the layout walk cannot place in the reader's model;
 - a header-row cell the workbook reader does not render, in the listed columns or after them
   (a formula with no cached value, an error);
@@ -937,6 +947,25 @@ Fail closed. A check answers unknown (the task: `uncertain`) when it cannot judg
     2, B1), or one run's properties hold two shadings, the colour shown is not the one read, so
     neither a shading nor its absence counts (unknown);
   - if one run's properties hold two highlights, no highlight value counts (unknown);
+  - likewise where the reader and a viewer may take different properties, anywhere in those
+    parts (#1419):
+    - a WordprocessingML element holds two of a container the pinned reader takes only the
+      first of (`w:rPr`, `w:pPr`, `w:rStyle`, `w:pStyle`, `w:basedOn`, `w:docDefaults`,
+      `w:rPrDefault`, `w:pPrDefault`), while a viewer may apply another (LibreOffice 24.2
+      applies the last `w:rPr`, `w:pPr`, `w:rStyle` and `w:pStyle`: #1415 round 3); or two
+      styles share a `w:styleId`, where the reader keeps the last (B2);
+    - a style that is not a paragraph style (`w:type` other than `paragraph`; a style with no
+      type is a paragraph style, as the reader takes it) shows a highlight (any `w:highlight`
+      in its `w:rPr` but `none`, a missing value included): Word draws a character style's
+      highlight, LibreOffice drops it on import (B3);
+    - any `w:rStyle` in those parts names a style whose `w:basedOn` chain reaches a style that
+      shows a highlight: the reader applies whatever style a run names, a viewer only a
+      character style (B3);
+    - a `w:rPr` holds an element outside the main WordprocessingML namespace, such as
+      `mc:AlternateContent` or a `w14:` element. The pinned reader does no markup-compatibility
+      processing, so a highlight or shading inside one is read by no one (#1415 round 3, note 2).
+      Word writes `w14:` run properties (for example `w14:ligatures` in the document defaults),
+      so `docx.highlight` on such a file answers unknown;
 - an occurrence of the highlight's `text` in a footnote, endnote or comment, where the reader
   keeps no formatting. A note's tabs, breaks and hyphens read as the body reader reads them (tab
   and `ptab` a tab, `br` and `cr` a line feed, a page break a form feed, a no-break hyphen `-`,
