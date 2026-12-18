@@ -52,6 +52,11 @@ import { SEED_PREFIX } from "../gate/osworld-instruction.ts";
 
 /** A seed path the gate accepts, used only to ask whether a spec could name a seed. */
 const PROBE_SEED = `${SEED_PREFIX}home/user/probe`;
+/**
+ * The state file passed with the probe. It differs from `PROBE_SEED`, so a `stateFiles` list
+ * holds `PROBE_SEED` only when the family reads the probe seed itself (#1390 note 3, V15).
+ */
+const PROBE_STATE_FILE = "osworld/home/user/probe-state";
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -64,9 +69,24 @@ type Family = NonNullable<ReturnType<typeof FAMILIES.get>>;
  * and then read that seed as evidence: the case the seed rule exists for.
  */
 function wouldReadSeed(family: Family, fields: Record<string, unknown>): boolean {
-  const withSeed = { ...fields, seed: PROBE_SEED };
+  return readsProbeSeed(family, { ...fields, seed: PROBE_SEED });
+}
+
+/** Whether the family accepts `withSeed` (which holds `PROBE_SEED`) and then reads that seed. */
+function readsProbeSeed(family: Family, withSeed: object): boolean {
   if (family.checkSpec(withSeed) !== undefined) return false;
-  return (family.stateFiles?.(withSeed, PROBE_SEED) ?? []).includes(PROBE_SEED);
+  return (family.stateFiles?.(withSeed, PROBE_STATE_FILE) ?? []).includes(PROBE_SEED);
+}
+
+/**
+ * The spec as the gate reads it, with `PROBE_SEED` in place of whatever `seed` it holds: the
+ * gate lists unknown fields with `Object.keys` (here only `seed`) and reads every other field by
+ * property access, so through the spec's own properties of any kind and its prototype chain.
+ */
+function gateView(spec: object): object {
+  return Object.create(spec, {
+    seed: { value: PROBE_SEED, enumerable: true, writable: false, configurable: false },
+  });
 }
 
 /**
@@ -76,13 +96,21 @@ function wouldReadSeed(family: Family, fields: Record<string, unknown>): boolean
  *   the family would accept, with a seed, either its own enumerable properties or its `for…in`
  *   view (own and inherited enumerable), and then read that seed. Such a spec could carry its
  *   seed, or the fields that make it need one, on its prototype (#1264 note 5a).
+ * - A spec whose own enumerable properties name a `seed` (not `undefined`) and pass the gate's
+ *   `checkSpec` as they are is judged on those properties alone, and passes.
  * - Otherwise a spec whose own enumerable properties omit `seed` (or set it to `undefined`)
  *   while the gate would accept the same properties with a seed and read it is refused.
+ * - Otherwise the spec is judged as the gate reads it (`gateView`: unknown fields by
+ *   `Object.keys`, every field by property access, so through non-enumerable own properties,
+ *   getters and the prototype chain), with a probe seed in place of its `seed`. If the gate
+ *   would accept that and read the seed, it is refused: the gate would read a seed, or decide
+ *   without one, on fields the two views above never saw (#1420: an all-inherited spec with an
+ *   extra inherited key, inherited or own non-enumerable fields, prototype getters).
  *
  * The prototype itself is not judged: a class instance with own data fields, or a plain object
  * from another realm, is treated as its own enumerable properties, and a family that never
- * reads a seed is never refused here. A spec the gate refuses outright is left to
- * `buildRegistry` (it is undecidable either way).
+ * reads a seed is never refused here. A spec the gate would refuse in all three views, even
+ * with a seed, is left to `buildRegistry` (it is undecidable either way).
  */
 export function missingSeedProblem(familyId: string, spec: unknown): string | undefined {
   const family = FAMILIES.get(familyId);
@@ -100,11 +128,18 @@ export function missingSeedProblem(familyId: string, spec: unknown): string | un
   if (inherited && (wouldReadSeed(family, own) || wouldReadSeed(family, view))) {
     return "spec must not inherit enumerable properties: a done-check that reads a sealed seed must hold its seed and fields as own properties";
   }
-  if (Object.hasOwn(own, "seed") && own.seed !== undefined) return undefined;
-  if (family.checkSpec(own) !== undefined) return undefined;
-  // Only a family that would then read the seed as evidence needs one.
-  if (!wouldReadSeed(family, own)) return undefined;
-  return "spec.seed is required: a done-check with checks on a document must name its sealed seed, or the gate cannot compare the saved document with the untouched one";
+  const ownOk = family.checkSpec(own) === undefined;
+  if (Object.hasOwn(own, "seed") && own.seed !== undefined) {
+    if (ownOk) return undefined;
+  } else if (ownOk && wouldReadSeed(family, own)) {
+    // Only a family that would then read the seed as evidence needs one.
+    return "spec.seed is required: a done-check with checks on a document must name its sealed seed, or the gate cannot compare the saved document with the untouched one";
+  }
+  // The gate's own view of the spec (#1420): fields the two views above never judged.
+  if (readsProbeSeed(family, gateView(spec))) {
+    return "spec must hold the fields the gate reads as own enumerable properties: a done-check that reads a sealed seed must not take its seed or fields from non-enumerable properties, getters or its prototype";
+  }
+  return undefined;
 }
 
 const key = (path: string) => path.toLowerCase();

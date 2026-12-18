@@ -175,22 +175,37 @@ decidable is answered only by the gate's own `buildRegistry`. A spec it refuses 
 The planner adds two fail-closed rules (`src/planner/seal.ts`, outer-loop ruling 2026-12-10).
 They only ever withhold `verified`, never grant it:
 
-- **A done-check that could name a seed must name one.** The rule applies where the gate would
-  accept the spec with a `seed` and would then read it, judged on the spec's own enumerable
-  properties or on its `for…in` view (own and inherited enumerable properties). There:
-  - a spec with any inherited enumerable property is refused, even with an own `seed`, so a
-    `seed` or other fields on a hand-built spec's prototype (including an all-inherited spec)
-    cannot pass;
-  - a spec without an own enumerable `seed` whose value is not `undefined` is refused (so a
-    non-enumerable `seed` or an own `seed: undefined` cannot pass).
+- **A done-check that could name a seed must name one.** The rule asks the gate's own
+  `checkSpec` whether it would accept the spec with a probe `seed` in place of its own, and
+  whether it would then read that seed. It asks this of three views of the spec: its own
+  enumerable properties; its `for…in` view (own and inherited enumerable properties); and the
+  gate's view, which is how the gate itself reads a spec (unknown fields by `Object.keys`, every
+  field by property access, so through non-enumerable properties, getters and the prototype
+  chain). Where the gate would read the seed:
+  - a spec with any inherited enumerable property is refused, even with an own `seed`, when
+    the first or second view would read it;
+  - a spec without an own enumerable `seed` whose value is not `undefined` is refused when the
+    first view would read it (so a non-enumerable `seed` or an own `seed: undefined` cannot
+    pass);
+  - any other spec is refused when the gate's view would read it, unless its own enumerable
+    properties hold a `seed` that is not `undefined` and pass `checkSpec` exactly as they are.
+    So a hand-built spec cannot take its `seed` or the fields that make it need one from its
+    prototype, from non-enumerable properties or from prototype getters: an all-inherited spec
+    (with an extra inherited key or not, with a seed or not), every field inherited or own and
+    non-enumerable, and a class whose fields are prototype getters are all refused. An own
+    `seed` the gate would refuse (one outside the seal folder, say) is refused here too.
 
-  The prototype itself is not judged: a class instance with own data fields, or a plain object
-  from another realm, is treated as its own enumerable properties. A family that never reads a
-  seed (`todo-items`, for one) is never refused by this rule. A Proxy that lies about its keys
-  or prototype is outside it; `approvePlan` throws on one (`structuredClone` cannot copy it).
-  JSON specs hold only own data, so for them only the second point arises: `parsePlan` refuses
-  a step without its seed (`DONE_CHECK_UNDECIDABLE`, exit 7), and `--plan`, `--recorded` and
-  `--approvals` all stop before anything is registered. `approvePlan` judges its own
+  A prototype is not refused as such: a class instance with own data fields, a plain object from
+  another realm, and an own-data spec on an empty custom prototype pass on their own enumerable
+  properties, as does an own enumerable getter `seed`. A family that never reads a seed
+  (`todo-items`, for one) is never refused by this rule, whatever its shape. A spec whose
+  getters answer differently on each read, or a Proxy that lies about its keys or prototype, is
+  outside the rule; `approvePlan` throws on such a Proxy (`structuredClone` cannot copy it).
+  JSON specs hold only own enumerable data, so for them the gate's view is their own
+  properties: `parsePlan` first asks the gate to register the step (`DONE_CHECK_UNDECIDABLE`
+  for a spec it refuses, an invalid seed among them) and then refuses a step without its seed
+  (`DONE_CHECK_UNDECIDABLE`, exit 7), and `--plan`, `--recorded` and `--approvals` all stop
+  before anything is registered. `approvePlan` judges its own
   `structuredClone` of a hand-built plan, which keeps only own enumerable data. So it never
   sees an inherited property or a custom prototype, and does not refuse those shapes as such:
   it refuses (`PLAN_INVALID`) a copy that lacks the seed the gate would read or is otherwise
