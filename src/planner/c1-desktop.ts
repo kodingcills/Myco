@@ -110,7 +110,10 @@
  *   chord names missing, or with another held, and did not save, halts
  *   `guest-chord-modifiers-wrong`. A key that names a modifier whose trace cannot confirm it,
  *   and that was not a Save that took, halts `guest-chord-unverified` (#1361), unless #1348's
- *   halt already fired.
+ *   halt already fired, or (#1410) the hook recorded no event at all (blind) and the trace
+ *   shows the chord's own effect, one the key with a modifier dropped cannot have, with the
+ *   modifiers held read and only its own (#1436; `chordProof`, `chordEffectSeen`; logged as
+ *   `effectSeen`).
  * - **Keys as Cua takes them (#1344, key probe 3, 2026-12-17).** Cua's `press_key` takes one key
  *   name in `key` and the modifiers apart in `modifiers`; the harness sent `key: "ctrl+s"`, and
  *   Cua's foreground delivery typed a plain `s` into the cell, so no Save ever saved. The channel
@@ -506,6 +509,13 @@ export interface C1KeyTraceRecord extends C1KeyTrace {
   /** Whether the key is known to have reached Calc, from every reading (#1344 rule 3). */
   readonly arrival: C1KeyArrival;
   /**
+   * #1410: whether the trace shows the chord's own effect (`chordEffectSeen`): true seen, false
+   * not seen, null when the chord has no effect rule. Only true lifts `guest-chord-unverified`.
+   * #1436: false whenever the hook recorded any event (it was not blind), or a modifier beyond
+   * the chord's own was read held, or the modifiers held were not read, whatever Calc showed.
+   */
+  readonly effectSeen: boolean | null;
+  /**
    * Whether the host had a typed edit pending in the cell editor at the key (a `type_text` or
    * printable key with no committing key since: the save check's own reading).
    */
@@ -621,7 +631,10 @@ export type C1GuestSetupStage = (typeof C1_GUEST_SETUP_STAGES)[number];
  *    agent's. It is checked before `guest-save-not-taken`, which it makes specific.
  *  - `guest-chord-unverified` (#1361 round 1): a foreground chord that names a modifier whose
  *    modifiers the guest's key trace could not confirm (`hook-saw-none` or `unreadable`, or a
- *    trace record off the closed lists), and whose effect was not verified (a Save that took).
+ *    trace record off the closed lists), and whose effect was not verified (a Save that took,
+ *    or, #1410, for `hook-saw-none` only and only when the hook recorded no event at all, the
+ *    chord's own effect read in its trace with the modifiers held read and only its own:
+ *    `chordEffectSeen`).
  *    The harness cannot say Calc got the key the policy judged: never the agent's. It is checked
  *    after `guest-save-not-taken`, which names an observed fault and so stays the code for a
  *    Save seen not to take with no dialog listed.
@@ -997,6 +1010,122 @@ export function namesModifier(key: string): boolean {
 }
 
 /**
+ * How a chord that names a modifier is confirmed delivered when the key hook cannot confirm its
+ * modifiers (#1410). The hook is blind to some keys that land (key probe 3, #1344; key probe 4,
+ * #1409), so a chord also counts when Calc shows an effect that the chord has and that the same
+ * key with a named modifier dropped cannot have. Each rule reads what the key trace already
+ * takes, before the key (the cell and flag before the foreground raise, the modifiers held when
+ * the trace starts) and right after Cua answers:
+ * - `save`: Ctrl+S, by the save check (#1344, #1408), never here;
+ * - `cell`: Ctrl+Z, Ctrl+Y, Ctrl+X, Ctrl+V. The selection was one cell before the key, and the
+ *   active cell's content or its address changed (an undo moves the cursor back to the cell it
+ *   reverted; a paste can leave a range selected). With Ctrl dropped, the key is a plain letter,
+ *   which only opens the cell editor: Calc's cell keeps its content and address until a commit
+ *   (key probe 4's `x`: modified false to false, the cell unchanged);
+ * - `selection`: Ctrl+A. One cell selected before, a range after. A plain `a` selects nothing;
+ * - `modified`: Ctrl+B, Ctrl+I, Ctrl+U. Calc's modified flag read false before and true after.
+ *   A plain letter in the cell editor leaves the flag false (key probe 4's `x`);
+ * - `hook`: every other allowed chord. Its effect is also the effect of the key with a modifier
+ *   dropped, or the harness has no reading of it: Ctrl+C (the clipboard), Ctrl+Shift+Z (with
+ *   Shift dropped it is Ctrl+Z), Ctrl or Ctrl+Shift with an arrow, Home, End, PageUp or PageDown
+ *   (the plain key moves the cell too, and the address is only a digest), Ctrl+Backspace and
+ *   Ctrl+Delete, and every Shift-only chord (Cua clicks the model's point before a Shift-only
+ *   chord, Rule 2 of #1408, and that click alone can change the cell and the selection).
+ * A chord is sent to Windows with Ctrl in Meta's place (`c1GuestKey`), so the key as sent is the
+ * one read here. A key that names no modifier needs no confirmation (null). An effect counts only
+ * when the hook recorded no event at all, and the trace read the modifiers held and they are the
+ * chord's own (#1436: `hookBlindWithOwnModifiers`): a hook that recorded any event was not blind,
+ * and its verdicts decide alone; an extra modifier makes the key another chord; and a chord
+ * whose modifiers were not read (`unreadable`) is never lifted.
+ */
+export type C1ChordProof = "save" | "cell" | "selection" | "modified" | "hook";
+
+const PROOF_WITH_CTRL: Readonly<Record<string, C1ChordProof>> = {
+  "char:s": "save",
+  "char:z": "cell",
+  "char:y": "cell",
+  "char:x": "cell",
+  "char:v": "cell",
+  "char:a": "selection",
+  "char:b": "modified",
+  "char:i": "modified",
+  "char:u": "modified",
+};
+
+/** The chord's `C1ChordProof`, from the key as sent; null for a key that names no modifier. */
+export function chordProof(sentKey: string): C1ChordProof | null {
+  if (!namesModifier(sentKey)) return null;
+  const chord = parseGuestChord(sentKey);
+  if (chord === null) return null;
+  if (chord.mods.size !== 1 || !chord.mods.has("ctrl")) return "hook";
+  return Object.hasOwn(PROOF_WITH_CTRL, chord.key)
+    ? (PROOF_WITH_CTRL[chord.key] as C1ChordProof)
+    : "hook";
+}
+
+/** A reading of one cell (not a range, and not "no selection"). */
+const oneCell = (snap: C1KeyTrace["cellBefore"]): boolean =>
+  snap !== null && snap.kind !== "range" && snap.kind !== "none";
+
+/**
+ * Whether the effect may count at all: the hook was blind, and the modifiers held were read and
+ * are only the chord's own (#1436).
+ * - **Blind (round 3, G1).** The effect rule exists for one case only, a hook that is blind. Key
+ *   probes 3 and 4 showed that a blind hook records no event at all for a delivered foreground
+ *   key. So the hook must have recorded no event (`events` read and empty) and none past the cap
+ *   (`overflow` read and 0). Any recorded event (the key, another key, any modifier, down or up)
+ *   means the hook was not blind, and the hook-based verdicts decide alone: a key seen going down
+ *   with Ctrl is another chord (Ctrl+Y is a redo; Ctrl+X, Ctrl+V, Ctrl+A, Ctrl+I, Ctrl+U each
+ *   show an effect a rule accepts), and so is a plain Enter, which commits and moves the cursor.
+ * - **Only its own modifiers held (round 1, F1).** Calc gets the key with every modifier held, so
+ *   an extra one makes it another chord, whose effect can be the one the rule reads: Ctrl+Z with
+ *   Shift held is Ctrl+Shift+Z, a redo, and Ctrl+Y with Shift held is Ctrl+Shift+Y, Calc's Repeat,
+ *   which writes into the active cell. The modifiers held must have been read before the key and
+ *   after Cua answered (`modsBefore`, `modsAfter` not null), and neither may hold one outside the
+ *   chord's own. `modsAfter` is required too because `modsBefore` is read when the trace starts:
+ *   a modifier pressed after that and still held at the stop reading (a stuck one) reaches the
+ *   key and shows only there; a correct chord's own Ctrl is allowed in it.
+ * A missing reading fails either test.
+ */
+function hookBlindWithOwnModifiers(sentKey: string, trace: C1KeyTrace): boolean {
+  const chord = parseGuestChord(sentKey);
+  if (chord === null) return false;
+  if (trace.events === null || trace.events.length !== 0 || trace.overflow !== 0) return false;
+  const own = new Set<string>([...chord.mods].map((m) => (m === "meta" ? "win" : m)));
+  if (trace.modsBefore === null || trace.modsAfter === null) return false;
+  return [...trace.modsBefore, ...trace.modsAfter].every((m) => own.has(m));
+}
+
+/**
+ * Whether the key trace shows the effect `C1ChordProof` names for the key as sent (#1410): true
+ * when seen, false when the chord has an effect rule and the trace does not show it (a reading
+ * missing counts as not seen), null when the chord has no effect rule (`save`, `hook`, or a key
+ * that names no modifier). Only `true` ever lifts `guest-chord-unverified`. #1436: an effect
+ * counts only when the hook recorded no event at all (`events` empty, `overflow` 0) and the
+ * modifiers held were read before and after the key and are the chord's own
+ * (`hookBlindWithOwnModifiers`); otherwise it is false, as the hook was not blind (its verdicts
+ * decide alone) or the effect may be another chord's.
+ */
+export function chordEffectSeen(sentKey: string, trace: C1KeyTrace): boolean | null {
+  const proof = chordProof(sentKey);
+  if (proof !== "cell" && proof !== "selection" && proof !== "modified") return null;
+  if (!hookBlindWithOwnModifiers(sentKey, trace)) return false;
+  switch (proof) {
+    case "cell":
+      return (
+        oneCell(trace.cellBefore) &&
+        trace.cellAfter !== null &&
+        trace.cellAfter.kind !== "none" &&
+        (trace.cellSame === false || trace.cellMoved === true)
+      );
+    case "selection":
+      return oneCell(trace.cellBefore) && trace.cellAfter?.kind === "range";
+    case "modified":
+      return trace.modifiedBefore === false && trace.modifiedAfter === true;
+  }
+}
+
+/**
  * The screenshot after a Save (#1430). The screenshot the agent is shown at the turn after a Save
  * chord it sent (`chordEffect` `save`, as the policy counts it) is kept on the host, next to the
  * run's trace, so the next live run shows what the agent saw after saving. Each kept image is at
@@ -1224,6 +1353,7 @@ function c1Desktop(
               ...trace,
               modifier: chordModifier(sent.key, trace.events, trace.modsBefore),
               arrival: keyArrival(trace),
+              effectSeen: chordEffectSeen(sent.key, trace),
               editPending: pendingEdit,
             });
       let windowsAfter: C1WindowsRecord = null;
@@ -1358,13 +1488,22 @@ function c1Desktop(
       // harness cannot say the key the policy judged is the key Calc got: a delivery fault with
       // its own code, never the agent's. Checked after #1348's halt, which names an observed
       // fault and so stays the more specific code for a Save seen not to take with no dialog.
+      // #1410: a chord whose own effect the trace shows (`effectSeen`, `chordEffectSeen`) is
+      // delivered: the effect is one the key with a modifier dropped cannot have. Only a seen
+      // effect lifts the halt; a reading that is missing, or a chord with no effect rule, halts.
+      // A record off the closed lists has no readings, so it still halts. #1436: only
+      // `hook-saw-none` can be lifted, and only when the hook recorded no event at all (`events`
+      // empty, `overflow` 0: a blind hook) and the modifiers held were read and are the chord's
+      // own (`chordEffectSeen` checks both); `unreadable` (no reading of the modifiers held, or
+      // no trace) always halts, since an unread extra modifier makes it another chord.
       if (
         saveTaken !== true &&
         sent !== undefined &&
         namesModifier(sent.key) &&
         (chord === null
           ? delivered.deliveryMode === "foreground" && delivered.keyTrace !== undefined
-          : chord.modifier === "hook-saw-none" || chord.modifier === "unreadable")
+          : chord.modifier === "unreadable" ||
+            (chord.modifier === "hook-saw-none" && chord.effectSeen !== true))
       )
         throw c1HarnessFault("guest-chord-unverified");
       // #1430: a Save chord went through; the next screenshot is the one the agent sees after it.
