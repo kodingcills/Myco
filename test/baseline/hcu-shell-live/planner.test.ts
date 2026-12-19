@@ -167,6 +167,60 @@ describe("no API-key path", () => {
     const e = await haltOf(stream(init({ model: "claude-opus-5-5" }), result('{"claim":"done"}')));
     expect((e as PlannerHalt).code).toBe("planner-model-mismatch");
   });
+  // #1321 item 5: check EVERY system/init event, not only the first.
+  it("halts planner-model-mismatch when a second or third system/init event names another model", async () => {
+    const second = await haltOf(
+      stream(init(), init({ model: "claude-opus-5-5" }), result('{"claim":"done"}')),
+    );
+    expect(second).toBeInstanceOf(PlannerHalt);
+    expect((second as PlannerHalt).code).toBe("planner-model-mismatch");
+
+    const third = await haltOf(
+      stream(init(), init(), init({ model: "claude-haiku-5-5" }), result('{"claim":"done"}')),
+    );
+    expect(third).toBeInstanceOf(PlannerHalt);
+    expect((third as PlannerHalt).code).toBe("planner-model-mismatch");
+  });
+  it("halts planner-model-mismatch when a later system/init omits model or has a non-string model", async () => {
+    for (const bad of [
+      { type: "system", subtype: "init", apiKeySource: "none" },
+      { type: "system", subtype: "init", apiKeySource: "none", model: null },
+      { type: "system", subtype: "init", apiKeySource: "none", model: 42 },
+    ]) {
+      const e = await haltOf(stream(init(), bad, result('{"claim":"done"}')));
+      expect(e).toBeInstanceOf(PlannerHalt);
+      expect((e as PlannerHalt).code).toBe("planner-model-mismatch");
+    }
+  });
+  it("halts planner-auth-source-unknown when a later system/init omits apiKeySource (even if first init had another model)", async () => {
+    const missingAfterOk = await haltOf(
+      stream(init(), { type: "system", subtype: "init", model: HCU_PLANNER_MODEL }, result("x")),
+    );
+    expect(missingAfterOk).toBeInstanceOf(PlannerHalt);
+    expect((missingAfterOk as PlannerHalt).code).toBe("planner-auth-source-unknown");
+
+    const missingAfterMismatch = await haltOf(
+      stream(
+        init({ model: "claude-opus-5-5" }),
+        { type: "system", subtype: "init", model: HCU_PLANNER_MODEL },
+        result("x"),
+      ),
+    );
+    expect(missingAfterMismatch).toBeInstanceOf(PlannerHalt);
+    expect((missingAfterMismatch as PlannerHalt).code).toBe("planner-auth-source-unknown");
+  });
+  it("halts planner-api-key-path when a later system/init names a non-none apiKeySource", async () => {
+    const e = await haltOf(
+      stream(init(), init({ apiKeySource: "ANTHROPIC_API_KEY" }), result('{"claim":"done"}')),
+    );
+    expect(e).toBeInstanceOf(PlannerHalt);
+    expect((e as PlannerHalt).code).toBe("planner-api-key-path");
+  });
+  it("accepts multiple system/init events when every one reports apiKeySource none and the requested model", () => {
+    const decision = '{"claim":"done"}';
+    const r = readPlannerCall(stream(init(), init(), result(decision)), "", 0, price);
+    expect(r.text).toBe(decision);
+  });
 });
 
 describe("auth, credit, billing, quota and usage-limit faults fail closed (round 2, D1)", () => {

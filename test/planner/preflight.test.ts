@@ -11,9 +11,24 @@
  * leave a marker file, which must stay absent.
  */
 import { spawnSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, readdirSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { dirname, join } from "node:path";
 import { afterAll, describe, expect, it, vi } from "vitest";
+import { PLANNER_ARGV, PLANNER_FIXED_ENV } from "../../src/baseline/hcu-shell-live/planner.ts";
+import {
+  API_CREDENTIAL_NAMES,
+  CHILD_ENV_ALLOWLIST,
+  childEnv,
+  type SpawnFn,
+} from "../../src/pilot/claude-cli.ts";
 import {
   C1_PREFLIGHT_STAGES,
   type C1GuestTransport,
@@ -29,7 +44,17 @@ import {
   PREFLIGHT_RESULT_SCHEMA,
   planRunMain,
   planRunProcess,
+  type SubscriptionSeam,
 } from "../../src/planner/cli.ts";
+import { LIVE_MODEL } from "../../src/planner/live-agent.ts";
+import {
+  fakeClaude,
+  init,
+  okReply,
+  result,
+  stream,
+  useClaudeTrap,
+} from "../baseline/hcu-shell-live/helpers.ts";
 import { STALE_AGENT_MANIFEST, testManifestHash } from "../helpers/agent-manifest.ts";
 import {
   agentProcessAnswer,
@@ -44,6 +69,7 @@ const network = vi.fn(() => {
   throw new Error("network access in a preflight test");
 });
 vi.stubGlobal("fetch", network);
+useClaudeTrap();
 for (const name of ["ANTHROPIC_API_KEY", "MYCO_ANTHROPIC_KEY_FILE", "MYCO_AGENT_TOKEN"])
   delete process.env[name];
 
@@ -721,4 +747,560 @@ describe("myco plan preflight from the process entry", () => {
     );
     expect(existsSync(ws.marker)).toBe(false);
   }, 30_000);
+});
+
+describe("#1321 item 3: opt-in --probe-subscription on myco plan preflight", () => {
+  const SECRET_VALUE = "dummy-env-secret-value-must-never-leak";
+  const REPLY_CANARY = "SECRET_PROBE_REPLY_CANARY_987654";
+  const CLEAN_ENV: Record<string, string> = {
+    HOME: "/home/operator",
+    PATH: "/usr/bin",
+    LANG: "C.UTF-8",
+    MYCO_AGENT_TOKEN: TOKEN,
+    UNRELATED_SECRET: SECRET_VALUE,
+  };
+
+  function makeWorkdirs() {
+    const made: string[] = [];
+    const removed: string[] = [];
+    return {
+      made,
+      removed,
+      workdir: {
+        make: () => {
+          const dir = tempDir("myco-preflight-sub-cwd-");
+          made.push(dir);
+          return dir;
+        },
+        remove: (dir: string) => {
+          removed.push(dir);
+          rmSync(dir, { recursive: true, force: true });
+        },
+      },
+    };
+  }
+
+  function subSeam(
+    claude: ReturnType<typeof fakeClaude>,
+    env: Record<string, string | undefined> = CLEAN_ENV,
+    dirs = makeWorkdirs(),
+    extra: Partial<SubscriptionSeam> = {},
+  ): SubscriptionSeam {
+    return {
+      spawn: claude.spawn,
+      command: "claude",
+      envNames: Object.keys(env),
+      childEnv: childEnv(env, CHILD_ENV_ALLOWLIST),
+      workdir: dirs.workdir,
+      ...extra,
+    };
+  }
+
+  it("plain preflight without --probe-subscription makes zero model calls and is byte-for-byte unchanged even when a subscription seam is handed in", async () => {
+    const ws = workspace();
+    const hostPlain = fakeGuest(ws.vmDir);
+    const plain = await preflight(ws, okArgs(ws), { preflight: hostPlain.guest.preflight });
+
+    const wsWithSeam = workspace();
+    const hostWithSeam = fakeGuest(wsWithSeam.vmDir);
+    const claude = fakeClaude([okReply('{"claim":"failure"}')]);
+    const dirs = makeWorkdirs();
+    // Even with an API-key env var in the unused subscription seam, plain preflight ignores it.
+    const withSeam = await preflight(wsWithSeam, okArgs(wsWithSeam), {
+      preflight: hostWithSeam.guest.preflight,
+      subscription: subSeam(claude, { ...CLEAN_ENV, ANTHROPIC_API_KEY: SECRET_VALUE }, dirs),
+    });
+
+    expect(withSeam.code).toBe(0);
+    expect(withSeam.out).toBe(plain.out);
+    expect(withSeam.err).toBe(plain.err);
+    expect(withSeam.doc).not.toHaveProperty("subscription");
+    expect(withSeam.doc.passed).toEqual([...C1_PREFLIGHT_STAGES]);
+    expect(claude.calls).toEqual([]);
+    expect(dirs.made).toEqual([]);
+  });
+
+  it("--probe-subscription happy path: verifies env, guest, apiKeySource none and LIVE_MODEL; removes workdir; never leaks secrets or reply text", async () => {
+    for (const replyText of ['{"claim":"failure"}', `OK ${REPLY_CANARY}`]) {
+      const ws = workspace();
+      const host = fakeGuest(ws.vmDir);
+      const claude = fakeClaude([okReply(replyText)]);
+      const dirs = makeWorkdirs();
+      const r = await preflight(ws, [...okArgs(ws), "--probe-subscription"], {
+        preflight: host.guest.preflight,
+        subscription: subSeam(claude, CLEAN_ENV, dirs),
+      });
+      expect(r.code).toBe(PLAN_PREFLIGHT_EXIT.READY);
+      expect(r.doc).toEqual({
+        schema: PREFLIGHT_RESULT_SCHEMA,
+        exit: { code: 0, name: "READY" },
+        passed: [...C1_PREFLIGHT_STAGES, "subscription-probe"],
+        failed: null,
+        agent: { expected: AT_COMMIT, reported: AT_COMMIT, match: true },
+        subscription: {
+          ok: true,
+          requestedModel: LIVE_MODEL,
+          servedModels: [LIVE_MODEL],
+          apiKeySource: "none",
+          haltCode: null,
+        },
+      });
+      expect(r.err).toBe("myco plan preflight: READY (exit 0)\n");
+      expect(claude.calls).toHaveLength(1);
+      expect(claude.calls[0]?.command).toBe("claude");
+      expect(claude.calls[0]?.args).toEqual(PLANNER_ARGV);
+      expect(claude.calls[0]?.env).toEqual({
+        HOME: CLEAN_ENV.HOME,
+        PATH: CLEAN_ENV.PATH,
+        LANG: CLEAN_ENV.LANG,
+        ...PLANNER_FIXED_ENV,
+      });
+      expect(dirs.made).toHaveLength(1);
+      expect(dirs.removed).toEqual(dirs.made);
+      expect(existsSync(dirs.made[0] as string)).toBe(false);
+      for (const forbidden of [TOKEN, SECRET_VALUE, REPLY_CANARY, dirs.made[0] as string]) {
+        expect(r.out).not.toContain(forbidden);
+        expect(r.err).not.toContain(forbidden);
+      }
+    }
+  });
+
+  it.each(API_CREDENTIAL_NAMES)(
+    "--probe-subscription with %s set in parent env: exit 11 api-key-path-configured, zero guest or claude calls, value never leaked",
+    async (name) => {
+      const ws = workspace();
+      const host = fakeGuest(ws.vmDir);
+      const claude = fakeClaude([okReply('{"claim":"failure"}')]);
+      const dirs = makeWorkdirs();
+      const r = await preflight(ws, [...okArgs(ws), "--probe-subscription"], {
+        preflight: host.guest.preflight,
+        subscription: subSeam(claude, { ...CLEAN_ENV, [name]: SECRET_VALUE }, dirs),
+      });
+      expect(r.code).toBe(PLAN_RUN_EXIT.HARNESS_HALT);
+      expect(r.doc).toEqual({
+        schema: PREFLIGHT_RESULT_SCHEMA,
+        exit: { code: 11, name: "SUBSCRIPTION_NOT_READY" },
+        passed: [],
+        failed: "subscription-probe",
+        agent: null,
+        subscription: {
+          ok: false,
+          requestedModel: LIVE_MODEL,
+          servedModels: [],
+          apiKeySource: null,
+          haltCode: "api-key-path-configured",
+        },
+      });
+      expect(r.err).toBe(
+        "myco plan preflight: SUBSCRIPTION_NOT_READY at subscription-probe (api-key-path-configured) (exit 11)\n",
+      );
+      expect(host.log).toEqual([]);
+      expect(claude.calls).toEqual([]);
+      expect(dirs.made).toEqual([]);
+      expect(r.out + r.err).not.toContain(SECRET_VALUE);
+    },
+  );
+
+  it("--probe-subscription when guest fails and env is clean: exit 11 GUEST_NOT_READY, subscription null, zero claude calls", async () => {
+    const ws = workspace();
+    const host = fakeGuest(ws.vmDir, "driver");
+    const claude = fakeClaude([okReply('{"claim":"failure"}')]);
+    const r = await preflight(ws, [...okArgs(ws), "--probe-subscription"], {
+      preflight: host.guest.preflight,
+      subscription: subSeam(claude),
+    });
+    expect(r.code).toBe(PLAN_PREFLIGHT_EXIT.GUEST_NOT_READY);
+    expect(r.doc).toEqual({
+      schema: PREFLIGHT_RESULT_SCHEMA,
+      exit: { code: 11, name: "GUEST_NOT_READY" },
+      passed: [],
+      failed: "driver",
+      agent: null,
+      subscription: null,
+    });
+    expect(claude.calls).toEqual([]);
+  });
+
+  const probeHalts: readonly [
+    string,
+    { stdout: string; stderr?: string; code?: number | null },
+    string,
+    { apiKeySource: "none" | null; servedModels: string[] },
+  ][] = [
+    [
+      "non-none apiKeySource ANTHROPIC_API_KEY",
+      { stdout: stream(init({ apiKeySource: "ANTHROPIC_API_KEY" }), result(REPLY_CANARY)) },
+      "planner-api-key-path",
+      { apiKeySource: null, servedModels: [] },
+    ],
+    [
+      "non-none apiKeySource apiKeyHelper",
+      { stdout: stream(init({ apiKeySource: "apiKeyHelper" }), result(REPLY_CANARY)) },
+      "planner-api-key-path",
+      { apiKeySource: null, servedModels: [] },
+    ],
+    [
+      "missing system/init (unknown auth source)",
+      { stdout: stream(result(REPLY_CANARY)) },
+      "planner-auth-source-unknown",
+      { apiKeySource: null, servedModels: [] },
+    ],
+    [
+      "system/init missing apiKeySource",
+      {
+        stdout: stream(
+          { type: "system", subtype: "init", model: LIVE_MODEL },
+          result(REPLY_CANARY),
+        ),
+      },
+      "planner-auth-source-unknown",
+      { apiKeySource: null, servedModels: [] },
+    ],
+    [
+      "model mismatch on first system/init",
+      { stdout: stream(init({ model: "claude-opus-5-5" }), result(REPLY_CANARY)) },
+      "planner-model-mismatch",
+      { apiKeySource: "none", servedModels: ["claude-opus-5-5"] },
+    ],
+    [
+      "model mismatch on second system/init",
+      {
+        stdout: stream(
+          init({ model: LIVE_MODEL }),
+          init({ model: "claude-opus-5-5" }),
+          result(REPLY_CANARY),
+        ),
+      },
+      "planner-model-mismatch",
+      { apiKeySource: "none", servedModels: ["claude-opus-5-5", LIVE_MODEL].sort() },
+    ],
+    [
+      "model mismatch with free text / path (never recorded or leaked)",
+      { stdout: stream(init({ model: "/secret/host/path free text" }), result(REPLY_CANARY)) },
+      "planner-model-mismatch",
+      { apiKeySource: "none", servedModels: [] },
+    ],
+    [
+      "unparseable stream (transport error)",
+      { stdout: `not json ${REPLY_CANARY}`, stderr: "/secret/stderr/path" },
+      "planner-transport-error",
+      { apiKeySource: null, servedModels: [] },
+    ],
+    [
+      "unclassified error result",
+      {
+        stdout: stream(
+          init(),
+          result(REPLY_CANARY, { is_error: true, subtype: "error_during_execution" }),
+        ),
+        stderr: "/secret/stderr/path",
+        code: 1,
+      },
+      "planner-error-result",
+      { apiKeySource: null, servedModels: [] },
+    ],
+    [
+      "auth 401",
+      {
+        stdout: stream(
+          init(),
+          result(REPLY_CANARY, {
+            is_error: true,
+            subtype: "error_during_execution",
+            api_error_status: 401,
+          }),
+        ),
+        code: 1,
+      },
+      "planner-auth",
+      { apiKeySource: null, servedModels: [] },
+    ],
+    [
+      "billing 402",
+      {
+        stdout: stream(
+          init(),
+          result(REPLY_CANARY, {
+            is_error: true,
+            subtype: "error_during_execution",
+            api_error_status: 402,
+          }),
+        ),
+        code: 1,
+      },
+      "planner-billing",
+      { apiKeySource: null, servedModels: [] },
+    ],
+    [
+      "usage quota",
+      { stdout: stream(init(), result("5-hour limit reached ∙ resets 3pm")) },
+      "planner-usage-limit",
+      { apiKeySource: null, servedModels: [] },
+    ],
+    [
+      "transient 429 (probe does not retry)",
+      { stdout: "", stderr: "API Error: 429 Too Many Requests", code: 1 },
+      "planner-rate-limit",
+      { apiKeySource: null, servedModels: [] },
+    ],
+    [
+      "model refusal",
+      { stdout: stream(init(), result(REPLY_CANARY, { stop_reason: "refusal" })) },
+      "planner-refusal",
+      { apiKeySource: "none", servedModels: [LIVE_MODEL] },
+    ],
+  ];
+
+  it.each(probeHalts)(
+    "--probe-subscription halts fail-closed on %s: exit 11, no leaks",
+    async (_label, bad, haltCode, expected) => {
+      const ws = workspace();
+      const host = fakeGuest(ws.vmDir);
+      const claude = fakeClaude([bad]);
+      const dirs = makeWorkdirs();
+      const r = await preflight(ws, [...okArgs(ws), "--probe-subscription"], {
+        preflight: host.guest.preflight,
+        subscription: subSeam(claude, CLEAN_ENV, dirs),
+      });
+      expect(r.code).toBe(PLAN_RUN_EXIT.HARNESS_HALT);
+      expect(r.doc).toEqual({
+        schema: PREFLIGHT_RESULT_SCHEMA,
+        exit: { code: 11, name: "SUBSCRIPTION_NOT_READY" },
+        passed: [...C1_PREFLIGHT_STAGES],
+        failed: "subscription-probe",
+        agent: { expected: AT_COMMIT, reported: AT_COMMIT, match: true },
+        subscription: {
+          ok: false,
+          requestedModel: LIVE_MODEL,
+          servedModels: expected.servedModels,
+          apiKeySource: expected.apiKeySource,
+          haltCode,
+        },
+      });
+      expect(r.err).toBe(
+        `myco plan preflight: SUBSCRIPTION_NOT_READY at subscription-probe (${haltCode}) (exit 11)\n`,
+      );
+      expect(claude.calls).toHaveLength(1);
+      expect(dirs.removed).toEqual(dirs.made);
+      for (const secret of [
+        REPLY_CANARY,
+        SECRET_VALUE,
+        TOKEN,
+        "/secret/host/path",
+        "/secret/stderr/path",
+      ]) {
+        expect(r.out).not.toContain(secret);
+        expect(r.err).not.toContain(secret);
+      }
+    },
+  );
+
+  it("--probe-subscription halts planner-timeout on a hung call, kills it and removes its workdir", async () => {
+    const ws = workspace();
+    const host = fakeGuest(ws.vmDir);
+    const claude = fakeClaude([{ stdout: "", hang: true }]);
+    const dirs = makeWorkdirs();
+    const r = await preflight(ws, [...okArgs(ws), "--probe-subscription"], {
+      preflight: host.guest.preflight,
+      subscription: subSeam(claude, CLEAN_ENV, dirs, { callTimeoutMs: 5 }),
+    });
+    expect(r.code).toBe(PLAN_RUN_EXIT.HARNESS_HALT);
+    expect(r.doc.subscription).toEqual({
+      ok: false,
+      requestedModel: LIVE_MODEL,
+      servedModels: [],
+      apiKeySource: null,
+      haltCode: "planner-timeout",
+    });
+    expect(claude.signals).toContain("SIGTERM");
+    expect(dirs.made).toHaveLength(1);
+    expect(dirs.removed).toEqual(dirs.made);
+  });
+
+  it("--probe-subscription halts planner-spawn-failed when spawn throws", async () => {
+    const ws = workspace();
+    const host = fakeGuest(ws.vmDir);
+    const dirs = makeWorkdirs();
+    const failingSpawn: SpawnFn = () => {
+      throw new Error("ENOENT /secret/bin/claude");
+    };
+    const r = await preflight(ws, [...okArgs(ws), "--probe-subscription"], {
+      preflight: host.guest.preflight,
+      subscription: {
+        spawn: failingSpawn,
+        command: "claude",
+        envNames: Object.keys(CLEAN_ENV),
+        childEnv: childEnv(CLEAN_ENV, CHILD_ENV_ALLOWLIST),
+        workdir: dirs.workdir,
+      },
+    });
+    expect(r.code).toBe(PLAN_RUN_EXIT.HARNESS_HALT);
+    expect(r.doc.subscription).toEqual({
+      ok: false,
+      requestedModel: LIVE_MODEL,
+      servedModels: [],
+      apiKeySource: null,
+      haltCode: "planner-spawn-failed",
+    });
+    expect(r.out + r.err).not.toContain("/secret/bin/claude");
+    expect(dirs.removed).toEqual(dirs.made);
+  });
+
+  it("usage errors (exit 3, nothing reached): duplicate --probe-subscription, unexpected values, missing or malformed seam", async () => {
+    const ws = workspace();
+    const host = fakeGuest(ws.vmDir);
+    const claude = fakeClaude([okReply('{"claim":"failure"}')]);
+
+    // Duplicate flag
+    const dup = await preflight(
+      ws,
+      [...okArgs(ws), "--probe-subscription", "--probe-subscription"],
+      {
+        preflight: host.guest.preflight,
+        subscription: subSeam(claude),
+      },
+    );
+    expect(dup.code).toBe(PLAN_PREFLIGHT_EXIT.USAGE);
+    expect(dup.out).toBe("");
+    expect(dup.err).toBe(
+      `myco plan preflight: --probe-subscription given twice\n${PLAN_PREFLIGHT_USAGE}`,
+    );
+
+    // Unexpected value (separate arg or =value)
+    for (const extra of [["--probe-subscription", "true"], ["--probe-subscription=true"]]) {
+      const badVal = await preflight(ws, [...okArgs(ws), ...extra], {
+        preflight: host.guest.preflight,
+        subscription: subSeam(claude),
+      });
+      expect(badVal.code).toBe(PLAN_PREFLIGHT_EXIT.USAGE);
+      expect(badVal.out).toBe("");
+    }
+
+    // Missing subscription seam
+    const noSeam = await preflight(ws, [...okArgs(ws), "--probe-subscription"], {
+      preflight: host.guest.preflight,
+    });
+    expect(noSeam.code).toBe(PLAN_PREFLIGHT_EXIT.USAGE);
+    expect(noSeam.out).toBe("");
+
+    // Malformed subscription seam (non-allowlisted key in childEnv)
+    const badSeam = await preflight(ws, [...okArgs(ws), "--probe-subscription"], {
+      preflight: host.guest.preflight,
+      subscription: {
+        ...subSeam(claude),
+        childEnv: { HOME: "/home/operator", MYCO_AGENT_TOKEN: TOKEN },
+      },
+    });
+    expect(badSeam.code).toBe(PLAN_PREFLIGHT_EXIT.USAGE);
+    expect(badSeam.out).toBe("");
+    expect(badSeam.err).not.toContain(TOKEN);
+
+    expect(host.log).toEqual([]);
+    expect(claude.calls).toEqual([]);
+  });
+
+  it("refuses --probe-subscription on myco plan run and myco plan propose (exit 3)", async () => {
+    const ws = workspace();
+    let runErr = "";
+    const runCode = await planRunMain(
+      [
+        "run",
+        "--plan",
+        join(ws.work, "p.json"),
+        "--evidence-root",
+        ws.evidenceRoot,
+        "--run",
+        "r1",
+        "--agent",
+        `scripted:${join(ws.work, "a.json")}`,
+        "--approve-all",
+        "--trace",
+        join(ws.work, "t.json"),
+        "--probe-subscription",
+      ],
+      { out: () => {}, err: (t) => (runErr += t) },
+    );
+    expect(runCode).toBe(PLAN_RUN_EXIT.USAGE);
+    expect(runErr).toContain("--probe-subscription");
+
+    let proposeErr = "";
+    const proposeCode = await planRunMain(
+      [
+        "propose",
+        "--goal",
+        "g",
+        "--out",
+        join(ws.work, "o.json"),
+        "--model",
+        LIVE_MODEL,
+        "--secrets-file",
+        join(ws.work, "secrets", "anthropic.env"),
+        "--spend-cap-usd",
+        "1",
+        "--probe-subscription",
+      ],
+      { out: () => {}, err: (t) => (proposeErr += t) },
+    );
+    expect(proposeCode).toBe(PLAN_RUN_EXIT.USAGE);
+    expect(proposeErr).toContain("--probe-subscription");
+  });
+
+  it("the spawned entry script with --probe-subscription and ANTHROPIC_API_KEY set: exit 11 api-key-path-configured, neither claude nor vssh/ssh ever ran", () => {
+    const ws = workspace();
+    const bin = join(ws.work, "bin");
+    put(bin, "ssh", `#!/bin/sh\necho ssh >> "${ws.marker}"\nexit 99\n`);
+    put(bin, "claude", `#!/bin/sh\necho claude >> "${ws.marker}"\nexit 99\n`);
+    chmodSync(join(bin, "ssh"), 0o755);
+    chmodSync(join(bin, "claude"), 0o755);
+    const child = spawnSync(
+      process.execPath,
+      [
+        "--import",
+        "tsx",
+        join(REPO, "scripts", "myco-plan.ts"),
+        "preflight",
+        "--guest-vm",
+        ws.vmDir,
+        "--evidence-root",
+        ws.evidenceRoot,
+        "--probe-subscription",
+      ],
+      {
+        cwd: REPO,
+        encoding: "utf8",
+        timeout: 30_000,
+        env: {
+          PATH: `${bin}:${process.env.PATH ?? ""}`,
+          HOME: ws.work,
+          ANTHROPIC_API_KEY: SECRET_VALUE,
+        },
+      },
+    );
+    expect(child.error).toBeUndefined();
+    expect(child.status).toBe(PLAN_RUN_EXIT.HARNESS_HALT);
+    expect(JSON.parse(child.stdout)).toEqual({
+      schema: PREFLIGHT_RESULT_SCHEMA,
+      exit: { code: 11, name: "SUBSCRIPTION_NOT_READY" },
+      passed: [],
+      failed: "subscription-probe",
+      agent: null,
+      subscription: {
+        ok: false,
+        requestedModel: LIVE_MODEL,
+        servedModels: [],
+        apiKeySource: null,
+        haltCode: "api-key-path-configured",
+      },
+    });
+    expect(child.stderr).toBe(
+      "myco plan preflight: SUBSCRIPTION_NOT_READY at subscription-probe (api-key-path-configured) (exit 11)\n",
+    );
+    expect(child.stdout + child.stderr).not.toContain(SECRET_VALUE);
+    expect(existsSync(ws.marker)).toBe(false);
+  }, 30_000);
+
+  it("docs/planner/plan-run.md documents --probe-subscription", () => {
+    const doc = readFileSync(join(REPO, "docs", "planner", "plan-run.md"), "utf8");
+    expect(doc).toContain("--probe-subscription");
+  });
 });

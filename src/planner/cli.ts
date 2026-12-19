@@ -149,6 +149,8 @@ import { agentWriteProblem, sealReferences, sealRefusal } from "./seal.ts";
 import {
   MODEL_ROUTE_FLAG_VALUE,
   openSubscriptionModel,
+  probeSubscription,
+  probeSubscriptionPreflight,
   SUBSCRIPTION_MODEL,
   SUBSCRIPTION_ROUTE,
   type SubscriptionEnv,
@@ -158,6 +160,7 @@ import {
   type SubscriptionWorkdir,
   subscriptionBackend,
   subscriptionEnvRefusal,
+  subscriptionSeamProblem,
 } from "./subscription-agent.ts";
 
 /** One exit code per outcome; each is distinct. Documented in docs/planner/plan-run.md. */
@@ -328,6 +331,8 @@ export interface SubscriptionSeam extends SubscriptionEnv {
   readonly workdir: SubscriptionWorkdir;
   /** Waits before a transient retry. Default: a real timer. */
   readonly sleep?: (ms: number) => Promise<void>;
+  /** Per-call deadline override (default 180 s). */
+  readonly callTimeoutMs?: number;
 }
 
 // ---------------------------------------------------------------------------
@@ -356,6 +361,7 @@ const VALUE_FLAGS = [
   "--model-route",
 ];
 const BOOL_FLAGS = ["--approve-all", "--first-run", "--live"];
+const PREFLIGHT_BOOL_FLAGS = ["--probe-subscription"];
 
 type Source =
   /** The plan file's text, read at the arguments so a file that cannot be read is usage (#1279). */
@@ -762,7 +768,11 @@ function parseArgs(
       flags.add(arg);
       continue;
     }
-    if (!VALUE_FLAGS.includes(arg)) throw new Usage("an unknown option or argument was given");
+    if (!VALUE_FLAGS.includes(arg)) {
+      if (PREFLIGHT_BOOL_FLAGS.includes(arg))
+        throw new Usage(`${arg} goes only with myco plan preflight`);
+      throw new Usage("an unknown option or argument was given");
+    }
     const value = rest[i + 1];
     if (value === undefined || value === "" || value.startsWith("--"))
       throw new Usage(`${arg} needs a value`);
@@ -1124,7 +1134,8 @@ export async function planRunMain(
   eventsIo?: RunEventsIo,
 ): Promise<number> {
   if (argv[0] === "propose") return planProposeMain(argv.slice(1), io, propose);
-  if (argv[0] === "preflight") return planPreflightMain(argv.slice(1), io, live?.preflight);
+  if (argv[0] === "preflight")
+    return planPreflightMain(argv.slice(1), io, live?.preflight, live?.subscription);
   if (argv.length === 1 && (argv[0] === "--help" || argv[0] === "-h")) {
     io.out(PLAN_RUN_USAGE);
     return PLAN_RUN_EXIT.USAGE;
@@ -1566,6 +1577,8 @@ function parseProposeArgs(argv: readonly string[]): ProposeInvocation {
     if (!PROPOSE_FLAGS.includes(arg)) {
       if (VALUE_FLAGS.includes(arg) || BOOL_FLAGS.includes(arg))
         throw new Usage(`${arg} goes only with myco plan run`);
+      if (PREFLIGHT_BOOL_FLAGS.includes(arg))
+        throw new Usage(`${arg} goes only with myco plan preflight`);
       throw new Usage("an unknown option or argument was given");
     }
     const value = argv[i + 1];
@@ -1704,19 +1717,24 @@ export const PLAN_PREFLIGHT_EXIT = {
   READY: 0,
   USAGE: PLAN_RUN_EXIT.USAGE,
   GUEST_NOT_READY: PLAN_RUN_EXIT.HARNESS_HALT,
+  SUBSCRIPTION_NOT_READY: PLAN_RUN_EXIT.HARNESS_HALT,
 } as const;
 
 export type PlanPreflightExitName = keyof typeof PLAN_PREFLIGHT_EXIT;
 
 export const PLAN_PREFLIGHT_USAGE = `usage:
-  myco plan preflight --guest-vm <dir> --evidence-root <dir>
+  myco plan preflight --guest-vm <dir> --evidence-root <dir> [--probe-subscription]
 
 Checks the C1 guest for myco plan run --live without running a step: --guest-vm as run
 checks it, then run's own guest set-up (the Cua driver, the myco-agent in this checkout deployed
 and started in Session 1, the agent token read and kept in memory, the ssh tunnel, the agent
 ping, the agent's manifest hash checked against this checkout's), then the tunnel closed. No key,
-plan, approvals or policy config is read; nothing is staged and no Calc is launched. It is not
-read-only on the guest. The deploy stops any running myco-agent and writes two things: the
+plan, approvals or policy config is read; nothing is staged and no Calc is launched. Without
+--probe-subscription, no model call is made.
+--probe-subscription: opt-in; also checks the parent environment for API-key variables by name
+        and makes one headless Claude Code subscription probe call verifying apiKeySource "none"
+        and served model ${SUBSCRIPTION_MODEL} (exit 11 with a closed halt code on any fault).
+It is not read-only on the guest. The deploy stops any running myco-agent and writes two things: the
 deploy helper C:\\Users\\myco\\guest-deploy.ps1 and the agent package
 C:\\Program Files\\Myco\\agent\\myco_agent (the old package removed first, and its folder
 created if it is missing). It writes no token,
@@ -1724,17 +1742,26 @@ installs no wheels and registers no task. The agent start, unchanged, runs throu
 run-interactive.ps1, which registers a scheduled task (myco-agent) to launch the agent. The VM
 is never reset. Prints one myco.planner.preflight-result/1
 document, with both agent hashes.
-exit: 0 ready, 3 usage, 9 failed, 11 guest not ready (a harness fault; the failed stage is
-      named)
+exit: 0 ready, 3 usage, 9 failed, 11 guest or subscription not ready (a harness fault; the
+      failed stage or subscription halt code is named)
 `;
 
 const PREFLIGHT_FLAGS = ["--guest-vm", "--evidence-root"];
 
-/** Both flags required, once each; every `run` and `propose` flag refused. Reads no file. */
-function parsePreflightArgs(argv: readonly string[]): { guestVm: string } {
+/** Both flags required, once each; optional `--probe-subscription`; every `run` and `propose` flag refused. Reads no file. */
+function parsePreflightArgs(argv: readonly string[]): {
+  guestVm: string;
+  probeSubscription: boolean;
+} {
   const values = new Map<string, string>();
+  const flags = new Set<string>();
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i] as string;
+    if (PREFLIGHT_BOOL_FLAGS.includes(arg)) {
+      if (flags.has(arg)) throw new Usage(`${arg} given twice`);
+      flags.add(arg);
+      continue;
+    }
     if (!PREFLIGHT_FLAGS.includes(arg)) {
       if (VALUE_FLAGS.includes(arg) || BOOL_FLAGS.includes(arg) || PROPOSE_FLAGS.includes(arg))
         throw new Usage(`${arg} does not go with myco plan preflight`);
@@ -1760,49 +1787,123 @@ function parsePreflightArgs(argv: readonly string[]): { guestVm: string } {
   const guestVm = values.get("--guest-vm") as string;
   const problem = guestVmProblem(guestVm, evidenceRoot);
   if (problem !== undefined) throw new Usage(problem);
-  return { guestVm: resolve(guestVm) };
+  return { guestVm: resolve(guestVm), probeSubscription: flags.has("--probe-subscription") };
 }
 
 /**
- * `myco plan preflight`: arguments (exit 3, no guest call), then the seam's guest check. Prints
- * one `myco.planner.preflight-result/1` document: the stages that passed and the first that
- * failed, by name only. Never quotes an error, a path or the agent token.
+ * `myco plan preflight`: arguments (exit 3, no guest call), then the seam's guest check. When
+ * `--probe-subscription` is passed (#1321 item 3), also checks the parent environment by name
+ * and performs one headless Claude Code subscription probe call verifying `apiKeySource: "none"`
+ * and served model `SUBSCRIPTION_MODEL`. Prints one `myco.planner.preflight-result/1` document:
+ * closed fields only, never quoting an error, an env value, a path, reply text or the agent token.
  */
 export async function planPreflightMain(
   argv: readonly string[],
   io: PlanRunIO,
   preflight: C1GuestPreflight | undefined,
+  subscription?: SubscriptionSeam,
 ): Promise<number> {
   if (argv.length === 1 && (argv[0] === "--help" || argv[0] === "-h")) {
     io.out(PLAN_PREFLIGHT_USAGE);
     return PLAN_PREFLIGHT_EXIT.USAGE;
   }
   let guestVm: string;
+  let probeSubscriptionFlag: boolean;
   try {
     if (preflight === undefined)
       throw new Usage("no guest connection was handed in; nothing was checked");
-    ({ guestVm } = parsePreflightArgs(argv));
+    ({ guestVm, probeSubscription: probeSubscriptionFlag } = parsePreflightArgs(argv));
+    if (probeSubscriptionFlag) {
+      if (subscription === undefined)
+        throw new Usage(
+          "--probe-subscription: no headless Claude Code spawn was handed in; nothing was checked",
+        );
+      const shape = subscriptionSeamProblem(subscription);
+      if (shape !== undefined) throw new Usage(`--probe-subscription refused: ${shape}`);
+    }
   } catch (error) {
     if (!(error instanceof Usage)) throw error;
     io.err(`myco plan preflight: ${error.message}\n${PLAN_PREFLIGHT_USAGE}`);
     return PLAN_PREFLIGHT_EXIT.USAGE;
   }
+  if (!probeSubscriptionFlag) {
+    const report = await preflight(guestVm);
+    const name: PlanPreflightExitName = report.failed === null ? "READY" : "GUEST_NOT_READY";
+    const code = PLAN_PREFLIGHT_EXIT[name];
+    const doc = {
+      schema: PREFLIGHT_RESULT_SCHEMA,
+      exit: { code, name },
+      passed: [...report.passed],
+      failed: report.failed,
+      // #1354: which myco-agent the guest runs, as hashes (null if the run's tree could not be read).
+      agent: report.agent,
+    };
+    io.out(`${JSON.stringify(doc, null, 2)}\n`);
+    io.err(
+      report.failed === null
+        ? `myco plan preflight: ${name} (exit ${code})\n`
+        : `myco plan preflight: ${name} at ${report.failed} (exit ${code})\n`,
+    );
+    return code;
+  }
+  const subSeam = subscription as SubscriptionSeam;
+  const envFailure = probeSubscriptionPreflight(subSeam.envNames);
+  if (envFailure !== null) {
+    const name: PlanPreflightExitName = "SUBSCRIPTION_NOT_READY";
+    const code = PLAN_PREFLIGHT_EXIT[name];
+    const doc = {
+      schema: PREFLIGHT_RESULT_SCHEMA,
+      exit: { code, name },
+      passed: [] as string[],
+      failed: "subscription-probe",
+      agent: null,
+      subscription: envFailure,
+    };
+    io.out(`${JSON.stringify(doc, null, 2)}\n`);
+    io.err(
+      `myco plan preflight: ${name} at subscription-probe (${envFailure.haltCode}) (exit ${code})\n`,
+    );
+    return code;
+  }
   const report = await preflight(guestVm);
-  const name: PlanPreflightExitName = report.failed === null ? "READY" : "GUEST_NOT_READY";
+  if (report.failed !== null) {
+    const name: PlanPreflightExitName = "GUEST_NOT_READY";
+    const code = PLAN_PREFLIGHT_EXIT[name];
+    const doc = {
+      schema: PREFLIGHT_RESULT_SCHEMA,
+      exit: { code, name },
+      passed: [...report.passed],
+      failed: report.failed,
+      agent: report.agent,
+      subscription: null,
+    };
+    io.out(`${JSON.stringify(doc, null, 2)}\n`);
+    io.err(`myco plan preflight: ${name} at ${report.failed} (exit ${code})\n`);
+    return code;
+  }
+  const probe = await probeSubscription({
+    spawn: subSeam.spawn,
+    command: subSeam.command,
+    envNames: subSeam.envNames,
+    childEnv: subSeam.childEnv,
+    workdir: subSeam.workdir,
+    ...(subSeam.callTimeoutMs === undefined ? {} : { callTimeoutMs: subSeam.callTimeoutMs }),
+  });
+  const name: PlanPreflightExitName = probe.ok ? "READY" : "SUBSCRIPTION_NOT_READY";
   const code = PLAN_PREFLIGHT_EXIT[name];
   const doc = {
     schema: PREFLIGHT_RESULT_SCHEMA,
     exit: { code, name },
-    passed: [...report.passed],
-    failed: report.failed,
-    // #1354: which myco-agent the guest runs, as hashes (null if the run's tree could not be read).
+    passed: probe.ok ? [...report.passed, "subscription-probe"] : [...report.passed],
+    failed: probe.ok ? null : "subscription-probe",
     agent: report.agent,
+    subscription: probe,
   };
   io.out(`${JSON.stringify(doc, null, 2)}\n`);
   io.err(
-    report.failed === null
+    probe.ok
       ? `myco plan preflight: ${name} (exit ${code})\n`
-      : `myco plan preflight: ${name} at ${report.failed} (exit ${code})\n`,
+      : `myco plan preflight: ${name} at subscription-probe (${probe.haltCode}) (exit ${code})\n`,
   );
   return code;
 }
