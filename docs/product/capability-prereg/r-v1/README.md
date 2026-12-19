@@ -5,6 +5,23 @@ Track R is "Task recording to automation" (`docs/product/task-recording.md`). It
 measurement. Nothing here has been run, and no result is claimed. The values listed in
 `prereg.json` under `leadRulingPending` are proposals until the lead rules on them.
 
+## Status: plumbing only, never run live (#671 verdict, #859)
+
+The independent #671 value verdict on `fr-v1` (#859,
+`docs/benchmark/fr-v1-value-verdict-2026-11-29.md`, sections 6 and 7) gives no `fr-v1` task
+and no `fr-v1` demonstration family a keep. Under #675, an own-authored task runs live only
+after a keep. So:
+
+- **r-v1 and fr-v1 are plumbing only and may never run live.** No live trial of either may
+  be run, and no r-v1 or fr-v1 row is ever evidence.
+- **No operator demonstration is recorded for fr-v1.** None may be made.
+- **r-v1 is replaced by `r-v2` on `fr-v2`, under the verdict.** r-v1's pending lead rulings
+  need no answer, because r-v1 does not run.
+
+`prereg.json`, `prereg.sha256` and `fr-v1-manifest.json` are frozen and hashed, and are not
+edited. The steps under "Before the first trial" below are kept as written for the record;
+they will not be taken for r-v1.
+
 | File | What it is |
 |---|---|
 | `prereg.json` | The pre-registration: the bar, the task set and its manifest SHA-256, the seeds, the step budget, the model id, and the analysis files with their SHA-256 |

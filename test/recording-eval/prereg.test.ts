@@ -150,3 +150,49 @@ describe("r-v1 values match the spec's bar and the code", () => {
     expect(prereg.leadRulingPending.some((p) => p.startsWith("seeds.bootstrap: null"))).toBe(true);
   });
 });
+
+describe("#874: the r-v1 README labels r-v1 and fr-v1 plumbing only (#859 / #671 verdict)", () => {
+  const readme = readFileSync(join(PREREG_DIR, "README.md"), "utf8");
+  const flat = readme.replace(/\s+/g, " ");
+  const VERDICT = "docs/benchmark/fr-v1-value-verdict-2026-11-29.md";
+  const status = "## Status: plumbing only, never run live";
+
+  it("states that r-v1 and fr-v1 are plumbing only and may never run live", () => {
+    expect(flat).toContain("r-v1 and fr-v1 are plumbing only and may never run live.");
+    expect(flat).toContain("No live trial of either may be run");
+    expect(flat).toContain("no r-v1 or fr-v1 row is ever evidence");
+  });
+
+  it("states that no operator demonstration is recorded for fr-v1", () => {
+    expect(flat).toContain("No operator demonstration is recorded for fr-v1.");
+  });
+
+  it("states that r-v1 is replaced by r-v2 on fr-v2, under the verdict", () => {
+    expect(flat).toContain("r-v1 is replaced by `r-v2` on `fr-v2`, under the verdict.");
+  });
+
+  it("cites the verdict, which exists and carries the same ruling", () => {
+    expect(flat).toContain(VERDICT);
+    expect(flat).toMatch(/#859/);
+    expect(flat).toMatch(/#671/);
+    const verdict = readFileSync(join(ROOT, VERDICT), "utf8").replace(/\s+/g, " ");
+    expect(verdict).toContain(
+      "Label: plumbing only, never run live. Replaced by `r-v2` on `fr-v2`",
+    );
+  });
+
+  it("puts the label before the commands and the queued pre-trial steps, which it supersedes", () => {
+    const at = readme.indexOf(status);
+    expect(at).toBeGreaterThan(-1);
+    expect(at).toBeLessThan(readme.indexOf("## Commands"));
+    expect(at).toBeLessThan(readme.indexOf("## Before the first trial"));
+    expect(flat).toContain('The steps under "Before the first trial" below');
+    expect(flat).toContain("they will not be taken for r-v1.");
+  });
+
+  it("names the frozen, hashed files as not edited", () => {
+    expect(flat).toContain(
+      "`prereg.json`, `prereg.sha256` and `fr-v1-manifest.json` are frozen and hashed, and are not edited.",
+    );
+  });
+});
