@@ -39,6 +39,7 @@ import {
   c1GuestRunDir,
 } from "../../src/planner/c1-desktop.ts";
 import {
+  C1_PLAN_CALC_PROFILE_XCU,
   C1_PLAN_LOG_LABEL,
   type C1GuestTransport,
   type C1PlanAgent,
@@ -1689,9 +1690,12 @@ const guestCopy = (r: Run, rel = QTY_FILE) => r.host.files.get(guestPath(rel));
 const allowed = (n: number) => Array.from({ length: n }, () => "POLICY_ALLOWED");
 
 /**
- * The plan run's Calc profile, byte for byte (624 bytes, UTF-8, LF, one trailing newline). Written
+ * The plan run's Calc profile, byte for byte (751 bytes, UTF-8, LF, one trailing newline). Written
  * out here rather than imported, so a change to the source constant fails this file.
  */
+/** #1428: Calc's AutoInput off, so a typed prefix of a column entry is not auto-completed. */
+const AUTOINPUT_OFF_ITEM =
+  '<item oor:path="/org.openoffice.Office.Calc/Input"><prop oor:name="AutoInput" oor:op="fuse"><value>false</value></prop></item>';
 const PROFILE_BYTES = Buffer.from(
   [
     '<?xml version="1.0" encoding="UTF-8"?>',
@@ -1699,17 +1703,24 @@ const PROFILE_BYTES = Buffer.from(
     '<item oor:path="/org.openoffice.Setup/Office"><prop oor:name="FirstStartWizardCompleted" oor:op="fuse"><value>true</value></prop></item>',
     '<item oor:path="/org.openoffice.Office.Common/Misc"><prop oor:name="ShowTipOfTheDay" oor:op="fuse"><value>false</value></prop></item>',
     '<item oor:path="/org.openoffice.Office.Common/Save/Document"><prop oor:name="WarnAlienFormat" oor:op="fuse"><value>false</value></prop></item>',
+    AUTOINPUT_OFF_ITEM,
     "</oor:items>",
     "",
   ].join("\n"),
   "utf8",
 );
-/** The fleet desktop's profile with its one comment (and that comment's line break) removed. */
-const FLEET_PROFILE_NO_COMMENT = Buffer.from(
+/**
+ * The fleet desktop's profile with its one comment (and that comment's line break) removed, and
+ * C1's one addition, the AutoInput item (#1428), as the last item. The fleet's own profile is
+ * pinned upstream (`src/benchmark/upstream/pins.ts`) and is not changed here.
+ */
+const FLEET_PROFILE_NO_COMMENT_PLUS_AUTOINPUT = Buffer.from(
   readFileSync(
     join(REPO, "src", "benchmark", "upstream", "fleet", "registrymodifications.xcu"),
     "utf8",
-  ).replace(/<!--[\s\S]*?-->\n/, ""),
+  )
+    .replace(/<!--[\s\S]*?-->\n/, "")
+    .replace("</oor:items>", `${AUTOINPUT_OFF_ITEM}\n</oor:items>`),
   "utf8",
 );
 
@@ -1762,6 +1773,39 @@ async function subscriptionShell(
   await host.guest.close();
   return { ...r, host, claude };
 }
+
+// #1428 (#1426 verifier note N1): under C1's all-Text CSV filter, Calc's AutoInput completed a
+// typed prefix of a column entry (`60` saved `606`, `2020` saved `2020-0`, `Ada` saved `Ada `;
+// local LibreOffice 24.2, typed through VCL, `scripts/c1-autoinput-repro.ts`). The profile each
+// step's Calc starts on turns AutoInput off. The bytes are pinned in the r5 block below; this
+// pins the one setting in the source constant itself.
+describe("#1428: the plan run's Calc profile turns AutoInput off", () => {
+  const items = [...C1_PLAN_CALC_PROFILE_XCU.matchAll(/<item\s[\s\S]*?<\/item>/g)].map((m) => m[0]);
+
+  it("exactly one item at Calc/Input, setting AutoInput to false with fuse, and nothing else", () => {
+    const calcInput = items.filter((i) => i.includes('"/org.openoffice.Office.Calc/Input"'));
+    expect(calcInput).toEqual([AUTOINPUT_OFF_ITEM]);
+    expect(xcuProps(C1_PLAN_CALC_PROFILE_XCU)).toContainEqual([
+      "/org.openoffice.Office.Calc/Input",
+      "AutoInput",
+      "false",
+    ]);
+    // No second AutoInput anywhere (a later `true` would win in LibreOffice's merge).
+    expect(C1_PLAN_CALC_PROFILE_XCU.match(/AutoInput/g)).toHaveLength(1);
+  });
+
+  it("the item sits inside <oor:items>, after the three settings it shares with the fleet", () => {
+    expect(items).toHaveLength(4);
+    expect(items[3]).toBe(AUTOINPUT_OFF_ITEM);
+    const at = C1_PLAN_CALC_PROFILE_XCU.indexOf(AUTOINPUT_OFF_ITEM);
+    expect(at).toBeGreaterThan(C1_PLAN_CALC_PROFILE_XCU.indexOf("<oor:items "));
+    expect(at).toBeLessThan(C1_PLAN_CALC_PROFILE_XCU.indexOf("</oor:items>"));
+  });
+
+  it("the source constant is the pinned bytes", () => {
+    expect(Buffer.from(C1_PLAN_CALC_PROFILE_XCU, "utf8").equals(PROFILE_BYTES)).toBe(true);
+  });
+});
 
 describe("#1224 c1-live-001-r5: a Save on the .csv working copy writes it (no unanswered Keep Current Format prompt)", () => {
   it("ACCEPTANCE: after a Save in the guest the working copy is no longer the seed (main: byte-identical, as r5)", async () => {
@@ -1821,21 +1865,23 @@ describe("#1224 c1-live-001-r5: a Save on the .csv working copy writes it (no un
     const xcu = r.host.files.get(PROFILE_XCU);
     expect(xcu).toBeDefined();
     const text = (xcu as Buffer).toString("utf8");
-    // What LibreOffice reads from it: the format warning off, and no first-start wizard or tip
-    // dialog in front of the document (the profile is new). Nothing else.
+    // What LibreOffice reads from it: the format warning off, no first-start wizard or tip
+    // dialog in front of the document (the profile is new), and AutoInput off (#1428). Nothing
+    // else.
     expect(xcuProps(text)).toEqual([
       ["/org.openoffice.Setup/Office", "FirstStartWizardCompleted", "true"],
       ["/org.openoffice.Office.Common/Misc", "ShowTipOfTheDay", "false"],
       ["/org.openoffice.Office.Common/Save/Document", "WarnAlienFormat", "false"],
+      ["/org.openoffice.Office.Calc/Input", "AutoInput", "false"],
     ]);
     expect(text.startsWith('<?xml version="1.0" encoding="UTF-8"?>\n<oor:items ')).toBe(true);
     expect(text.trimEnd().endsWith("</oor:items>")).toBe(true);
     // Pinned byte for byte, so a malformed file, a wrong namespace or an extra setting in any
     // whitespace form fails here: the exact bytes, and the fleet desktop's profile minus its
-    // comment (the same three settings, written the same way).
+    // comment (the same three settings, written the same way) plus the AutoInput item.
     expect((xcu as Buffer).equals(PROFILE_BYTES)).toBe(true);
-    expect((xcu as Buffer).equals(FLEET_PROFILE_NO_COMMENT)).toBe(true);
-    expect(PROFILE_BYTES).toHaveLength(624);
+    expect((xcu as Buffer).equals(FLEET_PROFILE_NO_COMMENT_PLUS_AUTOINPUT)).toBe(true);
+    expect(PROFILE_BYTES).toHaveLength(751);
     // Per step, in order: the working copy staged and read back, the profile written and read
     // back, then Calc launched on both.
     const argv = (rel: string) => [
