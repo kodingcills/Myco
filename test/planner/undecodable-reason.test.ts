@@ -405,7 +405,9 @@ describe("observation only: the decoder accepts and refuses exactly what main's 
         "run-1",
         withLog ? { decisions: agentDecisionRecorder() } : {},
       );
-      const error = await agent.performStep({ id: "a", instruction: "x" }).catch((e) => e);
+      const error = await Promise.resolve(agent.performStep({ id: "a", instruction: "x" })).catch(
+        (e: unknown) => e,
+      );
       return { shown, executed, error: String(error) };
     };
     expect(await run(true)).toEqual(await run(false));
