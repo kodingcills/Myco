@@ -25,6 +25,7 @@ import {
   readdirSync,
   readFileSync,
   realpathSync,
+  renameSync,
   symlinkSync,
   writeFileSync,
 } from "node:fs";
@@ -4609,6 +4610,56 @@ describe("the screenshots after a Save stay in the run's own directory (#1430 ro
       "edit-steps",
     ]);
     expect(readFileSync(blocker, "utf8")).toBe("not a directory");
+  });
+
+  it("W07: the directory swapped for a symlink between two Saves: the second is not-written, the outside directory stays empty", async () => {
+    // The directory check runs before every write, not only until the first image is kept.
+    const ws = workspace(PLAN);
+    traces += 1;
+    const traceFile = join(ws.out, `trace-${traces}.json`);
+    const dir = `${traceFile}.after-save`;
+    const outside = tempDir("w07-outside-");
+    let out = "";
+    const argv = [
+      "run",
+      "--plan",
+      ws.planFile,
+      "--evidence-root",
+      ws.evidenceRoot,
+      "--run",
+      RUN_ID,
+      ...liveArgs(ws, "1"),
+      "--approve-all",
+      "--trace",
+      traceFile,
+      "--first-run",
+    ];
+    const code = await planRunMain(
+      argv,
+      { out: (t) => (out += t), err: () => {} },
+      {
+        onAgentStep: (id) => {
+          if (id === "edit-steps") {
+            renameSync(dir, `${dir}.old`);
+            symlinkSync(outside, dir);
+          }
+        },
+      },
+      { guest: fakeGuest().connect, client: canned([...EDIT, ...EDIT]).client },
+    );
+    expect(code).toBe(PLAN_RUN_EXIT.ALL_VERIFIED);
+    const shots = JSON.parse(out).agent.afterSaveShots as {
+      stepId: string;
+      result: string;
+      file: string | null;
+    }[];
+    expect(shots.map((s) => [s.stepId, s.result, s.file])).toEqual([
+      ["edit-qty", "kept", `${basename(traceFile)}.after-save/edit-qty-after-3.png`],
+      ["edit-steps", "not-written", null],
+    ]);
+    expect(readdirSync(outside)).toEqual([]);
+    expect(lstatSync(dir).isSymbolicLink()).toBe(true);
+    expect(readdirSync(`${dir}.old`)).toEqual(["edit-qty-after-3.png"]);
   });
 });
 
