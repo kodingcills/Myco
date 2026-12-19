@@ -34,14 +34,39 @@ export interface TraceEnd {
   readonly verified: unknown;
 }
 
+/** Exact sorted key set allowed on each event kind: pins "no timestamp and no host path" on every route. */
+const EXPECTED_KEYS: Readonly<Record<string, readonly string[]>> = {
+  "run-started": ["approval", "kind", "runId", "schema", "seq", "source"],
+  "plan-approved": ["kind", "runId", "seq", "steps"],
+  "step-started": ["kind", "round", "runId", "seq", "stepId"],
+  "step-decided": [
+    "accepted",
+    "kind",
+    "reasonCodes",
+    "round",
+    "runId",
+    "seq",
+    "stepId",
+    "unlocked",
+    "verdict",
+  ],
+  "run-ended": ["exit", "kind", "outcome", "refusal", "runId", "seq", "verified"],
+};
+
 /**
- * The file is well formed (`seq` 0, 1, 2, … with no gap, every line this run's, `run-started`
- * first with the schema), holds exactly one `run-ended`, and that line is the last one and is
- * deep-equal to `{seq, runId, kind, exit, outcome, refusal, verified}` from the trace.
+ * The file is well formed (`seq` 0, 1, 2, … with no gap, every line this run's with the exact
+ * key set of its kind, `run-started` first with the schema), holds exactly one `run-ended`,
+ * and that line is the last one and is deep-equal to `{seq, runId, kind, exit, outcome,
+ * refusal, verified}` from the trace.
  */
 export function expectRunEndedEqualsTrace(events: readonly RunEventLine[], trace: TraceEnd) {
   expect(events.map((e) => e.seq)).toEqual(events.map((_, i) => i));
-  for (const e of events) expect(e.runId).toBe(trace.runId);
+  for (const e of events) {
+    expect(e.runId).toBe(trace.runId);
+    const keys = EXPECTED_KEYS[e.kind];
+    expect(keys, `unexpected event kind: ${e.kind}`).toBeDefined();
+    expect(Object.keys(e).sort()).toEqual(keys);
+  }
   expect(events[0]).toMatchObject({ schema: RUN_EVENTS_SCHEMA, kind: "run-started" });
   expect(events.filter((e) => e.kind === "run-ended")).toHaveLength(1);
   expect(events.at(-1)).toEqual({

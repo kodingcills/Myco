@@ -27,6 +27,7 @@ import { join } from "node:path";
 import { afterAll, afterEach, describe, expect, it } from "vitest";
 import { PLAN_RUN_EXIT, type PlanRunHooks, planRunMain } from "../../src/planner/cli.ts";
 import { RUN_EVENTS_SCHEMA, runEventsWriter } from "../../src/planner/events.ts";
+import { MAX_PLAN_STEPS } from "../../src/planner/plan.ts";
 import { SEALED_MARKER } from "../../src/planner/seal.ts";
 import {
   INSTRUCTION,
@@ -66,11 +67,11 @@ function tempDir(prefix: string): string {
   return dir;
 }
 
-function seededRoot(steps: readonly string[] = DIAMOND_ORDER): string {
+function seededRoot(steps: readonly string[] = DIAMOND_ORDER, runId = RUN_ID): string {
   const root = tempDir("myco-plan-events-evidence-");
-  mkdirSync(join(root, RUN_ID));
+  mkdirSync(join(root, runId));
   for (const id of steps)
-    copyFileSync(join(FIX, "state", "empty.json"), join(root, RUN_ID, `${id}.json`));
+    copyFileSync(join(FIX, "state", "empty.json"), join(root, runId, `${id}.json`));
   return root;
 }
 
@@ -768,55 +769,55 @@ describe("#1311 A: --events naming the --trace file through another spelling is 
   });
 });
 
-describe("#1311 A: the events file says what the trace says, field by field", () => {
-  /** Compare every step event with the trace: each round's started and decided lines, in order. */
-  function expectStepEventsEqualTrace(events: readonly Event[], trace: { rounds: unknown[] }) {
-    const steps = events.filter((e) => e.kind === "step-started" || e.kind === "step-decided");
-    const expected = (trace.rounds as Array<Record<string, unknown>>).flatMap((r) => [
-      { kind: "step-started", round: r.round, stepId: r.stepId },
-      {
-        kind: "step-decided",
-        round: r.round,
-        stepId: r.stepId,
-        verdict: r.verdict,
-        accepted: r.accepted,
-        reasonCodes: r.reasonCodes,
-        unlocked: r.unlocked,
+/** Compare every step event with the trace: each round's started and decided lines, in order. */
+function expectStepEventsEqualTrace(events: readonly Event[], trace: { rounds: unknown[] }) {
+  const steps = events.filter((e) => e.kind === "step-started" || e.kind === "step-decided");
+  const expected = (trace.rounds as Array<Record<string, unknown>>).flatMap((r) => [
+    { kind: "step-started", round: r.round, stepId: r.stepId },
+    {
+      kind: "step-decided",
+      round: r.round,
+      stepId: r.stepId,
+      verdict: r.verdict,
+      accepted: r.accepted,
+      reasonCodes: r.reasonCodes,
+      unlocked: r.unlocked,
+    },
+  ]);
+  const strip = ({ seq: _s, runId: _r, ...rest }: Event) => rest;
+  // A run that ends AGENT_FAILED has one more step-started, with no trace round.
+  expect(steps.map(strip).slice(0, expected.length)).toEqual(expected);
+  expect(steps.length).toBe(expected.length);
+}
+
+/** An agent script, in its own folder, whose `zLeft` write lands corrupt state. */
+function corruptZLeftAgent(): string {
+  const dir = tempDir("myco-plan-events-agent-");
+  mkdirSync(join(dir, "state"));
+  for (const id of ["root", "m-right", "sink"])
+    copyFileSync(join(FIX, "state", `${id}.done.json`), join(dir, "state", `${id}.done.json`));
+  writeFileSync(join(dir, "state", "z-left.corrupt.json"), "{ not json");
+  const write = (id: string, from: string) => ({
+    claim: "done",
+    writes: [{ to: `${id}.json`, from: `state/${from}` }],
+  });
+  const file = join(dir, "agent.json");
+  writeFileSync(
+    file,
+    JSON.stringify({
+      schema: "myco.planner.agent-script/1",
+      steps: {
+        root: write("root", "root.done.json"),
+        "m-right": write("m-right", "m-right.done.json"),
+        "z-left": write("z-left", "z-left.corrupt.json"),
+        sink: write("sink", "sink.done.json"),
       },
-    ]);
-    const strip = ({ seq: _s, runId: _r, ...rest }: Event) => rest;
-    // A run that ends AGENT_FAILED has one more step-started, with no trace round.
-    expect(steps.map(strip).slice(0, expected.length)).toEqual(expected);
-    expect(steps.length).toBe(expected.length);
-  }
+    }),
+  );
+  return file;
+}
 
-  /** An agent script, in its own folder, whose `zLeft` write lands corrupt state. */
-  function corruptZLeftAgent(): string {
-    const dir = tempDir("myco-plan-events-agent-");
-    mkdirSync(join(dir, "state"));
-    for (const id of ["root", "m-right", "sink"])
-      copyFileSync(join(FIX, "state", `${id}.done.json`), join(dir, "state", `${id}.done.json`));
-    writeFileSync(join(dir, "state", "z-left.corrupt.json"), "{ not json");
-    const write = (id: string, from: string) => ({
-      claim: "done",
-      writes: [{ to: `${id}.json`, from: `state/${from}` }],
-    });
-    const file = join(dir, "agent.json");
-    writeFileSync(
-      file,
-      JSON.stringify({
-        schema: "myco.planner.agent-script/1",
-        steps: {
-          root: write("root", "root.done.json"),
-          "m-right": write("m-right", "m-right.done.json"),
-          "z-left": write("z-left", "z-left.corrupt.json"),
-          sink: write("sink", "sink.done.json"),
-        },
-      }),
-    );
-    return file;
-  }
-
+describe("#1311 A: the events file says what the trace says, field by field", () => {
   it("an uncertain step (corrupt state) is shown uncertain, never verified, and the run ends STEP_UNCERTAIN", async () => {
     const argv = args({ "--agent": `scripted:${corruptZLeftAgent()}` });
     const r = await follow(argv);
@@ -1462,5 +1463,221 @@ describe("#1311 A round 3 (B3): --agent real --replay with --events", () => {
     expect(err).toContain("the agent trace names a step this plan does not have");
     expect(existsSync(flagValue(argv, "--trace"))).toBe(false);
     expect(existsSync(flagValue(argv, "--events"))).toBe(false);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// #1328: test gaps split from #1317 (B1, B3, B4; B2 is in run-ended.ts)
+// ---------------------------------------------------------------------------
+
+describe("#1328 B1 (V6): when run-ended arrives, the trace parses and equals the final trace", () => {
+  it.each([
+    ["ALL_VERIFIED (exit 0)", PLAN_RUN_EXIT.ALL_VERIFIED, {}, true],
+    [
+      "APPROVAL_REJECTED (exit 6)",
+      PLAN_RUN_EXIT.APPROVAL_REJECTED,
+      { "--approve-all": null, "--approvals": join(FIX, "approvals-reject-z-left.json") },
+      false,
+    ],
+    [
+      "PLAN_INVALID (exit 7)",
+      PLAN_RUN_EXIT.PLAN_INVALID,
+      { "--plan": join(FIX, "cycle.plan.json") },
+      false,
+    ],
+  ] as readonly [string, number, Record<string, string | null>, boolean][])(
+    "V6 %s: trace is readable and complete at run-ended, absent on intermediate lines",
+    async (_label, expectedExit, over, hasMidLines) => {
+      const argv = args(over);
+      const tracePath = flagValue(argv, "--trace");
+      const traceAtRunEnded: unknown[] = [];
+      const traceOnMidLines: { kind: string; exists: boolean }[] = [];
+      const r = await runWithAppend(argv, (fd, line) => {
+        const parsed = JSON.parse(line) as Event;
+        if (parsed.kind === "run-ended") {
+          traceAtRunEnded.push(JSON.parse(readFileSync(tracePath, "utf8")));
+        } else if (parsed.kind !== "run-started") {
+          traceOnMidLines.push({ kind: parsed.kind, exists: existsSync(tracePath) });
+        }
+        writeFileSync(fd, line);
+      });
+      expect(r.code).toBe(expectedExit);
+      const finalTrace = readTrace(argv);
+      expect(traceAtRunEnded).toEqual([finalTrace]);
+      if (hasMidLines) expect(traceOnMidLines.length).toBeGreaterThan(0);
+      for (const seen of traceOnMidLines) expect(seen.exists, seen.kind).toBe(false);
+      expectRunEndedEqualsTrace(readEvents(flagValue(argv, "--events")), finalTrace);
+    },
+  );
+});
+
+describe("#1328 B3 (V7): a stopped events file never changes the exit code, stdout, or trace", () => {
+  const STOP_LINE = "myco plan run: the events file stopped at seq 0; the trace is the record\n";
+
+  const cases: readonly [string, number, () => Record<string, string | null>, PlanRunHooks][] = [
+    [
+      "STEP_UNCERTAIN (exit 2)",
+      PLAN_RUN_EXIT.STEP_UNCERTAIN,
+      () => ({ "--agent": `scripted:${corruptZLeftAgent()}` }),
+      {},
+    ],
+    ["ROUND_LIMIT (exit 5)", PLAN_RUN_EXIT.ROUND_LIMIT, () => ({ "--max-rounds": "2" }), {}],
+    [
+      "APPROVAL_REJECTED (exit 6)",
+      PLAN_RUN_EXIT.APPROVAL_REJECTED,
+      () => ({ "--approve-all": null, "--approvals": join(FIX, "approvals-reject-z-left.json") }),
+      {},
+    ],
+    [
+      "PLAN_INVALID (exit 7)",
+      PLAN_RUN_EXIT.PLAN_INVALID,
+      () => ({ "--plan": join(FIX, "cycle.plan.json") }),
+      {},
+    ],
+    [
+      "AGENT_FAILED (exit 8)",
+      PLAN_RUN_EXIT.AGENT_FAILED,
+      () => ({}),
+      {
+        onAgentStep: (id) => {
+          if (id === "m-right") throw new Error("the agent failed");
+        },
+      },
+    ],
+    [
+      "PROPOSAL_REFUSED (exit 10)",
+      PLAN_RUN_EXIT.PROPOSAL_REFUSED,
+      () => ({
+        "--plan": null,
+        "--recorded": join(FIX, "recorded-valid.json"),
+        "--goal": "another goal",
+      }),
+      {},
+    ],
+  ];
+
+  it.each(cases)(
+    "V7 %s: first write throws -> 1 call, empty events file, same exit/stdout/trace, stop line + stderr",
+    async (_label, expectedExit, makeOver, hooks) => {
+      const over = makeOver();
+      const withEvents = args(over);
+      let calls = 0;
+      const r = await runWithAppend(
+        withEvents,
+        () => {
+          calls += 1;
+          throw new Error("disk full");
+        },
+        hooks,
+      );
+
+      const without = args({ ...over, "--events": null });
+      let plainOut = "";
+      let plainErr = "";
+      const plainCode = await planRunMain(
+        without,
+        { out: (t) => (plainOut += t), err: (t) => (plainErr += t) },
+        hooks,
+      );
+
+      expect(calls).toBe(1);
+      expect(readFileSync(flagValue(withEvents, "--events"), "utf8")).toBe("");
+      expect(r.code).toBe(expectedExit);
+      expect(r.code).toBe(plainCode);
+      expect(r.out).toBe(plainOut);
+      expect(r.err).toBe(`${STOP_LINE}${plainErr}`);
+      expect(
+        readFileSync(flagValue(withEvents, "--trace")).equals(
+          readFileSync(flagValue(without, "--trace")),
+        ),
+      ).toBe(true);
+    },
+  );
+});
+
+describe("#1328 B4 (V2, V3): long chains (seq up to 130) and non-lowercase / 128-char runIds", () => {
+  it.each([
+    ["mixed-case runId", "Run-A.b_C9"],
+    ["128-character runId", `R${"x".repeat(127)}`],
+  ])("V3 %s: every event line preserves runId verbatim", async (_label, runId) => {
+    const root = seededRoot(DIAMOND_ORDER, runId);
+    const argv = args({ "--evidence-root": root, "--run": runId });
+    const r = await follow(argv);
+    expect(r.code).toBe(PLAN_RUN_EXIT.ALL_VERIFIED);
+    const events = readEvents(flagValue(argv, "--events"));
+    expect(events.length).toBe(2 + 2 * DIAMOND_ORDER.length + 1);
+    for (const e of events) expect(e.runId).toBe(runId);
+    expectWellFormed(events, runId);
+    expectRunEndedEqualsTrace(events, readTrace(argv));
+  });
+
+  it("V2: a 64-step chain in reverse plan order reaches seq 130 (131 lines) with plan-approved in run order", async () => {
+    expect(MAX_PLAN_STEPS).toBe(64);
+    const order = Array.from(
+      { length: MAX_PLAN_STEPS },
+      (_, i) => `step-${String(i + 1).padStart(2, "0")}`,
+    );
+    const dir = tempDir("myco-plan-events-64-");
+    mkdirSync(join(dir, "state"));
+
+    const planSteps = order
+      .slice()
+      .reverse()
+      .map((id) => {
+        const idx = order.indexOf(id);
+        return {
+          id,
+          instruction: `add item-${id} to the list`,
+          dependsOn: idx === 0 ? [] : [order[idx - 1]],
+          doneCheck: {
+            family: "todo-items",
+            stateFile: `${id}.json`,
+            spec: { items: [`item-${id}`] },
+          },
+        };
+      });
+    const planFile = join(dir, "chain64.plan.json");
+    writeFileSync(planFile, JSON.stringify({ schema: "myco.planner.plan/1", steps: planSteps }));
+
+    const agentSteps: Record<string, unknown> = {};
+    for (const id of order) {
+      writeFileSync(
+        join(dir, "state", `${id}.done.json`),
+        JSON.stringify({ items: [`item-${id}`] }),
+      );
+      agentSteps[id] = {
+        claim: "done",
+        writes: [{ to: `${id}.json`, from: `state/${id}.done.json` }],
+      };
+    }
+    const agentFile = join(dir, "agent64.json");
+    writeFileSync(
+      agentFile,
+      JSON.stringify({ schema: "myco.planner.agent-script/1", steps: agentSteps }),
+    );
+
+    const root = seededRoot(order);
+    const argv = args({
+      "--plan": planFile,
+      "--evidence-root": root,
+      "--agent": `scripted:${agentFile}`,
+    });
+    const code = await planRunMain(argv, { out: () => {}, err: () => {} });
+    expect(code).toBe(PLAN_RUN_EXIT.ALL_VERIFIED);
+
+    const events = readEvents(flagValue(argv, "--events"));
+    expect(events).toHaveLength(131);
+    for (const e of events) expect(typeof e.seq).toBe("number");
+    expect(events.at(-1)?.seq).toBe(130);
+    expectWellFormed(events);
+    expect(events[1]).toEqual({
+      seq: 1,
+      runId: RUN_ID,
+      kind: "plan-approved",
+      steps: order,
+    });
+    const trace = readTrace(argv);
+    expectStepEventsEqualTrace(events, trace);
+    expectRunEndedEqualsTrace(events, trace);
   });
 });
