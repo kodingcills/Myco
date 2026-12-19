@@ -6,7 +6,7 @@ Agents can already touch desktop software. The open problem Myco works on is *tr
 
 **The aim** ([docs/product/vision.md](docs/product/vision.md)) is desktop use for agents in general: AI agents operating real desktop software reliably and recoverably. Verified completion, the gate that checks whether a task's result was saved, is the first piece with a measured record (M1), not the whole product.
 
-**Status: Milestone 2 in progress.** M1 (verified, recoverable `calc-record-edit` execution on real LibreOffice Calc in Windows 11 ARM64) was signed off on 2026-11-25; [docs/m1-scorecard.md](docs/m1-scorecard.md) is its record. M2 is building a planner on top of the gate: a goal becomes a plan, and each step of the plan is checked on a desktop. None of M2's eight acceptance rows is DONE yet. [docs/m2-scorecard.md](docs/m2-scorecard.md) is the status of record, not this page. The first measured row, R1, **missed its pre-registered bar**, and the first real live plan run on the Windows guest **has not passed yet**: see [M2 status](#m2-status) and [Not working or not verified yet](#not-working-or-not-verified-yet). What runs today is in [What runs today](#what-runs-today).
+**Status: Milestone 2 in progress.** M1 (verified, recoverable `calc-record-edit` execution on real LibreOffice Calc in Windows 11 ARM64) was signed off on 2026-11-25; [docs/m1-scorecard.md](docs/m1-scorecard.md) is its record. M2 is building a planner on top of the gate: a goal becomes a plan, and each step of the plan is checked on a desktop. None of M2's eight acceptance rows is DONE yet. [docs/m2-scorecard.md](docs/m2-scorecard.md) is the status of record, not this page. The first measured row, R1, **missed its pre-registered bar**, and one real live plan run on the Windows guest has passed **once**, on the subscription route, with no repeat, no pass on the API arm and no scorecard row: see [M2 status](#m2-status) and [Not working or not verified yet](#not-working-or-not-verified-yet). What runs today is in [What runs today](#what-runs-today).
 
 ---
 
@@ -143,8 +143,8 @@ output. Driving a desktop from a plan (`myco plan run --live`) is Windows-guest 
 needs the Windows VM, and either a key file and a spend cap (the API route) or the operator's
 Claude subscription (`--model-route subscription`, which reads no key)
 ([docs/planner/plan-run.md, The subscription route](docs/planner/plan-run.md#the-subscription-route)).
-It has been run on the real C1 guest, and no run has passed yet: see
-[Not working or not verified yet](#not-working-or-not-verified-yet).
+It has been run on the real C1 guest, and one run has passed, once, on the subscription route:
+see [Not working or not verified yet](#not-working-or-not-verified-yet).
 
 ---
 
@@ -189,10 +189,16 @@ rehearsals against fixture state, never M2 evidence.
 
 ## Not working or not verified yet
 
-- **The real C1 live plan run has not passed.** `myco plan run --live` has been run on the real
-  C1 Windows guest, and no run has ended with its plan verified. The work is open in
+- **One real C1 live plan run has passed, once; it is not repeated and not scored.**
+  `myco plan run --live` on the real C1 Windows guest ended `ALL_VERIFIED` once, in
+  [`c1-live-001-r18`](https://github.com/kodingcills/Myco/issues/1224#issuecomment-7865288548)
+  (main `f95fb13e`, 2026-12-19). Both plan steps, `name-edit` and `two-edits`, were verified by
+  the real gate; each made one taken Save and claimed `done`. It ran on the subscription route
+  (`subscription-headless-claude-code`, claude-sonnet-5-5, 13 calls), so it is not like-for-like
+  with the C1 API arm, as the run itself says. Not shown yet: a repeat of that pass, a pass on
+  the API arm, and a scorecard row. The work is open in
   [#1224](https://github.com/kodingcills/Myco/issues/1224), whose comments record the runs
-  cited below. Some of those runs:
+  cited here. Some of the earlier runs:
   - `c1-live-001-r2` and `r5` ended `AGENT_FAILED` on faults later treated as a harness fault
     (r2) and a set-up defect (r5) ([docs/planner/plan-run.md](docs/planner/plan-run.md), "Harness
     faults on the C1 guest" and "Saving a `.csv`").
@@ -211,8 +217,11 @@ rehearsals against fixture state, never M2 evidence.
     [r11](https://github.com/kodingcills/Myco/issues/1224#issuecomment-7754438122). `r11` ran on
     `58b72108`, which has #1361, and halted `guest-foreground-unverified`: the foreground at the
     Save chord was a console window, not Calc, so no chord was sent.
-  - The fix now open is [#1365](https://github.com/kodingcills/Myco/issues/1365): the
-    myco-agent's own console window holds the foreground. C1 `r12` waits on it.
+  - That halt was tracked in [#1365](https://github.com/kodingcills/Myco/issues/1365), now
+    closed: the myco-agent's own console window held the foreground.
+  - `r15` to `r17` failed, and r18's comment names the fix each led to: Calc's CSV re-save
+    (#1426), the agent's decision trace (#1431), and a planner prompt without "close" plus
+    `SAVE_TAKEN` after a taken Save (#1437). r18 also ran with #1432 (guest screenshots).
 - **R1 missed its bar** (above), and **R2 to R8 have no evidence** (PENDING). That includes R4,
   verdict integrity (the agent cannot write the oracle, fixtures, ground truth or run
   artifacts), and R8, reach (a Linux path in public CI, the published benchmark and a
@@ -254,7 +263,7 @@ is the status of record. Nothing below is an M2 result.
 |---|---|---|
 | **Gate** (`myco-gate`, `src/gate/`) | Decides `verified` / `refuted` / `uncertain` from the saved file alone, as an MCP server your agent calls; mock demo and the Linux Calc path above | — |
 | **Planner** (`myco plan run`, `myco plan propose`, `myco plan preflight`, [docs/planner/plan-run.md](docs/planner/plan-run.md)) | A plan from a file, or from a **recorded** model reply to a goal, goes through operator approval of every done-check, then runs step by step against the real gate. `--events <file>` writes the run's events as it goes | `myco plan propose` is one metered live call that writes a `myco.planner.recording/1` file for `myco plan run --recorded`; it needs a key and a spend cap, and no scorecard row cites a live call, so the quickstart uses the recorded path. `myco plan preflight` checks the Windows guest and needs the VM |
-| **Agents** (`src/planner/agents.ts`, `src/planner/real-agent.ts`, `src/planner/live-agent.ts`, `src/planner/subscription-agent.ts`) | A scripted agent (fixture state per step), or a **replayed** real-agent trace. `--live` drives the live model on the C1 Windows guest, Calc steps only, every action policed ([docs/planner/plan-run.md](docs/planner/plan-run.md#the-guest-connection)), through the API route or the subscription route | `--live` needs the Windows VM. It has been run on the real C1 guest and **no run has passed yet** ([#1224](https://github.com/kodingcills/Myco/issues/1224)); tests cover it with fakes only |
+| **Agents** (`src/planner/agents.ts`, `src/planner/real-agent.ts`, `src/planner/live-agent.ts`, `src/planner/subscription-agent.ts`) | A scripted agent (fixture state per step), or a **replayed** real-agent trace. `--live` drives the live model on the C1 Windows guest, Calc steps only, every action policed ([docs/planner/plan-run.md](docs/planner/plan-run.md#the-guest-connection)), through the API route or the subscription route | `--live` needs the Windows VM. It has been run on the real C1 guest and **one run has passed, once** (`c1-live-001-r18`, subscription route, not like-for-like with the API arm; not repeated and not scored: [#1224](https://github.com/kodingcills/Myco/issues/1224#issuecomment-7865288548)); tests cover it with fakes only |
 | **Live desktops** | The Docker fleet (one Linux desktop per container, [host requirements](docs/benchmark/upstream/host-requirements.md)) or the Windows 11 VM ([docs/product/quickstart.md](docs/product/quickstart.md)) | Needs the Docker fleet or the Windows VM; not on a bare checkout |
 | **Canvas / live view** (`viewer/`, [viewer/desktop-streams.md](viewer/desktop-streams.md)) | The built viewer streams a running fleet desktop on loopback, view-only until the operator takes over | Needs a running fleet desktop; its scenario names and timeline are example data |
 | **Watch and verify** (`myco-watch`, `myco verify`, `myco clip`) | A local page over mock or recorded runs; read-only re-verification of a recorded run | — |
