@@ -845,9 +845,19 @@ not detected), kept on the host next to the trace, in `<trace file>.after-save/`
 identity as the decision log's `shot` for the turn that was shown it), a `result` and the `file`,
 relative to the trace's directory, or null. `result` is `kept`; `over-size-cap` (an image over
 4 MiB, `C1_AFTER_SAVE_SHOT_MAX_BYTES`); `over-count-cap` (the run already kept 16,
-`C1_AFTER_SAVE_SHOTS_MAX`); `not-written` (the host write failed, or the file already exists);
-or `no-dir`. Keeping a screenshot is an observation for the operator: it never halts or fails
-the run. A Save that ends the step (a halt, or the policy's refusal) is followed by no
+`C1_AFTER_SAVE_SHOTS_MAX`); `not-written` (the host write failed, the directory is not the
+run's own, or something already exists at the file's path); or `no-dir`. Keeping a screenshot is
+an observation for the operator: it never halts or fails the run, and the exit and outcome are
+the same whether or not it was kept.
+
+The images stay in the run's own directory. `<trace file>.after-save` is made if it is missing,
+and an image is written into it only if it is a real directory, not a symlink, whose real path
+is its own name under the real path of the trace's directory. A symlink there is refused, wherever
+it points: outside the run, inside the trace's directory, or nowhere (dangling). A file in its
+place cannot be made a directory. Each of these leaves every Save's record `not-written` and
+writes nothing anywhere. The image file is created new (it must not exist), so an existing file
+at its path, or a symlink there (to a file elsewhere, or dangling), is never written through:
+the file or its target is left as it was, and the record is `not-written`. A Save that ends the step (a halt, or the policy's refusal) is followed by no
 screenshot, so it has no record.
 
 The guest's own screenshot after a foreground key (`keyTrace.screenshot`) stays on the guest,

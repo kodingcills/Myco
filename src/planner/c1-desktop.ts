@@ -140,7 +140,7 @@
  */
 import { createHash } from "node:crypto";
 import { lstatSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
-import { basename, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import {
   type C1CellSnapshot,
   type C1ForegroundRecord,
@@ -1041,6 +1041,18 @@ interface AfterSaveShots {
   kept: number;
 }
 
+/**
+ * #1430 round 2 (B1): `dir` is the run's own screenshot directory. It is a real directory, not a
+ * symlink (`lstat`), and its real path is its own name under the real path of the directory that
+ * holds it (the trace's). A symlink at `dir`, whether to a directory outside the run, inside it,
+ * or dangling, fails this. Throws when `dir` cannot be read; the caller records `not-written`.
+ */
+function isOwnShotDir(dir: string): boolean {
+  const stat = lstatSync(dir);
+  if (stat.isSymbolicLink() || !stat.isDirectory()) return false;
+  return realpathSync(dir) === join(realpathSync(dirname(dir)), basename(dir));
+}
+
 function keepAfterSaveShot(
   shots: AfterSaveShots,
   stepId: string,
@@ -1063,10 +1075,16 @@ function keepAfterSaveShot(
   else {
     try {
       mkdirSync(shots.dir, { recursive: true });
-      writeFileSync(join(shots.dir, name), bytes, { flag: "wx" });
-      shots.kept += 1;
-      result = "kept";
-      file = `${basename(shots.dir)}/${name}`;
+      // `wx` guards only the file's own name. The directory must be the run's own: a real
+      // directory, not a symlink (to anywhere, inside the run directory too), at the expected
+      // path under the trace's directory. Anything else is refused and recorded `not-written`.
+      if (!isOwnShotDir(shots.dir)) result = "not-written";
+      else {
+        writeFileSync(join(shots.dir, name), bytes, { flag: "wx" });
+        shots.kept += 1;
+        result = "kept";
+        file = `${basename(shots.dir)}/${name}`;
+      }
     } catch {
       result = "not-written";
     }

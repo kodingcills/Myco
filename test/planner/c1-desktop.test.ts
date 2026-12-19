@@ -22,6 +22,7 @@ import {
   existsSync,
   lstatSync,
   mkdirSync,
+  readdirSync,
   readFileSync,
   realpathSync,
   symlinkSync,
@@ -1618,6 +1619,38 @@ describe("#1334: the plan-run policy log records each action's class and destruc
       "allow:2",
       "deny:2",
     ]);
+    // #1430 round 2 (B5): the subscription route records the agent's decisions and keeps the
+    // screenshot after each Save, as the API route does.
+    const shotBytes = Buffer.from(SHOT.data, "base64");
+    const shot = { sha256: sha256(shotBytes), bytes: shotBytes.byteLength, mimeType: "image/png" };
+    expect(r.trace.agent.decisions).toEqual([
+      {
+        schema: "myco.planner.agent-decisions/1",
+        stepId: "edit-qty",
+        turns: [
+          { turn: 1, kind: "click", textLength: null, actionSeq: 1, shot },
+          { turn: 2, kind: "click", textLength: null, actionSeq: 2, shot },
+          { turn: 3, kind: "type_text", textLength: 4, actionSeq: 3, shot },
+          { turn: 4, kind: "press_key", textLength: null, actionSeq: 4, shot },
+          { turn: 5, kind: "press_key", textLength: null, actionSeq: 5, shot },
+          { turn: 6, kind: "press_key", textLength: null, actionSeq: 6, shot },
+        ],
+      },
+    ]);
+    const dirName = `${basename(r.traceFile)}.after-save`;
+    expect(r.trace.agent.afterSaveShots).toEqual(
+      [4, 5].map((seq) => ({
+        stepId: "edit-qty",
+        afterActionSeq: seq,
+        ...shot,
+        result: "kept",
+        file: `${dirName}/edit-qty-after-${seq}.png`,
+      })),
+    );
+    for (const seq of [4, 5])
+      expect(readFileSync(join(`${r.traceFile}.after-save`, `edit-qty-after-${seq}.png`))).toEqual(
+        shotBytes,
+      );
   });
 
   it("every chord the guest parses as Save is `save` on the plan-run path: meta+s, CTRL++s, then cmd+s denied (M32)", async () => {
@@ -4371,6 +4404,9 @@ describe("the trace records the agent's decisions per turn and keeps the screens
   });
 
   it("an image over the size cap is recorded, not kept", async () => {
+    // The caps as the docs state them (round 2: the test reads the constant, so pin its value).
+    expect(C1_AFTER_SAVE_SHOT_MAX_BYTES).toBe(4 * 1024 * 1024);
+    expect(C1_AFTER_SAVE_SHOTS_MAX).toBe(16);
     const big = Buffer.alloc(C1_AFTER_SAVE_SHOT_MAX_BYTES + 1, 7).toString("base64");
     const inner = fakeGuest();
     let n = 0;
@@ -4396,6 +4432,183 @@ describe("the trace records the agent's decisions per turn and keeps the screens
       { stepId: "edit-qty", afterActionSeq: 3, result: "over-size-cap", file: null },
     ]);
     expect(existsSync(`${r.traceFile}.after-save`)).toBe(false);
+  });
+
+  it("B4: on the C1 path each model call is shown exactly the guest's screenshot, the turns after each Save too", async () => {
+    const guest = shotsGuest();
+    const inner = canned([
+      reply.click(),
+      reply.type(TYPED),
+      reply.key("enter"),
+      reply.key("ctrl+s"),
+      reply.key("ctrl+s"),
+      reply.click(),
+      reply.type(TYPED),
+      reply.key("ctrl+s"),
+    ]);
+    const shown: Screenshot[] = [];
+    const model: Canned = {
+      ...inner,
+      client: (key) => {
+        const m = inner.client(key);
+        return {
+          act: (instruction, screenshot) => {
+            shown.push(screenshot);
+            return m.act(instruction, screenshot);
+          },
+        };
+      },
+    };
+    const r = await live(workspace(ONE_STEP, SAVE_BUDGET_2), model, guest);
+    expect(r.code).toBe(PLAN_RUN_EXIT.AGENT_FAILED);
+    // Every turn: what the model received is deep-equal to what the guest returned, in order.
+    expect(shown).toHaveLength(8);
+    expect(shown).toEqual(guest.shots);
+    // The turns after the Saves (actionSeq 4 and 5) are turns 5 and 6: each was shown the guest's
+    // own screenshot, the one kept on the host.
+    const afterSave = r.trace.agent.afterSaveShots as { afterActionSeq: number; sha256: string }[];
+    expect(afterSave.map((s) => s.afterActionSeq)).toEqual([4, 5]);
+    for (const s of afterSave) {
+      expect(shown[s.afterActionSeq]).toEqual(guest.shots[s.afterActionSeq]);
+      expect(shown[s.afterActionSeq]).toEqual({
+        mimeType: "image/png",
+        data: Buffer.from(`shot-${s.afterActionSeq + 1}`).toString("base64"),
+      });
+      expect(sha256(Buffer.from((shown[s.afterActionSeq] as Screenshot).data, "base64"))).toBe(
+        s.sha256,
+      );
+    }
+  });
+});
+
+describe("the screenshots after a Save stay in the run's own directory (#1430 round 2, B1 to B3)", () => {
+  const ONE_STEP = { schema: PLAN_SCHEMA, steps: [QTY_STEP] };
+  /** The trace file the next `live` run writes. */
+  const nextTrace = (ws: Workspace) => join(ws.out, `trace-${traces + 1}.json`);
+  const records = (r: { trace: { agent: { afterSaveShots: unknown } } }) =>
+    (
+      r.trace.agent.afterSaveShots as { afterActionSeq: number; result: string; file: unknown }[]
+    ).map((s) => [s.afterActionSeq, s.result, s.file]);
+  /** The same run's exit and outcome with nothing planted. */
+  async function control(plan: unknown, replies: readonly string[]) {
+    const r = await live(workspace(plan), canned(replies));
+    return {
+      code: r.code,
+      outcome: r.trace.outcome,
+      exit: r.trace.exit,
+      verified: r.trace.verified,
+    };
+  }
+
+  describe("B1: a symlink at <trace>.after-save is refused, whatever it points to", () => {
+    it("to a directory outside the run: that directory stays empty, the Save is recorded not-written", async () => {
+      const ws = workspace(ONE_STEP);
+      const outside = tempDir("myco-plan-c1-outside-");
+      symlinkSync(outside, `${nextTrace(ws)}.after-save`);
+      const r = await live(ws, canned(EDIT));
+      expect(r.code).toBe(PLAN_RUN_EXIT.ALL_VERIFIED);
+      expect(readdirSync(outside)).toEqual([]);
+      expect(records(r)).toEqual([[3, "not-written", null]]);
+      // The link is left as it was, and nothing is written through it.
+      expect(lstatSync(`${r.traceFile}.after-save`).isSymbolicLink()).toBe(true);
+    });
+
+    it("dangling: nothing is made at its target, the Save is recorded not-written", async () => {
+      const ws = workspace(ONE_STEP);
+      const target = join(tempDir("myco-plan-c1-outside-"), "missing");
+      symlinkSync(target, `${nextTrace(ws)}.after-save`);
+      const r = await live(ws, canned(EDIT));
+      expect(r.code).toBe(PLAN_RUN_EXIT.ALL_VERIFIED);
+      expect(existsSync(target)).toBe(false);
+      expect(records(r)).toEqual([[3, "not-written", null]]);
+    });
+
+    it("to a directory inside the run's own trace directory: refused too (the simple rule), not-written", async () => {
+      const ws = workspace(ONE_STEP);
+      const inside = join(ws.out, "inside");
+      mkdirSync(inside);
+      symlinkSync(inside, `${nextTrace(ws)}.after-save`);
+      const r = await live(ws, canned(EDIT));
+      expect(r.code).toBe(PLAN_RUN_EXIT.ALL_VERIFIED);
+      expect(readdirSync(inside)).toEqual([]);
+      expect(records(r)).toEqual([[3, "not-written", null]]);
+    });
+
+    it("control: a real directory already there is the run's own, and the Save is kept in it", async () => {
+      const ws = workspace(ONE_STEP);
+      mkdirSync(`${nextTrace(ws)}.after-save`);
+      const r = await live(ws, canned(EDIT));
+      expect(r.code).toBe(PLAN_RUN_EXIT.ALL_VERIFIED);
+      const dirName = `${basename(r.traceFile)}.after-save`;
+      expect(records(r)).toEqual([[3, "kept", `${dirName}/edit-qty-after-3.png`]]);
+      expect(readdirSync(`${r.traceFile}.after-save`)).toEqual(["edit-qty-after-3.png"]);
+    });
+  });
+
+  describe("B2: something already at the kept file's own path is never written through", () => {
+    const NAME = "edit-qty-after-3.png";
+
+    it("an existing file is left as it was, and the Save is recorded not-written", async () => {
+      const ws = workspace(ONE_STEP);
+      const dir = `${nextTrace(ws)}.after-save`;
+      mkdirSync(dir);
+      writeFileSync(join(dir, NAME), "planted");
+      const r = await live(ws, canned(EDIT));
+      expect(r.code).toBe(PLAN_RUN_EXIT.ALL_VERIFIED);
+      expect(readFileSync(join(dir, NAME), "utf8")).toBe("planted");
+      expect(records(r)).toEqual([[3, "not-written", null]]);
+    });
+
+    it("a symlink to an outside file: the outside file is left as it was, not-written", async () => {
+      const ws = workspace(ONE_STEP);
+      const dir = `${nextTrace(ws)}.after-save`;
+      mkdirSync(dir);
+      const outsideFile = join(tempDir("myco-plan-c1-outside-"), "victim.png");
+      writeFileSync(outsideFile, "outside-original");
+      symlinkSync(outsideFile, join(dir, NAME));
+      const r = await live(ws, canned(EDIT));
+      expect(r.code).toBe(PLAN_RUN_EXIT.ALL_VERIFIED);
+      expect(readFileSync(outsideFile, "utf8")).toBe("outside-original");
+      expect(lstatSync(join(dir, NAME)).isSymbolicLink()).toBe(true);
+      expect(records(r)).toEqual([[3, "not-written", null]]);
+    });
+
+    it("a dangling symlink: nothing is made at its target, not-written", async () => {
+      const ws = workspace(ONE_STEP);
+      const dir = `${nextTrace(ws)}.after-save`;
+      mkdirSync(dir);
+      const target = join(tempDir("myco-plan-c1-outside-"), "missing.png");
+      symlinkSync(target, join(dir, NAME));
+      const r = await live(ws, canned(EDIT));
+      expect(r.code).toBe(PLAN_RUN_EXIT.ALL_VERIFIED);
+      expect(existsSync(target)).toBe(false);
+      expect(records(r)).toEqual([[3, "not-written", null]]);
+    });
+  });
+
+  it("B3: a regular file at <trace>.after-save (mkdir fails): both Saves are not-written; exit and outcome as without it", async () => {
+    const replies = [...EDIT, ...EDIT];
+    const expected = await control(PLAN, replies);
+    expect(expected.code).toBe(PLAN_RUN_EXIT.ALL_VERIFIED);
+    const ws = workspace(PLAN);
+    const blocker = `${nextTrace(ws)}.after-save`;
+    writeFileSync(blocker, "not a directory");
+    const r = await live(ws, canned(replies));
+    expect({
+      code: r.code,
+      outcome: r.trace.outcome,
+      exit: r.trace.exit,
+      verified: r.trace.verified,
+    }).toEqual(expected);
+    expect(records(r)).toEqual([
+      [3, "not-written", null],
+      [3, "not-written", null],
+    ]);
+    expect((r.trace.agent.afterSaveShots as { stepId: string }[]).map((s) => s.stepId)).toEqual([
+      "edit-qty",
+      "edit-steps",
+    ]);
+    expect(readFileSync(blocker, "utf8")).toBe("not a directory");
   });
 });
 
