@@ -8,8 +8,9 @@
  * step, and every file an action saved lands through `landWrites` under the approved
  * registry's write guard. The backend never seals and never decides; the gate decides.
  *
- * The model is the baseline `createPlanner`, UNCHANGED (its prompt is the C1 arm's and is
- * written for LibreOffice Calc), on its paid path only: it is built with an explicit key and
+ * The model is the baseline `createPlanner`, with the planner route's prompt (`PLANNER_PROMPT`,
+ * #1434: the C1 arm's prompt without "and close", written for LibreOffice Calc) and the turn's
+ * closed codes after its `Task:` line, on its paid path only: it is built with an explicit key and
  * never with `ALLOW_FALLBACK`, so there is no local-model fallback. The key is read from the
  * operator's secrets file by `readSecretFromFile` at the point of use, when the backend opens,
  * and is never put in the environment or on a command line.
@@ -29,6 +30,7 @@ import { createPlanner, MAX_CALL_MICROS, PlannerFailure } from "../baseline/plan
 import { readSecretFromFile } from "../baseline/secret-file.ts";
 import {
   type ComputerUseModel,
+  PLANNER_PROMPT,
   type PlanDesktop,
   type RealAgentBackend,
   type RealAgentKind,
@@ -51,7 +53,7 @@ export type LiveDesktopFactory = (step: AgentStep) => PlanDesktop;
  */
 export function liveModelClient(key: string, request: typeof fetch = fetch): ComputerUseModel {
   if (key === "") throw new RealAgentRefused("the live model needs a key");
-  return createPlanner(request, { ANTHROPIC_API_KEY: key });
+  return createPlanner(request, { ANTHROPIC_API_KEY: key }, { prompt: PLANNER_PROMPT });
 }
 
 /** The secrets file could not be read, or holds no key. Quotes no path and no value. */
@@ -102,12 +104,12 @@ export function meteredModel(
   return {
     spend: () => ({ capMicros, spentMicros }),
     model: {
-      async act(instruction, screenshot) {
+      async act(instruction, screenshot, codes = []) {
         if (spentMicros + MAX_CALL_MICROS > capMicros)
           throw new RealAgentRefused("the next model call could cross the spend cap; not made");
         let result: Awaited<ReturnType<ComputerUseModel["act"]>>;
         try {
-          result = await model.act(instruction, screenshot);
+          result = await model.act(instruction, screenshot, codes);
         } catch (error) {
           const known = error instanceof PlannerFailure ? error.costMicros : undefined;
           spentMicros +=

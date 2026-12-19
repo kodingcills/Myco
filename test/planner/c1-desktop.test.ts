@@ -1629,12 +1629,13 @@ describe("#1334: the plan-run policy log records each action's class and destruc
         schema: "myco.planner.agent-decisions/1",
         stepId: "edit-qty",
         turns: [
-          { turn: 1, kind: "click", textLength: null, actionSeq: 1, shot },
-          { turn: 2, kind: "click", textLength: null, actionSeq: 2, shot },
-          { turn: 3, kind: "type_text", textLength: 4, actionSeq: 3, shot },
-          { turn: 4, kind: "press_key", textLength: null, actionSeq: 4, shot },
-          { turn: 5, kind: "press_key", textLength: null, actionSeq: 5, shot },
-          { turn: 6, kind: "press_key", textLength: null, actionSeq: 6, shot },
+          // #1434: no Save here was judged taken, so no turn's input carried a code.
+          { turn: 1, kind: "click", textLength: null, actionSeq: 1, shot, inputCode: null },
+          { turn: 2, kind: "click", textLength: null, actionSeq: 2, shot, inputCode: null },
+          { turn: 3, kind: "type_text", textLength: 4, actionSeq: 3, shot, inputCode: null },
+          { turn: 4, kind: "press_key", textLength: null, actionSeq: 4, shot, inputCode: null },
+          { turn: 5, kind: "press_key", textLength: null, actionSeq: 5, shot, inputCode: null },
+          { turn: 6, kind: "press_key", textLength: null, actionSeq: 6, shot, inputCode: null },
         ],
       },
     ]);
@@ -3202,6 +3203,35 @@ describe("#1344: the save check and the Cua observations over the channel seam",
     expect(firstStep(r.trace).map((a) => a.saveTaken)).toEqual([null, null, false, true]);
   });
 
+  it("#1434 F1: a Save judged not taken (dialog up) sends no SAVE_TAKEN; only the taken one does", async () => {
+    const ws = workspace();
+    const { guest } = calcGuest({
+      ...EDITOR,
+      writes: (n) => n === 2,
+      windows: () => ({ ...WINDOWS, otherCalcWindows: 1 }),
+    });
+    const replies = [
+      reply.click(),
+      reply.type("4242"),
+      reply.key("ctrl+s"),
+      reply.key("ctrl+s"),
+      reply.done,
+    ];
+    const model = canned([...replies, ...TYPED_SAVE()]);
+    const r = await live(ws, model, guest);
+    expect(firstStep(r.trace).map((a) => a.saveTaken)).toEqual([null, null, false, true]);
+    const texts = model.bodies
+      .filter((_b, i) => !String(model.urls[i]).endsWith("/count_tokens"))
+      .map((b) => JSON.parse(b).messages[0].content[1].text as string);
+    expect(texts.slice(0, 5).map((t) => t.split("\n").includes("SAVE_TAKEN"))).toEqual([
+      false,
+      false,
+      false,
+      false,
+      true,
+    ]);
+  });
+
   // #1345 round 3, D1: an edit typed with `press_key` characters is pending like `type_text`'s.
   const KEYED = [reply.click(), reply.key("4"), reply.key("2"), reply.key("ctrl+s"), reply.done];
   const KEYS = { ...EDITOR, charsEdit: true } as const;
@@ -4241,6 +4271,7 @@ describe("the trace records the agent's decisions per turn and keeps the screens
     textLength: number | null;
     actionSeq: number | null;
     shot: { sha256: string; bytes: number; mimeType: string };
+    inputCode: string | null;
   };
 
   it("a correct edit: the decisions in order, joined to the policy and guest logs by actionSeq", async () => {
@@ -4399,7 +4430,14 @@ describe("the trace records the agent's decisions per turn and keeps the screens
     for (const shot of guest.shots) expect(text).not.toContain(shot.data);
     // Each decision record has exactly the closed fields.
     for (const t of r.trace.agent.decisions[0].turns as Turn[]) {
-      expect(Object.keys(t).sort()).toEqual(["actionSeq", "kind", "shot", "textLength", "turn"]);
+      expect(Object.keys(t).sort()).toEqual([
+        "actionSeq",
+        "inputCode",
+        "kind",
+        "shot",
+        "textLength",
+        "turn",
+      ]);
       expect(Object.keys(t.shot).sort()).toEqual(["bytes", "mimeType", "sha256"]);
     }
   });
