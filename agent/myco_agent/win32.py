@@ -23,6 +23,7 @@ tested on Linux and macOS; only `dll()` needs Windows.
 import ctypes
 import ctypes.wintypes as w
 import threading
+import types
 
 #: 32-bit integers. On Windows these are the very types `wintypes.DWORD` / `BOOL` / `UINT` /
 #: `LONG` are; off Windows `wintypes` makes DWORD and LONG 64-bit `c_ulong` / `c_long` (the same
@@ -42,10 +43,27 @@ LPDWORD = ctypes.POINTER(DWORD)
 LPMSG = ctypes.POINTER(w.MSG)
 LPRECT = ctypes.POINTER(w.RECT)
 
-#: {dll: {function: (restype, argtypes)}}. A callback (`WNDENUMPROC`, `HOOKPROC`) is passed as
-#: LPVOID, since `WINFUNCTYPE` exists only on Windows; ctypes passes a callback object as its
-#: function pointer.
-DECLARATIONS = {
+
+def _frozen(table):
+    """#1433 (B1): `table` as a read-only mapping of read-only mappings, every entry a
+    `(restype, argtypes)` tuple with `argtypes` a tuple. No write reaches it at run time, through
+    any alias: an item assignment, `del` or a `dict` method raises `TypeError`, and a proxy has no
+    `update` / `setdefault` / `pop` / `clear` of its own. `DeclaredLibrary` reads it lazily, so a
+    mutable table would let a write made before a function's first use become its declaration."""
+    return types.MappingProxyType(
+        {
+            dll_name: types.MappingProxyType(
+                {fn: (restype, tuple(argtypes)) for fn, (restype, argtypes) in functions.items()}
+            )
+            for dll_name, functions in table.items()
+        }
+    )
+
+
+#: {dll: {function: (restype, argtypes)}}, read-only (`_frozen`). A callback (`WNDENUMPROC`,
+#: `HOOKPROC`) is passed as LPVOID, since `WINFUNCTYPE` exists only on Windows; ctypes passes a
+#: callback object as its function pointer.
+DECLARATIONS = _frozen({
     "user32": {
         # windows
         "EnumWindows": (BOOL, (LPVOID, w.LPARAM)),
@@ -115,7 +133,7 @@ DECLARATIONS = {
     "oleacc": {
         "AccessibleObjectFromWindow": (HRESULT, (w.HWND, DWORD, LPVOID, LPVOID)),
     },
-}
+})
 
 
 def _load_library(name):

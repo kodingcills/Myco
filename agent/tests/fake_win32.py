@@ -284,10 +284,76 @@ class FakeWindows:
     def user32_ShowWindow(self, hwnd, cmd):
         return 1
 
+    # ----- user32: modifier state and the caret (#1435 round 2)
+    #
+    # `held_vks` are the virtual keys `GetAsyncKeyState` answers as down (bit 15 set); every
+    # other key answers only bit 0 ("pressed since the last call"), which is not "down". `caret`
+    # is the foreground thread's caret window: None makes `GetGUIThreadInfo` fail.
+
+    held_vks = ()
+    caret = None
+
+    def user32_GetAsyncKeyState(self, vk):
+        return 0x8000 if vk in self.held_vks else 0x0001
+
+    def user32_GetGUIThreadInfo(self, thread, info_ref):
+        if self.caret is None or not thread:
+            return 0
+        info = info_ref._obj
+        if info.cbSize != ctypes.sizeof(info):
+            return 0
+        info.hwndCaret = self.caret
+        return 1
+
+    # ----- user32: the low-level keyboard hook (#1433)
+    #
+    # `hook_events` are the (nCode, wParam, lParam) the input system delivers to the installed
+    # proc while the hook's thread pumps its queue: the first `GetMessageW` calls the proc once
+    # per event, through its real ctypes callback, then answers WM_QUIT (0). `CallNextHookEx`
+    # records what it is handed in `forwarded` and answers the next of `next_hook_answers`; the
+    # proc's own answers land in `hook_answers`.
+
+    hook_events = ()
+    next_hook_answers = ()
+
+    def user32_PeekMessageW(self, msg, hwnd, first, last, remove):
+        return 0
+
+    def user32_SetWindowsHookExW(self, id_hook, proc, module, thread_id):
+        self.hooks_installed = getattr(self, "hooks_installed", []) + [(id_hook, proc)]
+        self.hook_proc = proc
+        self.hook_handle = self.issue("hook")
+        self.forwarded = []
+        self.hook_answers = []
+        self.unhooked = []
+        return self.hook_handle
+
+    def user32_GetMessageW(self, msg, hwnd, first, last):
+        events, self.hook_events = list(self.hook_events), ()
+        for code, wparam, lparam in events:
+            self.hook_answers.append(self.hook_proc(code, wparam, lparam))
+        return 0  # WM_QUIT
+
+    def user32_CallNextHookEx(self, hhook, code, wparam, lparam):
+        self.forwarded.append((hhook, code, wparam, lparam))
+        answers = list(self.next_hook_answers)
+        self.next_hook_answers = answers[1:]
+        return answers[0] if answers else 0
+
+    def user32_UnhookWindowsHookEx(self, hhook):
+        self.unhooked.append(hhook)
+        if self.kind(hhook) != "hook":
+            return 0
+        del self.objects[_arg_value(hhook) & MASK32]
+        return 1
+
     # ----- kernel32
 
     def kernel32_GetCurrentThreadId(self):
         return 1
+
+    def kernel32_GetModuleHandleW(self, name):
+        return 0x7FF6_0000_0000  # the agent's python.exe image base
 
     # ----- gdi32
 
@@ -346,6 +412,10 @@ class FakeWindows:
     def gdiplus_GdipCreateBitmapFromHBITMAP(self, hbmp, hpal, out_ref):
         if self.kind(hbmp) != "bitmap":
             return 2  # InvalidParameter
+        key = _arg_value(hbmp) & MASK32
+        if any(v & MASK32 == key for v in self.selected.values()):
+            # #1433 (N1): GDI+ must not be handed a bitmap still selected into a DC.
+            return 2
         out_ref._obj.value = self.issue("gp_bitmap")
         return 0
 
@@ -361,9 +431,17 @@ class FakeWindows:
         del self.objects[_arg_value(image) & MASK32]
         return 0
 
+    #: The HRESULTs the fake's COM entry points answer (#1433, N4): S_OK unless a test sets one.
+    stream_hr = 0
+    msaa_hr = 0
+
     def ole32_CreateStreamOnHGlobal(self, hglobal, delete, out_ref):
         self.stream = {"data": b"", "pos": 0}
-        return 0
+        return self.stream_hr
+
+    def oleacc_AccessibleObjectFromWindow(self, hwnd, object_id, riid, out_ref):
+        self.msaa_calls = getattr(self, "msaa_calls", []) + [(hwnd, object_id)]
+        return self.msaa_hr
 
 
 def _fake_comtypes(world):
