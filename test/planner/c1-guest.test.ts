@@ -626,12 +626,14 @@ function fakeGuestHost(vmDir: string, options: FakeOptions = {}) {
       // #1359: `uno_eval active_cell` (the run's own agent only): kind, length and digest.
       if ((params as { call?: unknown }).call === "active_cell") {
         if (options.keyTrace === undefined) throw new Error(`BAD_REQUEST uno call ${LEAKY}`);
-        // #1344 rule 3: and a digest of the cell's address (Enter and Tab move it).
+        // #1344 rule 3: and a digest of the cell's address (Enter and Tab move it). #1410: the
+        // cell an undo reverted reads empty.
+        const reverted = calc.reverted;
         return {
           call: "active_cell",
-          kind: "text",
-          length: 4,
-          digest: sha256("4242"),
+          kind: reverted ? "empty" : "text",
+          length: reverted ? 0 : 4,
+          digest: sha256(reverted ? "" : "4242"),
           address: sha256(`cell-${calc.cursor}`),
         };
       }
@@ -3272,6 +3274,8 @@ describe("#1359 (c1-live-001-r10): the guest's key trace judges a foreground cho
       focusAfter: FOCUS_EDIT,
       modifier: "dropped",
       arrival: "hook-saw-key",
+      // #1410: a Save has no effect rule here (the save check judges it).
+      effectSeen: null,
       editPending: true,
     });
     // The agent was asked to watch for `S` (0x53), around the one foreground key.
@@ -3330,6 +3334,7 @@ describe("#1359 (c1-live-001-r10): the guest's key trace judges a foreground cho
       focusAfter: null,
       modifier: "unreadable",
       arrival: "unreadable",
+      effectSeen: null,
       editPending: true,
     });
     // The key was still sent, once, in the foreground.
@@ -3418,6 +3423,63 @@ describe("#1359 (c1-live-001-r10): the guest's key trace judges a foreground cho
       expect(actions(r)[1]?.keyTrace).toMatchObject({ modifier });
     },
   );
+
+  // #1410: a non-Save chord the hook cannot see counts when its effect is read. Ctrl+Z after a
+  // committed edit reverts the cell, and Calc moves the cursor back to it: the active cell's
+  // content and address both change, which the modifier-dropped `z` (it only opens the cell
+  // editor) cannot do. At main this halted guest-chord-unverified.
+  const UNDO = [CLICK, reply.type("4242"), reply.key("enter"), reply.key("ctrl+z"), reply.done];
+
+  it("REPRO #1410: Ctrl+Z the hook cannot see (`hook-saw-none`), whose undo is read through UNO, is delivered: no halt, the step is judged (main: guest-chord-unverified)", async () => {
+    const r = await liveShell(workspace(ONE_STEP), UNDO, {
+      cuaKeys: "faithful",
+      keyTrace: "posted",
+    });
+    expect(r.code).toBe(PLAN_RUN_EXIT.STEP_REFUTED);
+    expect(r.trace.refusal).toBeNull();
+    expect(r.host.calc.record.saves).toEqual([]);
+    expect(actions(r)[3]).toMatchObject({
+      saveTaken: null,
+      keyTrace: {
+        events: [],
+        modifier: "hook-saw-none",
+        cellBefore: { kind: "text", length: 4 },
+        cellAfter: { kind: "empty", length: 0 },
+        cellSame: false,
+        cellMoved: true,
+        effectSeen: true,
+      },
+    });
+  });
+
+  it("#1410: the same Ctrl+Z with Ctrl dropped (`z` arrives, nothing undone) still halts guest-chord-unverified: no effect, no delivery", async () => {
+    const r = await liveShell(workspace(ONE_STEP), UNDO, {
+      cuaKeys: "drop-mods",
+      keyTrace: "posted",
+    });
+    unverified(r);
+    expect(actions(r)[3]?.keyTrace).toMatchObject({
+      modifier: "hook-saw-none",
+      cellSame: true,
+      cellMoved: false,
+      effectSeen: false,
+    });
+  });
+
+  it("#1410: a Ctrl+Z that lands but has nothing to undo shows no effect, so it still halts guest-chord-unverified", async () => {
+    const r = await liveShell(workspace(ONE_STEP), [CLICK, reply.key("ctrl+z"), reply.done], {
+      cuaKeys: "faithful",
+      keyTrace: "posted",
+    });
+    unverified(r);
+    expect(actions(r)[1]?.keyTrace).toMatchObject({ cellSame: true, effectSeen: false });
+  });
+
+  it("#1410: with the hook working, Ctrl+Z is judged by the hook, and its effect reading is logged too", async () => {
+    const r = await liveShell(workspace(ONE_STEP), UNDO, { cuaKeys: "faithful", keyTrace: "hook" });
+    expect(r.code).toBe(PLAN_RUN_EXIT.STEP_REFUTED);
+    expect(actions(r)[3]?.keyTrace).toMatchObject({ modifier: "held", effectSeen: true });
+  });
 
   it("a non-Save chord whose modifier the trace saw held goes on as the agent's action (`held`)", async () => {
     const r = await liveShell(

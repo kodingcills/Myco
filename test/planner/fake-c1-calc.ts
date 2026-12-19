@@ -36,6 +36,10 @@
  *   while it is open (a second Save chord, typing, a click elsewhere) is swallowed by it.
  * - **The File menu**: a click on File opens it; then a click on its Save item, or `s`, saves.
  *   Any other click or key closes it.
+ * - **Undo** (#1410): exactly Ctrl+Z, with no edit in the cell editor, undoes the last committed
+ *   edit: the cell's content reverts (`reverted`), the cursor goes back to the cell that was
+ *   edited (as Calc selects what it undid), and the flag is set. With nothing committed, or with
+ *   an edit still in the editor (Calc then undoes inside the editor), the document is unchanged.
  *
  * Every write the fake makes goes through `write`, so a test sees the bytes on the guest.
  */
@@ -125,6 +129,12 @@ function isCtrlS(spec: string): boolean {
   return mods.size === 1 && mods.has("ctrl") && key === "s";
 }
 
+/** Exactly Ctrl+Z: Calc's Undo chord (#1410). */
+function isCtrlZ(spec: string): boolean {
+  const { mods, key } = windowsChord(spec);
+  return mods.size === 1 && mods.has("ctrl") && key === "z";
+}
+
 export function fakeCalc(host: FakeCalcHost) {
   let open: string | undefined;
   let warn = true;
@@ -137,6 +147,9 @@ export function fakeCalc(host: FakeCalcHost) {
   let modified = false;
   /** The active cell: Enter and Tab move it (#1344 rule 3). */
   let cursor = 0;
+  /** #1410: the cell the last commit wrote, and whether an undo has reverted it. */
+  let editedAt: number | undefined;
+  let reverted = false;
   const record: FakeCalcRecord = { saves: [], answers: [], windowsKey: [] };
 
   const write = () => {
@@ -151,6 +164,17 @@ export function fakeCalc(host: FakeCalcHost) {
     pending = false;
     typed = true;
     modified = true;
+    editedAt = cursor;
+    reverted = false;
+  };
+
+  /** #1410: Ctrl+Z reaching Calc with no edit in the cell editor undoes the last commit. */
+  const undo = () => {
+    if (pending || !typed || editedAt === undefined) return;
+    typed = false;
+    reverted = true;
+    modified = true;
+    cursor = editedAt;
   };
 
   function save(): void {
@@ -197,12 +221,18 @@ export function fakeCalc(host: FakeCalcHost) {
     get cursor() {
       return cursor;
     },
+    /** #1410: whether the active cell is the one an undo reverted (its content is gone). */
+    get reverted() {
+      return reverted && cursor === editedAt;
+    },
     /** soffice started with `argv`: its document is the last argument. */
     launch(argv: readonly string[]): void {
       open = argv[argv.length - 1];
       typed = false;
       pending = false;
       cursor = 0;
+      editedAt = undefined;
+      reverted = false;
       modified = false;
       prompt = false;
       menu = false;
@@ -242,6 +272,7 @@ export function fakeCalc(host: FakeCalcHost) {
       }
       if (click(CALC_UI.fileMenu)) menu = true;
       else if (click(CALC_UI.toolbarSave) || chord) save();
+      else if (typeof key === "string" && isCtrlZ(key)) undo();
       else if (name === "type_text") pending = true;
       else if (key === "enter" || key === "tab") {
         commit();
