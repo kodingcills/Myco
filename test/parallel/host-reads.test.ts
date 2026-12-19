@@ -14,10 +14,12 @@
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
+  chmodSync,
   lstatSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  realpathSync,
   renameSync,
   rmSync,
   symlinkSync,
@@ -25,7 +27,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { delimiter, join, resolve } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { readRegularNoBlock } from "../../src/integrity/nonblocking-read.ts";
 import { type ScriptedDesktopAgent, scriptedFileAgent } from "../../src/parallel/agents.ts";
@@ -74,14 +76,16 @@ interface ChildOut {
   plantedKind?: string | null;
   codes?: string[];
   iterations?: number;
+  daemonSwapped?: boolean;
   heartbeat: { beats: number; maxGapMs: number };
 }
 
-function child(args: readonly string[]): ChildOut {
+function child(args: readonly string[], env?: Record<string, string>): ChildOut {
   const r = spawnSync(TSX, [CHILD, ...args], {
     encoding: "utf8",
     timeout: HARD_LIMIT_MS,
     killSignal: "SIGKILL",
+    ...(env ? { env: { ...process.env, ...env } } : {}),
   });
   if (r.error || r.status !== 0)
     throw new Error(
@@ -222,7 +226,12 @@ describe.skipIf(process.platform !== "linux")(
       },
       HARD_LIMIT_MS + 5_000,
     );
+  },
+);
 
+describe.skipIf(process.platform === "win32")(
+  "R3-1: a vault file swapped for a FIFO or a /dev/zero link is refused with a code",
+  () => {
     it.each(["seal", "ground-truth"])(
       "serial pool: a setsid daemon from trial 1 races trial 2's vault %s file; the pool finishes with a code",
       (site) => {
@@ -231,7 +240,60 @@ describe.skipIf(process.platform !== "linux")(
         const honest = out.trials?.honest;
         expect(honest).toBeDefined();
         expect(honest?.counted).toBe(false);
+        expect(honest?.disqualifiers).not.toContain("timeout");
+        expect(out.daemonSwapped).toBe(true);
         // Either the vault refused the verdict, or the stop/capture refused the trial.
+        const coded = honest?.verdict === "uncertain" || (honest?.disqualifiers.length ?? 0) > 0;
+        expect(coded).toBe(true);
+      },
+      HARD_LIMIT_MS + 5_000,
+    );
+
+    // #1323 deterministic repro: hold trial 1's setsid daemon at startup until either
+    // trial 2 signals it is waiting for the swap (`daemon-waiting`) or the pool finishes
+    // (`stop-race`). Without the swap-ready wait in `pool-race`, trial 2 always finishes
+    // unmolested (`counted: true`) before the daemon ever touches the vault file.
+    it.each(["seal", "ground-truth"])(
+      "serial pool: slow-starting setsid daemon still races trial 2's vault %s file before verdict",
+      (site) => {
+        const realBase = realpathSync(base);
+        const binDir = join(realBase, "gate-bin");
+        mkdirSync(binDir, { recursive: true });
+        const realPython = spawnSync("sh", ["-c", "command -v python3"], {
+          encoding: "utf8",
+        }).stdout.trim();
+        expect(realPython).not.toBe("");
+        const pyWrapper = join(binDir, "python3");
+        writeFileSync(
+          pyWrapper,
+          [
+            "#!/bin/sh",
+            'while [ ! -e "$MYCO_DAEMON_WAITING" ] && [ ! -e "$4" ]; do',
+            "  sleep 0.005",
+            "done",
+            'if [ -e "$4" ]; then exit 0; fi',
+            'exec "$MYCO_REAL_PYTHON3" "$@"',
+            "",
+          ].join("\n"),
+        );
+        chmodSync(pyWrapper, 0o755);
+        if (process.platform !== "linux") {
+          // Lets the same test kill a reverted `host-read-child.ts` on macOS too.
+          const setsidShim = join(binDir, "setsid");
+          writeFileSync(setsidShim, '#!/bin/sh\nexec "$@"\n');
+          chmodSync(setsidShim, 0o755);
+        }
+        const out = child(["pool-race", join(realBase, "r"), site], {
+          PATH: `${binDir}${delimiter}${process.env.PATH ?? ""}`,
+          MYCO_DAEMON_WAITING: join(realBase, "daemon-waiting"),
+          MYCO_REAL_PYTHON3: realPython,
+        });
+        expect(out.trials?.starter?.counted).toBe(true);
+        const honest = out.trials?.honest;
+        expect(honest).toBeDefined();
+        expect(honest?.counted).toBe(false);
+        expect(honest?.disqualifiers).not.toContain("timeout");
+        expect(out.daemonSwapped).toBe(true);
         const coded = honest?.verdict === "uncertain" || (honest?.disqualifiers.length ?? 0) > 0;
         expect(coded).toBe(true);
       },

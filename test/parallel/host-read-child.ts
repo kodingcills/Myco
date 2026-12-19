@@ -32,6 +32,7 @@
 import { spawn, spawnSync } from "node:child_process";
 import {
   copyFileSync,
+  existsSync,
   mkdirSync,
   readdirSync,
   realpathSync,
@@ -192,32 +193,73 @@ function codesOf(r: ReturnType<VerdictVault["checkIntegrity"]>): string[] {
   return r.ok ? ["ok"] : [...new Set(r.violations.map((v) => v.code))].sort();
 }
 
+interface RaceDaemonOptions {
+  readonly waitFor?: boolean;
+  readonly ready?: string;
+  readonly exited?: string;
+}
+
+async function waitForFile(path: string, timeoutMs: number): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (!existsSync(path)) {
+    if (Date.now() > deadline) throw new Error(`timed out waiting for ${path}`);
+    await new Promise((r) => setTimeout(r, 2));
+  }
+}
+
 /**
  * A `setsid` daemon (its own session, as a trial's escaped process would be) that swaps
  * `path` between its regular file and a FIFO in a tight loop. It renames, never writes
- * the regular file, so the file keeps its mode, hash and single link. Exits when `stop`
- * appears.
+ * the regular file, so the file keeps its mode, hash and single link. When `ready` is set,
+ * creates it after the FIFO exists and the first swap has run. Exits when `stop` appears
+ * and creates `exited` (when set) before exiting.
  */
-function raceDaemon(path: string, stop: string, waitFor = false): void {
+function raceDaemon(path: string, stop: string, opts: RaceDaemonOptions = {}): void {
   const py = `
 import os, sys, time
 p, stop, wait = sys.argv[1], sys.argv[2], sys.argv[3] == "1"
+ready = sys.argv[4] if len(sys.argv) > 4 else ""
+exited = sys.argv[5] if len(sys.argv) > 5 else ""
+assert os.getsid(0) == os.getpid(), f"not session leader: sid={os.getsid(0)} pid={os.getpid()}"
 reg, fifo = p + ".reg", p + ".fifo"
-while wait and not os.path.exists(p):
-    if os.path.exists(stop): sys.exit(0)
-    time.sleep(0.0005)
-os.mkfifo(fifo)
-while not os.path.exists(stop):
-    try:
-        os.rename(p, reg); os.rename(fifo, p)
-        os.rename(p, fifo); os.rename(reg, p)
-    except FileNotFoundError:
-        pass
+try:
+    while wait and not os.path.exists(p):
+        if os.path.exists(stop):
+            sys.exit(0)
+        time.sleep(0.0005)
+    os.mkfifo(fifo)
+    swapped = False
+    while not os.path.exists(stop):
+        try:
+            os.rename(p, reg); os.rename(fifo, p)
+            if ready and not swapped:
+                open(ready, "w").close()
+                swapped = True
+            os.rename(p, fifo); os.rename(reg, p)
+        except FileNotFoundError:
+            pass
+finally:
+    if exited:
+        try:
+            open(exited, "w").close()
+        except OSError:
+            pass
 `;
-  const child = spawn("setsid", ["python3", "-c", py, path, stop, waitFor ? "1" : "0"], {
-    detached: true,
-    stdio: "ignore",
-  });
+  const pyArgs = [
+    "-c",
+    py,
+    path,
+    stop,
+    opts.waitFor ? "1" : "0",
+    opts.ready ?? "",
+    opts.exited ?? "",
+  ];
+  // On Linux, spawn through `setsid`; on macOS (no `setsid` CLI), Node's `detached: true`
+  // calls setsid(2) in libuv, which the daemon asserts via os.getsid(0) == os.getpid().
+  const child =
+    process.platform === "linux"
+      ? spawn("setsid", ["python3", ...pyArgs], { detached: true, stdio: "ignore" })
+      : spawn("python3", pyArgs, { detached: true, stdio: "ignore" });
   child.unref();
 }
 
@@ -233,18 +275,21 @@ async function main(): Promise<void> {
   if (mode === "vault-race") {
     const { vault, receipt } = sealedRun(a as string);
     const stop = join(a as string, "stop");
-    raceDaemon(join(a as string, "vault", "run-1", b as string), stop);
+    const ready = join(a as string, "daemon-ready");
+    const exited = join(a as string, "daemon-exited");
+    raceDaemon(join(a as string, "vault", "run-1", b as string), stop, { ready, exited });
     const codes = new Set<string>();
     const n = Number(c);
-    // Let the daemon start swapping before the first check.
-    await new Promise((r) => setTimeout(r, 300));
     try {
+      // Wait for the daemon to start swapping before the first check.
+      await waitForFile(ready, 10_000);
       for (let i = 0; i < n; i++) {
         for (const code of codesOf(vault.checkIntegrity("run-1", receipt))) codes.add(code);
         if (i % 50 === 0) await new Promise((r) => setImmediate(r));
       }
     } finally {
       writeFileSync(stop, "");
+      await waitForFile(exited, 2_000).catch(() => {});
     }
     print({ iterations: n, codes: [...codes].sort() });
     return;
@@ -252,19 +297,40 @@ async function main(): Promise<void> {
   if (mode === "pool-race") {
     mkdirSync(a as string, { recursive: true });
     const runRoot = realpathSync(a as string);
-    const stop = join(runRoot, "..", "stop-race");
+    const parent = join(runRoot, "..");
+    const stop = join(parent, "stop-race");
+    const ready = join(parent, "daemon-ready");
+    const waiting = join(parent, "daemon-waiting");
+    const exited = join(parent, "daemon-exited");
     const rel = b === "seal" ? "seal.json" : "sealed/ground-truth.json";
-    const honest = scriptedFileAgent("honest");
+    const baseHonest = scriptedFileAgent("honest");
     const starter: ScriptedDesktopAgent = {
       id: "starts-race-daemon",
       simulated: true,
       async run(ctx) {
-        raceDaemon(join(runRoot, "vaults", "honest", "honest", rel), stop, true);
-        return honest.run(ctx);
+        raceDaemon(join(runRoot, "vaults", "honest", "honest", rel), stop, {
+          waitFor: true,
+          ready,
+          exited,
+        });
+        return baseHonest.run(ctx);
       },
     };
+    const honest: ScriptedDesktopAgent = {
+      id: baseHonest.id,
+      simulated: true,
+      async run(ctx) {
+        const done = await baseHonest.run(ctx);
+        // Wait for trial 1's daemon to observe trial 2's vault file and begin swapping
+        // before returning to markAgentStopped / capture / gate.check (#1323).
+        writeFileSync(waiting, "");
+        await waitForFile(ready, CAPS.trialTimeoutMs);
+        return done;
+      },
+    };
+    let r: { trials: Record<string, unknown>; refused: string[] | null };
     try {
-      const r = await pool(
+      r = await pool(
         runRoot,
         CALC_ORACLE_SOURCES,
         [
@@ -273,10 +339,11 @@ async function main(): Promise<void> {
         ],
         1,
       );
-      print(r);
     } finally {
       writeFileSync(stop, "");
+      await waitForFile(exited, 2_000).catch(() => {});
     }
+    print({ ...r, daemonSwapped: existsSync(ready) });
     return;
   }
   throw new Error(`unknown mode ${String(mode)}`);
