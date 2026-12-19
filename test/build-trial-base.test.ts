@@ -13,6 +13,7 @@
  * Everything is stubbed: vm.sh, vssh, scp, the egress/reset/gate scripts. The
  * session wrapper is the real scripts/vm-session.sh on a private lock path.
  */
+import { AsyncLocalStorage } from "node:async_hooks";
 import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
@@ -40,8 +41,38 @@ const HCU_PS = join(ROOT, "scripts", "trial-base", "guest-hcu.ps1");
 const PID_START = "134088312345678901";
 const BOOT_UTC = "1764257893";
 
-let dir = "";
-let log = "";
+interface Sandbox {
+  readonly dir: string;
+  readonly log: string;
+  fixturePins: { cu: string; provider: string };
+}
+const sandboxes = new AsyncLocalStorage<Sandbox>();
+const sb = (): Sandbox => {
+  const s = sandboxes.getStore();
+  if (!s) throw new Error("test sandbox not initialized");
+  return s;
+};
+function withSandbox<T>(fn: () => Promise<T> | T): Promise<T> {
+  const dir = mkdtempSync(join(tmpdir(), "myco-base-v2-"));
+  const state: Sandbox = {
+    dir,
+    log: join(dir, "calls.log"),
+    fixturePins: { cu: "", provider: "" },
+  };
+  return Promise.resolve(sandboxes.run(state, fn)).finally(() => {
+    rmSync(dir, { recursive: true, force: true });
+  });
+}
+function sha256Sums(d: string, files: readonly string[]): string {
+  return files
+    .map(
+      (f) =>
+        `${createHash("sha256")
+          .update(readFileSync(join(d, f)))
+          .digest("hex")}  ${f}\n`,
+    )
+    .join("");
+}
 
 function stub(path: string, body: string): void {
   writeFileSync(path, `#!/bin/bash\n${body}\n`, { mode: 0o755 });
@@ -103,6 +134,7 @@ const ALLOWLIST_UTM = "nics=1;mode=emulated;isolate=true;pfs=1;pf=TCP|127.0.0.1|
 const STOPPED_LIVE = "running guest network: FAIL: expected exactly one running guest, found 0";
 
 function install(opts: Opts = {}): Record<string, string> {
+  const { dir, log } = sb();
   const vm = join(dir, "vm");
   const bin = join(dir, "bin");
   mkdirSync(vm);
@@ -145,7 +177,18 @@ esac
 exit 0`,
   );
   stub(join(bin, "scp"), `echo "scp $*" >> "${log}"\nexit 0`);
-  if (opts.fakeSleep) stub(join(bin, "sleep"), `echo "sleep $*" >> "${log}"\nexit 0`);
+  if (opts.fakeSleep) {
+    stub(join(bin, "sleep"), `echo "sleep $*" >> "${log}"\nexit 0`);
+  } else {
+    // clean_shutdown() polls our stubbed vm.sh status twice with `sleep 3` between reads (6 s of
+    // idle wall clock per full build). Skip only that 3 s poll wait so every other sleep (such as
+    // real HCU retry spacing) still runs the real `sleep` binary unchanged. The `"sleep 3"` line
+    // itself is pinned by the N3 test below.
+    stub(
+      join(bin, "sleep"),
+      `if [ "$1" = 3 ]; then exit 0; else PATH=/usr/bin:/bin exec sleep "$@"; fi`,
+    );
+  }
   // #746 B1: GNU coreutils semantics for \`stat -f\` (prints the filesystem block, exits 1), so the
   // macOS run exercises what broke on Linux. The script must not depend on stat at all.
   stub(
@@ -239,6 +282,7 @@ exit 0`,
 }
 
 function run(env: Record<string, string>, underSession = true) {
+  const { dir, log } = sb();
   const out = join(dir, "evidence");
   const args = underSession ? [SESSION, "--", "bash", BUILD, out] : [BUILD, out];
   return new Promise<{ status: number | null; stderr: string; calls: string[] }>((resolve) => {
@@ -258,70 +302,65 @@ function run(env: Record<string, string>, underSession = true) {
 /** Index of the first call containing `needle`, or -1. */
 const at = (calls: string[], needle: string) => calls.findIndex((c) => c.includes(needle));
 
-beforeEach(() => {
-  dir = mkdtempSync(join(tmpdir(), "myco-base-v2-"));
-  log = join(dir, "calls.log");
-});
-afterEach(() => {
-  rmSync(dir, { recursive: true, force: true });
-});
-
 const SLOW = 60_000;
+/** Run an async test in its own isolated temp directory, concurrently with sibling tests. */
+const itSandbox = (name: string, fn: () => Promise<void>) =>
+  it.concurrent(name, { timeout: SLOW }, () => withSandbox(fn));
 
 describe("build-trial-base.sh", () => {
-  it("refuses to run outside scripts/vm-session.sh", { timeout: SLOW }, async () => {
+  itSandbox("refuses to run outside scripts/vm-session.sh", async () => {
     const r = await run(install(), false);
     expect(r.status).toBe(1);
     expect(r.stderr).toContain("run me under scripts/vm-session.sh");
     expect(r.calls).toEqual([]);
   });
 
-  it("builds in order: open window, maintain, disable, check, deny, prove, snapshot", {
-    timeout: SLOW,
-  }, async () => {
-    const r = await run(install());
-    expect(r.stderr).not.toContain("build-trial-base: ");
-    expect(r.status).toBe(0);
-    const c = r.calls;
-    const order = [
-      "egress allow",
-      "reset clean-base egress=open",
-      "scp ",
-      "-Stage state",
-      "-Stage signatures",
-      "-Stage ngen",
-      "-Stage idle",
-      "-Stage scan",
-      "-Stage disable",
-      "-Stage check",
-      "Remove-Item",
-      "egress deny",
-      "vm.sh start",
-      "gate ",
-      "egress verify",
-      "egress probe",
-      "egress status",
-      "vm.sh snapshot trial-base-v2",
-    ];
-    const idx = order.map((n) => at(c, n));
-    for (const [i, n] of order.entries()) expect(idx[i], n).toBeGreaterThanOrEqual(0);
-    for (let i = 1; i < idx.length; i++) expect(idx[i], order[i]).toBeGreaterThan(idx[i - 1] ?? -1);
-    // The only file copied into the guest is the maintenance script.
-    const copies = c.filter((x) => x.startsWith("scp "));
-    expect(copies).toHaveLength(1);
-    expect(copies[0]).toContain("guest-maintenance.ps1");
-    // clean-base: restored once, never snapshotted or deleted; no restore after the work.
-    expect(c.filter((x) => x.startsWith("reset "))).toHaveLength(1);
-    expect(c.some((x) => x.includes("delete-snapshot"))).toBe(false);
-    expect(c.some((x) => x.includes("vm.sh snapshot clean-base"))).toBe(false);
-    expect(c.some((x) => x.includes("vm.sh restore"))).toBe(false);
-    // Egress denied before the snapshot and not re-opened after.
-    expect(c.filter((x) => x === "egress allow")).toHaveLength(1);
-  });
+  itSandbox(
+    "builds in order: open window, maintain, disable, check, deny, prove, snapshot",
+    async () => {
+      const r = await run(install());
+      expect(r.stderr).not.toContain("build-trial-base: ");
+      expect(r.status).toBe(0);
+      const c = r.calls;
+      const order = [
+        "egress allow",
+        "reset clean-base egress=open",
+        "scp ",
+        "-Stage state",
+        "-Stage signatures",
+        "-Stage ngen",
+        "-Stage idle",
+        "-Stage scan",
+        "-Stage disable",
+        "-Stage check",
+        "Remove-Item",
+        "egress deny",
+        "vm.sh start",
+        "gate ",
+        "egress verify",
+        "egress probe",
+        "egress status",
+        "vm.sh snapshot trial-base-v2",
+      ];
+      const idx = order.map((n) => at(c, n));
+      for (const [i, n] of order.entries()) expect(idx[i], n).toBeGreaterThanOrEqual(0);
+      for (let i = 1; i < idx.length; i++)
+        expect(idx[i], order[i]).toBeGreaterThan(idx[i - 1] ?? -1);
+      // The only file copied into the guest is the maintenance script.
+      const copies = c.filter((x) => x.startsWith("scp "));
+      expect(copies).toHaveLength(1);
+      expect(copies[0]).toContain("guest-maintenance.ps1");
+      // clean-base: restored once, never snapshotted or deleted; no restore after the work.
+      expect(c.filter((x) => x.startsWith("reset "))).toHaveLength(1);
+      expect(c.some((x) => x.includes("delete-snapshot"))).toBe(false);
+      expect(c.some((x) => x.includes("vm.sh snapshot clean-base"))).toBe(false);
+      expect(c.some((x) => x.includes("vm.sh restore"))).toBe(false);
+      // Egress denied before the snapshot and not re-opened after.
+      expect(c.filter((x) => x === "egress allow")).toHaveLength(1);
+    },
+  );
 
-  it("refuses to overwrite an existing trial base, before opening egress", {
-    timeout: SLOW,
-  }, async () => {
+  itSandbox("refuses to overwrite an existing trial base, before opening egress", async () => {
     const r = await run(install({ existing: ["trial-base-v2"] }));
     expect(r.status).toBe(1);
     expect(r.stderr).toContain("already exists");
@@ -329,19 +368,18 @@ describe("build-trial-base.sh", () => {
     expect(r.calls.some((x) => x.includes("vm.sh snapshot "))).toBe(false);
   });
 
-  it("stops before the snapshot when Defender is off or has exclusions, and re-denies egress", {
-    timeout: SLOW,
-  }, async () => {
-    const r = await run(install({ checkFails: true }));
-    expect(r.status).toBe(1);
-    expect(r.stderr).toContain("Defender check failed");
-    expect(r.calls.some((x) => x.includes("vm.sh snapshot "))).toBe(false);
-    expect(r.calls.at(-1)).toBe("egress deny");
-  });
+  itSandbox(
+    "stops before the snapshot when Defender is off or has exclusions, and re-denies egress",
+    async () => {
+      const r = await run(install({ checkFails: true }));
+      expect(r.status).toBe(1);
+      expect(r.stderr).toContain("Defender check failed");
+      expect(r.calls.some((x) => x.includes("vm.sh snapshot "))).toBe(false);
+      expect(r.calls.at(-1)).toBe("egress deny");
+    },
+  );
 
-  it("stops before the snapshot when any probe target is reachable after deny", {
-    timeout: SLOW,
-  }, async () => {
+  itSandbox("stops before the snapshot when any probe target is reachable after deny", async () => {
     const r = await run(install({ probeReachable: true }));
     expect(r.status).toBe(1);
     expect(r.stderr).toContain("reachable with egress denied");
@@ -581,19 +619,356 @@ describe("guest-maintenance.ps1 error mode and idle loop (exact)", () => {
   });
 });
 
+/**
+ * #571 (TIF-98, #494 round-3 verdict D4 and SPLITTABLE S-a/S-b/S-c). The round-3 pins stopped at the
+ * loop bodies, so edits next to them still defeated the contracts the loops carry:
+ *   - M1/M1b: `$PSDefaultParameterValues[...:ErrorAction] = 'SilentlyContinue'` turns a failed
+ *     Update-MpSignature into a non-terminating error that skips `catch`, so the stage exits 0 with
+ *     stale signatures; M2 (`trap { continue }`) swallows the rethrow of any other HRESULT.
+ *   - M5/M6/M15: `$quiet` starting at 3 or 2 (or set by an alias) lets the idle gate pass at once.
+ *   - M7/M8: RunningWindowsTasks changed or redefined to return nothing, so only the CPU is gated.
+ *   - M9: `$before = $null` makes the first wait look like a version move.
+ *   - M10/M11/M16: a deadline pushed out by a suffix or a later reassignment.
+ *   - M12/M13 (check), M3 (scan), M4 (disable), M14 (ngen): stages that were never pinned.
+ * Each stage runs as its own `powershell -File ... -Stage <name>` process and exits at its end, so
+ * only the code before the first stage runs for every stage; it is pinned exactly here too. #886
+ * round 1 D1: the read-only `state` stage is the first stage, so code placed in its region after an
+ * early closing brace would run for every later stage; it is pinned exactly as well. With the preamble
+ * and all seven stages pinned, every comment-stripped code line of the script is pinned.
+ * #886 round 2 D1: "code line" means a line as PowerShell splits them. A lone carriage return ends a
+ * line (and a `#` comment) in PowerShell, so `# text<CR>code` is a comment plus a line of code. The
+ * lines are split on CR, LF and CRLF here, and the script must be plain ASCII with LF line ends only,
+ * so nothing can hide behind a comment. A `#requires` comment is a directive, so it is banned too.
+ * What this proves: no code line can be added, removed or changed (beyond leading and trailing
+ * whitespace) without failing a test. Comment lines that start with `#` are still free text.
+ */
+describe("guest-maintenance.ps1 preambles, helpers and every build stage (exact, #571)", () => {
+  const ps = readFileSync(join(ROOT, "scripts", "trial-base", "guest-maintenance.ps1"), "utf8");
+  const code = ps
+    .split(/\r\n|\r|\n/)
+    .map((l) => l.trim())
+    .filter((l) => l && !l.startsWith("#"));
+  const isStage = (l: string) => l.startsWith("if ($Stage -eq");
+  /** The comment-stripped lines of one stage: its `if` line through the line before the next stage. */
+  const stageLines = (name: string): string[] => {
+    const start = code.indexOf(`if ($Stage -eq '${name}') {`);
+    expect(start).toBeGreaterThan(0);
+    const next = code.findIndex((l, i) => i > start && isStage(l));
+    return code.slice(start, next < 0 ? undefined : next);
+  };
+
+  const IDLE_LOOP = [
+    "while ($quiet -lt 3) {",
+    `if ((Get-Date) -gt $deadline) { "idle: not quiet after 60 min; running: $((RunningWindowsTasks) -join ', ')"; exit 1 }`,
+    "Start-Sleep -Seconds 30",
+    "$running = RunningWindowsTasks",
+    "$counted = @($running | Where-Object { $notCounted -notcontains $_ })",
+    "$cpu = [math]::Round((Get-CimInstance Win32_Processor | Measure-Object -Property LoadPercentage -Average).Average, 0)",
+    `"idle: $(Get-Date -Format HH:mm:ss) cpu=$cpu% running=$($running.Count) counted=$($counted.Count) $($running -join ', ')"`,
+    "if ($counted.Count -eq 0 -and $cpu -lt 15) { $quiet++ } else { $quiet = 0 }",
+    "}",
+  ];
+
+  it("the script is plain ASCII with LF line ends only and has no #requires directive (#886 round 2 D1)", () => {
+    // A lone CR is a PowerShell line terminator: `#<CR>code` would hide code from the `#` filter.
+    expect(ps).not.toMatch(/\r/);
+    // Only tab, LF and printable ASCII, so no other line or space character can hide code either.
+    expect(ps).not.toMatch(/[^\t\n\x20-\x7e]/);
+    const requires = ps
+      .split("\n")
+      .map((l) => l.trim())
+      .filter((l) => /^#\s*requires/i.test(l));
+    expect(requires).toEqual([]);
+  });
+
+  it("the stages are exactly the seven, in order, and each ends with its exit and closing brace", () => {
+    expect(code.filter(isStage)).toEqual(
+      ["state", "signatures", "ngen", "idle", "scan", "disable", "check"].map(
+        (s) => `if ($Stage -eq '${s}') {`,
+      ),
+    );
+    // Each stage region ends with its own exit and closing brace. This alone does not stop code from
+    // closing a stage early and sitting before that tail; the exact pin of each of the seven stages
+    // below does, so together with the preamble pin every code line of the script is pinned.
+    for (const name of ["state", "signatures", "idle", "scan", "disable", "check"]) {
+      expect(stageLines(name).slice(-2)).toEqual(["exit 0", "}"]);
+    }
+    expect(stageLines("ngen").slice(-2)).toEqual(["exit $rc", "}"]);
+  });
+
+  // D4 item 5 (M1, M1b, M2) together with everything else that runs for every stage.
+  it("before the first stage there is exactly: param, Stop, the paths, and the four helpers", () => {
+    expect(code.slice(0, code.findIndex(isStage))).toEqual([
+      "param([Parameter(Mandatory = $true)]",
+      "[ValidateSet('state', 'signatures', 'ngen', 'idle', 'scan', 'disable', 'check')] [string]$Stage)",
+      "$ErrorActionPreference = 'Stop'",
+      "$ProgressPreference = 'SilentlyContinue'",
+      String.raw`$maintKey = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Schedule\Maintenance'`,
+      String.raw`$wuPolicy = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate\AU'`,
+      "function Native([scriptblock]$b) {",
+      "$saved = $ErrorActionPreference; $ErrorActionPreference = 'Continue'",
+      "try { & $b } finally { $ErrorActionPreference = $saved }",
+      "}",
+      "function NgenExes {",
+      String.raw`Get-ChildItem 'C:\Windows\Microsoft.NET' -Directory -Filter 'Framework*' |`,
+      String.raw`ForEach-Object { Join-Path $_.FullName 'v4.0.30319\ngen.exe' } |`,
+      "Where-Object { Test-Path -LiteralPath $_ }",
+      "}",
+      "function RunningWindowsTasks {",
+      String.raw`@(Get-ScheduledTask -TaskPath '\Microsoft\Windows\*' -ErrorAction SilentlyContinue |`,
+      "Where-Object State -eq 'Running' | ForEach-Object { $_.TaskPath + $_.TaskName })",
+      "}",
+      "function Iso($d) { if ($d) { ([datetime]$d).ToUniversalTime().ToString('o') } else { $null } }",
+    ]);
+  });
+
+  it("D4.5: no code line mentions $PSDefaultParameterValues or sets a trap", () => {
+    expect(code.filter((l) => /PSDefaultParameterValues/i.test(l))).toEqual([]);
+    expect(code.filter((l) => /(^|[;{}(]\s*)trap\b/i.test(l))).toEqual([]);
+  });
+
+  // D4 item 4 (M7, M8): the helper that feeds the idle gate.
+  it("D4.4: RunningWindowsTasks has exactly its 3-line body and is defined exactly once, with no alias over it", () => {
+    const fn = code.indexOf("function RunningWindowsTasks {");
+    expect(fn).toBeGreaterThan(0);
+    expect(code.slice(fn + 1, fn + 4)).toEqual([
+      String.raw`@(Get-ScheduledTask -TaskPath '\Microsoft\Windows\*' -ErrorAction SilentlyContinue |`,
+      "Where-Object State -eq 'Running' | ForEach-Object { $_.TaskPath + $_.TaskName })",
+      "}",
+    ]);
+    expect(
+      code.filter((l) => /\b(function|filter|workflow)\s+(\w+:)?RunningWindowsTasks\b/i.test(l)),
+    ).toEqual(["function RunningWindowsTasks {"]);
+    // An alias wins over a function of the same name, and the function: drive redefines one.
+    expect(
+      code.filter((l) => /\b(Set|New)-Alias\b|(?<![\w$:-])(sal|nal)(?![\w-])/i.test(l)),
+    ).toEqual([]);
+    expect(code.filter((l) => /\b(function|alias|variable):/i.test(l))).toEqual([]);
+  });
+
+  // D4 item 1 (M9, M10, M16).
+  it("D4.1: the signatures preamble is exactly $before, the 25 min $deadline and $attempt = 0", () => {
+    const stage = stageLines("signatures");
+    expect(stage.slice(0, stage.indexOf("while ($true) {"))).toEqual([
+      "if ($Stage -eq 'signatures') {",
+      "$before = (Get-MpComputerStatus).AntivirusSignatureVersion",
+      "$deadline = (Get-Date).AddMinutes(25)",
+      "$attempt = 0",
+    ]);
+  });
+
+  // D4 item 2 (M5, M6, M11, M15).
+  it("D4.2: the idle preamble line is exactly $quiet = 0 and the 60 min $deadline, right before the loop", () => {
+    const stage = stageLines("idle");
+    const loop = stage.indexOf("while ($quiet -lt 3) {");
+    expect(loop).toBeGreaterThan(0);
+    expect(stage[loop - 1]).toBe("$quiet = 0; $deadline = (Get-Date).AddMinutes(60)");
+  });
+
+  // D4 item 3 (M5, M6, M9, M10, M11, M15, M16): the loop state has no other writer, under any spelling.
+  it("D4.3: $quiet, $deadline and $before are written only on their preamble lines and in the idle loop", () => {
+    const v = String.raw`\$(?:(?:script|local|global|private):)?\{?(?:quiet|deadline|before)\}?`;
+    const write = new RegExp(
+      String.raw`${v}\s*(?:\+\+|--|[-+*/%]?=(?!=))|(?:\+\+|--)\s*${v}(?!\w)`,
+      "i",
+    );
+    expect(code.filter((l) => write.test(l))).toEqual([
+      "$before = (Get-MpComputerStatus).AntivirusSignatureVersion",
+      "$deadline = (Get-Date).AddMinutes(25)",
+      "$quiet = 0; $deadline = (Get-Date).AddMinutes(60)",
+      "if ($counted.Count -eq 0 -and $cpu -lt 15) { $quiet++ } else { $quiet = 0 }",
+    ]);
+  });
+
+  // D4 item 3, aliases. N10: like the round-3 $counted test, this ban is deliberately script-wide (any
+  // variable): a variable cmdlet can name its target indirectly (`sv ('qu'+'iet') 3`), so a per-name ban
+  // would miss it. A future legitimate use has to update this pin on purpose.
+  it("D4.3: no variable cmdlet, alias or reflective write anywhere (sv, set, nv, clv, rv, gv, [ref], PSVariable)", () => {
+    const cmdlet = /\b(Set|New|Clear|Remove|Get)-Variable\b/i;
+    const alias = /(?<![\w$:.-])(sv|set|nv|clv|rv|gv)(?![\w-])/i;
+    const reflective = /\[ref\]|\bPSVariable\b|\$ExecutionContext\b|\b(Invoke-Expression|iex)\b/i;
+    expect(code.filter((l) => cmdlet.test(l) || alias.test(l) || reflective.test(l))).toEqual([]);
+  });
+
+  // #886 D1: the read-only diagnostics stage. It is the first stage, so a line added to its region (a
+  // function shadowing a cmdlet, `$Stage = ...`, an `if ($Stage -ne 'state') { exit 0 }`) would run for
+  // every later stage; pinning it exactly leaves no code line of the script unpinned.
+  it("state stage is exactly this (read-only diagnostics JSON)", () => {
+    expect(stageLines("state")).toEqual([
+      "if ($Stage -eq 'state') {",
+      "$mp = Get-MpComputerStatus",
+      "$pref = Get-MpPreference",
+      "$os = Get-CimInstance Win32_OperatingSystem",
+      String.raw`$tasks = @(Get-ScheduledTask -TaskPath '\Microsoft\Windows\*' -ErrorAction SilentlyContinue)`,
+      "$info = $tasks | ForEach-Object { $_ | Get-ScheduledTaskInfo -ErrorAction SilentlyContinue }",
+      "$neverRun = @($info | Where-Object { -not $_.LastRunTime -or $_.LastRunTime.Year -lt 2000 }).Count",
+      "$ngen = foreach ($n in NgenExes) {",
+      "$out = (Native { & $n queue status 2>&1 } | Out-String).Trim()",
+      "[ordered]@{ ngen = $n.Substring(11); queue_status = $out }",
+      "}",
+      "$mk = Get-ItemProperty -LiteralPath $maintKey -ErrorAction SilentlyContinue",
+      "$wp = Get-ItemProperty -LiteralPath $wuPolicy -ErrorAction SilentlyContinue",
+      "[ordered]@{",
+      "taken_utc = (Get-Date).ToUniversalTime().ToString('o')",
+      "uptime_s = [int]((Get-Date) - $os.LastBootUpTime).TotalSeconds",
+      "os_build = $os.BuildNumber",
+      "defender = [ordered]@{",
+      "am_service_enabled = $mp.AMServiceEnabled",
+      "realtime_protection_enabled = $mp.RealTimeProtectionEnabled",
+      "antivirus_enabled = $mp.AntivirusEnabled",
+      "signature_version = $mp.AntivirusSignatureVersion",
+      "signature_last_updated_utc = Iso $mp.AntivirusSignatureLastUpdated",
+      "quick_scan_end_utc = Iso $mp.QuickScanEndTime",
+      "full_scan_end_utc = Iso $mp.FullScanEndTime",
+      "disable_realtime_monitoring_pref = $pref.DisableRealtimeMonitoring",
+      "exclusion_path = @($pref.ExclusionPath | Where-Object { $_ })",
+      "exclusion_process = @($pref.ExclusionProcess | Where-Object { $_ })",
+      "exclusion_extension = @($pref.ExclusionExtension | Where-Object { $_ })",
+      "}",
+      "ngen = @($ngen)",
+      "scheduled_tasks = [ordered]@{",
+      "windows_tasks = $tasks.Count",
+      "running = RunningWindowsTasks",
+      "never_run = $neverRun",
+      "disabled = @($tasks | Where-Object State -eq 'Disabled').Count",
+      "}",
+      "automatic_maintenance = [ordered]@{",
+      "maintenance_disabled = $mk.MaintenanceDisabled",
+      "last_start_raw = if ($mk.LastStartTime) { $mk.LastStartTime } else { $null }",
+      "}",
+      "windows_update = [ordered]@{",
+      "wuauserv_start_type = (Get-Service wuauserv).StartType.ToString()",
+      "wuauserv_status = (Get-Service wuauserv).Status.ToString()",
+      "policy_no_auto_update = $wp.NoAutoUpdate",
+      "}",
+      "} | ConvertTo-Json -Depth 5",
+      "exit 0",
+      "}",
+    ]);
+  });
+
+  it("signatures stage is exactly this (preamble, retry loop, report)", () => {
+    expect(stageLines("signatures")).toEqual([
+      "if ($Stage -eq 'signatures') {",
+      "$before = (Get-MpComputerStatus).AntivirusSignatureVersion",
+      "$deadline = (Get-Date).AddMinutes(25)",
+      "$attempt = 0",
+      "while ($true) {",
+      "$attempt++",
+      "try { Update-MpSignature; break }",
+      "catch {",
+      "$busy = ($_.FullyQualifiedErrorId -like 'HRESULT 0x80070652,*') -or ($_.Exception.HResult -eq -2147023278)",
+      "if (-not $busy) { throw }",
+      // PowerShell's ${attempt}, split so it is not read as a JS template placeholder.
+      '"signatures: attempt $' + '{attempt}: another install is in progress (HRESULT 0x80070652)"',
+      "}",
+      'if ((Get-Date) -gt $deadline) { "signatures: FAIL still 0x80070652 after 25 min ($attempt attempts); version $before"; exit 1 }',
+      "Start-Sleep -Seconds 60",
+      "$now = (Get-MpComputerStatus).AntivirusSignatureVersion",
+      'if ($now -ne $before) { "signatures: the other install moved the version to $now"; break }',
+      "}",
+      "$after = Get-MpComputerStatus",
+      '"signatures: $before -> $($after.AntivirusSignatureVersion) (last updated $(Iso $after.AntivirusSignatureLastUpdated))"',
+      "exit 0",
+      "}",
+    ]);
+  });
+
+  it("idle stage is exactly this (not-counted set, maintenance start, preamble, loop)", () => {
+    expect(stageLines("idle")).toEqual([
+      "if ($Stage -eq 'idle') {",
+      String.raw`$notCounted = @('\Microsoft\Windows\Multimedia\SystemSoundsService', '\Microsoft\Windows\Wininet\CacheTask', '\Microsoft\Windows\WDI\ResolutionHost')`,
+      String.raw`$msched = "$env:windir\System32\MSchedExe.exe"`,
+      'if (Test-Path -LiteralPath $msched) { Native { & $msched Start }; "idle: Automatic Maintenance started" } else { "idle: MSchedExe.exe not present; idle tasks only" }',
+      String.raw`Native { & "$env:windir\System32\rundll32.exe" advapi32.dll,ProcessIdleTasks }`,
+      "$quiet = 0; $deadline = (Get-Date).AddMinutes(60)",
+      ...IDLE_LOOP,
+      '"idle: quiet for 3 samples"',
+      "exit 0",
+      "}",
+    ]);
+  });
+
+  // S-a (M12, M13): the last guard on the Defender ruling before the snapshot. The host test stubs this
+  // script, so these lines are the only pin on what the guest checks.
+  it("S-a: check stage is exactly this: real-time on and pref not disabling it, else exit 1; any exclusion, exit 1", () => {
+    expect(stageLines("check")).toEqual([
+      "if ($Stage -eq 'check') {",
+      "$mp = Get-MpComputerStatus",
+      "$pref = Get-MpPreference",
+      "$ex = @($pref.ExclusionPath) + @($pref.ExclusionProcess) + @($pref.ExclusionExtension) | Where-Object { $_ }",
+      'if (-not $mp.RealTimeProtectionEnabled -or $pref.DisableRealtimeMonitoring) { "check: FAIL Defender real-time protection is not on"; exit 1 }',
+      `if (@($ex).Count -gt 0) { "check: FAIL Defender has exclusions: $($ex -join ', ')"; exit 1 }`,
+      '"check: Defender real-time on, no exclusions"',
+      "exit 0",
+      "}",
+    ]);
+  });
+
+  // S-b (M3): a failed full scan is a terminating error under Stop, so the stage exits non-zero.
+  it("S-b: scan stage is exactly this: Start-MpScan with no error override", () => {
+    expect(stageLines("scan")).toEqual([
+      "if ($Stage -eq 'scan') {",
+      "$t = Get-Date",
+      "Start-MpScan -ScanType FullScan",
+      "$mp = Get-MpComputerStatus",
+      '"scan: full scan finished in $([int]((Get-Date) - $t).TotalSeconds)s; FullScanEndTime=$(Iso $mp.FullScanEndTime)"',
+      "$threats = @(Get-MpThreatDetection -ErrorAction SilentlyContinue)",
+      '"scan: threat detections on record: $($threats.Count)"',
+      "exit 0",
+      "}",
+    ]);
+  });
+
+  // S-b (M4): every write that disables maintenance and Windows Update fails closed; only the
+  // Stop-Service of an already-stopped service is tolerated.
+  it("S-b: disable stage is exactly this: the two policy writes and the service, failing closed", () => {
+    expect(stageLines("disable")).toEqual([
+      "if ($Stage -eq 'disable') {",
+      "New-Item -Path $maintKey -Force | Out-Null",
+      "Set-ItemProperty -LiteralPath $maintKey -Name MaintenanceDisabled -Value 1 -Type DWord",
+      "New-Item -Path $wuPolicy -Force | Out-Null",
+      "Set-ItemProperty -LiteralPath $wuPolicy -Name NoAutoUpdate -Value 1 -Type DWord",
+      "Stop-Service wuauserv -Force -ErrorAction SilentlyContinue",
+      "Set-Service wuauserv -StartupType Disabled",
+      '"disable: MaintenanceDisabled=1, AU NoAutoUpdate=1, wuauserv $((Get-Service wuauserv).StartType)"',
+      "exit 0",
+      "}",
+    ]);
+  });
+
+  // S-b (M14): any ngen.exe exit code other than 0 makes the stage exit 1.
+  it("S-b: ngen stage is exactly this: $rc starts at 0 and any non-zero ngen exit sets it to 1", () => {
+    expect(stageLines("ngen")).toEqual([
+      "if ($Stage -eq 'ngen') {",
+      "$rc = 0",
+      "foreach ($n in NgenExes) {",
+      '"== $n executeQueuedItems"',
+      "Native { & $n executeQueuedItems 2>&1 } | Out-String | Write-Output",
+      "$code = $LASTEXITCODE",
+      '"exit=$code"',
+      "if ($code -ne 0) { $rc = 1 }",
+      '"== $n queue status (after)"',
+      "Native { & $n queue status 2>&1 } | Out-String | Write-Output",
+      "}",
+      "exit $rc",
+      "}",
+    ]);
+  });
+});
+
 /** The stubbed test's explicit flag: short HCU timings and pins matching the fixture's files. */
-let fixturePins: { cu: string; provider: string } = { cu: "", provider: "" };
 const testFlag = () => ({
   MYCO_BUILD_TRIAL_BASE_TEST: "1",
   MYCO_TEST_HCU_RETRY_S: "0",
   MYCO_TEST_HCU_PROBE_WAIT_S: "0",
-  MYCO_TEST_HCU_PIN_CU: fixturePins.cu,
-  MYCO_TEST_HCU_PIN_PROVIDER: fixturePins.provider,
+  MYCO_TEST_HCU_PIN_CU: sb().fixturePins.cu,
+  MYCO_TEST_HCU_PIN_PROVIDER: sb().fixturePins.provider,
 });
 
 /** A host HCU directory as build-trial-base.sh expects it, with a matching SHA256SUMS. */
 function hcuDir(tamper = false): string {
-  const d = join(dir, "hcu");
+  const d = join(sb().dir, "hcu");
   mkdirSync(d);
   const files = [
     "computer-use.exe",
@@ -602,11 +977,14 @@ function hcuDir(tamper = false): string {
     "THIRD_PARTY_NOTICES.md",
   ];
   for (const f of files) writeFileSync(join(d, f), `bytes of ${f}`);
-  const sums = spawnSync("shasum", ["-a", "256", ...files], { cwd: d, encoding: "utf8" }).stdout;
+  const sums = sha256Sums(d, files);
   writeFileSync(join(d, "SHA256SUMS"), sums);
   const pin = (f: string) =>
     (sums.split("\n").find((l) => l.endsWith(`  ${f}`)) ?? "").slice(0, 64);
-  fixturePins = { cu: pin("computer-use.exe"), provider: pin("computer-use-windows-provider.exe") };
+  sb().fixturePins = {
+    cu: pin("computer-use.exe"),
+    provider: pin("computer-use-windows-provider.exe"),
+  };
   if (tamper) writeFileSync(join(d, "computer-use.exe"), "tampered");
   return d;
 }
@@ -619,54 +997,56 @@ describe("build-trial-base.sh with HCU (TIF-734)", () => {
     ...testFlag(),
   });
 
-  it("without MYCO_TRIAL_BASE_HCU_DIR nothing HCU runs or is copied", {
-    timeout: SLOW,
-  }, async () => {
+  itSandbox("without MYCO_TRIAL_BASE_HCU_DIR nothing HCU runs or is copied", async () => {
     const r = await run(install());
     expect(r.status).toBe(0);
     expect(r.calls.filter((c) => /myco-hcu|computer-use|hcu-staging/.test(c))).toEqual([]);
     expect(r.calls.filter((c) => c.startsWith("ssh "))).toEqual([]);
   });
 
-  it("installs in the maintenance window, proves HCU on the cold boot in place with egress denied, then snapshots", {
-    timeout: SLOW,
-  }, async () => {
-    const r = await run(hcuEnv());
-    expect(r.status).toBe(0);
-    const install_ = at(r.calls, "myco-hcu.ps1 -Stage install");
-    const verify = at(r.calls, "myco-hcu.ps1 -Stage verify");
-    const mcp = at(r.calls, "mcp --attach");
-    // Install: after the Defender check, before the tidy-up shutdown and the deny.
-    expect(install_).toBeGreaterThan(at(r.calls, "-Stage check"));
-    expect(install_).toBeLessThan(at(r.calls, "egress deny"));
-    // Verify and the MCP probe: after deny, the boot in place and the denied probe; before the snapshot.
-    expect(verify).toBeGreaterThan(at(r.calls, "egress probe"));
-    expect(mcp).toBeGreaterThan(verify);
-    expect(mcp).toBeLessThan(at(r.calls, "vm.sh snapshot trial-base-v4"));
-    expect(r.calls[mcp]).toContain(
-      "C:\\myco\\bin\\computer-use.exe mcp --attach C:\\Users\\myco\\AppData\\Local\\Temp\\hcu--1\\desktop-default.sock",
-    );
-    // Exactly the pinned files and the guest script are copied in for HCU.
-    const scps = r.calls.filter((c) => c.startsWith("scp ") && /hcu|myco-hcu/.test(c));
-    expect(scps.join(" ")).toContain("computer-use.exe");
-    expect(scps.join(" ")).toContain("computer-use-windows-provider.exe");
-    expect(scps.join(" ")).toContain("SHA256SUMS");
-    expect(scps.join(" ")).toContain("myco-win11:C:/myco/bin/myco-hcu.ps1");
-    const probe = JSON.parse(readFileSync(join(dir, "evidence", "14c-hcu-mcp-probe.json"), "utf8"));
-    expect(probe.tools).toContain("GUI");
-    expect(probe.screenshot_images).toEqual([{ mimeType: "image/png", base64Length: 12 }]);
-    expect(existsSync(join(dir, "evidence", "14c-hcu-mcp.raw"))).toBe(false);
-    expect(existsSync(join(dir, "evidence", "10b-hcu-sha256sums.txt"))).toBe(true);
-  });
+  itSandbox(
+    "installs in the maintenance window, proves HCU on the cold boot in place with egress denied, then snapshots",
+    async () => {
+      const r = await run(hcuEnv());
+      expect(r.status).toBe(0);
+      const install_ = at(r.calls, "myco-hcu.ps1 -Stage install");
+      const verify = at(r.calls, "myco-hcu.ps1 -Stage verify");
+      const mcp = at(r.calls, "mcp --attach");
+      // Install: after the Defender check, before the tidy-up shutdown and the deny.
+      expect(install_).toBeGreaterThan(at(r.calls, "-Stage check"));
+      expect(install_).toBeLessThan(at(r.calls, "egress deny"));
+      // Verify and the MCP probe: after deny, the boot in place and the denied probe; before the snapshot.
+      expect(verify).toBeGreaterThan(at(r.calls, "egress probe"));
+      expect(mcp).toBeGreaterThan(verify);
+      expect(mcp).toBeLessThan(at(r.calls, "vm.sh snapshot trial-base-v4"));
+      expect(r.calls[mcp]).toContain(
+        "C:\\myco\\bin\\computer-use.exe mcp --attach C:\\Users\\myco\\AppData\\Local\\Temp\\hcu--1\\desktop-default.sock",
+      );
+      // Exactly the pinned files and the guest script are copied in for HCU.
+      const scps = r.calls.filter((c) => c.startsWith("scp ") && /hcu|myco-hcu/.test(c));
+      expect(scps.join(" ")).toContain("computer-use.exe");
+      expect(scps.join(" ")).toContain("computer-use-windows-provider.exe");
+      expect(scps.join(" ")).toContain("SHA256SUMS");
+      expect(scps.join(" ")).toContain("myco-win11:C:/myco/bin/myco-hcu.ps1");
+      const probe = JSON.parse(
+        readFileSync(join(sb().dir, "evidence", "14c-hcu-mcp-probe.json"), "utf8"),
+      );
+      expect(probe.tools).toContain("GUI");
+      expect(probe.screenshot_images).toEqual([{ mimeType: "image/png", base64Length: 12 }]);
+      expect(existsSync(join(sb().dir, "evidence", "14c-hcu-mcp.raw"))).toBe(false);
+      expect(existsSync(join(sb().dir, "evidence", "10b-hcu-sha256sums.txt"))).toBe(true);
+    },
+  );
 
-  it("refuses an HCU directory that does not match its SHA256SUMS before touching the VM", {
-    timeout: SLOW,
-  }, async () => {
-    const r = await run(hcuEnv({}, true));
-    expect(r.status).toBe(1);
-    expect(r.stderr).toContain("does not match its SHA256SUMS");
-    expect(r.calls.filter((c) => c.startsWith("egress") || c.startsWith("reset"))).toEqual([]);
-  });
+  itSandbox(
+    "refuses an HCU directory that does not match its SHA256SUMS before touching the VM",
+    async () => {
+      const r = await run(hcuEnv({}, true));
+      expect(r.status).toBe(1);
+      expect(r.stderr).toContain("does not match its SHA256SUMS");
+      expect(r.calls.filter((c) => c.startsWith("egress") || c.startsWith("reset"))).toEqual([]);
+    },
+  );
 
   for (const [name, hcu, msg] of [
     ["the guest install fails", { installFails: true }, "HCU install failed"],
@@ -674,7 +1054,7 @@ describe("build-trial-base.sh with HCU (TIF-734)", () => {
     ["the MCP server lists no GUI tool", { noGui: true }, "HCU MCP probe failed"],
     ["the screenshot returns no image", { noImage: true }, "HCU MCP probe failed"],
   ] as const)
-    it(`${name}: no snapshot, egress denied`, { timeout: SLOW }, async () => {
+    itSandbox(`${name}: no snapshot, egress denied`, async () => {
       const r = await run(hcuEnv({ hcu }));
       expect(r.status).toBe(1);
       expect(r.stderr).toContain(msg);
@@ -693,29 +1073,28 @@ describe("build-trial-base.sh: HCU warm-up (TIF-734, lead ruling 15:44Z)", () =>
   const sessions = (calls: string[]) =>
     calls.filter((c) => c.startsWith("ssh ") && c.includes("mcp --attach"));
 
-  it("a first screenshot that times out is retried; the second succeeds; every attempt is recorded", {
-    timeout: SLOW,
-  }, async () => {
-    const r = await run(env({ shots: "fo" }));
-    expect(r.status).toBe(0);
-    expect(sessions(r.calls)).toHaveLength(2);
-    const a1 = JSON.parse(
-      readFileSync(join(dir, "evidence", "14c-hcu-mcp-probe-attempt-1.json"), "utf8"),
-    );
-    const a2 = JSON.parse(
-      readFileSync(join(dir, "evidence", "14c-hcu-mcp-probe-attempt-2.json"), "utf8"),
-    );
-    expect(a1.screenshot_is_error).toBe(true);
-    expect(a2.screenshot_images).toHaveLength(1);
-    const boots = readFileSync(join(dir, "evidence", "boot-classes.log"), "utf8");
-    expect(boots).toContain("step 5b: HCU MCP probe attempt 1 of 3: failed");
-    expect(boots).toContain("step 5b: HCU MCP probe attempt 2 of 3: ok");
-    expect(at(r.calls, "vm.sh snapshot trial-base-v4")).toBeGreaterThan(-1);
-  });
+  itSandbox(
+    "a first screenshot that times out is retried; the second succeeds; every attempt is recorded",
+    async () => {
+      const r = await run(env({ shots: "fo" }));
+      expect(r.status).toBe(0);
+      expect(sessions(r.calls)).toHaveLength(2);
+      const a1 = JSON.parse(
+        readFileSync(join(sb().dir, "evidence", "14c-hcu-mcp-probe-attempt-1.json"), "utf8"),
+      );
+      const a2 = JSON.parse(
+        readFileSync(join(sb().dir, "evidence", "14c-hcu-mcp-probe-attempt-2.json"), "utf8"),
+      );
+      expect(a1.screenshot_is_error).toBe(true);
+      expect(a2.screenshot_images).toHaveLength(1);
+      const boots = readFileSync(join(sb().dir, "evidence", "boot-classes.log"), "utf8");
+      expect(boots).toContain("step 5b: HCU MCP probe attempt 1 of 3: failed");
+      expect(boots).toContain("step 5b: HCU MCP probe attempt 2 of 3: ok");
+      expect(at(r.calls, "vm.sh snapshot trial-base-v4")).toBeGreaterThan(-1);
+    },
+  );
 
-  it("at most 3 attempts; three failed screenshots mean no snapshot", {
-    timeout: SLOW,
-  }, async () => {
+  itSandbox("at most 3 attempts; three failed screenshots mean no snapshot", async () => {
     // V3: the bound is fixed in code; an environment value asking for more is ignored.
     const r = await run({ ...env({ shots: "fffffffff" }), MYCO_HCU_PROBE_ATTEMPTS: "9" });
     expect(r.status).toBe(1);
@@ -724,7 +1103,7 @@ describe("build-trial-base.sh: HCU warm-up (TIF-734, lead ruling 15:44Z)", () =>
     expect(r.calls.filter((c) => c.startsWith("vm.sh snapshot "))).toEqual([]);
   });
 
-  it("both tools must be listed: GUI without AX is not HCU", { timeout: SLOW }, async () => {
+  itSandbox("both tools must be listed: GUI without AX is not HCU", async () => {
     const r = await run(env({ noAx: true }));
     expect(r.status).toBe(1);
     expect(r.calls.filter((c) => c.startsWith("vm.sh snapshot "))).toEqual([]);
@@ -750,7 +1129,7 @@ describe("build-trial-base.sh: resume from 5b (TIF-734, lead ruling 15:44Z)", ()
     opts: Opts = {},
     evidence: { marker?: boolean; coldBoot?: boolean; markMtime?: number; v14b?: string } = {},
   ) => {
-    const out = join(dir, "evidence");
+    const out = join(sb().dir, "evidence");
     mkdirSync(out, { recursive: true });
     writeFileSync(join(out, "11-egress-deny.log"), "deny ok\n");
     writeFileSync(join(out, "13-egress-verify.log"), "egress closed\n");
@@ -779,75 +1158,79 @@ describe("build-trial-base.sh: resume from 5b (TIF-734, lead ruling 15:44Z)", ()
   const noSnapshot = (calls: string[]) =>
     expect(calls.filter((c) => c.startsWith("vm.sh snapshot "))).toEqual([]);
 
-  it("same instance, egress denied: re-proves egress and HCU, then snapshots; no restore, no egress change, no maintenance", {
-    timeout: SLOW,
-  }, async () => {
-    const r = await run(resumeEnv());
-    expect(r.status).toBe(0);
-    for (const never of [
-      "reset ",
-      "egress allow",
-      "egress deny",
-      "-Stage signatures",
-      "-Stage idle",
-      "-Stage install",
-      "vm.sh start",
-    ])
-      expect(r.calls.filter((c) => c.includes(never))).toEqual([]);
-    const order = [
-      "egress status",
-      "-EncodedCommand",
-      "scp ",
-      "egress verify",
-      "egress probe",
-      "myco-hcu.ps1 -Stage verify",
-      "mcp --attach",
-      "vm.sh snapshot trial-base-v4",
-    ].map((n) => at(r.calls, n));
-    expect(order.every((i) => i >= 0)).toBe(true);
-    expect([...order].sort((a, b) => a - b)).toEqual(order);
-    // The re-proofs come after the identity check and immediately before the shutdown and snapshot.
-    expect(at(r.calls, "egress verify")).toBeGreaterThan(at(r.calls, "-EncodedCommand"));
-    expect(existsSync(join(dir, "evidence", "before-resume", "14b-hcu-verify.log"))).toBe(true);
-    expect(readFileSync(join(dir, "evidence", "boot-classes.log"), "utf8")).toContain(
-      `resume from 5b: same instance (computer-use.exe pid 5364 alive in session 1; pid_start ${PID_START} and boot_utc ${BOOT_UTC} equal the 5b record)\n`,
-    );
-  });
+  itSandbox(
+    "same instance, egress denied: re-proves egress and HCU, then snapshots; no restore, no egress change, no maintenance",
+    async () => {
+      const r = await run(resumeEnv());
+      expect(r.status).toBe(0);
+      for (const never of [
+        "reset ",
+        "egress allow",
+        "egress deny",
+        "-Stage signatures",
+        "-Stage idle",
+        "-Stage install",
+        "vm.sh start",
+      ])
+        expect(r.calls.filter((c) => c.includes(never))).toEqual([]);
+      const order = [
+        "egress status",
+        "-EncodedCommand",
+        "scp ",
+        "egress verify",
+        "egress probe",
+        "myco-hcu.ps1 -Stage verify",
+        "mcp --attach",
+        "vm.sh snapshot trial-base-v4",
+      ].map((n) => at(r.calls, n));
+      expect(order.every((i) => i >= 0)).toBe(true);
+      expect([...order].sort((a, b) => a - b)).toEqual(order);
+      // The re-proofs come after the identity check and immediately before the shutdown and snapshot.
+      expect(at(r.calls, "egress verify")).toBeGreaterThan(at(r.calls, "-EncodedCommand"));
+      expect(existsSync(join(sb().dir, "evidence", "before-resume", "14b-hcu-verify.log"))).toBe(
+        true,
+      );
+      expect(readFileSync(join(sb().dir, "evidence", "boot-classes.log"), "utf8")).toContain(
+        `resume from 5b: same instance (computer-use.exe pid 5364 alive in session 1; pid_start ${PID_START} and boot_utc ${BOOT_UTC} equal the 5b record)\n`,
+      );
+    },
+  );
 
   // #749 item 2: no guest write before identity is proven.
-  it("identity is the first guest contact: no vssh or scp call before it, and the only copy comes after it", {
-    timeout: SLOW,
-  }, async () => {
-    const r = await run(resumeEnv());
-    expect(r.status).toBe(0);
-    const id = at(r.calls, "-EncodedCommand");
-    expect(id).toBeGreaterThan(-1);
-    expect(
-      r.calls.slice(0, id).filter((c) => c.startsWith("vssh ") || c.startsWith("scp ")),
-    ).toEqual([]);
-    const scps = r.calls.filter((c) => c.startsWith("scp "));
-    expect(scps).toHaveLength(1);
-    expect(scps[0]).toContain("myco-win11:C:/myco/bin/myco-hcu.ps1");
-    expect(r.calls.indexOf(scps[0] ?? "")).toBeGreaterThan(id);
-    // The identity read uses no copied script at all.
-    expect(r.calls[id]).not.toContain(".ps1");
-  });
+  itSandbox(
+    "identity is the first guest contact: no vssh or scp call before it, and the only copy comes after it",
+    async () => {
+      const r = await run(resumeEnv());
+      expect(r.status).toBe(0);
+      const id = at(r.calls, "-EncodedCommand");
+      expect(id).toBeGreaterThan(-1);
+      expect(
+        r.calls.slice(0, id).filter((c) => c.startsWith("vssh ") || c.startsWith("scp ")),
+      ).toEqual([]);
+      const scps = r.calls.filter((c) => c.startsWith("scp "));
+      expect(scps).toHaveLength(1);
+      expect(scps[0]).toContain("myco-win11:C:/myco/bin/myco-hcu.ps1");
+      expect(r.calls.indexOf(scps[0] ?? "")).toBeGreaterThan(id);
+      // The identity read uses no copied script at all.
+      expect(r.calls[id]).not.toContain(".ps1");
+    },
+  );
 
-  it("the identity read is guest-identity.ps1 itself, sent encoded with the marker pid prepended", {
-    timeout: SLOW,
-  }, async () => {
-    const r = await run(resumeEnv());
-    const call = r.calls[at(r.calls, "-EncodedCommand")] ?? "";
-    const m = /^vssh powershell -NoProfile -NonInteractive -EncodedCommand ([A-Za-z0-9+/=]+)$/.exec(
-      call,
-    );
-    expect(m).not.toBeNull();
-    const decoded = Buffer.from(m?.[1] ?? "", "base64").toString("utf16le");
-    const code = readFileSync(IDENTITY_PS, "utf8")
-      .split("\n")
-      .filter((l) => !/^\s*(#|$)/.test(l));
-    expect(decoded).toBe(`$ExpectPid = 5364\n${code.join("\n")}\n`);
-  });
+  itSandbox(
+    "the identity read is guest-identity.ps1 itself, sent encoded with the marker pid prepended",
+    async () => {
+      const r = await run(resumeEnv());
+      const call = r.calls[at(r.calls, "-EncodedCommand")] ?? "";
+      const m =
+        /^vssh powershell -NoProfile -NonInteractive -EncodedCommand ([A-Za-z0-9+/=]+)$/.exec(call);
+      expect(m).not.toBeNull();
+      const decoded = Buffer.from(m?.[1] ?? "", "base64").toString("utf16le");
+      const code = readFileSync(IDENTITY_PS, "utf8")
+        .split("\n")
+        .filter((l) => !/^\s*(#|$)/.test(l));
+      expect(decoded).toBe(`$ExpectPid = 5364\n${code.join("\n")}\n`);
+    },
+  );
 
   for (const [name, hcu, msg] of [
     [
@@ -895,9 +1278,7 @@ describe("build-trial-base.sh: resume from 5b (TIF-734, lead ruling 15:44Z)", ()
       "unreadable identity line",
     ],
   ] as const)
-    it(`refuses ${name}: no guest write, no re-proof, no snapshot`, {
-      timeout: SLOW,
-    }, async () => {
+    itSandbox(`refuses ${name}: no guest write, no re-proof, no snapshot`, async () => {
       const r = await run(resumeEnv({ hcu }));
       expect(r.status).toBe(1);
       expect(r.stderr).toContain(msg);
@@ -910,13 +1291,14 @@ describe("build-trial-base.sh: resume from 5b (TIF-734, lead ruling 15:44Z)", ()
 
   // The live failure on #749: the guest clock drifts, so host time must never enter the decision.
   for (const mtime of [1, 9_999_999_999])
-    it(`the 14b file's host mtime plays no part (mtime ${mtime}): equal guest markers resume`, {
-      timeout: SLOW,
-    }, async () => {
-      const r = await run(resumeEnv({}, { markMtime: mtime }));
-      expect(r.stderr).not.toContain("build-trial-base: resume");
-      expect(r.status).toBe(0);
-    });
+    itSandbox(
+      `the 14b file's host mtime plays no part (mtime ${mtime}): equal guest markers resume`,
+      async () => {
+        const r = await run(resumeEnv({}, { markMtime: mtime }));
+        expect(r.stderr).not.toContain("build-trial-base: resume");
+        expect(r.status).toBe(0);
+      },
+    );
 
   it("the resume reads no host time: no mtime, stat, date or python in the resume block", () => {
     const src = readFileSync(BUILD, "utf8");
@@ -951,17 +1333,18 @@ describe("build-trial-base.sh: resume from 5b (TIF-734, lead ruling 15:44Z)", ()
     // #760 N4 (mutant M9): a session-0 computer-use.exe is not an instance marker.
     ["the marker in session 0", v14b({ session: "0" })],
   ] as const)
-    it(`refuses a 14b with ${name}: no instance marker, before any guest contact`, {
-      timeout: SLOW,
-    }, async () => {
-      const r = await run(resumeEnv({}, { v14b: record }));
-      expect(r.status).toBe(1);
-      expect(r.stderr).toContain("holds no instance marker");
-      expect(r.calls.filter((c) => c.startsWith("vssh ") || c.startsWith("scp "))).toEqual([]);
-      noSnapshot(r.calls);
-    });
+    itSandbox(
+      `refuses a 14b with ${name}: no instance marker, before any guest contact`,
+      async () => {
+        const r = await run(resumeEnv({}, { v14b: record }));
+        expect(r.status).toBe(1);
+        expect(r.stderr).toContain("holds no instance marker");
+        expect(r.calls.filter((c) => c.startsWith("vssh ") || c.startsWith("scp "))).toEqual([]);
+        noSnapshot(r.calls);
+      },
+    );
 
-  it("refuses with egress open, before touching the guest", { timeout: SLOW }, async () => {
+  itSandbox("refuses with egress open, before touching the guest", async () => {
     const r = await run(resumeEnv({ egressOpen: true }));
     expect(r.status).toBe(1);
     expect(r.stderr).toContain("resume: egress is not denied");
@@ -970,63 +1353,64 @@ describe("build-trial-base.sh: resume from 5b (TIF-734, lead ruling 15:44Z)", ()
     noSnapshot(r.calls);
   });
 
-  it("refuses a stopped VM (not the running instance)", { timeout: SLOW }, async () => {
+  itSandbox("refuses a stopped VM (not the running instance)", async () => {
     const r = await run(resumeEnv({ vmStatus: "stopped" }));
     expect(r.status).toBe(1);
     expect(r.stderr).toContain("resume: the VM is not running");
     noSnapshot(r.calls);
   });
 
-  it("refuses without the earlier run's instance marker or cold boot record", {
-    timeout: SLOW,
-  }, async () => {
+  itSandbox("refuses without the earlier run's instance marker or cold boot record", async () => {
     const a = await run(resumeEnv({}, { marker: false }));
     expect(a.status).toBe(1);
     expect(a.stderr).toContain("no instance marker");
     noSnapshot(a.calls);
-    rmSync(join(dir, "evidence"), { recursive: true, force: true });
-    rmSync(log, { force: true });
+    rmSync(join(sb().dir, "evidence"), { recursive: true, force: true });
+    rmSync(sb().log, { force: true });
   });
 
-  it("refuses without a recorded cold boot in place", { timeout: SLOW }, async () => {
+  itSandbox("refuses without a recorded cold boot in place", async () => {
     const r = await run(resumeEnv({}, { coldBoot: false }));
     expect(r.status).toBe(1);
     expect(r.stderr).toContain("records no cold boot in place");
     noSnapshot(r.calls);
   });
 
-  it("the re-proofs gate the snapshot: a failed egress verify on resume means no snapshot", {
-    timeout: SLOW,
-  }, async () => {
-    const r = await run(resumeEnv({ egressVerifyFails: true }));
-    expect(r.status).toBe(1);
-    expect(r.stderr).toContain("egress verify failed");
-    noSnapshot(r.calls);
-  });
+  itSandbox(
+    "the re-proofs gate the snapshot: a failed egress verify on resume means no snapshot",
+    async () => {
+      const r = await run(resumeEnv({ egressVerifyFails: true }));
+      expect(r.status).toBe(1);
+      expect(r.stderr).toContain("egress verify failed");
+      noSnapshot(r.calls);
+    },
+  );
 
-  it("the re-proofs gate the snapshot: a reachable probe target on resume means no snapshot", {
-    timeout: SLOW,
-  }, async () => {
-    const r = await run(resumeEnv({ probeReachable: true }));
-    expect(r.status).toBe(1);
-    // The right reason: past identity, stopped by the probe (#746 B1).
-    expect(r.stderr).toContain("a probe target was reachable with egress denied");
-    expect(at(r.calls, "-EncodedCommand")).toBeGreaterThan(-1);
-    noSnapshot(r.calls);
-  });
+  itSandbox(
+    "the re-proofs gate the snapshot: a reachable probe target on resume means no snapshot",
+    async () => {
+      const r = await run(resumeEnv({ probeReachable: true }));
+      expect(r.status).toBe(1);
+      // The right reason: past identity, stopped by the probe (#746 B1).
+      expect(r.stderr).toContain("a probe target was reachable with egress denied");
+      expect(at(r.calls, "-EncodedCommand")).toBeGreaterThan(-1);
+      noSnapshot(r.calls);
+    },
+  );
 
-  it("the HCU re-proof gates the snapshot on resume (three failed screenshots)", {
-    timeout: SLOW,
-  }, async () => {
-    const r = await run(resumeEnv({ hcu: { shots: "fff" } }));
-    expect(r.status).toBe(1);
-    // The right reason: past identity and the egress re-proofs, stopped by HCU (#746 B1).
-    expect(r.stderr).toContain("HCU MCP probe failed on all 3 attempts");
-    expect(at(r.calls, "egress probe")).toBeGreaterThan(-1);
-    noSnapshot(r.calls);
-  });
+  itSandbox(
+    "the HCU re-proof gates the snapshot on resume (three failed screenshots)",
+    async () => {
+      const r = await run(resumeEnv({ hcu: { shots: "fff" } }));
+      expect(r.status).toBe(1);
+      // The right reason: past identity and the egress re-proofs, stopped by HCU (#746 B1).
+      expect(r.stderr).toContain("HCU MCP probe failed on all 3 attempts");
+      expect(at(r.calls, "egress probe")).toBeGreaterThan(-1);
+      noSnapshot(r.calls);
+    },
+  );
 
-  it("accepts only 5b as a resume point", { timeout: SLOW }, async () => {
+  itSandbox("accepts only 5b as a resume point", async () => {
     const r = await run({ ...resumeEnv(), MYCO_TRIAL_BASE_RESUME_FROM: "1" });
     expect(r.status).toBe(1);
     expect(r.stderr).toContain("accepts only 5b");
@@ -1061,33 +1445,32 @@ describe("build-trial-base.sh: #746 round 2 (pins, real images, the test flag)",
   const noSnapshot = (calls: string[]) =>
     expect(calls.filter((c) => c.startsWith("vm.sh snapshot "))).toEqual([]);
 
-  it("refuses a self-consistent HCU build that is not the pinned one, before any VM call", {
-    timeout: SLOW,
-  }, async () => {
-    // The fixture's SHA256SUMS matches its files; without the test pins, the script's own pins apply.
-    const vars: Record<string, string> = hcuOn();
-    delete vars.MYCO_TEST_HCU_PIN_CU;
-    delete vars.MYCO_TEST_HCU_PIN_PROVIDER;
-    const r = await run(vars);
-    expect(r.status).toBe(1);
-    expect(r.stderr).toContain(
-      "computer-use.exe is not the pinned HCU build (368345290f6979fbd6dc0e5aaaa3c41064c976f722768de7b99a2c52f6943800)",
-    );
-    expect(r.calls.filter((c) => c.startsWith("egress") || c.startsWith("reset"))).toEqual([]);
-  });
+  itSandbox(
+    "refuses a self-consistent HCU build that is not the pinned one, before any VM call",
+    async () => {
+      // The fixture's SHA256SUMS matches its files; without the test pins, the script's own pins apply.
+      const vars: Record<string, string> = hcuOn();
+      delete vars.MYCO_TEST_HCU_PIN_CU;
+      delete vars.MYCO_TEST_HCU_PIN_PROVIDER;
+      const r = await run(vars);
+      expect(r.status).toBe(1);
+      expect(r.stderr).toContain(
+        "computer-use.exe is not the pinned HCU build (368345290f6979fbd6dc0e5aaaa3c41064c976f722768de7b99a2c52f6943800)",
+      );
+      expect(r.calls.filter((c) => c.startsWith("egress") || c.startsWith("reset"))).toEqual([]);
+    },
+  );
 
-  it("refuses a provider that is not the pinned one", { timeout: SLOW }, async () => {
+  itSandbox("refuses a provider that is not the pinned one", async () => {
     const r = await run({ ...hcuOn(), MYCO_TEST_HCU_PIN_PROVIDER: "0".repeat(64) });
     expect(r.status).toBe(1);
     expect(r.stderr).toContain("computer-use-windows-provider.exe is not the pinned HCU build");
     expect(r.calls.filter((c) => c.startsWith("egress") || c.startsWith("reset"))).toEqual([]);
   });
 
-  it("the test flag is refused when the VM scripts are the real default path", {
-    timeout: SLOW,
-  }, async () => {
+  itSandbox("the test flag is refused when the VM scripts are the real default path", async () => {
     const vars = hcuOn();
-    const real = join(dir, "VMs", "myco-win11", "scripts");
+    const real = join(sb().dir, "VMs", "myco-win11", "scripts");
     mkdirSync(real, { recursive: true });
     writeFileSync(join(real, "vm.sh"), readFileSync(join(vars.MYCO_VM_SCRIPTS ?? "", "vm.sh")), {
       mode: 0o755,
@@ -1101,14 +1484,14 @@ describe("build-trial-base.sh: #746 round 2 (pins, real images, the test flag)",
     ["V9: an image block with empty data", ""],
     ["image data that decodes to neither a PNG nor a JPEG", "aGVsbG8gd29ybGQ="],
   ] as const)
-    it(`${name} is not a screenshot: no snapshot`, { timeout: SLOW }, async () => {
+    itSandbox(`${name} is not a screenshot: no snapshot`, async () => {
       const r = await run(hcuOn({ hcu: { imageData } }));
       expect(r.status).toBe(1);
       expect(r.stderr).toContain("HCU MCP probe failed on all 3 attempts");
       noSnapshot(r.calls);
     });
 
-  it("a JPEG screenshot counts as a real image", { timeout: SLOW }, async () => {
+  itSandbox("a JPEG screenshot counts as a real image", async () => {
     const r = await run(hcuOn({ hcu: { imageData: "/9j/4AAQSkZJRgABAQ==" } }));
     expect(r.status).toBe(0);
   });
@@ -1188,7 +1571,7 @@ describe("build-trial-base.sh: #760 follow-ups (pins, test flag, spacing, base64
    * pinned bytes), then the real file, which is a different build. `shasum -c` passes.
    */
   function decoyDir(target: "computer-use.exe" | "computer-use-windows-provider.exe"): string {
-    const d = join(dir, "hcu-decoy");
+    const d = join(sb().dir, "hcu-decoy");
     mkdirSync(d);
     const pinned = `pinned bytes of ${target}`;
     const decoy = target.replace(/\.exe$/, "Xexe");
@@ -1201,13 +1584,10 @@ describe("build-trial-base.sh: #760 follow-ups (pins, test flag, spacing, base64
     for (const f of files) writeFileSync(join(d, f), `bytes of ${f}`);
     writeFileSync(join(d, target), "a different build");
     writeFileSync(join(d, decoy), pinned);
-    const sums = spawnSync("shasum", ["-a", "256", decoy, ...files], {
-      cwd: d,
-      encoding: "utf8",
-    }).stdout;
+    const sums = sha256Sums(d, [decoy, ...files]);
     writeFileSync(join(d, "SHA256SUMS"), sums);
     expect(sums.split("\n")[0]).toBe(`${sha(pinned)}  ${decoy}`);
-    fixturePins = {
+    sb().fixturePins = {
       cu: target === "computer-use.exe" ? sha(pinned) : sha("bytes of computer-use.exe"),
       provider:
         target === "computer-use.exe"
@@ -1218,43 +1598,39 @@ describe("build-trial-base.sh: #760 follow-ups (pins, test flag, spacing, base64
   }
 
   for (const target of ["computer-use.exe", "computer-use-windows-provider.exe"] as const)
-    it(`N1: a decoy SHA256SUMS line holding the pinned digest does not pass ${target}`, {
-      timeout: SLOW,
-    }, async () => {
-      const d = decoyDir(target);
-      const r = await run(hcuOn({}, d));
-      expect(r.status).toBe(1);
-      expect(r.stderr).toContain(`${target} is not the pinned HCU build`);
-      expect(r.calls.filter((c) => c.startsWith("egress") || c.startsWith("reset"))).toEqual([]);
-    });
+    itSandbox(
+      `N1: a decoy SHA256SUMS line holding the pinned digest does not pass ${target}`,
+      async () => {
+        const d = decoyDir(target);
+        const r = await run(hcuOn({}, d));
+        expect(r.status).toBe(1);
+        expect(r.stderr).toContain(`${target} is not the pinned HCU build`);
+        expect(r.calls.filter((c) => c.startsWith("egress") || c.startsWith("reset"))).toEqual([]);
+      },
+    );
 
-  it("N1: the pin is the binary's own sha256, so the right bytes pass whatever SHA256SUMS lists first", {
-    timeout: SLOW,
-  }, async () => {
-    const d = decoyDir("computer-use.exe");
-    writeFileSync(join(d, "computer-use.exe"), "pinned bytes of computer-use.exe");
-    const sums = spawnSync(
-      "shasum",
-      [
-        "-a",
-        "256",
+  itSandbox(
+    "N1: the pin is the binary's own sha256, so the right bytes pass whatever SHA256SUMS lists first",
+    async () => {
+      const d = decoyDir("computer-use.exe");
+      writeFileSync(join(d, "computer-use.exe"), "pinned bytes of computer-use.exe");
+      const sums = sha256Sums(d, [
         "computer-useXexe",
         "computer-use.exe",
         "computer-use-windows-provider.exe",
         "LICENSE",
         "THIRD_PARTY_NOTICES.md",
-      ],
-      { cwd: d, encoding: "utf8" },
-    ).stdout;
-    writeFileSync(join(d, "SHA256SUMS"), sums);
-    const r = await run(hcuOn({}, d));
-    expect(r.stderr).not.toContain("is not the pinned HCU build");
-    expect(r.status).toBe(0);
-  });
+      ]);
+      writeFileSync(join(d, "SHA256SUMS"), sums);
+      const r = await run(hcuOn({}, d));
+      expect(r.stderr).not.toContain("is not the pinned HCU build");
+      expect(r.status).toBe(0);
+    },
+  );
 
   /** N2: the real default VM-scripts dir, holding a copy of the stub vm.sh. */
   const realDefault = (vars: Record<string, string>) => {
-    const real = join(dir, "VMs", "myco-win11", "scripts");
+    const real = join(sb().dir, "VMs", "myco-win11", "scripts");
     mkdirSync(real, { recursive: true });
     writeFileSync(join(real, "vm.sh"), readFileSync(join(vars.MYCO_VM_SCRIPTS ?? "", "vm.sh")), {
       mode: 0o755,
@@ -1268,7 +1644,7 @@ describe("build-trial-base.sh: #760 follow-ups (pins, test flag, spacing, base64
     [
       "through a symlink",
       (real: string) => {
-        const link = join(dir, "vm-link");
+        const link = join(sb().dir, "vm-link");
         symlinkSync(real, link);
         return link;
       },
@@ -1276,15 +1652,13 @@ describe("build-trial-base.sh: #760 follow-ups (pins, test flag, spacing, base64
     [
       "through a symlinked parent",
       (real: string) => {
-        const link = join(dir, "vms-link");
+        const link = join(sb().dir, "vms-link");
         symlinkSync(join(real, "..", ".."), link);
         return join(link, "myco-win11", "scripts");
       },
     ],
   ] as const)
-    it(`N2: the test flag is refused for the real VM scripts spelled ${name}`, {
-      timeout: SLOW,
-    }, async () => {
+    itSandbox(`N2: the test flag is refused for the real VM scripts spelled ${name}`, async () => {
       const vars = hcuOn();
       const r = await run({ ...vars, MYCO_VM_SCRIPTS: spell(realDefault(vars)) });
       expect(r.status).toBe(1);
@@ -1292,9 +1666,7 @@ describe("build-trial-base.sh: #760 follow-ups (pins, test flag, spacing, base64
       expect(r.calls.filter((c) => c.startsWith("egress") || c.startsWith("reset"))).toEqual([]);
     });
 
-  it("N2: stubs elsewhere are still accepted (the resolved paths differ)", {
-    timeout: SLOW,
-  }, async () => {
+  itSandbox("N2: stubs elsewhere are still accepted (the resolved paths differ)", async () => {
     const vars = hcuOn();
     realDefault(vars);
     const r = await run({ ...vars, MYCO_VM_SCRIPTS: `${vars.MYCO_VM_SCRIPTS}/` });
@@ -1304,38 +1676,40 @@ describe("build-trial-base.sh: #760 follow-ups (pins, test flag, spacing, base64
   const hcuSleeps = (calls: string[]) =>
     calls.filter((c) => c.startsWith("sleep ") && c !== "sleep 3"); // sleep 3: clean_shutdown's poll
 
-  it("N3: the warm-up spacing and the per-session wait come only from the constants or the test-flag block (fake sleep)", {
-    timeout: SLOW,
-  }, async () => {
-    // Decoy variables a mutant could read outside the block (M10 read MYCO_HCU_RETRY_S).
-    const r = await run({
-      ...hcuOn({ fakeSleep: true, hcu: { shots: "ffo" } }),
-      MYCO_TEST_HCU_RETRY_S: "7",
-      MYCO_TEST_HCU_PROBE_WAIT_S: "4",
-      MYCO_HCU_RETRY_S: "0",
-      MYCO_HCU_PROBE_WAIT_S: "0",
-      HCU_RETRY_S: "0",
-      HCU_PROBE_WAIT_S: "0",
-      MYCO_RETRY_S: "0",
-    });
-    expect(r.status).toBe(0);
-    expect(hcuSleeps(r.calls)).toEqual(["sleep 4", "sleep 7", "sleep 4", "sleep 7", "sleep 4"]);
-  });
+  itSandbox(
+    "N3: the warm-up spacing and the per-session wait come only from the constants or the test-flag block (fake sleep)",
+    async () => {
+      // Decoy variables a mutant could read outside the block (M10 read MYCO_HCU_RETRY_S).
+      const r = await run({
+        ...hcuOn({ fakeSleep: true, hcu: { shots: "ffo" } }),
+        MYCO_TEST_HCU_RETRY_S: "7",
+        MYCO_TEST_HCU_PROBE_WAIT_S: "4",
+        MYCO_HCU_RETRY_S: "0",
+        MYCO_HCU_PROBE_WAIT_S: "0",
+        HCU_RETRY_S: "0",
+        HCU_PROBE_WAIT_S: "0",
+        MYCO_RETRY_S: "0",
+      });
+      expect(r.status).toBe(0);
+      expect(hcuSleeps(r.calls)).toEqual(["sleep 4", "sleep 7", "sleep 4", "sleep 7", "sleep 4"]);
+    },
+  );
 
-  it("N3: with no test override the spacing is the ruled 10 s and the wait 25 s (fake sleep)", {
-    timeout: SLOW,
-  }, async () => {
-    const vars: Record<string, string> = {
-      ...hcuOn({ fakeSleep: true, hcu: { shots: "fo" } }),
-      MYCO_HCU_RETRY_S: "0",
-      MYCO_HCU_PROBE_WAIT_S: "0",
-    };
-    delete vars.MYCO_TEST_HCU_RETRY_S;
-    delete vars.MYCO_TEST_HCU_PROBE_WAIT_S;
-    const r = await run(vars);
-    expect(r.status).toBe(0);
-    expect(hcuSleeps(r.calls)).toEqual(["sleep 25", "sleep 10", "sleep 25"]);
-  });
+  itSandbox(
+    "N3: with no test override the spacing is the ruled 10 s and the wait 25 s (fake sleep)",
+    async () => {
+      const vars: Record<string, string> = {
+        ...hcuOn({ fakeSleep: true, hcu: { shots: "fo" } }),
+        MYCO_HCU_RETRY_S: "0",
+        MYCO_HCU_PROBE_WAIT_S: "0",
+      };
+      delete vars.MYCO_TEST_HCU_RETRY_S;
+      delete vars.MYCO_TEST_HCU_PROBE_WAIT_S;
+      const r = await run(vars);
+      expect(r.status).toBe(0);
+      expect(hcuSleeps(r.calls)).toEqual(["sleep 25", "sleep 10", "sleep 25"]);
+    },
+  );
 
   it("N3: the script's sleep lines and the spacing assignments are exactly these", () => {
     const code = readFileSync(BUILD, "utf8")
@@ -1362,9 +1736,7 @@ describe("build-trial-base.sh: #760 follow-ups (pins, test flag, spacing, base64
     ["a space inside the base64", "iVBO Rw0KGgo="],
     ["a trailing junk character", "iVBORw0KGgo=*"],
   ] as const)
-    it(`N5: non-canonical base64 (${name}) is not a screenshot: no snapshot`, {
-      timeout: SLOW,
-    }, async () => {
+    itSandbox(`N5: non-canonical base64 (${name}) is not a screenshot: no snapshot`, async () => {
       const r = await run(hcuOn({ hcu: { imageData } }));
       expect(r.status).toBe(1);
       expect(r.stderr).toContain("HCU MCP probe failed on all 3 attempts");
@@ -1373,33 +1745,35 @@ describe("build-trial-base.sh: #760 follow-ups (pins, test flag, spacing, base64
 });
 
 describe("build-trial-base.sh: #772 F3, the status record at snapshot time", () => {
-  const s15 = () => readFileSync(join(dir, "evidence", "15-egress-status-at-snapshot.log"), "utf8");
+  const s15 = () =>
+    readFileSync(join(sb().dir, "evidence", "15-egress-status-at-snapshot.log"), "utf8");
   const noSnapshot = (calls: string[]) =>
     expect(calls.filter((c) => c.startsWith("vm.sh snapshot "))).toEqual([]);
   const ALLOW_MSG =
     "the recorded UTM network config is not the port-forward allowlist at snapshot time";
   const LIVE_MSG = "the live line does not show a stopped VM at snapshot time";
 
-  it("a stopped VM is recorded as 'stopped (expected)', the config line is the allowlist, and the snapshot is taken", {
-    timeout: SLOW,
-  }, async () => {
-    const r = await run(install());
-    expect(r.status).toBe(0);
-    expect(s15()).toBe(
-      [
-        "utm isolate-from-host: true",
-        `utm network config: ${ALLOWLIST_UTM}`,
-        "running guest network: stopped (expected)",
-        "",
-      ].join("\n"),
-    );
-    expect(s15()).not.toContain("FAIL");
-    // The record is read after the clean shutdown and before the snapshot.
-    expect(at(r.calls, "egress status")).toBeGreaterThan(at(r.calls, "shutdown.exe"));
-    expect(at(r.calls, "vm.sh snapshot trial-base-v2")).toBeGreaterThan(
-      at(r.calls, "egress status"),
-    );
-  });
+  itSandbox(
+    "a stopped VM is recorded as 'stopped (expected)', the config line is the allowlist, and the snapshot is taken",
+    async () => {
+      const r = await run(install());
+      expect(r.status).toBe(0);
+      expect(s15()).toBe(
+        [
+          "utm isolate-from-host: true",
+          `utm network config: ${ALLOWLIST_UTM}`,
+          "running guest network: stopped (expected)",
+          "",
+        ].join("\n"),
+      );
+      expect(s15()).not.toContain("FAIL");
+      // The record is read after the clean shutdown and before the snapshot.
+      expect(at(r.calls, "egress status")).toBeGreaterThan(at(r.calls, "shutdown.exe"));
+      expect(at(r.calls, "vm.sh snapshot trial-base-v2")).toBeGreaterThan(
+        at(r.calls, "egress status"),
+      );
+    },
+  );
 
   for (const [name, egressConfig] of [
     [
@@ -1423,26 +1797,27 @@ describe("build-trial-base.sh: #772 F3, the status record at snapshot time", () 
     ["no config line at all", null],
     ["the allowlist line plus a second config line", [ALLOWLIST_UTM, "nics=0"]],
   ] as const)
-    it(`refuses the snapshot on an allowlist mismatch: ${name}`, { timeout: SLOW }, async () => {
+    itSandbox(`refuses the snapshot on an allowlist mismatch: ${name}`, async () => {
       const r = await run(install({ egressConfig: egressConfig as string | string[] | null }));
       expect(r.status).toBe(1);
       expect(r.stderr).toContain(ALLOW_MSG);
       noSnapshot(r.calls);
     });
 
-  it("refuses the snapshot on an allowlist mismatch with HCU too (the trial-base-v4 path)", {
-    timeout: SLOW,
-  }, async () => {
-    const r = await run({
-      ...install({ hcu: {}, egressConfig: `${ALLOWLIST_UTM.replace("2222", "2223")}` }),
-      MYCO_TRIAL_BASE_NAME: "trial-base-v4",
-      MYCO_TRIAL_BASE_HCU_DIR: hcuDir(),
-      ...testFlag(),
-    });
-    expect(r.status).toBe(1);
-    expect(r.stderr).toContain(ALLOW_MSG);
-    noSnapshot(r.calls);
-  });
+  itSandbox(
+    "refuses the snapshot on an allowlist mismatch with HCU too (the trial-base-v4 path)",
+    async () => {
+      const r = await run({
+        ...install({ hcu: {}, egressConfig: `${ALLOWLIST_UTM.replace("2222", "2223")}` }),
+        MYCO_TRIAL_BASE_NAME: "trial-base-v4",
+        MYCO_TRIAL_BASE_HCU_DIR: hcuDir(),
+        ...testFlag(),
+      });
+      expect(r.status).toBe(1);
+      expect(r.stderr).toContain(ALLOW_MSG);
+      noSnapshot(r.calls);
+    },
+  );
 
   for (const [name, live] of [
     [
@@ -1458,39 +1833,42 @@ describe("build-trial-base.sh: #772 F3, the status record at snapshot time", () 
       "running guest network: FAIL: hostfwd is not exactly tcp:127.0.0.1:2222-:22",
     ],
   ] as const)
-    it(`any live line but the stopped one is recorded verbatim and refuses the snapshot: ${name}`, {
-      timeout: SLOW,
-    }, async () => {
-      const r = await run(install({ egressLiveStopped: live }));
-      expect(r.status).toBe(1);
-      expect(r.stderr).toContain(LIVE_MSG);
-      expect(s15()).toContain(live);
-      expect(s15()).not.toContain("stopped (expected)");
-      noSnapshot(r.calls);
-    });
+    itSandbox(
+      `any live line but the stopped one is recorded verbatim and refuses the snapshot: ${name}`,
+      async () => {
+        const r = await run(install({ egressLiveStopped: live }));
+        expect(r.status).toBe(1);
+        expect(r.stderr).toContain(LIVE_MSG);
+        expect(s15()).toContain(live);
+        expect(s15()).not.toContain("stopped (expected)");
+        noSnapshot(r.calls);
+      },
+    );
 
-  it("the found-0 live line is 'stopped (expected)' only while vm.sh reports stopped", {
-    timeout: SLOW,
-  }, async () => {
-    const r = await run(install({ vmStatus: "started", vmStartsAtStatus: true }));
-    expect(r.status).toBe(1);
-    expect(r.stderr).toContain(LIVE_MSG);
-    expect(s15()).toContain(STOPPED_LIVE);
-    expect(s15()).not.toContain("stopped (expected)");
-    noSnapshot(r.calls);
-  });
-
-  for (const vm of ["started", "paused", "", "Stopped"])
-    it(`the found-0 line is not 'stopped (expected)' while vm.sh status says ${JSON.stringify(vm)}`, {
-      timeout: SLOW,
-    }, async () => {
-      const r = await run(install({ vmStatusAfterEgressStatus: vm }));
+  itSandbox(
+    "the found-0 live line is 'stopped (expected)' only while vm.sh reports stopped",
+    async () => {
+      const r = await run(install({ vmStatus: "started", vmStartsAtStatus: true }));
       expect(r.status).toBe(1);
       expect(r.stderr).toContain(LIVE_MSG);
       expect(s15()).toContain(STOPPED_LIVE);
       expect(s15()).not.toContain("stopped (expected)");
       noSnapshot(r.calls);
-    });
+    },
+  );
+
+  for (const vm of ["started", "paused", "", "Stopped"])
+    itSandbox(
+      `the found-0 line is not 'stopped (expected)' while vm.sh status says ${JSON.stringify(vm)}`,
+      async () => {
+        const r = await run(install({ vmStatusAfterEgressStatus: vm }));
+        expect(r.status).toBe(1);
+        expect(r.stderr).toContain(LIVE_MSG);
+        expect(s15()).toContain(STOPPED_LIVE);
+        expect(s15()).not.toContain("stopped (expected)");
+        noSnapshot(r.calls);
+      },
+    );
 
   // #791: the record as exact bytes. ISO, CFG and STOPPED_LIVE are each guest-egress.sh's own line.
   const ISO = "utm isolate-from-host: true";
@@ -1498,7 +1876,7 @@ describe("build-trial-base.sh: #772 F3, the status record at snapshot time", () 
   const ISO_MSG = "egress flag not true at snapshot time";
   const bytes = (...lines: string[]) => `${lines.join("\n")}\n`;
 
-  it("the exact record (as bytes) is accepted and snapshots", { timeout: SLOW }, async () => {
+  itSandbox("the exact record (as bytes) is accepted and snapshots", async () => {
     const r = await run(install({ egressStatusRaw: bytes(ISO, CFG, STOPPED_LIVE) }));
     expect(r.status).toBe(0);
     expect(s15()).toBe(bytes(ISO, CFG, "running guest network: stopped (expected)"));
@@ -1537,26 +1915,27 @@ describe("build-trial-base.sh: #772 F3, the status record at snapshot time", () 
       ISO_MSG,
     ],
   ] as const)
-    it(`refuses the snapshot on an inexact record: ${name}`, { timeout: SLOW }, async () => {
+    itSandbox(`refuses the snapshot on an inexact record: ${name}`, async () => {
       const r = await run(install({ egressStatusRaw: raw }));
       expect(r.status).toBe(1);
       expect(r.stderr).toContain(msg);
       noSnapshot(r.calls);
     });
 
-  it("a source printing 'stopped (expected)' itself is refused while vm.sh says started (#791 N1)", {
-    timeout: SLOW,
-  }, async () => {
-    const r = await run(
-      install({
-        egressStatusRaw: bytes(ISO, CFG, "running guest network: stopped (expected)"),
-        vmStatusAfterEgressStatus: "started",
-      }),
-    );
-    expect(r.status).toBe(1);
-    expect(r.stderr).toContain(LIVE_MSG);
-    noSnapshot(r.calls);
-  });
+  itSandbox(
+    "a source printing 'stopped (expected)' itself is refused while vm.sh says started (#791 N1)",
+    async () => {
+      const r = await run(
+        install({
+          egressStatusRaw: bytes(ISO, CFG, "running guest network: stopped (expected)"),
+          vmStatusAfterEgressStatus: "started",
+        }),
+      );
+      expect(r.status).toBe(1);
+      expect(r.stderr).toContain(LIVE_MSG);
+      noSnapshot(r.calls);
+    },
+  );
 
   it("the allowlist and the stopped live line are guest-egress.sh's own", () => {
     const build = readFileSync(BUILD, "utf8");
@@ -1589,7 +1968,7 @@ describe("build-trial-base.sh: #772 F4, timestamped warm-up attempts", () => {
   });
   /** The attempt lines of boot-classes.log, parsed: [attempt, "start" | result, epoch ms]. */
   const attempts = () =>
-    readFileSync(join(dir, "evidence", "boot-classes.log"), "utf8")
+    readFileSync(join(sb().dir, "evidence", "boot-classes.log"), "utf8")
       .split("\n")
       .filter((l) => l.startsWith("step 5b: HCU MCP probe attempt "))
       .map((l) => {
@@ -1600,9 +1979,7 @@ describe("build-trial-base.sh: #772 F4, timestamped warm-up attempts", () => {
         return [Number(m?.[1]), m?.[3] ?? "start", Date.parse(ts)] as const;
       });
 
-  it("every attempt has a UTC start and a UTC end with its result, in order", {
-    timeout: SLOW,
-  }, async () => {
+  itSandbox("every attempt has a UTC start and a UTC end with its result, in order", async () => {
     const r = await run(env({ shots: "ffo" }));
     expect(r.status).toBe(0);
     const a = attempts();
@@ -1617,7 +1994,7 @@ describe("build-trial-base.sh: #772 F4, timestamped warm-up attempts", () => {
     for (let i = 1; i < a.length; i++) expect(a[i]?.[2]).toBeGreaterThanOrEqual(a[i - 1]?.[2] ?? 0);
   });
 
-  it("three failed attempts are all timestamped too (no snapshot)", { timeout: SLOW }, async () => {
+  itSandbox("three failed attempts are all timestamped too (no snapshot)", async () => {
     const r = await run(env({ shots: "fff" }));
     expect(r.status).toBe(1);
     expect(attempts().map(([n, what]) => `${n} ${what}`)).toEqual([
@@ -1630,69 +2007,79 @@ describe("build-trial-base.sh: #772 F4, timestamped warm-up attempts", () => {
     ]);
   });
 
-  it("the spacing is readable from the record: the next start is at least the spacing after the last end (real sleep)", {
-    timeout: SLOW,
-  }, async () => {
-    const r = await run(env({ shots: "fo" }, { MYCO_TEST_HCU_RETRY_S: "2" }));
-    expect(r.status).toBe(0);
-    const a = attempts();
-    const end1 = a.find(([n, what]) => n === 1 && what === "failed")?.[2] ?? Number.NaN;
-    const start2 = a.find(([n, what]) => n === 2 && what === "start")?.[2] ?? Number.NaN;
-    // Whole seconds: floor(b) - floor(a) >= floor(b - a), so 2 s of real sleep shows as >= 2 s.
-    expect(start2 - end1).toBeGreaterThanOrEqual(2000);
-  });
+  itSandbox(
+    "the spacing is readable from the record: the next start is at least the spacing after the last end (real sleep)",
+    async () => {
+      const r = await run(env({ shots: "fo" }, { MYCO_TEST_HCU_RETRY_S: "2" }));
+      expect(r.status).toBe(0);
+      const a = attempts();
+      const end1 = a.find(([n, what]) => n === 1 && what === "failed")?.[2] ?? Number.NaN;
+      const start2 = a.find(([n, what]) => n === 2 && what === "start")?.[2] ?? Number.NaN;
+      // Whole seconds: floor(b) - floor(a) >= floor(b - a), so 2 s of real sleep shows as >= 2 s.
+      expect(start2 - end1).toBeGreaterThanOrEqual(2000);
+    },
+  );
 
-  it("each start is written before its session and each end after it (a 1.2 s session shows as >= 1 s)", {
-    timeout: SLOW,
-  }, async () => {
-    const r = await run(env({ shots: "fo" }, {}, { sshMarks: true, sshDelayS: "1.2" }));
-    expect(r.status).toBe(0);
-    const order = readFileSync(join(dir, "evidence", "boot-classes.log"), "utf8")
-      .split("\n")
-      .map((l) => {
-        const s = /^ssh session (\d) (begin|end)$/.exec(l);
-        if (s) return `ssh ${s[1]} ${s[2]}`;
-        const m = ATTEMPT.exec(l);
-        return m ? `attempt ${m[1]} ${m[3] ?? "start"}` : null;
-      })
-      .filter(Boolean);
-    expect(order).toEqual([
-      "attempt 1 start",
-      "ssh 1 begin",
-      "ssh 1 end",
-      "attempt 1 failed",
-      "attempt 2 start",
-      "ssh 2 begin",
-      "ssh 2 end",
-      "attempt 2 ok",
-    ]);
-    // The end stamp is its own read after the session, not the start's: floor(b) - floor(a) >=
-    // floor(b - a) = 1 s for a session of 1.2 s.
-    const a = attempts();
-    for (const n of [1, 2]) {
-      const start = a.find(([k, what]) => k === n && what === "start")?.[2] ?? Number.NaN;
-      const end = a.find(([k, what]) => k === n && what !== "start")?.[2] ?? Number.NaN;
-      expect(end - start, `attempt ${n}`).toBeGreaterThanOrEqual(1000);
-    }
-  });
+  itSandbox(
+    "each start is written before its session and each end after it (a 1.2 s session shows as >= 1 s)",
+    async () => {
+      const r = await run(env({ shots: "fo" }, {}, { sshMarks: true, sshDelayS: "1.2" }));
+      expect(r.status).toBe(0);
+      const order = readFileSync(join(sb().dir, "evidence", "boot-classes.log"), "utf8")
+        .split("\n")
+        .map((l) => {
+          const s = /^ssh session (\d) (begin|end)$/.exec(l);
+          if (s) return `ssh ${s[1]} ${s[2]}`;
+          const m = ATTEMPT.exec(l);
+          return m ? `attempt ${m[1]} ${m[3] ?? "start"}` : null;
+        })
+        .filter(Boolean);
+      expect(order).toEqual([
+        "attempt 1 start",
+        "ssh 1 begin",
+        "ssh 1 end",
+        "attempt 1 failed",
+        "attempt 2 start",
+        "ssh 2 begin",
+        "ssh 2 end",
+        "attempt 2 ok",
+      ]);
+      // The end stamp is its own read after the session, not the start's: floor(b) - floor(a) >=
+      // floor(b - a) = 1 s for a session of 1.2 s.
+      const a = attempts();
+      for (const n of [1, 2]) {
+        const start = a.find(([k, what]) => k === n && what === "start")?.[2] ?? Number.NaN;
+        const end = a.find(([k, what]) => k === n && what !== "start")?.[2] ?? Number.NaN;
+        expect(end - start, `attempt ${n}`).toBeGreaterThanOrEqual(1000);
+      }
+    },
+  );
 
-  it("the stamps are UTC whatever the host's time zone (TZ=Asia/Kolkata, +05:30)", {
-    timeout: SLOW,
-  }, async () => {
-    const before = Math.floor(Date.now() / 1000) * 1000;
-    const r = await run(env({ shots: "fo" }, { TZ: "Asia/Kolkata" }));
-    const after = Date.now();
-    expect(r.status).toBe(0);
-    const a = attempts();
-    expect(a).toHaveLength(4);
-    for (const [n, what, ts] of a) {
-      expect(ts, `attempt ${n} ${what}`).toBeGreaterThanOrEqual(before);
-      expect(ts, `attempt ${n} ${what}`).toBeLessThanOrEqual(after);
-    }
-  });
+  itSandbox(
+    "the stamps are UTC whatever the host's time zone (TZ=Asia/Kolkata, +05:30)",
+    async () => {
+      const before = Math.floor(Date.now() / 1000) * 1000;
+      const r = await run(env({ shots: "fo" }, { TZ: "Asia/Kolkata" }));
+      const after = Date.now();
+      expect(r.status).toBe(0);
+      const a = attempts();
+      expect(a).toHaveLength(4);
+      for (const [n, what, ts] of a) {
+        expect(ts, `attempt ${n} ${what}`).toBeGreaterThanOrEqual(before);
+        expect(ts, `attempt ${n} ${what}`).toBeLessThanOrEqual(after);
+      }
+    },
+  );
 });
 
 describe("scripts/trial-base/clock-capture.sh: #772 F4, the read-only clock capture", () => {
+  let dir = "";
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), "myco-clock-capture-"));
+  });
+  afterEach(() => {
+    rmSync(dir, { recursive: true, force: true });
+  });
   const CAPTURE = join(ROOT, "scripts", "trial-base", "clock-capture.sh");
   const READ_ONLY_GUEST = [
     "Get-Date -Format o",
