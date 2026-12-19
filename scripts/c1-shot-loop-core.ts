@@ -85,6 +85,79 @@ async function isPng(client: ShotLoopClient, path: string): Promise<boolean> {
   }
 }
 
+/** How `scripts/c1-shot-loop.ts` runs under the VM lock (#1433); each step is a seam. */
+export interface ShotLoopRunSeams {
+  /** Take the VM lock, or throw (`VmLockedError` when another driver holds it). */
+  acquireLock: () => { release(): void } | undefined;
+  /** Deploy this checkout's agent (`shotLoopDeployCommand`); throws when the deploy fails. */
+  deploy: () => void;
+  /** Read the token the deploy just wrote. */
+  readToken: () => string;
+  /** Open the tunnel, run `runShotLoop`, close the tunnel. */
+  loop: (token: string) => Promise<ShotLoopReport>;
+  /** Print one line; the caller redacts the token. */
+  say: (text: string) => void;
+}
+
+function errorText(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+/**
+ * #1433: the whole live check under ONE VM lock: take it, deploy, read the fresh token, run the
+ * loop, release. No other job can take the VM between the deploy and the loop. Exit codes: 0
+ * every shot saved; 1 any shot failed; 3 the agent could not be reached; 4 the deploy failed;
+ * 10 the VM is locked (nothing deployed).
+ */
+export async function runShotLoopUnderLock(seams: ShotLoopRunSeams): Promise<number> {
+  let lock: { release(): void } | undefined;
+  try {
+    lock = seams.acquireLock();
+  } catch (error) {
+    const holder =
+      error !== null && typeof error === "object" && "holder" in error
+        ? `holder ${String(error.holder)}`
+        : errorText(error);
+    seams.say(`REFUSED_VM_LOCKED: ${holder}`);
+    return 10;
+  }
+  try {
+    try {
+      seams.deploy();
+    } catch (error) {
+      seams.say(`DEPLOY_FAILED: ${errorText(error)}`);
+      return 4;
+    }
+    try {
+      const report = await seams.loop(seams.readToken());
+      seams.say(JSON.stringify(report, null, 2));
+      return report.pass ? 0 : 1;
+    } catch (error) {
+      seams.say(errorText(error));
+      return 3;
+    }
+  } finally {
+    lock?.release();
+  }
+}
+
+/**
+ * The full deploy of this checkout's agent (`agent/bootstrap/deploy-to-vm.sh <repo>/agent`): it
+ * copies the package, starts myco-agent in the interactive session, verifies ping and writes a
+ * fresh token to `MYCO_TOKEN_OUT`, set to the token file the loop then reads (a path, never a
+ * token).
+ */
+export function shotLoopDeployCommand(
+  repoRoot: string,
+  tokenFile: string,
+): { file: string; args: string[]; env: { MYCO_TOKEN_OUT: string } } {
+  return {
+    file: "bash",
+    args: [`${repoRoot}/agent/bootstrap/deploy-to-vm.sh`, `${repoRoot}/agent`],
+    env: { MYCO_TOKEN_OUT: tokenFile },
+  };
+}
+
 export async function runShotLoop(
   client: ShotLoopClient,
   options: { runId: string; count?: number },

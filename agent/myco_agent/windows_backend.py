@@ -184,6 +184,11 @@ class _KeyTraceHook:
         # LowLevelKeyboardProc: LRESULT CALLBACK(int nCode, WPARAM wParam, LPARAM lParam).
         hookproc = ctypes.WINFUNCTYPE(win32.LRESULT, ctypes.c_int, wintypes.WPARAM, wintypes.LPARAM)
 
+        # #1433: the proc forwards with this hook's own handle. Windows calls a low-level hook
+        # only while this thread pumps its queue, so the handle is set before the first event;
+        # until then it is None, which `CallNextHookEx` also accepts.
+        installed = [None]
+
         def proc(code, wparam, lparam):
             def read_event():
                 info = ctypes.cast(lparam, ctypes.POINTER(KBDLLHOOKSTRUCT)).contents
@@ -195,7 +200,7 @@ class _KeyTraceHook:
                 code,
                 wparam,
                 read_event,
-                lambda: u32.CallNextHookEx(None, code, wparam, lparam),
+                lambda: u32.CallNextHookEx(installed[0], code, wparam, lparam),
             )
 
         self._proc = hookproc(proc)  # kept alive for the hook's lifetime
@@ -208,6 +213,7 @@ class _KeyTraceHook:
             self._error = "SetWindowsHookExW failed (err=%d)" % ctypes.get_last_error()
             self._ready.set()
             return
+        installed[0] = hook
         self._ready.set()
         try:
             while u32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:

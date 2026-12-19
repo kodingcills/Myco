@@ -490,6 +490,22 @@ def _spelled_matches(expected, kind):
     return kind == expected
 
 
+def _table_literal(value):
+    """The dict literal in `DECLARATIONS = _frozen({...})`: exactly one positional argument to a
+    bare `_frozen` call, and that argument a dict literal. Any other shape (a plain dict, another
+    call, extra arguments, a keyword, a name) answers None, so the checks below refuse it."""
+    if (
+        isinstance(value, ast.Call)
+        and isinstance(value.func, ast.Name)
+        and value.func.id == "_frozen"
+        and len(value.args) == 1
+        and not value.keywords
+        and isinstance(value.args[0], ast.Dict)
+    ):
+        return value.args[0]
+    return None
+
+
 def _spelled_table(source):
     tree = ast.parse(source)
     aliases = {}
@@ -499,7 +515,8 @@ def _spelled_table(source):
             target = node.targets[0]
             if isinstance(target, ast.Name):
                 if target.id == "DECLARATIONS":
-                    table = node.value
+                    table = _table_literal(node.value)
+                    assert table is not None, "DECLARATIONS must be _frozen({...})"
                 else:
                     aliases[target.id] = node.value
     spelled = {}
@@ -600,3 +617,370 @@ def test_spelled_check_refuses_a_c_long(old, new):
     assert source.count(old) == 1
     spelled = _spelled_table(source.replace(old, new))
     assert any("?" in (ret, *args) for ret, args in spelled.values())
+
+
+# ------------------------- #1433 (N3): the table is written once, and the loader declares it
+
+
+#: Calls that change a dict (or a dict inside it) in place.
+_MUTATORS = {
+    "update", "setdefault", "pop", "popitem", "clear",
+    "__setitem__", "__delitem__", "__ior__", "__init__",
+}
+
+
+def _names_declarations(node):
+    """Whether `node` mentions DECLARATIONS: the name, an attribute, or the string."""
+    for n in ast.walk(node):
+        if isinstance(n, ast.Name) and n.id == "DECLARATIONS":
+            return True
+        if isinstance(n, ast.Attribute) and n.attr == "DECLARATIONS":
+            return True
+        if isinstance(n, ast.Constant) and n.value == "DECLARATIONS":
+            return True
+    return False
+
+
+def _declarations_writes(sources):
+    """Every statement in `sources` ({file name: source}) that binds, rebinds or mutates
+    DECLARATIONS or anything reached through it: [(file, line, what)]."""
+    writes = []
+    for name, source in sorted(sources.items()):
+        for node in ast.walk(ast.parse(source)):
+            targets = []
+            if isinstance(node, ast.Assign):
+                targets = node.targets
+            elif isinstance(node, (ast.AugAssign, ast.AnnAssign, ast.NamedExpr)):
+                targets = [node.target]
+            elif isinstance(node, (ast.For, ast.AsyncFor, ast.comprehension)):
+                targets = [node.target]
+            elif isinstance(node, ast.withitem) and node.optional_vars is not None:
+                targets = [node.optional_vars]
+            elif isinstance(node, ast.Delete):
+                writes += [
+                    (name, node.lineno, "del") for t in node.targets if _names_declarations(t)
+                ]
+            elif isinstance(node, (ast.Global, ast.Nonlocal)) and "DECLARATIONS" in node.names:
+                writes.append((name, node.lineno, "global"))
+            elif isinstance(node, ast.alias) and "DECLARATIONS" in (node.name, node.asname):
+                if node.asname not in (None, "DECLARATIONS") or node.name != "DECLARATIONS":
+                    writes.append((name, node.lineno, "import as"))
+            elif isinstance(node, ast.Call):
+                func = node.func
+                if (
+                    isinstance(func, ast.Attribute)
+                    and func.attr in _MUTATORS
+                    and _names_declarations(func.value)
+                ):
+                    writes.append((name, node.lineno, func.attr))
+                elif (
+                    isinstance(func, ast.Name)
+                    and func.id in ("setattr", "delattr")
+                    and any(_names_declarations(a) for a in node.args)
+                ):
+                    writes.append((name, node.lineno, func.id))
+            for target in targets:
+                if isinstance(target, ast.Name) and target.id == "DECLARATIONS":
+                    kind = "assign" if isinstance(node, ast.Assign) else type(node).__name__
+                    writes.append((name, node.lineno, kind))
+                elif _names_declarations(target):
+                    writes.append((name, node.lineno, "store into"))
+    return writes
+
+
+def _agent_sources():
+    return {p.name: p.read_text(encoding="utf-8") for p in _sources()}
+
+
+def _table_line():
+    tree = ast.parse(_WIN32_SOURCE.read_text(encoding="utf-8"))
+    [line] = [
+        node.lineno
+        for node in tree.body
+        if isinstance(node, ast.Assign)
+        and [ast.unparse(t) for t in node.targets] == ["DECLARATIONS"]
+        and _table_literal(node.value) is not None
+    ]
+    return line
+
+
+def test_declarations_are_assigned_once_and_never_changed():
+    """The only write anywhere in the agent is `win32.py`'s module-level
+    `DECLARATIONS = _frozen({...})`:
+    no second assignment, no subscript assignment, no in-place change. So the table the
+    spelled-width check reads is the table the agent loads."""
+    assert _declarations_writes(_agent_sources()) == [("win32.py", _table_line(), "assign")]
+
+
+_WRITES = [
+    ('DECLARATIONS["gdi32"]["SelectObject"] = (w.HGDIOBJ, (w.HDC, ctypes.c_long))', "win32.py"),
+    ('DECLARATIONS["gdi32"].update(DeleteDC=(BOOL, (ctypes.c_long,)))', "win32.py"),
+    ("DECLARATIONS = dict(DECLARATIONS)", "win32.py"),
+    ("DECLARATIONS: dict = dict(DECLARATIONS)", "win32.py"),
+    ("DECLARATIONS |= {}", "win32.py"),
+    ('del DECLARATIONS["oleacc"]', "win32.py"),
+    ('globals()["DECLARATIONS"] = {}', "win32.py"),
+    ('setattr(threading, "x", DECLARATIONS.setdefault("shell32", {}))', "win32.py"),
+    ('for DECLARATIONS["user32"]["GetDC"] in [None]:\n    pass', "win32.py"),
+    ('win32.DECLARATIONS["user32"]["GetDC"] = (ctypes.c_long, ())', "windows_backend.py"),
+    ('setattr(win32, "DECLARATIONS", {})', "windows_backend.py"),
+    ("from .win32 import DECLARATIONS as _table", "ops.py"),
+]
+
+
+@pytest.mark.parametrize("line,file", _WRITES, ids=[str(i) for i in range(len(_WRITES))])
+def test_declarations_write_check_refuses_every_other_write(line, file):
+    """The check itself: each line, appended to the file, is a second write and is refused."""
+    sources = _agent_sources()
+    sources[file] = sources[file] + "\n" + line + "\n"
+    writes = _declarations_writes(sources)
+    assert ("win32.py", _table_line(), "assign") in writes
+    assert len(writes) >= 2
+
+
+def _table_as_written(win32):
+    """`DECLARATIONS` as `win32.py` spells it (the literal inside `_frozen(...)`, not what
+    `_frozen` answers), evaluated in the module's own namespace."""
+    tree = ast.parse(_WIN32_SOURCE.read_text(encoding="utf-8"))
+    [node] = [
+        n for n in tree.body
+        if isinstance(n, ast.Assign) and [ast.unparse(t) for t in n.targets] == ["DECLARATIONS"]
+    ]
+    literal = _table_literal(node.value)
+    assert literal is not None
+    code = compile(ast.Expression(literal), str(_WIN32_SOURCE), "eval")
+    return eval(code, dict(vars(win32)))  # noqa: S307 - the module's own literal
+
+
+def _same_entry(a, b):
+    (ret_a, args_a), (ret_b, args_b) = a, b
+    return ret_a is ret_b and len(args_a) == len(args_b) and all(
+        x is y for x, y in zip(args_a, args_b)
+    )
+
+
+def test_the_loaded_table_is_the_table_as_written(wb):
+    """With every agent module imported, each runtime entry is, type for type, the entry
+    `win32.py` spells: nothing changed it at import time."""
+    import myco_agent.win32 as win32
+
+    for module in ("ops", "server", "protocol", "key_trace", "fake_backend"):
+        importlib.import_module("myco_agent." + module)
+    written = _table_as_written(win32)
+    assert sorted(written) == sorted(win32.DECLARATIONS)
+    different = sorted(
+        "%s.%s" % (dll, fn)
+        for dll, functions in written.items()
+        for fn, entry in functions.items()
+        if fn not in win32.DECLARATIONS[dll] or not _same_entry(entry, win32.DECLARATIONS[dll][fn])
+    )
+    assert different == []
+    assert sum(map(len, written.values())) == sum(map(len, win32.DECLARATIONS.values()))
+
+
+def test_every_loaded_function_is_declared_exactly_as_its_table_entry(win32, monkeypatch):
+    """Not only CreateCompatibleDC: every function `dll(name)` hands out has `argtypes` and
+    `restype` identical, type for type, to its table entry."""
+    class Function:
+        argtypes = None
+        restype = "undeclared"
+
+    class Library:
+        def __init__(self):
+            self.handed_out = {}
+
+        def __getattr__(self, name):
+            if name.startswith("_") or name == "handed_out":
+                raise AttributeError(name)
+            return self.handed_out.setdefault(name, Function())
+
+    loaded = {}
+    monkeypatch.setattr(win32, "_libraries", {})
+    monkeypatch.setattr(win32, "_load_library", lambda name: loaded.setdefault(name, Library()))
+    wrong = []
+    for dll_name, functions in sorted(win32.DECLARATIONS.items()):
+        lib = win32.dll(dll_name)
+        for function, (restype, argtypes) in sorted(functions.items()):
+            fn = getattr(lib, function)
+            if fn.restype is not restype:
+                wrong.append((dll_name, function, "restype", fn.restype))
+            if fn.argtypes is None or not _same_entry((restype, argtypes), (restype, fn.argtypes)):
+                wrong.append((dll_name, function, "argtypes", fn.argtypes))
+    assert wrong == []
+    # The loader declared the very function objects the library handed out, every one of them.
+    assert sorted(loaded) == sorted(win32.DECLARATIONS)
+    for dll_name, lib in loaded.items():
+        assert sorted(lib.handed_out) == sorted(win32.DECLARATIONS[dll_name])
+
+
+# ------------------- #1435 round 2 (B1): no write reaches the table at run time, through any alias
+
+#: A wrong declaration a write would try to install.
+_WRONG = (ctypes.c_int64, (ctypes.c_int32,))
+
+
+def _alias(win32, level):
+    """An alias of one level of the table: the whole table, or one DLL's functions."""
+    return win32.DECLARATIONS if level == "table" else win32.DECLARATIONS["user32"]
+
+
+def _a_key(level):
+    """A key the alias already has, so a write would replace a live declaration."""
+    return "user32" if level == "table" else "GetAsyncKeyState"
+
+
+def _set(t, k):
+    t[k] = _WRONG
+
+
+def _set_new(t, k):
+    t[k + "_new"] = _WRONG
+
+
+def _del(t, k):
+    del t[k]
+
+
+def _ior(t, k):
+    t |= {k: _WRONG}
+
+
+#: Each write through an alias `t`, and what it raises. The operator forms and `dict`'s own
+#: methods applied to the alias raise TypeError; a read-only mapping has no `update` /
+#: `setdefault` / `pop` / `popitem` / `clear` of its own, so calling one raises AttributeError.
+_ALIAS_WRITES = [
+    ("subscript", _set, TypeError),
+    ("subscript-new-key", _set_new, TypeError),
+    ("del", _del, TypeError),
+    ("in-place-or", _ior, TypeError),
+    ("dict.__setitem__", lambda t, k: dict.__setitem__(t, k, _WRONG), TypeError),
+    ("dict.__delitem__", lambda t, k: dict.__delitem__(t, k), TypeError),
+    ("dict.update", lambda t, k: dict.update(t, {k: _WRONG}), TypeError),
+    ("dict.setdefault", lambda t, k: dict.setdefault(t, k + "_new", _WRONG), TypeError),
+    ("dict.pop", lambda t, k: dict.pop(t, k), TypeError),
+    ("dict.popitem", lambda t, k: dict.popitem(t), TypeError),
+    ("dict.clear", lambda t, k: dict.clear(t), TypeError),
+    ("dict.__ior__", lambda t, k: dict.__ior__(t, {k: _WRONG}), TypeError),
+    ("dict.__init__", lambda t, k: dict.__init__(t, {k: _WRONG}), TypeError),
+    (".update", lambda t, k: t.update({k: _WRONG}), AttributeError),
+    (".setdefault", lambda t, k: t.setdefault(k + "_new", _WRONG), AttributeError),
+    (".pop", lambda t, k: t.pop(k), AttributeError),
+    (".popitem", lambda t, k: t.popitem(), AttributeError),
+    (".clear", lambda t, k: t.clear(), AttributeError),
+]
+
+
+def _assert_table_as_written(win32):
+    written = _table_as_written(win32)
+    assert sorted(written) == sorted(win32.DECLARATIONS)
+    for dll_name, functions in written.items():
+        assert sorted(functions) == sorted(win32.DECLARATIONS[dll_name])
+        for fn, entry in functions.items():
+            assert _same_entry(entry, win32.DECLARATIONS[dll_name][fn]), (dll_name, fn)
+
+
+@pytest.mark.parametrize("level", ["table", "dll"])
+@pytest.mark.parametrize(
+    "write,error", [(f, e) for _, f, e in _ALIAS_WRITES], ids=[i for i, _, _ in _ALIAS_WRITES]
+)
+def test_no_write_through_an_alias_changes_the_table(win32, level, write, error):
+    """B1: `DeclaredLibrary` reads the table lazily, so a write made before a function's first use
+    would become its declaration. Every write, at both levels, raises, and changes nothing."""
+    alias = _alias(win32, level)
+    with pytest.raises(error):
+        write(alias, _a_key(level))
+    assert alias is _alias(win32, level)
+    _assert_table_as_written(win32)
+
+
+_UNFROZEN = [
+    ("DECLARATIONS = _frozen({", "DECLARATIONS = ({", None),
+    ("DECLARATIONS = _frozen({", "DECLARATIONS = dict({", None),
+    ("DECLARATIONS = _frozen({", "DECLARATIONS = types.MappingProxyType({", None),
+    ("DECLARATIONS = _frozen({", "DECLARATIONS = win32._frozen({", None),
+    ("DECLARATIONS = _frozen({", "DECLARATIONS = _frozen(table={", None),
+    ("\n})\n", "\n}, True)\n", None),
+    ("DECLARATIONS = _frozen({", "_TABLE = {", ("\n})\n", "\n}\nDECLARATIONS = _frozen(_TABLE)\n")),
+]
+
+
+@pytest.mark.parametrize(
+    "old,new,also", _UNFROZEN, ids=["plain-dict", "dict-call", "bare-proxy", "attribute",
+                                    "keyword", "extra-arg", "via-name"]
+)
+def test_the_source_checks_refuse_any_table_but_frozen_literal(monkeypatch, old, new, also):
+    """The source checks read `DECLARATIONS = _frozen({...})` and nothing else: a plain dict
+    (the mutable table of round 1), another call, or a literal reached through a name is
+    refused, so the table they check is the one the agent freezes."""
+    source = _WIN32_SOURCE.read_text(encoding="utf-8")
+    assert source.count(old) == 1
+    mutated = source.replace(old, new)
+    if also is not None:
+        assert mutated.count(also[0]) == 1
+        mutated = mutated.replace(also[0], also[1])
+    with pytest.raises(AssertionError):
+        _spelled_table(mutated)
+
+    class Path:
+        def read_text(self, encoding):
+            return mutated
+
+    monkeypatch.setitem(globals(), "_WIN32_SOURCE", Path())
+    with pytest.raises(ValueError):
+        _table_line()
+
+
+def test_the_table_is_read_only_at_every_level(win32):
+    """Both levels are read-only mappings, and every entry and its argtypes are tuples."""
+    import types
+
+    assert type(win32.DECLARATIONS) is types.MappingProxyType
+    for dll_name, functions in win32.DECLARATIONS.items():
+        assert type(functions) is types.MappingProxyType, dll_name
+        for fn, entry in functions.items():
+            assert type(entry) is tuple and len(entry) == 2, (dll_name, fn)
+            assert type(entry[1]) is tuple, (dll_name, fn)
+
+
+@pytest.mark.parametrize(
+    "held,mods",
+    [((), []), ((0x11, 0x5C), ["ctrl", "win"]), ((0x10, 0x12, 0x5B), ["shift", "alt", "win"])],
+    ids=["none", "ctrl-rwin", "shift-alt-lwin"],
+)
+def test_mods_down_asks_the_declared_get_async_key_state(wb, monkeypatch, held, mods):
+    """`_mods_down` itself runs (elsewhere it is monkeypatched), through the declared table, so
+    a write made on its path is a failure here."""
+    world = _desktop(monkeypatch, WIDE_HWND)
+    world.held_vks = held
+    assert wb._mods_down() == mods
+    asked = [c for c in world.calls if c.name == "GetAsyncKeyState"]
+    assert asked and all(c.declared and not c.shared for c in asked)
+    import myco_agent.win32 as win32
+
+    _assert_table_as_written(win32)
+
+
+@pytest.mark.parametrize(
+    "foreground,caret,answer",
+    [
+        (WIDE_HWND, 0x3_0050, True),
+        (WIDE_HWND, 0, False),
+        (WIDE_HWND, None, None),
+        (0, 0x3_0050, None),
+    ],
+    ids=["caret", "no-caret", "unreadable", "no-foreground"],
+)
+def test_foreground_caret_asks_the_declared_get_gui_thread_info(
+    wb, monkeypatch, foreground, caret, answer
+):
+    """`_foreground_caret` itself runs (elsewhere it is monkeypatched), through the declared
+    table; a write on its path either raises or turns a True/False answer into None."""
+    world = _desktop(monkeypatch, foreground)
+    world.caret = caret
+    assert wb._foreground_caret() is answer
+    if foreground:
+        asked = [c for c in world.calls if c.name == "GetGUIThreadInfo"]
+        assert len(asked) == 1 and asked[0].declared and not asked[0].shared
+    import myco_agent.win32 as win32
+
+    _assert_table_as_written(win32)

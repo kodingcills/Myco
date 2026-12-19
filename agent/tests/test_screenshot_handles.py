@@ -140,6 +140,43 @@ def test_screenshot_failure_stays_a_code_and_a_short_message(monkeypatch):
     assert world.live() == []
 
 
+def test_fake_gdiplus_refuses_a_bitmap_still_selected_into_a_dc():
+    """#1433 (N1): GDI+ must not be handed a bitmap that is still selected into a DC, so the
+    fake refuses one (InvalidParameter), and the screenshot path's "deselected before GDI+ reads
+    it" is pinned: without the deselect, `test_screenshot_to_answers_ok_with_wide_handles`
+    fails."""
+    world = FakeWindows(0xFFFF_FFFF_8000_1000)
+    screen = world.user32_GetDC(0)
+    mem = world.gdi32_CreateCompatibleDC(screen)
+    bitmap = world.gdi32_CreateCompatibleBitmap(screen, 64, 48)
+    stock = world.gdi32_SelectObject(mem, bitmap)
+    out = ctypes.c_void_p()
+    assert world.gdiplus_GdipCreateBitmapFromHBITMAP(bitmap, 0, ctypes.byref(out)) == 2
+    assert out.value is None
+    world.gdi32_SelectObject(mem, stock)
+    assert world.gdiplus_GdipCreateBitmapFromHBITMAP(bitmap, 0, ctypes.byref(out)) == 0
+    assert world.kind(out.value) == "gp_bitmap"
+
+
+def test_screenshot_hands_gdiplus_a_deselected_bitmap(monkeypatch):
+    """The bitmap GDI+ reads is selected into no DC at that moment."""
+    world = FakeWindows(0xFFFF_FFFF_8000_1000)
+    world.install(monkeypatch)
+    seen = []
+    real = world.gdiplus_GdipCreateBitmapFromHBITMAP
+
+    def create(hbmp, hpal, out_ref):
+        key = hbmp & 0xFFFF_FFFF
+        seen.append(any(v & 0xFFFF_FFFF == key for v in world.selected.values()))
+        return real(hbmp, hpal, out_ref)
+
+    monkeypatch.setattr(world, "gdiplus_GdipCreateBitmapFromHBITMAP", create)
+    backend, written = _backend(monkeypatch)
+    assert _screenshot_to(backend)["ok"] is True
+    assert seen == [False]
+    assert written == {SHOT: FAKE_PNG}
+
+
 def test_fake_overflow_text_is_ctypes_own():
     """The fake's undeclared-int overflow is ctypes' own error, text and all: a real undeclared
     call (libc `labs`, where a C long is 64 bits) with an int too wide for it."""
