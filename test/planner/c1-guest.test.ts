@@ -29,6 +29,7 @@ import { dirname, join } from "node:path";
 import { createInterface } from "node:readline";
 import { PassThrough } from "node:stream";
 import { afterAll, describe, expect, it, vi } from "vitest";
+import { createPlanner, PROMPT } from "../../src/baseline/planner.ts";
 import { documentCsv } from "../../src/gate/calc-document.ts";
 import { MS_SPEC } from "../../src/gate/multistep-demo.ts";
 import {
@@ -61,7 +62,11 @@ import {
 } from "../../src/planner/cli.ts";
 import { liveModelClient } from "../../src/planner/live-agent.ts";
 import { PLAN_SCHEMA } from "../../src/planner/plan.ts";
-import { type ComputerUseModel, RealAgentRefused } from "../../src/planner/real-agent.ts";
+import {
+  type ComputerUseModel,
+  PLANNER_PROMPT,
+  RealAgentRefused,
+} from "../../src/planner/real-agent.ts";
 import { PlanHarnessFault } from "../../src/planner/run.ts";
 import { fakeClaude, okReply } from "../baseline/hcu-shell-live/helpers.ts";
 import { STALE_AGENT_MANIFEST, testManifestHash } from "../helpers/agent-manifest.ts";
@@ -2063,6 +2068,127 @@ describe("one logical Save counts once against destructive-limit, its format con
       expect(r.code).toBe(PLAN_RUN_EXIT.STEP_REFUTED);
     },
   );
+});
+
+// #1434 (lead ruling, option (c)): r15 to r17 saved the right edit, then pressed Ctrl+S until the
+// save budget refused it, and never claimed `done`. The planner route's prompt drops "and close
+// it", and the turn after a taken Save carries the closed code SAVE_TAKEN.
+
+/**
+ * A scripted model that reads its turn's text: a line that is exactly `SAVE_TAKEN` gets `done`;
+ * any other turn gets the next of `script`, then Ctrl+S for ever (r17's turns 6 and 7).
+ */
+function saveTakenModel(script: readonly string[]) {
+  let next = 0;
+  const texts: string[] = [];
+  const request = (async (url: string | URL | Request, init?: RequestInit) => {
+    if (String(url).endsWith("/count_tokens")) return Response.json({ input_tokens: 1500 });
+    const text: string = JSON.parse(String(init?.body)).messages[0].content[1].text;
+    texts.push(text);
+    let answer = SAVE;
+    if (text.split("\n").includes("SAVE_TAKEN")) answer = reply.done;
+    else if (next < script.length) answer = script[next++] as string;
+    return Response.json({
+      content: [{ type: "text", text: answer }],
+      usage: { input_tokens: 1500, output_tokens: 100 },
+      stop_reason: "end_turn",
+    });
+  }) as typeof fetch;
+  return { texts, request };
+}
+
+/**
+ * The API route on the fake guest with `saveTakenModel`. `asOnMain`: the client main built
+ * (`createPlanner` with the arm's PROMPT, and no codes reach it), for the same model on main.
+ */
+async function saveTakenShell(ws: Workspace, script: readonly string[], asOnMain = false) {
+  const host = fakeGuestHost(ws.vmDir);
+  const model = saveTakenModel(script);
+  const r = await shellRun(ws, liveArgs(ws), {
+    guest: host.guest.connect,
+    agentIdentity: host.guest.agentIdentity,
+    client: (key: string): ComputerUseModel => {
+      if (!asOnMain) return liveModelClient(key, model.request);
+      const main = createPlanner(model.request, { ANTHROPIC_API_KEY: key });
+      return { act: (instruction, shot) => main.act(instruction, shot) };
+    },
+  });
+  await host.guest.close();
+  return { ...r, host, texts: model.texts };
+}
+
+type DecisionTurn = { kind: string; actionSeq: number | null; inputCode: string | null };
+const decisionTurns = (r: { trace: { agent: { decisions: { turns: DecisionTurn[] }[] } } }) =>
+  r.trace.agent.decisions[0]?.turns ?? [];
+const guestSaveTaken = (r: {
+  trace: { agent: { guest: { actions: { saveTaken: boolean | null }[] }[] } };
+}) => r.trace.agent.guest[0]?.actions.map((a) => a.saveTaken);
+const carries = (text: string) => text.split("\n").includes("SAVE_TAKEN");
+const savePolicyCodes = (r: { trace: { agent: { policy: { entries: { code: string }[] }[] } } }) =>
+  r.trace.agent.policy.map((p) => p.entries.map((e) => e.code));
+
+describe("#1434: a correct run can end with done once a taken Save is answered SAVE_TAKEN", () => {
+  it("ACCEPTANCE: after one taken Save the model sees SAVE_TAKEN and claims done: ALL_VERIFIED through the real gate", async () => {
+    const ws = workspace(ONE_STEP, saveBudget(2));
+    const r = await saveTakenShell(ws, TYPED.concat(SAVE));
+    expect(r.code).toBe(PLAN_RUN_EXIT.ALL_VERIFIED);
+    expect(r.trace.outcome).toEqual({ kind: "ALL_VERIFIED" });
+    expect(r.trace.verified).toEqual(["edit-qty"]);
+    expect(onDisk(ws, QTY_FILE)).toEqual(QTY_DONE);
+    // One Save, judged taken by the guest's save check; the turn after it carried the code.
+    expect(guestSaveTaken(r)).toEqual([null, null, true]);
+    expect(r.texts.map(carries)).toEqual([false, false, false, true]);
+    expect(savePolicyCodes(r)).toEqual([allowed(3)]);
+    expect(decisionTurns(r).map((t) => [t.kind, t.actionSeq, t.inputCode])).toEqual([
+      ["click", 1, null],
+      ["type_text", 2, null],
+      ["press_key", 3, null],
+      ["done", null, "SAVE_TAKEN"],
+    ]);
+  });
+
+  it("CONTROL: the same model on main (the arm's PROMPT, no code) re-saves into the save budget: AGENT_FAILED", async () => {
+    const ws = workspace(ONE_STEP, saveBudget(2));
+    const r = await saveTakenShell(ws, TYPED.concat(SAVE), true);
+    expect(r.code).toBe(PLAN_RUN_EXIT.AGENT_FAILED);
+    expect(r.texts.some(carries)).toBe(false);
+    expect(r.texts.every((t) => t.startsWith(`${PROMPT}\nTask: `))).toBe(true);
+    // r17's record: Save taken, Save again (nothing left to save, not judged), third Save denied.
+    expect(savePolicyCodes(r)).toEqual([[...allowed(4), "POLICY_DESTRUCTIVE_LIMIT"]]);
+    expect(guestSaveTaken(r)).toEqual([null, null, true, null]);
+    expect(decisionTurns(r).some((t) => t.kind === "done")).toBe(false);
+    // The edit was saved all the same; only the claim was missing.
+    expect(r.host.files.get(guestPath(QTY_FILE))).toEqual(QTY_DONE);
+  });
+
+  it("every turn the API route sends is PLANNER_PROMPT, then Task:, then the code only after the taken Save", async () => {
+    const ws = workspace(ONE_STEP, saveBudget(2));
+    const r = await saveTakenShell(ws, TYPED.concat(SAVE));
+    const task = `${PLANNER_PROMPT}\nTask: ${QTY_STEP.instruction}`;
+    expect(r.texts).toEqual([task, task, task, `${task}\nSAVE_TAKEN`]);
+  });
+
+  it("absent before any Save, and after a Save that was not taken (an unedited document: not judged)", async () => {
+    const ws = workspace(ONE_STEP, saveBudget(2));
+    const failure = JSON.stringify({ claim: "failure" });
+    const r = await saveTakenShell(ws, [reply.click(), reply.click(), SAVE, failure]);
+    expect(guestSaveTaken(r)).toEqual([null, null, null]);
+    expect(r.texts).toHaveLength(4);
+    expect(r.texts.some(carries)).toBe(false);
+    expect(decisionTurns(r).map((t) => t.inputCode)).toEqual([null, null, null, null]);
+  });
+
+  it("the subscription route: the call after the taken Save carries SAVE_TAKEN, the others do not, and it verifies", async () => {
+    const ws = workspace(ONE_STEP);
+    const r = await subscriptionShell(ws, [...TYPED, SAVE, reply.done]);
+    expect(r.code).toBe(PLAN_RUN_EXIT.ALL_VERIFIED);
+    const texts = r.claude.calls.map(
+      (c: { stdin: string }) => JSON.parse(c.stdin).message.content[1].text as string,
+    );
+    const task = `${PLANNER_PROMPT}\nTask: ${QTY_STEP.instruction}`;
+    expect(texts).toEqual([task, task, task, `${task}\nSAVE_TAKEN`]);
+    expect(decisionTurns(r).map((t) => t.inputCode)).toEqual([null, null, null, "SAVE_TAKEN"]);
+  });
 });
 
 describe("an .xlsx or .ods working copy gets the same profile (the guest connection, driven directly)", () => {

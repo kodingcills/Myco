@@ -158,6 +158,7 @@ describe("the decision log records each turn's decision in order, as closed valu
     ]);
     expect(Object.keys(turns[0] as object).sort()).toEqual([
       "actionSeq",
+      "inputCode",
       "kind",
       "shot",
       "textLength",

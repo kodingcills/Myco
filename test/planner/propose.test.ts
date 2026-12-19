@@ -272,8 +272,11 @@ describe("no live model call anywhere", () => {
     const live = code(join(SRC, "planner", "live-agent.ts"));
     // `createPlanner`'s env argument defaults to `process.env`, so the one call must pass it, and
     // pass only the secrets file's key: `createPlanner(request)` would read the env key unnamed.
+    // #1434: its third argument is the planner route's prompt, and nothing else.
     expect(live.match(/\bcreatePlanner\b/g)).toHaveLength(2); // the import and the one call
-    expect(live).toContain("createPlanner(request, { ANTHROPIC_API_KEY: key })");
+    expect(live).toContain(
+      "createPlanner(request, { ANTHROPIC_API_KEY: key }, { prompt: PLANNER_PROMPT })",
+    );
   });
 
   it("the check bites: a planted third proposer would be reported", () => {

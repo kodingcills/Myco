@@ -1629,12 +1629,13 @@ describe("#1334: the plan-run policy log records each action's class and destruc
         schema: "myco.planner.agent-decisions/1",
         stepId: "edit-qty",
         turns: [
-          { turn: 1, kind: "click", textLength: null, actionSeq: 1, shot },
-          { turn: 2, kind: "click", textLength: null, actionSeq: 2, shot },
-          { turn: 3, kind: "type_text", textLength: 4, actionSeq: 3, shot },
-          { turn: 4, kind: "press_key", textLength: null, actionSeq: 4, shot },
-          { turn: 5, kind: "press_key", textLength: null, actionSeq: 5, shot },
-          { turn: 6, kind: "press_key", textLength: null, actionSeq: 6, shot },
+          // #1434: no Save here was judged taken, so no turn's input carried a code.
+          { turn: 1, kind: "click", textLength: null, actionSeq: 1, shot, inputCode: null },
+          { turn: 2, kind: "click", textLength: null, actionSeq: 2, shot, inputCode: null },
+          { turn: 3, kind: "type_text", textLength: 4, actionSeq: 3, shot, inputCode: null },
+          { turn: 4, kind: "press_key", textLength: null, actionSeq: 4, shot, inputCode: null },
+          { turn: 5, kind: "press_key", textLength: null, actionSeq: 5, shot, inputCode: null },
+          { turn: 6, kind: "press_key", textLength: null, actionSeq: 6, shot, inputCode: null },
         ],
       },
     ]);
@@ -4241,6 +4242,7 @@ describe("the trace records the agent's decisions per turn and keeps the screens
     textLength: number | null;
     actionSeq: number | null;
     shot: { sha256: string; bytes: number; mimeType: string };
+    inputCode: string | null;
   };
 
   it("a correct edit: the decisions in order, joined to the policy and guest logs by actionSeq", async () => {
@@ -4399,7 +4401,14 @@ describe("the trace records the agent's decisions per turn and keeps the screens
     for (const shot of guest.shots) expect(text).not.toContain(shot.data);
     // Each decision record has exactly the closed fields.
     for (const t of r.trace.agent.decisions[0].turns as Turn[]) {
-      expect(Object.keys(t).sort()).toEqual(["actionSeq", "kind", "shot", "textLength", "turn"]);
+      expect(Object.keys(t).sort()).toEqual([
+        "actionSeq",
+        "inputCode",
+        "kind",
+        "shot",
+        "textLength",
+        "turn",
+      ]);
       expect(Object.keys(t.shot).sort()).toEqual(["bytes", "mimeType", "sha256"]);
     }
   });
