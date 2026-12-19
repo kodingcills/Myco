@@ -211,6 +211,36 @@ describe("c1-key-shot-check (#1418 live check, fakes only)", () => {
     ).toMatchObject({ hookSawKey: null });
     expect(hookSawKey({ events: "x" })).toBeNull();
     expect(hookSawKey(null)).toBeNull();
+    // #1440 N4: only the watched key going down counts; a key-up alone, or another kind, does not.
+    expect(hookSawKey({ events: [{ key: "key", down: false }] })).toBe(false);
+    expect(hookSawKey({ events: [{ key: "mod", down: true }] })).toBe(false);
+    expect(
+      hookSawKey({
+        events: [
+          { key: "key", down: false },
+          { key: "key", down: true },
+        ],
+      }),
+    ).toBe(true);
+  });
+
+  // #1440 N4: each candidate's VK, pinned (Windows virtual-key codes, US layout). A wrong one
+  // would make the operator's hook reading misleading.
+  it("each candidate is traced on its own virtual key", () => {
+    expect(Object.fromEntries(KEY_SHOT_CANDIDATES.map((c) => [c.id, c.vk]))).toEqual({
+      "control-a": 0x41,
+      backspace: 0x08,
+      "char-minus": 0xbd,
+      insert: 0x2d,
+      "char-period": 0xbe,
+      "char-comma": 0xbc,
+      "char-equals": 0xbb,
+      "char-semicolon": 0xba,
+      "char-slash": 0xbf,
+      "char-grave": 0xc0,
+      "shift-minus": 0xbd,
+      "ctrl-backspace": 0x08,
+    });
   });
 
   it("Cua's answer is kept as isError and a capped text, never trusted as proof", () => {

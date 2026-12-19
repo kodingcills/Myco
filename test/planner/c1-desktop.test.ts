@@ -66,6 +66,7 @@ import {
   chordModifier,
   chordProof,
   commitsEdit,
+  erasesInCell,
   keyArrival,
   namesModifier,
   planStepScope,
@@ -2683,6 +2684,11 @@ describe("#1344: the save check and the Cua observations over the channel seam",
     readonly charsEdit?: boolean;
     /** r7's fault on non-Save chords: each arrives as its bare key (`ctrl+z` arrives as `z`). */
     readonly dropMods?: boolean;
+    /**
+     * #1440 round 2: Backspace or Delete edits text in a cell editor opened without typing (after
+     * F2 or a double click), so a Save that writes writes that edit (`cellEditor` only).
+     */
+    readonly erasesEdit?: boolean;
   }
 
   /** Calc over the unit fake: typing sets the flag; a Save that writes or clears acts on it. */
@@ -2726,6 +2732,11 @@ describe("#1344: the save check and the Cua observations over the channel seam",
               } else if (o.cellEditor === true && !isSave(action) && typeof key === "string") {
                 const arrived = o.dropMods === true ? (key.split("+").at(-1) ?? key) : key;
                 if (o.charsEdit === true && ([...arrived].length === 1 || arrived === "space")) {
+                  editing = true;
+                  keyed = true;
+                }
+                const named = (key.split("+").at(-1) ?? key).toLowerCase();
+                if (o.erasesEdit === true && ["backspace", "delete"].includes(named)) {
                   editing = true;
                   keyed = true;
                 }
@@ -3268,7 +3279,8 @@ describe("#1344: the save check and the Cua observations over the channel seam",
     expect(settles).toEqual([]);
   });
 
-  it.each(["4", "z", "A", "shift+a", "space", "Space"])(
+  // #1440 B2: `-` is printable and now delivered, so it is pinned with the others.
+  it.each(["4", "z", "A", "shift+a", "space", "Space", "-"])(
     "D1: the printable key %j starts a pending edit: a lost Save after it is judged, and halts",
     async (key) => {
       const ws = workspace();
@@ -3281,8 +3293,9 @@ describe("#1344: the save check and the Cua observations over the channel seam",
   );
 
   // N2 (W18): only typing starts an edit. With no edit, a Save's bytes may or may not change,
-  // so an unedited Save after any other key, taken or not, must stay unjudged.
-  it.each(["left", "f2", "delete", "home", "ctrl+z", "ctrl+a", "meta+z", "shift+left"])(
+  // so an unedited Save after any other key, taken or not, must stay unjudged. Backspace and
+  // Delete are the one exception (#1440 round 2, below): a Save after either is judged.
+  it.each(["left", "f2", "home", "end", "ctrl+z", "ctrl+a", "meta+z", "shift+left", "enter"])(
     "D1: %j starts no pending edit: the Save after it (no edit typed) is not judged",
     async (key) => {
       const ws = workspace();
@@ -3348,6 +3361,195 @@ describe("#1344: the save check and the Cua observations over the channel seam",
     expect(rFaithful.code).toBe(PLAN_RUN_EXIT.STEP_REFUTED);
     expect(firstStep(rDropped.trace)).toEqual(firstStep(rFaithful.trace));
     expect(firstStep(rDropped.trace).map((a) => a.saveTaken)).toEqual([null, null, null]);
+  });
+
+  // -------------------------------------------------------------------------
+  // #1440 round 2 (B1, the coordinator's fail-closed rule): a Save that follows any delivered
+  // Backspace or Delete is judged. In Calc's cell editor opened without typing (F2, a double
+  // click) either key edits the text with the flag false, so a lost Save there must halt.
+  // -------------------------------------------------------------------------
+
+  /** The text of each turn's request the model was sent, in order. */
+  const turnTexts = (model: Canned) =>
+    model.bodies
+      .filter((_b, i) => !String(model.urls[i]).endsWith("/count_tokens"))
+      .map((b) => JSON.parse(b).messages[0].content[1].text as string);
+  const saveTakenSent = (model: Canned) =>
+    turnTexts(model).map((t) => t.split("\n").includes("SAVE_TAKEN"));
+  const ERASES = [
+    "f2 backspace",
+    "f2 backspace backspace backspace",
+    "f2 home delete",
+    "f2 Backspace",
+    "f2 shift+delete",
+  ].map((label) => ({ label, keys: label.split(" ") }));
+  const erased = (keys: readonly string[]) => [
+    reply.click(),
+    ...keys.map((k) => reply.key(k)),
+    reply.key("ctrl+s"),
+    reply.done,
+  ];
+
+  it.each(ERASES)(
+    "#1440 B1: $label, then a lost Save is judged, and halts guest-save-not-taken",
+    async ({ keys }) => {
+      const { guest, settles } = calcGuest({ ...EDITOR, erasesEdit: true, writes: () => false });
+      const r = await live(workspace(), canned(erased(keys)), guest);
+      halted(r);
+      const log = firstStep(r.trace);
+      expect(log.map((a) => a.saveTaken)).toEqual([...Array(keys.length + 1).fill(null), false]);
+      expect(log.at(-1)).toMatchObject({ copy: "seed", documentModified: false });
+      expect(settles).toEqual(Array(C1_SAVE_SETTLE_POLLS).fill(C1_SAVE_SETTLE_MS));
+    },
+  );
+
+  it.each(ERASES)(
+    "#1440 B1 control: $label, then a taken Save gets saveTaken true, and SAVE_TAKEN next turn",
+    async ({ keys }) => {
+      const { guest } = calcGuest({ ...EDITOR, erasesEdit: true, writes: () => true });
+      const model = canned([...erased(keys), ...erased(keys)]);
+      const r = await live(workspace(), model, guest);
+      expect(r.code).toBe(PLAN_RUN_EXIT.ALL_VERIFIED);
+      const log = firstStep(r.trace);
+      expect(log.map((a) => a.saveTaken)).toEqual([...Array(keys.length + 1).fill(null), true]);
+      expect(log.at(-1)).toMatchObject({ copy: "changed", documentModified: false });
+      // Turns: the click, each key, the Save; the turn after the Save is the first told.
+      const told = saveTakenSent(model);
+      expect(told.slice(0, keys.length + 3)).toEqual([...Array(keys.length + 2).fill(false), true]);
+    },
+  );
+
+  // The accepted cost (plan-run.md): Backspace or Delete on a selected cell starts no edit, and
+  // the host cannot tell. The Save after it is judged; a Save that changed nothing halts. A false
+  // halt, never a wrong outcome.
+  it.each(["backspace", "delete"])(
+    "#1440 B1: %j on a selected cell, then a Save that writes nothing, is judged and halts (the accepted cost)",
+    async (key) => {
+      const { guest } = calcGuest({ ...EDITOR, writes: () => false });
+      const r = await live(workspace(), canned(erased([key])), guest);
+      halted(r);
+      expect(firstStep(r.trace).map((a) => a.saveTaken)).toEqual([null, null, false]);
+    },
+  );
+
+  // Only a taken Save ends it: no committing key does. The fake's flag never moves here, so only
+  // the host's pending erase decides whether the Save is judged.
+  it.each(["enter", "escape", "tab", "left enter", "shift+enter"])(
+    "#1440 B1: Backspace, then %s, then a lost Save is still judged, and halts",
+    async (keys) => {
+      const after = keys.split(" ");
+      const { guest } = calcGuest({ ...EDITOR, writes: () => false });
+      const r = await live(workspace(), canned(erased(["f2", "backspace", ...after])), guest);
+      halted(r);
+      expect(firstStep(r.trace).at(-1)).toMatchObject({ saveTaken: false });
+    },
+  );
+
+  it("#1440 B1: a Backspace that Cua answered delivered-stalled still sets the erase: a lost Save halts", async () => {
+    const { guest } = calcGuest({
+      ...EDITOR,
+      writes: () => false,
+      outcome: (a) => (a.tool === "press_key" && !isSave(a) ? "delivered-stalled" : "delivered"),
+    });
+    const r = await live(workspace(), canned(erased(["f2", "backspace"])), guest);
+    halted(r);
+    expect(firstStep(r.trace).at(2)).toMatchObject({ outcome: "delivered-stalled" });
+  });
+
+  // N1: typing then Backspace keeps the edit pending, end to end (Backspace commits nothing).
+  it("#1440 N1: type, Backspace, then a lost Save is judged, and halts", async () => {
+    const { guest } = calcGuest({ ...EDITOR, erasesEdit: true, writes: () => false });
+    const replies = [
+      reply.click(),
+      reply.type("4242"),
+      reply.key("backspace"),
+      reply.key("ctrl+s"),
+    ];
+    const r = await live(workspace(), canned([...replies, reply.done]), guest);
+    halted(r);
+    expect(firstStep(r.trace).map((a) => a.saveTaken)).toEqual([null, null, null, false]);
+  });
+
+  it("#1440 B1: a Save judged not taken under a dialog leaves the erase pending: the next Save is judged", async () => {
+    const { guest } = calcGuest({
+      ...EDITOR,
+      erasesEdit: true,
+      writes: (n) => n === 2,
+      windows: (saves) => (saves < 2 ? { ...WINDOWS, otherCalcWindows: 1 } : WINDOWS),
+    });
+    const replies = [
+      reply.click(),
+      reply.key("f2"),
+      reply.key("backspace"),
+      reply.key("ctrl+s"),
+      reply.key("ctrl+s"),
+      reply.done,
+    ];
+    const r = await live(workspace(), canned([...replies, ...replies]), guest);
+    expect(firstStep(r.trace).map((a) => a.saveTaken)).toEqual([null, null, null, false, true]);
+  });
+
+  // "An unedited Save stays unjudged": a taken Save ends the erase, so a Save after it with no
+  // key since is not judged.
+  it("#1440 B1: after a taken Save, a second Save with no key since stays unjudged", async () => {
+    const { guest, settles } = calcGuest({ ...EDITOR, erasesEdit: true, writes: (n) => n === 1 });
+    const replies = [
+      reply.click(),
+      reply.key("f2"),
+      reply.key("backspace"),
+      reply.key("ctrl+s"),
+      reply.key("ctrl+s"),
+      reply.done,
+    ];
+    const r = await live(workspace(), canned(replies), guest);
+    expect(firstStep(r.trace).map((a) => a.saveTaken)).toEqual([null, null, null, true, null]);
+    expect(settles).toEqual([]);
+  });
+
+  // C1 r18 (#1224 issuecomment-7865288548, ALL_VERIFIED): its two steps' exact action
+  // sequences still pass unchanged, each Save judged taken and SAVE_TAKEN sent after it.
+  it("#1440: C1 r18's exact action sequences still give ALL_VERIFIED", async () => {
+    const { guest } = calcGuest({ ...EDITOR, writes: () => true });
+    const stepOne = [
+      reply.click(),
+      reply.type("4242"),
+      reply.key("enter"),
+      reply.click(),
+      reply.key("ctrl+s"),
+      reply.done,
+    ];
+    const stepTwo = [
+      reply.click(),
+      reply.type("4242"),
+      reply.click(),
+      reply.type("4242"),
+      reply.click(),
+      reply.key("ctrl+s"),
+      reply.done,
+    ];
+    const model = canned([...stepOne, ...stepTwo]);
+    const r = await live(workspace(), model, guest);
+    expect(r.code).toBe(PLAN_RUN_EXIT.ALL_VERIFIED);
+    const steps = (r.trace as unknown as { agent: { guest: { actions: Entry[] }[] } }).agent.guest;
+    expect(steps.map((s) => s.actions.map((a) => a.saveTaken))).toEqual([
+      [null, null, null, null, true],
+      [null, null, null, null, null, true],
+    ]);
+    expect(saveTakenSent(model)).toEqual([
+      false,
+      false,
+      false,
+      false,
+      false,
+      true,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      true,
+    ]);
   });
 
   // D2 (W06): typing that Cua answered delivered-stalled still leaves an edit pending.
@@ -3474,6 +3676,29 @@ describe("#1344: the save check and the Cua observations over the channel seam",
     ["notakey+enter", false],
   ] as const)("commitsEdit(%j) is %s", (key, commits) => {
     expect(commitsEdit(key)).toBe(commits);
+  });
+
+  it.each([
+    ["backspace", true],
+    ["Backspace", true],
+    ["BACKSPACE", true],
+    ["delete", true],
+    ["Delete", true],
+    ["shift+delete", true],
+    ["ctrl+delete", true],
+    ["ctrl+backspace", true],
+    ["f2", false],
+    ["home", false],
+    ["enter", false],
+    ["escape", false],
+    ["-", false],
+    ["4", false],
+    ["ctrl+s", false],
+    ["del", false],
+    ["bksp", false],
+    ["", false],
+  ] as const)("erasesInCell(%j) is %s", (key, erases) => {
+    expect(erasesInCell(key)).toBe(erases);
   });
 });
 
@@ -3847,6 +4072,31 @@ describe("#1359: the key trace over the channel seam (closed codes, an observati
         expect(save).toMatchObject({ saveTaken: null, keyTrace: { editPending: false } });
         expect(r.trace.refusal?.code).toBe("guest-chord-unverified");
       }
+    },
+  );
+
+  // #1440 round 2: a pending Backspace or Delete is reported as the edit pending at the Save,
+  // and the Save is judged (seen not to take). Enter after it does not end it.
+  it.each([
+    ["F2, Backspace", [reply.click(), reply.key("f2"), reply.key("backspace")]],
+    [
+      "F2, Delete, Enter",
+      [reply.click(), reply.key("f2"), reply.key("delete"), reply.key("enter")],
+    ],
+  ] as const)(
+    "%s: the Save's key trace reports the edit pending, and a Save that did not take halts guest-save-not-taken",
+    async (_keys, before) => {
+      const r = await live(
+        workspace(),
+        canned([...before, reply.key("ctrl+s"), reply.done]),
+        withTrace(POSTED, true, { saveLost: true, windows: NO_DIALOG }),
+      );
+      expect(r.code).toBe(HALT);
+      expect(r.trace.refusal?.code).toBe("guest-save-not-taken");
+      expect(firstStep(r.trace).at(before.length)).toMatchObject({
+        saveTaken: false,
+        keyTrace: { editPending: true },
+      });
     },
   );
 
