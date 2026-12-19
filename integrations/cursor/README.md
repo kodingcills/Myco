@@ -91,15 +91,15 @@ build or test that.
 ## What the validators check
 
 `validateCursorMcpConfig()` and `validateCursorRule()` enforce only rules quoted from the
-sources below, plus the two checks listed after them, which are not Cursor rules and say so in
+sources below, plus the three checks listed after them, which are not Cursor rules and say so in
 their messages. Anything else is refused as an error that cites its source, except a remote
 server's unlisted fields, which are accepted unchecked (see below).
 
 Quoted rules:
 
-- `mcp.json`: the only top-level key is `mcpServers` (the documented structure). Each server is
-  either a command (STDIO) server, with `command` and no `url`, or a remote server, with `url`
-  and no `command`. A server with both, or with neither, is refused.
+- `mcp.json`: the only top-level key is `mcpServers` (the documented structure). A command
+  (STDIO) server requires `command`, and a remote server requires `url`, so a server with neither
+  is refused.
 - A command server, `myco-gate` or not, has only the STDIO table's fields (`type`, `command`,
   `args`, `env`, `envFile`), so `cwd` is refused: it is in the SDK's `McpServerConfig`, not in
   the `mcp.json` table. `type` is optional and, if present, `"stdio"`; `command` is a non-empty
@@ -109,12 +109,14 @@ Quoted rules:
   string ("required for remote MCP"); `headers`, if present, maps names to strings; `auth`, if
   present, is an object (static OAuth credentials); `type` is optional and, if present, `"http"`
   or `"sse"`. The STDIO table is not applied to it. **Any other field on a remote server, and
-  anything inside `auth`, is accepted without being checked**, because the quoted sources do
-  not list a remote server's full field set.
-- Every `${…}` in `command`, `args`, `env`, `envFile`, `url` and the `headers` values is a
-  documented variable, written exactly (no padding, same case): `${env:NAME}`, `${userHome}`,
-  `${workspaceFolder}`, `${workspaceFolderBasename}`, `${pathSeparator}`, `${/}`. `envFile` is
-  checked too because the table's own example is `"${workspaceFolder}/.env"`.
+  fields inside `auth` other than string interpolation, are accepted without being checked**,
+  because the quoted sources do not list a remote server's full field set.
+- Every `${…}` in `command`, `args`, `env`, `envFile`, `url`, the `headers` values and string
+  values inside `auth` is a documented variable, written exactly (no padding, same case):
+  `${env:NAME}`, `${userHome}`, `${workspaceFolder}`, `${workspaceFolderBasename}`,
+  `${pathSeparator}`, `${/}`. `envFile` is checked too because the table's own example is
+  `"${workspaceFolder}/.env"`, and the static OAuth section states that `auth` values support the
+  same interpolation as other fields.
 - Rule: the file name ends in `.mdc` with a name before it (a file named exactly `.mdc` has no
   extension); the text opens with a `---` frontmatter block; its keys are `description`
   (string), `alwaysApply` (boolean) and `globs` (string or array; an empty array is accepted,
@@ -122,6 +124,10 @@ Quoted rules:
 
 Not Cursor rules:
 
+- **A server with both `command` and `url`** (Myco ruling, not a Cursor rule: coordinator ruling
+  2026-12-11 on PR #1275, round 3 ruling 1). The quoted sources do not say whether one entry may
+  carry both `command` and `url`; the validator refuses a server with both instead of guessing
+  its kind.
 - **The `myco-gate` entry** (Myco's requirement, coordinator ruling 2026-12-11). The config must
   hold exactly one `myco-gate` server, field for field equal to the generated entry; a config
   without one is refused, and so is a look-alike name such as `Myco-Gate` or `myco_gate`. The
@@ -137,8 +143,8 @@ Not Cursor rules:
   may type as a boolean, null or float, which this reader does not type (`yes` and `on` in YAML
   1.1; `True`, `NULL` and `.inf` in YAML 1.1 and 1.2 alike), must be quoted. So must a plain
   value that starts like a number but is not one, when it has no blank inside (`1e3`,
-  `2026-12-11`) or starts with a date (`2026-12-11 10:00:00`). With a blank inside otherwise,
-  such a value is a string in every YAML version and is accepted (`3 rules for done`).
+  `2026-12-11`) or starts with a date (`2026-12-11 10:00:00`, `-2026-12-11 10:00:00`). With a
+  blank inside otherwise, such a value is a string in every YAML version and is accepted (`3 rules for done`).
 
 Docs inconsistency on `type`: the MCP page's STDIO table marks `type` required, but the page's
 own STDIO example omits it, and the SDK reference marks `type` optional on both the stdio and

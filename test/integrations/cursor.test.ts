@@ -8,9 +8,10 @@
  *   https://cursor.com/docs/rules              (.cursor/rules, .mdc, frontmatter behaviour)
  *   https://cursor.com/docs/reference/plugins  (rule frontmatter field types)
  *   https://cursor.com/docs/sdk/typescript     (McpServerConfig: `type` optional)
- * and lives in `src/integrations/cursor.ts`. Two checks are Myco's, not Cursor's, and their
- * messages say so: the one `myco-gate` entry (MYCO_REQUIREMENT) and the frontmatter reader's
- * YAML subset (FRONTMATTER_SUBSET).
+ * and lives in `src/integrations/cursor.ts`. Three checks are Myco's, not Cursor's, and their
+ * messages say so: the one `myco-gate` entry (MYCO_REQUIREMENT), refusing a server with both
+ * `command` and `url` (MYCO_BOTH_COMMAND_AND_URL_RULING), and the frontmatter reader's YAML subset
+ * (FRONTMATTER_SUBSET).
  *
  * Offline: no network, no Cursor. The only process spawned is the gate with `--help`.
  */
@@ -33,6 +34,7 @@ import {
   CURSOR_STDIO_FIELDS,
   envRef,
   FRONTMATTER_SUBSET,
+  MYCO_BOTH_COMMAND_AND_URL_RULING,
   MYCO_REQUIREMENT,
   resolveCursorVariables,
   validateCursorMcpConfig,
@@ -340,9 +342,18 @@ describe("mcp.json: other servers and the one myco-gate entry (coordinator rulin
         'mcpServers.other.type: on a command (STDIO) server, if present, must be "stdio"',
       ],
       [{ command: "" }, "mcpServers.other.command: required, a non-empty string"],
+      [{ command: 3 }, "mcpServers.other.command: required, a non-empty string"],
+      [{ command: null }, "mcpServers.other.command: required, a non-empty string"],
+      [{ command: ["python"] }, "mcpServers.other.command: required, a non-empty string"],
       [{ args: "server.py" }, "mcpServers.other.args: must be an array of strings"],
       [{ env: { A: 1 } }, "mcpServers.other.env: must map names to strings"],
+      [{ env: "A=1" }, "mcpServers.other.env: must map names to strings"],
+      [{ env: [] }, "mcpServers.other.env: must map names to strings"],
+      [{ env: null }, "mcpServers.other.env: must map names to strings"],
       [{ envFile: "" }, "mcpServers.other.envFile: must be a non-empty path"],
+      [{ envFile: 3 }, "mcpServers.other.envFile: must be a non-empty path"],
+      [{ envFile: null }, "mcpServers.other.envFile: must be a non-empty path"],
+      [{ envFile: [".env"] }, "mcpServers.other.envFile: must be a non-empty path"],
     ];
     for (const [fields, message] of cases) {
       const config = withOther(fields);
@@ -386,7 +397,9 @@ describe("mcp.json: other servers and the one myco-gate entry (coordinator rulin
     const both = withOther({ url: "http://localhost:3000/mcp" });
     const bothProblems = joined(validateCursorMcpConfig(both));
     expect(bothProblems).toContain('mcpServers.other: has both "command" and "url"');
-    expect(bothProblems).toContain(mcpCite);
+    expect(bothProblems).toContain(MYCO_BOTH_COMMAND_AND_URL_RULING);
+    expect(bothProblems).toContain("Myco ruling, not a Cursor rule");
+    expect(bothProblems).not.toContain(mcpCite);
 
     for (const fields of [{}, { type: "stdio", args: ["server.py"] }, { headers: { A: "b" } }]) {
       const config = looseConfig();
@@ -498,6 +511,44 @@ describe("mcp.json: remote servers beside myco-gate (coordinator ruling 2026-12-
     for (const auth of ["token", [], ["CLIENT_ID"], null, 1]) {
       const problems = joined(validateCursorMcpConfig(withRemote({ url: "https://x/mcp", auth })));
       expect(problems, JSON.stringify(auth)).toContain("mcpServers.remote.auth: must be an object");
+      expect(problems, JSON.stringify(auth)).toContain(mcpCite);
+    }
+  });
+
+  it("documented variables in `auth` are accepted and bad interpolation in `auth` is refused", () => {
+    expect(
+      validateCursorMcpConfig(
+        withRemote({
+          url: "https://api.example.com/mcp",
+          auth: {
+            CLIENT_ID: "${env:MCP_CLIENT_ID}",
+            CLIENT_SECRET: "${env:MCP_CLIENT_SECRET}",
+            scopes: ["${workspaceFolderBasename}", "read"],
+            extra: 1,
+            flag: true,
+          },
+        }),
+      ),
+    ).toEqual([]);
+
+    const cases: [Record<string, unknown>, string][] = [
+      [
+        { CLIENT_ID: "${env.CLIENT_ID}" },
+        'mcpServers.remote.auth.CLIENT_ID: "${env.CLIENT_ID}" is not a documented interpolation variable',
+      ],
+      [
+        { CLIENT_SECRET: "${workspaceRoot}" },
+        'mcpServers.remote.auth.CLIENT_SECRET: "${workspaceRoot}" is not a documented interpolation variable',
+      ],
+      [
+        { scopes: ["${ env:SCOPE }"] },
+        'mcpServers.remote.auth.scopes[0]: "${ env:SCOPE }" is not a documented interpolation variable',
+      ],
+      [{ CLIENT_SECRET: "${env:SECRET" }, 'mcpServers.remote.auth.CLIENT_SECRET: unclosed "${"'],
+    ];
+    for (const [auth, message] of cases) {
+      const problems = joined(validateCursorMcpConfig(withRemote({ url: "https://x/mcp", auth })));
+      expect(problems, JSON.stringify(auth)).toContain(message);
       expect(problems, JSON.stringify(auth)).toContain(mcpCite);
     }
   });
@@ -672,12 +723,45 @@ describe("rule file: each listed fault is refused, citing the docs", () => {
       expect(problems, value).toContain("rule.alwaysApply: must be a boolean");
       expect(problems, value).toContain(pluginsCite);
     }
-    // Words a YAML reader may type as booleans or null (yes and on in YAML 1.1; True and NULL in
-    // 1.1 and 1.2 alike), which this reader does not type, are refused as syntax.
-    for (const value of ["yes", "True", "on", "OFF", "NULL"]) {
-      const problems = joined(validateCursorRule(withFrontmatter(`alwaysApply: ${value}`)));
-      expect(problems, value).toContain(`rule: frontmatter line 1 ${FRONTMATTER_SUBSET}`);
-      expect(problems, value).toContain(
+    // Words a YAML reader may type as booleans, null or floats (yes, no, on, off, y, n in YAML
+    // 1.1; True, False, NULL, .inf, .nan in 1.1 and 1.2 alike), which this reader does not type,
+    // are refused as syntax on both alwaysApply and description.
+    for (const value of [
+      "yes",
+      "no",
+      "No",
+      "NO",
+      "on",
+      "OFF",
+      "y",
+      "Y",
+      "n",
+      "N",
+      "True",
+      "False",
+      "FALSE",
+      "NULL",
+      ".inf",
+      "-.inf",
+      "+.inf",
+      ".Inf",
+      ".INF",
+      ".nan",
+      ".NaN",
+      ".NAN",
+    ]) {
+      const alwaysProblems = joined(validateCursorRule(withFrontmatter(`alwaysApply: ${value}`)));
+      expect(alwaysProblems, value).toContain(`rule: frontmatter line 1 ${FRONTMATTER_SUBSET}`);
+      expect(alwaysProblems, value).toContain(
+        `plain "${value}" may be a boolean, null or float to a YAML reader, and this reader does not type it`,
+      );
+      const descProblems = joined(
+        validateCursorRule(withFrontmatter(`alwaysApply: true\ndescription: ${value}`)),
+      );
+      expect(descProblems, `description: ${value}`).toContain(
+        `rule: frontmatter line 2 ${FRONTMATTER_SUBSET}`,
+      );
+      expect(descProblems, `description: ${value}`).toContain(
         `plain "${value}" may be a boolean, null or float to a YAML reader, and this reader does not type it`,
       );
     }
@@ -762,9 +846,21 @@ describe("rule file: each listed fault is refused, citing the docs", () => {
       ["globs: [a,", "a flow list with no closing ]"],
       ["globs: [", "a flow list with no closing ]"],
       ["description: {a", 'a plain value may not start with "{"'],
+      ["description: ]a", 'a plain value may not start with "]"'],
+      ["description: }a", 'a plain value may not start with "}"'],
+      ["description: ,a", 'a plain value may not start with ","'],
       ["description: *alias", 'a plain value may not start with "*"'],
+      ["description: &a b", 'a plain value may not start with "&"'],
+      ["description: !tag a", 'a plain value may not start with "!"'],
+      ["description: |", 'a plain value may not start with "|"'],
+      ["description: >", 'a plain value may not start with ">"'],
+      ["description: `a", 'a plain value may not start with "`"'],
       ["description: @x", 'a plain value may not start with "@"'],
       ["description: %x", 'a plain value may not start with "%"'],
+      ["globs: [#a]", 'a plain value may not start with "#"'],
+      ["globs: [a #c, b]", "a comment inside a flow list"],
+      ["description: ? a", 'a plain value may not start with "? "'],
+      ["description: ?", 'a plain value may not start with "? "'],
       ["not a key value line", 'not a "key: value" line'],
       ["alwaysApply:true", 'not a "key: value" line'],
       ["  description: indented", 'not a "key: value" line'],
@@ -817,6 +913,12 @@ describe("rule file: each listed fault is refused, citing the docs", () => {
       "2026-12-11 10:00:00",
       "2026-12-11T10:00:00 Z",
       "2026-12-11 notes",
+      "2026-1-1 10:00:00",
+      "2026-12-1 10:00:00",
+      "2026-1-12 10:00:00",
+      "-2026-12-11 10:00:00",
+      "+2026-12-11 10:00:00",
+      "-2026-1-1 10:00:00",
     ]) {
       const problems = joined(
         validateCursorRule(withFrontmatter(`alwaysApply: true\ndescription: ${description}`)),

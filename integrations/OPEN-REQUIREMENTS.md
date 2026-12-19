@@ -48,10 +48,10 @@ Nothing here is done in #669.
 
 1. **Docs domain: re-verify against the live docs before listing.** The Cursor rules in
    `src/integrations/cursor.ts` are from https://cursor.com/docs/mcp,
-   https://cursor.com/docs/rules and https://cursor.com/docs/reference/plugins via Context7
-   /websites/cursor, retrieved 2026-12-11. On 2026-12-11 the live pages
-   https://cursor.com/docs/mcp and https://cursor.com/docs/rules answered HTTP 308 Permanent
-   Redirect to another domain, which was not followed or verified.
+   https://cursor.com/docs/rules, https://cursor.com/docs/reference/plugins and
+   https://cursor.com/docs/sdk/typescript via Context7 /websites/cursor, retrieved 2026-12-11. On
+   2026-12-11 the live pages https://cursor.com/docs/mcp and https://cursor.com/docs/rules
+   answered HTTP 308 Permanent Redirect to another domain, which was not followed or verified.
 2. **Environment of a desktop-started Cursor.** The server reads `MYCO_CHECKOUT`,
    `MYCO_EVIDENCE_ROOT`, `MYCO_TASK` and `MYCO_RUN` through `${env:NAME}`. The quoted docs do not
    say which environment a Cursor started from the desktop (not a shell) passes to that
@@ -71,8 +71,9 @@ Nothing here is done in #669.
    becomes `/node_modules/.bin/tsx`. The test's resolve helper leaves an unset reference as is;
    that describes the helper, not Cursor.
 8. **Remote servers are only partly checked.** The validator checks a remote server's `url`,
-   `headers`, `auth` (an object) and `type`, and accepts its other fields unchecked, because
-   the quoted sources do not list a remote server's full field set.
+   `headers`, `auth` (an object, with `${…}` checked in its string values) and `type`, and
+   accepts its other fields unchecked, because the quoted sources do not list a remote server's
+   full field set.
 
 ## Codex (still open after the Codex slice)
 
