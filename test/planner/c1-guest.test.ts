@@ -3475,6 +3475,42 @@ describe("#1359 (c1-live-001-r10): the guest's key trace judges a foreground cho
     expect(actions(r)[1]?.keyTrace).toMatchObject({ cellSame: true, effectSeen: false });
   });
 
+  // #1436 round 1 F1: a Shift the guest's own reading shows held makes the Ctrl+Z Calc gets a
+  // Ctrl+Shift+Z, a redo, whose cell change the `cell` rule would read as the undo.
+  it.each([[["shift"]], [["alt"]], [["ctrl", "shift"]], [["win"]]])(
+    "F1 REPRO: Ctrl+Z the hook cannot see, its cell change read, with %j read held before and after the key: halts guest-chord-unverified (1306cebd: STEP_REFUTED, no refusal)",
+    async (stuckMods) => {
+      const r = await liveShell(workspace(ONE_STEP), UNDO, {
+        cuaKeys: "faithful",
+        keyTrace: "posted",
+        stuckMods,
+      });
+      unverified(r);
+      expect(actions(r)[3]?.keyTrace).toMatchObject({
+        modifier: "hook-saw-none",
+        modsBefore: stuckMods,
+        modsAfter: stuckMods,
+        cellSame: false,
+        effectSeen: false,
+      });
+    },
+  );
+
+  it("F1: the same Ctrl+Z with only its own Ctrl read held is still delivered", async () => {
+    const r = await liveShell(workspace(ONE_STEP), UNDO, {
+      cuaKeys: "faithful",
+      keyTrace: "posted",
+      stuckMods: ["ctrl"],
+    });
+    expect(r.code).toBe(PLAN_RUN_EXIT.STEP_REFUTED);
+    expect(r.trace.refusal).toBeNull();
+    expect(actions(r)[3]?.keyTrace).toMatchObject({
+      modifier: "hook-saw-none",
+      modsBefore: ["ctrl"],
+      effectSeen: true,
+    });
+  });
+
   it("#1410: with the hook working, Ctrl+Z is judged by the hook, and its effect reading is logged too", async () => {
     const r = await liveShell(workspace(ONE_STEP), UNDO, { cuaKeys: "faithful", keyTrace: "hook" });
     expect(r.code).toBe(PLAN_RUN_EXIT.STEP_REFUTED);

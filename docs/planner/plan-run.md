@@ -920,10 +920,10 @@ never halts. Otherwise, after the key is logged, the checks run in this order:
 2. A Save seen not to take (`saveTaken: false`) with no Calc dialog listed before it: halt
    `guest-save-not-taken` (#1344, #1348).
 3. A key that names a modifier itself (`ctrl+z`, `shift+tab`; not a plain key or a capital's
-   implied Shift), delivered in the foreground, whose verdict is `hook-saw-none` or `unreadable`
-   and whose own effect was not read (`effectSeen` is not `true`), or whose trace record was off
-   the closed lists: halt `guest-chord-unverified` (#1361, #1410). The harness cannot say Calc
-   got the key the policy judged.
+   implied Shift), delivered in the foreground, whose verdict is `unreadable`, or
+   `hook-saw-none` with its own effect not read (`effectSeen` is not `true`), or whose trace
+   record was off the closed lists: halt `guest-chord-unverified` (#1361, #1410, #1436). The
+   harness cannot say Calc got the key the policy judged.
 
 Anything else goes on as the agent's action: a `held` chord, a `none-needed` plain key, a
 capital letter that is `held`, `hook-saw-none` or `unreadable`, a plain key or a capital whose
@@ -939,12 +939,29 @@ The hook is blind to some keys that land (key probe 3, #1344; key probe 4, #1409
 Ctrl+Z used to halt `guest-chord-unverified`. Since #1408 a Save is judged by its effect (the
 working copy and Calc's flag). A chord that names a modifier now counts as delivered when the
 hook saw it `held`, or when the trace shows an effect that the chord has and that the same key
-with a named modifier dropped cannot have. It reads only what the trace already takes, right
-before the key and right after Cua answers. The record keeps the result as `effectSeen`: `true`
-(seen), `false` (the chord has an effect rule and it was not seen; a missing reading counts as
-not seen), or `null` (the chord has no effect rule). Only `true` lifts the halt. It never
-overrides `dropped` or `extra`, which the hook saw go wrong, and a trace record off the closed
-lists has no readings, so it still halts.
+with a named modifier dropped cannot have. It reads only what the trace already takes: the cell
+and Calc's flag are read before the key (before the foreground raise and the trace's start; the
+modifiers held are read at the start) and right after Cua answers. The record keeps the result
+as `effectSeen`: `true` (seen), `false` (the chord has an effect rule and it was not seen; a
+missing reading counts as not seen), or `null` (the chord has no effect rule). Only `true` lifts
+the halt, and only for `hook-saw-none`. It never overrides `dropped` or `extra`, which the hook
+saw go wrong, and a trace record off the closed lists has no readings, so it still halts.
+
+The effect counts only when the trace read the modifiers held and they are the chord's own
+(#1436 round 1 F1). Calc gets the key with every modifier held, so an extra one makes it another
+chord, whose effect can be the one the rule reads: Ctrl+Z with Shift held is Ctrl+Shift+Z, a
+redo, and Ctrl+Y with Shift held is Ctrl+Shift+Y, Calc's Repeat, which writes into the active
+cell. So `effectSeen` is `false` unless:
+
+- the modifiers held were read when the trace started (`modsBefore`) and after Cua answered
+  (`modsAfter`), and neither holds one beyond the chord's own (Ctrl; a Meta chord is sent as
+  Ctrl). `modsAfter` is needed too: a modifier pressed after the start reading and still held
+  at the stop one reached the key, and shows only there. A correct chord's own Ctrl may show in
+  either;
+- the hook's events were read and show no other modifier going down during the key.
+
+An `unreadable` chord (no trace, or no reading of the modifiers held before the key) is never
+lifted, whatever its effect.
 
 Every chord the C1 policy allows that names a modifier (`src/policy/chord.ts`; a Meta chord is
 sent to Windows as the Ctrl chord, `c1GuestKey`, and judged as that):
@@ -962,9 +979,10 @@ sent to Windows as the Ctrl chord, `c1GuestKey`, and judged as that):
 | Every Shift-only chord (Shift+Tab, Shift+Enter, Shift with an arrow, Shift+Space, Shift with a letter, ...) | hook only | | Cua clicks the model's point before a Shift-only chord (#1408 rule 2), and that click alone can change the cell and the selection |
 
 A chord whose effect cannot be confirmed still halts. Delivery is never inferred from the
-absence of an error, nor from `arrival`. An extra modifier held beside the chord's own is seen
-only by the hook, as for a plain key. The readings are taken once, right after Cua answers: an
-effect Calc shows only later reads as not seen, and the run halts.
+absence of an error, nor from `arrival`. An extra modifier held beside the chord's own is read
+by the hook's events and by the modifiers-held readings; when either shows one, or either is
+missing, the effect does not count (above). The readings are taken once, right after Cua
+answers: an effect Calc shows only later reads as not seen, and the run halts.
 
 ### The foreground escalation (#1350)
 
@@ -1557,7 +1575,7 @@ coordinator ruling on #1327 round 1). It was listed as the agent's at 87aa964a.
 | A delivered Save chord on a document Calc flagged modified, with no dialog listed before it, neither changes the copy nor clears the flag within the settle reads (#1344) | `guest-save-not-taken` | harness |
 | A foreground escalation where Calc's window could not be raised and verified to hold the foreground (another window holds it, or the foreground cannot be read); the key is not sent (#1350) | `guest-foreground-unverified` | harness |
 | A foreground key whose trace shows its own key arriving without every modifier it needs held (`dropped`: one it names, or a capital letter's implied Shift, so `A` seen without Shift halts too), or with another modifier held too (`extra`, a plain key with one held included), that did not save; checked before `guest-save-not-taken` (#1359) | `guest-chord-modifiers-wrong` | harness |
-| A foreground key that names a modifier, whose trace cannot confirm it (`hook-saw-none` or `unreadable` with its own effect not read, or a record off the closed lists), and that was not a Save that took; checked after `guest-save-not-taken` (#1361, #1410) | `guest-chord-unverified` | harness |
+| A foreground key that names a modifier, whose trace cannot confirm it (`unreadable`; `hook-saw-none` with its own effect not read, or read with a modifier beyond its own held or the modifiers held unread; or a record off the closed lists), and that was not a Save that took; checked after `guest-save-not-taken` (#1361, #1410, #1436) | `guest-chord-unverified` | harness |
 | The host filesystem fails at the disk check or while the read-back lands, with any errno but ENOTDIR or ENAMETOOLONG (and ENOENT at the check) | `host-landing-io` | harness |
 | A `delivered-stalled` action (the input landed, unconfirmed) | (none) | goes on: read back and landed |
 | A watched file's read-back is over the cap | (none) | agent: `AGENT_FAILED` |
