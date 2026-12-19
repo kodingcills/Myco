@@ -1371,6 +1371,11 @@ describe("#1319 F3: the output-token count is read on its own for the above-ceil
         result(t, { usage: { ...usage(20), input_tokens: "x" } }),
       ],
     ],
+    // #1324 G5 (mutant X32): with three results, only the last result's usage is read.
+    [
+      "three results: 20, 5000 with an unreadable sibling, then 20",
+      (t: string) => [result(t), result(t, over({ input_tokens: "x" })), result(t)],
+    ],
     [
       "two results: 5000 with an unreadable sibling, then one with no usage",
       (t: string) => [result(t, over({ input_tokens: "x" })), result(t, { usage: undefined })],
@@ -1663,7 +1668,8 @@ describe("#1322 round 2 C2, C5, C6, V9b: the count read beside cache counts, on 
  *  3. a decided reply (an action, done, failure) is then the agent's decision;
  *  4. an undecided reply: a fully readable usage at or above the ceiling halts
  *     planner-output-truncated; no fully readable usage halts planner-output-unmeasured; a stop
- *     reason other than end_turn halts planner-stop-reason-unknown; else the agent's turn;
+ *     reason other than end_turn or stop_sequence halts planner-stop-reason-unknown; else the
+ *     agent's turn;
  *  5. a call's tokens are recorded only when its last result's usage is fully readable (every
  *     field a non-negative safe integer): input plus both cache counts, and output.
  */
@@ -1731,6 +1737,7 @@ const COUNT_VALUES: readonly CountValue[] = [
 const COUNT_PLACES = [
   "the only result's usage",
   "the last of two results (the first a clean 20)",
+  "the last of three results (the first two clean 20)",
   "an earlier result (the last has no usage)",
   "an assistant event's message.usage",
   "result.message.usage",
@@ -1742,6 +1749,7 @@ type CountPlace = (typeof COUNT_PLACES)[number];
 const PLACE_IS_READ: Record<CountPlace, boolean> = {
   "the only result's usage": true,
   "the last of two results (the first a clean 20)": true,
+  "the last of three results (the first two clean 20)": true,
   "an earlier result (the last has no usage)": false,
   "an assistant event's message.usage": false,
   "result.message.usage": false,
@@ -1761,6 +1769,19 @@ const SIBLINGS = {
     },
     prompt: 43000,
   },
+  // #1324 G1 (mutants X29, X30, X36): extra keys the real CLI emits on `usage`.
+  "real CLI extra keys": {
+    fields: {
+      input_tokens: 1000,
+      cache_read_input_tokens: 30000,
+      cache_creation_input_tokens: 12000,
+      service_tier: "standard",
+      server_tool_use: { web_search_requests: 0 },
+      cache_creation: { ephemeral_5m_input_tokens: 12000, ephemeral_1h_input_tokens: 0 },
+      iterations: [],
+    },
+    prompt: 43000,
+  },
   "input_tokens unreadable": { fields: { input_tokens: "x" }, prompt: undefined },
   "a cache count unreadable": {
     fields: { input_tokens: 1000, cache_creation_input_tokens: -1 },
@@ -1770,18 +1791,40 @@ const SIBLINGS = {
 type SiblingKind = keyof typeof SIBLINGS;
 const SIBLING_KINDS = Object.keys(SIBLINGS) as SiblingKind[];
 
-const STOP_REASONS = [undefined, "end_turn", "pause_turn", "max_tokens", "refusal"] as const;
+// #1324 G2 (mutants X13, X14, X16): include `stop_sequence` and an unknown stop reason (`tool_use`).
+const STOP_REASONS = [
+  undefined,
+  "end_turn",
+  "stop_sequence",
+  "pause_turn",
+  "tool_use",
+  "max_tokens",
+  "refusal",
+] as const;
 type StopReason = (typeof STOP_REASONS)[number];
 
-const CALLS_OF_RUN = ["first", "later"] as const;
+// #1324 G3 (mutants X8, X9, X10, X24): include a reply that follows one transient retry.
+const CALLS_OF_RUN = ["first", "later", "after one transient retry"] as const;
 type CallOfRun = (typeof CALLS_OF_RUN)[number];
 
-/** The reply text: an action, the two claims, and prose that decodes to no decision. */
+/**
+ * The reply text and its hand-written expected decision: actions (#1324 G4: click, type_text,
+ * press_key), the two claims, and prose that decodes to no decision (#1324 N2: oracle does not
+ * call the route's own decoder).
+ */
 const CLAIMS = {
-  click: reply.click,
-  done: reply.done,
-  failure: JSON.stringify({ claim: "failure" }),
-  "no decision": "I clicked it.",
+  click: { text: reply.click, decision: { tool: "click", arguments: { x: 480, y: 120 } } },
+  type_text: {
+    text: reply.type("Note"),
+    decision: { tool: "type_text", arguments: { x: 480, y: 120, text: "Note" } },
+  },
+  press_key: {
+    text: reply.key("ctrl+s"),
+    decision: { tool: "press_key", arguments: { x: 480, y: 120, key: "ctrl+s" } },
+  },
+  done: { text: reply.done, decision: "done" },
+  failure: { text: JSON.stringify({ claim: "failure" }), decision: "failure" },
+  "no decision": { text: "I clicked it.", decision: undefined },
 } as const;
 type ClaimKind = keyof typeof CLAIMS;
 const CLAIM_KINDS = Object.keys(CLAIMS) as ClaimKind[];
@@ -1795,9 +1838,16 @@ interface CountCell {
   readonly claim: ClaimKind;
 }
 
+/**
+ * #1324 N2: when the count key is absent, "a sibling key (outputTokens)" produces the exact
+ * same stream as "the only result's usage". Skip those duplicate cells.
+ */
+const isDuplicateMatrixCell = (place: CountPlace, value: CountValue) =>
+  place === "a sibling key (outputTokens)" && value.raw === undefined;
+
 /** The cell's stream: the count placed per its axis, written as raw JSON text. */
 function cellStream(cell: CountCell): string {
-  const text = CLAIMS[cell.claim];
+  const text = CLAIMS[cell.claim].text;
   const stop = cell.stop === undefined ? {} : { stop_reason: cell.stop };
   const countKey = cell.place === "a sibling key (outputTokens)" ? "outputTokens" : "output_tokens";
   const u: Record<string, unknown> = { ...SIBLINGS[cell.siblings].fields };
@@ -1809,6 +1859,8 @@ function cellStream(cell: CountCell): string {
         return [result(text, { usage: u, ...stop })];
       case "the last of two results (the first a clean 20)":
         return [result(text), result(text, { usage: u, ...stop })];
+      case "the last of three results (the first two clean 20)":
+        return [result(text), result(text), result(text, { usage: u, ...stop })];
       case "an earlier result (the last has no usage)":
         return [result(text, { usage: u }), result(text, { usage: undefined, ...stop })];
       case "an assistant event's message.usage":
@@ -1834,12 +1886,22 @@ interface CellOutcome {
   /** The decision returned (an action, "done", "failure"), or undefined. */
   readonly decision: unknown;
   readonly calls: number;
+  readonly transientRetries: number;
   readonly promptTokens: number;
   readonly completionTokens: number;
 }
 
 /** The first call of a "later" cell: a clean click, 1000 prompt and 20 completion tokens. */
 const FIRST_CALL = { promptTokens: 1000, completionTokens: 20 };
+
+/** A transient 529 error result that triggers one in-task retry without spending a turn. */
+const TRANSIENT_529 = {
+  stdout: stream(
+    init(),
+    result("", { is_error: true, subtype: "error_during_execution", api_error_status: 529 }),
+  ),
+  code: 1,
+};
 
 /** What the stated rules say the cell must do (see the block comment above). */
 function expectedCell(cell: CountCell): CellOutcome {
@@ -1855,13 +1917,15 @@ function expectedCell(cell: CountCell): CellOutcome {
     if (decided) return null;
     if (whole !== undefined && whole >= OUTPUT_CEILING) return "planner-output-truncated";
     if (whole === undefined) return "planner-output-unmeasured";
-    if (cell.stop === "pause_turn") return "planner-stop-reason-unknown";
+    if (cell.stop !== undefined && cell.stop !== "end_turn" && cell.stop !== "stop_sequence")
+      return "planner-stop-reason-unknown";
     return null;
   })();
   return {
     halt,
-    decision: halt === null && decided ? subscriptionReplyDecision(CLAIMS[cell.claim]) : undefined,
-    calls: cell.call === "later" ? 2 : 1,
+    decision: halt === null ? CLAIMS[cell.claim].decision : undefined,
+    calls: cell.call === "first" ? 1 : 2,
+    transientRetries: cell.call === "after one transient retry" ? 1 : 0,
     promptTokens: before.promptTokens + (whole === undefined ? 0 : (prompt ?? 0)),
     completionTokens: before.completionTokens + (whole ?? 0),
   };
@@ -1869,21 +1933,30 @@ function expectedCell(cell: CountCell): CellOutcome {
 
 /**
  * Run one call's stream through the route's model with the fake CLI (nothing else is faked); on
- * a "later" call, a clean click comes first.
+ * a "later" call, a clean click comes first; on "after one transient retry", a transient 529
+ * error result comes first on the same turn.
  */
 async function runStream(stdout: string, call: CallOfRun): Promise<CellOutcome> {
-  const replies = [...(call === "later" ? [okReply(reply.click)] : []), { stdout }];
+  const replies =
+    call === "later"
+      ? [okReply(reply.click), { stdout }]
+      : call === "after one transient retry"
+        ? [TRANSIENT_529, { stdout }]
+        : [{ stdout }];
+  const sleeps: number[] = [];
   const claude = fakeClaude(replies);
   const route = openSubscriptionModel({
     spawn: claude.spawn,
     command: "claude",
     ...seamEnv(CLEAN_ENV),
     workdir: { make: () => "/nonexistent/myco-plan-sub-cwd", remove: () => {} },
-    sleep: async () => {},
+    sleep: async (ms) => {
+      sleeps.push(ms);
+    },
   });
   if (call === "later") {
     const first = await route.model.act(INSTRUCTION, SHOT);
-    expect(first.decision).toEqual(subscriptionReplyDecision(reply.click));
+    expect(first.decision).toEqual(CLAIMS.click.decision);
   }
   let decision: unknown;
   try {
@@ -1892,12 +1965,13 @@ async function runStream(stdout: string, call: CallOfRun): Promise<CellOutcome> 
     if (route.halted() !== error) throw error;
   }
   const record = route.record();
-  expect(record.transientRetries).toBe(0);
+  expect(sleeps).toEqual(call === "after one transient retry" ? [TRANSIENT_BACKOFF_MS[0]] : []);
   expect(claude.calls).toHaveLength(record.calls);
   return {
     halt: record.halt?.code ?? null,
     decision,
     calls: record.calls,
+    transientRetries: record.transientRetries,
     promptTokens: record.promptTokens,
     completionTokens: record.completionTokens,
   };
@@ -1925,8 +1999,8 @@ async function wrongCells<T>(
 
 const stopName = (stop: StopReason) => stop ?? "no stop reason";
 
-describe("#1322 round 3: the count read, every cell of the axes asserts its exact outcome", () => {
-  it("the axes and the size of the matrix", () => {
+describe("#1322 round 3 + #1324: the count read, every cell of the axes asserts its exact outcome", () => {
+  it("the axes, size, hand labels and uniqueness of the matrix", () => {
     expect({
       values: COUNT_VALUES.length,
       places: COUNT_PLACES.length,
@@ -1934,7 +2008,7 @@ describe("#1322 round 3: the count read, every cell of the axes asserts its exac
       stops: STOP_REASONS.length,
       calls: CALLS_OF_RUN.length,
       claims: CLAIM_KINDS.length,
-    }).toEqual({ values: 46, places: 8, siblings: 4, stops: 5, calls: 2, claims: 4 });
+    }).toEqual({ values: 46, places: 9, siblings: 5, stops: 7, calls: 3, claims: 6 });
     // Every value kind of the round-2 verdict's table 2 is on the value axis.
     const raws = COUNT_VALUES.map((v) => v.raw);
     for (const raw of ["1024.0000001", "1024.4", "1024.5", "1e22", "1e300", "1e999", "-0"])
@@ -1951,10 +2025,32 @@ describe("#1322 round 3: the count read, every cell of the axes asserts its exac
       expect(safe, v.raw).toBe(v.whole !== undefined);
       if (v.whole !== undefined) expect(parsed === v.whole, v.raw).toBe(true);
     }
+    // Each hand-written claim decision agrees with the decoder (pinned against createPlanner below).
+    for (const kind of CLAIM_KINDS)
+      expect(subscriptionReplyDecision(CLAIMS[kind].text), kind).toEqual(CLAIMS[kind].decision);
+    // #1324 N2: no two matrix cells build the same stream (checked across place × value × siblings × stop;
+    // claim texts and call modes are each distinct).
+    expect(new Set(CLAIM_KINDS.map((k) => CLAIMS[k].text)).size).toBe(CLAIM_KINDS.length);
+    const streams = new Set<string>();
+    let total = 0;
+    for (const place of COUNT_PLACES)
+      for (const value of COUNT_VALUES) {
+        if (isDuplicateMatrixCell(place, value)) continue;
+        for (const siblings of SIBLING_KINDS)
+          for (const stop of STOP_REASONS) {
+            total += 1;
+            streams.add(
+              cellStream({ value, place, siblings, stop, call: "first", claim: "click" }),
+            );
+          }
+      }
+    expect(total).toBe((8 * 46 + 45) * 5 * 7);
+    expect(streams.size).toBe(total);
     // The matrix reaches every outcome the rules allow.
     const reached = new Set<string>();
     for (const value of COUNT_VALUES)
-      for (const place of COUNT_PLACES)
+      for (const place of COUNT_PLACES) {
+        if (isDuplicateMatrixCell(place, value)) continue;
         for (const siblings of SIBLING_KINDS)
           for (const stop of STOP_REASONS)
             for (const call of CALLS_OF_RUN)
@@ -1964,6 +2060,7 @@ describe("#1322 round 3: the count read, every cell of the axes asserts its exac
                   want.halt ?? (want.decision === undefined ? "no decision" : "decision"),
                 );
               }
+      }
     expect([...reached].sort()).toEqual([
       "decision",
       "no decision",
@@ -1976,18 +2073,22 @@ describe("#1322 round 3: the count read, every cell of the axes asserts its exac
 
   it.each(
     COUNT_PLACES.flatMap((place) =>
-      STOP_REASONS.map((stop) => [place, stopName(stop), stop] as const),
+      STOP_REASONS.flatMap((stop) =>
+        CALLS_OF_RUN.map((call) => [place, stopName(stop), call, stop] as const),
+      ),
     ),
   )(
-    "count in %s, %s: every value, sibling kind, call of the run and claim",
-    async (place, _s, stop) => {
+    "count in %s, %s, %s call: every value, sibling kind and claim",
+    async (place, _s, call, stop) => {
       const cells: CountCell[] = [];
-      for (const value of COUNT_VALUES)
+      for (const value of COUNT_VALUES) {
+        if (isDuplicateMatrixCell(place, value)) continue;
         for (const siblings of SIBLING_KINDS)
-          for (const call of CALLS_OF_RUN)
-            for (const claim of CLAIM_KINDS)
-              cells.push({ value, place, siblings, stop, call, claim });
-      expect(cells).toHaveLength(46 * 4 * 2 * 4);
+          for (const claim of CLAIM_KINDS)
+            cells.push({ value, place, siblings, stop, call, claim });
+      }
+      const expectedValues = place === "a sibling key (outputTokens)" ? 45 : 46;
+      expect(cells).toHaveLength(expectedValues * 5 * 6);
       const wrong = await wrongCells(cells, runCell, expectedCell, (cell) => ({
         ...cell,
         value: cell.value.raw ?? "(missing)",
@@ -2021,12 +2122,12 @@ describe("#1322 round 3: the count read, every cell of the axes asserts its exac
         ),
       ),
     );
-    expect(cells).toHaveLength(12 * 5 * 2 * 4);
+    expect(cells).toHaveLength(12 * 7 * 3 * 6);
     const wrong = await wrongCells(
       cells,
       (cell) => {
         const stop = cell.stop === undefined ? {} : { stop_reason: cell.stop };
-        const text = CLAIMS[cell.claim];
+        const text = CLAIMS[cell.claim].text;
         return runStream(stream(init(), result(text, { usage: cell.value, ...stop })), cell.call);
       },
       // The same outcome as a count that is missing from a readable place.
@@ -2047,6 +2148,107 @@ describe("#1322 round 3: the count read, every cell of the axes asserts its exac
       }),
     );
     expect(wrong).toEqual([]);
+  });
+});
+
+describe("#1324 N1: where a stop reason is read, and exact-case untrimmed matching", () => {
+  const stopPlacements: readonly (readonly [string, (text: string, stop: string) => unknown[]])[] =
+    [
+      // X1: an assistant event after the result event is still scanned.
+      [
+        "an assistant event after the result",
+        (text, stop) => [result(text, { stop_reason: "end_turn" }), assistant(stop)],
+      ],
+      // X2: earlier result events are scanned, not only the last result.
+      [
+        "the first of two result events (the second ended end_turn)",
+        (text, stop) => [
+          result(text, { stop_reason: stop }),
+          result(text, { stop_reason: "end_turn" }),
+        ],
+      ],
+      // X4: result.message.stop_reason is scanned.
+      [
+        "result.message.stop_reason",
+        (text, stop) => [
+          result(text, { message: { role: "assistant", content: [], stop_reason: stop } }),
+        ],
+      ],
+      // X5: an assistant event's top-level stop_reason is scanned.
+      [
+        "an assistant event's top-level stop_reason",
+        (text, stop) => [
+          { type: "assistant", stop_reason: stop, message: { role: "assistant", content: [] } },
+          result(text, { stop_reason: "end_turn" }),
+        ],
+      ],
+    ];
+
+  it.each(
+    stopPlacements.flatMap(([where, events]) => [
+      [where, "max_tokens", "planner-output-truncated", reply.click, events] as const,
+      [where, "refusal", "planner-refusal", reply.click, events] as const,
+      [where, "pause_turn", "planner-stop-reason-unknown", "I clicked it.", events] as const,
+    ]),
+  )(
+    "%s carrying %s halts %s and records 1000 / 20 tokens",
+    async (_where, stop, code, text, events) => {
+      const r = await expectHalt({ stdout: stream(init(), ...events(text, stop)) }, code, {
+        promptTokens: 1000,
+        completionTokens: 20,
+      });
+      expect(r.trace.verified).toEqual([]);
+    },
+  );
+
+  // X17: stop reasons are compared as given (no trim, no case-folding).
+  it.each(["MAX_TOKENS", " max_tokens ", "REFUSAL", " refusal "])(
+    "decided reply with non-canonical stop_reason %j is not folded or trimmed: ALL_VERIFIED",
+    async (stop) => {
+      const ws = workspace();
+      const claude = fakeClaude(
+        [...EDIT, ...LOG].map((t) => ({
+          stdout: stream(init(), assistant(stop), result(t, { stop_reason: stop })),
+        })),
+      );
+      const r = await subRun(ws, claude);
+      expect(r.code).toBe(PLAN_RUN_EXIT.ALL_VERIFIED);
+      expect(r.trace.agent.subscription.halt).toBeNull();
+      expect(r.desk.actions).toHaveLength(5);
+    },
+  );
+
+  it.each(["MAX_TOKENS", "END_TURN", " end_turn ", "STOP_SEQUENCE"])(
+    "undecided reply with non-canonical stop_reason %j halts planner-stop-reason-unknown",
+    async (stop) => {
+      await expectHalt(
+        { stdout: stream(init(), result("I clicked it.", { stop_reason: stop })) },
+        "planner-stop-reason-unknown",
+        { promptTokens: 1000, completionTokens: 20 },
+      );
+    },
+  );
+
+  it("a stop_reason on a non-result, non-assistant event is ignored: ALL_VERIFIED", async () => {
+    const ws = workspace();
+    const claude = fakeClaude(
+      [...EDIT, ...LOG].map((t) => ({
+        stdout: stream(
+          init(),
+          { type: "system", subtype: "status", stop_reason: "max_tokens" },
+          result(t, { stop_reason: "end_turn" }),
+        ),
+      })),
+    );
+    const r = await subRun(ws, claude);
+    expect(r.code).toBe(PLAN_RUN_EXIT.ALL_VERIFIED);
+    expect(r.trace.agent.subscription.halt).toBeNull();
+  });
+
+  it("a null stop_reason on an undecided reply under the ceiling is ignored: AGENT_FAILED", async () => {
+    await expectAgentTurn({
+      stdout: stream(init(), assistant(null), result("I clicked it.", { stop_reason: null })),
+    });
   });
 });
 
