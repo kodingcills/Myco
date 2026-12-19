@@ -26,3 +26,8 @@ a58cdc2d4b9e71e83f8bdb50ff59c5640930b878:src/benchmark/upstream/osworld-import-s
 a58cdc2d4b9e71e83f8bdb50ff59c5640930b878:src/benchmark/upstream/osworld-import-surface.json:discord-api-token:376
 a58cdc2d4b9e71e83f8bdb50ff59c5640930b878:src/benchmark/upstream/osworld-import-surface.json:generic-api-key:599
 a58cdc2d4b9e71e83f8bdb50ff59c5640930b878:src/benchmark/upstream/osworld-import-surface.json:generic-api-key:686
+# PR #1442 (#1441): a verified false positive, not a secret. Line 140 of
+# test/planner/undecodable-reason.test.ts at commit 7da8df66 is a fake model reply, a C1
+# `press_key` action whose keyboard key is the literal chord name `Ctrl+Shift+KeySentinel`; the
+# rule fires on the JSON field name "key" beside that chord name, not on a credential.
+7da8df663268bc6d0b0634c3344aa07e456eafcf:test/planner/undecodable-reason.test.ts:generic-api-key:140
