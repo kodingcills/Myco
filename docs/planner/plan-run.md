@@ -833,11 +833,28 @@ each, in order)
   step is `actionSeq` n, because every decoded action is handed to the policed desktop, whose
   guard numbers every action it judges, refused ones included;
 - `shot`: the screenshot the model was shown that turn, as `{sha256, bytes, mimeType}` of the
-  decoded image. Never the image.
+  decoded image. Never the image;
+- `inputCode` (#1434): the closed code the turn's input carried, `SAVE_TAKEN` or null. See "What
+  the agent is told" below.
 
 The log holds no reply text, no typed text, no key, no coordinate and no path. A turn whose model
 call halted the run (a harness fault, such as a refusal or a cut-off reply) gave no decision and
 is not logged. Recording changes nothing the agent is shown or told.
+
+### What the agent is told (#1434)
+
+Each turn, both model routes send the screenshot and one text: the planner route's prompt
+(`PLANNER_PROMPT`, `src/planner/real-agent.ts`), then `Task: ` and the step's instruction, then
+any closed code on its own line (`turnText`, `src/baseline/planner.ts`). `PLANNER_PROMPT` is the
+C1 API arm's `PROMPT` with "and close " removed ("Save it." for "Save and close it."): the C1
+policy refuses every close chord, and C1 runs r15 to r17 saved the right edit and never claimed
+`done`. The C1 API arm's `PROMPT` is unchanged and frozen.
+
+The one code is `SAVE_TAKEN`. The turn right after a Save the C1 desktop judged taken (the guest
+log's `saveTaken: true`) carries it; no other turn does. A Save that was not judged taken
+(`saveTaken` false or null) sends nothing, and so does every other route: replay, the scripted
+agent and the baseline arms. A code is a fixed word: never prose, a file's contents, a cell value,
+or anything the gate or the oracle decides. The decision log records it as `inputCode`.
 
 The trace also holds `"afterSaveShots"`: the screenshot the agent was shown at the turn right
 after each Save chord it sent (the policy's `save` effect: a key chord; a Save by menu click is
@@ -1226,7 +1243,7 @@ the C1 arm; no script or module in `src/` or `scripts/` reads one.
 below is that constant's text):
 
 - transport: one headless Claude Code call per turn on the Claude subscription (claude -p --input-format stream-json --output-format stream-json --verbose, the hcu+shell arm's PLANNER_ARGV), where the API route makes POST /v1/messages calls with a key from --secrets-file
-- prompt: the user message is the API route's, byte for byte (the C1 PROMPT, then the step instruction as Task:); but Claude Code adds its own default system prompt, which the API route does not send
+- prompt: the user message is the API route's, byte for byte (the planner route's PLANNER_PROMPT, then the step instruction as Task:, then SAVE_TAKEN on its own line on the turn after a taken Save); but Claude Code adds its own default system prompt, which the API route does not send
 - model id: both request claude-sonnet-5-5; this route also checks the model the CLI reports on its system/init event on every call (planner-model-mismatch halts), which the API route does not read back
 - output ceiling: 1024 tokens on both, set here by CLAUDE_CODE_MAX_OUTPUT_TOKENS in the child's environment, on the API route by max_tokens. A reply flagged as cut off is a harness fault on both, whatever its text decodes to, but they end differently in plan run: the API route's planner throws on stop_reason max_tokens and on output tokens above the ceiling, and plan run ends that step AGENT_FAILED (exit 8), its bucket for every failed call; this route halts planner-output-truncated (exit 11, no outcome) when a reply carries stop_reason max_tokens on its result or any assistant event, or reports output tokens above the ceiling, before any decision is executed. A decided reply at exactly the ceiling without max_tokens is the agent's decision on both; a reply with no decision at exactly the ceiling also halts here (the API route's planner returns it as no decision). What the real CLI emits at the ceiling is unverified until the first real run records a fixture
 - stop reasons on a decided reply: a reply that decodes to a decision and ends with any stop reason other than refusal or max_tokens (pause_turn, or one this route does not know) is the agent's decision, as on the API route, whose planner has no rule for them; only a reply with no decision halts planner-stop-reason-unknown

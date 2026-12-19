@@ -28,7 +28,7 @@ import {
   PLANNER_FIXED_ENV,
 } from "../../src/baseline/hcu-shell-live/planner.ts";
 import type { Action } from "../../src/baseline/index.ts";
-import { createPlanner, MAX_OUTPUT, PROMPT, SONNET } from "../../src/baseline/planner.ts";
+import { createPlanner, MAX_OUTPUT, SONNET } from "../../src/baseline/planner.ts";
 import { readSecretFromFile, resolveAnthropicKey } from "../../src/baseline/secret-file.ts";
 import {
   API_CREDENTIAL_NAMES,
@@ -48,7 +48,11 @@ import {
   type SubscriptionSeam,
 } from "../../src/planner/cli.ts";
 import { LIVE_MODEL } from "../../src/planner/live-agent.ts";
-import type { DesktopEffect, PlanDesktop } from "../../src/planner/real-agent.ts";
+import {
+  type DesktopEffect,
+  PLANNER_PROMPT,
+  type PlanDesktop,
+} from "../../src/planner/real-agent.ts";
 import { type AgentStep, PlanHarnessFault } from "../../src/planner/run.ts";
 import {
   comparableWithC1ApiArm,
@@ -409,7 +413,8 @@ describe("acceptance (#1224 triage gate 3)", () => {
       comparable: false,
       reason: expect.stringContaining("not like-for-like"),
     });
-    // Seven headless calls, each the transport's argv, each the C1 prompt with the screenshot.
+    // Seven headless calls, each the transport's argv, each the planner route's prompt (#1434)
+    // with the screenshot. This desktop reports no taken Save, so no turn carries a code.
     expect(claude.calls).toHaveLength(7);
     for (const [i, call] of claude.calls.entries()) {
       expect(call.command).toBe("claude");
@@ -422,7 +427,7 @@ describe("acceptance (#1224 triage gate 3)", () => {
           role: "user",
           content: [
             { type: "image", source: { type: "base64", media_type: "image/png", data: SHOT.data } },
-            { type: "text", text: `${PROMPT}\nTask: ${instruction}` },
+            { type: "text", text: `${PLANNER_PROMPT}\nTask: ${instruction}` },
           ],
         },
       });
