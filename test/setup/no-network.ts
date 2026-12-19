@@ -18,14 +18,24 @@ import { afterAll } from "vitest";
  * `connectTarget`. This machine's host name is not local: a connection to it by
  * name is refused.
  *
+ * DNS: only `lookup` and `lookupService` (which read the local hosts file) are
+ * allowed for local names and addresses; every `resolve*` and `reverse` call (on
+ * `dns`, `dns.promises`, `dns.Resolver` and `dns.promises.Resolver`) is refused
+ * for every name, including `"localhost"`, `"127.0.0.1"`, `"::1"` and after
+ * `setServers(...)`, because they always query the configured name server.
+ *
+ * Caller-supplied `lookup`: any non-IPC `Socket#connect` (including `net.connect`,
+ * `net.createConnection`, `tls.connect`, `http.request`, `http.get`,
+ * `https.request`, `https.get`) or `dgram.createSocket` carrying a `lookup`
+ * option wraps that `lookup` so every returned address (single-address or
+ * `all: true` array) must be a valid IP on this machine; any non-local, empty,
+ * invalid or throwing `lookup` result is refused before a socket attempt.
+ *
  * Not covered: processes a test spawns (their own runtime is not patched),
  * worker threads, code that opens a socket without `net.Socket#connect`,
  * `dgram` or `dns` (native code, a `process.binding` handle), vitest
- * `globalSetup` files (they run before this setup), the Playwright e2e files
- * (not vitest), DNS `resolve*` and `reverse` calls on local names (they always
- * query the configured name server, which is normally another host; only
- * `lookup*` reads the hosts file), and a connect whose caller-supplied `lookup`
- * option returns a remote address (the guard decides from `options.host`).
+ * `globalSetup` files (they run before this setup), and the Playwright e2e files
+ * (not vitest).
  */
 
 const NO_NETWORK = "ERR_MYCO_NO_NETWORK";
@@ -98,13 +108,19 @@ function isNormalized(a: unknown[]): boolean {
  * - `Socket.prototype.connect` unwraps an array only when it carries `normalizedArgsSymbol`
  *   (net.connect's own `[options, cb]`); any other array is itself the options object.
  */
-function connectTarget(args: unknown[]): { host: string; port: string } | { path: unknown } {
+function connectTarget(
+  args: unknown[],
+): { host: string; port: string; lookup?: unknown } | { path: unknown } {
   let first = args[0];
   if (Array.isArray(first) && isNormalized(first)) first = first[0];
   if (first !== null && typeof first === "object") {
-    const o = first as { host?: unknown; port?: unknown; path?: unknown };
+    const o = first as { host?: unknown; port?: unknown; path?: unknown; lookup?: unknown };
     if (o.path) return { path: o.path };
-    return { host: o.host ? String(o.host) : "localhost", port: String(o.port) };
+    return {
+      host: o.host ? String(o.host) : "localhost",
+      port: String(o.port),
+      lookup: o.lookup,
+    };
   }
   if (typeof first === "string" && !(Number(first) >= 0)) return { path: first };
   const host = typeof args[1] === "string" && args[1] !== "" ? args[1] : "localhost";
@@ -137,9 +153,11 @@ function wrapDns(target: Record<string, unknown>, promises: boolean): void {
   for (const name of dnsMethods(target)) {
     const original = target[name];
     if (typeof original !== "function") continue;
+    // Only lookup* reads the local hosts file; resolve* and reverse always query a name server.
+    const allowLocal = name.startsWith("lookup");
     const wrapped = function (this: unknown, ...args: unknown[]): unknown {
       const host = typeof args[0] === "string" ? args[0] : "";
-      if (isLocalHost(host)) return (original as AnyFn).apply(this, args);
+      if (allowLocal && isLocalHost(host)) return (original as AnyFn).apply(this, args);
       const err = record(`dns.${name}(${host})`);
       if (promises) return Promise.reject(err);
       const cb = lastFunction(args);
@@ -151,15 +169,121 @@ function wrapDns(target: Record<string, unknown>, promises: boolean): void {
   }
 }
 
+type LookupEntry = { address?: unknown; family?: unknown };
+type LookupCb = (err: NodeJS.ErrnoException | null, address?: unknown, family?: unknown) => void;
+
+function wrapLookup(origLookup: AnyFn, label: string): AnyFn {
+  return function wrappedLookup(
+    this: unknown,
+    host: unknown,
+    optsOrCb: unknown,
+    maybeCb?: unknown,
+  ): void {
+    const hasOpts = typeof optsOrCb !== "function";
+    const cb = (hasOpts ? maybeCb : optsOrCb) as LookupCb | undefined;
+    if (typeof cb !== "function") throw record(`${label} (lookup without callback)`);
+    if (!isLocalHost(String(host))) {
+      process.nextTick(() => cb(record(`${label} (lookup ${String(host)})`)));
+      return;
+    }
+    let settled = false;
+    const checkedCb: LookupCb = (err, addressOrList, family) => {
+      if (settled) return;
+      settled = true;
+      if (err) {
+        cb(err);
+        return;
+      }
+      if (Array.isArray(addressOrList)) {
+        if (addressOrList.length === 0) {
+          cb(record(`${label} (lookup -> empty)`));
+          return;
+        }
+        for (const entry of addressOrList as LookupEntry[]) {
+          const addr = entry && typeof entry === "object" ? entry.address : undefined;
+          if (typeof addr !== "string" || net.isIP(addr) === 0 || !isLocalHost(addr)) {
+            cb(record(`${label} (lookup -> ${String(addr)})`));
+            return;
+          }
+        }
+        cb(null, addressOrList, family);
+        return;
+      }
+      if (
+        typeof addressOrList !== "string" ||
+        net.isIP(addressOrList) === 0 ||
+        !isLocalHost(addressOrList)
+      ) {
+        cb(record(`${label} (lookup -> ${String(addressOrList)})`));
+        return;
+      }
+      cb(null, addressOrList, family);
+    };
+    try {
+      if (hasOpts) origLookup.call(this, host, optsOrCb, checkedCb);
+      else origLookup.call(this, host, checkedCb);
+    } catch (thrown) {
+      if (settled) return;
+      settled = true;
+      const msg = thrown instanceof Error ? thrown.message : String(thrown);
+      process.nextTick(() => cb(record(`${label} (lookup threw: ${msg})`)));
+    }
+  };
+}
+
+function withWrappedLookup(args: unknown[], origLookup: AnyFn, label: string): unknown[] {
+  const first = args[0];
+  const wrapped = wrapLookup(origLookup, label);
+  if (Array.isArray(first) && isNormalized(first)) {
+    const clonedOpts = { ...(first[0] as Record<string, unknown>), lookup: wrapped };
+    const clonedArr: unknown[] = [clonedOpts, ...first.slice(1)];
+    if (NORMALIZED !== undefined) Reflect.set(clonedArr, NORMALIZED, true);
+    return [clonedArr, ...args.slice(1)];
+  }
+  const clonedOpts = { ...(first as Record<string, unknown>), lookup: wrapped };
+  return [clonedOpts, ...args.slice(1)];
+}
+
 function install(): void {
   const connect = net.Socket.prototype.connect as AnyFn;
   net.Socket.prototype.connect = function (this: net.Socket, ...args: unknown[]) {
     const t = connectTarget(args);
-    if ("path" in t || isLocalHost(t.host)) return connect.apply(this, args) as net.Socket;
-    const err = record(`connect ${t.host}:${t.port}`);
-    process.nextTick(() => this.destroy(err));
-    return this;
+    if ("path" in t) return connect.apply(this, args) as net.Socket;
+    if (!isLocalHost(t.host)) {
+      const err = record(`connect ${t.host}:${t.port}`);
+      process.nextTick(() => this.destroy(err));
+      return this;
+    }
+    if (t.lookup !== undefined && t.lookup !== null) {
+      const label = `connect ${t.host}:${t.port}`;
+      if (typeof t.lookup !== "function") {
+        const err = record(`${label} (invalid lookup)`);
+        process.nextTick(() => this.destroy(err));
+        return this;
+      }
+      return connect.apply(this, withWrappedLookup(args, t.lookup as AnyFn, label)) as net.Socket;
+    }
+    return connect.apply(this, args) as net.Socket;
   } as typeof net.Socket.prototype.connect;
+
+  const createSocket = dgram.createSocket as AnyFn;
+  dgram.createSocket = function (this: unknown, ...args: unknown[]) {
+    const first = args[0];
+    if (first !== null && typeof first === "object") {
+      const o = first as { lookup?: unknown };
+      if (o.lookup !== undefined && o.lookup !== null) {
+        if (typeof o.lookup !== "function") {
+          throw record("udp createSocket (invalid lookup)");
+        }
+        const nextOpts = {
+          ...(first as Record<string, unknown>),
+          lookup: wrapLookup(o.lookup as AnyFn, "udp createSocket"),
+        };
+        return createSocket.apply(this, [nextOpts, ...args.slice(1)]) as dgram.Socket;
+      }
+    }
+    return createSocket.apply(this, args) as dgram.Socket;
+  } as typeof dgram.createSocket;
 
   const send = dgram.Socket.prototype.send as AnyFn;
   dgram.Socket.prototype.send = function (this: dgram.Socket, ...args: unknown[]) {

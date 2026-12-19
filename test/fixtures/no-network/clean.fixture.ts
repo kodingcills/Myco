@@ -49,6 +49,47 @@ it("dns.lookup localhost", async () => {
     dns.lookup("localhost", (err, a) => (err ? reject(err) : resolve(a))),
   );
   expect(address).toMatch(/^(127\.|::1$)/);
+  const promised = await dns.promises.lookup("localhost");
+  expect(promised.address).toMatch(/^(127\.|::1$)/);
+});
+
+it("net.connect to localhost with lookup: undefined", async () => {
+  await new Promise<void>((resolve, reject) => {
+    const s = net.connect({ host: "localhost", port, lookup: undefined }, () => {
+      s.destroy();
+      resolve();
+    });
+    s.on("error", reject);
+  });
+});
+
+it("net.connect to localhost with caller lookup returning loopback (single and all: true)", async () => {
+  const single: net.LookupFunction = (_h, _o, cb) => cb(null, "127.0.0.1", 4);
+  await new Promise<void>((resolve, reject) => {
+    const s = net.connect(
+      { host: "localhost", port, autoSelectFamily: false, lookup: single },
+      () => {
+        s.destroy();
+        resolve();
+      },
+    );
+    s.on("error", reject);
+  });
+  const allLoopback: net.LookupFunction = (_h, _o, cb) =>
+    cb(null, [{ address: "127.0.0.1", family: 4 }]);
+  await new Promise<void>((resolve, reject) => {
+    const s = net.connect(
+      Object.assign(
+        { host: "localhost", port, autoSelectFamily: true, lookup: allLoopback },
+        { all: true },
+      ),
+      () => {
+        s.destroy();
+        resolve();
+      },
+    );
+    s.on("error", reject);
+  });
 });
 
 it("a Unix socket", async () => {
