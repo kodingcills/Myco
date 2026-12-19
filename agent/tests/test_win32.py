@@ -76,11 +76,19 @@ EXPECTED = {
     ("oleacc", "AccessibleObjectFromWindow"): ("I", "HIPP"),
 }
 
-_POINTER_SIZE = ctypes.sizeof(ctypes.c_void_p)
+#: Pointer-width integers, by identity. On Linux and macOS these are the very `c_long` /
+#: `c_ulong` objects (ctypes aliases them), so this runtime check cannot tell a C `long` from
+#: them there; `test_table_spells_every_width_independently_of_the_host` reads the table as
+#: written and can.
+_POINTER_WIDTH = (ctypes.c_size_t, ctypes.c_ssize_t, w.WPARAM, w.LPARAM)
+#: 32-bit integers, only when spelled explicitly (and the narrower BYTE / SHORT).
+_THIRTY_TWO = (ctypes.c_int32, ctypes.c_uint32, ctypes.c_int, w.BYTE, w.SHORT)
 
 
 def _kind(argtype):
-    """By width, not by name: off Windows `wintypes.DWORD` is the same type as `c_size_t`."""
+    """By declared type, never by `sizeof` on the test host: a C `long` is 32 bits on Windows
+    and 64 on Linux and macOS, so `c_long` / `c_ulong` (and `wintypes.DWORD` / `LONG` / `BOOL`
+    built on them) answer "?" unless they are one of the named types above."""
     if argtype is None:
         return "V"
     if argtype is ctypes.c_void_p:
@@ -88,12 +96,11 @@ def _kind(argtype):
         return "H"
     if argtype is ctypes.c_wchar_p or issubclass(argtype, ctypes._Pointer):
         return "P"
-    if issubclass(argtype, ctypes._SimpleCData) and argtype._type_ in "bBhHiIlLqQ":
-        size = ctypes.sizeof(argtype)
-        if size == _POINTER_SIZE:
-            return "H"
-        if size <= 4:
-            return "I"
+    if any(argtype is t for t in _POINTER_WIDTH):
+        return "H"
+    if any(argtype is t for t in _THIRTY_TWO):
+        return "I"
+    # Any other integer, `_type_` "l" / "L" (a C long) among them.
     return "?"
 
 
@@ -175,11 +182,77 @@ def test_dll_never_hands_out_the_shared_windll(win32, monkeypatch):
         (0x1234, 0x1234),
         (0xFFFF_FFFF_8000_1000, -2147479552),
         (-2147479552, -2147479552),
-        (0x1_0000_1000, 0x1_0000_1000),
+        # Above 2**32: only the low 32 bits are significant, as main's `c_int` answer gave.
+        (0x1_0000_1000, 0x1000),
+        # Bit 31 set, zero-extended: main's `c_int` answer was negative.
+        (0x8000_1000, -2147479552),
+        (0xFFFF_FFFF, -1),
+        (0x7FFF_FFFF, 0x7FFF_FFFF),
     ],
 )
 def test_handle_value_is_one_canonical_int(win32, handle, canonical):
     assert win32.handle_value(handle) == canonical
+
+
+# B1 (#1432 round 1): main's `foreground` answered the undeclared `c_int` value of
+# `GetForegroundWindow`, i.e. the low 32 bits sign-extended. These are main's values, measured by
+# running main's `windows_backend.foreground()` against this fake.
+MAIN_FOREGROUND_HWND = [
+    (0x2_0040, 131136),
+    (0xFFFF_FFFF_8001_0010, -2147418096),  # sign-extended
+    (0x8001_0010, -2147418096),  # bit 31, zero-extended
+    (0x1_0001_0010, 65552),  # above 2**32
+]
+
+
+@pytest.mark.parametrize(
+    "raw,main_value",
+    MAIN_FOREGROUND_HWND,
+    ids=["small", "sign-extended", "bit31-zero-extended", "above-2^32"],
+)
+def test_handle_value_is_mains_c_int_value(win32, raw, main_value):
+    assert win32.handle_value(raw) == main_value
+    assert win32.handle_value(raw) == ctypes.c_int(raw & 0xFFFF_FFFF).value
+
+
+@pytest.mark.parametrize(
+    "raw,main_value",
+    MAIN_FOREGROUND_HWND,
+    ids=["small", "sign-extended", "bit31-zero-extended", "above-2^32"],
+)
+def test_foreground_answers_mains_hwnd_for_every_shape(wb, monkeypatch, raw, main_value):
+    """The agent-facing `foreground` reply is unchanged from main for every handle shape."""
+    world = FakeWindows(0x1000, windows={raw: (CALC_PID, "Calc", "SALFRAME")}, foreground=raw)
+    world.install(monkeypatch)
+    backend = wb.WindowsBackend.__new__(wb.WindowsBackend)
+    assert backend.foreground() == {
+        "hwnd": main_value, "pid": CALC_PID, "class": "SALFRAME", "raised": None,
+    }
+
+
+@pytest.mark.parametrize(
+    "raw,main_value",
+    MAIN_FOREGROUND_HWND,
+    ids=["small", "sign-extended", "bit31-zero-extended", "above-2^32"],
+)
+def test_raise_matches_every_shape_by_its_canonical_value(wb, monkeypatch, raw, main_value):
+    """The host sends back the `hwnd` it was answered; raising by it finds the same window, and
+    `_raise_window` / `_bring_to_front` see it as already in front."""
+    world = FakeWindows(
+        0x1000,
+        windows={raw: (CALC_PID, "Calc", "SALFRAME"), 0x2_0050: (5616, "con", "Console")},
+        foreground=0x2_0050,
+    )
+    world.install(monkeypatch)
+    monkeypatch.setattr("time.sleep", lambda s: None)
+    backend = wb.WindowsBackend.__new__(wb.WindowsBackend)
+    answer = backend.foreground(hwnd=main_value, pid=CALC_PID, timeout_s=1.0)
+    assert answer == {"hwnd": main_value, "pid": CALC_PID, "class": "SALFRAME", "raised": True}
+    assert world.foreground == raw
+    assert backend._raise_window(wb._u32(), main_value, 0.0) is True
+    assert backend._bring_to_front(main_value, 0.0) == {"ok": True}
+    [(top_hwnd, _pid, _title, _cls)] = [t for t in wb._top_windows() if t[1] == CALC_PID]
+    assert top_hwnd == main_value
 
 
 # ------------------------------------------------------------- static: the agent's own calls
@@ -282,3 +355,248 @@ def test_foreground_raises_a_sign_extended_window(wb, monkeypatch, asked):
     answer = backend.foreground(hwnd=asked, pid=CALC_PID, timeout_s=1.0)
     assert answer == {"hwnd": SIGNED_HWND, "pid": CALC_PID, "class": "SALFRAME", "raised": True}
     assert sorted({repr(c) for c in world.calls if not c.declared or c.shared}) == []
+
+
+# ------------------------------------------------- B2: the callback types the backend builds
+
+#: LowLevelKeyboardProc: `LRESULT CALLBACK(int nCode, WPARAM wParam, LPARAM lParam)`.
+HOOKPROC = ((w.LPARAM,), (ctypes.c_int, w.WPARAM, w.LPARAM))
+#: WNDENUMPROC: `BOOL CALLBACK(HWND hwnd, LPARAM lParam)`. BOOL is a 32-bit int.
+WNDENUMPROC = ((w.BOOL, ctypes.c_int32), (w.HWND, w.LPARAM))
+
+
+class _Stop(Exception):
+    pass
+
+
+def _record_winfunctype(monkeypatch):
+    """Replace `ctypes.WINFUNCTYPE` with a recorder of each (restype, argtypes) it is given."""
+    built = []
+    make = ctypes.WINFUNCTYPE  # the fake's stand-in off Windows
+
+    def recorder(restype, *argtypes, **kwargs):
+        built.append((restype, argtypes))
+        return make(restype, *argtypes, **kwargs)
+
+    monkeypatch.setattr(ctypes, "WINFUNCTYPE", recorder, raising=False)
+    return built
+
+
+def _matches_signature(signature, expected):
+    (restypes, argtypes) = expected
+    restype, args = signature
+    return any(restype is r for r in restypes) and len(args) == len(argtypes) and all(
+        a is b for a, b in zip(args, argtypes)
+    )
+
+
+def test_key_trace_hook_proc_is_a_low_level_keyboard_proc(wb, monkeypatch):
+    world = FakeWindows(0x1000)
+    world.install(monkeypatch)
+    built = _record_winfunctype(monkeypatch)
+
+    def stop():
+        raise _Stop()
+
+    # Stop `_run` right after it built the proc, before it touches the message queue.
+    monkeypatch.setattr(wb, "_current_thread_id", stop)
+    hook = wb._KeyTraceHook(0x7E)
+    with pytest.raises(_Stop):
+        hook._run()
+    assert len(built) == 1, built
+    assert _matches_signature(built[0], HOOKPROC), built[0]
+    # The proc the hook keeps alive is of that type.
+    assert type(hook._proc)._restype_ is built[0][0]
+    assert type(hook._proc)._argtypes_ == built[0][1]
+    # lParam carries a whole pointer (a KBDLLHOOKSTRUCT*): pointer-width on every host.
+    assert ctypes.sizeof(built[0][1][2]) == ctypes.sizeof(ctypes.c_void_p)
+    assert ctypes.sizeof(built[0][0]) == ctypes.sizeof(ctypes.c_void_p)
+
+
+def test_enum_windows_callback_is_a_wndenumproc(wb, monkeypatch):
+    world = _desktop(monkeypatch, 0x2_0040)
+    built = _record_winfunctype(monkeypatch)
+    found = wb._top_windows()
+    assert len(found) == 2
+    assert len(built) == 1, built
+    assert _matches_signature(built[0], WNDENUMPROC), built[0]
+    # The hwnd reaches the callback whole: a sign-extended handle is not truncated.
+    assert found[0][0] == SIGNED_HWND
+    assert sorted({repr(c) for c in world.calls if not c.declared or c.shared}) == []
+
+
+def test_callback_signature_check_rejects_narrow_types():
+    """The check itself: a 32-bit return, lParam or hwnd is refused."""
+    assert not _matches_signature((ctypes.c_int, HOOKPROC[1]), HOOKPROC)
+    assert not _matches_signature((w.LPARAM, (ctypes.c_int, w.WPARAM, ctypes.c_int)), HOOKPROC)
+    assert not _matches_signature((w.BOOL, (ctypes.c_int, w.LPARAM)), WNDENUMPROC)
+    assert not _matches_signature((w.BOOL, (w.HWND,)), WNDENUMPROC)
+    assert _matches_signature((ctypes.c_int32, (w.HWND, w.LPARAM)), WNDENUMPROC)
+
+
+# ------------------------------------------- B3: the table as spelled, independent of the host
+
+_WIN32_SOURCE = PACKAGE / "win32.py"
+
+#: The Windows width of each type the table may name. A C `long` is 32 bits on Windows and 64 on
+#: Linux and macOS, so `ctypes.c_long` / `c_ulong` and the `wintypes` names built on them (DWORD,
+#: BOOL, UINT, LONG, ULONG, ...) are "?": a pointer-width type and a 32-bit one look alike by
+#: `sizeof` on the test host. X is `c_void_p`, which H and P both accept.
+_SPELLED = {
+    "ctypes.c_void_p": "X",
+    "ctypes.c_size_t": "H",
+    "ctypes.c_ssize_t": "H",
+    "ctypes.c_int": "I",
+    "ctypes.c_int32": "I",
+    "ctypes.c_uint32": "I",
+    "ctypes.c_wchar_p": "P",
+    "w.HWND": "H",
+    "w.HDC": "H",
+    "w.HBITMAP": "H",
+    "w.HGDIOBJ": "H",
+    "w.HANDLE": "H",
+    "w.HINSTANCE": "H",
+    "w.HMODULE": "H",
+    "w.WPARAM": "H",
+    "w.LPARAM": "H",
+    "w.BYTE": "I",
+    "w.SHORT": "I",
+    "w.LPWSTR": "P",
+    "w.LPCWSTR": "P",
+}
+
+
+def _spelled_kind(node, aliases, seen=()):
+    if isinstance(node, ast.Constant) and node.value is None:
+        return "V"
+    if isinstance(node, ast.Name):
+        if node.id in aliases and node.id not in seen:
+            return _spelled_kind(aliases[node.id], aliases, seen + (node.id,))
+        return "?"
+    if (
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and ast.unparse(node.func) == "ctypes.POINTER"
+    ):
+        return "P"
+    if isinstance(node, ast.Attribute):
+        return _SPELLED.get(ast.unparse(node), "?")
+    return "?"
+
+
+def _spelled_matches(expected, kind):
+    if kind == "X":
+        return expected in "HP"
+    return kind == expected
+
+
+def _spelled_table(source):
+    tree = ast.parse(source)
+    aliases = {}
+    table = None
+    for node in tree.body:
+        if isinstance(node, ast.Assign) and len(node.targets) == 1:
+            target = node.targets[0]
+            if isinstance(target, ast.Name):
+                if target.id == "DECLARATIONS":
+                    table = node.value
+                else:
+                    aliases[target.id] = node.value
+    spelled = {}
+    for dll_key, functions in zip(table.keys, table.values):
+        for fn_key, entry in zip(functions.keys, functions.values):
+            restype, argtypes = entry.elts
+            spelled[(dll_key.value, fn_key.value)] = (
+                _spelled_kind(restype, aliases),
+                [_spelled_kind(a, aliases) for a in argtypes.elts],
+            )
+    return spelled
+
+
+def test_table_spells_every_width_independently_of_the_host():
+    """Every declared type, read as written in `win32.py` (module aliases resolved), has the
+    Windows width `EXPECTED` gives it. A C `long` anywhere is refused, on any test host."""
+    spelled = _spelled_table(_WIN32_SOURCE.read_text(encoding="utf-8"))
+    assert sorted(spelled) == sorted(EXPECTED)
+    wrong = []
+    for key, (ret, args) in sorted(spelled.items()):
+        want_ret, want_args = EXPECTED[key]
+        if not _spelled_matches(want_ret, ret):
+            wrong.append((key, "restype", ret))
+        if len(args) != len(want_args):
+            wrong.append((key, "arity", len(args)))
+            continue
+        for position, (want, kind) in enumerate(zip(want_args, args), 1):
+            if not _spelled_matches(want, kind):
+                wrong.append((key, position, kind))
+    assert wrong == []
+
+
+#: Each `ctypes.WINFUNCTYPE(...)` the backend builds, by its Windows widths (restype first).
+CALLBACK_KINDS = sorted(["HIHH", "IHH"])  # LowLevelKeyboardProc, WNDENUMPROC
+
+
+def _callback_kinds(source, win32_source):
+    """The Windows widths of every `ctypes.WINFUNCTYPE(...)` call's types, as written:
+    `wintypes.X` read as `w.X`, `win32.X` resolved through `win32.py`'s aliases."""
+    aliases = {}
+    for node in ast.parse(win32_source).body:
+        if isinstance(node, ast.Assign) and isinstance(node.targets[0], ast.Name):
+            aliases[node.targets[0].id] = node.value
+    found = []
+    for node in ast.walk(ast.parse(source)):
+        if isinstance(node, ast.Call) and ast.unparse(node.func) == "ctypes.WINFUNCTYPE":
+            kinds = ""
+            for arg in node.args:
+                text = ast.unparse(arg)
+                if text.startswith("win32."):
+                    kind = _spelled_kind(ast.Name(id=text[len("win32."):]), aliases)
+                else:
+                    kind = _spelled_kind(ast.parse(text.replace("wintypes.", "w.", 1)).body[0]
+                                         .value, aliases)
+                kinds += "H" if kind == "X" else kind
+            found.append(kinds)
+    return sorted(found)
+
+
+def test_callbacks_spell_every_width_independently_of_the_host():
+    """B2 on any host: a C `long` (`ctypes.c_long`, `wintypes.BOOL`, ...) in a callback type is
+    refused, though on Linux it is the same object as `LPARAM`."""
+    source = (PACKAGE / "windows_backend.py").read_text(encoding="utf-8")
+    assert _callback_kinds(source, _WIN32_SOURCE.read_text(encoding="utf-8")) == CALLBACK_KINDS
+
+
+@pytest.mark.parametrize(
+    "old,new",
+    [
+        ("WINFUNCTYPE(win32.LRESULT,", "WINFUNCTYPE(ctypes.c_long,"),
+        ("WINFUNCTYPE(win32.BOOL,", "WINFUNCTYPE(wintypes.BOOL,"),
+        ("wintypes.WPARAM, wintypes.LPARAM)", "wintypes.WPARAM, ctypes.c_int)"),
+    ],
+    ids=["hook-c_long", "enum-wintypes-BOOL", "hook-lparam-c_int"],
+)
+def test_callback_spelling_check_refuses_narrow_or_host_types(old, new):
+    source = (PACKAGE / "windows_backend.py").read_text(encoding="utf-8")
+    assert source.count(old) == 1
+    mutated = _callback_kinds(source.replace(old, new), _WIN32_SOURCE.read_text(encoding="utf-8"))
+    assert mutated != CALLBACK_KINDS
+
+
+@pytest.mark.parametrize(
+    "old,new",
+    [
+        ('"SelectObject": (w.HGDIOBJ, (w.HDC, w.HGDIOBJ))',
+         '"SelectObject": (w.HGDIOBJ, (w.HDC, ctypes.c_long))'),
+        ('"GetDC": (w.HDC, (w.HWND,))', '"GetDC": (ctypes.c_ulong, (w.HWND,))'),
+        ('"IsWindow": (BOOL, (w.HWND,))', '"IsWindow": (w.BOOL, (w.HWND,))'),
+        ("ULONG_PTR = ctypes.c_size_t", "ULONG_PTR = ctypes.c_ulong"),
+        ("DWORD = ctypes.c_uint32", "DWORD = w.DWORD"),
+    ],
+    ids=["c_long-arg", "c_ulong-restype", "wintypes-BOOL", "alias-c_ulong", "alias-wintypes"],
+)
+def test_spelled_check_refuses_a_c_long(old, new):
+    """The check itself: each of these is a C long somewhere in the table, and is refused."""
+    source = _WIN32_SOURCE.read_text(encoding="utf-8")
+    assert source.count(old) == 1
+    spelled = _spelled_table(source.replace(old, new))
+    assert any("?" in (ret, *args) for ret, args in spelled.values())

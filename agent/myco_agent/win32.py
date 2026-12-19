@@ -166,10 +166,11 @@ def dll(name):
 
 
 def handle_value(handle):
-    """A handle (an int, a `c_void_p` answer, or None) as one canonical int: the signed
-    pointer-width value, so `0xFFFFFFFF8xxxxxxx` and its sign-extended form compare equal and the
-    value the agent answers is the same small or negative int it answered before (a 32-bit
-    `c_int` answer was sign-extended the same way)."""
+    """A handle (an int, a `c_void_p` answer, or None) as one canonical int: its low 32 bits,
+    sign-extended. This is exactly the value main's undeclared `c_int` answer gave, for every
+    handle shape: `0x80010010`, `0xFFFFFFFF80010010` and `-2147418096` all answer -2147418096,
+    and `0x100010010` answers 65552. Only the low 32 bits of a user or GDI handle are significant
+    on 64-bit Windows, so this loses nothing, and two forms of one handle compare equal."""
     if handle is None:
         return 0
-    return ctypes.c_ssize_t(int(handle)).value
+    return ctypes.c_int32(int(handle) & 0xFFFFFFFF).value

@@ -83,7 +83,8 @@ def _top_windows():
     u32 = _u32()
     found = []
 
-    @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    # WNDENUMPROC. `win32.BOOL` is `wintypes.BOOL` on Windows, spelled with its width.
+    @ctypes.WINFUNCTYPE(win32.BOOL, wintypes.HWND, wintypes.LPARAM)
     def cb(hwnd, _):
         if u32.IsWindowVisible(hwnd):
             found.append(
@@ -180,6 +181,7 @@ class _KeyTraceHook:
         # #1417: every call declared in `win32.DECLARATIONS`.
         u32 = win32.dll("user32")
         k32 = win32.dll("kernel32")
+        # LowLevelKeyboardProc: LRESULT CALLBACK(int nCode, WPARAM wParam, LPARAM lParam).
         hookproc = ctypes.WINFUNCTYPE(win32.LRESULT, ctypes.c_int, wintypes.WPARAM, wintypes.LPARAM)
 
         def proc(code, wparam, lparam):
@@ -455,7 +457,7 @@ class WindowsBackend:
             raised = self._raise_window(u32, hwnd, timeout_s)
         fg = u32.GetForegroundWindow() or 0
         return {
-            # #1417: the same canonical int as before (a sign-extended handle stays negative).
+            # #1417: main's `c_int` value for every handle shape (low 32 bits, sign-extended).
             "hwnd": win32.handle_value(fg),
             "pid": _window_pid(u32, fg) if fg else 0,
             "class": _window_class(u32, fg) if fg else "",
