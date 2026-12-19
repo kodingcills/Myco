@@ -579,5 +579,303 @@ class Round3RealFilePlant(unittest.TestCase):
         self.assertTrue(any("tools/mutant/action.yml step 2" in ln and "run-interpolation" in ln for ln in lines), lines)
 
 
+# --- #1335 (#1331 verifier B1-B3): hosted runners, pin version comments and least privilege.
+# Every probe is planted as .github/workflows/zz-mutant.yml into a copy of this repo's real
+# workflows (which pass on their own), matching the #1335 plant frame.
+
+ZZ_MUTANT = ".github/workflows/zz-mutant.yml"
+NODE_SHA = "49933ea5288caeca8642d1e84afbd3f7d6820020"
+NODE_PIN = f"actions/setup-node@{NODE_SHA}"
+RUST_SHA = "df2a88e9fe4098bad09cb42c3dec7187f15861fc"
+RUST_PIN = f"dtolnay/rust-toolchain@{RUST_SHA}"
+REUSE_PIN = f"octo/repo/.github/workflows/reuse.yml@{SHA}"
+ALL_READ_PERMS = (
+    "  contents: read\n"
+    "  actions: read\n"
+    "  packages: read\n"
+    "  pull-requests: read\n"
+    "  issues: read\n"
+    "  security-events: read\n"
+    "  deployments: read\n"
+)
+
+
+def b_wf(
+    *,
+    perms: str = "permissions:\n  contents: read\n",
+    runs_on: str = "    runs-on: ubuntu-latest\n",
+    job_extra: str = "",
+    steps: str = CHECKOUT_OK,
+    job_body: str | None = None,
+) -> str:
+    """Build a #1335 probe workflow with clean defaults so only the planted gap fails."""
+    body = job_body if job_body is not None else f"{job_extra}{runs_on}    steps:\n{steps}"
+    return f"name: Mutant\non:\n  pull_request:\n{perms}jobs:\n  mutant:\n{body}"
+
+
+# (id, family, files, expected rule, exact_rule_only)
+GAPS_1335: list[tuple[str, str, dict[str, str], str, bool]] = [
+    # --- B1: Hosted runners only ---
+    ("B1 matrix include expression (fromJSON)", "B1",
+     {ZZ_MUTANT: b_wf(
+         job_extra="    strategy:\n      matrix:\n        os: [ubuntu-latest]\n"
+                   "        include: ${{ fromJSON('[{\"os\":\"self-hosted\"}]') }}\n",
+         runs_on="    runs-on: ${{ matrix.os }}\n")},
+     "runner", True),
+    ("B1 matrix include non-list string", "B1",
+     {ZZ_MUTANT: b_wf(
+         job_extra="    strategy:\n      matrix:\n        os: [ubuntu-latest]\n        include: not-a-list\n",
+         runs_on="    runs-on: ${{ matrix.os }}\n")},
+     "runner", True),
+    ("B1 matrix include non-mapping item", "B1",
+     {ZZ_MUTANT: b_wf(
+         job_extra="    strategy:\n      matrix:\n        os: [ubuntu-latest]\n        include: [self-hosted]\n",
+         runs_on="    runs-on: ${{ matrix.os }}\n")},
+     "runner", True),
+    ("B1 matrix include expression inside entry", "B1",
+     {ZZ_MUTANT: b_wf(
+         job_extra="    strategy:\n      matrix:\n        os: [ubuntu-latest]\n"
+                   "        include:\n          - os: ${{ inputs.runner }}\n",
+         runs_on="    runs-on: ${{ matrix.os }}\n")},
+     "runner", True),
+    ("B1 matrix include case-variant key (OS: self-hosted)", "B1",
+     {ZZ_MUTANT: b_wf(
+         job_extra="    strategy:\n      matrix:\n        os: [ubuntu-latest]\n"
+                   "        include:\n          - OS: self-hosted\n",
+         runs_on="    runs-on: ${{ matrix.os }}\n")},
+     "runner", True),
+    ("B1 matrix include missing runner key", "B1",
+     {ZZ_MUTANT: b_wf(
+         job_extra="    strategy:\n      matrix:\n        include:\n          - os: ubuntu-latest\n          - other: 1\n",
+         runs_on="    runs-on: ${{ matrix.os }}\n")},
+     "runner", True),
+    ("B1 strategy expression", "B1",
+     {ZZ_MUTANT: b_wf(
+         job_extra="    strategy: ${{ fromJSON('{\"matrix\":{\"os\":[\"self-hosted\"]}}') }}\n",
+         runs_on="    runs-on: ${{ matrix.os }}\n")},
+     "runner", True),
+    ("B1 matrix expression", "B1",
+     {ZZ_MUTANT: b_wf(
+         job_extra="    strategy:\n      matrix: ${{ fromJSON('{\"os\":[\"self-hosted\"]}') }}\n",
+         runs_on="    runs-on: ${{ matrix.os }}\n")},
+     "runner", True),
+    ("B1 custom macos prefix (macos-utm-host)", "B1",
+     {ZZ_MUTANT: b_wf(runs_on="    runs-on: macos-utm-host\n")},
+     "runner", True),
+    ("B1 custom ubuntu prefix (ubuntu-selfhosted-maintainer-box)", "B1",
+     {ZZ_MUTANT: b_wf(runs_on="    runs-on: ubuntu-selfhosted-maintainer-box\n")},
+     "runner", True),
+    ("B1 custom windows prefix (windows-custom-box)", "B1",
+     {ZZ_MUTANT: b_wf(runs_on="    runs-on: windows-custom-box\n")},
+     "runner", True),
+    ("B1 runs-on object with group and labels", "B1",
+     {ZZ_MUTANT: b_wf(runs_on="    runs-on:\n      group: self\n      labels: [ubuntu-latest]\n")},
+     "runner", True),
+    ("B1 runs-on object with labels only", "B1",
+     {ZZ_MUTANT: b_wf(runs_on="    runs-on:\n      labels: [ubuntu-latest]\n")},
+     "runner", True),
+    ("B1 runs-on empty list", "B1",
+     {ZZ_MUTANT: b_wf(runs_on="    runs-on: []\n")},
+     "runner", True),
+    ("B1 runs-on multi-label hosted list", "B1",
+     {ZZ_MUTANT: b_wf(runs_on="    runs-on: [ubuntu-latest, macos-latest]\n")},
+     "runner", True),
+    ("B1 runs-on expression with literal prefix", "B1",
+     {ZZ_MUTANT: b_wf(
+         job_extra="    strategy:\n      matrix:\n        ver: ['24.04']\n",
+         runs_on="    runs-on: ubuntu-${{ matrix.ver }}\n")},
+     "runner", True),
+    ("B1 runs-on non-string scalar", "B1",
+     {ZZ_MUTANT: b_wf(runs_on="    runs-on: 123\n")},
+     "runner", True),
+    ("B1 duplicate runs-on key", "B1",
+     {ZZ_MUTANT: b_wf(runs_on="    runs-on: self-hosted\n    runs-on: ubuntu-latest\n")},
+     "runner", False),
+    # --- B2: Pinned actions with version comment ---
+    ("B2 double-quoted uses key, no comment", "B2",
+     {ZZ_MUTANT: b_wf(steps=CHECKOUT_OK + f'      - "uses": {NODE_PIN}\n')},
+     "pin-comment", True),
+    ("B2 single-quoted uses key, no comment", "B2",
+     {ZZ_MUTANT: b_wf(steps=CHECKOUT_OK + f"      - 'uses': {NODE_PIN}\n")},
+     "pin-comment", True),
+    ("B2 escaped uses key, no comment", "B2",
+     {ZZ_MUTANT: b_wf(steps=CHECKOUT_OK + f'      - "u\\x73es": {NODE_PIN}\n')},
+     "pin-comment", True),
+    ("B2 explicit ? uses key, no comment", "B2",
+     {ZZ_MUTANT: b_wf(steps=CHECKOUT_OK + f"      - ? uses\n        : {NODE_PIN}\n")},
+     "pin-comment", True),
+    ("B2 flow mapping uses, no comment", "B2",
+     {ZZ_MUTANT: b_wf(steps=CHECKOUT_OK + f"      - {{uses: {NODE_PIN}}}\n")},
+     "pin-comment", True),
+    ("B2 flow mapping uses, comment outside braces", "B2",
+     {ZZ_MUTANT: b_wf(steps=CHECKOUT_OK + f"      - {{uses: {NODE_PIN}}} # v4.4.0\n")},
+     "pin-comment", True),
+    ("B2 uses value on next line, no comment", "B2",
+     {ZZ_MUTANT: b_wf(steps=CHECKOUT_OK + f"      - uses:\n          {NODE_PIN}\n")},
+     "pin-comment", True),
+    ("B2 uses value on next line, comment on key line", "B2",
+     {ZZ_MUTANT: b_wf(steps=CHECKOUT_OK + f"      - uses: # v4.4.0\n          {NODE_PIN}\n")},
+     "pin-comment", True),
+    ("B2 block scalar folded (>-, no comment)", "B2",
+     {ZZ_MUTANT: b_wf(steps=CHECKOUT_OK + f"      - uses: >-\n          {NODE_PIN}\n")},
+     "pin-comment", True),
+    ("B2 block scalar literal (|-, header comment)", "B2",
+     {ZZ_MUTANT: b_wf(steps=CHECKOUT_OK + f"      - uses: |- # v4.4.0\n          {NODE_PIN}\n")},
+     "pin-comment", True),
+    ("B2 bogus comment (# x)", "B2",
+     {ZZ_MUTANT: b_wf(steps=CHECKOUT_OK + f"      - uses: {NODE_PIN} # x\n")},
+     "pin-comment", True),
+    ("B2 bogus comment (# todo)", "B2",
+     {ZZ_MUTANT: b_wf(steps=CHECKOUT_OK + f"      - uses: {NODE_PIN} # todo\n")},
+     "pin-comment", True),
+    ("B2 empty comment (#)", "B2",
+     {ZZ_MUTANT: b_wf(steps=CHECKOUT_OK + f"      - uses: {NODE_PIN} #\n")},
+     "pin-comment", True),
+    ("B2 moving major-only comment (# v4)", "B2",
+     {ZZ_MUTANT: b_wf(steps=CHECKOUT_OK + f"      - uses: {NODE_PIN} # v4\n")},
+     "pin-comment", True),
+    ("B2 untagged comment on tagged action", "B2",
+     {ZZ_MUTANT: b_wf(steps=CHECKOUT_OK + f"      - uses: {NODE_PIN} # master branch commit\n")},
+     "pin-comment", True),
+    ("B2 bogus comment on dtolnay/rust-toolchain", "B2",
+     {ZZ_MUTANT: b_wf(steps=CHECKOUT_OK + f"      - uses: {RUST_PIN} # x\n")},
+     "pin-comment", True),
+    ("B2 job-level reusable call, quoted uses, no comment", "B2",
+     {ZZ_MUTANT: b_wf(job_body=f'    "uses": {REUSE_PIN}\n')},
+     "pin-comment", True),
+    ("B2 job-level reusable call, bogus comment (# x)", "B2",
+     {ZZ_MUTANT: b_wf(job_body=f"    uses: {REUSE_PIN} # x\n")},
+     "pin-comment", True),
+    ("B2 aliased uses scalar from anchored name", "B2",
+     {ZZ_MUTANT: b_wf(steps=CHECKOUT_OK + f"      - name: &a {NODE_PIN} # v4.4.0\n        uses: *a\n")},
+     "pin-comment", True),
+    ("B2 local composite action, quoted uses, no comment", "B2",
+     {ZZ_MUTANT: b_wf(steps=CHECKOUT_OK + "      - uses: ./tools/act\n"),
+      "tools/act/action.yml": composite(f'    - "uses": {NODE_PIN}\n')},
+     "pin-comment", True),
+    ("B2 local composite action, bogus comment (# x)", "B2",
+     {ZZ_MUTANT: b_wf(steps=CHECKOUT_OK + "      - uses: ./tools/act\n"),
+      "tools/act/action.yml": composite(f"    - uses: {NODE_PIN} # x\n")},
+     "pin-comment", True),
+    # --- B3: Least privilege ---
+    ("B3 job all-read mapping", "B3",
+     {ZZ_MUTANT: b_wf(job_extra="    permissions:\n" + "".join("    " + ln for ln in ALL_READ_PERMS.splitlines(True)))},
+     "job-permissions", True),
+    ("B3 top-level all-read mapping", "B3",
+     {ZZ_MUTANT: b_wf(perms="permissions:\n" + ALL_READ_PERMS)},
+     "top-level-permissions", True),
+    ("B3 top-level empty {} with job packages: read", "B3",
+     {ZZ_MUTANT: b_wf(perms="permissions: {}\n", job_extra="    permissions:\n      packages: read\n")},
+     "job-permissions", True),
+    ("B3 top-level empty {} with job contents: read", "B3",
+     {ZZ_MUTANT: b_wf(perms="permissions: {}\n", job_extra="    permissions:\n      contents: read\n")},
+     "job-permissions", True),
+    ("B3 top-level contents: read with job packages: read", "B3",
+     {ZZ_MUTANT: b_wf(job_extra="    permissions:\n      packages: read\n")},
+     "job-permissions", True),
+    ("B3 top-level packages: read only", "B3",
+     {ZZ_MUTANT: b_wf(perms="permissions:\n  packages: read\n")},
+     "top-level-permissions", True),
+    ("B3 top-level null permissions", "B3",
+     {ZZ_MUTANT: b_wf(perms="permissions:\n")},
+     "top-level-permissions", True),
+    ("B3 job null permissions", "B3",
+     {ZZ_MUTANT: b_wf(job_extra="    permissions:\n")},
+     "job-permissions", True),
+    ("B3 job non-mapping permissions (list)", "B3",
+     {ZZ_MUTANT: b_wf(job_extra="    permissions: [contents]\n")},
+     "job-permissions", True),
+    ("B3 top-level duplicate permissions key", "B3",
+     {ZZ_MUTANT: b_wf(perms="permissions:\n  contents: write\npermissions:\n  contents: read\n")},
+     "top-level-permissions", False),
+    ("B3 job duplicate permissions key", "B3",
+     {ZZ_MUTANT: b_wf(job_extra="    permissions:\n      packages: read\n    permissions:\n      contents: read\n")},
+     "job-permissions", False),
+    ("B3 duplicate job id hiding wide permissions", "B3",
+     {ZZ_MUTANT: "name: Mutant\non:\n  pull_request:\npermissions:\n  contents: read\njobs:\n"
+                 "  mutant:\n    runs-on: ubuntu-latest\n    permissions:\n      packages: read\n    steps:\n"
+                 + CHECKOUT_OK
+                 + "  mutant:\n    runs-on: ubuntu-latest\n    steps:\n"
+                 + CHECKOUT_OK},
+     "job-permissions", False),
+]
+
+
+class Gaps1335ProbesAreRefused(unittest.TestCase):
+    def test_every_1335_probe_is_refused_under_its_rule(self):
+        self.assertEqual({p[1] for p in GAPS_1335}, {"B1", "B2", "B3"})
+        self.assertEqual(len({p[0] for p in GAPS_1335}), len(GAPS_1335), "probe ids must be unique")
+        for pid, family, files, rule, exact in GAPS_1335:
+            with self.subTest(probe=pid, family=family):
+                code, found, err = plant_real(files)
+                self.assertEqual((code, err), (1, ""), found)
+                self.assertIn(rule, rules(found), found)
+                if exact:
+                    self.assertEqual(rules(found), {rule}, found)
+
+    def test_clean_b1_b2_b3_shapes_pass(self):
+        clean = [
+            {ZZ_MUTANT: b_wf(runs_on="    runs-on: ubuntu-24.04\n")},
+            {ZZ_MUTANT: b_wf(runs_on="    runs-on: [macos-15]\n")},
+            {ZZ_MUTANT: b_wf(
+                job_extra="    strategy:\n      matrix:\n        os: [ubuntu-latest]\n"
+                          "        include:\n          - os: macos-15\n",
+                runs_on="    runs-on: ${{ matrix.os }}\n")},
+            {ZZ_MUTANT: b_wf(steps=CHECKOUT_OK + f'      - "uses": {NODE_PIN} # v4.4.0\n')},
+            {ZZ_MUTANT: b_wf(steps=CHECKOUT_OK + f"      - uses: {NODE_PIN} # v4.4.0-rc.1\n")},
+            {ZZ_MUTANT: b_wf(steps=CHECKOUT_OK + f"      - uses: {RUST_PIN} # master branch commit\n")},
+            {ZZ_MUTANT: b_wf(steps=CHECKOUT_OK + f"      - uses: docker://alpine@sha256:{'a' * 64}\n")},
+            {ZZ_MUTANT: b_wf(job_body=f"    uses: {REUSE_PIN} # v1.0.0\n")},
+            {ZZ_MUTANT: b_wf(job_extra="    permissions: {}\n")},
+            {ZZ_MUTANT: b_wf(job_extra="    permissions:\n      contents: read\n")},
+            {ZZ_MUTANT: b_wf(job_extra="    permissions:\n      contents: none\n")},
+            {ZZ_MUTANT: b_wf(perms="permissions: {}\n")},
+            {ZZ_MUTANT: b_wf(perms="permissions: {}\n", job_extra="    permissions: {}\n")},
+        ]
+        for files in clean:
+            with self.subTest(files=files):
+                self.assertEqual(plant_real(files), (0, [], ""))
+
+    def test_combined_1335_plant_fails_the_checker_cli_with_all_four_rules(self):
+        # All three #1335 gap classes planted in one .github/workflows/zz-mutant.yml,
+        # invoked via `python3 -I scripts/ci-hygiene-check.py` just as the required step runs it.
+        combined = (
+            "name: Mutant\n"
+            "on:\n"
+            "  pull_request:\n"
+            "permissions:\n"
+            + ALL_READ_PERMS
+            + "jobs:\n"
+            "  b1-include:\n"
+            "    strategy:\n"
+            "      matrix:\n"
+            "        os: [ubuntu-latest]\n"
+            "        include: ${{ fromJSON('[{\"os\":\"self-hosted\"}]') }}\n"
+            "    runs-on: ${{ matrix.os }}\n"
+            "    steps:\n"
+            + CHECKOUT_OK
+            + "  b1-prefix:\n"
+            "    runs-on: macos-utm-host\n"
+            "    permissions:\n"
+            "      packages: read\n"
+            "    steps:\n"
+            + CHECKOUT_OK
+            + f'      - "uses": {NODE_PIN}\n'
+            + f"      - uses: {NODE_PIN} # x\n"
+        )
+        with tempfile.TemporaryDirectory() as root:
+            h.copy_real_tree(root)
+            with open(os.path.join(root, ".github", "workflows", "zz-mutant.yml"), "w", encoding="utf-8") as fh:
+                fh.write(combined)
+            p = subprocess.run([sys.executable, "-I", h.SCRIPT, "--root", root], capture_output=True, text=True)
+        self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+        lines = [ln for ln in p.stderr.splitlines() if ln.startswith("VIOLATION ")]
+        self.assertEqual(
+            rules(lines),
+            {"runner", "pin-comment", "top-level-permissions", "job-permissions"},
+            p.stderr,
+        )
+
+
 if __name__ == "__main__":
     unittest.main()
