@@ -3511,10 +3511,16 @@ describe("#1359 (c1-live-001-r10): the guest's key trace judges a foreground cho
     });
   });
 
-  it("#1410: with the hook working, Ctrl+Z is judged by the hook, and its effect reading is logged too", async () => {
+  it("#1410: with the hook working, Ctrl+Z is judged by the hook alone: its undo is read, but the effect does not count (#1436 round 3)", async () => {
     const r = await liveShell(workspace(ONE_STEP), UNDO, { cuaKeys: "faithful", keyTrace: "hook" });
     expect(r.code).toBe(PLAN_RUN_EXIT.STEP_REFUTED);
-    expect(actions(r)[3]?.keyTrace).toMatchObject({ modifier: "held", effectSeen: true });
+    // The hook recorded events, so it was not blind: `effectSeen` is false (round 2: true), and
+    // the hook's `held` verdict alone lets the step go on.
+    expect(actions(r)[3]?.keyTrace).toMatchObject({
+      modifier: "held",
+      cellSame: false,
+      effectSeen: false,
+    });
   });
 
   it("a non-Save chord whose modifier the trace saw held goes on as the agent's action (`held`)", async () => {

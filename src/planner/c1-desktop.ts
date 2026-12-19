@@ -110,9 +110,10 @@
  *   chord names missing, or with another held, and did not save, halts
  *   `guest-chord-modifiers-wrong`. A key that names a modifier whose trace cannot confirm it,
  *   and that was not a Save that took, halts `guest-chord-unverified` (#1361), unless #1348's
- *   halt already fired, or (#1410) the hook saw none of it and the trace shows the chord's own
- *   effect, one the key with a modifier dropped cannot have, with the modifiers held read and
- *   only its own (#1436; `chordProof`, `chordEffectSeen`; logged as `effectSeen`).
+ *   halt already fired, or (#1410) the hook recorded no event at all (blind) and the trace
+ *   shows the chord's own effect, one the key with a modifier dropped cannot have, with the
+ *   modifiers held read and only its own (#1436; `chordProof`, `chordEffectSeen`; logged as
+ *   `effectSeen`).
  * - **Keys as Cua takes them (#1344, key probe 3, 2026-12-17).** Cua's `press_key` takes one key
  *   name in `key` and the modifiers apart in `modifiers`; the harness sent `key: "ctrl+s"`, and
  *   Cua's foreground delivery typed a plain `s` into the cell, so no Save ever saved. The channel
@@ -510,6 +511,8 @@ export interface C1KeyTraceRecord extends C1KeyTrace {
   /**
    * #1410: whether the trace shows the chord's own effect (`chordEffectSeen`): true seen, false
    * not seen, null when the chord has no effect rule. Only true lifts `guest-chord-unverified`.
+   * #1436: false whenever the hook recorded any event (it was not blind), or a modifier beyond
+   * the chord's own was read held, or the modifiers held were not read, whatever Calc showed.
    */
   readonly effectSeen: boolean | null;
   /**
@@ -629,8 +632,9 @@ export type C1GuestSetupStage = (typeof C1_GUEST_SETUP_STAGES)[number];
  *  - `guest-chord-unverified` (#1361 round 1): a foreground chord that names a modifier whose
  *    modifiers the guest's key trace could not confirm (`hook-saw-none` or `unreadable`, or a
  *    trace record off the closed lists), and whose effect was not verified (a Save that took,
- *    or, #1410, for `hook-saw-none` only, the chord's own effect read in its trace with the
- *    modifiers held read and only its own: `chordEffectSeen`).
+ *    or, #1410, for `hook-saw-none` only and only when the hook recorded no event at all, the
+ *    chord's own effect read in its trace with the modifiers held read and only its own:
+ *    `chordEffectSeen`).
  *    The harness cannot say Calc got the key the policy judged: never the agent's. It is checked
  *    after `guest-save-not-taken`, which names an observed fault and so stays the code for a
  *    Save seen not to take with no dialog listed.
@@ -1029,9 +1033,10 @@ export function namesModifier(key: string): boolean {
  *   chord, Rule 2 of #1408, and that click alone can change the cell and the selection).
  * A chord is sent to Windows with Ctrl in Meta's place (`c1GuestKey`), so the key as sent is the
  * one read here. A key that names no modifier needs no confirmation (null). An effect counts only
- * when the trace read the modifiers held and they are the chord's own (#1436 round 1 F1:
- * `onlyOwnModifiers`): an extra one makes the key another chord, and a chord whose modifiers were
- * not read (`unreadable`) is never lifted.
+ * when the hook recorded no event at all, and the trace read the modifiers held and they are the
+ * chord's own (#1436: `hookBlindWithOwnModifiers`): a hook that recorded any event was not blind,
+ * and its verdicts decide alone; an extra modifier makes the key another chord; and a chord
+ * whose modifiers were not read (`unreadable`) is never lifted.
  */
 export type C1ChordProof = "save" | "cell" | "selection" | "modified" | "hook";
 
@@ -1063,38 +1068,48 @@ const oneCell = (snap: C1KeyTrace["cellBefore"]): boolean =>
   snap !== null && snap.kind !== "range" && snap.kind !== "none";
 
 /**
- * Whether the trace read the modifiers held, and they are only the chord's own (#1436 round 1,
- * F1). Calc gets the key with every modifier held, so an extra one makes it another chord, whose
- * effect can be the one the rule reads: Ctrl+Z with Shift held is Ctrl+Shift+Z, a redo, and
- * Ctrl+Y with Shift held is Ctrl+Shift+Y, Calc's Repeat, which writes into the active cell.
- * Clean means: the modifiers held were read before the key and after Cua answered (`modsBefore`,
- * `modsAfter` not null), neither holds one outside the chord's own, and the hook's events (read,
- * not null) show none outside them going down meanwhile. `modsAfter` is required too because
- * `modsBefore` is read when the trace starts: a modifier pressed after that and still held at the
- * stop reading (a stuck one) reaches the key and shows only there; a correct chord's own Ctrl is
- * allowed in it, and Cua has released it by then anyway. A missing reading is not clean.
+ * Whether the effect may count at all: the hook was blind, and the modifiers held were read and
+ * are only the chord's own (#1436).
+ * - **Blind (round 3, G1).** The effect rule exists for one case only, a hook that is blind. Key
+ *   probes 3 and 4 showed that a blind hook records no event at all for a delivered foreground
+ *   key. So the hook must have recorded no event (`events` read and empty) and none past the cap
+ *   (`overflow` read and 0). Any recorded event (the key, another key, any modifier, down or up)
+ *   means the hook was not blind, and the hook-based verdicts decide alone: a key seen going down
+ *   with Ctrl is another chord (Ctrl+Y is a redo; Ctrl+X, Ctrl+V, Ctrl+A, Ctrl+I, Ctrl+U each
+ *   show an effect a rule accepts), and so is a plain Enter, which commits and moves the cursor.
+ * - **Only its own modifiers held (round 1, F1).** Calc gets the key with every modifier held, so
+ *   an extra one makes it another chord, whose effect can be the one the rule reads: Ctrl+Z with
+ *   Shift held is Ctrl+Shift+Z, a redo, and Ctrl+Y with Shift held is Ctrl+Shift+Y, Calc's Repeat,
+ *   which writes into the active cell. The modifiers held must have been read before the key and
+ *   after Cua answered (`modsBefore`, `modsAfter` not null), and neither may hold one outside the
+ *   chord's own. `modsAfter` is required too because `modsBefore` is read when the trace starts:
+ *   a modifier pressed after that and still held at the stop reading (a stuck one) reaches the
+ *   key and shows only there; a correct chord's own Ctrl is allowed in it.
+ * A missing reading fails either test.
  */
-function onlyOwnModifiers(sentKey: string, trace: C1KeyTrace): boolean {
+function hookBlindWithOwnModifiers(sentKey: string, trace: C1KeyTrace): boolean {
   const chord = parseGuestChord(sentKey);
   if (chord === null) return false;
+  if (trace.events === null || trace.events.length !== 0 || trace.overflow !== 0) return false;
   const own = new Set<string>([...chord.mods].map((m) => (m === "meta" ? "win" : m)));
-  if (trace.modsBefore === null || trace.modsAfter === null || trace.events === null) return false;
-  if ([...trace.modsBefore, ...trace.modsAfter].some((m) => !own.has(m))) return false;
-  return trace.events.every((e) => e.key === "key" || e.key === "other" || own.has(e.key));
+  if (trace.modsBefore === null || trace.modsAfter === null) return false;
+  return [...trace.modsBefore, ...trace.modsAfter].every((m) => own.has(m));
 }
 
 /**
  * Whether the key trace shows the effect `C1ChordProof` names for the key as sent (#1410): true
  * when seen, false when the chord has an effect rule and the trace does not show it (a reading
  * missing counts as not seen), null when the chord has no effect rule (`save`, `hook`, or a key
- * that names no modifier). Only `true` ever lifts `guest-chord-unverified`. #1436 round 1 F1: an
- * effect counts only when the trace read the modifiers held and they are the chord's own
- * (`onlyOwnModifiers`); otherwise it is false, as the effect may be another chord's.
+ * that names no modifier). Only `true` ever lifts `guest-chord-unverified`. #1436: an effect
+ * counts only when the hook recorded no event at all (`events` empty, `overflow` 0) and the
+ * modifiers held were read before and after the key and are the chord's own
+ * (`hookBlindWithOwnModifiers`); otherwise it is false, as the hook was not blind (its verdicts
+ * decide alone) or the effect may be another chord's.
  */
 export function chordEffectSeen(sentKey: string, trace: C1KeyTrace): boolean | null {
   const proof = chordProof(sentKey);
   if (proof !== "cell" && proof !== "selection" && proof !== "modified") return null;
-  if (!onlyOwnModifiers(sentKey, trace)) return false;
+  if (!hookBlindWithOwnModifiers(sentKey, trace)) return false;
   switch (proof) {
     case "cell":
       return (
@@ -1476,10 +1491,11 @@ function c1Desktop(
       // #1410: a chord whose own effect the trace shows (`effectSeen`, `chordEffectSeen`) is
       // delivered: the effect is one the key with a modifier dropped cannot have. Only a seen
       // effect lifts the halt; a reading that is missing, or a chord with no effect rule, halts.
-      // A record off the closed lists has no readings, so it still halts. #1436 round 1 F1: only
-      // `hook-saw-none` can be lifted, and only when the modifiers held were read and are the
-      // chord's own (`chordEffectSeen` checks them); `unreadable` (no reading of the modifiers
-      // held, or no trace) always halts, since an unread extra modifier makes it another chord.
+      // A record off the closed lists has no readings, so it still halts. #1436: only
+      // `hook-saw-none` can be lifted, and only when the hook recorded no event at all (`events`
+      // empty, `overflow` 0: a blind hook) and the modifiers held were read and are the chord's
+      // own (`chordEffectSeen` checks both); `unreadable` (no reading of the modifiers held, or
+      // no trace) always halts, since an unread extra modifier makes it another chord.
       if (
         saveTaken !== true &&
         sent !== undefined &&

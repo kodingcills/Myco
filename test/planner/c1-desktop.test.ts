@@ -3712,8 +3712,9 @@ describe("#1359: the key trace over the channel seam (closed codes, an observati
     // chord's (an unread Shift makes Ctrl+Z a redo): never lifted, and not counted as seen.
     ["unreadable", NO_TRACE, HALT, "guest-chord-unverified", false],
     // The effect never overrides what the hook saw go wrong; with an extra modifier read held,
-    // the effect is not this chord's either.
-    ["dropped", DROPPED, HALT, "guest-chord-modifiers-wrong", true],
+    // the effect is not this chord's either. #1436 round 3: a hook that recorded any event was
+    // not blind, so `dropped` does not count its effect either (round 2 logged true, its N2).
+    ["dropped", DROPPED, HALT, "guest-chord-modifiers-wrong", false],
     ["extra", { ...TRACE, modsBefore: ["alt"] }, HALT, "guest-chord-modifiers-wrong", false],
   ] as const)(
     "#1410: a foreground Ctrl+Z, `%s`, whose cell content changed (TRACE's cells): only a blind hook with its modifiers read is lifted by the effect",
@@ -5018,13 +5019,15 @@ describe("#1410: a chord the hook cannot see is judged by its effect, fail-close
     ["ctrl+u", BOLD],
     ["meta+z", UNDONE],
   ] as const)(
-    "F1: %s, hook blind, its effect read with no modifier beyond its own held: still delivered",
+    "F1: %s, hook blind (no event recorded), its effect read with no modifier beyond its own held: still delivered",
     async (key, effect) => {
+      // #1436 round 2 G1: the round-2 shape with the hook's own Ctrl down/up is no longer here.
+      // A hook that recorded any event was not blind, and now halts (the G1 rows below).
       for (const mods of [
         { modsBefore: [], modsAfter: [] },
         { modsBefore: ["ctrl"], modsAfter: [] },
         { modsBefore: [], modsAfter: ["ctrl"] },
-        { modsBefore: [], modsAfter: [], events: [CTRL_DOWN, CTRL_UP] },
+        { modsBefore: ["ctrl"], modsAfter: ["ctrl"] },
       ]) {
         const r = await run(key, { ...BASE, ...effect, ...mods });
         expect([key, mods, r.code]).toEqual([key, mods, ON]);
@@ -5052,6 +5055,93 @@ describe("#1410: a chord the hook cannot see is judged by its effect, fail-close
     expect(seen("ctrl+b", { ...BOLD, modsAfter: ["shift"] })).toBe(false);
     // A chord with no effect rule stays null, whatever is held.
     expect(seen("ctrl+c", { ...UNDONE, modsBefore: ["shift"] })).toBeNull();
+  });
+
+  // #1436 round 2 G1: the effect rule exists for one case only, a blind hook. Key probes 3 and 4
+  // showed a blind hook records no event at all for a delivered foreground key. A hook that
+  // recorded any event (a key, another key, any modifier, down or up, or events past the cap)
+  // was not blind: the hook-based verdicts decide, and the effect never lifts the halt. Ctrl
+  // with another key is another chord (Ctrl+Y is a redo, Ctrl+X and Ctrl+V change the cell,
+  // Ctrl+A leaves a range, Ctrl+I and Ctrl+U set the flag), and a plain Enter commits and moves
+  // the cursor, each an effect the rules accept.
+  const OTHER_DOWN = { key: "other", down: true, injected: true };
+  const OTHER_UP = { key: "other", down: false, injected: true };
+  const KEY_DOWN = { key: "key", down: true, injected: true };
+  const KEY_UP = { key: "key", down: false, injected: true };
+  const AROUND = [CTRL_DOWN, OTHER_DOWN, OTHER_UP, CTRL_UP];
+
+  it.each([
+    // The verifier's eight G1 rows.
+    ["ctrl+z", UNDONE, AROUND],
+    ["ctrl+y", UNDONE, AROUND],
+    ["ctrl+x", { cellAfter: EMPTY, cellSame: false }, AROUND],
+    ["ctrl+v", PASTED, AROUND],
+    ["ctrl+a", PASTED, AROUND],
+    ["ctrl+b", BOLD, AROUND],
+    ["ctrl+z", { cellSame: false, cellMoved: true }, [OTHER_DOWN, OTHER_UP]],
+    ["meta+z", UNDONE, AROUND],
+  ] as const)(
+    "G1: %s, its effect read (%j), the hook saw %j: halts guest-chord-unverified (61c2a64c: went on)",
+    async (key, effect, events) => {
+      const r = await run(key, { ...BASE, ...effect, events });
+      expect(r.code).toBe(HALT);
+      expect(r.trace.refusal?.code).toBe(UNVERIFIED);
+      expect(r.trace.agent.guest[0].actions[1].keyTrace).toMatchObject({
+        modifier: "hook-saw-none",
+        effectSeen: false,
+      });
+    },
+  );
+
+  /** One recorded event, or events past the cap, each with clean modifier readings. */
+  const NOT_BLIND = [
+    ["only Ctrl down", { events: [CTRL_DOWN] }],
+    ["only Ctrl up", { events: [CTRL_UP] }],
+    ["Ctrl down and up (round 2 lifted this)", { events: [CTRL_DOWN, CTRL_UP] }],
+    ["only Ctrl down, not injected", { events: [{ ...CTRL_DOWN, injected: false }] }],
+    ["only a `key` up", { events: [KEY_UP] }],
+    ["only an `other` down", { events: [OTHER_DOWN] }],
+    ["only an `other` up", { events: [OTHER_UP] }],
+    ["only a Shift up", { events: [SHIFT_UP] }],
+    ["no event kept, one past the cap", { events: [], overflow: 1 }],
+    ["one event kept and more past the cap", { events: [CTRL_DOWN], overflow: 40 }],
+  ] as const;
+  const EFFECTS = [
+    ["ctrl+z", UNDONE],
+    ["ctrl+y", UNDONE],
+    ["ctrl+x", { cellAfter: EMPTY, cellSame: false }],
+    ["ctrl+v", PASTED],
+    ["ctrl+a", PASTED],
+    ["ctrl+b", BOLD],
+    ["ctrl+i", BOLD],
+    ["ctrl+u", BOLD],
+    ["meta+z", UNDONE],
+  ] as const;
+
+  it.each(NOT_BLIND)(
+    "G1: the hook recorded %s (%j): no chord is lifted by its effect, each halts guest-chord-unverified",
+    async (_label, shape) => {
+      for (const [key, effect] of EFFECTS) {
+        const r = await run(key, { ...BASE, ...effect, ...shape });
+        expect([key, r.code]).toEqual([key, HALT]);
+        expect([key, r.trace.refusal?.code]).toEqual([key, UNVERIFIED]);
+        expect(r.trace.agent.guest[0].actions[1].keyTrace).toMatchObject({ effectSeen: false });
+      }
+    },
+  );
+
+  it("G1: chordEffectSeen is true only for a hook that recorded nothing (events empty, overflow 0)", () => {
+    for (const [key, effect] of EFFECTS) {
+      const sent = c1GuestKey(key).key;
+      expect([key, seen(sent, { ...effect })]).toEqual([key, true]);
+      for (const [label, shape] of NOT_BLIND)
+        expect([key, label, seen(sent, { ...effect, ...shape })]).toEqual([key, label, false]);
+      for (const events of [AROUND, [KEY_DOWN, KEY_UP], [OTHER_DOWN, OTHER_UP]])
+        expect([key, events, seen(sent, { ...effect, events })]).toEqual([key, events, false]);
+      // No overflow count read (the channel drops such a record; a hand-built one is not blind).
+      expect([key, seen(sent, { ...effect, overflow: null })]).toEqual([key, false]);
+      expect([key, seen(sent, { ...effect, events: null, overflow: null })]).toEqual([key, false]);
+    }
   });
 
   // #1436 round 1 N1: one-line pins.
@@ -5083,7 +5173,9 @@ describe("#1410: a chord the hook cannot see is judged by its effect, fail-close
     expect(r.trace.refusal?.code).toBe("guest-chord-modifiers-wrong");
     expect(r.trace.agent.guest[0].actions[1].keyTrace).toMatchObject({
       modifier: "dropped",
-      effectSeen: true,
+      // #1436 round 3: the hook recorded events, so it was not blind: the effect does not count
+      // (round 2 logged true here, its N2).
+      effectSeen: false,
     });
   });
 });
