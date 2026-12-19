@@ -56,12 +56,15 @@ import {
   type C1GuestConnection,
   type C1StepTarget,
   c1DesktopFactory,
+  c1GuestKey,
   c1GuestPath,
   c1GuestRunDir,
   c1GuestSetupFault,
   c1PlanRefusal,
   c1WatchList,
+  chordEffectSeen,
   chordModifier,
+  chordProof,
   commitsEdit,
   keyArrival,
   namesModifier,
@@ -81,6 +84,7 @@ import { liveModelClient } from "../../src/planner/live-agent.ts";
 import { PLAN_SCHEMA, plannerFamilies } from "../../src/planner/plan.ts";
 import { type ComputerUseModel, RealAgentRefused } from "../../src/planner/real-agent.ts";
 import { PlanHarnessFault } from "../../src/planner/run.ts";
+import { chordEffect } from "../../src/policy/chord.ts";
 import { fakeClaude, okReply } from "../baseline/hcu-shell-live/helpers.ts";
 import { tempDir } from "../helpers/tmp.ts";
 import { expectRunEndedEqualsTrace, readEventLines } from "./run-ended.ts";
@@ -3593,6 +3597,8 @@ describe("#1359: the key trace over the channel seam (closed codes, an observati
     screenshot: SHOT,
   };
   const DROPPED = { ...TRACE, events: [TRACE.events[1], TRACE.events[2]] };
+  /** #1410: the active cell unchanged by the key (no Ctrl+Z effect to read). */
+  const NO_EFFECT = { cellAfter: TRACE.cellBefore, cellSame: true, cellMoved: false };
 
   /**
    * The unit fake, with a channel that answers `keyTrace` on every key. With `flag`, Calc's
@@ -3648,6 +3654,8 @@ describe("#1359: the key trace over the channel seam (closed codes, an observati
         focusAfter: null,
         modifier: "held",
         arrival: "hook-saw-key",
+        // #1410: a Save has no effect rule here (the save check judges it).
+        effectSeen: null,
         editPending: true,
       },
     ]);
@@ -3680,10 +3688,12 @@ describe("#1359: the key trace over the channel seam (closed codes, an observati
     );
     expect(extra.trace.refusal?.code).toBe("guest-chord-modifiers-wrong");
     for (const events of [[], null]) {
+      // #1410: TRACE's cell change is an undo's effect, which now confirms Ctrl+Z; with the
+      // cell unchanged nothing confirms it, and it halts as before.
       const r = await live(
         workspace(),
         canned([reply.click(), reply.key("ctrl+z"), reply.done]),
-        withTrace({ ...TRACE, events, overflow: events === null ? null : 0 }),
+        withTrace({ ...TRACE, ...NO_EFFECT, events, overflow: events === null ? null : 0 }),
       );
       expect(r.code).toBe(PLAN_RUN_EXIT.HARNESS_HALT);
       expect(r.trace.outcome).toBeNull();
@@ -3713,8 +3723,9 @@ describe("#1359: the key trace over the channel seam (closed codes, an observati
     ["held", TRACE, REFUTED, null],
     ["dropped", DROPPED, HALT, "guest-chord-modifiers-wrong"],
     ["extra", { ...TRACE, modsBefore: ["alt"] }, HALT, "guest-chord-modifiers-wrong"],
-    ["hook-saw-none", POSTED, HALT, "guest-chord-unverified"],
-    ["unreadable", NO_TRACE, HALT, "guest-chord-unverified"],
+    // #1410: with no effect read, as before; the rows with the effect read are below.
+    ["hook-saw-none", { ...POSTED, ...NO_EFFECT }, HALT, "guest-chord-unverified"],
+    ["unreadable", { ...NO_TRACE, ...NO_EFFECT }, HALT, "guest-chord-unverified"],
   ] as const)(
     "a foreground non-Save chord (Ctrl+Z), `%s`: the exit and refusal in the row",
     async (modifier, trace, exit, code) => {
@@ -3722,6 +3733,29 @@ describe("#1359: the key trace over the channel seam (closed codes, an observati
       expect(r.code).toBe(exit);
       expect(r.trace.refusal?.code ?? null).toBe(code);
       expect(firstStep(r.trace)[1]).toMatchObject({ saveTaken: null, keyTrace: { modifier } });
+    },
+  );
+
+  it.each([
+    ["hook-saw-none", POSTED, REFUTED, null, true],
+    // #1436 round 1 F1: with no reading of the modifiers held, the effect may be another
+    // chord's (an unread Shift makes Ctrl+Z a redo): never lifted, and not counted as seen.
+    ["unreadable", NO_TRACE, HALT, "guest-chord-unverified", false],
+    // The effect never overrides what the hook saw go wrong; with an extra modifier read held,
+    // the effect is not this chord's either. #1436 round 3: a hook that recorded any event was
+    // not blind, so `dropped` does not count its effect either (round 2 logged true, its N2).
+    ["dropped", DROPPED, HALT, "guest-chord-modifiers-wrong", false],
+    ["extra", { ...TRACE, modsBefore: ["alt"] }, HALT, "guest-chord-modifiers-wrong", false],
+  ] as const)(
+    "#1410: a foreground Ctrl+Z, `%s`, whose cell content changed (TRACE's cells): only a blind hook with its modifiers read is lifted by the effect",
+    async (modifier, trace, exit, code, effectSeen) => {
+      const r = await live(workspace(), ctrlZ(), withTrace(trace));
+      expect(r.code).toBe(exit);
+      expect(r.trace.refusal?.code ?? null).toBe(code);
+      expect(firstStep(r.trace)[1]).toMatchObject({
+        saveTaken: null,
+        keyTrace: { modifier, effectSeen },
+      });
     },
   );
 
@@ -3982,6 +4016,7 @@ describe("#1359: the key trace over the channel seam (closed codes, an observati
       focusAfter: null,
       modifier: "held",
       arrival: "hook-saw-key",
+      effectSeen: null,
       editPending: true,
     });
     const text = JSON.stringify(r.trace);
@@ -4768,5 +4803,441 @@ describe("c1DesktopFactory keeps at most C1_AFTER_SAVE_SHOTS_MAX screenshots aft
         dir === undefined ? 0 : C1_AFTER_SAVE_SHOTS_MAX,
       );
     }
+  });
+});
+
+describe("#1410: a chord the hook cannot see is judged by its effect, fail-closed", () => {
+  /** Every key a model could send, with every set of modifiers, as the policy reads them. */
+  const KEYS = [
+    ..."abcdefghijklmnopqrstuvwxyz0123456789".split(""),
+    ...[",", ".", "-", "=", ";", "/", "`", "[", "]"],
+    ...["enter", "escape", "backspace", "tab", "space", "delete", "insert"],
+    ...["up", "down", "left", "right", "home", "end", "pageup", "pagedown"],
+    ...Array.from({ length: 24 }, (_, i) => `f${i + 1}`),
+  ];
+  const MODS = ["ctrl", "meta", "shift", "alt"] as const;
+  const subsets = MODS.reduce<string[][]>(
+    (all, m) => [...all, ...all.map((s) => [...s, m])],
+    [[]],
+  ).filter((s) => s.length > 0);
+  /** Each policy-allowed chord that names a modifier, as the guest is sent it. */
+  const allowed = [
+    ...new Set(
+      subsets
+        .flatMap((mods) => KEYS.map((k) => [...mods, k].join("+")))
+        .filter((spec) => chordEffect(spec) !== "unknown")
+        .map((spec) => c1GuestKey(spec).key),
+    ),
+  ];
+
+  /** The per-chord table in docs/planner/plan-run.md: every chord not listed is `hook`. */
+  const TABLE: Record<string, string> = {
+    "ctrl+s": "save",
+    "ctrl+z": "cell",
+    "ctrl+y": "cell",
+    "ctrl+x": "cell",
+    "ctrl+v": "cell",
+    "ctrl+a": "selection",
+    "ctrl+b": "modified",
+    "ctrl+i": "modified",
+    "ctrl+u": "modified",
+  };
+
+  it("every allowed chord has a rule, and only the table's chords have one beside the hook", () => {
+    expect(allowed.length).toBeGreaterThan(60);
+    for (const key of allowed) expect([key, chordProof(key)]).toEqual([key, TABLE[key] ?? "hook"]);
+    // Meta chords reach the guest as Ctrl chords, and are judged as those.
+    for (const meta of ["meta+z", "cmd+v", "super+a", "meta+b"])
+      expect(chordProof(c1GuestKey(meta).key)).toBe(TABLE[meta.replace(/^\w+/, "ctrl")]);
+    // The hook-only chords named in the table's reasons.
+    for (const key of [
+      "ctrl+c",
+      "ctrl+shift+z",
+      "ctrl+home",
+      "ctrl+left",
+      "ctrl+pagedown",
+      "ctrl+backspace",
+      "ctrl+delete",
+      "ctrl+shift+end",
+      "shift+tab",
+      "shift+enter",
+      "shift+up",
+      "shift+space",
+      "shift+a",
+    ])
+      expect([key, chordProof(key)]).toEqual([key, "hook"]);
+  });
+
+  it("a key that names no modifier needs no rule; spellings the guest parses alike get the same one", () => {
+    for (const key of ["enter", "z", "A", "f2", "+z+"]) expect(chordProof(key)).toBeNull();
+    for (const key of ["control+z", "CTRL+z", " ctrl + z ", "ctrl+ctrl+z"])
+      expect(chordProof(key)).toBe("cell");
+    expect(chordProof("ctrl+Z")).toBe("hook"); // the capital adds Shift: Ctrl+Shift+Z
+  });
+
+  const BASE = {
+    events: [] as C1KeyEvent[] | null,
+    overflow: 0 as number | null,
+    modsBefore: [],
+    modsAfter: [],
+    caretBefore: false,
+    caretAfter: false,
+    cellBefore: { kind: "text", length: 4 },
+    cellAfter: { kind: "text", length: 4 },
+    cellSame: true,
+    screenshot: null,
+    modifiedBefore: false,
+    modifiedAfter: false,
+    cellMoved: false,
+    focusBefore: 50029,
+    focusAfter: 50029,
+  } as const;
+  const seen = (key: string, change: Record<string, unknown>) =>
+    chordEffectSeen(key, { ...BASE, ...change } as never);
+  const EMPTY = { kind: "empty", length: 0 };
+  const RANGE = { kind: "range", length: 0 };
+
+  it.each([
+    ["the content reverted in place", { cellAfter: EMPTY, cellSame: false }, true],
+    ["the cursor went back to the reverted cell", { cellSame: false, cellMoved: true }, true],
+    ["the cursor moved, content digest equal", { cellMoved: true }, true],
+    ["a multi-cell paste left a range selected", { cellAfter: RANGE, cellSame: false }, true],
+    ["nothing changed (a plain letter opened the editor)", {}, false],
+    ["the flag set, the cell unchanged", { modifiedAfter: true }, false],
+    ["a range was selected before", { cellBefore: RANGE, cellSame: false, cellMoved: true }, false],
+    ["no selection before", { cellBefore: { kind: "none", length: 0 }, cellSame: false }, false],
+    ["no selection after", { cellAfter: { kind: "none", length: 0 }, cellSame: false }, false],
+    ["no cell reading before", { cellBefore: null, cellSame: null, cellMoved: null }, false],
+    ["no cell reading after", { cellAfter: null, cellSame: null, cellMoved: null }, false],
+    ["no comparison", { cellSame: null, cellMoved: null }, false],
+  ] as const)("`cell` (Ctrl+Z): %s → %s", (_label, change, expected) => {
+    for (const key of ["ctrl+z", "ctrl+y", "ctrl+x", "ctrl+v"])
+      expect([key, seen(key, change)]).toEqual([key, expected]);
+  });
+
+  it.each([
+    ["one cell, then a range", { cellAfter: RANGE, cellSame: false, cellMoved: true }, true],
+    ["a range already, then a range", { cellBefore: RANGE, cellAfter: RANGE }, false],
+    ["one cell, still one cell", { cellSame: false, cellMoved: true }, false],
+    ["no reading after", { cellAfter: null }, false],
+  ] as const)("`selection` (Ctrl+A): %s → %s", (_label, change, expected) => {
+    expect(seen("ctrl+a", change)).toBe(expected);
+  });
+
+  it.each([
+    ["false, then true", { modifiedAfter: true }, true],
+    ["true, then true", { modifiedBefore: true, modifiedAfter: true }, false],
+    ["false, then false", {}, false],
+    ["true, then false", { modifiedBefore: true }, false],
+    ["unread before", { modifiedBefore: null, modifiedAfter: true }, false],
+    ["unread after", { modifiedAfter: null }, false],
+    ["absent (an older channel)", { modifiedBefore: undefined, modifiedAfter: true }, false],
+  ] as const)("`modified` (Ctrl+B): %s → %s", (_label, change, expected) => {
+    for (const key of ["ctrl+b", "ctrl+i", "ctrl+u"])
+      expect([key, seen(key, change)]).toEqual([key, expected]);
+  });
+
+  it("a chord with no effect rule reads null whatever changed: Save, hook-only chords, plain keys", () => {
+    const everything = {
+      cellAfter: RANGE,
+      cellSame: false,
+      cellMoved: true,
+      modifiedAfter: true,
+    };
+    for (const key of ["ctrl+s", "ctrl+c", "ctrl+shift+z", "shift+up", "ctrl+home", "enter", "z"])
+      expect([key, seen(key, everything)]).toEqual([key, null]);
+  });
+
+  // End to end over the channel seam: each rule lifts the halt only when its effect is read.
+  const traced = (keyTrace: unknown): FakeGuest => {
+    const base = fakeGuest();
+    return {
+      ...base,
+      connect: async (target) => {
+        const conn = await base.connect(target);
+        return {
+          ...conn,
+          channel: {
+            screenshot: () => conn.channel.screenshot(),
+            async execute(action) {
+              const done = await conn.channel.execute(action);
+              if (action.tool !== "press_key") return done;
+              return { ...done, deliveryMode: "foreground", escalated: true, keyTrace };
+            },
+          },
+        } as C1GuestConnection;
+      },
+    };
+  };
+  const HALT = PLAN_RUN_EXIT.HARNESS_HALT;
+  const ON = PLAN_RUN_EXIT.STEP_REFUTED;
+  const UNVERIFIED = "guest-chord-unverified";
+  const run = (key: string, keyTrace: unknown) =>
+    live(workspace(), canned([reply.click(), reply.key(key), reply.done]), traced(keyTrace));
+
+  it.each([
+    ["ctrl+z", { cellAfter: EMPTY, cellSame: false }, ON, true],
+    ["ctrl+z", {}, HALT, false],
+    ["meta+z", { cellSame: false, cellMoved: true }, ON, true],
+    ["ctrl+v", { cellAfter: RANGE, cellSame: false, cellMoved: true }, ON, true],
+    ["ctrl+x", { cellBefore: null, cellSame: null, cellMoved: null }, HALT, false],
+    ["ctrl+a", { cellAfter: RANGE, cellSame: false, cellMoved: true }, ON, true],
+    ["ctrl+a", { cellBefore: RANGE, cellAfter: RANGE }, HALT, false],
+    ["ctrl+b", { modifiedAfter: true }, ON, true],
+    ["ctrl+b", { modifiedBefore: true, modifiedAfter: true }, HALT, false],
+    [
+      "ctrl+c",
+      { cellAfter: RANGE, cellSame: false, cellMoved: true, modifiedAfter: true },
+      HALT,
+      null,
+    ],
+    [
+      "ctrl+shift+z",
+      { cellAfter: EMPTY, cellSame: false, cellMoved: true, modifiedAfter: true },
+      HALT,
+      null,
+    ],
+    ["shift+up", { cellAfter: RANGE, cellSame: false, cellMoved: true }, HALT, null],
+    // A Shift-only chord on a letter the Ctrl table names gets no rule of its own.
+    ["shift+z", { cellAfter: EMPTY, cellSame: false, cellMoved: true }, HALT, null],
+    ["shift+a", { cellAfter: RANGE, cellSame: false, cellMoved: true }, HALT, null],
+  ] as const)(
+    "%s, hook blind, readings %j: exit %s, effectSeen %s",
+    async (key, change, exit, effectSeen) => {
+      for (const events of [[], null]) {
+        const trace = { ...BASE, ...change, events, overflow: events === null ? null : 0 };
+        const r = await run(key, trace);
+        // #1436 round 1 F1: with no hook events (`unreadable`) a modifier could have gone down
+        // unseen during the key, so the effect never lifts the halt, and is not counted seen.
+        const unread = events === null;
+        expect(r.code).toBe(unread ? HALT : exit);
+        expect(r.trace.refusal?.code ?? null).toBe(unread || exit === HALT ? UNVERIFIED : null);
+        expect(r.trace.agent.guest[0].actions[1].keyTrace).toMatchObject({
+          modifier: unread ? "unreadable" : "hook-saw-none",
+          effectSeen: unread && effectSeen === true ? false : effectSeen,
+        });
+      }
+    },
+  );
+
+  // #1436 round 1 F1: the trace's own reading of the modifiers held. Calc gets the chord with
+  // every modifier held, so an extra one makes it another chord, whose effect can be the one the
+  // rule accepts (Ctrl+Shift+Z is a redo; Ctrl+Shift+Y is Calc's Repeat, which writes into the
+  // active cell). The effect lifts the halt only when the modifiers held were read before and
+  // after the key and hold none beyond the chord's own, and no other one went down meanwhile.
+  const SHIFT_DOWN = { key: "shift", down: true, injected: false };
+  const SHIFT_UP = { key: "shift", down: false, injected: false };
+  const CTRL_DOWN = { key: "ctrl", down: true, injected: true };
+  const CTRL_UP = { key: "ctrl", down: false, injected: true };
+  const UNDONE = { cellAfter: EMPTY, cellSame: false, cellMoved: true };
+  const PASTED = { cellAfter: RANGE, cellSame: false, cellMoved: true };
+  const BOLD = { modifiedAfter: true };
+
+  it.each([
+    // The verifier's six rows (`modsAfter` as `modsBefore`).
+    ["ctrl+z", UNDONE, { modsBefore: ["shift"], modsAfter: ["shift"] }, "hook-saw-none"],
+    ["ctrl+z", UNDONE, { modsBefore: ["ctrl", "shift"], modsAfter: ["ctrl", "shift"] }, null],
+    ["ctrl+y", UNDONE, { modsBefore: ["alt"], modsAfter: ["alt"] }, null],
+    ["ctrl+v", PASTED, { modsBefore: ["shift"], modsAfter: ["shift"] }, null],
+    ["ctrl+b", BOLD, { modsBefore: ["shift"], modsAfter: ["shift"] }, null],
+    ["ctrl+a", PASTED, { modsBefore: ["shift"], modsAfter: ["shift"] }, null],
+    // `unreadable`: no reading of the modifiers held before the key.
+    ["ctrl+z", UNDONE, { modsBefore: null }, "unreadable"],
+    ["ctrl+z", UNDONE, { modsBefore: null, modsAfter: null }, "unreadable"],
+    ["ctrl+z", UNDONE, { modsBefore: null, events: null, overflow: null }, "unreadable"],
+    // Clean before, but an extra one held after the key, or no reading after it.
+    ["ctrl+z", UNDONE, { modsAfter: ["shift"] }, "hook-saw-none"],
+    ["ctrl+i", BOLD, { modsAfter: ["ctrl", "alt"] }, "hook-saw-none"],
+    ["ctrl+x", UNDONE, { modsAfter: ["win"] }, "hook-saw-none"],
+    ["ctrl+z", UNDONE, { modsAfter: null }, "hook-saw-none"],
+    // Clean before and after, but the hook saw another modifier go down and up around the key.
+    ["ctrl+y", UNDONE, { events: [SHIFT_DOWN, SHIFT_UP] }, "hook-saw-none"],
+    ["ctrl+u", BOLD, { events: [CTRL_DOWN, SHIFT_DOWN, SHIFT_UP, CTRL_UP] }, "hook-saw-none"],
+    // An injected one is no less held: Calc reads the state, not who posted it.
+    ["ctrl+z", UNDONE, { events: [{ ...SHIFT_DOWN, injected: true }] }, "hook-saw-none"],
+    // A Meta chord is sent as Ctrl: an extra Win is not its own.
+    ["meta+z", UNDONE, { modsBefore: ["win"], modsAfter: ["win"] }, "hook-saw-none"],
+  ] as const)(
+    "F1: %s, hook blind, its effect read (%j) with the modifiers %j: halts guest-chord-unverified (1306cebd: went on)",
+    async (key, effect, mods, modifier) => {
+      const r = await run(key, { ...BASE, ...effect, ...mods });
+      expect(r.code).toBe(HALT);
+      expect(r.trace.refusal?.code).toBe(UNVERIFIED);
+      expect(r.trace.agent.guest[0].actions[1].keyTrace).toMatchObject({
+        effectSeen: false,
+        ...(modifier === null ? {} : { modifier }),
+      });
+    },
+  );
+
+  it.each([
+    ["ctrl+z", UNDONE],
+    ["ctrl+y", UNDONE],
+    ["ctrl+x", { cellAfter: EMPTY, cellSame: false }],
+    ["ctrl+v", PASTED],
+    ["ctrl+a", PASTED],
+    ["ctrl+b", BOLD],
+    ["ctrl+i", BOLD],
+    ["ctrl+u", BOLD],
+    ["meta+z", UNDONE],
+  ] as const)(
+    "F1: %s, hook blind (no event recorded), its effect read with no modifier beyond its own held: still delivered",
+    async (key, effect) => {
+      // #1436 round 2 G1: the round-2 shape with the hook's own Ctrl down/up is no longer here.
+      // A hook that recorded any event was not blind, and now halts (the G1 rows below).
+      for (const mods of [
+        { modsBefore: [], modsAfter: [] },
+        { modsBefore: ["ctrl"], modsAfter: [] },
+        { modsBefore: [], modsAfter: ["ctrl"] },
+        { modsBefore: ["ctrl"], modsAfter: ["ctrl"] },
+      ]) {
+        const r = await run(key, { ...BASE, ...effect, ...mods });
+        expect([key, mods, r.code]).toEqual([key, mods, ON]);
+        expect(r.trace.refusal).toBeNull();
+        expect(r.trace.agent.guest[0].actions[1].keyTrace).toMatchObject({
+          modifier: "hook-saw-none",
+          effectSeen: true,
+        });
+      }
+    },
+  );
+
+  it("F1: chordEffectSeen reads the modifiers held: an extra one, or none read, is not the chord's effect", () => {
+    for (const key of ["ctrl+z", "ctrl+y", "ctrl+x", "ctrl+v"]) {
+      expect(seen(key, { ...UNDONE })).toBe(true);
+      expect(seen(key, { ...UNDONE, modsBefore: ["shift"] })).toBe(false);
+      expect(seen(key, { ...UNDONE, modsAfter: ["alt"] })).toBe(false);
+      expect(seen(key, { ...UNDONE, modsBefore: null })).toBe(false);
+      expect(seen(key, { ...UNDONE, modsAfter: null })).toBe(false);
+      expect(seen(key, { ...UNDONE, events: [SHIFT_DOWN] })).toBe(false);
+      expect(seen(key, { ...UNDONE, events: null })).toBe(false);
+      expect(seen(key, { ...UNDONE, modsBefore: ["ctrl"], modsAfter: ["ctrl"] })).toBe(true);
+    }
+    expect(seen("ctrl+a", { ...PASTED, modsBefore: ["win"] })).toBe(false);
+    expect(seen("ctrl+b", { ...BOLD, modsAfter: ["shift"] })).toBe(false);
+    // A chord with no effect rule stays null, whatever is held.
+    expect(seen("ctrl+c", { ...UNDONE, modsBefore: ["shift"] })).toBeNull();
+  });
+
+  // #1436 round 2 G1: the effect rule exists for one case only, a blind hook. Key probes 3 and 4
+  // showed a blind hook records no event at all for a delivered foreground key. A hook that
+  // recorded any event (a key, another key, any modifier, down or up, or events past the cap)
+  // was not blind: the hook-based verdicts decide, and the effect never lifts the halt. Ctrl
+  // with another key is another chord (Ctrl+Y is a redo, Ctrl+X and Ctrl+V change the cell,
+  // Ctrl+A leaves a range, Ctrl+I and Ctrl+U set the flag), and a plain Enter commits and moves
+  // the cursor, each an effect the rules accept.
+  const OTHER_DOWN = { key: "other", down: true, injected: true };
+  const OTHER_UP = { key: "other", down: false, injected: true };
+  const KEY_DOWN = { key: "key", down: true, injected: true };
+  const KEY_UP = { key: "key", down: false, injected: true };
+  const AROUND = [CTRL_DOWN, OTHER_DOWN, OTHER_UP, CTRL_UP];
+
+  it.each([
+    // The verifier's eight G1 rows.
+    ["ctrl+z", UNDONE, AROUND],
+    ["ctrl+y", UNDONE, AROUND],
+    ["ctrl+x", { cellAfter: EMPTY, cellSame: false }, AROUND],
+    ["ctrl+v", PASTED, AROUND],
+    ["ctrl+a", PASTED, AROUND],
+    ["ctrl+b", BOLD, AROUND],
+    ["ctrl+z", { cellSame: false, cellMoved: true }, [OTHER_DOWN, OTHER_UP]],
+    ["meta+z", UNDONE, AROUND],
+  ] as const)(
+    "G1: %s, its effect read (%j), the hook saw %j: halts guest-chord-unverified (61c2a64c: went on)",
+    async (key, effect, events) => {
+      const r = await run(key, { ...BASE, ...effect, events });
+      expect(r.code).toBe(HALT);
+      expect(r.trace.refusal?.code).toBe(UNVERIFIED);
+      expect(r.trace.agent.guest[0].actions[1].keyTrace).toMatchObject({
+        modifier: "hook-saw-none",
+        effectSeen: false,
+      });
+    },
+  );
+
+  /** One recorded event, or events past the cap, each with clean modifier readings. */
+  const NOT_BLIND = [
+    ["only Ctrl down", { events: [CTRL_DOWN] }],
+    ["only Ctrl up", { events: [CTRL_UP] }],
+    ["Ctrl down and up (round 2 lifted this)", { events: [CTRL_DOWN, CTRL_UP] }],
+    ["only Ctrl down, not injected", { events: [{ ...CTRL_DOWN, injected: false }] }],
+    ["only a `key` up", { events: [KEY_UP] }],
+    ["only an `other` down", { events: [OTHER_DOWN] }],
+    ["only an `other` up", { events: [OTHER_UP] }],
+    ["only a Shift up", { events: [SHIFT_UP] }],
+    ["no event kept, one past the cap", { events: [], overflow: 1 }],
+    ["one event kept and more past the cap", { events: [CTRL_DOWN], overflow: 40 }],
+  ] as const;
+  const EFFECTS = [
+    ["ctrl+z", UNDONE],
+    ["ctrl+y", UNDONE],
+    ["ctrl+x", { cellAfter: EMPTY, cellSame: false }],
+    ["ctrl+v", PASTED],
+    ["ctrl+a", PASTED],
+    ["ctrl+b", BOLD],
+    ["ctrl+i", BOLD],
+    ["ctrl+u", BOLD],
+    ["meta+z", UNDONE],
+  ] as const;
+
+  it.each(NOT_BLIND)(
+    "G1: the hook recorded %s (%j): no chord is lifted by its effect, each halts guest-chord-unverified",
+    async (_label, shape) => {
+      for (const [key, effect] of EFFECTS) {
+        const r = await run(key, { ...BASE, ...effect, ...shape });
+        expect([key, r.code]).toEqual([key, HALT]);
+        expect([key, r.trace.refusal?.code]).toEqual([key, UNVERIFIED]);
+        expect(r.trace.agent.guest[0].actions[1].keyTrace).toMatchObject({ effectSeen: false });
+      }
+    },
+  );
+
+  it("G1: chordEffectSeen is true only for a hook that recorded nothing (events empty, overflow 0)", () => {
+    for (const [key, effect] of EFFECTS) {
+      const sent = c1GuestKey(key).key;
+      expect([key, seen(sent, { ...effect })]).toEqual([key, true]);
+      for (const [label, shape] of NOT_BLIND)
+        expect([key, label, seen(sent, { ...effect, ...shape })]).toEqual([key, label, false]);
+      for (const events of [AROUND, [KEY_DOWN, KEY_UP], [OTHER_DOWN, OTHER_UP]])
+        expect([key, events, seen(sent, { ...effect, events })]).toEqual([key, events, false]);
+      // No overflow count read (the channel drops such a record; a hand-built one is not blind).
+      expect([key, seen(sent, { ...effect, overflow: null })]).toEqual([key, false]);
+      expect([key, seen(sent, { ...effect, events: null, overflow: null })]).toEqual([key, false]);
+    }
+  });
+
+  // #1436 round 1 N1: one-line pins.
+  it("N1: a `cell` record with no reading after the key is not seen, whatever comparison it claims", () => {
+    for (const cellSame of [false, true, null])
+      for (const cellMoved of [true, false, null])
+        expect(seen("ctrl+z", { cellAfter: null, cellSame, cellMoved })).toBe(false);
+  });
+
+  it("N1: an Alt-only chord is never judged by the Ctrl table", () => {
+    for (const key of ["alt+z", "alt+a", "alt+b", "alt+s", "option+y", "ctrl+alt+z"])
+      expect([key, chordProof(key)]).toEqual([key, "hook"]);
+  });
+
+  it("a trace record off the closed lists has no readings: the chord halts, whatever it claims", async () => {
+    const r = await run("ctrl+z", { ...BASE, cellAfter: EMPTY, cellSame: false, caretAfter: 7 });
+    expect(r.code).toBe(HALT);
+    expect(r.trace.refusal?.code).toBe(UNVERIFIED);
+    expect(r.trace.agent.guest[0].actions[1].keyTrace).toBeNull();
+  });
+
+  it("the effect never overrides the hook seeing the wrong modifiers: `dropped` with the undo read halts guest-chord-modifiers-wrong", async () => {
+    const dropped = [
+      { key: "key", down: true, injected: true },
+      { key: "key", down: false, injected: true },
+    ];
+    const r = await run("ctrl+z", { ...BASE, events: dropped, cellAfter: EMPTY, cellSame: false });
+    expect(r.code).toBe(HALT);
+    expect(r.trace.refusal?.code).toBe("guest-chord-modifiers-wrong");
+    expect(r.trace.agent.guest[0].actions[1].keyTrace).toMatchObject({
+      modifier: "dropped",
+      // #1436 round 3: the hook recorded events, so it was not blind: the effect does not count
+      // (round 2 logged true here, its N2).
+      effectSeen: false,
+    });
   });
 });
