@@ -920,31 +920,45 @@ report["shim"]["refusedNotCounted"] = [
 ]
 
 
-def bad_relay(answer):
-    """A relay socket that answers one request with ``answer`` bytes (a broken adapter)."""
+def bad_relay_result(answer):
+    """Run ``shim.relay`` once against a relay socket that answers with ``answer`` bytes."""
     folder = tempfile.mkdtemp(prefix="myco-bad-relay-")
     path = os.path.join(folder, "relay.sock")
     srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    srv.settimeout(30)
     srv.bind(path)
     srv.listen(1)
 
     def serve():
-        conn, _ = srv.accept()
-        with conn, srv:
-            # Wait for the client's write shutdown before sending and closing the reply.
-            while conn.recv(65536):
-                pass
-            conn.sendall(answer)
+        with srv:
+            try:
+                conn, _ = srv.accept()
+            except OSError:
+                return
+            with conn:
+                # Wait for the client's write shutdown before sending and closing the reply.
+                while conn.recv(65536):
+                    pass
+                conn.sendall(answer)
 
-    threading.Thread(target=serve, daemon=True).start()
-    out = shim.relay(path, "run-1", "screenshot", {})
-    shutil.rmtree(folder, ignore_errors=True)
-    return out["content"][0]["text"]
+    thread = threading.Thread(target=serve, daemon=True)
+    thread.start()
+    try:
+        return shim.relay(path, "run-1", "screenshot", {})
+    finally:
+        thread.join(timeout=5)
+        shutil.rmtree(folder, ignore_errors=True)
+
+
+def bad_relay(answer):
+    """A relay socket that answers one request with ``answer`` bytes (a broken adapter)."""
+    return bad_relay_result(answer)["content"][0]["text"]
 
 
 report["shim"]["relayFaults"] = {
     "notJson": bad_relay(b"<html>"),
     "notResult": bad_relay(b'{"content": "x", "isError": false}'),
+    "empty": bad_relay(b""),
     "codes": list(shim.RELAY_FAULT_CODES),
 }
 # A relay fault latches: no later call is relayed, and each gets the same code.
@@ -957,6 +971,16 @@ report["shim"]["latched"] = {
     "next": s3.call("computer", {"action": "left_click", "coordinate": [1, 1]}),
     "relayed": len(_latch_sent),
     "steps": s3.steps,
+}
+_malformed_sent = []
+s4 = shim.Shim("/relay", "run-1", 5, send=lambda *a: _malformed_sent.append(a) or (
+    bad_relay_result(b"<html>") if len(_malformed_sent) == 1
+    else {"content": [], "isError": False}))
+report["shim"]["latchedMalformed"] = {
+    "first": s4.call("screenshot", {}),
+    "next": s4.call("computer", {"action": "left_click", "coordinate": [1, 1]}),
+    "relayed": len(_malformed_sent),
+    "steps": s4.steps,
 }
 # The adapter reads relay faults from the session's tool results only, never the model's text.
 report["relayFaultParse"] = {
