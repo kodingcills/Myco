@@ -81,6 +81,7 @@ Read AGENTS.md too; it is imported here:
   - Never relabel existing issues.
   - Never post "TO FILE" comments.
 - Builders list follow-ups in their Ready post. The coordinator files them unless the brief says otherwise.
+- Every new issue's first line is `Purpose: …`. It names the M2 item it serves (an R1 to R8 row, the corrections A/B row, a track, or an integrity item in `docs/product/m2-plan-draft.md`) and what breaks or stays unproven without it. Do not file an issue you cannot tie to an M2 need (see §11).
 
 ## 9. Review and merge flow
 
@@ -96,8 +97,19 @@ Read AGENTS.md too; it is imported here:
 - Before posting "## Ready for round N @ <sha8>", run `pnpm exec tsx scripts/strip-attribution-footer.ts --pr <n>` to strip tooling-added attribution footers from the PR body and comments (`--dry-run` to preview); run it once more right after the Ready comment.
 - After posting "## Ready for round N @ <sha8>" or "## Round N changes @ <sha8>", freeze: push nothing more until a verdict.
 - A verifier is fresh and independent. It runs the revert check, re-runs the builder's mutants, adds its own, and posts exactly one "Verifier round N @ <sha8>: PASS|FAIL" comment.
+- A verifier FAILs any changed file or hunk that goes beyond the brief's `Purpose:` line (see §11). This does not apply to the purpose's own tests, docs the purpose must correct, or sync merges of main.
 
 ## 10. For whoever writes briefs
 
 - The first line of every brief is a short task title, such as `#856 Track I builder` or `#827 round-2 verifier`. The session is named from that line.
-- After the title, a brief says "Follow CLAUDE.md" and adds only task-specific rules.
+- The second line is `Purpose: …`, naming the M2 need the task serves (see §11).
+- After that, a brief says "Follow CLAUDE.md" and adds only task-specific rules.
+
+## 11. Every piece of work has an M2 purpose
+
+Tiffany, 2026-11-30: every Myco PR, issue, test, doc and agent session must have an explicit, clear purpose tied to the M2 goal (`docs/product/m2-plan-draft.md`). No work for its own sake.
+
+- **Builders:** stay inside the brief's `Purpose:` line. Unrelated cleanup, extra features, drive-by refactors and docs the purpose does not need stay out of the PR. List them as follow-ups instead.
+- **New tests:** each new test pins behaviour that an M2 row, track or integrity result depends on.
+- **New issues:** each one opens with a `Purpose:` line (§8).
+- **Work with no M2 tie:** it is closed, folded into the item it duplicates, or marked deferred. No builder starts on it.
