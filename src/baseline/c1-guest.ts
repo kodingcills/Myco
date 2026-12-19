@@ -372,9 +372,14 @@ export async function pingAgent(
  *  1-4. `44,34,76,1`: comma-separated, `"` quoted, UTF-8, from row 1 (the R1 capture path's
  *       four tokens, `calcOpenArgv`, `src/pilot/vm-capture.ts`).
  *  5.   `1/2/2/2/3/2/4/2/5/2`: columns 1 to 5 (every fixture column) imported as Text, so each
- *       cell keeps the seed's text and a value typed into it stays the text typed. Without it
- *       Calc read the salary column as currency numbers and saved `$47632.76` as
- *       `"$47,632.76"` (#1425, run r15).
+ *       cell keeps the seed's text and Calc does not reformat a value typed into it. Without
+ *       it Calc read the salary column as currency numbers and saved `$47632.76` as
+ *       `"$47,632.76"` (#1425, run r15). Text columns are open to Calc's AutoInput, though:
+ *       with it on, typed text that is a strict prefix of another entry in its column is
+ *       completed (`60` in qty saved `606`, `2020` in joined saved `2020-0`). A typed value
+ *       stays the text typed only because the plan run's Calc profile turns AutoInput off
+ *       (`C1_PLAN_CALC_PROFILE_XCU`, src/planner/c1-guest.ts, #1428). A Calc launched without
+ *       that profile would still auto-complete.
  *  6.   `1033`: English (USA), so nothing depends on the guest's locale.
  *  7.   `false`: export does not quote every text cell. Unset, Calc quoted them all (r15).
  *  8.   `false`: no special-number detection (Text columns detect nothing anyway).

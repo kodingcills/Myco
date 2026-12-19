@@ -1508,8 +1508,11 @@ the plan run now launches each step's Calc on its own user profile,
 launch; the rest of the folder (toolbar layout, autocorrect, backups) persists between steps.
 It sets `WarnAlienFormat` off, so every way the model saves (Ctrl+S, the File menu, the toolbar
 button) writes the working copy in its own format with no prompt; the profile
-is new, so it also turns off the first-start wizard and the tip-of-the-day dialog. The same three
-settings as the fleet desktop's profile. A profile that does not land byte for byte halts
+is new, so it also turns off the first-start wizard and the tip-of-the-day dialog. These are the
+same three settings as the fleet desktop's profile. It also turns Calc's AutoInput off (#1428):
+the CSV filter reads every column as text, and with AutoInput on Calc completed a typed prefix of
+another entry in its column (`60` in qty saved `606`, `2020` in joined saved `2020-0`; local
+repro `scripts/c1-autoinput-repro.ts`). A profile that does not land byte for byte halts
 `guest-setup-stage`. The harness still never saves (it stages, opens, observes, delivers the
 model's actions and reads the file back; between steps it ends Calc without saving), and the
 policy's `destructive-limit` still counts each Save chord once. R1 answers the prompt inside its
