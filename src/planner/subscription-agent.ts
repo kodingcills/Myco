@@ -19,9 +19,10 @@
  *    served model must be the requested one (`planner-model-mismatch`), and the myco-gate arm's
  *    one classifier (`subscription-faults.ts`) classes every call that did not complete normally.
  *
- * Only the prompt and the decoder differ from the hcu+shell arm: the user message is the C1
- * arm's prompt (`PROMPT`, the one `createPlanner` sends) with the step's instruction as `Task:`,
- * and a reply is decoded the way `createPlanner` decodes one (`decisionFromReply`, with its
+ * Only the prompt and the decoder differ from the hcu+shell arm: the user message is the planner
+ * route's prompt (`PLANNER_PROMPT`, the one `liveModelClient` has `createPlanner` send) with the
+ * step's instruction as `Task:` and the turn's closed codes after it (`turnText`, #1434), and a
+ * reply is decoded the way `createPlanner` decodes one (`decisionFromReply`, with its
  * 4096-character limit). The fail-closed "clean result with no decision that names a quota /
  * billing / auth fault halts" rule is asked of that same decoder.
  *
@@ -70,12 +71,13 @@ import {
   streamJsonUserMessage,
 } from "../baseline/hcu-shell-live/planner.ts";
 import type { Action, Claim } from "../baseline/index.ts";
-import { PROMPT, SONNET } from "../baseline/planner.ts";
+import { SONNET, turnText } from "../baseline/planner.ts";
 import { CHILD_ENV_ALLOWLIST, type SpawnFn, subscriptionPreflight } from "../pilot/claude-cli.ts";
 import type { LiveDesktopFactory } from "./live-agent.ts";
 import {
   type ComputerUseModel,
   decisionFromReply,
+  PLANNER_PROMPT,
   type RealAgentBackend,
   type RealAgentKind,
 } from "./real-agent.ts";
@@ -110,7 +112,7 @@ const MAX_REPLY_CHARS = 4096;
  */
 export const SUBSCRIPTION_ROUTE_DIFFERENCES: readonly string[] = [
   "transport: one headless Claude Code call per turn on the Claude subscription (claude -p --input-format stream-json --output-format stream-json --verbose, the hcu+shell arm's PLANNER_ARGV), where the API route makes POST /v1/messages calls with a key from --secrets-file",
-  "prompt: the user message is the API route's, byte for byte (the C1 PROMPT, then the step instruction as Task:); but Claude Code adds its own default system prompt, which the API route does not send",
+  "prompt: the user message is the API route's, byte for byte (the planner route's PLANNER_PROMPT, then the step instruction as Task:, then SAVE_TAKEN on its own line on the turn after a taken Save); but Claude Code adds its own default system prompt, which the API route does not send",
   "model id: both request claude-sonnet-5-5; this route also checks the model the CLI reports on its system/init event on every call (planner-model-mismatch halts), which the API route does not read back",
   "output ceiling: 1024 tokens on both, set here by CLAUDE_CODE_MAX_OUTPUT_TOKENS in the child's environment, on the API route by max_tokens. A reply flagged as cut off is a harness fault on both, whatever its text decodes to, but they end differently in plan run: the API route's planner throws on stop_reason max_tokens and on output tokens above the ceiling, and plan run ends that step AGENT_FAILED (exit 8), its bucket for every failed call; this route halts planner-output-truncated (exit 11, no outcome) when a reply carries stop_reason max_tokens on its result or any assistant event, or reports output tokens above the ceiling, before any decision is executed. A decided reply at exactly the ceiling without max_tokens is the agent's decision on both; a reply with no decision at exactly the ceiling also halts here (the API route's planner returns it as no decision). What the real CLI emits at the ceiling is unverified until the first real run records a fixture",
   "stop reasons on a decided reply: a reply that decodes to a decision and ends with any stop reason other than refusal or max_tokens (pause_turn, or one this route does not know) is the agent's decision, as on the API route, whose planner has no rule for them; only a reply with no decision halts planner-stop-reason-unknown",
@@ -370,14 +372,15 @@ export function openSubscriptionModel(opts: SubscriptionModelOptions): Subscript
       halt: halt === undefined ? null : { code: halt.code, detail: halt.message },
     }),
     model: {
-      async act(instruction, screenshot) {
+      async act(instruction, screenshot, codes = []) {
         // A halted model makes no further call.
         if (halt !== undefined) throw halt;
         // The message is built by the harness from the harness's own screenshot, before any
-        // call: a throw here is a harness fault, never the agent's (CLAUDE.md section 6).
+        // call: a throw here is a harness fault, never the agent's (CLAUDE.md section 6). Its
+        // text is the API route's, byte for byte (`turnText`, #1434).
         let input: string;
         try {
-          input = streamJsonUserMessage(screenshot, `${PROMPT}\nTask: ${instruction}`);
+          input = streamJsonUserMessage(screenshot, turnText(PLANNER_PROMPT, instruction, codes));
         } catch {
           return stop(
             "planner-input-unbuildable",

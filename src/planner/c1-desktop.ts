@@ -1369,7 +1369,13 @@ function c1Desktop(
         throw c1HarnessFault("guest-chord-unverified");
       // #1430: a Save chord went through; the next screenshot is the one the agent sees after it.
       if (isSave) savedAt = log.actions.length;
-      return { outcome: outcome as CuaOutcome, writes };
+      // #1434: a Save the save check judged taken (the guest log's `saveTaken: true`) is the only
+      // one reported; the agent's next turn carries `SAVE_TAKEN`. Unjudged or not taken: nothing.
+      return {
+        outcome: outcome as CuaOutcome,
+        writes,
+        ...(saveTaken === true ? { saveTaken: true as const } : {}),
+      };
     },
   };
 }
