@@ -133,34 +133,45 @@ jobs:
       - name: Lint workflows (actionlint)
         run: /tmp/actionlint -shellcheck= -pyflakes=
 
-  # `check (ubuntu-latest)`. The macOS side of the same required check is split in two
-  # (#757): `check-macos-shard` does the work, `check-macos` reports `check (macos-latest)`.
-  check:
+  # #1268 part 2: the ubuntu work of `check`, split over two runners just like
+  # `check-macos-shard` (#757, #1238). After #1269 raised the unsharded ubuntu timeout
+  # from 25 to 35 minutes (main ran 1169-1481 s against the 1500 s limit on 2026-12-10
+  # and passing PRs were cancelled at 25), main grew to 1168-1608 s (26m48s) and PRs
+  # reached 1746 s (29m06s) by 2026-12-16. Each shard runs every step of the check suite
+  # verbatim, with the full-suite `Test` split by measured ubuntu duration per file
+  # (test/setup/duration-sequencer.ts + test/setup/ubuntu-shard-timings.json), and shard 1
+  # also runs the forked s0 launcher test and schema validation. Narrow modes run their
+  # small sets in full on both shards. Not required by name: `check` below reports the
+  # unchanged required `check (ubuntu-latest)` from these results. Pinned by
+  # test/ci-check-timeout.test.ts, test/ci-hygiene/test_ci_plan.py,
+  # test/ci-workflow-guard.test.ts and (the partition) test/ci-shard-partition.test.ts.
+  check-ubuntu-shard:
+    name: check shard ${{ matrix.shard }}/2 (ubuntu-latest)
     needs: plan
     # Skipped at the job level only on a successful plan whose mode is exactly `affected`
-    # (a draft PR; `check-affected` runs instead). A skipped matrix job reports as
-    # "check (${{ matrix.os }})", never as `check (ubuntu-latest)`, so the required check
-    # stays unreported for that commit and the draft cannot merge on that run. Marking it
-    # ready starts a run that is never `affected` (#678). Every other plan result or mode,
-    # a failed or garbled plan included, starts this job.
+    # (a draft PR; `check-affected` runs instead). Every other plan result or mode, a
+    # failed or garbled plan included, starts this job.
     if: ${{ !cancelled() && (needs.plan.result != 'success' || needs.plan.outputs.mode != 'affected') }}
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest]
-    runs-on: ${{ matrix.os }}
+        shard: [1, 2]
+    runs-on: ubuntu-latest
     # TIF-256: a timeout fails a hang loudly, as "timed out" in the step that hung. It does
     # not cover queue time: a job no runner picks up is cancelled by GitHub; re-run it by
-    # hand (docs/ci.md, TIF-256). This job and the macOS shards below had 15 (#747, #757);
-    # #1029 raised it to 25 so the pc-v1 R5 shards fit under this required check (lead
-    # ruling 11-30), and #1000 raised the shards to 25 for runner contention. #1268 raised
-    # it to 35: on main it ran 1169-1481 s against the 1500 s limit (2026-12-10), and PRs
-    # whose tests all passed were cancelled at 25. Sharding this job is a later follow-up.
-    # Pinned by test/ci-check-timeout.test.ts.
+    # hand (docs/ci.md, TIF-256). The ubuntu check and the macOS shards below had 15
+    # (#747, #757); #1029 raised ubuntu to 25 so the pc-v1 R5 shards fit under this
+    # required check (lead ruling 11-30), and #1000 raised the macOS shards to 25 for
+    # runner contention. #1268 (#1269) raised ubuntu to 35 after main ran 1169-1481 s
+    # against the 1500 s limit (2026-12-10) and passing PRs were cancelled at 25; #1268
+    # part 2 shards ubuntu across two runners (2026-12-16: main 1168-1608 s, PRs up to
+    # 1746 s) and keeps 35 as headroom. Pinned by test/ci-check-timeout.test.ts.
     timeout-minutes: 35
     # #715 (RS-04): the replay page check runs Chromium under vitest. Browsers live where the
     # `viewer verdict budget` job keeps them (gitignored), under the same cache key.
     env:
+      SHARD: ${{ matrix.shard }}
+      SHARDS: 2
       PLAYWRIGHT_BROWSERS_PATH: ${{ github.workspace }}/.playwright-browsers
     steps:
       - name: CI plan
@@ -294,9 +305,17 @@ jobs:
       - name: Lint
         if: env.MODE != 'docs'
         run: pnpm lint
+      # `pnpm test` (package.json), split: the first command's files by `--shard`, the
+      # other two on shard 1 only. test/ci-hygiene/test_ci_plan.py runs this step
+      # for each shard with a stub pnpm and compares the commands with `pnpm test`.
       - name: Test
         if: env.MODE == 'full'
-        run: pnpm test
+        run: |
+          pnpm exec vitest run --exclude test/discovery/s0-live-launcher.test.ts --shard "$SHARD/$SHARDS"
+          if [ "$SHARD" = 1 ]; then
+            pnpm exec vitest run --pool=forks --no-file-parallelism test/discovery/s0-live-launcher.test.ts
+            pnpm schema-validate
+          fi
       - name: Test (targeted, files related to the change)
         if: env.MODE == 'targeted'
         env:
@@ -327,6 +346,32 @@ jobs:
       - name: Build
         if: env.MODE != 'docs'
         run: pnpm build
+
+  # #1268 part 2: the required check `check (ubuntu-latest)`, reported from the ubuntu
+  # shards' results (same pattern as `check-macos`, #757). It passes only when
+  # `needs.check-ubuntu-shard.result` is exactly `success`, which GitHub sets only when
+  # every shard succeeded: a failed, cancelled, timed-out or skipped shard fails it. It
+  # keeps job id `check` (no `name:`) with matrix `os: [ubuntu-latest]`, so it reports
+  # `check (ubuntu-latest)` when run and stays unreported in a draft's `affected` run
+  # (#678).
+  check:
+    needs: [plan, check-ubuntu-shard]
+    if: ${{ !cancelled() && (needs.plan.result != 'success' || needs.plan.outputs.mode != 'affected') }}
+    strategy:
+      matrix:
+        os: [ubuntu-latest]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Every ubuntu shard passed
+        env:
+          SHARDS_RESULT: ${{ needs.check-ubuntu-shard.result }}
+        run: |
+          echo "check shard 1/2 and 2/2 (ubuntu-latest): '$SHARDS_RESULT'"
+          if [ "$SHARDS_RESULT" != "success" ]; then
+            echo "::error::an ubuntu shard did not succeed ('$SHARDS_RESULT'): failed, cancelled, timed out or skipped"
+            exit 1
+          fi
 
   # #757 (step 2 of #747): the macOS work of `check`, split over two runners. On one
   # macOS runner the job took 11-14 min on plain main by 2026-11-27 and hit the 15-min

@@ -17,8 +17,9 @@ nothing is skipped or fails for lack of one.
 | `ci.yml` | `ci plan (path classes)` | yes | no |
 | `ci.yml` | `secret scan (gitleaks)` | yes | yes |
 | `ci.yml` | `ci hygiene (workflows)` | yes | no |
-| `ci.yml` | `check (ubuntu-latest)`, `check (macos-latest)` | yes (every run except a draft's `affected` run) | yes |
-| `ci.yml` | `check shard 1/2 (macos-latest)`, `check shard 2/2 (macos-latest)` | yes (same condition as `check`); `check (macos-latest)` reports their result ([macOS check shards](#macos-check-shards)) | no, by name |
+| `ci.yml` | `check (ubuntu-latest)`, `check (macos-latest)` | yes (every run except a draft's `affected` run); report their shards' result ([Check shards](#check-shards)) | yes |
+| `ci.yml` | `check shard 1/2 (ubuntu-latest)`, `check shard 2/2 (ubuntu-latest)` | yes (same condition as `check`); `check (ubuntu-latest)` reports their result ([Check shards](#check-shards)) | no, by name |
+| `ci.yml` | `check shard 1/2 (macos-latest)`, `check shard 2/2 (macos-latest)` | yes (same condition as `check`); `check (macos-latest)` reports their result ([Check shards](#check-shards)) | no, by name |
 | `ci.yml` | `check affected (ubuntu-latest)` | only a draft PR's `affected` run ([Draft PRs](#draft-prs-affected-mode)) | no, by design |
 | `ci.yml` | `myco-agent tests (ubuntu-latest)` | yes | yes |
 | `ci.yml` | `runtime guest agent tests (ubuntu-latest)` | yes | yes |
@@ -35,7 +36,7 @@ nothing is skipped or fails for lack of one.
 | `tif-170-race-diagnostics.yml` | `race x1` | only when the PR touches its paths | no |
 | `macos-post-merge.yml` | `myco-agent tests (macos-latest)`, `newcomer path (macos-latest)` | never (pushes to `main` and nightly only) | no |
 
-- **Check: a browser for the replay page check.** `check`, both macOS check shards and
+- **Check: a browser for the replay page check.** Both ubuntu and macOS check shards and
   `check affected` install
   Chromium (headless shell) before any test step, in every mode, with the same cache and
   install as the viewer verdict budget job: `test/watch/scrubber-e2e.test.ts` (RS-04,
@@ -474,8 +475,9 @@ the one that counts.
 
 ## Job timeouts
 
-`check (ubuntu-latest)` has `timeout-minutes: 35`, each macOS check shard has 35,
-`check (macos-latest)` (which only reads the shards' result) has 5, and
+Each ubuntu check shard has `timeout-minutes: 35`, each macOS check shard has 35,
+`check (ubuntu-latest)` and `check (macos-latest)` (which only read their shards' result)
+each have 5, and
 `myco-agent tests` has 10. By 2026-11-27 the unsharded macOS `check` took 11-14 min on
 plain `main` and was cancelled at the 15-min limit (once on `main`, twice on #711); #747 step 1 (#758) raised it to 25
 as a stopgap, and step 2 (#757) split it into shards, each back under the original 15.
@@ -490,76 +492,85 @@ shard failure still blocks the merge. Its name and branch protection are unchang
 On 2026-12-09 the macOS shards were unbalanced: on `main` shard 1 ran 13-15 min and
 shard 2 22-25 min, and shard 2 timed out at 25 (as did docs-only PRs). #1238 part 1
 raised each shard to 35 until part 2 rebalances them by measured duration. Part 2 (the
-duration split under "macOS check shards" below) keeps 35 as headroom; lowering it is a
+duration split under "Check shards" below) keeps 35 as headroom; lowering it is a
 separate decision, once main's shards have shown their new times.
 On 2026-12-10 `check (ubuntu-latest)` on `main` ran 1169-1481 s against its 1500 s
 (25 min) limit, and PRs whose tests all passed (#1261, #1262) were cancelled at 25.
-#1268 raised it to 35 (outer-loop ruling). Its name and branch protection are unchanged;
-no test is retried or skipped. Sharding the ubuntu suite, as #757 did for macOS, is a
-later follow-up.
+#1268 (#1269) raised it to 35 (outer-loop ruling). By 2026-12-16 `check (ubuntu-latest)`
+on `main` ran 1168-1608 s (26m48s; 9 of 10 runs over 20 min) and PRs reached 1746 s
+(29m06s), so #1268 part 2 splits ubuntu across two duration-balanced shards (`check-ubuntu-shard`,
+35 min headroom) while `check` reports the unchanged `check (ubuntu-latest)` (5 min).
+Its name and branch protection are unchanged; no test is retried or skipped.
 
 From 2026-11-23 to 11-25, macOS `myco-agent tests` took at most 0.9 min. A hang ends
 as "timed out" in the step that hung, not as an unexplained cancel. `viewer-perf` keeps
 20. A timeout counts from when a runner starts the job, so it never covers queue time.
 
-## macOS check shards
+## Check shards
 
 **Why.** On one macOS runner (3 CPUs, so 2 vitest workers) the whole `check` took 13.4 min
 on `main` (run 46108755963; `pnpm test` alone 12.5 min) and up to 17 min after #758, with
 the slowest test files no slower than on ubuntu. The time is the suite's size over two
 workers, not a few slow macOS tests, so #757 splits the work instead of moving suites off
-macOS. No test leaves macOS.
+macOS. No test leaves macOS. By 2026-12-16 the unsharded ubuntu `check` had grown to
+1168-1608 s on `main` (median vitest file sum 3215 s across 578 files) and up to 1746 s on
+PRs, so #1268 part 2 splits ubuntu the same way (`check-ubuntu-shard` + `check`). No test
+leaves ubuntu either.
 
-**How.** `check-macos-shard` (`check shard 1/2 (macos-latest)`, `check shard 2/2
-(macos-latest)`) runs every step of `check`, unchanged, except the full-suite `Test`: there
-`vitest run --shard k/2` gives each shard part of the same test files (a partition: each
-file runs in exactly one shard), and shard 1 also runs the rest of `pnpm test` (the forked
-s0 launcher test and `pnpm schema-validate`, under half a minute together). Narrow modes run their small sets in
-full on both shards. `check-macos` reports the required `check (macos-latest)` on an ubuntu
-runner: it passes only when `needs.check-macos-shard.result` is exactly `success`, which
-GitHub sets only when every shard succeeded, so a failed, cancelled, timed-out or skipped
-shard fails it. It is a matrix job with the same condition as `check`, so in a draft's
-`affected` run it is skipped under the unexpanded name and the required name stays
-unreported.
+**How.** `check-ubuntu-shard` (`check shard 1/2 (ubuntu-latest)`, `check shard 2/2
+(ubuntu-latest)`) and `check-macos-shard` (`check shard 1/2 (macos-latest)`, `check shard
+2/2 (macos-latest)`) run the exact same steps verbatim, with the full-suite `Test` step
+split by `vitest run --shard k/2` (a partition: each file runs in exactly one shard), and
+shard 1 also runs the rest of `pnpm test` (the forked s0 launcher test and `pnpm
+schema-validate`, under half a minute together). Narrow modes run their small sets in
+full on both shards. `check` and `check-macos` report the unchanged required
+`check (ubuntu-latest)` and `check (macos-latest)` on ubuntu runners: each passes only
+when its shard job's `result` is exactly `success`, which GitHub sets only when every
+shard succeeded, so a failed, cancelled, timed-out or skipped shard fails it. Both are
+matrix jobs with the same condition as the shards, so in a draft's `affected` run they
+are skipped under non-required names and the required names stay unreported.
 
-**Which files each shard runs (#1238).** vitest's own `--shard` cuts the files by path hash
-into equal counts, which on `main` gave shard 2 2407 s of test time and shard 1 1256 s
-(medians of 4 runs each, 2026-12-09), so shard 2 ran 22-25 min against shard 1's 13-16.
-`vitest.config.ts` therefore sets `test/setup/duration-sequencer.ts`, which replaces only
-the split (`shard()`; run order is vitest's own and nothing changes without `--shard`):
-files listed in `test/setup/macos-shard-timings.json` (median macOS time per file from
-main's shard logs) go longest first to the shard with the least time so far, and files
-not listed there (new since the timings were taken) are split among themselves by
-vitest's hash rule. With no readable timings file it is vitest's split, file for file.
-With the committed timings each shard has about 1823 s. `test/ci-shard-partition.test.ts`
-asks vitest for the file list the shards' command sees and checks that the configured
-sequencer's shards are exactly that list with no overlap, for 2 shards and others, plus
-both fallbacks and the balance. Refresh the timings when the shards drift apart: save
-both shards' logs of a few full runs on `main` with `gh run view --job <id> --log` and
-run `python3 scripts/macos-shard-timings.py <logs>`.
+**Which files each shard runs (#1238, #1268).** vitest's own `--shard` cuts the files by
+path hash into equal counts, which on `main` gave macOS shard 2 2407 s of test time and
+shard 1 1256 s (medians of 4 runs each, 2026-12-09), so shard 2 ran 22-25 min against
+shard 1's 13-16. `vitest.config.ts` therefore sets `test/setup/duration-sequencer.ts`,
+which replaces only the split (`shard()`; run order is vitest's own and nothing changes
+without `--shard`): files listed in the platform's timings file
+(`test/setup/ubuntu-shard-timings.json` on Linux, `test/setup/macos-shard-timings.json`
+otherwise; median per-file times from `main`'s CI logs) go longest first to the shard
+with the least time so far, and files not listed there (new since the timings were taken)
+are split among themselves by vitest's hash rule. With no readable timings file it is
+vitest's split, file for file. With the committed timings each macOS shard has about
+1823 s and each ubuntu shard about 1603 s. `test/ci-shard-partition.test.ts` asks vitest
+for the file list the shards' command sees and checks that the configured sequencer's
+shards are exactly that list with no overlap, for 2 shards and others, plus both
+fallbacks and the balance of both timings files. Refresh the timings when the shards
+drift apart: save the logs of a few full runs on `main` with `gh run view --job <id> --log`
+and run `python3 scripts/macos-shard-timings.py <logs>` (or `--platform ubuntu <logs>`).
 
-**Pinned by** `test/ci-check-timeout.test.ts` (names, matrices, timeouts, the shard count)
-and `test/ci-hygiene/test_ci_plan.py` (the shards' steps equal `check`'s; the `Test` step,
-run with a stub `pnpm` for each shard, adds up to exactly `pnpm test`; the report fails on
-every result but `success`). Both jobs, the shards' `Test` step and the report step have
-an exact key set. Every key and every `run` text of `check`, of the shards, of the
-report and of the plan job they read (#837) is pinned verbatim, so a pipe, `|| true` or a new `if:` on any of their steps fails
-the hygiene tests. Each executed step runs under the shell the runner would use: with no
-`shell:` declared that is `bash -e {0}`, which has no `pipefail` (`cmd | tee log` passes
-when `cmd` fails); only an explicit `shell: bash` adds it. Every `run` step of `check` and
-of each shard is executed once per command it calls (stub `pnpm`, `npm`, `sudo`), with only
-that command failing, and must fail every time. A `${{ }}` in a `run` text (the Chromium
-install's `runner.os` switch) is first replaced by the fixed value GitHub gives it on that
-job's runner (`--with-deps` on ubuntu, nothing on macOS), and the tests assert that
-rendering; an expression with no listed rendering fails them. No required job,
-no job it needs and none of their steps may carry `continue-on-error` or a `shell`
-override, nor may a job or workflow `defaults` set a shell (the same for the `attribution
-guard` workflow): either could turn a failure green. The workflow loader refuses a
-repeated key, so a second `if:` cannot hide from these pins. That GitHub sets `success`
-only when every shard succeeded is GitHub's documented behaviour, not something these
-tests can execute; on run 46199769827 both shards failed and the report failed. These
-pins run in `ci hygiene (workflows)`, which is not one of the six required checks: a PR
-that breaks one turns that job red, and a reviewer must not merge past it.
+**Pinned by** `test/ci-check-timeout.test.ts` (names, matrices, timeouts, both shard counts)
+and `test/ci-hygiene/test_ci_plan.py` (ubuntu and macOS shards' steps are identical and
+pinned verbatim; the `Test` step, run with a stub `pnpm` for each shard, adds up to
+exactly `pnpm test`; both report jobs fail on every result but `success`). Both shard
+jobs, both report jobs, the shards' `Test` step and each report step have an exact key
+set. Every key and every `run` text of the shards, of the reports and of the plan job
+they read (#837) is pinned verbatim, so a pipe, `|| true` or a new `if:` on any of their
+steps fails the hygiene tests. Each executed step runs under the shell the runner would
+use: with no `shell:` declared that is `bash -e {0}`, which has no `pipefail` (`cmd |
+tee log` passes when `cmd` fails); only an explicit `shell: bash` adds it. Every `run`
+step of each shard is executed once per command it calls (stub `pnpm`, `npm`, `sudo`),
+with only that command failing, and must fail every time. A `${{ }}` in a `run` text (the
+Chromium install's `runner.os` switch) is first replaced by the fixed value GitHub gives
+it on that job's runner (`--with-deps` on ubuntu, nothing on macOS), and the tests assert
+that rendering; an expression with no listed rendering fails them. No required job, no
+job it needs and none of their steps may carry `continue-on-error` or a `shell` override,
+nor may a job or workflow `defaults` set a shell (the same for the `attribution guard`
+workflow): either could turn a failure green. The workflow loader refuses a repeated key,
+so a second `if:` cannot hide from these pins. That GitHub sets `success` only when every
+shard succeeded is GitHub's documented behaviour, not something these tests can execute;
+on run 46199769827 both shards failed and the report failed. These pins run in `ci hygiene
+(workflows)`, which is not one of the six required checks: a PR that breaks one turns
+that job red, and a reviewer must not merge past it.
 
 **Files written at install time (#835).** The pins check the `package.json` scripts the
 steps call, their `pre`/`post` hooks and that no `.npmrc` is committed. They also cover
