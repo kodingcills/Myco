@@ -44,7 +44,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { afterAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { R1_ROUTE_MODULES } from "../../scripts/r1-launch.ts";
 import { sha256Hex } from "../../src/benchmark/upstream/import.ts";
 import {
@@ -86,8 +86,17 @@ import {
   TASK,
 } from "./upstream-r1-launch-fakes.ts";
 
-const work = mkdtempSync(join(tmpdir(), "myco-r1-launch-e2e-"));
-afterAll(() => rmSync(work, { recursive: true, force: true }));
+let work: string | undefined;
+beforeAll(() => {
+  work = mkdtempSync(join(tmpdir(), "myco-r1-launch-e2e-"));
+});
+afterAll(() => {
+  if (work !== undefined) rmSync(work, { recursive: true, force: true });
+});
+function workDir(): string {
+  if (work === undefined) throw new Error("work dir not initialized");
+  return work;
+}
 let n = 0;
 
 /** The modules the patched runner imports beyond the launcher's own (the operator command's list). */
@@ -111,10 +120,11 @@ const launchOpts = (osworldDir: string, resultsRoot: string): R1TrialLaunch => (
 
 /** Launch one trial through `run` (the fake patched runner by default). */
 function launch(run?: (inv: RunnerInvocation) => number) {
-  const base = join(work, `trial-${n++}`);
+  const root = workDir();
+  const base = join(root, `trial-${n++}`);
   const results = join(base, "results-root");
-  const runner = patchedRunner(work);
-  const out = launchR1Trial(launchOpts(fakeCheckout(work), results), run ?? runner.run, {
+  const runner = patchedRunner(root);
+  const out = launchR1Trial(launchOpts(fakeCheckout(root), results), run ?? runner.run, {
     PATH: process.env.PATH ?? "/usr/bin:/bin",
   });
   return {
@@ -144,13 +154,14 @@ describe("#1097 F2: the fake runner imports what the committed patch imports at 
   });
 
   it("a launch that stages one module fewer fails at import, before any trial, as the real runner would", () => {
+    const root = workDir();
     for (const dropped of ROUTE_MODULES) {
-      const base = join(work, `trial-${n++}`);
+      const base = join(root, `trial-${n++}`);
       const results = join(base, "results-root");
-      const runner = patchedRunner(work);
+      const runner = patchedRunner(root);
       const t = launchR1Trial(
         {
-          ...launchOpts(fakeCheckout(work), results),
+          ...launchOpts(fakeCheckout(root), results),
           extraModules: ROUTE_MODULES.filter((p) => p !== dropped),
         },
         runner.run,
@@ -255,7 +266,7 @@ describe("#1091: one run directory for the launcher, the R1 grader and the plumb
   }, 120_000);
 
   it("a launch without the route flag fails both readers promptly: the patched runner exits before any trial", () => {
-    const runner = patchedRunner(work);
+    const runner = patchedRunner(workDir());
     const t = launch((inv) => {
       const i = inv.args.indexOf("--myco_model_route");
       return runner.run({ ...inv, args: [...inv.args.slice(0, i), ...inv.args.slice(i + 2)] });
@@ -380,8 +391,9 @@ describe("#1103 F3: the route file the runner got is bound into the run stamp", 
 describe("#1148: an evidence launch runs on exactly the pre-registered final cap (v4: 32 steps, 100 s)", () => {
   /** Launch with `over`; the code a refusal carries, or LAUNCHED with the run's route file. */
   const attempt = (over: Partial<R1TrialLaunch>) => {
-    const results = join(work, `budget-${n++}`, "results-root");
-    const opts = { ...launchOpts(fakeCheckout(work), results), ...over };
+    const root = workDir();
+    const results = join(root, `budget-${n++}`, "results-root");
+    const opts = { ...launchOpts(fakeCheckout(root), results), ...over };
     const started: RunnerInvocation[] = [];
     try {
       const out = launchR1Trial(opts, (inv) => started.push(inv) && 0, { PATH: "/usr/bin" });
@@ -403,7 +415,7 @@ describe("#1148: an evidence launch runs on exactly the pre-registered final cap
       plumbing: false,
       arm,
       maxSteps,
-      route: { claudeCommand: claudeAt(work), turnTimeoutS: 20, taskTimeoutS },
+      route: { claudeCommand: claudeAt(workDir()), turnTimeoutS: 20, taskTimeoutS },
     });
 
   it("refuses a non-plumbing --max-steps or --task-timeout other than 32 and 100, before anything is written or started", () => {
@@ -424,7 +436,7 @@ describe("#1148: an evidence launch runs on exactly the pre-registered final cap
         plumbing: false,
         arm: "no-gate",
         maxSteps: 32,
-        route: { claudeCommand: claudeAt(work), turnTimeoutS: 20 },
+        route: { claudeCommand: claudeAt(workDir()), turnTimeoutS: 20 },
       }),
     ).toMatchObject({ code: "TASK_TIMEOUT_NOT_PREREGISTERED", started: 0 });
   });
@@ -442,7 +454,7 @@ describe("#1148: an evidence launch runs on exactly the pre-registered final cap
 
   it("defaults an omitted evidence turn timeout to 100 s and refuses a longer explicit timeout", () => {
     const opts = { plumbing: false, arm: "no-gate", maxSteps: 32 };
-    const route = { claudeCommand: claudeAt(work), taskTimeoutS: 100 };
+    const route = { claudeCommand: claudeAt(workDir()), taskTimeoutS: 100 };
     expect(attempt({ ...opts, route })).toMatchObject({
       code: "LAUNCHED",
       started: 1,
@@ -458,7 +470,7 @@ describe("#1148: an evidence launch runs on exactly the pre-registered final cap
 
   it("the run stamp records the effective turn timeout and whether it was passed or defaulted, inside the stamp's digest", () => {
     const opts = { plumbing: false, arm: "no-gate", maxSteps: 32 };
-    const route = { claudeCommand: claudeAt(work), taskTimeoutS: 100 };
+    const route = { claudeCommand: claudeAt(workDir()), taskTimeoutS: 100 };
     const explicit = attempt({ ...opts, route: { ...route, turnTimeoutS: 60 } });
     expect(explicit).toMatchObject({
       code: "LAUNCHED",
@@ -483,7 +495,7 @@ describe("#1148: an evidence launch runs on exactly the pre-registered final cap
       attempt({
         plumbing: true,
         maxSteps: 50,
-        route: { claudeCommand: claudeAt(work), taskTimeoutS: 1800 },
+        route: { claudeCommand: claudeAt(workDir()), taskTimeoutS: 1800 },
       }),
     ).toMatchObject({
       code: "LAUNCHED",

@@ -12,7 +12,36 @@ import { startLeakGuard, summarizeAllowed, summarizeSandboxed } from "../helpers
  */
 export default function setup(): () => void {
   const guard = startLeakGuard();
+  let cleaned = false;
+  const unregister = () => {
+    process.off("SIGINT", onSignal);
+    process.off("SIGTERM", onSignal);
+    process.off("exit", onExit);
+  };
+  const onSignal = (signal: NodeJS.Signals) => {
+    if (cleaned) return;
+    cleaned = true;
+    unregister();
+    guard.cleanup();
+    // Let Vitest's own signal listener set the 128 + signo exit code and shut
+    // down; only re-signal if no other listener remains.
+    if (process.listenerCount(signal) === 0) {
+      process.kill(process.pid, signal);
+    }
+  };
+  const onExit = () => {
+    if (cleaned) return;
+    cleaned = true;
+    unregister();
+    guard.cleanup();
+  };
+  process.prependOnceListener("SIGINT", onSignal);
+  process.prependOnceListener("SIGTERM", onSignal);
+  process.once("exit", onExit);
+
   return () => {
+    cleaned = true;
+    unregister();
     let report: ReturnType<typeof guard.finish>;
     try {
       report = guard.finish();

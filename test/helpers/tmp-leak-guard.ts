@@ -120,6 +120,8 @@ export interface LeakGuard {
   readonly root: string;
   /** Check, remove the run's directory, restore TMPDIR. Throws on any leak. */
   finish(): LeakReport;
+  /** Remove the run's directory and restore TMPDIR on interruption. Idempotent. */
+  cleanup(): void;
 }
 
 export interface LeakGuardOptions {
@@ -181,6 +183,64 @@ function mkShortDir(parent: string, prefix: string, randomChars: number): string
   return mkdtempSync(join(parent, prefix));
 }
 
+function isProcessAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    // ESRCH means no such process. EPERM (another user's process) or any other
+    // unexpected error fails closed and treats the process as alive.
+    return (error as NodeJS.ErrnoException).code !== "ESRCH";
+  }
+}
+
+function readSentinelPid(root: string): number | null {
+  const sentinelPath = join(root, GUARD_SENTINEL);
+  let st: ReturnType<typeof lstatSync>;
+  try {
+    st = lstatSync(sentinelPath);
+  } catch {
+    return null;
+  }
+  if (!st.isFile() || st.isSymbolicLink()) return null;
+  let text: string;
+  try {
+    text = readFileSync(sentinelPath, "utf8");
+  } catch {
+    return null;
+  }
+  const match = /^([1-9]\d*)\r?\n?$/.exec(text);
+  if (match === null) return null;
+  const pid = Number(match[1]);
+  return Number.isSafeInteger(pid) && pid > 0 ? pid : null;
+}
+
+/**
+ * Remove stale guard roots left under `base` by dead runs (e.g. SIGKILL or an
+ * interrupted run that exited before cleanup). Only real directories whose
+ * non-symlink sentinel holds a dead PID (`ESRCH`) are removed, along with any
+ * `/tmp` socket dirs recorded in their outside-dir ledger.
+ */
+function sweepStaleGuardRoots(base: string): void {
+  let entries: string[];
+  try {
+    entries = readdirSync(base);
+  } catch {
+    return;
+  }
+  for (const name of entries) {
+    if (!name.startsWith(GUARD_PREFIX)) continue;
+    const candidate = join(base, name);
+    if (!isRealDir(candidate)) continue;
+    const pid = readSentinelPid(candidate);
+    if (pid === null || isProcessAlive(pid)) continue;
+    for (const dir of readOutsideDirs(candidate)) {
+      if (isRealDir(dir)) removeRoot(dir);
+    }
+    removeRoot(candidate);
+  }
+}
+
 export function startLeakGuard(options: LeakGuardOptions = {}): LeakGuard {
   const env = options.env ?? process.env;
   const allowed = options.allowed ?? ALLOWED_LEAKS;
@@ -193,6 +253,7 @@ export function startLeakGuard(options: LeakGuardOptions = {}): LeakGuard {
       `tmp-leak-guard: temp dir ${requested} is not a readable, writable directory: ${String(error)}`,
     );
   }
+  sweepStaleGuardRoots(base);
   const root = mkShortDir(base, GUARD_PREFIX, GUARD_RANDOM_CHARS);
   writeFileSync(join(root, GUARD_SENTINEL), `${process.pid}\n`);
   const before = readdirSync(root);
@@ -207,6 +268,15 @@ export function startLeakGuard(options: LeakGuardOptions = {}): LeakGuard {
   env.TMPDIR = root;
   env[GUARD_ROOT_ENV] = root;
 
+  const restoreEnvAndRemove = (outside: readonly string[]) => {
+    if (previous === undefined) delete env.TMPDIR;
+    else env.TMPDIR = previous;
+    if (previousRoot === undefined) delete env[GUARD_ROOT_ENV];
+    else env[GUARD_ROOT_ENV] = previousRoot;
+    for (const dir of outside) if (isRealDir(dir)) removeRoot(dir);
+    removeRoot(root);
+  };
+
   let finished = false;
   return {
     base,
@@ -220,13 +290,13 @@ export function startLeakGuard(options: LeakGuardOptions = {}): LeakGuard {
       try {
         return check(root, env, allowed, outside);
       } finally {
-        if (previous === undefined) delete env.TMPDIR;
-        else env.TMPDIR = previous;
-        if (previousRoot === undefined) delete env[GUARD_ROOT_ENV];
-        else env[GUARD_ROOT_ENV] = previousRoot;
-        for (const dir of outside) if (isRealDir(dir)) removeRoot(dir);
-        removeRoot(root);
+        restoreEnvAndRemove(outside);
       }
+    },
+    cleanup(): void {
+      if (finished) return;
+      finished = true;
+      restoreEnvAndRemove(readOutsideDirs(root));
     },
   };
 }
@@ -354,9 +424,12 @@ export function recordOutsideDir(dir: string, env: NodeJS.ProcessEnv = process.e
 }
 
 function readOutsideDirs(root: string): string[] {
+  const ledgerPath = join(root, OUTSIDE_LEDGER);
   let text: string;
   try {
-    text = readFileSync(join(root, OUTSIDE_LEDGER), "utf8");
+    const st = lstatSync(ledgerPath);
+    if (!st.isFile() || st.isSymbolicLink()) return [];
+    text = readFileSync(ledgerPath, "utf8");
   } catch {
     return [];
   }
@@ -642,11 +715,13 @@ export function cleanupRefusal(dir: string, dirs: ProtectedDirs): string | undef
  * directory; without the guard (a one-off config) it lives in `os.tmpdir()`.
  *
  * With a `host` (by default `process` when `env` is `process.env`), it also
- * watches every write to `TMPDIR` during the file: `host.env` is swapped for a
- * proxy that passes every operation through and, on a write that points
- * `TMPDIR` outside the sandbox, lists that directory. `close()` lists it
- * again; whatever is new there is a leak the sandbox could not catch, so it is
- * removed and the file fails, even if `TMPDIR` was put back before the end.
+ * watches every write to `TMPDIR` and every wholesale replacement of `host.env`
+ * during the file: `host.env` is wrapped in a proxy and guarded by an accessor
+ * so both `process.env.TMPDIR = ...` and `process.env = { ... }` are tracked.
+ * On a write or replacement that points `TMPDIR` outside the sandbox, it lists
+ * that directory. `close()` lists it again; whatever is new there is a leak
+ * the sandbox could not catch, so it is removed and the file fails, even if
+ * `TMPDIR` or `process.env` was put back before the end.
  */
 export function openFileSandbox(
   env: NodeJS.ProcessEnv = process.env,
@@ -693,9 +768,13 @@ export function openFileSandbox(
     }
     excursions.set(target, { dir: target, before, identity });
   };
-  const watched = host?.env;
-  if (host !== undefined && watched !== undefined) {
-    host.env = new Proxy(watched, {
+  const proxyForTarget = new WeakMap<object, NodeJS.ProcessEnv>();
+  const targetForProxy = new WeakMap<object, NodeJS.ProcessEnv>();
+  const wrapEnv = (raw: NodeJS.ProcessEnv): NodeJS.ProcessEnv => {
+    if (targetForProxy.has(raw)) return raw;
+    const cached = proxyForTarget.get(raw);
+    if (cached !== undefined) return cached;
+    const proxy = new Proxy(raw, {
       set(target, key, value) {
         if (key === "TMPDIR") noteTmpdir(value);
         return Reflect.set(target, key, value);
@@ -709,6 +788,38 @@ export function openFileSandbox(
         return Reflect.deleteProperty(target, key);
       },
     });
+    proxyForTarget.set(raw, proxy);
+    targetForProxy.set(proxy, raw);
+    return proxy;
+  };
+
+  const watched = host?.env;
+  const originalDesc =
+    host !== undefined ? Object.getOwnPropertyDescriptor(host, "env") : undefined;
+  let currentEnv: NodeJS.ProcessEnv | undefined =
+    watched !== undefined ? wrapEnv(watched) : undefined;
+  let installedAccessor = false;
+  if (host !== undefined && watched !== undefined && currentEnv !== undefined) {
+    if (originalDesc === undefined || originalDesc.configurable) {
+      Object.defineProperty(host, "env", {
+        configurable: true,
+        enumerable: originalDesc?.enumerable ?? true,
+        get() {
+          return currentEnv as NodeJS.ProcessEnv;
+        },
+        set(next: NodeJS.ProcessEnv) {
+          const nextTmpdir =
+            next !== null && typeof next === "object"
+              ? (next as NodeJS.ProcessEnv).TMPDIR
+              : undefined;
+          noteTmpdir(nextTmpdir);
+          currentEnv = next !== null && typeof next === "object" ? wrapEnv(next) : next;
+        },
+      });
+      installedAccessor = true;
+    } else {
+      host.env = currentEnv;
+    }
   }
 
   let closed = false;
@@ -717,11 +828,23 @@ export function openFileSandbox(
     async close(testFile: string): Promise<number> {
       if (closed) return 0;
       closed = true;
-      if (host !== undefined && watched !== undefined) host.env = watched;
-      const actualTmpdir = env.TMPDIR;
+      const actualTmpdir = (host !== undefined ? host.env : env)?.TMPDIR;
+      if (host !== undefined && watched !== undefined) {
+        if (installedAccessor) {
+          if (originalDesc !== undefined) {
+            Object.defineProperty(host, "env", originalDesc);
+          } else {
+            delete (host as { env?: NodeJS.ProcessEnv }).env;
+            host.env = watched;
+          }
+        } else {
+          host.env = watched;
+        }
+      }
       const tampered = actualTmpdir !== dir;
-      // An unrestored change made without the proxy (a copy of the env, or a
-      // write that bypassed it) is still an excursion to check.
+      // An unrestored change made without the proxy or accessor (for example
+      // Object.defineProperty(process, "env", ...) or a non-proxy write) is
+      // still an excursion to check.
       if (tampered) noteTmpdir(actualTmpdir);
       let count = 0;
       try {
