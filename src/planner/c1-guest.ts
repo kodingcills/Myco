@@ -159,6 +159,15 @@ const NAMED_VK: Readonly<Record<string, number>> = {
 };
 
 /**
+ * Punctuation the harness sends (#1418), by the virtual key key probe 4's guest hook saw for it
+ * on the guest's layout (`-`: VK_OEM_MINUS). Only keys `cuaKey` maps: other punctuation varies by
+ * layout and is never sent.
+ */
+const CHAR_VK: Readonly<Record<string, number>> = {
+  "-": 0xbd,
+};
+
+/**
  * The Windows virtual-key code of a key's own key (`ctrl+s` → `S`, 0x53), for the guest's key
  * trace (#1359), or null when it has no single code here (punctuation varies by layout).
  */
@@ -172,6 +181,7 @@ export function c1KeyVk(key: string): number | null {
   const c = chord.key.startsWith("char:") ? chord.key.slice("char:".length) : "";
   if (/^[a-z]$/.test(c)) return c.toUpperCase().charCodeAt(0);
   if (/^[0-9]$/.test(c)) return c.charCodeAt(0);
+  if (Object.hasOwn(CHAR_VK, c)) return CHAR_VK[c] as number;
   return null;
 }
 

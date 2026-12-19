@@ -893,6 +893,14 @@ escalation alike, and a named key by Cua's name (`enter` as `return`). Meta sent
 reaches Cua as `modifiers: ["ctrl"]`. A key Cua cannot express halts `guest-key-unmapped`
 before anything is sent.
 
+Two keys outside the schema's list are sent too, bare only (#1418): `backspace` and `-`. Key
+probe 4 (#1409) showed each arrive as itself on screen: the cell editor went from `a` to empty
+and from `a` to `a-`. With a modifier either one still halts `guest-key-unmapped`. Cua's own
+answer is no proof: it answers "Sent" to a name it does not know while typing that name's first
+letter (`comma` typed `c`). So a key is added only on a screenshot of its effect
+(`scripts/c1-key-shot-check.ts`), and never as a word spelling. Insert and `.` `,` `=` `;` `/`
+`` ` `` stay unmapped until that check shows them.
+
 A chord with Ctrl, Alt or Win is sent without `x`/`y`: in Cua's schema a point means "click
 there, then send the key", and a click before a chord can move the cell or end an edit before
 the chord arrives. A plain key and a Shift-only chord keep the point, as before.
@@ -1079,9 +1087,29 @@ while the step has a pending edit: a delivered `type_text`, or a delivered `pres
 printable character or Space with Shift at most (in Calc a character key on a selected cell
 starts the same cell-editor edit), with no committing key since (Enter, Tab or Escape, with
 Shift at most; a Save that took also clears it). `delivered` and `delivered-stalled` both count.
-Other keys (arrows, F2, Backspace, any chord with Ctrl, Meta or Alt) start no pending edit, and
+Other keys (arrows, F2, Home, any other chord with Ctrl, Meta or Alt) start no pending edit, and
 a click does not end one. There a `false` flag proves nothing, so the Save takes only when the
 copy changes from the last read-back, or the flag reads `true` and then clears.
+
+**A Save after Backspace or Delete is judged (#1440 round 2, the coordinator's fail-closed
+rule).** A delivered `backspace` or `delete` key, with any modifiers (`erasesInCell`), sets a
+pending erase, whether or not the cell editor is known to be open. Only a Save that took clears
+it: no committing key does, and a Save judged not taken under a dialog leaves it. While it is
+set, a Save whose flag read `false` is judged as above: a lost Save halts `HARNESS_HALT`
+`guest-save-not-taken`, and a taken Save gets `saveTaken: true`, so the next turn is told
+`SAVE_TAKEN`. The key trace's `editPending` reads `true` at that Save. Why: in the cell editor
+opened without typing (F2, a double click), Backspace or Delete edits the text with the flag still
+`false`, and before this rule a lost Save there went unjudged and became the agent's
+`STEP_REFUTED`. That is a harness fault turned into an agent outcome, which is never allowed.
+
+The accepted cost: on a selected cell (not editing), Backspace opens Calc's Delete Contents
+dialog and Delete clears the cell, without starting an edit, and the host cannot tell this from
+an edit. If the cell is cleared, the flag is set and the Save is judged by the first rule anyway.
+If nothing changed (the dialog was cancelled with Escape, say), a later Save of the unmodified
+document may write nothing and be judged not taken, and the run halts. That is a false *halt*,
+never a wrong outcome. A Save while the dialog is still up is covered by the window-list rule
+above (logged not taken, the step goes on). Every other key keeps the old rule: an unedited Save
+after it, and a Save after a taken Save with no key since, stay unjudged (`saveTaken: null`).
 
 That clicking another cell commits the edit and sets the flag (so that the first rule covers
 that Save) was asserted in #1341, not measured. The check does not rely on it: a click leaves
@@ -1603,7 +1631,7 @@ coordinator ruling on #1327 round 1). It was listed as the agent's at 87aa964a.
 | The step's first screenshot fails | `guest-setup-screenshot` | harness |
 | A later screenshot fails | `guest-screenshot` | harness |
 | The channel throws on an action, or answers no known outcome | `guest-execute` | harness |
-| A key the policy allows that Cua's `press_key` cannot express (one key name plus a `modifiers` array: no `backspace`, `insert`, F13 and up, or punctuation); checked before anything is sent, so nothing lands (#1344) | `guest-key-unmapped` | harness |
+| A key the policy allows that Cua's `press_key` cannot express (one key name plus a `modifiers` array: no `insert`, F13 and up, or punctuation but `-`; `backspace` and `-` only bare, #1418); checked before anything is sent, so nothing lands (#1344) | `guest-key-unmapped` | harness |
 | The delivery layer refuses to route a valid action (`routing-refused`); the action is logged first, with Cua's answer, read back as nothing (#1406) | `guest-routing-refused` | harness |
 | A watched file's read-back fails or answers no bytes | `guest-readback` | harness |
 | A delivered Save chord on a document Calc flagged modified, with no dialog listed before it, neither changes the copy nor clears the flag within the settle reads (#1344) | `guest-save-not-taken` | harness |

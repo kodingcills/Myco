@@ -25,6 +25,7 @@ import {
   connectC1,
   cuaKey,
   cuaKeyTakesPoint,
+  cuaPressKeyArgs,
   type Mcp,
 } from "../../src/baseline/c1.ts";
 import { isBaselineRow } from "../../src/baseline/index.ts";
@@ -888,7 +889,10 @@ describe("#1344: keys reach Cua as its press_key schema takes them (key + modifi
       required: string[];
       properties: Record<string, { description?: string; items?: { enum?: string[] } }>;
     };
+    provenLive: { note: string; keys: string[] };
   };
+  /** #1418: names outside the schema's list, each proven live as itself (bare only). */
+  const PROVEN_LIVE = new Set(SCHEMA.provenLive.keys);
   /** The key names the schema lists, with `letter`, `digit` and `f1-f12` spelled out. */
   const SCHEMA_KEYS = new Set(
     /\(([^)]*)\)/
@@ -983,18 +987,24 @@ describe("#1344: keys reach Cua as its press_key schema takes them (key + modifi
     }
   });
 
-  it("every key name the mapping can emit is one the pinned schema lists", () => {
+  it("every key name the mapping can emit is one the pinned schema lists, or one proven live (#1418)", () => {
     const corpus = [
       ..."abcdefghijklmnopqrstuvwxyz0123456789",
       ...Array.from({ length: 12 }, (_, i) => `f${i + 1}`),
       ...["enter", "return", "tab", "escape", "esc", "space", "delete", "up", "down", "left"],
-      ...["right", "home", "end", "pageup", "pagedown"],
+      ...["right", "home", "end", "pageup", "pagedown", "backspace", "-"],
     ];
-    for (const key of corpus) expect(SCHEMA_KEYS.has(cuaKey(key)?.key ?? "?"), key).toBe(true);
+    for (const key of corpus) {
+      const name = cuaKey(key)?.key ?? "?";
+      expect(SCHEMA_KEYS.has(name) || PROVEN_LIVE.has(name), key).toBe(true);
+    }
+    // The proven-live list adds only what key probe 4 showed on screen, and none is in the schema.
+    expect([...PROVEN_LIVE].sort()).toEqual(["-", "backspace"]);
+    for (const name of PROVEN_LIVE) expect(SCHEMA_KEYS.has(name), name).toBe(false);
+    expect(SCHEMA.provenLive.note).toContain("c1-keyprobe-004");
   });
 
   it.each([
-    "backspace",
     "insert",
     "f13",
     "f0",
@@ -1005,6 +1015,15 @@ describe("#1344: keys reach Cua as its press_key schema takes them (key + modifi
     "hyper+s",
     "ctrl+backspace",
     "ab",
+    // #1418: a proven-live key is mapped bare only; a chord with it was never shown on screen.
+    "shift+backspace",
+    "alt+backspace",
+    "shift+-",
+    // #1418: a word spelling Cua would answer "Sent" to while typing its first letter.
+    "minus",
+    "comma",
+    "period",
+    "f24",
   ])(
     "a key Cua cannot express (%j) fails closed with its own error: nothing is sent",
     async (key) => {
@@ -1040,6 +1059,12 @@ describe("#1344: keys reach Cua as its press_key schema takes them (key + modifi
       "f02",
       "z",
       "9",
+      // #1418: the keys proven live, bare.
+      "backspace",
+      "Backspace",
+      "BACKSPACE",
+      "-",
+      "+-",
     ];
     for (const spec of corpus) {
       const policy = parseGuestChord(spec);
@@ -1052,7 +1077,7 @@ describe("#1344: keys reach Cua as its press_key schema takes them (key + modifi
       expect(cua?.key, spec).toBe(key === "enter" ? "return" : key);
     }
     // A spelling the policy would refuse is never mapped either.
-    for (const spec of ["", "ctrl+", "notakey+s", "ctrl+hyper"])
+    for (const spec of ["", "ctrl+", "notakey+s", "ctrl+hyper", "minus", "comma", "period"])
       expect([parseGuestChord(spec), cuaKey(spec)], spec).toEqual([null, null]);
   });
 
@@ -1061,6 +1086,87 @@ describe("#1344: keys reach Cua as its press_key schema takes them (key + modifi
     for (const spec of ["ctrl+s", "alt+f", "cmd+z", "ctrl+shift+z"])
       expect(point(spec), spec).toBe(false);
     for (const spec of ["s", "enter", "A", "shift+tab", "f2"]) expect(point(spec), spec).toBe(true);
+  });
+});
+
+/**
+ * #1418 (key probe 4, #1409 issuecomment-7816982184 and issuecomment-7818614067): Backspace and
+ * `-` arrive as themselves when sent bare to Cua's `press_key` (the cell editor went from `a` to
+ * empty and to `a-`). They were unmapped, so a model's Backspace halted the trial
+ * `guest-key-unmapped`. Cua answers "Sent" with `isError: false` to a name it does not know while
+ * typing its first letter, so only names proven on screen are mapped, and no word spelling ever.
+ */
+describe("#1418: Backspace and '-' reach Cua as themselves, bare; no word spelling is ever sent", () => {
+  async function sent(key: string) {
+    const { mcp, calls } = stubCua([BACKGROUND_UNAVAILABLE, DELIVERED]);
+    const c1 = await connectC1(mcp, WINDOW);
+    await c1.execute({ tool: "press_key", arguments: { x: 7, y: 9, key } });
+    return calls.map((c) => c.arguments);
+  }
+
+  it.each([
+    ["backspace", "backspace"],
+    ["Backspace", "backspace"],
+    ["BACKSPACE", "backspace"],
+    ["-", "-"],
+  ])(
+    "REPRO: %j reaches Cua as key %j with the model's x/y, background then foreground (main: CuaKeyUnmapped, nothing sent)",
+    async (key, name) => {
+      expect(await sent(key)).toEqual([
+        { x: 7, y: 9, key: name, ...WINDOW },
+        { x: 7, y: 9, key: name, ...WINDOW, delivery_mode: "foreground" },
+      ]);
+      expect(cuaPressKeyArgs({ x: 7, y: 9, key })).toEqual({ x: 7, y: 9, key: name });
+    },
+  );
+
+  it("a proven-live key is mapped only bare: any modifier with it is unmapped (never shown live)", () => {
+    for (const mod of ["ctrl", "shift", "alt", "meta", "cmd", "control", "super", "option"])
+      for (const key of ["backspace", "-"]) {
+        expect(cuaKey(`${mod}+${key}`), `${mod}+${key}`).toBeNull();
+        expect(() => cuaPressKeyArgs({ x: 1, y: 2, key: `${mod}+${key}` })).toThrow(CuaKeyUnmapped);
+      }
+    expect(cuaKey("backspace")).toEqual({ key: "backspace", modifiers: [] });
+    expect(cuaKey("-")).toEqual({ key: "-", modifiers: [] });
+  });
+
+  it("no word spelling is ever sent to Cua: each is unmapped, whatever its case", () => {
+    const words = [
+      ...["comma", "period", "minus", "equal", "semicolon", "slash", "grave", "backquote"],
+      ...["dash", "hyphen", "plus", "dot", "quote", "bksp", "back", "bs", "ins"],
+      ...["f13", "f14", "f20", "f24", "f99"],
+    ];
+    for (const word of words)
+      for (const spec of [word, word.toUpperCase(), `shift+${word}`]) {
+        expect(cuaKey(spec), spec).toBeNull();
+        expect(() => cuaPressKeyArgs({ x: 1, y: 2, key: spec })).toThrow(CuaKeyUnmapped);
+      }
+  });
+
+  it("the keys the hook saw but no screenshot confirmed (insert and . , = ; / `) stay unmapped", () => {
+    for (const key of ["insert", "Insert", ".", ",", "=", ";", "/", "`", "_"]) {
+      expect(cuaKey(key), key).toBeNull();
+      expect(() => cuaPressKeyArgs({ x: 1, y: 2, key })).toThrow(CuaKeyUnmapped);
+    }
+  });
+
+  it("every name the mapping emits is a single character or a known name: never a word Cua might reinterpret", () => {
+    const corpus = [
+      ...Array.from({ length: 128 }, (_, i) => String.fromCharCode(i)),
+      ...Array.from({ length: 30 }, (_, i) => `f${i}`),
+      ...["enter", "return", "esc", "escape", "tab", "space", "delete", "backspace", "insert"],
+      ...["up", "down", "left", "right", "home", "end", "pageup", "pagedown"],
+    ];
+    const allowedWords = new Set([
+      ...["return", "escape", "tab", "space", "delete", "backspace"],
+      ...["up", "down", "left", "right", "home", "end", "pageup", "pagedown"],
+      ...Array.from({ length: 12 }, (_, i) => `f${i + 1}`),
+    ]);
+    for (const spec of corpus) {
+      const name = cuaKey(spec)?.key;
+      if (name === undefined) continue;
+      expect(/^[a-z0-9-]$/.test(name) || allowedWords.has(name), JSON.stringify(spec)).toBe(true);
+    }
   });
 });
 

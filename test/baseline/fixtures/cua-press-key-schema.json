@@ -1,5 +1,9 @@
 {
   "source": "Cua MCP tools/list, press_key inputSchema, key probe 3 (c1-keyprobe-003, 2026-12-17, #1344 issuecomment-7795631005). Only the fields and texts the probe report quotes; descriptions not quoted there are left out.",
+  "provenLive": {
+    "note": "#1418: key names outside the schema's list that the harness sends, each proven live to arrive as itself, and only bare (no modifiers). Key probe 4 (c1-keyprobe-004, main 1dd17586, no model call; #1409 issuecomment-7816982184 and issuecomment-7818614067): with an `a` typed into Calc's cell editor, a foreground press_key of each name made the guest hook see its expected virtual key, and the screenshot after it showed the cell editor change from `a` to empty (backspace) and from `a` to `a-` (-). Cua answered isError false for every name it was sent, including names it does not know (it typed their first letter: comma gave `ac`, period `ap`, f13 `af`), so Cua's answer is never the proof; only an effect seen on screen is. Insert and the punctuation . , = ; / ` were seen by the hook only, with no screenshot, and stay unmapped until `scripts/c1-key-shot-check.ts` shows their effect.",
+    "keys": ["backspace", "-"]
+  },
   "name": "press_key",
   "inputSchema": {
     "type": "object",

@@ -376,7 +376,8 @@ export function commitsEdit(key: string): boolean {
  * Whether a key types into the cell editor in Calc, as `type_text` does: one printable character
  * or Space, with Shift at most (#1345 round 3, D1). A chord with Ctrl, Meta or Alt is a command,
  * and any other key without them (an arrow, F2, Backspace) is not typing: it starts no edit the
- * save check would wait for, so an unedited Save after it stays unjudged.
+ * save check would wait for, so an unedited Save after it stays unjudged. Backspace and Delete
+ * are the exception the save check adds on its own (`erasesInCell`, #1440 round 2).
  */
 export function typesIntoCell(key: string): boolean {
   const chord = parseGuestChord(key);
@@ -385,6 +386,18 @@ export function typesIntoCell(key: string): boolean {
     (chord.key.startsWith("char:") || chord.key === "space") &&
     [...chord.mods].every((m) => m === "shift")
   );
+}
+
+/**
+ * Whether a key is Backspace or Delete, with any modifiers (#1440 round 2, the coordinator's
+ * fail-closed rule). In Calc's cell editor (after F2, typing or a double click) either key edits
+ * the text with the flag still false; on a selected cell, Backspace opens the Delete Contents
+ * dialog and Delete clears the cell. The host cannot tell which, so a Save after either is
+ * judged: a lost one halts (a false halt at worst, never a wrong outcome).
+ */
+export function erasesInCell(key: string): boolean {
+  const chord = parseGuestChord(key);
+  return chord !== null && (chord.key === "backspace" || chord.key === "delete");
 }
 
 /** The guest log's schema (`guestRecords()`). */
@@ -639,8 +652,9 @@ export type C1GuestSetupStage = (typeof C1_GUEST_SETUP_STAGES)[number];
  *    after `guest-save-not-taken`, which names an observed fault and so stays the code for a
  *    Save seen not to take with no dialog listed.
  *  - `guest-key-unmapped` (#1344, key probe 3): a policy-allowed `press_key` whose key Cua's
- *    `press_key` schema cannot express (`cuaKey` in `src/baseline/c1.ts`: Backspace, Insert,
- *    F13 and up, punctuation). Never sent, and never sent as written: the harness cannot deliver
+ *    `press_key` schema cannot express (`cuaKey` in `src/baseline/c1.ts`: Insert, F13 and up,
+ *    punctuation other than `-`, and Backspace or `-` with a modifier; #1418 maps Backspace and
+ *    `-` bare, proven live). Never sent, and never sent as written: the harness cannot deliver
  *    the key the policy judged, so it is never the agent's.
  */
 export const C1_HARNESS_FAULT_CODES = [
@@ -1261,6 +1275,12 @@ function c1Desktop(
    * save check).
    */
   let pendingEdit = false;
+  /**
+   * A delivered Backspace or Delete in this step since the last Save that took (#1440 round 2,
+   * `erasesInCell`). Only a taken Save clears it: no committing key does, so the next Save after
+   * one is judged whether or not the cell editor was open.
+   */
+  let pendingErase = false;
   /** Calc's modified flag, or null: any failure or non-boolean answer is no reading. */
   const modifiedFlag = async (conn: C1GuestConnection): Promise<boolean | null> => {
     if (conn.documentModified === undefined) return null;
@@ -1354,7 +1374,7 @@ function c1Desktop(
               modifier: chordModifier(sent.key, trace.events, trace.modsBefore),
               arrival: keyArrival(trace),
               effectSeen: chordEffectSeen(sent.key, trace),
-              editPending: pendingEdit,
+              editPending: pendingEdit || pendingErase,
             });
       let windowsAfter: C1WindowsRecord = null;
       const note = (
@@ -1428,9 +1448,11 @@ function c1Desktop(
       // copy changes, or the flag reads true and then clears: a false flag alone is what it read
       // before the Save. A Save with no pending edit stays unjudged: its bytes may or may not
       // change (re-quoting on the first Save, identical after), so the log cannot tell.
+      // #1440 round 2 (fail-closed): a Backspace or Delete delivered since the last Save that
+      // took counts as a pending edit too (`pendingErase`), so the Save after it is judged.
       let saveTaken: boolean | null = null;
       const flagged = modifiedBefore === true;
-      if (isSave && (flagged || (modifiedBefore === false && pendingEdit))) {
+      if (isSave && (flagged || (modifiedBefore === false && (pendingEdit || pendingErase)))) {
         const previous = log.last;
         let flagSet = modifiedAfter === true;
         const took = () =>
@@ -1456,6 +1478,11 @@ function c1Desktop(
         pendingEdit = true;
       else if (saveTaken === true || (sent !== undefined && commitsEdit(sent.key)))
         pendingEdit = false;
+      // The pending erase: set by a delivered Backspace or Delete (any modifiers), cleared only
+      // by a Save that took. A Save judged not taken (a dialog up) leaves it, so the next is
+      // judged too.
+      if (sent !== undefined && erasesInCell(sent.key)) pendingErase = true;
+      else if (saveTaken === true) pendingErase = false;
       note(
         log.seed === undefined || copy === undefined
           ? "unknown"
