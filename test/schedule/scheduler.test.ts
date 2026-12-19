@@ -2,10 +2,11 @@
  * Track S: the scheduler's guards, on a fake clock with scripted executors ($0, no model).
  * Each guard here has a mutation proof in the PR body: break the guard, this file fails.
  */
-import { mkdirSync, symlinkSync, writeFileSync } from "node:fs";
+import { lstatSync, mkdirSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { checkChainedLedger } from "../../src/integrity/ledger.ts";
+import { scanInbox } from "../../src/schedule/inbox.ts";
 import { writeManualRequest } from "../../src/schedule/manual.ts";
 import { FakeClock, taskAllowListPolicy } from "../../src/schedule/runtime.ts";
 import { mapOutcome, Scheduler } from "../../src/schedule/scheduler.ts";
@@ -22,6 +23,19 @@ import {
   T0,
   tmp,
 } from "./helpers.ts";
+
+const pinnedStats = vi.hoisted(() => new Map<string, { mtimeMs: number; ctimeMs: number }>());
+
+vi.mock("node:fs", async (importOriginal) => {
+  const real = await importOriginal<typeof import("node:fs")>();
+  const lstatSync = ((...args: Parameters<typeof real.lstatSync>) => {
+    const st = (real.lstatSync as (...a: unknown[]) => ReturnType<typeof real.lstatSync>)(...args);
+    const pin = pinnedStats.get(String(args[0]));
+    if (!pin || !st || typeof st !== "object") return st;
+    return Object.assign(Object.create(Object.getPrototypeOf(st)), st, pin);
+  }) as typeof real.lstatSync;
+  return { ...real, default: { ...real, lstatSync }, lstatSync };
+});
 
 const MIN = 60_000;
 const ledgerRows = (path: string) => {
@@ -623,6 +637,55 @@ describe("inbox and manual triggers", () => {
     await Promise.all(s.scheduler.tick().map((x) => x.done));
     expect(s.executor.calls).toHaveLength(2);
     expect(s.executor.calls[1]?.inboxFile?.sha256).not.toBe(s.executor.calls[0]?.inboxFile?.sha256);
+  });
+
+  it("inbox: detects same-size in-place rewrite when mtime and ctime do not advance (coarse FS tick)", async () => {
+    const dir = tmp();
+    const inbox = join(dir, "inbox");
+    mkdirSync(inbox);
+    const s = setup({
+      dir,
+      schedules: [
+        spec({
+          events: { inbox: { dir: inbox }, webhook: false, manual: false },
+          budget: { runsPerDay: 50, wallTimeS: 60, concurrency: 4 },
+        }),
+      ],
+    });
+    const file = join(inbox, "a.csv");
+    writeFileSync(file, "1");
+    const realBefore = lstatSync(file);
+    pinnedStats.set(file, { mtimeMs: realBefore.mtimeMs, ctimeMs: realBefore.ctimeMs });
+    try {
+      await Promise.all(s.scheduler.tick().map((x) => x.done));
+      expect(s.executor.calls).toHaveLength(1);
+
+      // Overwrite in place with identical byte length and identical mtime/ctime (coarse tick).
+      writeFileSync(file, "2");
+      utimesSync(file, realBefore.atime, realBefore.mtime);
+      const stAfter = lstatSync(file);
+      expect(stAfter.size).toBe(realBefore.size);
+      expect(stAfter.ino).toBe(realBefore.ino);
+      expect(stAfter.mtimeMs).toBe(realBefore.mtimeMs);
+      expect(stAfter.ctimeMs).toBe(realBefore.ctimeMs);
+
+      await Promise.all(s.scheduler.tick().map((x) => x.done));
+      expect(s.executor.calls).toHaveLength(2);
+      expect(s.executor.calls[1]?.inboxFile?.sha256).not.toBe(
+        s.executor.calls[0]?.inboxFile?.sha256,
+      );
+
+      // Direct scanInbox check with an explicit cache across a coarse-tick rewrite.
+      const cache = new Map<string, string>();
+      const first = scanInbox(inbox, cache);
+      writeFileSync(file, "3");
+      utimesSync(file, realBefore.atime, realBefore.mtime);
+      const second = scanInbox(inbox, cache);
+      expect(second).toHaveLength(1);
+      expect(second[0]?.sha256).not.toBe(first[0]?.sha256);
+    } finally {
+      pinnedStats.delete(file);
+    }
   });
 
   it("manual: a request id runs once; a malformed request is deleted and never runs", async () => {

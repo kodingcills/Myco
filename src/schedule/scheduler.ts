@@ -220,7 +220,6 @@ export function mapOutcome(result: unknown, runId: string): Mapped {
 export class Scheduler {
   private readonly specs = new Map<string, ScheduleSpec>();
   private readonly inFlight = new Map<string, Set<AbortController>>();
-  private readonly hashCache = new Map<string, string>();
   /** One promise per held concurrency slot; it resolves when the slot is released. */
   private readonly slots = new Set<Promise<void>>();
   private readonly graceMs: number;
@@ -582,7 +581,7 @@ export class Scheduler {
       if (!spec.events.inbox) continue;
       let files: { name: string; sha256: string }[];
       try {
-        files = scanInbox(spec.events.inbox.dir, this.hashCache);
+        files = scanInbox(spec.events.inbox.dir);
       } catch (e) {
         this.diag(`INBOX_UNREADABLE:${errorCode(e)}`);
         continue;
