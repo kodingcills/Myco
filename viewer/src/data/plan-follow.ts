@@ -17,8 +17,9 @@
  *  - once `run-ended` is read, following stops: an ended run is never shown as running.
  */
 import type { PlanGraph } from "./plan.ts";
+import { type CodedSegment, formatExitPhrase, replaceCodesInText } from "./plan-codes.ts";
 import { type LiveRead, type LiveRun, type LiveStep, readRunEvents } from "./plan-events.ts";
-import { verdictDisplay } from "./plan-run.ts";
+import { type VerdictReason, verdictDisplay } from "./plan-run.ts";
 
 /** What one re-read of the picked file found. */
 export type Snapshot =
@@ -145,6 +146,8 @@ export interface LiveStepDisplay {
     | "Uncertain"
     | "Not accepted";
   readonly detail: string;
+  readonly prefix: string;
+  readonly reasons: readonly VerdictReason[];
 }
 
 /**
@@ -155,20 +158,27 @@ export function liveStepDisplay(step: LiveStep, state: FollowState, run: LiveRun
   if (step.kind === "decided") {
     const shown = verdictDisplay(step.verdict);
     if (shown.label === "No verdict") throw new Error("a decided step always has a verdict");
-    return { label: shown.label, detail: shown.detail };
+    return {
+      label: shown.label,
+      detail: shown.detail,
+      prefix: shown.prefix,
+      reasons: shown.reasons,
+    };
   }
-  if (step.kind === "running")
-    return state.source === "following"
-      ? {
-          label: "Running",
-          detail: `Round ${step.round}: the agent is on this step, no verdict yet`,
-        }
-      : {
-          label: "Last seen running",
-          detail: `Round ${step.round}: no verdict was written for it`,
-        };
-  if (run.ended !== undefined) return { label: "Not reached", detail: "The run ended before it" };
-  return { label: "Pending", detail: "Not started yet" };
+  if (step.kind === "running") {
+    if (state.source === "following") {
+      const detail = `Round ${step.round}: the agent is on this step, no verdict yet`;
+      return { label: "Running", detail, prefix: detail, reasons: [] };
+    }
+    const detail = `Round ${step.round}: no verdict was written for it`;
+    return { label: "Last seen running", detail, prefix: detail, reasons: [] };
+  }
+  if (run.ended !== undefined) {
+    const detail = "The run ended before it";
+    return { label: "Not reached", detail, prefix: detail, reasons: [] };
+  }
+  const detail = "Not started yet";
+  return { label: "Pending", detail, prefix: detail, reasons: [] };
 }
 
 /** The line under a step that an earlier followed file of the same run did not get done. */
@@ -183,20 +193,20 @@ export function retryNote(stepId: string, state: FollowState, run: LiveRun): str
 /** The sentence about the run as a whole, and whether it is an alert. */
 export function liveRunLine(state: FollowState): {
   readonly text: string;
+  readonly segments: readonly CodedSegment[];
   readonly alert: boolean;
 } {
   const run = liveRun(state);
   const read = state.read;
-  if (state.source === "replaced")
-    return {
-      text: `${state.name} changed under the viewer: the lines already read are no longer the same, so it is not the file that was being followed. Following stopped and no step status is shown; open the events file again to follow it.`,
-      alert: true,
-    };
-  if (read !== undefined && !read.ok)
-    return {
-      text: `Can't follow ${state.name}: ${read.problem}. No step status is shown.`,
-      alert: true,
-    };
+  if (state.source === "replaced") {
+    const text = `${state.name} changed under the viewer: the lines already read are no longer the same, so it is not the file that was being followed. Following stopped and no step status is shown; open the events file again to follow it.`;
+    return { text, segments: [{ text }], alert: true };
+  }
+  if (read !== undefined && !read.ok) {
+    const raw = `Can't follow ${state.name}: ${read.problem}. No step status is shown.`;
+    const segments = replaceCodesInText(raw);
+    return { text: segments.map((s) => s.text).join(""), segments, alert: true };
+  }
   const sofar =
     run === undefined
       ? "No event was written yet"
@@ -204,40 +214,57 @@ export function liveRunLine(state: FollowState): {
   switch (state.source) {
     case "ended": {
       const end = run!.ended!;
-      const at = end.outcomeStep === undefined ? "" : ` at step ${end.outcomeStep}`;
+      const phrase = formatExitPhrase(end.exitName, end.outcomeStep);
+      const segments: CodedSegment[] = [
+        { text: `Run ${run!.runId} ended: ` },
+        { text: phrase, code: end.exitName },
+        { text: ` (exit ${end.exitCode}).` },
+      ];
       return {
-        text: `Run ${run!.runId} ended: exit ${end.exitCode} ${end.exitName}${at}.`,
+        text: segments.map((s) => s.text).join(""),
+        segments,
         alert: false,
       };
     }
-    case "gone":
-      return {
-        text: `${sofar}. ${state.name} is gone and the run never ended in it: it may have been interrupted, or the file was moved. Nothing after the last event is shown.`,
-        alert: true,
-      };
-    case "unreadable":
-      return {
-        text: `${sofar}. ${state.name} can no longer be read and the run never ended in it. Nothing after the last event is shown.`,
-        alert: true,
-      };
-    case "quiet":
-      return {
-        text: `${sofar}, and nothing new for ${Math.round(QUIET_MS / 1000)} seconds. The run has not ended: it may still be working, or it may have been interrupted. Only what was written is shown.`,
-        alert: false,
-      };
-    default:
-      return { text: `${sofar}. Following ${state.name} as the run writes it.`, alert: false };
+    case "gone": {
+      const text = `${sofar}. ${state.name} is gone and the run never ended in it: it may have been interrupted, or the file was moved. Nothing after the last event is shown.`;
+      return { text, segments: [{ text }], alert: true };
+    }
+    case "unreadable": {
+      const text = `${sofar}. ${state.name} can no longer be read and the run never ended in it. Nothing after the last event is shown.`;
+      return { text, segments: [{ text }], alert: true };
+    }
+    case "quiet": {
+      const text = `${sofar}, and nothing new for ${Math.round(QUIET_MS / 1000)} seconds. The run has not ended: it may still be working, or it may have been interrupted. Only what was written is shown.`;
+      return { text, segments: [{ text }], alert: false };
+    }
+    default: {
+      const text = `${sofar}. Following ${state.name} as the run writes it.`;
+      return { text, segments: [{ text }], alert: false };
+    }
   }
 }
 
 /** How the followed run relates to the file followed before it, if any. */
-export function earlierLine(state: FollowState): string | undefined {
+export function earlierLine(
+  state: FollowState,
+): { readonly text: string; readonly segments: readonly CodedSegment[] } | undefined {
   const run = liveRun(state);
   const earlier = state.earlier;
   if (run === undefined || earlier === undefined) return undefined;
-  const ended = earlier.exitName === undefined ? "did not end" : `ended ${earlier.exitName}`;
-  const at = earlier.outcomeStep === undefined ? "" : ` at step ${earlier.outcomeStep}`;
-  if (earlier.runId !== run.runId)
-    return `This is run ${run.runId}, a different run from run ${earlier.runId} in ${earlier.name}. Nothing from ${earlier.name} is shown here.`;
-  return `Retry of run ${run.runId}: the earlier events file, ${earlier.name}, ${ended}${at}.`;
+  if (earlier.runId !== run.runId) {
+    const text = `This is run ${run.runId}, a different run from run ${earlier.runId} in ${earlier.name}. Nothing from ${earlier.name} is shown here.`;
+    return { text, segments: [{ text }] };
+  }
+  if (earlier.exitName === undefined) {
+    const text = `Retry of run ${run.runId}: the earlier events file, ${earlier.name}, did not end.`;
+    return { text, segments: [{ text }] };
+  }
+  const phrase = formatExitPhrase(earlier.exitName, earlier.outcomeStep);
+  const segments: CodedSegment[] = [
+    { text: `Retry of run ${run.runId}: the earlier events file, ${earlier.name}, ended ` },
+    { text: phrase, code: earlier.exitName },
+    { text: "." },
+  ];
+  return { text: segments.map((s) => s.text).join(""), segments };
 }

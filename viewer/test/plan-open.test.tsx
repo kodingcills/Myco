@@ -2,6 +2,7 @@ import { readFileSync } from "node:fs";
 import { renderToStaticMarkup } from "react-dom/server";
 import { expect, test } from "vitest";
 import { type OpenedFile, PlanView } from "../src/components/PlanView.tsx";
+import { formatExitPhrase, planCodeLabel } from "../src/data/plan-codes.ts";
 
 /**
  * #1305: on `#/plan` an operator opens their own plan file and the trace `myco plan run --trace`
@@ -111,11 +112,13 @@ function expectOpenedRun(html: string, plan: OpenedFile, trace: OpenedFile) {
     expect(round, `the opened trace decides ${step.id}`).toBeDefined();
     expect(node.badge, `${step.id} badge`).toBe(LABEL[round!.verdict]);
     expect(node.detail, `${step.id} detail`).toBe(
-      `Round ${round!.round}, gate verdict ${round!.verdict}: ${round!.reasonCodes.join(", ")}`,
+      `Round ${round!.round}, gate verdict ${round!.verdict} — ${round!.reasonCodes.map(planCodeLabel).join(" · ")}`,
     );
   }
   const text = textOf(html);
-  expect(text).toContain(`Run ${t.runId}, exit ${t.exit.code} ${t.exit.name}`);
+  expect(text).toContain(`Run ${t.runId} · ${formatExitPhrase(t.exit.name)} (exit ${t.exit.code})`);
+  expect(text).not.toMatch(/[A-Z]{2,}_[A-Z]/);
+  expect(html).toContain(`title="${t.exit.name}"`);
   expect(text).toContain(`Plan file ${plan.name}`);
   expect(text).toContain(`Run trace ${trace.name}`);
   expect(html).not.toMatch(/role="alert"/);
@@ -135,7 +138,7 @@ function expectNoVerdicts(html: string) {
     expect(node.badge, `${node.id} has no verdict`).toBeUndefined();
     expect(node.text).not.toMatch(/Verified|Refuted|Uncertain|gate verdict/);
   }
-  expect(textOf(html)).not.toMatch(/\bRun \S+, exit /);
+  expect(textOf(html)).not.toMatch(/\bRun \S+ · .*\(exit /);
 }
 
 function expectAlert(html: string, title: string, problem: string) {
@@ -253,7 +256,8 @@ test("with nothing opened, the bundled example is still the default view", () =>
   const bundled = JSON.parse(bundledTrace) as Trace;
   const text = textOf(html);
   expect(text).toContain("Recorded example.");
-  expect(text).toContain(`Recorded run ${bundled.runId}, exit 0 ALL_VERIFIED`);
+  expect(text).toContain(`Recorded run ${bundled.runId} · All steps verified (exit 0)`);
+  expect(text).not.toMatch(/[A-Z]{2,}_[A-Z]/);
   expect(nodesOf(html)).toHaveLength(3);
   for (const node of nodesOf(html)) expect(node.badge).toBe("Verified");
   // The way to open your own run is offered.

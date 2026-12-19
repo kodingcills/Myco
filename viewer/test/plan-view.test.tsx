@@ -98,6 +98,64 @@ test("edges follow the plan's dependencies, including the chain from milk", () =
   expect(text.indexOf("add milk")).toBeLessThan(text.indexOf("add bread"));
 });
 
+test("drawn SVG edges match every plan dependency 1-to-1 and route orthogonally right-to-left (#1290, #1394)", () => {
+  const html = render(recordedGoal);
+  const svg = /<svg[^>]*data-plan-edges[^>]*>(.*?)<\/svg>/.exec(html)?.[1] ?? "";
+  const paths = [...svg.matchAll(/<path\b([^>]*)>/g)].map((m) => m[1]!);
+  const expectedEdges = plan.steps.flatMap((step) =>
+    step.dependsOn.map((dep) => [dep, step.id] as const),
+  );
+  expect(paths, "one drawn SVG path per plan dependency").toHaveLength(expectedEdges.length);
+
+  // Extract grid column/row for every step from its rendered <li> style attribute.
+  const cellOf = new Map<string, { col: number; row: number }>();
+  for (const chunk of html.split("<li data-plan-node").slice(1)) {
+    const id = /aria-label="Step ([^"]+)"/.exec(chunk)?.[1];
+    const col = /grid-column:(\d+)/.exec(chunk)?.[1];
+    const row = /grid-row:(\d+)/.exec(chunk)?.[1];
+    if (id && col && row) cellOf.set(id, { col: Number(col) - 1, row: Number(row) - 1 });
+  }
+
+  // Parse each orthogonal path `M x1 y1 H mx V y2 H x2` and match it to its [from, to] cell pair.
+  const parsed = paths.map((attrs) => {
+    const d = /\bd="([^"]+)"/.exec(attrs)?.[1] ?? "";
+    const m =
+      /^M\s+(-?\d+(?:\.\d+)?)\s+(-?\d+(?:\.\d+)?)\s+H\s+(-?\d+(?:\.\d+)?)\s+V\s+(-?\d+(?:\.\d+)?)\s+H\s+(-?\d+(?:\.\d+)?)$/.exec(
+        d.trim(),
+      );
+    expect(m, `edge path is orthogonal M x1 y1 H mx V y2 H x2: ${d}`).not.toBeNull();
+    return {
+      x1: Number(m![1]),
+      y1: Number(m![2]),
+      mx: Number(m![3]),
+      y2: Number(m![4]),
+      x2: Number(m![5]),
+    };
+  });
+
+  const used = new Set<number>();
+  for (const [from, to] of expectedEdges) {
+    const a = cellOf.get(from);
+    const b = cellOf.get(to);
+    expect(a, `grid position for ${from}`).toBeDefined();
+    expect(b, `grid position for ${to}`).toBeDefined();
+    const matchIndex = parsed.findIndex((edge, index) => {
+      if (used.has(index)) return false;
+      // Source right edge sits in the right half of source cell (col a); target left edge in left half of col b.
+      const fromRight = edge.x1 > a!.col * 100 + 50 && edge.x1 <= (a!.col + 1) * 100;
+      const fromMidY = Math.abs(edge.y1 - (a!.row * 100 + 50)) <= 1;
+      const toLeft = edge.x2 >= b!.col * 100 && edge.x2 < b!.col * 100 + 50;
+      const toMidY = Math.abs(edge.y2 - (b!.row * 100 + 50)) <= 1;
+      const forward = edge.mx > edge.x1 && edge.mx < edge.x2;
+      return fromRight && fromMidY && toLeft && toMidY && forward;
+    });
+    expect(matchIndex, `orthogonal right-to-left edge for ${from} -> ${to}`).toBeGreaterThanOrEqual(
+      0,
+    );
+    used.add(matchIndex);
+  }
+});
+
 test("the screen says the plan is a recorded example and that no model is called", () => {
   const text = textOf(render(recordedGoal));
   expect(text).toContain(recordedGoal);

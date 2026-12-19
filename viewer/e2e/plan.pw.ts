@@ -2,6 +2,14 @@ import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { expect, test } from "@playwright/test";
+import { formatExitPhrase, planCodeLabel } from "../src/data/plan-codes.ts";
+import {
+  expectCleanDagEdges,
+  expectDagUsesViewport,
+  expectNoRawCodes,
+  expectRealExampleButton,
+  expectTextContrastAA,
+} from "./plan-checks.ts";
 import { checkOffline, html, screenshotDir } from "./support.ts";
 
 /**
@@ -12,7 +20,12 @@ import { checkOffline, html, screenshotDir } from "./support.ts";
 const examples = new URL("../../examples/planner/", import.meta.url);
 
 interface PlanFile {
-  steps: { id: string; instruction: string; doneCheck: Record<string, unknown> }[];
+  steps: {
+    id: string;
+    instruction: string;
+    dependsOn: string[];
+    doneCheck: Record<string, unknown>;
+  }[];
 }
 
 test("an operator types the recorded goal and sees its planned steps with their done-checks", async ({
@@ -79,6 +92,13 @@ test("an operator types the recorded goal and sees its planned steps with their 
     expect(transform).not.toBe("uppercase");
     expect(family).not.toMatch(/mono/i);
   }
+  await expectNoRawCodes(page);
+  await expectTextContrastAA(page);
+  await expectCleanDagEdges(
+    page,
+    plan.steps.flatMap((s) => s.dependsOn.map((d) => [d, s.id] as const)),
+  );
+  await expectDagUsesViewport(page);
 
   await page.screenshot({ path: join(screenshotDir, "plan-dag-1440.png") });
   offline();
@@ -104,7 +124,9 @@ test("each planned step shows the verdict the recorded run gives it, at 1440", a
   await expect(page.getByText("Recorded run.")).toBeVisible();
   await expect(page.getByText("No model is called")).toBeVisible();
   await expect(
-    page.getByText(`Recorded run ${trace.runId}, exit ${trace.exit.code} ${trace.exit.name}`),
+    page.getByText(
+      `Recorded run ${trace.runId} · ${formatExitPhrase(trace.exit.name)} (exit ${trace.exit.code})`,
+    ),
   ).toBeVisible();
   await expect(page.getByRole("alert")).toHaveCount(0);
   for (const step of plan.steps) {
@@ -116,27 +138,19 @@ test("each planned step shows the verdict the recorded run gives it, at 1440", a
     ];
     await expect(node.locator("[data-plan-verdict]")).toHaveText(word);
     await expect(node.locator("[data-plan-verdict-detail]")).toHaveText(
-      `Round ${round!.round}, gate verdict ${round!.verdict}: ${round!.reasonCodes.join(", ")}`,
+      `Round ${round!.round}, gate verdict ${round!.verdict} — ${round!.reasonCodes.map(planCodeLabel).join(" · ")}`,
     );
     // Glyph + word + colour: the glyph is drawn, the word is visible.
     await expect(node.locator("[data-plan-verdict] svg")).toHaveCount(1);
     await expect(node.locator("[data-plan-verdict]")).toBeVisible();
   }
-  // Every node, with its verdict, stays fully on screen and apart at the design viewport.
-  const boxes = await page.getByRole("listitem").evaluateAll((items) =>
-    items.map((item) => {
-      const r = item.getBoundingClientRect();
-      return { left: r.left, right: r.right, top: r.top, bottom: r.bottom };
-    }),
+  await expectNoRawCodes(page);
+  await expectTextContrastAA(page);
+  await expectCleanDagEdges(
+    page,
+    plan.steps.flatMap((s) => s.dependsOn.map((d) => [d, s.id] as const)),
   );
-  for (const [i, a] of boxes.entries()) {
-    expect(a.right).toBeLessThanOrEqual(1440);
-    for (const b of boxes.slice(i + 1)) {
-      const apart =
-        a.right <= b.left || b.right <= a.left || a.bottom <= b.top || b.bottom <= a.top;
-      expect(apart).toBe(true);
-    }
-  }
+  await expectDagUsesViewport(page);
   await page.screenshot({ path: join(screenshotDir, "plan-verdicts-1440.png") });
   offline();
 });
@@ -164,7 +178,9 @@ test("an operator opens their own plan and run trace and sees each step's verdic
   await page.getByLabel("Plan file to open").setInputFiles(planPath);
   await page.getByLabel("Run trace to open").setInputFiles(tracePath);
   await expect(
-    page.getByText(`Run ${trace.runId}, exit ${trace.exit.code} ${trace.exit.name}`),
+    page.getByText(
+      `Run ${trace.runId} · ${formatExitPhrase(trace.exit.name)} (exit ${trace.exit.code})`,
+    ),
   ).toBeVisible();
   await expect(page.getByText("Recorded example.")).toHaveCount(0);
   await expect(page.getByRole("alert")).toHaveCount(0);
@@ -175,7 +191,7 @@ test("an operator opens their own plan and run trace and sees each step's verdic
     await expect(node).toContainText(step.instruction);
     await expect(node.locator("[data-plan-verdict]")).toHaveText("Verified");
     await expect(node.locator("[data-plan-verdict-detail]")).toHaveText(
-      `Round ${round.round}, gate verdict ${round.verdict}: ${round.reasonCodes.join(", ")}`,
+      `Round ${round.round}, gate verdict ${round.verdict} — ${round.reasonCodes.map(planCodeLabel).join(" · ")}`,
     );
   }
   // No all-caps and no monospace on the opened run either.
@@ -191,12 +207,22 @@ test("an operator opens their own plan and run trace and sees each step's verdic
     expect(transform).not.toBe("uppercase");
     expect(family).not.toMatch(/mono/i);
   }
+  await expectNoRawCodes(page);
+  await expectTextContrastAA(page);
+  await expectRealExampleButton(page);
+  await expectCleanDagEdges(
+    page,
+    plan.steps.flatMap((s) => s.dependsOn.map((d) => [d, s.id] as const)),
+  );
+  await expectDagUsesViewport(page);
   await page.screenshot({ path: join(screenshotDir, "plan-opened-run-1440.png") });
 
   // A trace written for another plan: an error, and no step carries a verdict.
   await page.getByLabel("Run trace to open").setInputFiles(otherTracePath);
   await expect(page.getByRole("alert")).toContainText("does not match this plan");
   await expect(page.locator("[data-plan-verdict]")).toHaveCount(0);
+  await expectNoRawCodes(page);
+  await expectTextContrastAA(page);
   await page.screenshot({ path: join(screenshotDir, "plan-opened-mismatch-1440.png") });
 
   // Back to the bundled example.
@@ -212,5 +238,7 @@ test("a goal with no recording shows no plan, at 1440", async ({ page }) => {
   await field.fill("Book a flight to Lisbon");
   await field.press("Enter");
   await expect(page.getByText("No plan is recorded for this goal.")).toBeVisible();
+  await expectNoRawCodes(page);
+  await expectTextContrastAA(page);
   await page.screenshot({ path: join(screenshotDir, "plan-unrecorded-goal-1440.png") });
 });

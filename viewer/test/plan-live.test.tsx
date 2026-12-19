@@ -188,7 +188,7 @@ describe("#1311 B repro: a running myco plan run is followed live, in order, whi
     expect(end).toEqual({
       source: "ended",
       role: "status",
-      text: "Run example ended: exit 0 ALL_VERIFIED.",
+      text: "Run example ended: All steps verified (exit 0).",
     });
     // An ended run is never shown as running, and following stops: a later read changes nothing.
     expect(moments.at(-1)!.html).not.toContain('data-plan-live-status="Running"');
@@ -227,7 +227,7 @@ describe("#1311 B paths: refuted, then retried", () => {
     expect(runLine(end.html)).toEqual({
       source: "ended",
       role: "status",
-      text: "Run example ended: exit 1 STEP_REFUTED at step eggs.",
+      text: "Run example ended: Refuted at eggs (exit 1).",
     });
     expect(history(first.moments, "eggs")).toEqual(["Pending", "Running", "Refuted"]);
   });
@@ -235,15 +235,15 @@ describe("#1311 B paths: refuted, then retried", () => {
   it("the retry (same run, a new events file) is labelled a retry, and the refuted step is retried to Verified", () => {
     expect(retry.code).toBe(0);
     for (const m of retry.moments)
-      expect(m.html).toContain(
-        "Retry of run example: the earlier events file, first.jsonl, ended STEP_REFUTED at step eggs.",
+      expect(decode(m.html.replace(/<[^>]*>/g, ""))).toContain(
+        "Retry of run example: the earlier events file, first.jsonl, ended Refuted at eggs.",
       );
     const held = retry.moments.find((m) => m.at === "agent:eggs")!;
     expect(statuses(held.html).eggs).toBe("Running");
     expect(held.html).toContain("Retried: first.jsonl ended with it refuted in round 3");
     expect(history(retry.moments, "eggs")).toEqual(["Pending", "Running", "Verified"]);
     expect(runLine(retry.moments.at(-1)!.html).text).toBe(
-      "Run example ended: exit 0 ALL_VERIFIED.",
+      "Run example ended: All steps verified (exit 0).",
     );
   });
 
@@ -472,7 +472,7 @@ describe("#1311 B mutants: nothing is shown as verified unless an event says so"
     const end = edit(lines[8]!, { seq: 5, verified: ["milk", "bread"] });
     const html = render(follow({ kind: "read", text: text([...lines.slice(0, 5), end]) }));
     expect(runLine(html).role).toBe("alert");
-    expect(html).not.toContain("ended: exit 0");
+    expect(html).not.toContain("(exit 0)");
   });
 
   it("anything after run-ended is refused", () => {
@@ -630,7 +630,7 @@ describe("#1311 B guards: each rule alone refuses the file, and no step shows a 
     const head = lines.slice(0, 6);
     refusedWith(
       [...head, ended(head, { verified: ["milk", "bread"] })],
-      "says ALL_VERIFIED, but not every step of this plan was verified",
+      "says All steps verified, but not every step of this plan was verified",
     );
   });
 
@@ -661,7 +661,7 @@ describe("#1311 B guards: each rule alone refuses the file, and no step shows a 
         ...lines.slice(0, 8),
         edit(lines[8]!, { outcome: { kind: "STEP_REFUTED", stepId: "eggs" } }),
       ],
-      "outcome is STEP_REFUTED, but the run exits ALL_VERIFIED",
+      "outcome is Refuted, but the run exits All steps verified",
     ));
 
   it("STEP_REFUTED at a step the rounds verified, and none stopped the run", () => {
@@ -671,10 +671,7 @@ describe("#1311 B guards: each rule alone refuses the file, and no step shows a 
       outcome: { kind: "STEP_REFUTED", stepId: "bread" },
       verified: ["milk", "bread"],
     });
-    refusedWith(
-      [...head, end],
-      "says STEP_REFUTED at step bread, but the rounds stopped at no step",
-    );
+    refusedWith([...head, end], "says Refuted at step bread, but the rounds stopped at no step");
   });
 
   it("STEP_REFUTED with no outcome, and no step that stopped the run", () => {
@@ -684,7 +681,7 @@ describe("#1311 B guards: each rule alone refuses the file, and no step shows a 
       outcome: null,
       verified: ["milk", "bread"],
     });
-    refusedWith([...head, end], "says STEP_REFUTED, but the rounds stopped at no step");
+    refusedWith([...head, end], "says Refuted, but the rounds stopped at no step");
   });
 
   it("STEP_REFUTED naming another step than the one that stopped the run", () => {
@@ -697,7 +694,7 @@ describe("#1311 B guards: each rule alone refuses the file, and no step shows a 
       outcome: { kind: "STEP_REFUTED", stepId: "milk" },
       verified: ["milk", "bread"],
     });
-    refusedWith([...head, end], "says STEP_REFUTED at step milk, but the rounds stopped at eggs");
+    refusedWith([...head, end], "says Refuted at step milk, but the rounds stopped at eggs");
   });
 
   it("STEP_UNCERTAIN with no step that stopped the run", () => {
@@ -707,10 +704,7 @@ describe("#1311 B guards: each rule alone refuses the file, and no step shows a 
       outcome: { kind: "STEP_UNCERTAIN", stepId: "bread" },
       verified: ["milk", "bread"],
     });
-    refusedWith(
-      [...head, end],
-      "says STEP_UNCERTAIN at step bread, but the rounds stopped at no step",
-    );
+    refusedWith([...head, end], "says Uncertain at step bread, but the rounds stopped at no step");
   });
 
   it("the viewer's exit table is myco plan run's own", () => {
@@ -764,7 +758,7 @@ describe("#1311 B: one poll's read of the picked file", () => {
     });
     const html = render(follow({ kind: "read", text: text([...lines.slice(0, 3), decided, end]) }));
     expect(statuses(html)).toEqual({ milk: "Refuted", bread: "Not reached", eggs: "Not reached" });
-    expect(runLine(html).text).toBe("Run example ended: exit 1 STEP_REFUTED at step milk.");
+    expect(runLine(html).text).toBe("Run example ended: Refuted at milk (exit 1).");
   });
 
   it("an ended run with a step still in flight (AGENT_FAILED, exit 8, and HARNESS_HALT, exit 11) shows Last seen running, never Running", () => {
@@ -780,7 +774,7 @@ describe("#1311 B: one poll's read of the picked file", () => {
     expect(runLine(agentHtml)).toEqual({
       source: "ended",
       role: "status",
-      text: "Run example ended: exit 8 AGENT_FAILED at step milk.",
+      text: "Run example ended: Agent failed at milk (exit 8).",
     });
     expect(statuses(agentHtml)).toEqual({
       milk: "Last seen running",
@@ -799,7 +793,7 @@ describe("#1311 B: one poll's read of the picked file", () => {
     expect(runLine(haltHtml)).toEqual({
       source: "ended",
       role: "status",
-      text: "Run example ended: exit 11 HARNESS_HALT.",
+      text: "Run example ended: Harness halted (exit 11).",
     });
     expect(statuses(haltHtml)).toEqual({
       milk: "Last seen running",
@@ -828,7 +822,7 @@ describe("#1311 B: one poll's read of the picked file", () => {
     expect(runLine(end.html)).toEqual({
       source: "ended",
       role: "status",
-      text: "Run example ended: exit 8 AGENT_FAILED at step milk.",
+      text: "Run example ended: Agent failed at milk (exit 8).",
     });
     expect(statuses(end.html)).toEqual({
       milk: "Last seen running",

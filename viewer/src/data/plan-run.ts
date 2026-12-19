@@ -12,6 +12,7 @@
  * rule the runner applies (`verifiedSteps` in `src/planner/plan.ts`).
  */
 import type { PlanGraph } from "./plan.ts";
+import { planCodeLabel } from "./plan-codes.ts";
 
 export const RUN_TRACE_SCHEMA = "myco.planner.run-trace/1";
 
@@ -180,20 +181,34 @@ export function readPlanRun(text: string | undefined, plan: PlanGraph): PlanRunR
   }
 }
 
+/** One mapped gate reason code: plain label for visible text, raw code for `title`. */
+export interface VerdictReason {
+  readonly code: string;
+  readonly label: string;
+}
+
 /** How a step's recorded verdict is shown: the badge word and the sentence under it. */
 export interface VerdictDisplay {
   /** `Verified` only for an unlocked round; never for anything else. */
   readonly label: "Verified" | "Refuted" | "Uncertain" | "Not accepted" | "No verdict";
   readonly detail: string;
+  readonly prefix: string;
+  readonly reasons: readonly VerdictReason[];
 }
 
 export function verdictDisplay(verdict: StepVerdict | undefined): VerdictDisplay {
-  if (verdict === undefined)
-    return { label: "No verdict", detail: "The recorded run never reached this step" };
-  const reasons = verdict.reasonCodes.length > 0 ? `: ${verdict.reasonCodes.join(", ")}` : "";
+  if (verdict === undefined) {
+    const detail = "The recorded run never reached this step";
+    return { label: "No verdict", detail, prefix: detail, reasons: [] };
+  }
+  const reasons = verdict.reasonCodes.map((code) => ({ code, label: planCodeLabel(code) }));
+  const suffix = reasons.length > 0 ? ` — ${reasons.map((r) => r.label).join(" · ")}` : "";
   const at = `Round ${verdict.round}, gate verdict ${verdict.verdict}`;
-  if (verdict.unlocked) return { label: "Verified", detail: `${at}${reasons}` };
-  if (verdict.verdict === "refuted") return { label: "Refuted", detail: `${at}${reasons}` };
-  if (verdict.verdict === "uncertain") return { label: "Uncertain", detail: `${at}${reasons}` };
-  return { label: "Not accepted", detail: `${at}, not accepted${reasons}` };
+  if (verdict.unlocked) return { label: "Verified", detail: `${at}${suffix}`, prefix: at, reasons };
+  if (verdict.verdict === "refuted")
+    return { label: "Refuted", detail: `${at}${suffix}`, prefix: at, reasons };
+  if (verdict.verdict === "uncertain")
+    return { label: "Uncertain", detail: `${at}${suffix}`, prefix: at, reasons };
+  const prefix = `${at}, not accepted`;
+  return { label: "Not accepted", detail: `${prefix}${suffix}`, prefix, reasons };
 }
