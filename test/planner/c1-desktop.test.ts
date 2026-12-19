@@ -1634,12 +1634,60 @@ describe("#1334: the plan-run policy log records each action's class and destruc
         stepId: "edit-qty",
         turns: [
           // #1434: no Save here was judged taken, so no turn's input carried a code.
-          { turn: 1, kind: "click", textLength: null, actionSeq: 1, shot, inputCode: null },
-          { turn: 2, kind: "click", textLength: null, actionSeq: 2, shot, inputCode: null },
-          { turn: 3, kind: "type_text", textLength: 4, actionSeq: 3, shot, inputCode: null },
-          { turn: 4, kind: "press_key", textLength: null, actionSeq: 4, shot, inputCode: null },
-          { turn: 5, kind: "press_key", textLength: null, actionSeq: 5, shot, inputCode: null },
-          { turn: 6, kind: "press_key", textLength: null, actionSeq: 6, shot, inputCode: null },
+          {
+            turn: 1,
+            kind: "click",
+            textLength: null,
+            actionSeq: 1,
+            shot,
+            inputCode: null,
+            undecodableReason: null,
+          },
+          {
+            turn: 2,
+            kind: "click",
+            textLength: null,
+            actionSeq: 2,
+            shot,
+            inputCode: null,
+            undecodableReason: null,
+          },
+          {
+            turn: 3,
+            kind: "type_text",
+            textLength: 4,
+            actionSeq: 3,
+            shot,
+            inputCode: null,
+            undecodableReason: null,
+          },
+          {
+            turn: 4,
+            kind: "press_key",
+            textLength: null,
+            actionSeq: 4,
+            shot,
+            inputCode: null,
+            undecodableReason: null,
+          },
+          {
+            turn: 5,
+            kind: "press_key",
+            textLength: null,
+            actionSeq: 5,
+            shot,
+            inputCode: null,
+            undecodableReason: null,
+          },
+          {
+            turn: 6,
+            kind: "press_key",
+            textLength: null,
+            actionSeq: 6,
+            shot,
+            inputCode: null,
+            undecodableReason: null,
+          },
         ],
       },
     ]);
@@ -4307,6 +4355,7 @@ describe("the trace records the agent's decisions per turn and keeps the screens
     actionSeq: number | null;
     shot: { sha256: string; bytes: number; mimeType: string };
     inputCode: string | null;
+    undecodableReason: string | null;
   };
 
   it("a correct edit: the decisions in order, joined to the policy and guest logs by actionSeq", async () => {
@@ -4458,6 +4507,13 @@ describe("the trace records the agent's decisions per turn and keeps the screens
       ["press_key", null, 3],
       ["undecodable", null, null],
     ]);
+    // #1441: the undecodable turn names its closed reason; every other turn's reason is null.
+    expect((r.trace.agent.decisions[0].turns as Turn[]).map((t) => t.undecodableReason)).toEqual([
+      null,
+      null,
+      null,
+      "not-json",
+    ]);
     const text = readFileSync(r.traceFile, "utf8");
     for (const banned of [TYPED, "Typed-Sentinel", PROSE, "Looks saved", "ctrl+s", '"x"', '"text"'])
       expect(text).not.toContain(banned);
@@ -4472,6 +4528,7 @@ describe("the trace records the agent's decisions per turn and keeps the screens
         "shot",
         "textLength",
         "turn",
+        "undecodableReason",
       ]);
       expect(Object.keys(t.shot).sort()).toEqual(["bytes", "mimeType", "sha256"]);
     }
