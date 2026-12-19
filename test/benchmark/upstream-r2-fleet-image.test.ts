@@ -93,6 +93,77 @@ const fleetTableRows = (): Record<string, string> => {
   return rows;
 };
 
+/**
+ * Returns any duplicate object keys found at `harness`, `harness.provider`, or anywhere nested
+ * inside `harness.provider` in raw JSON text, before `JSON.parse` collapses them.
+ */
+const duplicateProviderKeys = (raw: string): string[] => {
+  let i = 0;
+  const duplicates: string[] = [];
+  const ws = () => {
+    while (i < raw.length && /\s/.test(raw[i] as string)) i++;
+  };
+  const readString = (): string => {
+    const start = i++;
+    while (i < raw.length) {
+      if (raw[i] === "\\") i += 2;
+      else if (raw[i] === '"') {
+        i++;
+        return JSON.parse(raw.slice(start, i)) as string;
+      } else i++;
+    }
+    throw new Error(`Unterminated string at ${start}`);
+  };
+  const walk = (path: string): void => {
+    ws();
+    const ch = raw[i];
+    if (ch === '"') {
+      readString();
+    } else if (ch === "{") {
+      i++;
+      ws();
+      const seen = new Set<string>();
+      while (i < raw.length && raw[i] !== "}") {
+        ws();
+        const key = readString();
+        const child = path ? `${path}.${key}` : key;
+        const inScope =
+          child === "harness" ||
+          child === "harness.provider" ||
+          child.startsWith("harness.provider.") ||
+          child.startsWith("harness.provider[");
+        if (inScope && seen.has(key)) duplicates.push(child);
+        seen.add(key);
+        ws();
+        if (raw[i] !== ":") throw new Error(`Expected ':' at ${i}`);
+        i++;
+        walk(child);
+        ws();
+        if (raw[i] === ",") i++;
+      }
+      if (raw[i] !== "}") throw new Error(`Expected '}' at ${i}`);
+      i++;
+    } else if (ch === "[") {
+      i++;
+      ws();
+      let idx = 0;
+      while (i < raw.length && raw[i] !== "]") {
+        walk(`${path}[${idx++}]`);
+        ws();
+        if (raw[i] === ",") i++;
+      }
+      if (raw[i] !== "]") throw new Error(`Expected ']' at ${i}`);
+      i++;
+    } else {
+      const m = /^(?:true|false|null|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)/.exec(raw.slice(i));
+      if (!m) throw new Error(`Unexpected token at ${i}`);
+      i += m[0].length;
+    }
+  };
+  walk("");
+  return duplicates;
+};
+
 describe("R2 fleet image pin (#1316)", () => {
   it("pins the R2 fleet image by the local arm64 image ID that passed #1316's steps 3-6", () => {
     expect(R2_FLEET_IMAGE_DIGEST).toBe(IMAGE_ID);
@@ -293,7 +364,27 @@ describe("R2 fleet image pin (#1316)", () => {
       "Every other digest that v7 pins (runner image, route modules, DONE hook, reader modules) is re-pinned at freeze",
     );
     expect(unchanged).toContain("the fleet image is pinned now, in provider (#1316)");
+    expect(unchanged).toContain("A run on any other bytes is ungradable.");
     expect(unchanged).not.toMatch(/\(fleet image, runner image/);
+  });
+
+  it("the md's Fallback row holds its image clause to R1's short ID, never R2's", () => {
+    const r1Short = R1_FLEET_IMAGE_DIGEST.slice("sha256:".length, "sha256:".length + 8);
+    const r2Short = R2_FLEET_IMAGE_DIGEST.slice("sha256:".length, "sha256:".length + 8);
+    const rows = read(DRAFT_MD)
+      .split("\n")
+      .map((line) => /^\| Fallback \| (.+) \|$/.exec(line))
+      .filter((m): m is RegExpExecArray => m !== null);
+    expect(rows).toHaveLength(1);
+    const cell = rows[0]?.[1] ?? "";
+    expect(cell).toContain(
+      `The 3 tasks R1's fleet image (\`${r1Short}…\`, the image \`fallbackRule\` calls "the current pinned fleet image") can really run:`,
+    );
+    expect(cell).not.toContain(r2Short);
+  });
+
+  it("harness.provider has no duplicate JSON keys in raw draft text", () => {
+    expect(duplicateProviderKeys(read(DRAFT_PATH))).toEqual([]);
   });
 
   describe("an unpinned or mismatched reference in the provider path fails", () => {
@@ -336,8 +427,11 @@ describe("R2 fleet image pin (#1316)", () => {
       ["the bare digest", IMAGE_ID],
       ["R1's image", `myco-osworld-desktop@${R1_FLEET_IMAGE_DIGEST}`],
       ["another name", `other-desktop@${IMAGE_ID}`],
+      ["a registry-prefixed reference", `ghcr.io/x/${R2_FLEET_IMAGE_REF}`],
+      ["upper case", R2_FLEET_IMAGE_REF.toUpperCase()],
+      ["a trailing newline", `${R2_FLEET_IMAGE_REF}\n`],
     ])("imageRef set to %s", (_, ref) => {
-      expect(mutate((p) => (p.imageRef = ref))).toContain("IMAGE_REF_NOT_PARITY_IMAGE");
+      expect(mutate((p) => (p.imageRef = ref))).toEqual(["IMAGE_REF_NOT_PARITY_IMAGE"]);
     });
     it("the provider missing, or not the fleet", () => {
       const d = draft();
@@ -346,10 +440,16 @@ describe("R2 fleet image pin (#1316)", () => {
       expect(mutate((p) => (p.name = "docker"))).toContain("HARNESS_PROVIDER_NOT_FLEET");
       expect(mutate((p) => delete p.imageDigest)).toContain("HARNESS_PROVIDER_NOT_FLEET");
     });
+    it("imageRef missing from harness.provider", () => {
+      expect(mutate((p) => delete p.imageRef)).toEqual(["IMAGE_REF_NOT_PARITY_IMAGE"]);
+    });
     it("the kept image ID disagreeing with the pin", () => {
       expect(mutate((p) => ((p.imageKept as Obj).imageId = R1_FLEET_IMAGE_DIGEST))).toContain(
         "IMAGE_KEPT_NOT_PARITY_IMAGE",
       );
+    });
+    it("imageKept missing from harness.provider", () => {
+      expect(mutate((p) => delete p.imageKept)).toEqual(["IMAGE_KEPT_NOT_PARITY_IMAGE"]);
     });
   });
 
