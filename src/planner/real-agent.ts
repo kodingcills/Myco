@@ -50,7 +50,8 @@
  * The decision log (#1430). With `RealAgentOptions.decisions`, the turn loop logs each turn's
  * decoded decision as closed values (`AgentDecisionRecord`: the turn, the decision's kind, a
  * `type_text`'s length, the `actionSeq` it became, the screenshot's sha256 and size, and the closed
- * code its input carried, #1434), never the reply, the typed text or the image. `myco plan run` puts it in a live C1 run's trace beside the
+ * code its input carried, #1434; for an `undecodable` turn, the closed reason the reply decoded to
+ * nothing, #1441), never the reply, the typed text or the image. `myco plan run` puts it in a live C1 run's trace beside the
  * policy and guest logs. It only observes: the model and the desktop see exactly what they did.
  */
 import { createHash } from "node:crypto";
@@ -61,7 +62,14 @@ import { pixelAction, record } from "../baseline/c1.ts";
 import { STEP_BUDGET } from "../baseline/c1-trial.ts";
 import { outcomeEndsTrial } from "../baseline/hcu-shell/loop-policy.ts";
 import type { Action, Claim } from "../baseline/index.ts";
-import { type Planner, SAVE_TAKEN, type TurnCode } from "../baseline/planner.ts";
+import {
+  decodedRefusalReason,
+  type Planner,
+  SAVE_TAKEN,
+  type TurnCode,
+  UNDECODABLE_REASONS,
+  type UndecodableReason,
+} from "../baseline/planner.ts";
 import { isSafeId } from "../gate/api.ts";
 import { isSafeRelative, landWrites } from "./agents.ts";
 import { duplicateKeyIn } from "./plan.ts";
@@ -175,6 +183,22 @@ export function decisionFromReply(reply: string): Action | Claim | undefined {
   }
 }
 
+/**
+ * #1441: the closed reason `decisionFromReply` refused `reply` (`UNDECODABLE_REASONS`,
+ * `src/baseline/planner.ts`), or null when it decodes to a decision. Observation only: the
+ * decision is `decisionFromReply`'s own, unchanged, and the reason is a fixed word, never text.
+ */
+export function replyUndecodableReason(reply: string): UndecodableReason | null {
+  return decisionFromReply(reply) === undefined ? decodedRefusalReason(reply) : null;
+}
+
+/** A model seam's reason as the log keeps it: a listed reason, else `other`. Never free text. */
+export function closedUndecodableReason(reason: unknown): UndecodableReason {
+  return UNDECODABLE_REASONS.includes(reason as UndecodableReason)
+    ? (reason as UndecodableReason)
+    : "other";
+}
+
 const isClaim = (decision: Action | Claim): decision is Claim =>
   decision === "done" || decision === "failure";
 
@@ -235,6 +259,11 @@ export interface AgentDecisionRecord {
    * Save the desktop judged taken, else null.
    */
   readonly inputCode: TurnCode | null;
+  /**
+   * `undecodable` only (#1441): the closed reason the reply decoded to nothing
+   * (`UNDECODABLE_REASONS`); null on every other kind. A fixed word, never the reply.
+   */
+  readonly undecodableReason: UndecodableReason | null;
 }
 
 /** One step's decision log, in turn order. */
@@ -354,7 +383,7 @@ export function realAgent(
         const screenshot = await desktop.screenshot();
         const inputCode: TurnCode | null = saveTaken ? SAVE_TAKEN : null;
         saveTaken = false;
-        const { decision } = await model.act(
+        const { decision, undecodable } = await model.act(
           step.instruction,
           screenshot,
           inputCode === null ? [] : [inputCode],
@@ -369,6 +398,7 @@ export function realAgent(
           actionSeq,
           shot: shotId(screenshot),
           inputCode,
+          undecodableReason: decision === undefined ? closedUndecodableReason(undecodable) : null,
         });
         if (decision === undefined) throw new RealAgentRefused("the model's reply was no decision");
         if (isClaim(decision)) return { claim: decision };
@@ -542,7 +572,12 @@ export function replayBackend(trace: AgentTrace): RealAgentBackend {
             next += 1;
             pending = turn;
             const decision = decisionFromReply(turn.reply);
-            return { calls: [], ...(decision === undefined ? {} : { decision }) };
+            return {
+              calls: [],
+              ...(decision === undefined
+                ? { undecodable: decodedRefusalReason(turn.reply) }
+                : { decision }),
+            };
           },
         },
         desktop: {

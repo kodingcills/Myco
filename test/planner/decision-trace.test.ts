@@ -163,6 +163,7 @@ describe("the decision log records each turn's decision in order, as closed valu
       "shot",
       "textLength",
       "turn",
+      "undecodableReason",
     ]);
     const text = JSON.stringify(r.logs);
     expect(text).not.toContain(TYPED);

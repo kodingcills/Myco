@@ -71,7 +71,7 @@ import {
   streamJsonUserMessage,
 } from "../baseline/hcu-shell-live/planner.ts";
 import type { Action, Claim } from "../baseline/index.ts";
-import { SONNET, turnText } from "../baseline/planner.ts";
+import { SONNET, turnText, undecodableReasonOf } from "../baseline/planner.ts";
 import { CHILD_ENV_ALLOWLIST, type SpawnFn, subscriptionPreflight } from "../pilot/claude-cli.ts";
 import type { LiveDesktopFactory } from "./live-agent.ts";
 import {
@@ -459,7 +459,8 @@ export function openSubscriptionModel(opts: SubscriptionModelOptions): Subscript
               "planner-stop-reason-unknown",
               "a reply with no decision ended with a stop reason other than end_turn or stop_sequence",
             );
-          return { calls: [call] };
+          // #1441: the closed reason the complete reply decoded to nothing; observation only.
+          return { calls: [call], undecodable: undecodableReasonOf(read.text) };
         }
       },
     },

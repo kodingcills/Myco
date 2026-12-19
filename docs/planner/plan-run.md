@@ -835,11 +835,45 @@ each, in order)
 - `shot`: the screenshot the model was shown that turn, as `{sha256, bytes, mimeType}` of the
   decoded image. Never the image;
 - `inputCode` (#1434): the closed code the turn's input carried, `SAVE_TAKEN` or null. See "What
-  the agent is told" below.
+  the agent is told" below;
+- `undecodableReason` (#1441, an `undecodable` turn only, else null): why the reply decoded to
+  nothing, from a closed list (`UNDECODABLE_REASONS`, `src/baseline/planner.ts`). See "Why a
+  reply was undecodable" below.
 
 The log holds no reply text, no typed text, no key, no coordinate and no path. A turn whose model
 call halted the run (a harness fault, such as a refusal or a cut-off reply) gave no decision and
 is not logged. Recording changes nothing the agent is shown or told.
+
+#### Why a reply was undecodable (#1441)
+
+C1 r19 ended `two-edits` on an undecodable reply, and the trace could not tell a model mistake
+from a decoding gap. The reason names the decoder's refusal point, never the reply. Each refusal
+point maps to exactly one reason; the checks run in this order, and the first that matches wins.
+
+| Reason | Refusal point | Routes |
+|---|---|---|
+| `no-text` | the response carried no text reply (no text block, or not a string) | API |
+| `too-long` | the reply is over 4096 characters | API, subscription |
+| `credential-echo` | the reply carries the API key, as text or in a decoded key or argument | API |
+| `empty` | `JSON.parse` refused, and the reply is empty or whitespace only | all |
+| `markdown-fenced-json` | `JSON.parse` refused, and a Markdown code fence in the reply holds JSON | all |
+| `multiple-objects` | `JSON.parse` refused, and the reply holds two or more JSON objects | all |
+| `json-with-prose` | `JSON.parse` refused, and the reply holds one JSON object with other text around it | all |
+| `not-json` | `JSON.parse` refused, and none of the three above | all |
+| `json-not-object` | JSON, but not an object: an array, a string, a number, `true`/`false` or `null` | all |
+| `json-claim-refused` | an object with a `claim` key that is not exactly `{"claim":"done"}` or `{"claim":"failure"}` | all |
+| `json-tool-unknown` | an object whose `tool` is present and is not `click`, `type_text` or `press_key` | all |
+| `json-unknown-shape` | an object with neither a `claim` nor a `tool` key | all |
+| `json-action-refused` | `pixelAction` refused the shape: other top-level keys, a coordinate missing, not finite or negative, or the wrong number of arguments | all |
+| `json-text-refused` | `pixelAction` refused a `type_text`'s text: not a string, or over 256 characters | all |
+| `json-key-refused` | `pixelAction` refused a `press_key`'s key: not 1 to 32 of `[a-z0-9+_-]` | all |
+| `other` | anything else: a model seam that gave no listed reason, or a refusal past the checks above (`pixelAction`'s purity check, which a reply cannot reach once they pass) | all |
+
+"All" is the API route (`createPlanner`), the subscription route (`subscriptionReplyDecision`) and
+replay (`decisionFromReply`, which has no length limit). On the subscription route a call with
+no result text reads as `empty`. The reason is observation only: every route accepts and refuses
+exactly the replies it did before, what the agent is shown and told is unchanged, and a reason a
+model seam returns is kept only if it is on the list (anything else is logged `other`).
 
 ### What the agent is told (#1434)
 

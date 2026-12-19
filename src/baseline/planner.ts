@@ -169,9 +169,193 @@ export class PlannerFailure extends Error {
   }
 }
 
+/**
+ * Why a model reply decoded to no decision (#1441): a closed list, observation only. The decoder
+ * (`createPlanner`, `decisionFromReply` in `src/planner/real-agent.ts`) accepts and refuses exactly
+ * what it did before; the reason is computed only after it refused, and records which of its
+ * refusal points the reply reached. A reason is a fixed word: never the reply, the typed text, a
+ * key name or any other model text. Each refusal point maps to exactly one reason, and anything
+ * the classifier cannot place is `other`.
+ *
+ * - `no-text`: the response carried no text reply (no text block; not a string).
+ * - `too-long`: the reply is over the 4096-character limit.
+ * - `credential-echo`: the reply carries the API key (API route only; checked before decoding).
+ * - `empty`: the reply is empty or whitespace only.
+ * - `markdown-fenced-json`: not JSON as a whole, but a Markdown code fence in it holds JSON.
+ * - `multiple-objects`: not JSON as a whole, but holds two or more JSON objects.
+ * - `json-with-prose`: not JSON as a whole, but holds one JSON object with other text around it.
+ * - `not-json`: not JSON, and none of the three above.
+ * - `json-not-object`: JSON, but not an object (an array, a string, a number, true/false, null).
+ * - `json-claim-refused`: an object with a `claim` key that is not exactly `{"claim":"done"}` or
+ *   `{"claim":"failure"}`.
+ * - `json-tool-unknown`: an object whose `tool` is not `click`, `type_text` or `press_key`, with
+ *   `tool` present.
+ * - `json-unknown-shape`: an object with neither a `claim` nor a `tool` key.
+ * - `json-action-refused`: a pixel tool whose shape `pixelAction` refuses: other top-level keys, a
+ *   coordinate missing, not finite or negative, or the wrong number of arguments.
+ * - `json-text-refused`: a `type_text` whose text is not a string or is over 256 characters.
+ * - `json-key-refused`: a `press_key` whose key is not 1 to 32 of `[a-z0-9+_-]`.
+ * - `other`: a refusal none of the above names (for one, a model seam that gave no listed reason).
+ */
+export const UNDECODABLE_REASONS = [
+  "no-text",
+  "too-long",
+  "credential-echo",
+  "empty",
+  "markdown-fenced-json",
+  "multiple-objects",
+  "json-with-prose",
+  "not-json",
+  "json-not-object",
+  "json-claim-refused",
+  "json-tool-unknown",
+  "json-unknown-shape",
+  "json-action-refused",
+  "json-text-refused",
+  "json-key-refused",
+  "other",
+] as const;
+export type UndecodableReason = (typeof UNDECODABLE_REASONS)[number];
+
+/** The reply limit: a longer reply is no decision. */
+export const MAX_REPLY_CHARS = 4096;
+
+const PIXEL_TOOL_NAMES: readonly unknown[] = ["click", "type_text", "press_key"];
+
+function plainObject(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function parsesAsJson(text: string): boolean {
+  try {
+    JSON.parse(text);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * The balanced `{...}` spans of `text` that parse as JSON objects, and whether any other text
+ * than whitespace and commas lies outside them. Strings inside a span are skipped, escapes
+ * included, so a brace in a string does not end the span.
+ */
+function objectSpans(text: string): { readonly objects: number; readonly prose: boolean } {
+  let objects = 0;
+  let outside = "";
+  let i = 0;
+  while (i < text.length) {
+    if (text[i] !== "{") {
+      outside += text[i];
+      i += 1;
+      continue;
+    }
+    let depth = 0;
+    let inString = false;
+    let end = -1;
+    for (let j = i; j < text.length; j += 1) {
+      const c = text[j];
+      if (inString) {
+        if (c === "\\") j += 1;
+        else if (c === '"') inString = false;
+      } else if (c === '"') inString = true;
+      else if (c === "{") depth += 1;
+      else if (c === "}") {
+        depth -= 1;
+        if (depth === 0) {
+          end = j;
+          break;
+        }
+      }
+    }
+    if (end === -1 || !parsesAsJson(text.slice(i, end + 1))) {
+      outside += text[i];
+      i += 1;
+      continue;
+    }
+    objects += 1;
+    i = end + 1;
+  }
+  return { objects, prose: /[^\s,]/.test(outside) };
+}
+
+/** The reason for a text that is not JSON as a whole. */
+function unparsedReason(text: string): UndecodableReason {
+  if (text.trim() === "") return "empty";
+  for (const fence of text.matchAll(/```[^\n`]*\n?([\s\S]*?)```/g))
+    if (parsesAsJson(fence[1] ?? "")) return "markdown-fenced-json";
+  const { objects, prose } = objectSpans(text);
+  if (objects >= 2) return "multiple-objects";
+  if (objects === 1 && prose) return "json-with-prose";
+  return "not-json";
+}
+
+/** The reason for a parsed object the decoder refused, in `pixelAction`'s own check order. */
+function objectReason(decoded: Record<string, unknown>): UndecodableReason {
+  if ("claim" in decoded) return "json-claim-refused";
+  if (!("tool" in decoded)) return "json-unknown-shape";
+  const { tool, arguments: args } = decoded;
+  if (!PIXEL_TOOL_NAMES.includes(tool)) return "json-tool-unknown";
+  const a = plainObject(args) ? args : {};
+  const { x, y, text, key } = a;
+  if (
+    typeof x !== "number" ||
+    !Number.isFinite(x) ||
+    x < 0 ||
+    typeof y !== "number" ||
+    !Number.isFinite(y) ||
+    y < 0 ||
+    Object.keys(decoded).length !== 2 ||
+    Object.keys(a).length !== (tool === "click" ? 2 : 3)
+  )
+    return "json-action-refused";
+  if (tool === "type_text" && (typeof text !== "string" || text.length > 256))
+    return "json-text-refused";
+  if (tool === "press_key" && (typeof key !== "string" || !/^[a-z0-9+_-]{1,32}$/i.test(key)))
+    return "json-key-refused";
+  // `pixelAction`'s last refusal, the C1 purity check, cannot be reached from a reply that passed
+  // the checks above (no room is left for an `element_token`): any refusal past them is `other`.
+  return "other";
+}
+
+/**
+ * The closed reason a route's decoder REFUSED a reply (#1441), with the route's reply limit:
+ * `no-text` for no string, `too-long` over `MAX_REPLY_CHARS`, else `decodedRefusalReason`. Call it
+ * only after the decoder refused the reply: it does not decide, it names the refusal point. It
+ * never throws (anything unexpected is `other`) and returns a fixed word only.
+ */
+export function undecodableReasonOf(reply: unknown): UndecodableReason {
+  if (typeof reply !== "string") return "no-text";
+  if (reply.length > MAX_REPLY_CHARS) return "too-long";
+  return decodedRefusalReason(reply);
+}
+
+/**
+ * The closed reason the JSON decoder (`JSON.parse`, the claim check, `pixelAction`) refused a
+ * reply, with no length limit: `decisionFromReply`'s own refusal points. Never throws.
+ */
+export function decodedRefusalReason(reply: string): UndecodableReason {
+  try {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(reply);
+    } catch {
+      return unparsedReason(reply);
+    }
+    if (!plainObject(parsed)) return "json-not-object";
+    return objectReason(parsed);
+  } catch {
+    return "other";
+  }
+}
+
 export interface Planner {
   paid: boolean;
-  /** `codes`: the closed codes this turn's input carries (#1434); none when omitted. */
+  /**
+   * `codes`: the closed codes this turn's input carries (#1434); none when omitted.
+   * `undecodable` (#1441): set only when there is no `decision`, to the closed reason the reply
+   * decoded to nothing. Observation only: no caller decides anything on it.
+   */
   act(
     instruction: string,
     screenshot: Screenshot,
@@ -179,6 +363,7 @@ export interface Planner {
   ): Promise<{
     calls: { model: typeof SONNET | typeof OLLAMA; usage: Usage }[];
     decision?: Action | Claim;
+    undecodable?: UndecodableReason;
   }>;
 }
 
@@ -385,8 +570,16 @@ export function createPlanner(
         calls.push({ model: OLLAMA, usage });
         output = record(data?.message).content;
       }
+      // #1441: each no-decision return below names its refusal point (`undecodable`), a closed
+      // reason only. What is accepted and refused is unchanged.
       if (typeof output !== "string" || output.length > 4096 || (apiKey && output.includes(apiKey)))
-        return { calls };
+        return {
+          calls,
+          undecodable:
+            typeof output === "string" && output.length <= 4096
+              ? "credential-echo"
+              : undecodableReasonOf(output),
+        };
       try {
         const decoded = record(JSON.parse(output));
         // Check decoded strings too, in case the response escaped the key.
@@ -397,7 +590,7 @@ export function createPlanner(
               (value) => typeof value === "string" && value.includes(apiKey),
             ))
         )
-          return { calls };
+          return { calls, undecodable: "credential-echo" };
         if (
           Object.keys(decoded).length === 1 &&
           (decoded.claim === "done" || decoded.claim === "failure")
@@ -405,7 +598,7 @@ export function createPlanner(
           return { calls, decision: decoded.claim };
         return { calls, decision: pixelAction(decoded) };
       } catch {
-        return { calls };
+        return { calls, undecodable: undecodableReasonOf(output) };
       }
     },
   };
