@@ -45,6 +45,8 @@ import { tempDir } from "../helpers/tmp.ts";
 
 const SHOT: Screenshot = { mimeType: "image/png", data: Buffer.from("png").toString("base64") };
 const DUMMY = "dummy-value-for-tests-only";
+/** `DUMMY` with its first letter as a JSON escape: the raw reply text does not contain `DUMMY`. */
+const ESCAPED_DUMMY = `\\u0064${DUMMY.slice(1)}`;
 
 /** Words planted in the fake replies: none may reach a decision log. */
 const SENTINELS = [
@@ -71,9 +73,12 @@ const BY_REASON: Readonly<Record<string, readonly string[]>> = {
   "multiple-objects": [
     `${click}\n{"tool":"type_text","arguments":{"x":1,"y":2,"text":"TypedSentinel"}}`,
     `{"claim":"done"} {"claim":"failure","why":"ProseSentinel"}`,
+    // Braces and an escaped quote inside a string do not end an object.
+    `{"tool":"type_text","arguments":{"x":1,"y":2,"text":"}}TypedSentinel\\"}"}}\n${done}`,
   ],
   "json-with-prose": [
     `ProseSentinel, so I click: ${click}`,
+    `ProseSentinel: {"tool":"type_text","arguments":{"x":1,"y":2,"text":"a}}TypedSentinel"}}`,
     `{"tool":"press_key","arguments":{"x":1,"y":2,"key":"ctrl+s"}} -- KeySentinel saved`,
   ],
   "not-json": [
@@ -336,6 +341,8 @@ describe("observation only: the decoder accepts and refuses exactly what main's 
       `{"claim":"done","k":"${DUMMY}"}`,
       `{"tool":"type_text","arguments":{"x":1,"y":2,"text":"${DUMMY}"}}`,
       `${DUMMY} ${click}`,
+      `{"tool":"type_text","arguments":{"x":1,"y":2,"text":"${ESCAPED_DUMMY}"}}`,
+      `{"${ESCAPED_DUMMY}":1}`,
       `{"claim":"done"}${" ".repeat(MAX_REPLY_CHARS)}`,
     ];
     const model = apiModel(replies.map(textBody));
@@ -422,6 +429,14 @@ const API_CASES: readonly (readonly [UndecodableReason, unknown, string])[] = [
     textBody(`{"tool":"type_text","arguments":{"x":1,"y":2,"text":"TypedSentinel${DUMMY}"}}`),
     DUMMY,
   ],
+  // The key JSON-escaped, so the raw text does not hold it and only the decoded check finds it:
+  // in an argument's value, and in a key name.
+  [
+    "credential-echo",
+    textBody(`{"tool":"type_text","arguments":{"x":1,"y":2,"text":"${ESCAPED_DUMMY}"}}`),
+    ESCAPED_DUMMY,
+  ],
+  ["credential-echo", textBody(`{"${ESCAPED_DUMMY}":"ProseSentinel"}`), ESCAPED_DUMMY],
 ];
 
 describe("API route (createPlanner): each reason lands in the decision record, and no model text (#1441)", () => {
