@@ -19,7 +19,7 @@ import os
 import subprocess
 import threading
 
-from . import AGENT_VERSION, key_trace
+from . import AGENT_VERSION, key_trace, win32
 from .protocol import OpError
 
 DEFAULT_CONNECT_TIMEOUT_MS = 5_000
@@ -49,14 +49,8 @@ def _transaction_timeout_ms():
 # --------------------------------------------------------------------- user32
 
 def _u32():
-    import ctypes.wintypes as wintypes
-
-    u32 = ctypes.WinDLL("user32", use_last_error=True)
-    u32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
-    u32.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
-    u32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(ctypes.c_uint)]
-    u32.GetWindowThreadProcessId.restype = ctypes.c_uint
-    return u32
+    """#1417: user32 with every function declared (`win32.DECLARATIONS`)."""
+    return win32.dll("user32")
 
 
 def _window_title(u32, hwnd):
@@ -72,27 +66,34 @@ def _window_class(u32, hwnd):
 
 
 def _window_pid(u32, hwnd):
-    pid = ctypes.c_uint()
+    pid = win32.DWORD()
     u32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
     return pid.value
 
 
 def _current_thread_id():
-    return ctypes.windll.kernel32.GetCurrentThreadId()
+    return win32.dll("kernel32").GetCurrentThreadId()
 
 
 def _top_windows():
-    """All visible top-level windows: [(hwnd, pid, title, class_name)]."""
+    """All visible top-level windows: [(hwnd, pid, title, class_name)]. #1417: each hwnd as
+    `win32.handle_value` (one canonical int, compared with `GetForegroundWindow`'s)."""
+    import ctypes.wintypes as wintypes
+
     u32 = _u32()
     found = []
 
-    @ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
+    # WNDENUMPROC. `win32.BOOL` is `wintypes.BOOL` on Windows, spelled with its width.
+    @ctypes.WINFUNCTYPE(win32.BOOL, wintypes.HWND, wintypes.LPARAM)
     def cb(hwnd, _):
         if u32.IsWindowVisible(hwnd):
-            pid = ctypes.c_uint()
-            u32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
             found.append(
-                (hwnd, pid.value, _window_title(u32, hwnd), _window_class(u32, hwnd))
+                (
+                    win32.handle_value(hwnd),
+                    _window_pid(u32, hwnd),
+                    _window_title(u32, hwnd),
+                    _window_class(u32, hwnd),
+                )
             )
         return True
 
@@ -102,18 +103,11 @@ def _top_windows():
 
 def _user_object_name(handle):
     """GetUserObjectInformationW(UOI_NAME) for a window-station/desktop handle."""
-    import ctypes.wintypes as wintypes
-
     # A NULL-buffer length probe is rejected on some stations (the probe returns
     # FALSE with ERROR_INSUFFICIENT_BUFFER, not success), so ask for a fixed
     # 256-char buffer directly and let the call report the real length.
-    u32 = ctypes.windll.user32
-    u32.GetUserObjectInformationW.argtypes = [
-        wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p,
-        wintypes.DWORD, ctypes.POINTER(wintypes.DWORD),
-    ]
-    u32.GetUserObjectInformationW.restype = wintypes.BOOL
-    size = wintypes.DWORD(0)
+    u32 = _u32()
+    size = win32.DWORD(0)
     buf = ctypes.create_unicode_buffer(256)
     if not u32.GetUserObjectInformationW(
         handle, 1, buf, ctypes.sizeof(buf), ctypes.byref(size)
@@ -184,29 +178,11 @@ class _KeyTraceHook:
                 ("dwExtraInfo", ctypes.c_size_t),
             ]
 
-        u32 = ctypes.WinDLL("user32", use_last_error=True)
-        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
-        hookproc = ctypes.WINFUNCTYPE(
-            ctypes.c_ssize_t, ctypes.c_int, wintypes.WPARAM, wintypes.LPARAM
-        )
-        u32.SetWindowsHookExW.argtypes = [
-            ctypes.c_int, hookproc, wintypes.HINSTANCE, wintypes.DWORD
-        ]
-        u32.SetWindowsHookExW.restype = ctypes.c_void_p
-        u32.CallNextHookEx.argtypes = [
-            ctypes.c_void_p, ctypes.c_int, wintypes.WPARAM, wintypes.LPARAM
-        ]
-        u32.CallNextHookEx.restype = ctypes.c_ssize_t
-        u32.UnhookWindowsHookEx.argtypes = [ctypes.c_void_p]
-        k32.GetModuleHandleW.argtypes = [wintypes.LPCWSTR]
-        k32.GetModuleHandleW.restype = wintypes.HMODULE
-        u32.GetMessageW.argtypes = [
-            ctypes.POINTER(wintypes.MSG), wintypes.HWND, wintypes.UINT, wintypes.UINT
-        ]
-        u32.PeekMessageW.argtypes = [
-            ctypes.POINTER(wintypes.MSG), wintypes.HWND, wintypes.UINT, wintypes.UINT,
-            wintypes.UINT,
-        ]
+        # #1417: every call declared in `win32.DECLARATIONS`.
+        u32 = win32.dll("user32")
+        k32 = win32.dll("kernel32")
+        # LowLevelKeyboardProc: LRESULT CALLBACK(int nCode, WPARAM wParam, LPARAM lParam).
+        hookproc = ctypes.WINFUNCTYPE(win32.LRESULT, ctypes.c_int, wintypes.WPARAM, wintypes.LPARAM)
 
         def proc(code, wparam, lparam):
             def read_event():
@@ -245,16 +221,14 @@ class _KeyTraceHook:
         # The hook is called as the input is processed; a short grace lets the last events of a
         # key that was just answered reach it before the thread is told to quit.
         time.sleep(0.15)
-        ctypes.windll.user32.PostThreadMessageW(self._thread_id, _WM_QUIT, 0, 0)
+        win32.dll("user32").PostThreadMessageW(self._thread_id, _WM_QUIT, 0, 0)
         self._thread.join(timeout_s)
         return self.recorder.answer()
 
 
 def _mods_down():
     """#1359: the modifiers held now, by `GetAsyncKeyState`."""
-    u32 = ctypes.WinDLL("user32")
-    u32.GetAsyncKeyState.argtypes = [ctypes.c_int]
-    u32.GetAsyncKeyState.restype = ctypes.c_short
+    u32 = win32.dll("user32")
     return key_trace.mods_down(lambda vk: bool(u32.GetAsyncKeyState(vk) & 0x8000))
 
 
@@ -380,7 +354,8 @@ class WindowsBackend:
         def call():
             try:
                 acc = ctypes.POINTER(IAccessible)()
-                hr = ctypes.oledll.oleacc.AccessibleObjectFromWindow(
+                # #1417: declared (an HRESULT answered, not raised), never the shared oledll.
+                hr = win32.dll("oleacc").AccessibleObjectFromWindow(
                     hwnd, _OBJID_CLIENT, ctypes.byref(IAccessible._iid_), ctypes.byref(acc)
                 )
                 if hr != 0:
@@ -407,11 +382,11 @@ class WindowsBackend:
         import time
 
         u32 = _u32()
-        k32 = ctypes.windll.kernel32
+        k32 = win32.dll("kernel32")
         deadline = time.monotonic() + timeout_s
         while True:
             fg = u32.GetForegroundWindow()
-            if fg == hwnd:
+            if win32.handle_value(fg) == win32.handle_value(hwnd):
                 return {"ok": True}
             if time.monotonic() > deadline:
                 return {"ok": False, "foreground": _window_title(u32, fg) or hex(fg or 0)}
@@ -449,7 +424,7 @@ class WindowsBackend:
         deadline = time.monotonic() + timeout_s
         while True:
             fg = u32.GetForegroundWindow()
-            if fg == hwnd:
+            if win32.handle_value(fg) == win32.handle_value(hwnd):
                 return True
             if time.monotonic() > deadline:
                 return False
@@ -482,7 +457,8 @@ class WindowsBackend:
             raised = self._raise_window(u32, hwnd, timeout_s)
         fg = u32.GetForegroundWindow() or 0
         return {
-            "hwnd": int(fg),
+            # #1417: main's `c_int` value for every handle shape (low 32 bits, sign-extended).
+            "hwnd": win32.handle_value(fg),
             "pid": _window_pid(u32, fg) if fg else 0,
             "class": _window_class(u32, fg) if fg else "",
             "raised": raised,
@@ -530,13 +506,11 @@ class WindowsBackend:
         return {"backend": "windows", "agent_version": AGENT_VERSION}
 
     def session_info(self):
-        import ctypes.wintypes as wintypes
-
         pid = os.getpid()
-        session_id = wintypes.DWORD()
-        if not ctypes.windll.kernel32.ProcessIdToSessionId(pid, ctypes.byref(session_id)):
+        k32 = win32.dll("kernel32")
+        session_id = win32.DWORD()
+        if not k32.ProcessIdToSessionId(pid, ctypes.byref(session_id)):
             raise OpError("OP_FAILED", "ProcessIdToSessionId failed")
-        k32 = ctypes.windll.kernel32
         tid = k32.GetCurrentThreadId()
         computer = os.environ.get("COMPUTERNAME", "")
         user = os.environ.get("USERNAME", "")
@@ -554,7 +528,7 @@ class WindowsBackend:
             desktop_name = win32service.GetUserObjectInformation(desktop, win32con.UOI_NAME)
         except (ImportError, AttributeError):
             # raw fallback for environments without pywin32
-            u32 = ctypes.windll.user32
+            u32 = _u32()
             station_name = _user_object_name(u32.GetProcessWindowStation())
             desktop_name = _user_object_name(u32.GetThreadDesktop(tid))
         return {
@@ -915,20 +889,19 @@ def _sendkeys_escape(text):
 def _window_rect(u32, hwnd):
     import ctypes.wintypes as wintypes
 
-    class RECT(ctypes.Structure):
-        _fields_ = [("left", wintypes.LONG), ("top", wintypes.LONG),
-                    ("right", wintypes.LONG), ("bottom", wintypes.LONG)]
-
-    rc = RECT()
+    rc = wintypes.RECT()
     u32.GetWindowRect(hwnd, ctypes.byref(rc))
     return (rc.left, rc.top, rc.right - rc.left, rc.bottom - rc.top)
 
 
 def _gdi_screenshot(pid=None, rect=None):
     """In-session GDI capture: BitBlt the (optionally pid- or rect-clipped)
-    screen into an HBITMAP, encode PNG via GDI+ (no PIL in the guest)."""
-    u32 = ctypes.windll.user32
-    g32 = ctypes.windll.gdi32
+    screen into an HBITMAP, encode PNG via GDI+ (no PIL in the guest).
+
+    #1417: every call is declared (`win32.DECLARATIONS`), so a 64-bit handle passes whole. The
+    shared `ctypes.windll` objects are never used: uiautomation changes their declarations."""
+    u32 = _u32()
+    g32 = win32.dll("gdi32")
 
     if rect is not None:
         x, y, w, h = rect
@@ -962,20 +935,31 @@ def _gdi_screenshot(pid=None, rect=None):
                     raise OpError("OP_FAILED", "rect does not intersect pid windows")
 
     hdc_screen = u32.GetDC(None)
-    hdc_mem = g32.CreateCompatibleDC(hdc_screen)
-    hbmp = g32.CreateCompatibleBitmap(hdc_screen, w, h)
-    if not hbmp:
-        u32.ReleaseDC(None, hdc_screen)
-        g32.DeleteDC(hdc_mem)
-        raise OpError("OP_FAILED", "CreateCompatibleBitmap failed")
-    g32.SelectObject(hdc_mem, hbmp)
+    if not hdc_screen:
+        raise OpError("OP_FAILED", "GetDC failed")
+    hdc_mem = hbmp = old = None
     try:
+        hdc_mem = g32.CreateCompatibleDC(hdc_screen)
+        if not hdc_mem:
+            raise OpError("OP_FAILED", "CreateCompatibleDC failed")
+        hbmp = g32.CreateCompatibleBitmap(hdc_screen, w, h)
+        if not hbmp:
+            raise OpError("OP_FAILED", "CreateCompatibleBitmap failed")
+        old = g32.SelectObject(hdc_mem, hbmp)
         if not g32.BitBlt(hdc_mem, 0, 0, w, h, hdc_screen, x, y, 0x00CC0020):  # SRCCOPY
             raise OpError("OP_FAILED", "BitBlt failed")
+        # #1417: deselected before GDI+ reads it and before it is deleted (a bitmap still
+        # selected into a DC is not deleted: each shot leaked one).
+        g32.SelectObject(hdc_mem, old)
+        old = None
         return _hbitmap_to_png(hbmp)
     finally:
-        g32.DeleteObject(hbmp)
-        g32.DeleteDC(hdc_mem)
+        if old:
+            g32.SelectObject(hdc_mem, old)
+        if hdc_mem:
+            g32.DeleteDC(hdc_mem)
+        if hbmp:
+            g32.DeleteObject(hbmp)
         u32.ReleaseDC(None, hdc_screen)
 
 
@@ -1024,10 +1008,12 @@ def _hbitmap_to_png(hbmp):
             ),
         ]
 
-    gdiplus = ctypes.WinDLL("gdiplus")
-    ole32 = ctypes.OleDLL("ole32")
+    # #1417: declared (`win32.DECLARATIONS`); HRESULTs are answered, not raised.
+    gdiplus = win32.dll("gdiplus")
+    ole32 = win32.dll("ole32")
 
-    token = c_ulong()
+    # GdiplusStartup writes a ULONG_PTR token: a 4-byte c_ulong was overrun on 64-bit.
+    token = win32.ULONG_PTR()
     startup = _GDIPLUS_STARTUP_INPUT()
     startup.GdiplusVersion = 1
     if gdiplus.GdiplusStartup(byref(token), byref(startup), None) != 0:
