@@ -810,6 +810,59 @@ order. The log is `myco.planner.c1-guest-log/1`: the run and step, and per forwa
   `modifiedBefore` and `modifiedAfter`, `cellMoved`, `focusBefore` and `focusAfter`, and
   `arrival` (#1344): see "The key trace" below. Any reading that failed is null.
 
+### The agent's decisions (#1430)
+
+The policy and guest logs record what each action did. They do not record what the agent
+decided at each turn, or what it was shown. In C1 runs r15 and r16 the agent saved the right
+edit and then never claimed `done`, and the trace could not say why. So on the C1 desktop the
+trace also holds `"decisions"`: each step's decision log, in the same order as the policy and
+guest logs. The log is `myco.planner.agent-decisions/1`: the step, and per turn (one model reply
+each, in order)
+
+- `turn`, from 1;
+- `kind`, what the reply decoded to: `click`, `type_text`, `press_key` (`other-action` for any
+  other tool a model seam returns), the claim `done` or `failure`, or `undecodable` (no decision:
+  the step ends there, AGENT_FAILED);
+- `textLength` (a `type_text` only, else null): the typed text's length in UTF-16 code units.
+  Never the text;
+- `actionSeq` (an action only, else null): the number the action has in the policy log and, if it
+  was forwarded, the guest log. Join on it for the action's class (the policy log's `effect`,
+  `save` for a Save chord), its policy decision and its delivery. The n-th action decision of a
+  step is `actionSeq` n, because every decoded action is handed to the policed desktop, whose
+  guard numbers every action it judges, refused ones included;
+- `shot`: the screenshot the model was shown that turn, as `{sha256, bytes, mimeType}` of the
+  decoded image. Never the image.
+
+The log holds no reply text, no typed text, no key, no coordinate and no path. A turn whose model
+call halted the run (a harness fault, such as a refusal or a cut-off reply) gave no decision and
+is not logged. Recording changes nothing the agent is shown or told.
+
+The trace also holds `"afterSaveShots"`: the screenshot the agent was shown at the turn right
+after each Save chord it sent (the policy's `save` effect: a key chord; a Save by menu click is
+not detected), kept on the host next to the trace, in `<trace file>.after-save/`, as
+`<stepId>-after-<actionSeq>.png` (`.jpg` for a JPEG). Each record has the step, the Save's
+`actionSeq` (`afterActionSeq`), the image's `sha256`, `bytes` and `mimeType` (the same
+identity as the decision log's `shot` for the turn that was shown it), a `result` and the `file`,
+relative to the trace's directory, or null. `result` is `kept`; `over-size-cap` (an image over
+4 MiB, `C1_AFTER_SAVE_SHOT_MAX_BYTES`); `over-count-cap` (the run already kept 16,
+`C1_AFTER_SAVE_SHOTS_MAX`); `not-written` (the host write failed, the directory is not the
+run's own, or something already exists at the file's path); or `no-dir`. Keeping a screenshot is
+an observation for the operator: it never halts or fails the run, and the exit and outcome are
+the same whether or not it was kept.
+
+The images stay in the run's own directory. `<trace file>.after-save` is made if it is missing,
+and an image is written into it only if it is a real directory, not a symlink, whose real path
+is its own name under the real path of the trace's directory. A symlink there is refused, wherever
+it points: outside the run, inside the trace's directory, or nowhere (dangling). A file in its
+place cannot be made a directory. Each of these leaves every Save's record `not-written` and
+writes nothing anywhere. The image file is created new (it must not exist), so an existing file
+at its path, or a symlink there (to a file elsewhere, or dangling), is never written through:
+the file or its target is left as it was, and the record is `not-written`. A Save that ends the step (a halt, or the policy's refusal) is followed by no
+screenshot, so it has no record.
+
+The guest's own screenshot after a foreground key (`keyTrace.screenshot`) stays on the guest,
+under `C:\myco\plan-shots\`; it is taken by myco-agent, not shown to the agent.
+
 ### Keys as Cua takes them (#1344)
 
 Cua's `press_key` takes one key name in `key` and the modifiers in a separate `modifiers` array
@@ -1763,7 +1816,9 @@ writes the same bytes to `--trace`. The document holds:
 - every round that reached the gate: step, claim, verdict, accepted, reason codes, unlocked;
 - on a live run, the `agent` record. On the C1 desktop, that includes each step's policy log,
   `myco.policy.log/2`, which gives each decision's action class (`effect`) and the destructive
-  operations it spent (`destructive`). See "The run trace" under
+  operations it spent (`destructive`), each step's guest log, each step's decision log
+  (`myco.planner.agent-decisions/1`, #1430) and the screenshots kept after a Save
+  (`afterSaveShots`). See "The run trace" and "The agent's decisions" under
   [The live backend](#the-live-backend).
 
 It holds no timestamp and no host path. The same plan, approvals, agent script and starting

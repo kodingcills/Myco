@@ -46,7 +46,14 @@
  * A turn whose reply decodes to an action must carry `outcome` and `writes`; any other turn
  * carries neither and must be the step's last (the agent's turn loop stops there). `to` and
  * `from` are as in the agent script (`agents.ts`).
+ *
+ * The decision log (#1430). With `RealAgentOptions.decisions`, the turn loop logs each turn's
+ * decoded decision as closed values (`AgentDecisionRecord`: the turn, the decision's kind, a
+ * `type_text`'s length, the `actionSeq` it became, the screenshot's sha256 and size), never the
+ * reply, the typed text or the image. `myco plan run` puts it in a live C1 run's trace beside the
+ * policy and guest logs. It only observes: the model and the desktop see exactly what they did.
  */
+import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import type { CuaOutcome, Screenshot } from "../baseline/c1.ts";
@@ -147,6 +154,126 @@ const isClaim = (decision: Action | Claim): decision is Claim =>
   decision === "done" || decision === "failure";
 
 // ---------------------------------------------------------------------------
+// The decision log (#1430): what the agent decided at each turn, closed values only
+// ---------------------------------------------------------------------------
+
+/** The decision log's schema (`AgentDecisionLog`). */
+export const AGENT_DECISION_LOG_SCHEMA = "myco.planner.agent-decisions/1";
+
+/**
+ * What one turn's reply decoded to: a pixel action's tool (`click`, `type_text`, `press_key`;
+ * `other-action` for any other tool a model seam returned), a claim (`done`, `failure`), or
+ * `undecodable` (no decision: the step ends there, AGENT_FAILED).
+ */
+export const AGENT_DECISION_KINDS = [
+  "click",
+  "type_text",
+  "press_key",
+  "other-action",
+  "done",
+  "failure",
+  "undecodable",
+] as const;
+export type AgentDecisionKind = (typeof AGENT_DECISION_KINDS)[number];
+
+/** The screenshot a turn's model was shown, by identity only: never the image. */
+export interface AgentShotId {
+  /** sha256 of the image bytes (the base64 data decoded), lowercase hex. */
+  readonly sha256: string;
+  readonly bytes: number;
+  readonly mimeType: Screenshot["mimeType"];
+}
+
+/**
+ * One turn of a step, as the decision log keeps it. Closed values only: no reply text, no typed
+ * text, no key, no coordinate. The action's class (a Save, say) is the policy log's `effect` at
+ * the same `actionSeq`, and its delivery is the guest log's record there.
+ */
+export interface AgentDecisionRecord {
+  /** The turn in the step, from 1: one model reply each. */
+  readonly turn: number;
+  readonly kind: AgentDecisionKind;
+  /** `type_text` only: the typed text's length in UTF-16 code units; else null. Never the text. */
+  readonly textLength: number | null;
+  /**
+   * An action only: the action's place in the step (from 1), as the policy log and the C1 guest
+   * log number it. Every decoded action is handed to the step's desktop, whose policy guard
+   * numbers every action it judges, so the n-th action decision is the policy log's `actionSeq`
+   * n; the guest log has it too if the action was forwarded. Null for a claim or an undecodable
+   * reply, which become no action.
+   */
+  readonly actionSeq: number | null;
+  /** The screenshot the model was shown this turn. */
+  readonly shot: AgentShotId;
+}
+
+/** One step's decision log, in turn order. */
+export interface AgentDecisionLog {
+  readonly schema: typeof AGENT_DECISION_LOG_SCHEMA;
+  readonly stepId: string;
+  readonly turns: readonly AgentDecisionRecord[];
+}
+
+/** The identity of a screenshot: sha256 and size of its decoded bytes, and its media type. */
+export function shotId(screenshot: Screenshot): AgentShotId {
+  const bytes = Buffer.from(String(screenshot.data), "base64");
+  return Object.freeze({
+    sha256: createHash("sha256").update(bytes).digest("hex"),
+    bytes: bytes.byteLength,
+    mimeType: screenshot.mimeType === "image/jpeg" ? "image/jpeg" : "image/png",
+  });
+}
+
+const PIXEL_TOOLS: readonly string[] = ["click", "type_text", "press_key"];
+
+/** A decoded decision (or none) as its closed kind and, for `type_text`, the text's length. */
+export function decisionKind(decision: Action | Claim | undefined): {
+  readonly kind: AgentDecisionKind;
+  readonly textLength: number | null;
+} {
+  if (decision === undefined) return { kind: "undecodable", textLength: null };
+  if (isClaim(decision)) return { kind: decision, textLength: null };
+  if (!PIXEL_TOOLS.includes(decision.tool)) return { kind: "other-action", textLength: null };
+  const text = (decision.arguments as { readonly text?: unknown } | null)?.text;
+  return {
+    kind: decision.tool as AgentDecisionKind,
+    textLength: decision.tool === "type_text" && typeof text === "string" ? text.length : null,
+  };
+}
+
+/**
+ * Collects each step's decision log for the run trace. `realAgent` writes to it; `myco plan run`
+ * reads `logs()` into the trace beside the policy and guest logs.
+ */
+export interface AgentDecisionRecorder {
+  /** Starts a step's log; returns the function that appends one turn to it. */
+  step(stepId: string): (record: AgentDecisionRecord) => void;
+  /** Each step's log, in the order the steps started. */
+  logs(): readonly AgentDecisionLog[];
+}
+
+export function agentDecisionRecorder(): AgentDecisionRecorder {
+  const steps: { readonly stepId: string; readonly turns: AgentDecisionRecord[] }[] = [];
+  return {
+    step(stepId) {
+      const entry = { stepId, turns: [] as AgentDecisionRecord[] };
+      steps.push(entry);
+      return (record) => {
+        entry.turns.push(Object.freeze({ ...record }));
+      };
+    },
+    logs: () =>
+      steps.map((s) =>
+        Object.freeze({
+          schema: AGENT_DECISION_LOG_SCHEMA,
+          stepId: s.stepId,
+          turns: Object.freeze([...s.turns]),
+        }),
+      ),
+  };
+}
+
+// ---------------------------------------------------------------------------
 // The adapter
 // ---------------------------------------------------------------------------
 
@@ -157,6 +284,11 @@ export interface RealAgentOptions {
    * under the run may be written; the gate's seal checks still apply.
    */
   readonly guard?: (stepId: string, to: string) => string | undefined;
+  /**
+   * Where each turn's decision is logged (#1430), closed values only. Without it nothing is
+   * logged. It observes: what the model is shown and what the desktop is asked are unchanged.
+   */
+  readonly decisions?: AgentDecisionRecorder;
 }
 
 export interface RealAgent extends StepAgent {
@@ -184,9 +316,16 @@ export function realAgent(
     async performStep(step: AgentStep): Promise<AgentReport> {
       calls.push(step.id);
       const { model, desktop } = backend.open(step);
+      const logTurn = options.decisions?.step(step.id);
+      let turn = 0;
       for (let spent = 0; spent < REAL_AGENT_STEP_BUDGET; ) {
         const screenshot = await desktop.screenshot();
         const { decision } = await model.act(step.instruction, screenshot);
+        turn += 1;
+        // Logged before the desktop is asked, so an action the policy refuses or the harness
+        // fails to deliver is still in the log, at the `actionSeq` the policy log gives it.
+        const actionSeq = decision === undefined || isClaim(decision) ? null : spent + 1;
+        logTurn?.({ turn, ...decisionKind(decision), actionSeq, shot: shotId(screenshot) });
         if (decision === undefined) throw new RealAgentRefused("the model's reply was no decision");
         if (isClaim(decision)) return { claim: decision };
         spent += 1;
