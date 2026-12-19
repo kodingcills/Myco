@@ -4,8 +4,8 @@
 # (which starts scripts/r1-evidence-drive.sh; the driver takes and frees the VM lock per trial).
 #
 #   MYCO_R1_RUNNER_IMAGE=<runner image@sha256:...> MYCO_R1_CLAUDE_CONFIG_DIR=<abs dir> \
-#   nohup bash scripts/r1-supervise.sh MYCO_CHECKOUT PREREG TASKS_FILE FLEET_IMAGE RESULTS_ROOT \
-#     RUN_PREFIX GATE_CMD < /dev/null > /dev/null 2>&1 &
+#   nohup bash scripts/r1-supervise.sh [--clear-rerun-cap] MYCO_CHECKOUT PREREG TASKS_FILE \
+#     FLEET_IMAGE RESULTS_ROOT RUN_PREFIX GATE_CMD < /dev/null > /dev/null 2>&1 &
 #
 # MYCO_CHECKOUT is the checkout whose watchdog and driver run the trials (the frozen run
 # checkout); the classifier (scripts/r1-supervise-classify.ts) runs from this script's own
@@ -23,8 +23,9 @@
 #   uses RUN_PREFIX + l + "-r<k>-" + task. A run id is never reused; no log is deleted or moved.
 # - Takeover guard: before the first launch, every RECORD.md line naming a planned (task, arm)
 #   must carry one of that pair's own run ids (RUN_PREFIX + its letter, optional -r<k>, task);
-#   any other line, or any line naming an arm letter that does not match its arm, refuses the
-#   start (exit 2). So the run-id checkpoint below cannot run a recorded pair again.
+#   any other line, any line naming an arm letter that does not match its arm, or any suffixed
+#   -r<k> line whose lower ids (0..k-1) lack a watchdog log refuses the start (exit 2). So the
+#   run-id checkpoint below cannot run a recorded pair again.
 # - Checkpoint: the results root is the state. Before each trial every run id of that trial is
 #   classified from disk, in suffix order, and the cause is appended to supervise/ledger.tsv:
 #     * RECORD.md has a line for exactly that run id (matched as the whole id): RECORDED, unless
@@ -54,16 +55,23 @@
 #     * AUTH / BILLING, UNREADABLE (fail closed: no route folder, or a traj.jsonl that is
 #       missing, empty, not JSON objects, or has a non-string claim response) and a classifier
 #       that fails (CLASSIFIER_FAILED): stop at once (exit 8);
-#       these do not clear by waiting. After the operator restarts, that trial goes on under the
-#       next run id (as after PRELAUNCH_REFUSED).
+#       these do not clear by waiting. On restart, they are re-classified from disk first (so a
+#       fixed classifier recognizes a valid RECORDED trial without rerunning it); CLASSIFIER_FAILED
+#       stops again until resolved, while persistent AUTH / BILLING / UNREADABLE advances under
+#       the next run id after operator restart (as after PRELAUNCH_REFUSED).
 #   Reruns of one trial are capped at MYCO_R1_SUPERVISE_MAX_RERUNS (default 3); the next one
-#   stops the supervisor (exit 7) for the operator instead of looping.
+#   stops the supervisor (exit 7, STOPPED_RERUN_CAP) for the operator instead of looping. To
+#   resume after STOPPED_RERUN_CAP without touching supervise/ledger.tsv, pass --clear-rerun-cap
+#   (persists a per-pair ledger baseline in supervise/rerun-cap-baselines.tsv and grants a fresh
+#   MYCO_R1_SUPERVISE_MAX_RERUNS budget) or raise MYCO_R1_SUPERVISE_MAX_RERUNS.
 # - Before each launch: free disk on the results root (stop, exit 3, at or below
 #   MYCO_R1_SUPERVISE_DISK_FLOOR_KIB, default 10 GiB, or when df cannot be read; three
 #   DISK_REFUSED in a row also stop), the load gate (wait while the 1-minute load average from
 #   `uptime`, read between trials so none of ours runs, is at or above
-#   MYCO_R1_SUPERVISE_MAX_LOAD, default 10), and `colima status -p MYCO_R1_COLIMA_PROFILE`
-#   (default myco-r1): down stops with exit 6. It never starts or restarts anything.
+#   MYCO_R1_SUPERVISE_MAX_LOAD, default 10), `colima status -p MYCO_R1_COLIMA_PROFILE`
+#   (default myco-r1): down stops with exit 6 (never starts or restarts anything), and the VM
+#   lock (MYCO_VM_LOCK_PATH, default /tmp/myco-win11.vm.lock): if held, wait every
+#   MYCO_R1_SUPERVISE_LOCK_RETRY_S (default 60 s) without minting a new run id or log file.
 # - One supervisor per results root: supervise/supervise.lock (flock); a second one exits 11.
 # - Progress: supervise/progress.txt, rewritten after every step: state, done/total, the last
 #   run id and its cause, and counts by cause. supervise/supervise.log has every event.
@@ -76,9 +84,31 @@
 set -u
 
 usage() {
-  echo 'Usage: r1-supervise.sh MYCO_CHECKOUT PREREG TASKS_FILE FLEET_IMAGE RESULTS_ROOT RUN_PREFIX GATE_CMD' >&2
+  echo 'Usage: r1-supervise.sh [--clear-rerun-cap] MYCO_CHECKOUT PREREG TASKS_FILE FLEET_IMAGE RESULTS_ROOT RUN_PREFIX GATE_CMD' >&2
   exit 2
 }
+clear_rerun_cap=0
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --clear-rerun-cap)
+      clear_rerun_cap=1
+      shift
+      ;;
+    -h | --help)
+      usage
+      ;;
+    --)
+      shift
+      break
+      ;;
+    -*)
+      usage
+      ;;
+    *)
+      break
+      ;;
+  esac
+done
 [ "$#" -eq 7 ] || usage
 MYCO=$1
 PREREG=$2
@@ -112,6 +142,7 @@ MAX_RERUNS=${MYCO_R1_SUPERVISE_MAX_RERUNS:-3}
 LOCK_RETRY_S=${MYCO_R1_SUPERVISE_LOCK_RETRY_S:-60}
 POLL_S=${MYCO_R1_SUPERVISE_POLL_S:-10}
 PROFILE=${MYCO_R1_COLIMA_PROFILE:-myco-r1}
+VM_LOCK_PATH=${MYCO_VM_LOCK_PATH:-/tmp/myco-win11.vm.lock}
 
 SUP=$ROOT/supervise
 mkdir -p "$SUP" "$ROOT/drive-logs"
@@ -138,9 +169,9 @@ echo "$$" > "$SUP/supervise.pid"
 
 # The plan ("index task letter arm" per trial, in order) and the takeover guard.
 PLAN=$SUP/plan.tsv
-if ! python3 -I - "$PREREG" "$TASKS" "$PLAN" "$ROOT/RECORD.md" "$PREFIX" << 'PY'; then
+if ! python3 -I - "$PREREG" "$TASKS" "$PLAN" "$ROOT/RECORD.md" "$PREFIX" "$ROOT" << 'PY'; then
 import json, os, re, sys
-prereg, tasks_path, out, record, prefix = sys.argv[1:]
+prereg, tasks_path, out, record, prefix, root = sys.argv[1:]
 d = json.load(open(prereg))
 arms = [a["id"] for a in d["arms"]]
 if len(arms) != 3:
@@ -163,10 +194,27 @@ if os.path.exists(record):
         run, task, arm = m.groups()
         if task not in groups or arm not in letter_of:
             continue
-        own = re.compile(re.escape(prefix + letter_of[arm]) + r"(?:-r[1-9][0-9]*)?-" + re.escape(task))
-        if not own.fullmatch(run):
+        own = re.compile(
+            re.escape(prefix + letter_of[arm]) + r"(?:-r([1-9][0-9]*))?-" + re.escape(task)
+        )
+        mo = own.fullmatch(run)
+        if not mo:
             sys.exit(f"TAKEOVER_REFUSED: RECORD.md line for ({task}, {arm}) has run id {run}, "
                      f"not one of this plan's ids for that pair")
+        if mo.group(1) is not None:
+            k = int(mo.group(1))
+            for j in range(k):
+                lower = (
+                    f"{prefix}{letter_of[arm]}-{task}"
+                    if j == 0
+                    else f"{prefix}{letter_of[arm]}-r{j}-{task}"
+                )
+                wlog = os.path.join(root, "drive-logs", f"{lower}.watchdog.log")
+                if not os.path.isfile(wlog):
+                    sys.exit(
+                        f"TAKEOVER_REFUSED: RECORD.md line for ({task}, {arm}) has suffixed run id {run}, "
+                        f"but lower id {lower} has no watchdog log"
+                    )
 with open(out, "w") as f:
     for i, t in enumerate(tasks):
         k = i % 3
@@ -175,6 +223,20 @@ with open(out, "w") as f:
 PY
   log "PLAN_OR_TAKEOVER_REFUSED"
   exit 2
+fi
+RERUN_CAP_BASELINES=$SUP/rerun-cap-baselines.tsv
+touch "$RERUN_CAP_BASELINES"
+if [ "$clear_rerun_cap" -eq 1 ]; then
+  awk -F'\t' '
+    $2 == "USAGE_LIMIT" || $2 == "POSSIBLE_USAGE_LIMIT" || $2 == "TRANSIENT_RATE_LIMIT" {
+      c[$3 "\t" $4]++
+    }
+    END {
+      for (k in c) print k "\t" c[k]
+    }
+  ' "$LEDGER" > "$RERUN_CAP_BASELINES.tmp"
+  mv "$RERUN_CAP_BASELINES.tmp" "$RERUN_CAP_BASELINES"
+  log "CLEAR_RERUN_CAP baseline updated from ledger"
 fi
 TOTAL=$(grep -c . "$PLAN")
 
@@ -215,6 +277,53 @@ nap() {
 }
 ledger_cause() { awk -F'\t' -v r="$1" '$1 == r {c = $2} END {print c}' "$LEDGER"; }
 ledger_add() { printf '%s\t%s\t%s\t%s\t%s\n' "$1" "$2" "$3" "$4" "$(date -u +%FT%TZ)" >> "$LEDGER"; }
+ledger_set() {
+  local run=$1 cause=$2 task=$3 arm=$4 ts
+  ts=$(date -u +%FT%TZ)
+  awk -F'\t' -v OFS='\t' -v r="$run" -v c="$cause" -v t="$task" -v a="$arm" -v ts="$ts" '
+    $1 == r { if (!done) { print r, c, t, a, ts; done = 1 } next }
+    { print }
+    END { if (!done) print r, c, t, a, ts }
+  ' "$LEDGER" > "$LEDGER.tmp"
+  mv "$LEDGER.tmp" "$LEDGER"
+}
+limit_baseline() {
+  awk -F'\t' -v t="$1" -v a="$2" '$1 == t && $2 == a {b = $3} END {print b + 0}' "$RERUN_CAP_BASELINES"
+}
+limit_count_for_pair() {
+  awk -F'\t' -v t="$1" -v a="$2" '
+    $3 == t && $4 == a && ($2 == "USAGE_LIMIT" || $2 == "POSSIBLE_USAGE_LIMIT" || $2 == "TRANSIENT_RATE_LIMIT") {c++}
+    END {print c + 0}
+  ' "$LEDGER"
+}
+limit_pos_for_run() {
+  awk -F'\t' -v r="$1" -v t="$2" -v a="$3" '
+    $3 == t && $4 == a && ($2 == "USAGE_LIMIT" || $2 == "POSSIBLE_USAGE_LIMIT" || $2 == "TRANSIENT_RATE_LIMIT") {
+      c++
+      if ($1 == r) {p = c}
+    }
+    END {print p + 0}
+  ' "$LEDGER"
+}
+vm_lock_held() {
+  [ -e "$VM_LOCK_PATH" ] || return 1
+  python3 -I - "$VM_LOCK_PATH" << 'PY'
+import fcntl, os, sys
+try:
+    fd = os.open(sys.argv[1], os.O_RDONLY)
+except OSError:
+    sys.exit(1)
+try:
+    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+except BlockingIOError:
+    sys.exit(0)
+except OSError:
+    sys.exit(1)
+finally:
+    os.close(fd)
+sys.exit(1)
+PY
+}
 run_id_for() { if [ "$3" -eq 0 ]; then echo "$PREFIX$1-$2"; else echo "$PREFIX$1-r$3-$2"; fi; }
 prefix_for() { if [ "$2" -eq 0 ]; then echo "$PREFIX$1"; else echo "$PREFIX$1-r$2"; fi; }
 recorded() { # whole run id, on the driver's RECORD.md line form
@@ -225,7 +334,7 @@ end_line() { grep 'WATCHDOG.*END driver_exit=' "$(wlog_of "$1")" 2> /dev/null | 
 refusal_code() { grep -o 'REFUSED: [A-Z_]*' "$(wlog_of "$1")" 2> /dev/null | tail -1 | cut -d' ' -f2; }
 # A live watchdog or driver for this run (argv: ... TASK ARM PREFIX RESULTS_ROOT ...).
 trial_alive() { pgrep -f "r1-evidence-(watchdog|drive)\.sh .* $2 $3 $4 " > /dev/null 2>&1; } # run task arm prefix
-subscription_class() { "$TSX" "$CLASSIFY" "$ROOT/$1" 8>&- 2> /dev/null || echo CLASSIFIER_FAILED; }
+subscription_class() { TSX_DISABLE_CACHE=1 "$TSX" "$CLASSIFY" "$ROOT/$1" 8>&- 2> /dev/null || echo CLASSIFIER_FAILED; }
 
 # Classify one run id from disk (no ledger entry yet). Prints a cause, or WAIT / FRESH.
 classify() { # run_id task arm prefix
@@ -309,6 +418,13 @@ preflight() {
       nap "$LOAD_POLL_S"
       continue
     fi
+    if vm_lock_held; then
+      log "LOCK_WAIT $run: VM lock held ($VM_LOCK_PATH)"
+      state="LOCK_WAIT $run"
+      progress
+      nap "$LOCK_RETRY_S"
+      continue
+    fi
     PRE_FREE=$free
     return
   done
@@ -341,6 +457,26 @@ while IFS=$'\t' read -r idx task letter arm; do
         ledger_add "$run" "$cause" "$task" "$arm"
         log "CLASSIFIED trial $n/$TOTAL $run $cause"
         last="$run($cause)"
+      fi
+    elif [ "$cause" = CLASSIFIER_FAILED ] || [ "$cause" = AUTH ] || [ "$cause" = BILLING ] || [ "$cause" = UNREADABLE ]; then
+      prior=$cause
+      cause=$(classify "$run" "$task" "$arm" "$pfx")
+      while [ "$cause" = WAIT ]; do
+        state="WAITING_ON_RUNNING_TRIAL $run"
+        progress
+        nap "$POLL_S"
+        cause=$(classify "$run" "$task" "$arm" "$pfx")
+      done
+      if [ "$cause" != "$prior" ]; then
+        if [ "$cause" != FRESH ]; then
+          ledger_set "$run" "$cause" "$task" "$arm"
+          log "RECLASSIFIED trial $n/$TOTAL $run $cause (was $prior)"
+          last="$run($cause)"
+        fi
+        fresh=1
+      elif [ "$cause" = CLASSIFIER_FAILED ]; then
+        # Never skip past an unresolved CLASSIFIER_FAILED: stop again instead of rerunning.
+        fresh=1
       fi
     fi
     if [ "$cause" = FRESH ]; then
@@ -391,11 +527,26 @@ while IFS=$'\t' read -r idx task letter arm; do
         ;;
       USAGE_LIMIT | POSSIBLE_USAGE_LIMIT | TRANSIENT_RATE_LIMIT)
         disk_refusals=0
-        # Counted from the ledger, so a restart does not reset the cap.
-        reruns=$(awk -F'\t' -v t="$task" -v a="$arm" '$3 == t && $4 == a &&
-          ($2 == "USAGE_LIMIT" || $2 == "POSSIBLE_USAGE_LIMIT" || $2 == "TRANSIENT_RATE_LIMIT")' "$LEDGER" | grep -c .)
+        # Counted from the ledger (minus any --clear-rerun-cap baseline), so a restart does not reset the cap.
+        baseline=$(limit_baseline "$task" "$arm")
+        if [ "$fresh" -eq 0 ]; then
+          pos=$(limit_pos_for_run "$run" "$task" "$arm")
+          if [ "$pos" -gt 0 ] && [ "$pos" -le "$baseline" ]; then
+            log "RERUN_CAP_CLEARED_SKIP $run: $cause ($pos <= baseline $baseline); continuing to next run id"
+            k=$((k + 1))
+            continue
+          fi
+        fi
+        total_limits=$(limit_count_for_pair "$task" "$arm")
+        reruns=$((total_limits - baseline))
+        [ "$reruns" -lt 0 ] && reruns=0
         [ "$reruns" -gt "$MAX_RERUNS" ] &&
-          stop 7 STOPPED_RERUN_CAP "$run: $cause after $MAX_RERUNS reruns of ($task, $arm); operator"
+          stop 7 STOPPED_RERUN_CAP "$run: $cause after $MAX_RERUNS reruns of ($task, $arm); operator (restart with --clear-rerun-cap or raise MYCO_R1_SUPERVISE_MAX_RERUNS)"
+        next_run=$(run_id_for "$letter" "$task" "$((k + 1))")
+        if [ "$fresh" -eq 0 ] && { [ -n "$(ledger_cause "$next_run")" ] || [ -f "$(wlog_of "$next_run")" ]; }; then
+          k=$((k + 1))
+          continue
+        fi
         if [ "$cause" = TRANSIENT_RATE_LIMIT ]; then s=$RATE_BACKOFF_S; else s=$(limit_reset_sleep "$run"); fi
         log "USAGE_LIMIT_PAUSE $run: $cause; sleeping ${s}s, then rerunning this trial only (rerun $reruns/$MAX_RERUNS)"
         state="PAUSED_$cause until $(date -u -r $(($(date +%s) + s)) +%FT%TZ 2> /dev/null || date -u -d "@$(($(date +%s) + s))" +%FT%TZ)"
