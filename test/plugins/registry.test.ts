@@ -7,7 +7,7 @@
 import { spawn } from "node:child_process";
 import { appendFileSync, readdirSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { afterAll, describe, expect, it } from "vitest";
+import { afterAll, describe, expect, it, vi } from "vitest";
 import { benchmarkArmRowSchema } from "../../schemas/benchmark-ledger.ts";
 import { validateSchema } from "../../schemas/validate.ts";
 import {
@@ -28,6 +28,31 @@ import {
   utf8,
   watchDisk,
 } from "./helpers.ts";
+
+/**
+ * Deterministic D3 measurement point (#565, #1278): measure `out.json` right before
+ * `runInSandbox` deletes `myco-plugin-io-*`, rather than relying on `watchDisk`'s 2 ms
+ * sampler for lower bounds. Under macOS CI load the child can flood and exit and `rmSync`
+ * can remove the directory between two samples, leaving `watchDisk` with `maxSize: 0` even
+ * when `seen > 0`.
+ */
+const ioCleanups = vi.hoisted(() => [] as { size: number; alloc: number }[]);
+vi.mock("node:fs", async (importOriginal) => {
+  const real = await importOriginal<typeof import("node:fs")>();
+  const rmSync = ((path: Parameters<typeof real.rmSync>[0], ...rest: unknown[]) => {
+    const p = String(path);
+    if ((p.split(/[\\/]/).pop() ?? "").startsWith("myco-plugin-io-")) {
+      try {
+        const st = real.statSync(`${p}/out.json`);
+        ioCleanups.push({ size: st.size, alloc: st.blocks * 512 });
+      } catch {
+        ioCleanups.push({ size: -1, alloc: -1 }); // no answer file: fails every bound below
+      }
+    }
+    return (real.rmSync as (...a: unknown[]) => void)(path, ...rest);
+  }) as typeof real.rmSync;
+  return { ...real, default: { ...real, rmSync }, rmSync };
+});
 
 afterAll(cleanupPlugins);
 
@@ -202,17 +227,26 @@ export default {
 };`);
       const unit = fsizeUnit() as number;
       expect([512, 1024]).toContain(unit);
+      const limit = fsizeBlocks(MAX_SELFTEST_OUTPUT_BYTES, unit) * unit;
+      const from = ioCleanups.length;
       const w = await watchDisk(() => registerPlugin(p.dir));
+      const calls = ioCleanups.slice(from);
+      expect(calls).toHaveLength(1);
+      const final = calls[0] as { size: number; alloc: number };
       expect(w.result).toMatchObject({
         ok: false,
         code: "SELFTEST_CASES_FAULT",
         reasons: ["PLUGIN_OUTPUT_TOO_LARGE"],
       });
-      expect(w.maxSize).toBeGreaterThan(4096 + 1024); // not the manifest cap's bound ...
-      expect(w.maxSize).toBeGreaterThan(MAX_SELFTEST_OUTPUT_BYTES); // ... the self-test ceiling's
-      expect(w.maxSize).toBeLessThanOrEqual(
-        fsizeBlocks(MAX_SELFTEST_OUTPUT_BYTES, unit) * unit, // and no further than one block past it
-      );
+      expect(
+        w.seen,
+        "the disk watcher took no sample of the answer file during the call",
+      ).toBeGreaterThan(0);
+      expect(w.maxSize).toBeLessThanOrEqual(final.size);
+      expect(final.size).toBeGreaterThan(4096 + 1024); // not the manifest cap's bound ...
+      expect(final.size).toBeGreaterThan(MAX_SELFTEST_OUTPUT_BYTES); // ... the self-test ceiling's
+      expect(final.size).toBeLessThanOrEqual(limit); // and no further than one block past it
+      expect(w.maxSize).toBeLessThanOrEqual(limit);
       expect(w.leftover).toEqual([]);
     },
     T,
