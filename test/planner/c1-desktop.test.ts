@@ -3203,6 +3203,35 @@ describe("#1344: the save check and the Cua observations over the channel seam",
     expect(firstStep(r.trace).map((a) => a.saveTaken)).toEqual([null, null, false, true]);
   });
 
+  it("#1434 F1: a Save judged not taken (dialog up) sends no SAVE_TAKEN; only the taken one does", async () => {
+    const ws = workspace();
+    const { guest } = calcGuest({
+      ...EDITOR,
+      writes: (n) => n === 2,
+      windows: () => ({ ...WINDOWS, otherCalcWindows: 1 }),
+    });
+    const replies = [
+      reply.click(),
+      reply.type("4242"),
+      reply.key("ctrl+s"),
+      reply.key("ctrl+s"),
+      reply.done,
+    ];
+    const model = canned([...replies, ...TYPED_SAVE()]);
+    const r = await live(ws, model, guest);
+    expect(firstStep(r.trace).map((a) => a.saveTaken)).toEqual([null, null, false, true]);
+    const texts = model.bodies
+      .filter((_b, i) => !String(model.urls[i]).endsWith("/count_tokens"))
+      .map((b) => JSON.parse(b).messages[0].content[1].text as string);
+    expect(texts.slice(0, 5).map((t) => t.split("\n").includes("SAVE_TAKEN"))).toEqual([
+      false,
+      false,
+      false,
+      false,
+      true,
+    ]);
+  });
+
   // #1345 round 3, D1: an edit typed with `press_key` characters is pending like `type_text`'s.
   const KEYED = [reply.click(), reply.key("4"), reply.key("2"), reply.key("ctrl+s"), reply.done];
   const KEYS = { ...EDITOR, charsEdit: true } as const;

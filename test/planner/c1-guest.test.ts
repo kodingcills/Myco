@@ -2191,6 +2191,63 @@ describe("#1434: a correct run can end with done once a taken Save is answered S
   });
 });
 
+// #1434 round 1 F2: the code must not tell the agent whether its edit is right.
+const QTY_WRONG = utf8(documentCsv(QTY_SEED, [{ ...QTY_EDIT, newValue: "9999" }]));
+const WRONG_SAVE: FakeOptions = {
+  saved: (doc, typed) => {
+    if (doc !== guestPath(QTY_FILE)) throw new Error("no such working copy");
+    return typed ? QTY_WRONG : QTY_PRISTINE;
+  },
+};
+
+async function wrongShell(ws: Workspace, script: readonly string[]) {
+  const host = fakeGuestHost(ws.vmDir, WRONG_SAVE);
+  const model = saveTakenModel(script);
+  const r = await shellRun(ws, liveArgs(ws), {
+    guest: host.guest.connect,
+    agentIdentity: host.guest.agentIdentity,
+    client: (key: string): ComputerUseModel => liveModelClient(key, model.request),
+  });
+  await host.guest.close();
+  return { ...r, host, texts: model.texts };
+}
+
+describe("#1434 F2: SAVE_TAKEN does not depend on whether the edit is right", () => {
+  it("a WRONG edit, saved, gets SAVE_TAKEN too; the done claim is refuted by the gate", async () => {
+    const ws = workspace(ONE_STEP, saveBudget(2));
+    const r = await wrongShell(ws, [reply.click(), reply.type("9999"), SAVE]);
+    expect(guestSaveTaken(r)).toEqual([null, null, true]);
+    expect(r.texts.map(carries)).toEqual([false, false, false, true]);
+    expect(decisionTurns(r).map((t) => t.inputCode)).toEqual([null, null, null, "SAVE_TAKEN"]);
+    expect(r.code).toBe(PLAN_RUN_EXIT.STEP_REFUTED);
+    expect(onDisk(ws, QTY_FILE)).not.toEqual(QTY_DONE);
+  });
+
+  it("every turn text of a wrong run is byte-identical to the right run's", async () => {
+    const right = await saveTakenShell(workspace(ONE_STEP, saveBudget(2)), TYPED.concat(SAVE));
+    const wrong = await wrongShell(workspace(ONE_STEP, saveBudget(2)), [
+      reply.click(),
+      reply.type("9999"),
+      SAVE,
+    ]);
+    expect(wrong.texts).toEqual(right.texts);
+  });
+
+  it("subscription route, wrong edit: same texts as the right run, STEP_REFUTED", async () => {
+    const r = await subscriptionShell(
+      workspace(ONE_STEP),
+      [reply.click(), reply.type("9999"), SAVE, reply.done],
+      WRONG_SAVE,
+    );
+    expect(r.code).toBe(PLAN_RUN_EXIT.STEP_REFUTED);
+    const texts = r.claude.calls.map(
+      (c: { stdin: string }) => JSON.parse(c.stdin).message.content[1].text as string,
+    );
+    const task = `${PLANNER_PROMPT}\nTask: ${QTY_STEP.instruction}`;
+    expect(texts).toEqual([task, task, task, `${task}\nSAVE_TAKEN`]);
+  });
+});
+
 describe("an .xlsx or .ods working copy gets the same profile (the guest connection, driven directly)", () => {
   async function saveOn(ext: "xlsx" | "ods", options: FakeOptions = {}) {
     const ws = workspace();
