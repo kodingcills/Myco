@@ -190,6 +190,35 @@ describe("c1-shot-loop under one VM lock (#1433)", () => {
     expect(said.join("\n")).not.toContain(TOKEN);
   });
 
+  it("deploys and loops with no lock to release when an ancestor already holds it, exit 0", async () => {
+    // Production's acquireLock is acquireVmLockUnlessOwnedByAncestor: it answers undefined
+    // when an ancestor (a sweep driver) holds the VM lock, and the run must go ahead under it.
+    const steps: string[] = [];
+    const said: string[] = [];
+    const run: ShotLoopRunSeams = {
+      acquireLock: () => {
+        steps.push("lock");
+        return undefined;
+      },
+      deploy: () => {
+        steps.push("deploy");
+      },
+      readToken: () => {
+        steps.push("token");
+        return TOKEN;
+      },
+      loop: async () => {
+        steps.push("loop");
+        return runShotLoop(fakeAgent().client, { runId: "r", count: 2 });
+      },
+      say: (text) => said.push(text),
+    };
+    expect(await runShotLoopUnderLock(run)).toBe(0);
+    expect(steps).toEqual(["lock", "deploy", "token", "loop"]);
+    expect(said).toHaveLength(1);
+    expect(said[0]).toContain('"pass": true');
+  });
+
   it("exits 1 when a shot fails", async () => {
     const { run } = seams();
     run.loop = async () => runShotLoop(fakeAgent([2]).client, { runId: "r", count: 2 });

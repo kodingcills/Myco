@@ -284,6 +284,27 @@ class FakeWindows:
     def user32_ShowWindow(self, hwnd, cmd):
         return 1
 
+    # ----- user32: modifier state and the caret (#1435 round 2)
+    #
+    # `held_vks` are the virtual keys `GetAsyncKeyState` answers as down (bit 15 set); every
+    # other key answers only bit 0 ("pressed since the last call"), which is not "down". `caret`
+    # is the foreground thread's caret window: None makes `GetGUIThreadInfo` fail.
+
+    held_vks = ()
+    caret = None
+
+    def user32_GetAsyncKeyState(self, vk):
+        return 0x8000 if vk in self.held_vks else 0x0001
+
+    def user32_GetGUIThreadInfo(self, thread, info_ref):
+        if self.caret is None or not thread:
+            return 0
+        info = info_ref._obj
+        if info.cbSize != ctypes.sizeof(info):
+            return 0
+        info.hwndCaret = self.caret
+        return 1
+
     # ----- user32: the low-level keyboard hook (#1433)
     #
     # `hook_events` are the (nCode, wParam, lParam) the input system delivers to the installed
