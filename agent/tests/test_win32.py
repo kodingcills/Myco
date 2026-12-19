@@ -600,3 +600,193 @@ def test_spelled_check_refuses_a_c_long(old, new):
     assert source.count(old) == 1
     spelled = _spelled_table(source.replace(old, new))
     assert any("?" in (ret, *args) for ret, args in spelled.values())
+
+
+# ------------------------- #1433 (N3): the table is written once, and the loader declares it
+
+
+#: Calls that change a dict (or a dict inside it) in place.
+_MUTATORS = {
+    "update", "setdefault", "pop", "popitem", "clear",
+    "__setitem__", "__delitem__", "__ior__", "__init__",
+}
+
+
+def _names_declarations(node):
+    """Whether `node` mentions DECLARATIONS: the name, an attribute, or the string."""
+    for n in ast.walk(node):
+        if isinstance(n, ast.Name) and n.id == "DECLARATIONS":
+            return True
+        if isinstance(n, ast.Attribute) and n.attr == "DECLARATIONS":
+            return True
+        if isinstance(n, ast.Constant) and n.value == "DECLARATIONS":
+            return True
+    return False
+
+
+def _declarations_writes(sources):
+    """Every statement in `sources` ({file name: source}) that binds, rebinds or mutates
+    DECLARATIONS or anything reached through it: [(file, line, what)]."""
+    writes = []
+    for name, source in sorted(sources.items()):
+        for node in ast.walk(ast.parse(source)):
+            targets = []
+            if isinstance(node, ast.Assign):
+                targets = node.targets
+            elif isinstance(node, (ast.AugAssign, ast.AnnAssign, ast.NamedExpr)):
+                targets = [node.target]
+            elif isinstance(node, (ast.For, ast.AsyncFor, ast.comprehension)):
+                targets = [node.target]
+            elif isinstance(node, ast.withitem) and node.optional_vars is not None:
+                targets = [node.optional_vars]
+            elif isinstance(node, ast.Delete):
+                writes += [
+                    (name, node.lineno, "del") for t in node.targets if _names_declarations(t)
+                ]
+            elif isinstance(node, (ast.Global, ast.Nonlocal)) and "DECLARATIONS" in node.names:
+                writes.append((name, node.lineno, "global"))
+            elif isinstance(node, ast.alias) and "DECLARATIONS" in (node.name, node.asname):
+                if node.asname not in (None, "DECLARATIONS") or node.name != "DECLARATIONS":
+                    writes.append((name, node.lineno, "import as"))
+            elif isinstance(node, ast.Call):
+                func = node.func
+                if (
+                    isinstance(func, ast.Attribute)
+                    and func.attr in _MUTATORS
+                    and _names_declarations(func.value)
+                ):
+                    writes.append((name, node.lineno, func.attr))
+                elif (
+                    isinstance(func, ast.Name)
+                    and func.id in ("setattr", "delattr")
+                    and any(_names_declarations(a) for a in node.args)
+                ):
+                    writes.append((name, node.lineno, func.id))
+            for target in targets:
+                if isinstance(target, ast.Name) and target.id == "DECLARATIONS":
+                    kind = "assign" if isinstance(node, ast.Assign) else type(node).__name__
+                    writes.append((name, node.lineno, kind))
+                elif _names_declarations(target):
+                    writes.append((name, node.lineno, "store into"))
+    return writes
+
+
+def _agent_sources():
+    return {p.name: p.read_text(encoding="utf-8") for p in _sources()}
+
+
+def _table_line():
+    tree = ast.parse(_WIN32_SOURCE.read_text(encoding="utf-8"))
+    [line] = [
+        node.lineno
+        for node in tree.body
+        if isinstance(node, ast.Assign)
+        and [ast.unparse(t) for t in node.targets] == ["DECLARATIONS"]
+        and isinstance(node.value, ast.Dict)
+    ]
+    return line
+
+
+def test_declarations_are_assigned_once_and_never_changed():
+    """The only write anywhere in the agent is `win32.py`'s module-level `DECLARATIONS = {...}`:
+    no second assignment, no subscript assignment, no in-place change. So the table the
+    spelled-width check reads is the table the agent loads."""
+    assert _declarations_writes(_agent_sources()) == [("win32.py", _table_line(), "assign")]
+
+
+_WRITES = [
+    ('DECLARATIONS["gdi32"]["SelectObject"] = (w.HGDIOBJ, (w.HDC, ctypes.c_long))', "win32.py"),
+    ('DECLARATIONS["gdi32"].update(DeleteDC=(BOOL, (ctypes.c_long,)))', "win32.py"),
+    ("DECLARATIONS = dict(DECLARATIONS)", "win32.py"),
+    ("DECLARATIONS: dict = dict(DECLARATIONS)", "win32.py"),
+    ("DECLARATIONS |= {}", "win32.py"),
+    ('del DECLARATIONS["oleacc"]', "win32.py"),
+    ('globals()["DECLARATIONS"] = {}', "win32.py"),
+    ('setattr(threading, "x", DECLARATIONS.setdefault("shell32", {}))', "win32.py"),
+    ('for DECLARATIONS["user32"]["GetDC"] in [None]:\n    pass', "win32.py"),
+    ('win32.DECLARATIONS["user32"]["GetDC"] = (ctypes.c_long, ())', "windows_backend.py"),
+    ('setattr(win32, "DECLARATIONS", {})', "windows_backend.py"),
+    ("from .win32 import DECLARATIONS as _table", "ops.py"),
+]
+
+
+@pytest.mark.parametrize("line,file", _WRITES, ids=[str(i) for i in range(len(_WRITES))])
+def test_declarations_write_check_refuses_every_other_write(line, file):
+    """The check itself: each line, appended to the file, is a second write and is refused."""
+    sources = _agent_sources()
+    sources[file] = sources[file] + "\n" + line + "\n"
+    writes = _declarations_writes(sources)
+    assert ("win32.py", _table_line(), "assign") in writes
+    assert len(writes) >= 2
+
+
+def _table_as_written(win32):
+    """`DECLARATIONS` as `win32.py` spells it, evaluated in the module's own namespace."""
+    tree = ast.parse(_WIN32_SOURCE.read_text(encoding="utf-8"))
+    [node] = [
+        n for n in tree.body
+        if isinstance(n, ast.Assign) and [ast.unparse(t) for t in n.targets] == ["DECLARATIONS"]
+    ]
+    code = compile(ast.Expression(node.value), str(_WIN32_SOURCE), "eval")
+    return eval(code, dict(vars(win32)))  # noqa: S307 - the module's own literal
+
+
+def _same_entry(a, b):
+    (ret_a, args_a), (ret_b, args_b) = a, b
+    return ret_a is ret_b and len(args_a) == len(args_b) and all(
+        x is y for x, y in zip(args_a, args_b)
+    )
+
+
+def test_the_loaded_table_is_the_table_as_written(wb):
+    """With every agent module imported, each runtime entry is, type for type, the entry
+    `win32.py` spells: nothing changed it at import time."""
+    import myco_agent.win32 as win32
+
+    for module in ("ops", "server", "protocol", "key_trace", "fake_backend"):
+        importlib.import_module("myco_agent." + module)
+    written = _table_as_written(win32)
+    assert sorted(written) == sorted(win32.DECLARATIONS)
+    different = sorted(
+        "%s.%s" % (dll, fn)
+        for dll, functions in written.items()
+        for fn, entry in functions.items()
+        if fn not in win32.DECLARATIONS[dll] or not _same_entry(entry, win32.DECLARATIONS[dll][fn])
+    )
+    assert different == []
+    assert sum(map(len, written.values())) == sum(map(len, win32.DECLARATIONS.values()))
+
+
+def test_every_loaded_function_is_declared_exactly_as_its_table_entry(win32, monkeypatch):
+    """Not only CreateCompatibleDC: every function `dll(name)` hands out has `argtypes` and
+    `restype` identical, type for type, to its table entry."""
+    class Function:
+        argtypes = None
+        restype = "undeclared"
+
+    class Library:
+        def __init__(self):
+            self.handed_out = {}
+
+        def __getattr__(self, name):
+            if name.startswith("_") or name == "handed_out":
+                raise AttributeError(name)
+            return self.handed_out.setdefault(name, Function())
+
+    loaded = {}
+    monkeypatch.setattr(win32, "_libraries", {})
+    monkeypatch.setattr(win32, "_load_library", lambda name: loaded.setdefault(name, Library()))
+    wrong = []
+    for dll_name, functions in sorted(win32.DECLARATIONS.items()):
+        lib = win32.dll(dll_name)
+        for function, (restype, argtypes) in sorted(functions.items()):
+            fn = getattr(lib, function)
+            if fn.restype is not restype:
+                wrong.append((dll_name, function, "restype", fn.restype))
+            if fn.argtypes is None or not _same_entry((restype, argtypes), (restype, fn.argtypes)):
+                wrong.append((dll_name, function, "argtypes", fn.argtypes))
+    assert wrong == []
+    # The loader declared the very function objects the library handed out, every one of them.
+    assert sorted(loaded) == sorted(win32.DECLARATIONS)
+    for dll_name, lib in loaded.items():
+        assert sorted(lib.handed_out) == sorted(win32.DECLARATIONS[dll_name])
