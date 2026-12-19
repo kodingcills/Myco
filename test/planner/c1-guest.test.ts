@@ -3751,7 +3751,12 @@ describe("#1359 (c1-live-001-r10): the guest's key trace judges a foreground cho
     ["f2", 0x71],
     ["F12", 0x7b],
     ["pagedown", 0x22],
+    // #1418: the keys proven live, so the trace can see them (VK_BACK, VK_OEM_MINUS).
+    ["backspace", 0x08],
+    ["-", 0xbd],
     ["ctrl+;", null],
+    [".", null],
+    ["=", null],
     ["f25", null],
     ["ctrl+", null],
   ] as const)("the key trace watches %s as virtual key %s", (key, vk) => {
@@ -3826,9 +3831,27 @@ describe("#1344 key probe 3 and #1406, end to end on the shell path", () => {
     expect(save).toMatchObject({ saveTaken: true, copy: "changed" });
   });
 
-  it("a key Cua's press_key cannot name (Backspace) halts guest-key-unmapped and is never sent; nothing lands", async () => {
+  it.each(["backspace", "-"])(
+    "REPRO #1418: a model's %s reaches Cua's press_key bare as itself, foreground, inside the key trace (main: HARNESS_HALT guest-key-unmapped, never sent)",
+    async (key) => {
+      const ws = workspace(ONE_STEP);
+      const r = await liveShell(ws, [CLICK, TYPE, reply.key(key), reply.done], {
+        cuaKeys: "faithful",
+        keyTrace: "hook",
+      });
+      expect(r.trace.refusal?.code).not.toBe("guest-key-unmapped");
+      const pressed = r.host.mcpActions.filter((a) => a.name === "press_key");
+      expect(pressed.map((a) => a.args.key)).toEqual([key, key]);
+      expect(pressed.at(-1)?.args).toMatchObject({ delivery_mode: "foreground" });
+      for (const a of pressed) expect(a.args).not.toHaveProperty("modifiers");
+      // The key trace watched the key's own virtual key (no "no virtual-key code" throw).
+      expect(c1KeyVk(key)).not.toBeNull();
+    },
+  );
+
+  it("a key Cua's press_key cannot name (Insert: hook-only in key probe 4) halts guest-key-unmapped and is never sent; nothing lands", async () => {
     const ws = workspace(ONE_STEP);
-    const r = await liveShell(ws, [CLICK, TYPE, reply.key("backspace"), reply.done], {
+    const r = await liveShell(ws, [CLICK, TYPE, reply.key("insert"), reply.done], {
       cuaKeys: "faithful",
     });
     expect(r.code).toBe(PLAN_RUN_EXIT.HARNESS_HALT);

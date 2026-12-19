@@ -626,8 +626,9 @@ export type C1GuestSetupStage = (typeof C1_GUEST_SETUP_STAGES)[number];
  *    after `guest-save-not-taken`, which names an observed fault and so stays the code for a
  *    Save seen not to take with no dialog listed.
  *  - `guest-key-unmapped` (#1344, key probe 3): a policy-allowed `press_key` whose key Cua's
- *    `press_key` schema cannot express (`cuaKey` in `src/baseline/c1.ts`: Backspace, Insert,
- *    F13 and up, punctuation). Never sent, and never sent as written: the harness cannot deliver
+ *    `press_key` schema cannot express (`cuaKey` in `src/baseline/c1.ts`: Insert, F13 and up,
+ *    punctuation other than `-`, and Backspace or `-` with a modifier; #1418 maps Backspace and
+ *    `-` bare, proven live). Never sent, and never sent as written: the harness cannot deliver
  *    the key the policy judged, so it is never the agent's.
  */
 export const C1_HARNESS_FAULT_CODES = [

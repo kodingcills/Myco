@@ -278,7 +278,7 @@ export function cuaAttemptClass(result: unknown): CuaAttemptClass {
  * plain `s` into the cell. The schema is pinned in `test/baseline/fixtures/cua-press-key-schema.json`.
  *
  * Our chord grammar's named keys (`parseGuestChord`) map to Cua's names; Enter is Cua's
- * `return`. A key with no Cua name here (Backspace, Insert, F13 and up, punctuation) is not
+ * `return`. A key with no Cua name here (Insert, F13 and up, punctuation other than `-`) is not
  * expressible: it is never sent (`cuaKey` answers null).
  */
 const CUA_KEY_NAMES: Readonly<Record<string, string>> = {
@@ -339,6 +339,25 @@ const KEY_SPELLINGS: Readonly<Record<string, string>> = {
 };
 
 /**
+ * #1418: keys outside the schema's list, each proven live to arrive as itself, sent only bare.
+ * Key probe 4 (c1-keyprobe-004, #1409 issuecomment-7816982184 and issuecomment-7818614067) sent
+ * each to Cua's foreground `press_key` after an `a` typed into Calc's cell editor: the guest hook
+ * saw the expected virtual key, and the screenshot after it showed the editor go from `a` to empty
+ * (Backspace) and to `a-` (`-`). No chord with either was shown, so a modifier with one is null.
+ *
+ * Cua's answer is never the proof: it answers "Sent" with `isError: false` to a name it does not
+ * know while typing the name's first letter (`comma` typed `c`, `f13` typed `f`). So a key joins
+ * this list only on a screenshot of its effect (`scripts/c1-key-shot-check.ts`), only as the
+ * character or the name Cua was seen to deliver, and never as a word spelling. Insert and
+ * `.` `,` `=` `;` `/` `` ` `` were seen by the hook only, and stay unmapped. The list is pinned
+ * in the schema fixture's `provenLive`.
+ */
+const CUA_PROVEN_BARE: Readonly<Record<string, string>> = {
+  backspace: "backspace",
+  "-": "-",
+};
+
+/**
  * A key chord as Cua's `press_key` takes it (#1344), or null when Cua's schema cannot express it.
  * The chord is read as the policy reads it (`parseGuestChord`, `src/policy/chord.ts`, which this
  * module may not import: `test/baseline/import-graph.test.ts`), over the characters `pixelAction`
@@ -358,6 +377,10 @@ export function cuaKey(spec: string): CuaKey | null {
     held.add(mod);
   }
   const lower = last.toLowerCase();
+  if (Object.hasOwn(CUA_PROVEN_BARE, lower))
+    return held.size === 0
+      ? Object.freeze({ key: CUA_PROVEN_BARE[lower] as string, modifiers: Object.freeze([]) })
+      : null;
   let key: string | undefined;
   if (Object.hasOwn(KEY_SPELLINGS, lower)) key = CUA_KEY_NAMES[KEY_SPELLINGS[lower] as string];
   else if (/^f[0-9]+$/.test(lower)) {

@@ -4015,7 +4015,8 @@ function answering(
 
 describe("#1344: a key Cua's press_key cannot express halts guest-key-unmapped, unsent", () => {
   // Each one the policy allows (F13 is not: the policy denies it first, AGENT_FAILED).
-  it.each(["backspace", "insert", "shift+backspace", "ctrl+backspace"])(
+  // #1418: Backspace and `-` bare are mapped now (pinned below); with a modifier they are not.
+  it.each(["insert", "shift+backspace", "ctrl+backspace", "shift+-", "_"])(
     "%s: HARNESS_HALT guest-key-unmapped, the channel never called for it, nothing lands",
     async (key) => {
       const ws = workspace();
@@ -4057,6 +4058,29 @@ describe("#1344: a key Cua's press_key cannot express halts guest-key-unmapped, 
     const r = await live(workspace(), canned([...EDIT, ...EDIT]));
     expect(r.code).toBe(PLAN_RUN_EXIT.ALL_VERIFIED);
   });
+
+  // #1418 (key probe 4): proven live to arrive as themselves, so a model's press is delivered.
+  it.each(["backspace", "Backspace", "-"])(
+    "REPRO #1418: a model's %s is delivered to the channel as written, no halt (main: HARNESS_HALT guest-key-unmapped)",
+    async (key) => {
+      const ws = workspace();
+      const guest = fakeGuest();
+      const r = await live(
+        ws,
+        canned([
+          ...[reply.click(), reply.key(key), reply.type("4242"), reply.key("ctrl+s"), reply.done],
+          ...EDIT,
+        ]),
+        guest,
+      );
+      expect(r.trace.refusal?.code).not.toBe("guest-key-unmapped");
+      expect(r.code).toBe(PLAN_RUN_EXIT.ALL_VERIFIED);
+      expect(guest.actions.map((a) => a.action)).toContainEqual({
+        tool: "press_key",
+        arguments: { x: 480, y: 120, key },
+      });
+    },
+  );
 });
 
 describe("#1406: Cua's unlisted code and message reach the guest log, and only the guest log", () => {

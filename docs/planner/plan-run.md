@@ -891,6 +891,14 @@ escalation alike, and a named key by Cua's name (`enter` as `return`). Meta sent
 reaches Cua as `modifiers: ["ctrl"]`. A key Cua cannot express halts `guest-key-unmapped`
 before anything is sent.
 
+Two keys outside the schema's list are sent too, bare only (#1418): `backspace` and `-`. Key
+probe 4 (#1409) showed each arrive as itself on screen: the cell editor went from `a` to empty
+and from `a` to `a-`. With a modifier either one still halts `guest-key-unmapped`. Cua's own
+answer is no proof: it answers "Sent" to a name it does not know while typing that name's first
+letter (`comma` typed `c`). So a key is added only on a screenshot of its effect
+(`scripts/c1-key-shot-check.ts`), and never as a word spelling. Insert and `.` `,` `=` `;` `/`
+`` ` `` stay unmapped until that check shows them.
+
 A chord with Ctrl, Alt or Win is sent without `x`/`y`: in Cua's schema a point means "click
 there, then send the key", and a click before a chord can move the cell or end an edit before
 the chord arrives. A plain key and a Shift-only chord keep the point, as before.
@@ -1531,7 +1539,7 @@ coordinator ruling on #1327 round 1). It was listed as the agent's at 87aa964a.
 | The step's first screenshot fails | `guest-setup-screenshot` | harness |
 | A later screenshot fails | `guest-screenshot` | harness |
 | The channel throws on an action, or answers no known outcome | `guest-execute` | harness |
-| A key the policy allows that Cua's `press_key` cannot express (one key name plus a `modifiers` array: no `backspace`, `insert`, F13 and up, or punctuation); checked before anything is sent, so nothing lands (#1344) | `guest-key-unmapped` | harness |
+| A key the policy allows that Cua's `press_key` cannot express (one key name plus a `modifiers` array: no `insert`, F13 and up, or punctuation but `-`; `backspace` and `-` only bare, #1418); checked before anything is sent, so nothing lands (#1344) | `guest-key-unmapped` | harness |
 | The delivery layer refuses to route a valid action (`routing-refused`); the action is logged first, with Cua's answer, read back as nothing (#1406) | `guest-routing-refused` | harness |
 | A watched file's read-back fails or answers no bytes | `guest-readback` | harness |
 | A delivered Save chord on a document Calc flagged modified, with no dialog listed before it, neither changes the copy nor clears the flag within the settle reads (#1344) | `guest-save-not-taken` | harness |
